@@ -323969,5 +323969,41 @@
       "source_identity": "crates/llm/candle-llm/src/models/llama.rs::models::llama::tests::q8_embedding_moved_ids_report_the_actual_gather_device",
       "requirements": []
     }
+  },
+  {
+    "package": "candle-gen-scail2",
+    "target": "candle_gen_scail2",
+    "target_kind": "lib",
+    "fqn": "model::tests::cuda_blocks_compute_in_bf16_and_match_the_f32_forward",
+    "source": "crates/media/candle-gen/candle-gen-scail2/src/model.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_scail2",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cpu",
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Tiny synthetic two-block q8-packed SCAIL-2 DiT (64-wide) on CPU f32 and on CUDA with bf16 blocks, resident and one-block streamed with chunked attention, with and without NAG; crates/media/candle-gen/candle-gen-scail2/src/model.rs::model::tests::cuda_blocks_compute_in_bf16_and_match_the_f32_forward",
+    "configuration_source": "crates/media/candle-gen/candle-gen-scail2/src/model.rs::model::tests::cuda_blocks_compute_in_bf16_and_match_the_f32_forward",
+    "required_environment": [],
+    "device_witness": "Successful learned SCAIL-2 DiT forward outputs on the CPU reference and the CUDA candidate",
+    "output_contract": "Original held-dtype and relative-error assertions, one successful libtest summary, one late exact BODY and actual learned DEVICE set",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-scail2/src/model.rs::model::tests::cuda_blocks_compute_in_bf16_and_match_the_f32_forward",
+      "requirements": []
+    }
   }
 ]

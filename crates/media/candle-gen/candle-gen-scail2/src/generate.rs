@@ -40,8 +40,8 @@ use crate::ProviderVae;
 /// the 28-channel mask pools 8×, so both the full and half grids stay integer + even.
 pub(crate) const DIM_ALIGN: u32 = crate::VAE_TILING.spatial_scale as u32 * 4;
 
-/// The loaded SCAIL-2 components (resident in the [`crate::pipeline::Scail2`] generator's cache). All
-/// run f32 (the DiT's high-token-length NaN avoidance, and z16 VAE / UMT5 / CLIP are f32 anyway).
+/// The loaded SCAIL-2 components (resident in the [`crate::pipeline::Scail2`] generator's cache). The
+/// z16 VAE, UMT5 and CLIP run f32; the DiT runs its blocks in bf16 on CUDA (see [`crate::model`]).
 pub struct Components {
     pub te: Umt5Encoder,
     pub dit: Scail2Dit,

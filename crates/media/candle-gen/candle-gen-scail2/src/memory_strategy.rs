@@ -41,8 +41,8 @@ const CARRIER_DIGEST_DOMAIN: &str = "scail2-candle-carrier-v1";
 /// It is load-bearing for a reason peculiar to SCAIL-2: the manifest ships **one** repository
 /// (`SceneWorks/scail2-mlx`) to both lanes, so the MLX and Candle providers seal receipts over
 /// *byte-identical* bf16 roots. Without this token the two lanes' `receipt_sha256` collide and a
-/// measurement taken on one lane reads as evidence for the other, even though the Candle route
-/// loads the DiT at F32 and the MLX route does not.
+/// measurement taken on one lane reads as evidence for the other, even though the two
+/// routes hold and compute the DiT differently.
 const CALIBRATION_BACKEND: &str = "candle";
 
 /// Eager captures keep their retained identity; deferred loads publish their own composition.
@@ -327,8 +327,8 @@ pub(crate) fn architecture_facts_from_snapshot(
         vae_temporal_scale: u32::try_from(tiling.temporal_scale)
             .ok()
             .filter(|scale| *scale != 0),
-        // f32, not bf16 — see the note above.
-        activation_dtype_width: af::dtype_width(candle_gen::candle_core::DType::F32),
+        // The dtype the blocks compute attention and projections in on CUDA.
+        activation_dtype_width: af::dtype_width(crate::model::BLOCK_DTYPE),
         attention_score_budget_elements: None,
     }
 }
@@ -622,9 +622,10 @@ impl ArtifactReceipt {
             })?;
         // The DiT is the ONE component whose realization moves with the tier: a packed snapshot's
         // projections stay packed in memory (`QLinear::Quantized`), while every dense leaf — and
-        // the whole of the TE, CLIP and VAE, which the packer never touches — is upcast to F32.
+        // the whole of the TE, CLIP and VAE, which the packer never touches — is a float tensor. The
+        // block leaves are held at the block dtype and all the others at F32 (`dit_leaf_bytes`).
         let transformer_bytes = match packed {
-            None => component_bytes("dit.safetensors")?,
+            None => dense_dit_bytes(&root.join("dit.safetensors"))?,
             Some(quant) => packed_dit_bytes(
                 &root.join("dit.safetensors"),
                 quant,
@@ -681,6 +682,35 @@ const fn tier_directory(packed: Option<Quant>) -> &'static str {
     }
 }
 
+/// Bytes one float DiT leaf is held at: the block projections at the dtype they compute in, every
+/// other leaf at F32.
+fn dit_leaf_bytes(
+    header: &gen_core::weightsmeta::SafetensorsTensorHeader,
+) -> gen_core::Result<u64> {
+    let dtype = if crate::model::is_block_compute_tensor(&header.name) {
+        crate::model::BLOCK_DTYPE
+    } else {
+        candle_gen::candle_core::DType::F32
+    };
+    header.materialized_bytes(dtype.size_in_bytes() as u64)
+}
+
+/// Bytes the Candle loader materializes for the dense bf16 SCAIL-2 DiT.
+fn dense_dit_bytes(path: &Path) -> gen_core::Result<u64> {
+    let headers = gen_core::weightsmeta::safetensors_path_tensor_headers(path)?;
+    if headers.is_empty() {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{PROVIDER_ID}: {} contains no tensors",
+            path.display()
+        )));
+    }
+    headers.iter().try_fold(0_u64, |total, header| {
+        total
+            .checked_add(dit_leaf_bytes(header)?)
+            .ok_or_else(|| gen_core::Error::Msg(format!("{PROVIDER_ID}: DiT byte overflow")))
+    })
+}
+
 /// Bytes the Candle loader materializes for a PACKED SCAIL-2 DiT (sc-22736).
 ///
 /// The two realizations in one file are priced separately, because that is what the loader builds:
@@ -689,8 +719,7 @@ const fn tier_directory(packed: Option<Quant>) -> &'static str {
 ///   `<base>.biases`) is re-packed into a GGUF `QLinear::Quantized` weight — `Q4_1` at 20 bytes per
 ///   32 elements, `Q8_0` at 34 — and the affine scales/biases are CONSUMED by that repack, so they
 ///   carry no residency of their own;
-/// * every remaining leaf is a dense tensor the loader upcasts to F32 (`pipeline::transformer_vb`
-///   loads the DiT at `DType::F32`), so it is charged 4 bytes per element.
+/// * every remaining leaf is a dense tensor, charged at the dtype it is held in ([`dit_leaf_bytes`]).
 ///
 /// The typed geometry is cross-checked rather than trusted: a packed base must carry both affine
 /// leaves, the group-64 width must come out to exactly the selected bit width, and an orphan
@@ -846,7 +875,7 @@ fn packed_dit_bytes(
             )));
         }
         total
-            .checked_add(header.materialized_bytes(4)?)
+            .checked_add(dit_leaf_bytes(header)?)
             .ok_or_else(|| gen_core::Error::Msg(format!("{PROVIDER_ID}: dense residual overflow")))
     })?;
     packed.checked_add(dense).ok_or_else(|| {
@@ -1617,9 +1646,8 @@ pub(crate) mod tests {
                 // `crate::VAE_TILING` (`WanVae16::VAE_TILING`, the Wan 2.1 z16 autoencoder).
                 vae_spatial_scale: Some(8),
                 vae_temporal_scale: Some(4),
-                // f32, not bf16: `pipeline::transformer_vb` loads the DiT at `DType::F32` because
-                // bf16 overflows to NaN at high token length.
-                activation_dtype_width: Some(4),
+                // `model::BLOCK_DTYPE` (bf16).
+                activation_dtype_width: Some(2),
                 attention_score_budget_elements: None,
             }
         );
@@ -2067,6 +2095,59 @@ pub(crate) mod tests {
             .unwrap(),
         )
         .unwrap();
+    }
+
+    /// The dense DiT is priced at the dtype each leaf is held in: bf16 for the block projections and
+    /// their qk-norms, f32 for the AdaLN table, `norm3` and everything outside the blocks. A packed
+    /// block's dense bias follows the same rule.
+    #[test]
+    fn dit_bytes_follow_the_dtype_each_leaf_is_held_in() {
+        use safetensors::{serialize, tensor::TensorView, Dtype};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("dit.safetensors");
+        let data = vec![0_u8; 8 * 2];
+        let leaf = || TensorView::new(Dtype::BF16, vec![8], &data).unwrap();
+        let at_block_dtype = [
+            "blocks.0.self_attn.q.weight",
+            "blocks.0.self_attn.norm_q.weight",
+            "blocks.0.cross_attn.k_img.bias",
+            "blocks.0.ffn.2.weight",
+        ];
+        let at_f32 = [
+            "blocks.0.modulation",
+            "blocks.0.norm3.weight",
+            "blocks.0.norm3.bias",
+            "patch_embedding.weight",
+            "head.modulation",
+        ];
+        let tensors = at_block_dtype
+            .iter()
+            .chain(&at_f32)
+            .map(|name| (*name, leaf()));
+        std::fs::write(&path, serialize(tensors, None).unwrap()).unwrap();
+        assert_eq!(
+            dense_dit_bytes(&path).unwrap(),
+            (at_block_dtype.len() * 8 * 2 + at_f32.len() * 8 * 4) as u64
+        );
+
+        let blocks = vec![0_u8; 2 * 34];
+        let bias = vec![0_u8; 2 * 2];
+        let packed = [
+            (
+                "blocks.0.ffn.0.weight",
+                TensorView::new(Dtype::U8, vec![2, 1, 34], &blocks).unwrap(),
+            ),
+            (
+                "blocks.0.ffn.0.bias",
+                TensorView::new(Dtype::BF16, vec![2], &bias).unwrap(),
+            ),
+        ];
+        std::fs::write(&path, serialize(packed, None).unwrap()).unwrap();
+        let widths = candle_gen::quant::stored_ggml::StoredGgmlWidths::uniform(8);
+        assert_eq!(
+            packed_dit_bytes(&path, Quant::Q8, &widths).unwrap(),
+            2 * 34 + 2 * 2
+        );
     }
 
     /// SW-7285: a stored-GGML DiT prices each stored block at its own stored bytes (the resident
