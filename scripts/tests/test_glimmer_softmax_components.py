@@ -1,5 +1,6 @@
 """Metadata, operand arithmetic and refusal only. No model or CUDA calls."""
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from scripts.ci import glimmer_native as native
@@ -48,6 +49,50 @@ class NativeSoftmaxDiagnostic(unittest.TestCase):
         with patch.object(softmax.schedule, 'geometry', return_value=dict(chunks=[256]*8+[1])):
             with self.assertRaisesRegex(ValueError, 'warp comparator'):
                 softmax.inventory()
+
+    def test_w8a16_window_controls_are_bounded_and_keep_the_legal_mask(self):
+        req = softmax.request('a' * 40, 'candle_q8')
+        self.assertEqual(req['policy'], 'glimmer-w8a16-softmax-gpu1-v2')
+        with self.assertRaises(ValueError):
+            quant.exact_request(dict(req, policy='glimmer-w8a16-softmax-gpu1-v1'), 'a' * 40)
+        inventory = softmax.inventory('candle_q8')
+        self.assertEqual(sum(inventory.values()), 50_230_920)
+        self.assertLess(sum(inventory.values()), softmax.QUANT_CAP)
+        self.assertNotIn('receipt.json', softmax.names('candle_q8'))
+        self.assertNotIn('short.logits.physical-stock.f32le', inventory)
+        self.assertNotIn('tool.logits.physical-division.f32le', inventory)
+        for arm in softmax.ARMS + softmax.PHYSICAL:
+            self.assertEqual(inventory[f'window.tap49.{arm}.f32le'], 7*6656*4)
+        shapes = {s:(q,k,m) for s,q,k,m in softmax.sample_shapes('candle_q8')}
+        self.assertEqual(shapes['window.9.0'], (1, 2303, 255))
+        self.assertEqual(shapes['window.13.0'], (1, 2048, 0))
+        self.assertEqual(shapes['window.13.3'], (1, 2365, 0))
+        self.assertEqual(shapes['window.13.physical'], (1, 2303, 255))
+        values = [0.] * 255 + [1.] + [0.] * 2047
+        self.assertEqual(softmax.operands(values+[1.], values, values, max_width=2367), (0, 0))
+
+    def test_current_first_failure_required_even_if_historical_identity_differs(self):
+        with patch.object(softmax.raw, 'verify_native_rows') as verify:
+            verify.side_effect = [None]*11 + [ValueError(softmax.MISS)]
+            softmax.verify_baseline(Path(), None, None)
+            self.assertEqual(verify.call_count, 12)
+            self.assertEqual(verify.call_args.args[0].name, 'window.tap49.division.f32le')
+            verify.side_effect = [None] * 10 + [ValueError(softmax.MISS)]
+            with self.assertRaisesRegex(ValueError, 'different first failure'):
+                softmax.verify_baseline(Path(), None, None)
+            verify.side_effect = [None] * 11 + [ValueError(softmax.MISS.replace('row 4', 'row 0'))]
+            with self.assertRaisesRegex(ValueError, 'different first failure'):
+                softmax.verify_baseline(Path(), None, None)
+            verify.side_effect = None
+            with self.assertRaisesRegex(ValueError, 'missing original'):
+                softmax.verify_baseline(Path(), None, None)
+        files = {f'rows/{k}': 'a'*64 for k in softmax.inventory('candle_q8')}
+        first = softmax.workspace_identity(files)
+        self.assertFalse(first['historical_exact'])
+        files['rows/window.tap49.stock.f32le'] = 'b'*64
+        self.assertEqual(first, softmax.workspace_identity(files))
+        files['rows/window.tap49.physical-stock.f32le'] = 'b'*64
+        self.assertNotEqual(first, softmax.workspace_identity(files))
 
     def test_replay_same_fp32_sum_distinguishes_division_and_refuses_wrong_data(self):
         nums = [1., .5, .25] + [0.]*29

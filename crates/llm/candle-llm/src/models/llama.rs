@@ -6987,6 +6987,13 @@ impl LlamaAttention {
             let keys = k.dim(2)?;
             let count = window.max(1) as usize;
             if q.dim(2)? == 1 && !crate::primitives::in_prefill() && keys > count {
+                #[cfg(all(test, feature = "model-inference-proof"))]
+                if glimmer_components::physical_mask() {
+                    assert_eq!(mode, GlimmerMode::CandleQ8W8A16);
+                    return crate::primitives::attention::sdpa_gqa_f32(
+                        q, k, v, self.scale, mask, mode,
+                    );
+                }
                 let start = keys - count;
                 let k = k.narrow(2, start, count)?;
                 let v = v.narrow(2, start, count)?;
