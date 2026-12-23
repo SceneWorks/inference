@@ -42,19 +42,59 @@ EXAMPLE_CLI = ['run', '--release', '--locked', '-p', 'devworks-engine', '--featu
                '--example', 'glimmer_bridge', '--']
 CLI = [*EXAMPLE_CLI, 'capture']
 VERIFY_CLI = [*EXAMPLE_CLI, 'verify']
+MEMORY_CLI = [*EXAMPLE_CLI, 'memory']
+MEMORY_SCHEMA = 'devworks.glimmer_bridge_memory.v1'
 VERIFIED_SCHEMA = 'devworks.glimmer_bridge_verify.v1'
 IDENTITY_DIGESTS = ('job_digest', 'bundle_digest', 'dataset_manifest_digest', 'permission_digest', 'witness_digest')
 GIB = 1024**3
 GPU0 = next(uuid for uuid, index in REGISTERED_CUDA_CARDS.items() if index == 0)
-# Limit the whole owned process tree, including the native build. The BF16 weights are 60GB,
-# before the allocator, one loaded shard and host/driver overhead. Use the same CUDA card
-# and memory ceiling as the Glimmer BF16 reference. No concurrent GPU1 admission for this lane.
+# The cap still covers the whole learned capture process tree. Resident CUDA keeps
+# the same physical card and BF16 reference ceiling. Staged MLX prices admission
+# from the pinned header and request bounds below after its separate metadata build.
 BASE_POLICY = dict(schemaVersion=1, deadlineSeconds=10800, pollMillis=500, termGraceMillis=5000,
                    hostFreeReserveBytes=8*GIB, childFootprintCapBytes=96*GIB,
                    stdoutCapBytes=2**20, stderrCapBytes=8*2**20, eventCapBytes=32*2**20)
 POLICIES = {'glimmer-bridge-mlx': dict(BASE_POLICY, backend='darwin-mlx'),
             'glimmer-bridge-cuda': dict(BASE_POLICY, backend='windows-cuda', cudaDeviceUuid=GPU0,
                                       gpuFreeReserveBytes=6*GIB, childGpuCapBytes=80*GIB)}
+
+
+# The capture uses the exact official Glimmer BF16 inventory with one streamed
+# decoder layer, a staged vision encoder and the bounded request policy below.
+# The textual trunk is embedding + LM head + final norm, beside one decoder layer.
+MLX_STAGED_TEXT_WEIGHT_FLOOR = 5_379_339_264 + 967_888_896
+# Native provider header-only/geometry tests price 8,192 prompt *plus* 2,048
+# decode positions using its larger normal 2,048-token prefill tile, even
+# though capture enforces at most 8,192 total and sequential uses 512-token
+# pieces. The request bound charges the staged tower and one bounded media
+# pair separately; the header estimate already covers the active decoder layer.
+MLX_REQUEST_TERMS = dict(text_request_bytes=2_900_098_944, staged_vision_weight_bytes=3_870_200_832,
+                         vision_workspace_bytes=723_699_712, scoring_callback_allowance_bytes=51_724_288,
+                         host_media_pair_allowance_bytes=2**20)
+MLX_BRIDGE_PROCESS_ALLOWANCE = 4*GIB
+MLX_ESTIMATE_SOURCE = 'official Glimmer BF16 staged header bound plus native bounded request and prefix/shard/process allowances'
+
+
+def mlx_memory_plan(manifest):
+    model, = [entry for entry in manifest['builds'] if entry['build'] == 'bf16']
+    largest_shard = max(item['size'] for item in model['files'] if item['path'].endswith('.safetensors'))
+    # A cold Rust build runs only in this metadata stage. It has its own guard;
+    # the learned capture retains the original 96 GiB ceiling and live reserve.
+    metadata = dict(metadata_policy_payload(POLICIES['glimmer-bridge-mlx']), deadlineSeconds=7200,
+                    childFootprintCapBytes=32*GIB)
+    return dict(cli=MEMORY_CLI, metadata_policy=metadata, staged_text_weight_floor=MLX_STAGED_TEXT_WEIGHT_FLOOR,
+                request_workspace_terms=MLX_REQUEST_TERMS, request_workspace_bytes=sum(MLX_REQUEST_TERMS.values()),
+                priced_geometry={'prompt_tokens': 8192, 'new_tokens': 2048, 'prefill_tile_tokens': 2048,
+                                 'media_width': 112, 'media_height': 112, 'media_frames': 2},
+                largest_pinned_shard_bytes=largest_shard, source_mapping_allowance_bytes=2*largest_shard,
+                process_allowance_bytes=MLX_BRIDGE_PROCESS_ALLOWANCE, estimate_source=MLX_ESTIMATE_SOURCE)
+
+
+def capture_load_policy(profile):
+    residency = 'sequential' if profile == 'glimmer-bridge-mlx' else 'resident'
+    return dict(layer_residency=residency, offload_policy=residency, prefix_cache_bytes=GIB,
+                max_context_tokens=8192, max_new_tokens=2048, training_max_seq_len=4096)
+
 
 
 def sha(value):
@@ -179,6 +219,8 @@ def plan(profile, request, expected, devworks, root=ROOT):
                 devworks=dev_source, runtime_sha=request['runtime_sha'], request=request,
                 consumer_files=files, model=model, model_manifest_sha256=digest(root / MANIFEST),
                 candidate_job_sha256=digest(root / CANDIDATE_JOB), cli=CLI, policy=POLICIES[profile],
+                load_policy=capture_load_policy(profile),
+                mlx_memory=mlx_memory_plan(manifest) if profile == 'glimmer-bridge-mlx' else None,
                 verify_cli=VERIFY_CLI, verify_policy=verification_policy(POLICIES[profile]),
                 toolchain=TOOLCHAIN, target_backend=ROUTES[profile][3])
 
@@ -268,6 +310,31 @@ def validate_device_receipt(device, route):
         raise ValueError('bridge lacks six in-draw observations of its actual native device')
 
 
+def validate_load_observation(receipt, witnesses, document):
+    cuda = document['route'] == 'glimmer-bridge-cuda'
+    expected = document['load_policy']
+    settled = receipt['settled_prefix_cache_bytes']
+    streamed = receipt['stream_observation']
+    if (receipt['load_policy'] != expected or witnesses['load_policy'] != expected
+            or witnesses['settled_prefix_cache_bytes'] != settled
+            or witnesses['stream_observation'] != streamed
+            or type(settled) is not int or not 0 <= settled <= expected['prefix_cache_bytes']):
+        raise ValueError('capture residency, request geometry or prefix budget differs from its planned mode')
+    if cuda:
+        if streamed is not None:
+            raise ValueError('resident CUDA bridge must not invent streaming observations')
+        return
+    if (not isinstance(streamed, dict) or set(streamed) != {
+            'passes', 'layers_materialized', 'layers_per_pass', 'view_drains', 'vision_encoder_loaded'}
+            or any(type(streamed[key]) is not int or streamed[key] <= 0 for key in (
+                'passes', 'layers_materialized', 'layers_per_pass', 'view_drains'))
+            or streamed['layers_per_pass'] != 52
+            or streamed['layers_materialized'] != streamed['passes'] * streamed['layers_per_pass']
+            or streamed['view_drains'] != streamed['layers_materialized']
+            or streamed['vision_encoder_loaded'] is not False):
+        raise ValueError('MLX bridge lacks actual sequential layer materialization/drains and staged vision readback')
+
+
 def validate_job_and_scope(job, receipt, rollout, witnesses, document, run_id, scope_digest, witness_digest):
     frozen = json.loads((ROOT / CANDIDATE_JOB).read_bytes())
     producer = 'sha256:' + document['consumer_files']['crates/devworks-engine/examples/glimmer_bridge/capture.rs']
@@ -313,6 +380,7 @@ def validate_capture(output, document, run_id):
     model = document['model']
     policy = receipt['policy']
     validate_device_receipt(receipt['device'], document['route'])
+    validate_load_observation(receipt, witnesses, document)
     if witnesses['device'] != receipt['device']:
         raise ValueError('native device witness differs from the persisted capture receipt')
     if ((receipt['schema_version'], receipt['mode'], receipt['backend'], receipt['runtime_commit'], receipt['run_id']) !=
@@ -345,6 +413,10 @@ def validate_capture(output, document, run_id):
             raise ValueError('bridge episode policy or turn count differs')
         turn = episode['turns'][0]
         total += validate_trace(sampler, policy)
+        if (len(sampler['prompt_token_ids']) + document['load_policy']['max_new_tokens']
+                > document['load_policy']['training_max_seq_len']
+                or len(sampler['sampled_token_ids']) > document['load_policy']['max_new_tokens']):
+            raise ValueError('scored draw exceeds its planned training context or continuation budget')
         fields = ('prompt_token_ids', 'sampled_token_ids', 'processed_logprobs', 'sampling_support', 'action_mask', 'finish_reason')
         support = sampler['sampling_support']
         if (support['support_kind'] != 'top_k_top_p_filtered' or support['temperature'] != 1.0
@@ -391,6 +463,9 @@ def validate_capture(output, document, run_id):
     for entry in witnesses['continuations']:
         trace = entry['trace']
         validate_trace(trace, policy)
+        if (len(trace['prompt_token_ids']) + document['load_policy']['max_new_tokens'] > document['load_policy']['max_context_tokens']
+                or len(trace['sampled_token_ids']) > document['load_policy']['max_new_tokens']):
+            raise ValueError('continuation exceeds its planned serving context or token budget')
         if (trace['trace_context']['attempt_id'] != f"{run_id}-{entry['kind'].replace('_', '-')}"
                 or trace['finish_reason'] != 'stop'):
             raise ValueError('missing continuation trace for this capture run')
@@ -439,11 +514,56 @@ def verify_persisted_capture(output, files, document, run_id, cargo, devworks, e
                 policy_sha256=metadata.sha256, supervision=process)
 
 
-def validate_capture_supervision(process, claim, backend, policy):
+def mlx_allocation_estimate(header, document):
+    plan = document['mlx_memory']
+    if (document['route'] != 'glimmer-bridge-mlx' or not isinstance(header, dict)
+            or set(header) != {'schema_version', 'runtime_commit', 'backend', 'required_bytes',
+                               'working_room_bytes', 'load_policy'}
+            or header['schema_version'] != MEMORY_SCHEMA or header['runtime_commit'] != document['runtime_sha']
+            or header['backend'] != 'mlx-llama' or header['load_policy'] != document['load_policy']
+            or type(header['required_bytes']) is not int or header['required_bytes'] < plan['staged_text_weight_floor']
+            or type(header['working_room_bytes']) is not int or header['working_room_bytes'] < 0
+            or plan['request_workspace_bytes'] <= 0):
+        raise ValueError('native MLX metadata estimate does not bind the staged BF16 load and request policy')
+    # Sum conservative load / request charges, retaining prefix, two pinned
+    # source-shard mappings for a straddling layer and non-model process room.
+    # These are source-derived allowances, never a measured peak.
+    floor = (header['required_bytes'] + header['working_room_bytes'] + plan['request_workspace_bytes']
+             + document['load_policy']['prefix_cache_bytes'] + plan['source_mapping_allowance_bytes']
+             + plan['process_allowance_bytes'])
+    if not 0 < floor <= document['policy']['childFootprintCapBytes']:
+        raise ValueError('staged Glimmer estimate exceeds its unchanged external footprint ceiling')
+    return dict(header=header, recipe=plan, host_estimate_bytes=floor, estimate_source=plan['estimate_source'])
+
+
+def probe_mlx_memory(document, cargo, devworks, snapshot, env, diagnostic):
+    policy_path = diagnostic / 'memory-policy.json'
+    write(policy_path, document['mlx_memory']['metadata_policy'])
+    metadata = load_policy(policy_path)
+    command = [cargo, *MEMORY_CLI, str(snapshot)]
+    stdout = diagnostic / 'memory.stdout.log'
+    result = run_guarded(command, cwd=devworks, env=env, policy=metadata,
+                         stdout_path=stdout, stderr_path=diagnostic / 'memory.stderr.log',
+                         event_path=diagnostic / 'memory.events.jsonl', require_gpu_sample=False)
+    if result.returncode != 0:
+        raise ValueError('native header-only MLX bridge memory query failed')
+    process = asdict(result)
+    validate_admission(process['admission'], policy_sha256=metadata.sha256)
+    allocation = mlx_allocation_estimate(load_artifact(stdout), document)
+    write(diagnostic / 'memory-estimate.json', dict(command=command, estimate=allocation,
+                                                   metadata_process=process, policy_sha256=metadata.sha256))
+    return allocation
+
+
+def validate_capture_supervision(process, claim, backend, policy, allocation=None):
     validate_admission(process['admission'], policy_sha256=policy.sha256)
     if process['returncode'] != 0 or claim['post_execution_verified'] is not True:
         raise ValueError('capture lacks completed physical-device supervision')
     if backend != 'candle-cuda':
+        if (allocation is None or process['admission']['staticFloorHostBytes'] != allocation['host_estimate_bytes']
+                or process['admission']['hostEstimateBytes'] != allocation['host_estimate_bytes']
+                or process['admission']['hostEstimateSource'] != allocation['estimate_source']):
+            raise ValueError('MLX capture does not bind the staged source-derived host admission estimate')
         return
     if (claim['device_uuid'] != GPU0 or claim['physical_index'] != 0
             or process['admission']['cudaDeviceUuid'] != GPU0
@@ -465,7 +585,7 @@ def supervision_summary(process, policy_sha256):
 
 
 def published_verification(document, run_id, run, attempt, host, machine, runner, retained,
-                           files, receipt, process, claim, policy, verification):
+                           files, receipt, process, claim, policy, verification, allocation=None):
     """Construct an allow-listed receipt for the public Actions evidence boundary.
 
     The exact native grant is local_native_training with external use forbidden.
@@ -475,9 +595,11 @@ def published_verification(document, run_id, run, attempt, host, machine, runner
                 route=document['route'], source=document['source'], devworks=document['devworks'],
                 runtime_sha=document['runtime_sha'], model=document['model'], run_id=run, run_attempt=attempt,
                 capture_id=run_id, runner=runner, host=host, machine=machine, toolchain=document['toolchain'],
-                retained_local_capture=str(retained), capture_files=files,
+                retained_local_capture=str(retained), capture_files=files, admission_estimate=allocation,
                 receipt=dict(schema_version=receipt['schema_version'], backend=receipt['backend'],
-                             device=receipt['device'], policy=receipt['policy'],
+                             device=receipt['device'], policy=receipt['policy'], load_policy=receipt['load_policy'],
+                             settled_prefix_cache_bytes=receipt['settled_prefix_cache_bytes'],
+                             stream_observation=receipt['stream_observation'],
                              trainable_tokens=receipt['trainable_tokens'], attempts=len(receipt['attempts']),
                              targets=len(receipt['targets']), continuation_observations=4,
                              flat_reward=receipt['flat_reward'], **{field: receipt[field] for field in IDENTITY_DIGESTS}),
@@ -546,6 +668,10 @@ def execute(document, devworks):
         snapshot = stage(model)
         write(diagnostic / 'model.json', {'snapshot': str(snapshot), **model})
         cargo = toolchain['binaries']['cargo']
+        allocation = None
+        if backend == 'mlx':
+            phase = 'native-header-memory-estimate'
+            allocation = probe_mlx_memory(document, cargo, devworks, snapshot, env, diagnostic)
         command = [cargo, *CLI, str(snapshot), str(output), run_id]
         phase = 'native-capture'
         deadline = time.monotonic() + policy.deadline_seconds
@@ -553,6 +679,9 @@ def execute(document, devworks):
                    'constraints': {'required_cuda_device_uuid': GPU0, 'required_cuda_physical_index': 0}} if backend == 'candle-cuda' else {}
         with execution_claim(backend, policy, diagnostic, env, **options) as claim:
             kwargs = {'retain_owned_completion': True, 'claim_deadline_monotonic': claim['claim_deadline_monotonic']} if backend == 'candle-cuda' else {}
+            if allocation is not None:
+                kwargs.update(static_floor_host_bytes=allocation['host_estimate_bytes'],
+                              host_estimate_source=allocation['estimate_source'])
             if 'SCENEWORKS_METAL_EXECUTION_LOCK_FD' in env:
                 kwargs['pass_fds'] = (int(env['SCENEWORKS_METAL_EXECUTION_LOCK_FD']),)
             try:
@@ -570,7 +699,7 @@ def execute(document, devworks):
                 raise ValueError(f'DevWorks bridge capture exited {result.returncode}')
         process = asdict(result)
         write(diagnostic / 'capture-supervision.json', {'command': command, 'process': process, 'device_claim': claim})
-        validate_capture_supervision(process, claim, backend, policy)
+        validate_capture_supervision(process, claim, backend, policy, allocation)
         phase = 'persisted-verification'
         files = validate_capture(output, document, run_id)
         verification = verify_persisted_capture(output, files, document, run_id, cargo, devworks, env, diagnostic)
@@ -580,7 +709,7 @@ def execute(document, devworks):
             raise ValueError('verified capture changed before local retention')
         output.rename(retained)
         summary = published_verification(document, run_id, run, attempt, host, machine, os.environ.get('RUNNER_NAME'),
-                                         retained, files, receipt, process, claim, policy, verification)
+                                         retained, files, receipt, process, claim, policy, verification, allocation)
         write(campaign / 'verification.json', summary)
         # Publish only the allow-listed verdict, hashes, counts and device facts.
         phase = 'sanitized-publication'
