@@ -84,6 +84,64 @@
       ]
     }
   },
-  "qualifications": [],
+  "qualifications": [
+    {
+      "backend": "candle-cuda",
+      "build": "bf16",
+      "mode": "native-bf16kv",
+      "draft": null,
+      "adapter_digest": null,
+      "capabilities": [
+        "image",
+        "video",
+        "atem",
+        "continuation",
+        "always_on_reasoning"
+      ],
+      "proofs": {
+        "native": {
+          "artifact_id": 17673481059,
+          "artifact_sha256": "7d652c4a62192b830db80418b21a96b545f207e94fef8e26beebc1c8c1c47278",
+          "receipt_sha256": "afd337900e8c314d2c6bf52d5d23ea9099eb0c0c1e8bd2f147a426a09bab8793",
+          "run_attempt": 1,
+          "run_id": 51352793483,
+          "source_sha": "2eef41c010cd588091bb091b8dc8911660a0ee92"
+        }
+      }
+    },
+    {
+      "backend": "candle-cuda",
+      "build": "bf16",
+      "mode": "native-bf16kv",
+      "draft": null,
+      "adapter_digest": "sha256:502883fbd922181f4c334a5e6fbb4c9993eea576f7ef16d3768ba0a36479ff57",
+      "capabilities": [
+        "image",
+        "video",
+        "atem",
+        "continuation",
+        "always_on_reasoning",
+        "adapter"
+      ],
+      "proofs": {
+        "native": {
+          "artifact_id": 17673481059,
+          "artifact_sha256": "7d652c4a62192b830db80418b21a96b545f207e94fef8e26beebc1c8c1c47278",
+          "receipt_sha256": "afd337900e8c314d2c6bf52d5d23ea9099eb0c0c1e8bd2f147a426a09bab8793",
+          "run_attempt": 1,
+          "run_id": 51352793483,
+          "source_sha": "2eef41c010cd588091bb091b8dc8911660a0ee92"
+        },
+        "adapter": {
+          "artifact_id": 17672789298,
+          "artifact_sha256": "add188846b359e3d6146c561c554ee9e4bab0ae0077125964b53a1ddb5c74276",
+          "receipt_sha256": "22e57fb6268a2728f79753f702a87d5ec36385e7920229133f4b8e887bfe8b51",
+          "run_attempt": 1,
+          "run_id": 51352793782,
+          "source_sha": "2eef41c010cd588091bb091b8dc8911660a0ee92"
+        }
+      }
+    }
+  ],
   "training_qualifications": []
 }
