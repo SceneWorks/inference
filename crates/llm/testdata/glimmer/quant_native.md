@@ -162,6 +162,51 @@ to 12 MiB and removes them even on failure. Only a plan and a diagnostic
 report up to 256 KiB for the comparison are published on success. The report
 always records `accepted=false`.
 
+### MLX W4A8 image arithmetic diagnostic
+
+The manual `glimmer-w4a8-vision-mlx-v1` policy uses the same resident
+W4A8/BF16KV guard, private INT4 snapshot and authenticated failed run as
+the image projection diagnostic. It runs the full tower three times on
+the same eight patches. Each pass starts a fresh text cache. No pass
+reads teacher features as inputs.
+
+1. The ordinary pass must reproduce all seven image matrix hashes from
+   run 51363566357, including the layer 25 maximum error of 11.
+2. The device pass changes only the two 48-dimensional rotary axes.
+   For each even index it multiplies by the rounded FP32 reciprocal of
+   48 and uses the Glimmer Metal FP32 positive power and reciprocal.
+3. The Welford pass changes only the 102 vision LayerNorm calls. It
+   follows [PyTorch v2.11 vectorized LayerNorm](https://github.com/pytorch/pytorch/blob/v2.11.0/aten/src/ATen/native/cuda/layer_norm_kernel.cu#L132-L289)
+   and its [thread count](https://github.com/pytorch/pytorch/blob/v2.11.0/aten/src/ATen/native/cuda/thread_constants.h#L14-L19).
+   Each row has 1,536 contiguous values. Each of 128 lanes reads three
+   vectors of four in order with a 512-element stride. FP32 Welford
+   updates use fused multiply-add, then descending shuffles within
+   each warp. Warps merge at offsets 2 then 1. Each join has two equal
+   populations. The kernel divides by 1,536, adds the original epsilon,
+   computes reciprocal square root, applies the original FP32 affine
+   equation and rounds to BF16 once. Device arithmetic may still differ.
+
+The controller compares 516 stage records per pass and all 38 frozen
+image rows. It checks identical patch inputs, first-layer Q/K/V before
+the rotary change, and identical rotary tables during the norm change.
+It binds the last features to the observed projection. Only the diagnostic
+report (comparison capped at 512 KiB) and plan leave the runner. The
+controller records `accepted=false` and removes the private rows only
+after it verifies completion and release.
+
+The estimated per-request `vision_workspace` ceiling here is 714,365,184
+bytes. This covers eight patches, the 1,536-wide residual stream, the
+8,960-wide MLP, tiled attention with 16 heads of width 96 and the normal
+MLX command buffer and decoder feature allowances. The probe reads back
+one stage at a time. Two FP32 conversion buffers and one host copy use
+at most 159,744 bytes for 13,312 elements. Each Welford launch writes a
+24,576-byte BF16 result in place of a normal LayerNorm result and uses
+12 reciprocal constants, one epsilon and 32 bytes of threadgroup statistics
+per row. Private disk usage including runtime metadata is bounded at
+92,607,784 bytes under the 96 MiB limit. The 56 GiB child cap and 8 GiB
+host reserve remain unchanged. These are estimates and limits. Device
+acceptance still requires a separate ordinary full proof.
+
 ### MLX Glimmer text rotary frequencies
 
 The guarded W4A8 tool diagnostic on source `3714524b6634c081b9bc4e8733bf07886282a118`

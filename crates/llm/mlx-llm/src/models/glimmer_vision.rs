@@ -13,10 +13,29 @@ use mlx_rs::{
     Array, Dtype,
 };
 
+#[cfg(all(test, feature = "model-inference-proof"))]
+pub(crate) mod probe;
+
+pub(super) fn norm(x: &Array, w: &Array, b: &Array, eps: f32) -> Result<Array> {
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    if probe::welford() {
+        return crate::primitives::decode_kernels::vision_welford::apply(x, w, b, eps);
+    }
+    layer_norm_fp32(x, w, b, eps)
+}
+
+// Keep each temporary local to its original expression in every build.
+#[inline]
+fn observed(_name: &str, value: Array) -> Array {
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    probe::record(_name, &value);
+    value
+}
+
 struct Norm(Array, Array);
 impl Norm {
     fn forward(&self, x: &Array) -> Result<Array> {
-        layer_norm_fp32(x, &self.0, &self.1, g::VISION_NORM_EPS as f32)
+        norm(x, &self.0, &self.1, g::VISION_NORM_EPS as f32)
     }
 }
 
@@ -105,10 +124,18 @@ impl Tower {
         let n = patches.rows as i32;
         let input = Array::from_slice(&patches.values, &[n, g::PATCH_FEATURES as i32])
             .as_dtype(self.table.dtype())?;
-        let hidden = self.pre.forward(&add(
-            self.patch.forward(&input)?,
-            self.position_embedding(grid)?,
-        )?)?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        probe::record("input", &input);
+        let hidden = observed(
+            "pre",
+            self.pre.forward(&observed(
+                "sum",
+                add(
+                    observed("patch", self.patch.forward(&input)?),
+                    observed("position", self.position_embedding(grid)?),
+                )?,
+            ))?,
+        );
         let mut order = Vec::with_capacity(n as usize);
         let mut boundaries = vec![0];
         for indices in grid.windows() {
@@ -122,6 +149,11 @@ impl Tower {
         let mut x = hidden.take_axis(Array::from_slice(&order, &[n]), 0)?;
         let dim = self.table.shape()[1] / self.heads;
         let (cos, sin) = rope(grid, &order, dim)?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        {
+            probe::record("cos", &cos);
+            probe::record("sin", &sin);
+        }
         let exec = MlxExecPolicy::new();
         let global = [0, n];
         for (attn, block) in &self.layers {
@@ -142,15 +174,30 @@ impl Tower {
                 Some(super::qwen35::qwen4::SMALL_ATTN_SCORES),
             )?;
             exec.materialize(&x)?;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            probe::record("block", &x);
         }
         let x = self
             .post
             .forward(&x.take_axis(Array::from_slice(&inverse, &[n]), 0)?)?;
         let merged = merge(&x, grid)?;
-        let x = gelu_fp32(&self.fc1.forward(&merged)?)?;
-        let x = gelu_fp32(&self.fc2.forward(&x)?)?;
-        let features = rms_norm_unscaled(&self.project.forward(&x)?, g::RMS_NORM_EPS as f32)?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        {
+            probe::record("post", &x);
+            probe::record("merge", &merged);
+        }
+        let x = observed(
+            "gelu1",
+            gelu_fp32(&observed("fc1", self.fc1.forward(&merged)?))?,
+        );
+        let x = observed("gelu2", gelu_fp32(&observed("fc2", self.fc2.forward(&x)?))?);
+        let features = rms_norm_unscaled(
+            &observed("project", self.project.forward(&x)?),
+            g::RMS_NORM_EPS as f32,
+        )?;
         exec.materialize(&features)?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        probe::record("features", &features);
         Ok((patches.values, features))
     }
 }
@@ -158,6 +205,8 @@ impl Tower {
 /// One-based column then row angles. HF stores NeoX half-split Q/K.
 fn rope(grid: Grid, order: &[i32], dim: i32) -> Result<(Array, Array)> {
     let axis = crate::primitives::Rope::standard(dim / 2, g::VISION_ROPE_THETA as f32);
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    let axis = probe::axis(axis)?;
     let mut angles = Vec::with_capacity(order.len() * dim as usize);
     for &i in order {
         let start = angles.len();

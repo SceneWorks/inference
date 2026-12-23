@@ -35,9 +35,7 @@ use crate::error::{Error, Result};
 use crate::primitives::attention::BidirectionalPrecision;
 #[cfg(test)]
 use crate::primitives::attention::{sdpa, AttnMask};
-use crate::primitives::nn::{
-    gelu, gelu_fp32, gelu_tanh, layer_norm, layer_norm_fp32, linear, linear_addmm,
-};
+use crate::primitives::nn::{gelu, gelu_fp32, gelu_tanh, layer_norm, linear, linear_addmm};
 use crate::primitives::rope::apply_rope;
 use crate::primitives::Weights;
 
@@ -292,7 +290,7 @@ impl VisionBlock {
     ) -> Result<Array> {
         let norm = |x: &Array, w: &Array, b: &Array| {
             if self.glimmer {
-                layer_norm_fp32(x, w, b, norm_eps)
+                super::glimmer_vision::norm(x, w, b, norm_eps)
             } else {
                 layer_norm(x, Some(w), Some(b), norm_eps)
             }
@@ -311,6 +309,11 @@ impl VisionBlock {
             )?,
         )?;
         let y = norm(&x, &self.n2_w, &self.n2_b)?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        if self.glimmer {
+            super::glimmer_vision::probe::record("residual", &x);
+            super::glimmer_vision::probe::record("norm2", &y);
+        }
         Ok(add(&x, &self.mlp(&y)?)?)
     }
 
@@ -352,6 +355,14 @@ impl VisionBlock {
             ],
             None => split(&qkv.reshape(&[n, 3, num_heads, head_dim])?, 3, 1)?,
         };
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        if self.glimmer {
+            use super::glimmer_vision::probe::record;
+            record("norm1", x);
+            record("q", &parts[0]);
+            record("k", &parts[1]);
+            record("v", &parts[2]);
+        }
         // RoPE expects [batch, seq, heads, head_dim]; cos/sin [1, n, head_dim] broadcast over heads.
         let q = apply_rope(
             &parts[0].reshape(&[1, n, num_heads, head_dim])?,
@@ -371,6 +382,11 @@ impl VisionBlock {
         } else {
             (q, k)
         };
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        if self.glimmer {
+            super::glimmer_vision::probe::record("q_rope", &q);
+            super::glimmer_vision::probe::record("k_rope", &k);
+        }
         let v = parts[2].reshape(&[1, n, num_heads, head_dim])?;
         // → [1, heads, n, head_dim] for SDPA.
         let q = q.transpose_axes(&[0, 2, 1, 3])?;
@@ -386,6 +402,10 @@ impl VisionBlock {
         };
         let out = vision_sdpa(&q, &k, &v, scale, cu_seqlens, attention_scores, precision)?;
         let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[n, hidden])?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        if self.glimmer {
+            super::glimmer_vision::probe::record("attention", &out);
+        }
         self.project(&self.proj, &out)
     }
 

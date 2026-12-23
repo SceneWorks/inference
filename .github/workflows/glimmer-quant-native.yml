@@ -47,7 +47,7 @@ jobs:
         id: plan
         shell: bash
         env:
-          GH_TOKEN: ${{ fromJSON(inputs.request).policy == 'glimmer-w4a8-image-mlx-v1' && github.token || '' }}
+          GH_TOKEN: ${{ (fromJSON(inputs.request).policy == 'glimmer-w4a8-image-mlx-v1' || fromJSON(inputs.request).policy == 'glimmer-w4a8-vision-mlx-v1') && github.token || '' }}
           MODEL_PROOF_REQUEST: ${{ inputs.request }}
         run: |
           uv python install 3.12.10 --managed-python --no-bin --no-config

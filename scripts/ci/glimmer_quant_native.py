@@ -25,7 +25,7 @@ from scripts.ci import glimmer_nvfp4_components as nvfp4_components
 from scripts.ci import glimmer_w8a16_components as w8a16_components, glimmer_softmax_components as softmax
 from scripts.ci import glimmer_mlx_components as mlx_components
 from scripts.ci import glimmer_mlx_q8_components as mlx_q8_components
-from scripts.ci import glimmer_mlx_projection as mlx_projection
+from scripts.ci import glimmer_mlx_projection as mlx_projection, glimmer_mlx_vision_components as mlx_vision
 from scripts.ci import glimmer_mlx_rms_components as mlx_rms_components
 from scripts.ci import glimmer_mlx_rope_components as mlx_rope_components
 from scripts.ci import glimmer_quant_reference as oracle, glimmer_quant_reference_artifact as artifact
@@ -123,6 +123,8 @@ def component_controller(request):
         return mlx_q8_components
     if request['policy'] == softmax.QUANT:
         return softmax
+    if request['policy'] == mlx_vision.POLICY:
+        return mlx_vision
     if request['policy'] == mlx_projection.POLICY:
         return mlx_projection
     if request['policy'] == mlx_rms_components.POLICY:
@@ -144,9 +146,9 @@ def exact_request(request, source):
     policies = POLICIES | components.POLICIES | nvfp4_components.POLICIES | w8a16_components.POLICIES | {
         softmax.QUANT: POLICIES['glimmer-quant-native-gpu1-v1'],
         mlx_components.POLICY: MLX_PACKED_POLICY, mlx_rope_components.POLICY: MLX_PACKED_POLICY,
-        mlx_projection.POLICY: MLX_PACKED_POLICY,
+        mlx_projection.POLICY: MLX_PACKED_POLICY, mlx_vision.POLICY: MLX_PACKED_POLICY,
         mlx_rms_components.POLICY: MLX_PACKED_POLICY, mlx_q8_components.POLICY: MLX_Q8_POLICY}
-    projection = isinstance(request, dict) and request.get('policy') == mlx_projection.POLICY
+    projection = isinstance(request, dict) and request.get('policy') in (mlx_projection.POLICY, mlx_vision.POLICY)
     shapes = (FIELDS | {'materialization', 'prior_failure'},) if projection else (FIELDS, FIELDS | {'materialization'})
     if (not isinstance(request, dict) or set(request) not in shapes
             or request['selection'] != SELECTION
@@ -170,7 +172,7 @@ def exact_request(request, source):
     if 'materialization' in request and (
             request['materialization'] != local_int4.POLICY
             or request['policy'] not in ('glimmer-quant-native-mlx-nax-packed-resident-v1', mlx_rope_components.POLICY,
-                                         mlx_rms_components.POLICY, mlx_projection.POLICY)):
+                                         mlx_rms_components.POLICY, mlx_projection.POLICY, mlx_vision.POLICY)):
         raise ValueError('local materialization requires the exact MLX resident INT4 policy')
     for field in ('bf16_reference', 'quant_reference'):
         bf16.validate_request({'selection': bf16.PROOFS['candle-cuda'], 'glimmer_reference': request[field]}, 'candle-cuda')
@@ -248,7 +250,7 @@ def plan_for_source(request, source):
     extra = {}
     if controller is mlx_q8_components:
         extra['q8_control'] = controller.bind(model, reference_files)
-    elif controller is mlx_projection:
+    elif controller in (mlx_projection, mlx_vision):
         extra['projection_control'] = controller.bind(request, model, reference_files)
     return dict(schema=SCHEMA, source=source, request=request, proof=proof, model=model, policy=policy, **extra,
                 staged_model=snapshots.staged_model(request['build']),
@@ -531,7 +533,7 @@ class PrivateRows:
             self.sizes.update({'window.current/' + k: n for k, n in controller.inventory().items()})
             self.sizes.update(controller.workspace.inventory())
             self.sizes.update({f'{case}.handle.json': 1024 for case in controller.workspace.CASES})
-        elif controller in (mlx_projection, mlx_q8_components):
+        elif controller in (mlx_projection, mlx_vision, mlx_q8_components):
             self.sizes.update(controller.inventory())
             if controller is mlx_projection:
                 self.sizes.update({f'{arm}/components.json': 65536 for arm in controller.ARMS})
@@ -608,12 +610,12 @@ def execute(document):
     diagnostic = controller is not None
     child = (work if diagnostic and controller is not softmax else out) / 'rows'
     child.mkdir()
-    private = PrivateRows(child, controller) if controller in (w8a16_components, mlx_q8_components, mlx_projection) else None
+    private = PrivateRows(child, controller) if controller in (w8a16_components, mlx_q8_components, mlx_projection, mlx_vision) else None
     quant_root, bf16_root = work / 'quant-reference', work / 'bf16-reference'
     error_path = root / f'glimmer-quant-native-diagnostic-{run}-{attempt}' / 'unaccepted.json'
     try:
         bref, qref = request['bf16_reference'], request['quant_reference']
-        if controller in (mlx_q8_components, mlx_projection):
+        if controller in (mlx_q8_components, mlx_projection, mlx_vision):
             controller.verify_prior(document)
         bf16.fetch(bref, bf16_root)
         artifact.fetch(qref, quant_root, bf16_root, request['build'], request['mode'], source)
@@ -709,11 +711,11 @@ def execute(document):
                 verify_supervision(document, independent, command)
             comparison = artifact.read_json(work / 'comparison.json')
             if controller in (nvfp4_components, w8a16_components, mlx_components, mlx_rope_components,
-                              mlx_rms_components, mlx_projection, mlx_q8_components):
+                              mlx_rms_components, mlx_projection, mlx_vision, mlx_q8_components):
                 controller.verify_report(document, comparison, plan_sha, quant_root, child)
             else:
                 controller.verify_report(document, comparison, plan_sha, quant_root)
-            if controller is mlx_projection:
+            if controller in (mlx_projection, mlx_vision):
                 controller.verify_prior(document)
             diagnostic_details = {}
             if controller is w8a16_components:
@@ -869,15 +871,15 @@ if __name__ == '__main__':
     require_caller(os.environ, request, args.expected_sha)
     document = plan(request, args.expected_sha)
     if args.plan:
-        if component_controller(request) is mlx_projection:
-            mlx_projection.verify_prior(document)
+        if component_controller(request) in (mlx_projection, mlx_vision):
+            component_controller(request).verify_prior(document)
         print(json.dumps(document, allow_nan=False))
     elif args.cleanup:
         if request.get('materialization') != local_int4.POLICY:
             raise ValueError('no private INT4 snapshot requested')
         run, attempt = execution_owner(document)
         work = Path(os.environ['RUNNER_TEMP']) / f'glimmer-quant-native-work-{run}-{attempt}'
-        if component_controller(request) is mlx_projection and os.path.lexists(work / 'rows'):
+        if component_controller(request) in (mlx_projection, mlx_vision) and os.path.lexists(work / 'rows'):
             raise ValueError('retain local source while private diagnostic scratch is unresolved')
         local_int4.cleanup(document['staged_model'], work, run, attempt, args.expected_sha)
     else:
