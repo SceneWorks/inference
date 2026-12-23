@@ -314,6 +314,46 @@ fn glimmer_requires_exact_trusted_data_and_current_policy() {
 }
 
 #[test]
+fn glimmer_serial_grpo_stages_and_replays_the_exact_fresh_draw() {
+    let job: NativeTrainingJobSpec = fixture("grpo_job");
+    let bundle: RolloutInterchangeBundle = fixture("rollout");
+    let options = options();
+    let expected = bundle.episodes[0].policy.clone();
+    let mut control_rng = TrainingRngCursor::new(job.seed);
+    let mut count = 0;
+    let mut stage = stage_glimmer_grpo_update(&job, &options, 3, |policy, rng, ordinal| {
+        count += 1;
+        assert_eq!(ordinal, 1);
+        assert_eq!(policy, &expected);
+        assert_eq!(rng.next_u64(), control_rng.next_u64());
+        Ok(Some(bundle.clone()))
+    })
+    .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(stage.prior_step(), 0);
+    assert_eq!(stage.groups_drawn(), 1);
+    assert_eq!(stage.flat_groups(), 0);
+    assert!(stage.has_eligible_group());
+    let mut replay_rng = TrainingRngCursor::new(job.seed);
+    assert!(stage.next(&expected, &mut replay_rng, 2).is_err());
+    assert!(stage.next(&expected, &mut replay_rng, 1).unwrap().is_some());
+    assert_eq!(replay_rng, control_rng);
+    assert!(stage.is_empty());
+    assert!(stage.next(&expected, &mut replay_rng, 2).unwrap().is_none());
+    assert!(
+        stage_glimmer_grpo_update(&job, &options, 1, |_, _, _| Ok(Some(bundle.clone()))).is_err()
+    );
+    let empty = stage_glimmer_grpo_update(&job, &options, 1, |_, _, _| Ok(None)).unwrap();
+    assert!(!empty.has_eligible_group());
+    assert_eq!(empty.groups_drawn(), 0);
+    options.cancel.cancel();
+    let stopped =
+        stage_glimmer_grpo_update(&job, &options, 1, |_, _, _| panic!("cancelled draw")).unwrap();
+    assert!(stopped.is_cancelled());
+    assert!(stopped.is_empty());
+}
+
+#[test]
 fn glimmer_base_template_and_target_map_are_not_interchangeable_with_qwen() {
     let job: NativeTrainingJobSpec = fixture("grpo_job");
     let mut all = job.lora.clone();
