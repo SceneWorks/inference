@@ -1152,6 +1152,7 @@ pub enum ProjectionKind {
     Fp8Rowwise,
     RowScaledW8A16,
     BnbNf4,
+    GlimmerInt4,
     /// Native fp8_e5m2 projection.
     Fp8E5m2,
     /// Native mxfp8 projection.
@@ -1170,12 +1171,33 @@ pub enum ProjectionKind {
 }
 
 impl ProjectionKind {
+    fn packed_native(id: Option<&str>) -> Option<Self> {
+        Some(match id {
+            Some("fp8-e4m3-rowwise-v1") => Self::Fp8Rowwise,
+            Some("fp8-e4m3-rowwise-w8a16-v1") => Self::RowScaledW8A16,
+            Some("bitsandbytes-nf4-block64-v1") => Self::BnbNf4,
+            Some("fp8-e4m3-scalar-v1") => Self::Fp8E4m3,
+            Some("fp8-e5m2-scalar-v1") => Self::Fp8E5m2,
+            Some("mxfp8-v1") => Self::MxFp8,
+            Some("convrot-int8-native") => Self::ConvRot,
+            Some("glimmer-nvfp4-w4a4-static" | "glimmer-nvfp4-w4a16") => Self::Nvfp4,
+            Some(
+                "glimmer-int4-w4a8"
+                | "glimmer-int4-w4a16"
+                | "glimmer-int4-vision-q4"
+                | "glimmer-int4-vision-q8",
+            ) => Self::GlimmerInt4,
+            _ => return None,
+        })
+    }
+
     /// Stable lower-case label for logs and evidence rows.
     pub fn label(&self) -> &'static str {
         match self {
             Self::Fp8E4m3 => "fp8_e4m3",
             Self::Fp8Rowwise => "fp8_e4m3_rowwise",
             Self::RowScaledW8A16 => "fp8_e4m3_rowwise_w8a16",
+            Self::GlimmerInt4 => "glimmer_int4",
             Self::BnbNf4 => "bitsandbytes_nf4",
             Self::Fp8E5m2 => "fp8_e5m2",
             Self::MxFp8 => "mxfp8",
@@ -1229,6 +1251,7 @@ pub struct ProjectionCensus {
     pub fp8_rowwise: ProjectionTally,
     pub row_scaled_w8a16: ProjectionTally,
     pub bnb_nf4: ProjectionTally,
+    pub glimmer_int4: ProjectionTally,
     /// Native fp8_e5m2 operands.
     pub fp8_e5m2: ProjectionTally,
     /// Native mxfp8 operands.
@@ -1264,6 +1287,7 @@ impl ProjectionCensus {
         self.fp8_rowwise = source.fp8_rowwise;
         self.row_scaled_w8a16 = source.row_scaled_w8a16;
         self.bnb_nf4 = source.bnb_nf4;
+        self.glimmer_int4 = source.glimmer_int4;
         self.fp8_e5m2 = source.fp8_e5m2;
         self.mxfp8 = source.mxfp8;
         self.convrot_int8 = source.convrot_int8;
@@ -1279,6 +1303,7 @@ impl ProjectionCensus {
             ProjectionKind::Fp8Rowwise,
             ProjectionKind::RowScaledW8A16,
             ProjectionKind::BnbNf4,
+            ProjectionKind::GlimmerInt4,
             ProjectionKind::Fp8E5m2,
             ProjectionKind::MxFp8,
             ProjectionKind::ConvRot,
@@ -1310,6 +1335,7 @@ impl ProjectionCensus {
             ProjectionKind::Fp8Rowwise => &mut self.fp8_rowwise,
             ProjectionKind::RowScaledW8A16 => &mut self.row_scaled_w8a16,
             ProjectionKind::BnbNf4 => &mut self.bnb_nf4,
+            ProjectionKind::GlimmerInt4 => &mut self.glimmer_int4,
             ProjectionKind::Fp8E4m3 => &mut self.fp8_e4m3,
             ProjectionKind::Fp8E5m2 => &mut self.fp8_e5m2,
             ProjectionKind::MxFp8 => &mut self.mxfp8,
@@ -1341,6 +1367,7 @@ impl ProjectionCensus {
             ProjectionKind::Fp8Rowwise => &self.fp8_rowwise,
             ProjectionKind::RowScaledW8A16 => &self.row_scaled_w8a16,
             ProjectionKind::BnbNf4 => &self.bnb_nf4,
+            ProjectionKind::GlimmerInt4 => &self.glimmer_int4,
             ProjectionKind::Fp8E4m3 => &self.fp8_e4m3,
             ProjectionKind::Fp8E5m2 => &self.fp8_e5m2,
             ProjectionKind::MxFp8 => &self.mxfp8,
@@ -1364,6 +1391,7 @@ impl ProjectionCensus {
             &self.fp8_rowwise,
             &self.row_scaled_w8a16,
             &self.bnb_nf4,
+            &self.glimmer_int4,
             &self.fp8_e5m2,
             &self.mxfp8,
             &self.convrot_int8,
@@ -1380,6 +1408,7 @@ impl ProjectionCensus {
         self.fp8_rowwise.add(&other.fp8_rowwise);
         self.row_scaled_w8a16.add(&other.row_scaled_w8a16);
         self.bnb_nf4.add(&other.bnb_nf4);
+        self.glimmer_int4.add(&other.glimmer_int4);
         self.fp8_e5m2.add(&other.fp8_e5m2);
         self.mxfp8.add(&other.mxfp8);
         self.convrot_int8.add(&other.convrot_int8);
@@ -1400,6 +1429,7 @@ impl ProjectionCensus {
     pub fn resident_quantization(&self) -> core_llm::ResidentQuantization {
         use core_llm::ResidentQuantization as R;
         if self.fp8_e4m3.count > 0
+            || self.glimmer_int4.count > 0
             || self.fp8_rowwise.count > 0
             || self.fp8_e5m2.count > 0
             || self.mxfp8.count > 0
@@ -1483,19 +1513,10 @@ impl Projection {
 
     fn from_checkpoint(layer: QLinear, dims: (usize, usize)) -> Result<Self> {
         let kind = match layer.native_format_id() {
-            Some("fp8-e4m3-rowwise-v1") => ProjectionKind::Fp8Rowwise,
-            Some("fp8-e4m3-rowwise-w8a16-v1") => ProjectionKind::RowScaledW8A16,
-            Some("bitsandbytes-nf4-block64-v1") => ProjectionKind::BnbNf4,
-            Some("fp8-e4m3-scalar-v1") => ProjectionKind::Fp8E4m3,
-            Some("fp8-e5m2-scalar-v1") => ProjectionKind::Fp8E5m2,
-            Some("mxfp8-v1") => ProjectionKind::MxFp8,
-            Some("convrot-int8-native") => ProjectionKind::ConvRot,
             Some(crate::adapt::PEFT_LORA_FORMAT_ID) => ProjectionKind::Dense,
-            other => {
-                return Err(Error::Unsupported(format!(
-                    "unrecognized native projection codec {other:?}"
-                )))
-            }
+            id => ProjectionKind::packed_native(id).ok_or_else(|| {
+                Error::Unsupported(format!("unrecognized native projection codec {id:?}"))
+            })?,
         };
         Ok(Self::Checkpoint(
             Box::new(CheckpointProjection { layer, dims }),
@@ -2073,16 +2094,8 @@ impl Projection {
                 } else if a.is_convrot_int8() {
                     ProjectionKind::ConvRot
                 } else if let Some(q) = a.base_qlinear() {
-                    match q.native_format_id() {
-                        Some("fp8-e4m3-rowwise-v1") => ProjectionKind::Fp8Rowwise,
-                        Some("fp8-e4m3-rowwise-w8a16-v1") => ProjectionKind::RowScaledW8A16,
-                        Some("bitsandbytes-nf4-block64-v1") => ProjectionKind::BnbNf4,
-                        Some("fp8-e4m3-scalar-v1") => ProjectionKind::Fp8E4m3,
-                        Some("fp8-e5m2-scalar-v1") => ProjectionKind::Fp8E5m2,
-                        Some("mxfp8-v1") => ProjectionKind::MxFp8,
-                        Some("convrot-int8-native") => ProjectionKind::ConvRot,
-                        _ => ProjectionKind::Ggml,
-                    }
+                    ProjectionKind::packed_native(q.native_format_id())
+                        .unwrap_or(ProjectionKind::Ggml)
                 } else if a.is_fp8() {
                     ProjectionKind::Fp8E4m3
                 } else if a.is_int8() {

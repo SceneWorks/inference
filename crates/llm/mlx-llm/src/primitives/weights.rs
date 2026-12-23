@@ -40,6 +40,7 @@ struct PeftBindings {
 pub struct Weights {
     tensors: HashMap<String, Array>,
     native_bindings: Cell<u64>,
+    glimmer_int4: Option<core_llm::glimmer::int4::Plan>,
     source_reads: mlx_layers::source::SourceReads,
     peft: Option<Box<PeftBindings>>,
     /// Keys read through [`Weights::require`] / [`Weights::get`] since the last
@@ -135,6 +136,7 @@ impl Weights {
         Self {
             tensors,
             native_bindings: Cell::new(0),
+            glimmer_int4: None,
             source_reads: Default::default(),
             peft: None,
             accessed: RefCell::new(HashSet::new()),
@@ -151,6 +153,13 @@ impl Weights {
             source_reads,
             ..Self::from_map(tensors)
         }
+    }
+
+    /// Bind only the validated publisher matrices. Use the original,
+    /// uncast publisher tensors. Reads name the individual operands.
+    pub fn with_glimmer_int4(mut self, plan: core_llm::glimmer::int4::Plan) -> Self {
+        self.glimmer_int4 = Some(plan);
+        self
     }
 
     /// Scope PEFT residuals to the models built from this private weight view.
@@ -721,6 +730,10 @@ pub(crate) fn check_cancel(cancel: Option<&CancelFlag>) -> Result<()> {
 }
 
 impl mlx_layers::MlxWeightSource for Weights {
+    fn glimmer_int4_matrix(&self, base: &str) -> Option<core_llm::glimmer::int4::Matrix> {
+        self.glimmer_int4.as_ref()?.matrix(base)
+    }
+
     fn peft_lora(&self, key: &str) -> Option<(&Array, &Array, f32)> {
         let peft = self.peft.as_ref()?;
         let (a, b, scale) = peft.named.get(key)?;

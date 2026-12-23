@@ -1,9 +1,12 @@
 //! Native operations on the publisher's Glimmer INT4 grid.
-use crate::Result;
-use core_llm::glimmer::int4::KV_GROUP;
-use mlx_rs::{ops::stack_axis, Array, Dtype};
+use crate::{MlxWeightSource, Result};
+use core_llm::glimmer::int4::{Format, Matrix, KV_GROUP, MIN_SCALE};
+use mlx_rs::{
+    ops::{addmm, clip, concatenate_axis, indexing::TryIndexOp, matmul, maximum, stack_axis},
+    Array, Dtype,
+};
 
-/// Round normalized FP32 quantizer inputs (|x| <= 128) to nearest, ties to
+/// Round normalized FP32 quantizer inputs (|x| < 256) to nearest, ties to
 /// even. At 1.5 * 2^23 the FP32 spacing on both sides is 1.
 pub fn round_ties_even(x: &Array) -> Result<Array> {
     if x.dtype() != Dtype::Float32 {
@@ -32,8 +35,275 @@ pub fn decode_fractional(codes: &Array, scales: &Array, offsets: &Array) -> Resu
     {
         return Err("invalid Glimmer Q4 KV operands".into());
     }
-    Ok(unpack(codes, KV_GROUP as i32)?
-        .add(offsets.as_dtype(Dtype::Float32)?)?
-        .multiply(scales.as_dtype(Dtype::Float32)?)?
-        .as_dtype(Dtype::Bfloat16)?)
+    decode(Format::FractionalQ4, KV_GROUP, codes, scales, Some(offsets))
+}
+
+fn decode(
+    format: Format,
+    group: usize,
+    codes: &Array,
+    scales: &Array,
+    shift: Option<&Array>,
+) -> Result<Array> {
+    let group = group as i32;
+    let param = |p: &Array| p.as_dtype(Dtype::Float32)?.reshape(&[-1, 1]);
+    let scales = param(scales)?;
+    let values = match (format, shift) {
+        (Format::FractionalQ4, Some(offset)) => unpack(codes, group)?
+            .add(param(offset)?)?
+            .multiply(&scales)?,
+        (Format::AffineQ4, Some(min)) => {
+            unpack(codes, group)?.multiply(&scales)?.add(param(min)?)?
+        }
+        (Format::SignedQ8, None) => codes
+            .as_dtype(Dtype::Float32)?
+            .reshape(&[-1, group])?
+            .multiply(&scales)?,
+        _ => return Err("wrong Glimmer shift operand".into()),
+    };
+    Ok(values
+        .as_dtype(Dtype::Bfloat16)?
+        .reshape(&[codes.shape()[0], -1])?)
+}
+
+/// Carry the signed codes and FP16 token scales separately through the
+/// FP32 dot product, to avoid rounding a dequantized activation to BF16.
+fn quantize_activation(x: &Array) -> Result<(Array, Array)> {
+    let x = x.as_dtype(Dtype::Float32)?;
+    let amax = x.abs()?.max_axis(-1, true)?;
+    let scale = maximum(
+        amax.divide(Array::from_f32(127.))?,
+        Array::from_f32(MIN_SCALE),
+    )?
+    .as_dtype(Dtype::Float16)?;
+    let ratio = x.divide(scale.as_dtype(Dtype::Float32)?)?;
+    Ok((
+        clip(&round_ties_even(&ratio)?, (-127f32, 127f32))?.as_dtype(Dtype::Int8)?,
+        scale,
+    ))
+}
+
+/// A packed matrix referencing only unmodified publisher arrays. The
+/// source's ordinary access tracking and materialization apply to all
+/// operands, including offset or minimum.
+#[derive(Clone, Debug)]
+pub struct Packed {
+    matrix: Matrix,
+    codes: Array,
+    scales: Array,
+    shift: Option<Array>,
+    bias: Option<Array>,
+}
+
+impl Packed {
+    pub(crate) fn load(
+        w: &(impl MlxWeightSource + ?Sized),
+        base: &str,
+        matrix: Matrix,
+        bias: bool,
+    ) -> Result<Self> {
+        let rows = matrix.dims().0 as i32;
+        let format = matrix.format();
+        let operand = |suffix: &str, dtype: Dtype, width: usize| -> Result<Array> {
+            let name = format!("{base}.{suffix}");
+            let a = w.require(&name)?;
+            if a.dtype() != dtype || a.shape() != [rows, width as i32] {
+                return Err(format!("invalid Glimmer operand {name}").into());
+            }
+            Ok(a.clone())
+        };
+        let dtype = if format == Format::SignedQ8 {
+            Dtype::Int8
+        } else {
+            Dtype::Uint8
+        };
+        let mut p = Self {
+            matrix,
+            codes: operand(format.codes(), dtype, matrix.code_width())?,
+            scales: operand("weight_scale", Dtype::Float16, matrix.groups())?,
+            shift: format
+                .shift()
+                .map(|s| operand(s, Dtype::Float16, matrix.groups()))
+                .transpose()?,
+            bias: None,
+        };
+        if bias {
+            p.set_bias(w.require(&format!("{base}.bias"))?.clone())?;
+        }
+        Ok(p)
+    }
+
+    pub fn format_id(&self) -> &'static str {
+        self.matrix.format_id()
+    }
+    pub fn shape(&self) -> [i32; 2] {
+        let (n, k) = self.matrix.dims();
+        [n as i32, k as i32]
+    }
+    pub fn operands(&self) -> Vec<(&'static str, &Array)> {
+        let format = self.matrix.format();
+        let mut result = vec![
+            (format.codes(), &self.codes),
+            ("weight_scale", &self.scales),
+        ];
+        result.extend(format.shift().zip(self.shift.as_ref()));
+        result
+    }
+    pub fn base_arrays(&self) -> Vec<&Array> {
+        self.operands()
+            .into_iter()
+            .map(|(_, a)| a)
+            .chain(self.bias.as_ref())
+            .collect()
+    }
+    pub fn nbytes(&self) -> usize {
+        self.matrix.packed_bytes() as usize + self.bias.as_ref().map_or(0, Array::nbytes)
+    }
+    pub fn materialize(&self) -> Result<()> {
+        mlx_rs::transforms::eval(self.base_arrays())?;
+        Ok(())
+    }
+    pub fn bias(&self) -> Option<&Array> {
+        self.bias.as_ref()
+    }
+    pub fn set_bias(&mut self, bias: Array) -> Result<()> {
+        if !self.matrix.biased()
+            || bias.dtype() != Dtype::Bfloat16
+            || bias.shape() != [self.shape()[0]]
+        {
+            return Err("invalid Glimmer vision bias".into());
+        }
+        self.bias = Some(bias);
+        Ok(())
+    }
+    fn decode_rows(
+        &self,
+        select: impl Fn(&Array) -> mlx_rs::error::Result<Array>,
+    ) -> Result<Array> {
+        decode(
+            self.matrix.format(),
+            self.matrix.format().group(),
+            &select(&self.codes)?,
+            &select(&self.scales)?,
+            self.shift.as_ref().map(select).transpose()?.as_ref(),
+        )
+    }
+    pub fn rows_as(&self, ids: &Array, dtype: Dtype) -> Result<Array> {
+        if !self.matrix.embedding() || dtype != Dtype::Bfloat16 || ids.size() == 0 {
+            return Err("invalid Glimmer embedding request".into());
+        }
+        let mut shape = ids.shape().to_vec();
+        shape.push(self.shape()[1]);
+        let ids = ids.reshape(&[-1])?;
+        let mut parts = Vec::new();
+        for tile in self.matrix.tiles(ids.size()) {
+            let idx = ids.try_index(tile.start as i32..tile.end as i32)?;
+            let rows = self.decode_rows(|p| p.take_axis(&idx, 0))?;
+            rows.eval()?;
+            parts.push(rows);
+        }
+        Ok(concatenate_axis(&parts, 0)?.reshape(&shape)?)
+    }
+    pub fn forward(&self, x: &Array) -> Result<Array> {
+        self.forward_with_bias(x, self.bias.as_ref())
+    }
+    pub fn forward_with_bias(&self, x: &Array, bias: Option<&Array>) -> Result<Array> {
+        let [n, k] = self.shape();
+        if self.matrix.embedding()
+            || x.dtype() != Dtype::Bfloat16
+            || x.shape().last() != Some(&k)
+            || bias.is_some() != self.matrix.biased()
+            || bias.is_some_and(|b| b.dtype() != Dtype::Bfloat16 || b.shape() != [n])
+        {
+            return Err("invalid Glimmer packed linear input or bias".into());
+        }
+        let (input, scale) = if self.matrix.dynamic_input() {
+            let (codes, s) = quantize_activation(x)?;
+            (
+                codes.as_dtype(Dtype::Float32)?,
+                Some(s.as_dtype(Dtype::Float32)?),
+            )
+        } else {
+            (x.clone(), None)
+        };
+        let mut parts = Vec::new();
+        for tile in self.matrix.tiles(n as usize) {
+            let range = tile.start as i32..tile.end as i32;
+            let w = self.decode_rows(|p| p.try_index((range.clone(), ..)))?;
+            let y = match (bias, &scale) {
+                (Some(b), _) => addmm(b.try_index(range)?, &input, w.t(), 1., 1.)?,
+                (_, Some(s)) => matmul(&input, w.as_dtype(Dtype::Float32)?.t())?
+                    .multiply(s)?
+                    .as_dtype(Dtype::Bfloat16)?,
+                _ => matmul(&input, w.t())?,
+            };
+            // Break the lazy graph at tile boundaries. Otherwise the full
+            // expanded lm_head (and every intermediate) can remain live.
+            y.eval()?;
+            parts.push(y);
+        }
+        Ok(concatenate_axis(&parts, -1)?)
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../llm/test-support/glimmer_int4.rs"]
+mod oracle;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use half::{bf16, f16};
+
+    #[test]
+    fn published_grids_round_once() -> Result<()> {
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let scales = Array::from_slice(&oracle::SCALES, &[1, 2]);
+            let shift = Array::from_slice(&oracle::SHIFT, &[1, 2]);
+            for format in [Format::FractionalQ4, Format::AffineQ4, Format::SignedQ8] {
+                let codes = if format == Format::SignedQ8 {
+                    Array::from_slice(&oracle::SIGNED.repeat(8), &[1, 64])
+                } else {
+                    Array::from_slice(
+                        &oracle::NIBBLES.repeat(format.group() / 8),
+                        &[1, format.group() as i32],
+                    )
+                };
+                let actual = decode(
+                    format,
+                    format.group(),
+                    &codes,
+                    &scales,
+                    format.shift().map(|_| &shift),
+                )?;
+                let bits = actual
+                    .as_slice::<bf16>()
+                    .iter()
+                    .copied()
+                    .map(bf16::to_bits)
+                    .collect::<Vec<_>>();
+                assert_eq!(bits, oracle::expected(format));
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn rtne_per_token_fp16_floor_and_saturation() -> Result<()> {
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let x = Array::from_slice(&oracle::tokens(), &[2, 2, 8]).as_dtype(Dtype::Bfloat16)?;
+            let (codes, scales) = quantize_activation(&x)?;
+            assert_eq!(codes.as_slice::<i8>(), oracle::ACTIVATION);
+            assert_eq!(
+                scales
+                    .as_slice::<f16>()
+                    .iter()
+                    .copied()
+                    .map(f16::to_bits)
+                    .collect::<Vec<_>>(),
+                oracle::TOKEN_SCALES
+            );
+            Ok(())
+        })
+    }
 }

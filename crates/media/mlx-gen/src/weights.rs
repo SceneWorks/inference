@@ -304,6 +304,9 @@ impl Weights {
             Error::Msg(format!("native projection target {key} must name a weight"))
         })?;
         match projection {
+            mlx_layers::NativeProjection::GlimmerInt4(_) => {
+                return Err("cannot remap a Glimmer INT4 source into a media model".into())
+            }
             mlx_layers::NativeProjection::Fp8(p) => {
                 let input = matches!(
                     p.format,

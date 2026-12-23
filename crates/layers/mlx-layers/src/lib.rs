@@ -19,9 +19,9 @@ pub mod block_stack;
 pub mod convrot_int8;
 pub mod error;
 pub mod exec_policy;
+pub mod glimmer_int4;
 pub mod int8_gemm;
 pub mod kernel_trace;
-pub mod glimmer_int4;
 pub mod llm_projection;
 pub mod mlp;
 #[cfg(test)]
@@ -64,6 +64,10 @@ pub trait MlxWeightSource {
     }
     /// Optional checked PEFT residual attached by an explicit caller to a named projection.
     fn peft_lora(&self, _key: &str) -> Option<(&Array, &Array, f32)> {
+        None
+    }
+    /// Present only for an explicitly verified Glimmer INT4 source.
+    fn glimmer_int4_matrix(&self, _base: &str) -> Option<core_llm::glimmer::int4::Matrix> {
         None
     }
     fn planned_fp8(&self, _base: &str) -> Option<&crate::fp8::Fp8Linear> {
@@ -228,12 +232,14 @@ pub use gen_core::comfy_quant::ComfyQuantFormat;
 pub enum NativeProjection {
     ConvRot(convrot_int8::ConvRotLinear),
     Fp8(fp8::Fp8Linear),
+    GlimmerInt4(Box<glimmer_int4::Packed>),
 }
 
 impl NativeProjection {
     /// Probe the source without adding a plain tensor to a block's tracked accesses.
     pub fn is_declared(w: &(impl MlxWeightSource + ?Sized), base: &str, key: &str) -> bool {
-        w.planned_fp8(base).is_some()
+        w.glimmer_int4_matrix(base).is_some()
+            || w.planned_fp8(base).is_some()
             || w.planned_geometry(base).is_some()
             || w.peek(&format!("{base}.comfy_quant")).is_some()
             || w.peek(key)
@@ -256,6 +262,9 @@ impl NativeProjection {
         let mut native = Self::bind_key(w, base, key, bias)?;
         if let (Some(bound), Some(observation)) = (native.as_mut(), w.observation(key)) {
             match bound {
+                Self::GlimmerInt4(_) => {
+                    return Err("Glimmer INT4 source conflicts with another native format".into())
+                }
                 Self::Fp8(p) => p.observe(observation)?,
                 Self::ConvRot(p) => p.observe(observation)?,
             }
@@ -271,6 +280,11 @@ impl NativeProjection {
         key: &str,
         bias: bool,
     ) -> Result<Option<Self>> {
+        if let Some(matrix) = w.glimmer_int4_matrix(base) {
+            return Ok(Some(Self::GlimmerInt4(Box::new(
+                glimmer_int4::Packed::load(w, base, matrix, bias)?,
+            ))));
+        }
         if let Some(p) = w.planned_fp8(base) {
             let mut p = p.clone();
             w.require(key)?;
@@ -322,6 +336,7 @@ impl NativeProjection {
                 p.descriptor().out_features as i32,
                 p.descriptor().in_features as i32,
             ],
+            Self::GlimmerInt4(p) => p.shape(),
             Self::Fp8(p) => p.shape(),
         }
     }
@@ -331,12 +346,14 @@ impl NativeProjection {
     pub fn rows_as(&self, ids: &mlx_rs::Array, dtype: mlx_rs::Dtype) -> Result<mlx_rs::Array> {
         match self {
             Self::ConvRot(p) => p.rows_as(ids, dtype),
+            Self::GlimmerInt4(p) => p.rows_as(ids, dtype),
             Self::Fp8(p) => p.rows_as(ids, dtype),
         }
     }
     pub fn materialize(&self) -> Result<()> {
         match self {
             Self::ConvRot(p) => p.materialize(),
+            Self::GlimmerInt4(p) => p.materialize(),
             Self::Fp8(p) => p.materialize(),
         }
     }
@@ -347,6 +364,7 @@ impl NativeProjection {
                 ("weight_scale", p.scales()),
                 ("rotation", p.rotation()),
             ],
+            Self::GlimmerInt4(p) => p.operands(),
             Self::Fp8(p) => vec![
                 ("weight", p.codes()),
                 ("weight_scale", p.scales()),
@@ -357,18 +375,23 @@ impl NativeProjection {
     pub fn set_bias(&mut self, b: mlx_rs::Array) -> Result<()> {
         match self {
             Self::ConvRot(p) => p.set_bias(b),
+            Self::GlimmerInt4(p) => p.set_bias(b),
             Self::Fp8(p) => p.set_bias(b),
         }
     }
     pub fn slice_rows(&self, lo: i32, hi: i32) -> Result<Self> {
         Ok(match self {
             Self::ConvRot(p) => Self::ConvRot(p.slice_rows(lo, hi)?),
+            Self::GlimmerInt4(_) => {
+                return Err("Glimmer INT4 requires separate publisher projections".into())
+            }
             Self::Fp8(p) => Self::Fp8(p.slice_rows(lo, hi)?),
         })
     }
     pub fn push_arrays(&self, out: &mut Vec<mlx_rs::Array>) {
         match self {
             Self::ConvRot(p) => p.push_arrays(out),
+            Self::GlimmerInt4(p) => out.extend(p.base_arrays().into_iter().cloned()),
             Self::Fp8(p) => p.push_arrays(out),
         }
     }
@@ -379,12 +402,14 @@ impl NativeProjection {
     ) -> Result<mlx_rs::Array> {
         match self {
             Self::ConvRot(p) => p.forward_with_bias(x, b),
+            Self::GlimmerInt4(p) => p.forward_with_bias(x, b),
             Self::Fp8(p) => p.forward_with_bias(x, b),
         }
     }
     pub fn forward(&self, x: &mlx_rs::Array) -> Result<mlx_rs::Array> {
         match self {
             Self::ConvRot(p) => p.forward(x),
+            Self::GlimmerInt4(p) => p.forward(x),
             Self::Fp8(p) => p.forward(x),
         }
     }

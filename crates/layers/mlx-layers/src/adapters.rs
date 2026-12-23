@@ -766,6 +766,7 @@ pub enum LinearBase {
     /// Descriptor-driven symmetric INT8, distinct from affine Q4/Q8.
     ConvRot(crate::convrot_int8::ConvRotLinear),
     Fp8(crate::fp8::Fp8Linear),
+    GlimmerInt4(Box<crate::glimmer_int4::Packed>),
     /// Descriptor-driven packed W4A8 (asym_w4a8_int8), distinct from both ConvRot INT8 and affine
     /// Q4/Q8: two int4 codes per stored byte, a codebook and per-group F8 scales (sc-26685).
     W4A8(crate::w4a8_int8::W4A8Linear),
@@ -809,6 +810,7 @@ impl LinearBase {
                     q.bits,
                 )?
             }
+            LinearBase::GlimmerInt4(q) => q.forward(x)?,
             LinearBase::Fp8(q) => q.forward(x)?,
             LinearBase::ConvRot(q) => q.forward(x)?,
             LinearBase::W4A8(q) => q.forward(x)?,
@@ -959,6 +961,7 @@ impl AdaptableLinear {
     pub fn from_native(p: crate::NativeProjection) -> Self {
         match p {
             crate::NativeProjection::ConvRot(p) => Self::from_convrot(p),
+            crate::NativeProjection::GlimmerInt4(p) => Self::from_base(LinearBase::GlimmerInt4(p)),
             crate::NativeProjection::Fp8(p) => Self::from_base(LinearBase::Fp8(p)),
         }
     }
@@ -1256,6 +1259,7 @@ impl AdaptableLinear {
                     .chain(quantized.inner.bias.value.iter()),
                 )?;
             }
+            LinearBase::GlimmerInt4(q) => q.materialize()?,
             LinearBase::Fp8(q) => q.materialize()?,
             LinearBase::ConvRot(q) => q.materialize()?,
             LinearBase::W4A8(q) => q.materialize()?,
@@ -1302,6 +1306,7 @@ impl AdaptableLinear {
             }
             LinearBase::Quantized(_)
             | LinearBase::Fp8(_)
+            | LinearBase::GlimmerInt4(_)
             | LinearBase::ConvRot(_)
             | LinearBase::W4A8(_) => Err(Error::Msg(
                 "cannot execute dense ordered adapter fold (DoRA/BoRA) on a quantized/packed \
@@ -1318,7 +1323,7 @@ impl AdaptableLinear {
                 l.weight = Param::new(merged);
                 Ok(())
             }
-            LinearBase::Fp8(_) | LinearBase::ConvRot(_) => {
+            LinearBase::Fp8(_) | LinearBase::GlimmerInt4(_) | LinearBase::ConvRot(_) => {
                 Self::validate_native_delta(&self.base_shape(), delta)?;
                 self.push(Adapter::Lokr {
                     delta: delta.clone(),
@@ -1357,6 +1362,7 @@ impl AdaptableLinear {
         let bias = match &mut self.base {
             LinearBase::Dense(l) => &mut l.bias,
             LinearBase::Quantized(q) => &mut q.inner.bias,
+            LinearBase::GlimmerInt4(_) => return Err("Glimmer INT4 bias cannot be folded".into()),
             LinearBase::Fp8(q) => {
                 let b = q.bias().ok_or("FP8 base has no bias")?;
                 q.set_bias(add(b, &delta.as_dtype(b.dtype())?)?)?;
@@ -1401,6 +1407,7 @@ impl AdaptableLinear {
         match &self.base {
             LinearBase::Dense(l) => l.bias.value.as_ref(),
             LinearBase::Quantized(q) => q.inner.bias.value.as_ref(),
+            LinearBase::GlimmerInt4(q) => q.bias(),
             LinearBase::Fp8(q) => q.bias(),
             LinearBase::ConvRot(q) => q.bias(),
             LinearBase::W4A8(q) => q.bias.as_ref(),
@@ -1438,7 +1445,10 @@ impl AdaptableLinear {
                     }
                 }
             }
-            LinearBase::ConvRot(_) | LinearBase::Fp8(_) | LinearBase::W4A8(_) => {}
+            LinearBase::ConvRot(_)
+            | LinearBase::Fp8(_)
+            | LinearBase::GlimmerInt4(_)
+            | LinearBase::W4A8(_) => {}
         }
         Ok(())
     }
@@ -1450,6 +1460,7 @@ impl AdaptableLinear {
             LinearBase::Dense(l) => Some(l.weight.value.dtype()),
             LinearBase::Quantized(_)
             | LinearBase::Fp8(_)
+            | LinearBase::GlimmerInt4(_)
             | LinearBase::ConvRot(_)
             | LinearBase::W4A8(_) => None,
         }
@@ -1461,7 +1472,10 @@ impl AdaptableLinear {
         match &self.base {
             LinearBase::Dense(l) => Some(l.weight.value.dtype()),
             LinearBase::Quantized(q) => Some(q.scales.value.dtype()),
-            LinearBase::Fp8(_) | LinearBase::ConvRot(_) | LinearBase::W4A8(_) => None,
+            LinearBase::Fp8(_)
+            | LinearBase::GlimmerInt4(_)
+            | LinearBase::ConvRot(_)
+            | LinearBase::W4A8(_) => None,
         }
     }
 
@@ -1493,7 +1507,10 @@ impl AdaptableLinear {
                     }
                 }
             }
-            LinearBase::Fp8(_) | LinearBase::ConvRot(_) | LinearBase::W4A8(_) => {}
+            LinearBase::Fp8(_)
+            | LinearBase::GlimmerInt4(_)
+            | LinearBase::ConvRot(_)
+            | LinearBase::W4A8(_) => {}
         }
         Ok(())
     }
@@ -1514,6 +1531,7 @@ impl AdaptableLinear {
             self.base,
             LinearBase::Quantized(_)
                 | LinearBase::Fp8(_)
+                | LinearBase::GlimmerInt4(_)
                 | LinearBase::ConvRot(_)
                 | LinearBase::W4A8(_)
         )
@@ -1526,6 +1544,7 @@ impl AdaptableLinear {
             LinearBase::Dense(l) => Some((&l.weight.value, l.bias.value.as_ref())),
             LinearBase::Quantized(_)
             | LinearBase::Fp8(_)
+            | LinearBase::GlimmerInt4(_)
             | LinearBase::ConvRot(_)
             | LinearBase::W4A8(_) => None,
         }
@@ -1548,6 +1567,7 @@ impl AdaptableLinear {
             )),
             LinearBase::Dense(_)
             | LinearBase::Fp8(_)
+            | LinearBase::GlimmerInt4(_)
             | LinearBase::ConvRot(_)
             | LinearBase::W4A8(_) => None,
         }
@@ -1563,6 +1583,7 @@ impl AdaptableLinear {
                 .into_iter()
                 .chain(q.inner.bias.value.iter())
                 .collect(),
+            LinearBase::GlimmerInt4(p) => p.base_arrays(),
             LinearBase::Fp8(p) => [p.codes(), p.scales(), p.input_scale()]
                 .into_iter()
                 .chain(p.bias())
@@ -1588,6 +1609,7 @@ impl AdaptableLinear {
                 let s = q.scales.value.shape();
                 vec![s[0], s[1] * q.group_size]
             }
+            LinearBase::GlimmerInt4(q) => q.shape().to_vec(),
             LinearBase::Fp8(q) => q.shape().to_vec(),
             LinearBase::ConvRot(q) => vec![
                 q.descriptor().out_features as i32,
@@ -1605,7 +1627,10 @@ impl AdaptableLinear {
     /// forward-time residuals over the (now quantized) base, so they are unaffected — this is
     /// why the base is never fused: fusing would force re-quantization on every adapter swap.
     pub fn quantize(&mut self, bits: i32, group_size: Option<i32>) -> Result<()> {
-        if matches!(self.base, LinearBase::ConvRot(_) | LinearBase::Fp8(_)) {
+        if matches!(
+            self.base,
+            LinearBase::ConvRot(_) | LinearBase::Fp8(_) | LinearBase::GlimmerInt4(_)
+        ) {
             return Err(
                 "native checkpoint projection refuses reinterpretation or re-quantization as affine Q4/Q8".into(),
             );
@@ -1911,6 +1936,7 @@ impl AdaptableLinear {
             }
             LinearBase::Quantized(_)
             | LinearBase::Fp8(_)
+            | LinearBase::GlimmerInt4(_)
             | LinearBase::ConvRot(_)
             | LinearBase::W4A8(_) => self.base.forward(x)?,
         };
