@@ -791,12 +791,7 @@ fn native_glimmer_training() {
     }
     mlx_rs::memory::reset_peak_memory();
     let available = inputs.available_bytes;
-    let rms_experiment = serde_json::from_str::<serde_json::Value>(
-        &std::env::var("GLIMMER_TRAINING_CONTEXT").unwrap(),
-    )
-    .unwrap()["rms_diagnostic"]
-        .as_bool()
-        == Some(true);
+    let rms_experiment = inputs.rms_diagnostic();
     match inputs.mode.as_str() {
         "numerical" if rms_experiment => rms_diagnostic(inputs),
         "numerical" => numerical(&inputs).unwrap(),

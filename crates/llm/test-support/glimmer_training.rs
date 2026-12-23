@@ -531,6 +531,10 @@ struct Published {
 }
 
 impl Inputs {
+    pub fn rms_diagnostic(&self) -> bool {
+        self.context["rms_diagnostic"].as_bool() == Some(true)
+    }
+
     pub fn staged(&self) -> bool {
         self.context.get("staged_grpo").is_some()
     }

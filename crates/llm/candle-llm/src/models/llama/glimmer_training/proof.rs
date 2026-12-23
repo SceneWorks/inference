@@ -392,18 +392,11 @@ fn native_glimmer_training() {
             .unwrap();
     let estimate = estimate(&resolve(&i.sft).unwrap(), max, &price).unwrap();
     assert!(estimate.total_device_bytes <= i.available_bytes);
+    #[cfg(not(all(feature = "model-inference-proof", feature = "cuda")))]
+    assert!(!i.rms_diagnostic());
     match i.mode.as_str() {
         #[cfg(all(feature = "model-inference-proof", feature = "cuda"))]
-        "numerical"
-            if serde_json::from_str::<serde_json::Value>(
-                &std::env::var("GLIMMER_TRAINING_CONTEXT").unwrap(),
-            )
-            .unwrap()["rms_diagnostic"]
-                .as_bool()
-                == Some(true) =>
-        {
-            rms_diagnostic(i)
-        }
+        "numerical" if i.rms_diagnostic() => rms_diagnostic(i),
         "numerical" => numerical(&i),
         "supervised" => supervised(&i),
         "grpo" => grpo(&i),
