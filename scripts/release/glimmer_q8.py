@@ -44,7 +44,8 @@ EXTRA = {
 }
 QUANT = {"candle": {"bits": 8, "storage": "ggml"}, "mlx": {"bits": 8, "group_size": 64}}
 RECIPE = {
-    "candle": "Candle CPU Q8_0 v2. Keep the untied token embedding and output head in BF16. "
+    "candle": "Candle CPU Q8_0 v3. Pack only decoder layer matrices. Keep the entire vision tower, "
+              "untied token embedding and output head in BF16. "
               "Each packed row block of 32 values stores a little-endian FP16 scale "
               "followed by 32 signed bytes. Compute d=max(abs(x))/127 in FP32. Round x*(1/d) "
               "to nearest, ties away from zero. Use inverse zero for d=0.",
@@ -54,9 +55,9 @@ RECIPE = {
            "low byte first in U32, four codes per word, then BF16 scales s and biases b. "
            "RNE rounds to nearest with ties to even.",
 }
-REPOSITORIES = {"candle": "SceneWorks/muse-glimmer-1.5-30b-candle-q8-v2",
+REPOSITORIES = {"candle": "SceneWorks/muse-glimmer-1.5-30b-candle-q8-v3",
                 "mlx": "SceneWorks/muse-glimmer-1.5-30b-mlx-q8"}
-PAYLOAD_BYTES = {"candle": 34_229_651_456, "mlx": 31_708_092_416}
+PAYLOAD_BYTES = {"candle": 35_962_259_456, "mlx": 31_708_092_416}
 # One streamed candidate, no shard-sized scratch copies. The 64 MiB allowance
 # covers the 28,244,791 bytes of publisher sidecars, <2 MiB for shard headers,
 # index, config, card and records, temporary JSON writes and filesystem padding.
@@ -105,9 +106,9 @@ def precision(backend):
         keep = int4.get(key) == dense[key]
         if keep != (nv.get(key) == dense[key]) or dtype != "BF16":
             raise ValueError(f"inconsistent publisher precision for {key}")
-        # Candle's two vocabulary matrices are especially sensitive to error.
-        # Retain their original bytes, as in candle-llm's plain prepare tiers.
-        if backend == "candle" and key in {"model.language_model.embed_tokens.weight", "lm_head.weight"}:
+        # Keep the entire multimodal path and both vocabulary matrices byte-identical
+        # to the BF16 source. Candle v2 missed the frozen media projection limits.
+        if backend == "candle" and not key.startswith("model.language_model.layers."):
             keep = True
         count = 1 if "{}" not in key else 50 if ".vision_tower." in key else 52
         for layer in range(count):
@@ -130,7 +131,7 @@ def precision(backend):
                 else:
                     parts = {name: ["U8", [rows, cols // 32, 34]]}
             result[name] = dict(source=[dtype, shape], retained=keep, stored=parts)
-    census = {"candle": (716, 720, 27_011_842_048, 2_764_784_640),
+    census = {"candle": (416, 1020, 25_163_726_848, 4_612_899_840),
               "mlx": (718, 718, 29_701_505_024, 75_121_664)}
     if (packed, retained, packed_values, retained_values) != census[backend]:
         raise ValueError("wrong Glimmer Q8 precision census")
