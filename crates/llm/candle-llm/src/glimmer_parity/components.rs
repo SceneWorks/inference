@@ -274,6 +274,8 @@ pub(crate) fn end_layer() {
 }
 
 pub(crate) fn observe(rows: &[(&'static str, &Tensor)]) {
+    #[cfg(feature = "cuda")]
+    crate::models::llama::glimmer_training::forward::observe(rows);
     ACTIVE.with_borrow_mut(|slot| {
         if let Some(trace) = slot.as_mut().filter(|trace| trace.layer.is_some()) {
             assert!(!matches!(trace.arm, Arm::Attention(_)));
@@ -285,14 +287,17 @@ pub(crate) fn observe(rows: &[(&'static str, &Tensor)]) {
 }
 
 pub(crate) fn weighted(x: &Tensor, y: &Tensor) {
+    let sites = [
+        ("input", "norm"),
+        ("o", "post_attn"),
+        ("residual", "pre_ff"),
+        ("down", "post_ff"),
+    ];
+    #[cfg(feature = "cuda")]
+    crate::models::llama::glimmer_training::forward::norm(x, y, &sites, true);
     ACTIVE.with_borrow_mut(|slot| {
         if let Some(trace) = slot.as_mut().filter(|trace| trace.layer.is_some()) {
-            let (input, output) = [
-                ("input", "norm"),
-                ("o", "post_attn"),
-                ("residual", "pre_ff"),
-                ("down", "post_ff"),
-            ][trace.weighted];
+            let (input, output) = sites[trace.weighted];
             trace.weighted += 1;
             trace.record_rows(input, x);
             trace.record_rows(output, y);
@@ -301,9 +306,12 @@ pub(crate) fn weighted(x: &Tensor, y: &Tensor) {
 }
 
 pub(crate) fn unscaled(x: &Tensor, y: &Tensor) {
+    let sites = [("q", "q_norm"), ("k", "k_norm")];
+    #[cfg(feature = "cuda")]
+    crate::models::llama::glimmer_training::forward::norm(x, y, &sites, false);
     ACTIVE.with_borrow_mut(|slot| {
         if let Some(trace) = slot.as_mut().filter(|trace| trace.layer.is_some()) {
-            let (input, output) = [("q", "q_norm"), ("k", "k_norm")][trace.unscaled];
+            let (input, output) = sites[trace.unscaled];
             trace.unscaled += 1;
             trace.record_rows(input, x);
             trace.record_rows(output, y);

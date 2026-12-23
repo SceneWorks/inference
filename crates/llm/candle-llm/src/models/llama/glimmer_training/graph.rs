@@ -134,6 +134,11 @@ impl AttentionTile {
         let masked = blocked.where_cond(&neg_inf, &scores)?;
         let probabilities =
             candle_layers::attention::AttentionOp::glimmer_softmax(&masked.contiguous()?)?;
+        #[cfg(all(test, feature = "model-inference-proof", feature = "cuda"))]
+        {
+            super::forward::tile(rows, "scores", &masked);
+            super::forward::tile(rows, "prob", &probabilities);
+        }
         Ok(Self {
             queries,
             keys: key,
@@ -146,10 +151,10 @@ impl AttentionTile {
     }
 
     fn forward(&self, dtype: DType) -> Result<Tensor> {
-        Ok(
-            restore_queries(&self.probabilities.matmul(&self.values)?, self.rows)?
-                .to_dtype(dtype)?,
-        )
+        let product = self.probabilities.matmul(&self.values)?;
+        #[cfg(all(test, feature = "model-inference-proof", feature = "cuda"))]
+        super::forward::tile(self.rows, "pv", &product);
+        Ok(restore_queries(&product, self.rows)?.to_dtype(dtype)?)
     }
 
     fn vjp(&self, cot: &Tensor, dtype: DType) -> Result<Qkv> {

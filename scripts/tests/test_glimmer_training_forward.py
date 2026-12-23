@@ -45,9 +45,10 @@ class ForwardComparisonTests(unittest.TestCase):
                     forward.preflight(root)
                 usage.return_value.free = 2**31
                 forward.preflight(root)
-            with patch.object(forward, 'elements', return_value={'0':1}):
-                for case in forward.CASES:
-                    (trace/(case+'.0')).write_bytes(b'ab')
+            sizes = {'base.0':2, 'base.l0.silu':2, 'base.l0.scores1':4}
+            with patch.object(forward, '_members', return_value=sizes):
+                for name, n in sizes.items():
+                    (trace/name).write_bytes(bytes(n))
                 self.assertEqual(len(forward.inventory(root)), 3)
                 (trace/'extra').touch()
                 with self.assertRaises(ValueError):
@@ -57,6 +58,27 @@ class ForwardComparisonTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     forward.inventory(root)
 
+    def test_frozen_layer_zero_bounds_and_refusals(self):
+        sizes = forward._members()
+        self.assertEqual(sum(sizes.values()), 409714560)
+        self.assertEqual(len(sizes)-len(forward._original()), 29)
+        for name, expected in [('mlp_gate', 159*19968*2), ('scores0', 32*128*128*4),
+                               ('prob1', 32*31*159*4), ('pv1', 32*31*128*4)]:
+            self.assertEqual(sizes['base.l0.'+name], expected)
+        self.assertFalse(any(k.startswith(('grpo.l0.', 'sft.l0.')) for k in sizes))
+        good = {k:[0,0,0.] for k in forward.BF16 | forward.FP32}
+        good['output'] = [155481, 0, 0.]
+        forward.check_layer_zero(good)
+        for k,value in [('unknown',[0,0,0]), ('norm',[1,0,0]), ('o',[2,0,1]),
+                        ('output',[155482,0,0]), ('pv1',[False,2,1]), ('gate',[0,0]),
+                        ('prob0',[0,1,float('nan')]), ('down',[0,1,1.1]),
+                        ('scores1',[0,32*31*159+1,1])]:
+            with self.subTest(key=k), self.assertRaises(ValueError):
+                forward.check_layer_zero({**good, k:value})
+        del good['k_rope']
+        with self.assertRaises(ValueError):
+            forward.check_layer_zero(good)
+
     def test_raw_boundaries_removed_after_both_guards_or_terminal_failure(self):
         completed = dict(scope='supervisor-owned-windows-job', root_pid=17, root_returncode=0,
                          waited_returncode=0, job_member_pids=[], owned_pids=[])
@@ -65,7 +87,7 @@ class ForwardComparisonTests(unittest.TestCase):
                 root = Path(tmp).resolve()
                 out = root/'training'
                 out.mkdir()
-                raw = out/'boundaries'/'sft.0'
+                raw = out/'boundaries'/'base.l0.pv0'
                 def run(prepare, stage):
                     if stage == 'teacher' and mode == 'admission':
                         raise ValueError('preflight')

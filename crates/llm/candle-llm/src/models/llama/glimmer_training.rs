@@ -23,7 +23,7 @@ use core_llm::{
 use std::{collections::BTreeMap, path::Path};
 mod checkpoint;
 #[cfg(all(test, feature = "model-inference-proof", feature = "cuda"))]
-pub(super) mod forward;
+pub(crate) mod forward;
 mod graph;
 mod jobs;
 mod objective;
