@@ -104,7 +104,9 @@ impl NativeProof {
                     .is_none(),
             "wrong native proof plan, backend or output directory",
         )?;
-        if request["policy"] == "glimmer-q8-affine-mlx-cv-v1" {
+        if request["policy"] == "glimmer-q8-affine-mlx-cv-v1"
+            || request["policy"] == "glimmer-q8-equations-mlx-cv-v1"
+        {
             require(
                 backend == "mlx"
                     && plan["q8_control"]["environment"]["MLX_ENABLE_TF32"] == "0"

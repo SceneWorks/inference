@@ -139,6 +139,9 @@ pub(super) fn project(p: &Projection, x: &Array) -> Result<Option<Array>> {
         assert_eq!(x.shape(), [1, rows, HIDDEN_SIZE as i32]);
         assert_eq!(x.dtype(), Dtype::Bfloat16);
         if trace.widened {
+            if let Some(y) = super::glimmer_q8_equations::decoded(q, x)? {
+                return Ok(Some(y));
+            }
             return Ok(Some(widened(q, x)?));
         }
         let y = q.forward(x)?;

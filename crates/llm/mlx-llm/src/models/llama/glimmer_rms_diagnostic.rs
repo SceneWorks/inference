@@ -67,6 +67,7 @@ pub(super) fn observe(
     eps: f32,
     native: Array,
 ) -> Result<Array> {
+    super::glimmer_q8_equations::rms(site, x, weight, eps, &native)?;
     TRACE.with(|t| {
         let mut trace = t.borrow_mut();
         let Some(trace) = trace.as_mut() else {

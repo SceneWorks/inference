@@ -511,7 +511,7 @@ fn q8_components(
     model: &CausalLm,
     runtime: &glimmer::Runtime,
 ) {
-    use crate::models::llama::glimmer_q8_diagnostic;
+    use crate::models::llama::{glimmer_q8_diagnostic, glimmer_q8_equations};
     use std::io::Write;
     const CASES: [(&str, &[usize]); 2] = [
         ("short", &[156, 1, 1, 1, 1, 1]),
@@ -526,7 +526,13 @@ fn q8_components(
                 .as_u64()
                 .unwrap()
     );
-    for (arm, widened) in [("stock", false), ("wide", true)] {
+    let equations = proof.request["policy"] == "glimmer-q8-equations-mlx-cv-v1";
+    let arms = if equations {
+        glimmer_q8_equations::ARMS
+    } else {
+        &["stock", "wide"]
+    };
+    for &arm in arms {
         let output = proof.output.join(arm);
         std::fs::create_dir(&output).unwrap();
         for (name, chunks) in CASES {
@@ -544,15 +550,21 @@ fn q8_components(
                 name,
                 chunks,
             };
-            let controls = glimmer_q8_diagnostic::run(chunks, widened, || {
-                observe(&rows, case, model, runtime, prompt)
-            });
-            if widened {
-                assert!(controls.is_empty());
-            } else {
-                scratch(proof, &format!("{name}.projections"))
+            let forward = || observe(&rows, case, model, runtime, prompt);
+            if equations {
+                let controls = glimmer_q8_equations::run(chunks, arm, forward);
+                scratch(proof, &format!("{arm}/{name}.trace"))
                     .write_all(&controls)
                     .unwrap();
+            } else {
+                let controls = glimmer_q8_diagnostic::run(chunks, arm == "wide", forward);
+                if arm == "wide" {
+                    assert!(controls.is_empty());
+                } else {
+                    scratch(proof, &format!("{name}.projections"))
+                        .write_all(&controls)
+                        .unwrap();
+                }
             }
             mlx_rs::memory::clear_cache();
         }
@@ -625,7 +637,9 @@ pub(super) fn run() {
     let diagnostic = req["policy"] == "glimmer-w4a8-components-mlx-v1";
     let generated = if rope_diagnostic {
         None
-    } else if req["policy"] == "glimmer-q8-affine-mlx-cv-v1" {
+    } else if req["policy"] == "glimmer-q8-affine-mlx-cv-v1"
+        || req["policy"] == "glimmer-q8-equations-mlx-cv-v1"
+    {
         assert_eq!((*build, *name), ("mlx_q8", "native-bf16kv"));
         assert!(!layers.is_sequential() && !vision.is_sequential());
         q8_components(&proof, &provider.tokenizer, model, runtime);
