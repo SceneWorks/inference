@@ -1195,6 +1195,30 @@ fn glimmer_official_metadata_refuses_generic_conversion() {
 }
 
 #[test]
+fn glimmer_opmath_draft_rotation_rounds_only_after_split_half() -> Result<()> {
+    let x = Tensor::ones((1, 1, 1, 2), DType::BF16, &Device::Cpu)?;
+    let (s, c) = 0.5f32.sin_cos();
+    let cos = Tensor::full(c, (1, 1, 2), &Device::Cpu)?;
+    let sin = Tensor::full(s, (1, 1, 2), &Device::Cpu)?;
+    for (family, table, expected) in [
+        (
+            Some(core_llm::BlockDraftFamily::Glimmer),
+            DType::F32,
+            0.3984375,
+        ),
+        (None, DType::BF16, 205. / 512.),
+    ] {
+        let y = DraftLayer::rotate(family, &x, &cos.to_dtype(table)?, &sin.to_dtype(table)?)?;
+        assert_eq!(y.dtype(), DType::BF16);
+        assert_eq!(
+            y.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?[0],
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn glimmer_opmath_draft_silu_rounds_once() -> Result<()> {
     let gate = Tensor::new(&[0.75f32, -2.], &Device::Cpu)?.to_dtype(DType::BF16)?;
     let activated = DraftLayer::activate_gate(Some(core_llm::BlockDraftFamily::Glimmer), &gate)?;

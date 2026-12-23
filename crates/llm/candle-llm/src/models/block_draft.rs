@@ -53,7 +53,7 @@ use crate::primitives::device_positions::{DeviceRope, MAX_DEVICE_STEP_TOKENS};
 use crate::primitives::head_rows::HeadRows;
 use crate::primitives::nn::{rms_norm, silu, silu_round_once};
 use crate::primitives::projection::{Projection, QuantSpec};
-use crate::primitives::rope::{apply_rope, Rope};
+use crate::primitives::rope::{apply_glimmer_rope, apply_rope, Rope};
 
 /// `torch.finfo(torch.float32).tiny`, the clamp floor of DSpine's bridge read RMS.
 const F32_TINY: f64 = 1.175_494_4e-38;
@@ -421,6 +421,19 @@ pub(crate) struct DraftLayer {
 }
 
 impl DraftLayer {
+    fn rotate(
+        family: Option<core_llm::BlockDraftFamily>,
+        x: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<Tensor> {
+        if family == Some(core_llm::BlockDraftFamily::Glimmer) {
+            apply_glimmer_rope(x, cos, sin)
+        } else {
+            apply_rope(x, cos, sin, false)
+        }
+    }
+
     /// Layer `i` from its group.
     pub(crate) fn load(r: &GroupReader<'_>, i: usize, quant: Option<QuantSpec>) -> Result<Self> {
         let proj = |s: &str| r.proj(&format!("layers.{i}.{s}"), quant);
@@ -461,7 +474,7 @@ impl DraftLayer {
         )?;
         #[cfg(test)]
         witness::record("k_norm", &k);
-        let k = apply_rope(&k, cos, sin, false)?;
+        let k = Self::rotate(cfg.verifier_family, &k, cos, sin)?;
         #[cfg(test)]
         witness::record("k_rope", &k);
         let k = k.transpose(1, 2)?.contiguous()?;
@@ -485,7 +498,7 @@ impl DraftLayer {
         let (nq, hd, t) = (cfg.num_attention_heads, cfg.head_dim, x.dim(1)?);
         let q = self.q_proj.forward(x)?.reshape((1, t, nq, hd))?;
         let q = rms_norm(&q, &self.q_norm, f64::from(cfg.rms_norm_eps))?;
-        let q = apply_rope(&q, cos, sin, false)?
+        let q = Self::rotate(cfg.verifier_family, &q, cos, sin)?
             .transpose(1, 2)?
             .contiguous()?;
         let (k, v) = self.key_values(cfg, x, cos, sin)?;
@@ -520,7 +533,7 @@ impl DraftLayer {
         let q = rms_norm(&q, &self.q_norm, f64::from(cfg.rms_norm_eps))?;
         #[cfg(test)]
         witness::record("q_norm", &q);
-        let q = apply_rope(&q, cos, sin, false)?;
+        let q = Self::rotate(cfg.verifier_family, &q, cos, sin)?;
         #[cfg(test)]
         witness::record("q_rope", &q);
         let q = q.transpose(1, 2)?.contiguous()?;
@@ -1180,7 +1193,11 @@ impl DraftBody {
         cfg: BlockDraftConfig,
         precision: Option<BlockDraftPrecision>,
     ) -> Result<Self> {
-        let rope = Rope::standard(cfg.head_dim as i32, cfg.rope_theta);
+        let rope = if cfg.verifier_family == Some(core_llm::BlockDraftFamily::Glimmer) {
+            Rope::glimmer(cfg.head_dim, cfg.rope_theta, r.device)?
+        } else {
+            Rope::standard(cfg.head_dim as i32, cfg.rope_theta)
+        };
         let device_rope = DeviceRope::new(&rope, r.device)?;
         Ok(Self {
             fc: r.proj("fc.weight", quant_spec(precision))?,
@@ -1199,9 +1216,18 @@ impl DraftBody {
         f64::from(self.cfg.rms_norm_eps)
     }
 
+    fn rope_dtype(&self) -> DType {
+        if self.cfg.verifier_family == Some(core_llm::BlockDraftFamily::Glimmer) {
+            DType::F32
+        } else {
+            self.dtype
+        }
+    }
+
     /// `(cos, sin)` for `n` positions from `start`.
     pub(crate) fn cos_sin(&self, n: usize, start: i32) -> Result<(Tensor, Tensor)> {
-        self.rope.cos_sin(n as i32, start, self.dtype, &self.device)
+        self.rope
+            .cos_sin(n as i32, start, self.rope_dtype(), &self.device)
     }
 
     /// One device-staged ring append pass (`taps` already in `self.dtype`, `n <= cap`), using
@@ -1257,7 +1283,7 @@ impl DraftBody {
         let (cos, sin) = if kept <= MAX_DEVICE_STEP_TOKENS {
             ring.stage_rope(ctx.next, kept, &self.device)?;
             let pos = ring.rope_positions(kept)?;
-            self.device_rope.cos_sin(&pos, self.dtype)?
+            self.device_rope.cos_sin(&pos, self.rope_dtype())?
         } else {
             self.cos_sin(kept, ctx.next)?
         };
@@ -2088,7 +2114,7 @@ impl DFlash2Draft {
             let (cos, sin) = if t <= MAX_DEVICE_STEP_TOKENS {
                 ring.stage_rope(ctx.next, t, &body.device)?;
                 let pos = ring.rope_positions(t)?;
-                body.device_rope.cos_sin(&pos, body.dtype)?
+                body.device_rope.cos_sin(&pos, body.rope_dtype())?
             } else {
                 body.cos_sin(t, ctx.next)?
             };
@@ -2944,7 +2970,7 @@ mod dflash_graphs {
                     let ring = ctx.ring.as_ref().expect("ring");
                     capture(&dev, || {
                         let pos = ring.rope_positions(n)?;
-                        let (cos, sin) = body.device_rope.cos_sin(&pos, body.dtype)?;
+                        let (cos, sin) = body.device_rope.cos_sin(&pos, body.rope_dtype())?;
                         body.append_ring_device_ops(layers, ring, &taps_stage, &cos, &sin)
                     })
                 };
@@ -3195,7 +3221,7 @@ mod dflash_graphs {
                 embeds_stage.slice_set(&embeds.to_dtype(body.dtype)?.contiguous()?, 0, 0)?;
                 let recorded = capture(&dev, || {
                     let pos = ring.rope_positions(t)?;
-                    let (cos, sin) = body.device_rope.cos_sin(&pos, body.dtype)?;
+                    let (cos, sin) = body.device_rope.cos_sin(&pos, body.rope_dtype())?;
                     let out = dflash.block_ring_core(ring, &embeds_stage, &cos, &sin)?;
                     out_stage.slice_set(&out.contiguous()?, 0, 0)?;
                     Ok(())

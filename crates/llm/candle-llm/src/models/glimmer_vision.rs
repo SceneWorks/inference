@@ -4,7 +4,7 @@
 use crate::primitives::{
     attention::sdpa_gqa_f32,
     nn::{gelu_erf, layer_norm, linear, rms_norm_unscaled},
-    rope::apply_rope,
+    rope::{apply_glimmer_rope, Rope},
     AttnMask, Weights,
 };
 use crate::{Error, Result};
@@ -111,8 +111,7 @@ impl Block {
         let project = |p: &Affine, rotate: bool| -> Result<Tensor> {
             let y = p.project(&z)?.reshape((1, n, heads, d))?;
             let y = if rotate {
-                apply_rope(&y.to_dtype(DType::F32)?, &layout.cos, &layout.sin, false)?
-                    .to_dtype(y.dtype())?
+                apply_glimmer_rope(&y, &layout.cos, &layout.sin)?
             } else {
                 y
             };
@@ -159,7 +158,7 @@ struct Layout {
     sin: Tensor,
 }
 impl Layout {
-    fn new(grid: Grid, d: usize, device: &Device) -> Result<Self> {
+    fn new(grid: Grid, axis: &Rope, device: &Device) -> Result<Self> {
         let n = grid.height * grid.width;
         let mut order = Vec::with_capacity(n);
         let mut inverse = vec![0u32; n];
@@ -171,16 +170,14 @@ impl Layout {
                 order.push(pos as u32);
             }
         }
-        let inv: Vec<_> = (0..d / 4)
-            .map(|i| (g::VISION_ROPE_THETA as f32).powf(-(i as f32) / (d / 4) as f32))
-            .collect();
-        let mut angles = Vec::with_capacity(n * d / 2);
+        let inv = axis.inv_freq();
+        let mut angles = Vec::with_capacity(n * axis.dim());
         for &pos in &order {
             for axis in [pos as usize % grid.width, pos as usize / grid.width] {
                 angles.extend(inv.iter().map(|freq| (axis + 1) as f32 * freq));
             }
         }
-        let angles = Tensor::from_vec(angles, (1, n, d / 2), device)?;
+        let angles = Tensor::from_vec(angles, (1, n, axis.dim()), device)?;
         let full = Tensor::cat(&[&angles, &angles], 2)?;
         Ok(Self {
             order: Tensor::from_vec(order, n, device)?,
@@ -193,6 +190,7 @@ impl Layout {
 }
 
 pub(crate) struct Vision {
+    axis: Rope,
     patch: Affine,
     table: Tensor,
     pre: Affine,
@@ -221,6 +219,11 @@ impl Vision {
             return Err(Error::Config("Glimmer vision invalid head geometry".into()));
         }
         Ok(Self {
+            axis: Rope::glimmer(
+                width / heads / 2,
+                g::VISION_ROPE_THETA as f32,
+                table.device(),
+            )?,
             patch: Affine::load(
                 w,
                 "model.vision_tower.patch_embedder.patch_embedding",
@@ -271,7 +274,7 @@ impl Vision {
             let x = Tensor::from_vec(rows.values, (rows.rows, rows.features), device)?
                 .to_dtype(self.table.dtype())?;
             let z = (self.patch.project(&x)? + self.positions(grid)?)?;
-            let layout = Layout::new(grid, z.dim(1)? / self.heads, device)?;
+            let layout = Layout::new(grid, &self.axis, device)?;
             let mut h = self.pre.norm(&z)?.index_select(&layout.order, 0)?;
             for block in &self.blocks {
                 crate::decode::cancel::check_canceled()?;
@@ -390,7 +393,10 @@ mod tests {
             width: 34,
             video: false,
         };
-        let layout = Layout::new(grid, 96, &Device::Cpu).unwrap();
+        let axis = Rope::glimmer(48, g::VISION_ROPE_THETA as f32, &Device::Cpu).unwrap();
+        let layout = Layout::new(grid, &axis, &Device::Cpu).unwrap();
+        assert_eq!(layout.cos.dims(), &[1, 1224, 96]);
+        assert_eq!(layout.sin.dims(), &[1, 1224, 96]);
         assert_eq!(layout.windows, vec![1024, 64, 128, 8]);
         let x = Tensor::arange(0u32, 1224u32, &Device::Cpu).unwrap();
         let roundtrip = x
