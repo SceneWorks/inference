@@ -366,3 +366,32 @@ impl NativeProof {
         serde_json::to_writer_pretty(file, &receipt).map_err(|e| e.to_string())
     }
 }
+
+/// An unavailable explicit proposer resolves to plain decoding with the
+/// shared reason. This path is exclusive to the negative control.
+pub(crate) fn plain_reason<'a>(
+    report: &'a core_llm::DecodeReport,
+    off: &core_llm::DecodeReport,
+    reason: &str,
+) -> Option<&'a str> {
+    if report.proposer != core_llm::ProposerKind::None
+        || report.draft.is_some()
+        || report.draft_tokens.is_some()
+        || report.proposed_tokens != 0
+        || report.accepted_tokens != 0
+        || report.replay_forwards != 0
+        // Compare against the same backend's actual plain target steps.
+        || report.verify_steps != off.verify_steps
+        || report.target_forwards != off.target_forwards
+        || report.tree_verify.is_some()
+        || report.speculative_demoted_at.is_some()
+        || report.target_forwards == 0
+    {
+        return None;
+    }
+    report
+        .fallbacks
+        .iter()
+        .find(|s| s.as_str() == reason)
+        .map(String::as_str)
+}
