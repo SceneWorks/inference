@@ -35,6 +35,22 @@ pub(super) fn validate_snapshot(
     Ok(cfg)
 }
 
+impl LlamaProvider {
+    /// Transfer only the frozen text decoder and the seal that selected its shards.
+    /// Drop all serving state before creating training buffers.
+    pub(crate) fn into_glimmer_training_base(
+        self,
+    ) -> CoreResult<(CausalLm, core_llm::adapter::glimmer::Base)> {
+        let (Decoder::Causal(model), Some(tower)) = (self.model, self.glimmer_vision) else {
+            return Err(CoreError::Unsupported(
+                "expected sealed Glimmer decoder".into(),
+            ));
+        };
+        tower.ensure_unchanged()?;
+        Ok((model, tower.base().clone()))
+    }
+}
+
 /// The static cache reserves the requested generation plus the whole
 /// speculative overrun. Leave room for the anchor in a local verification
 /// block, and never reject a valid context just to reserve optional drafts.

@@ -52,7 +52,7 @@ use crate::primitives::moe::ExpertPart;
 
 /// Maximum sequence positions projected through `lm_head` + F32 log-softmax at once inside the
 /// final checkpoint segment. Bounds vocab logits + backward memory on 248K-vocab Qwen4 models.
-const LOSS_LM_HEAD_CHUNK_TOKENS: usize = 64;
+pub(crate) const LOSS_LM_HEAD_CHUNK_TOKENS: usize = 64;
 
 /// Allocation domain that failed pre-load training admission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -962,6 +962,13 @@ pub fn admit_qwen_training_before_load(
         policy,
     )?;
 
+    check_training_budget(estimate, budget)
+}
+
+pub(crate) fn check_training_budget(
+    estimate: QwenTrainingMemoryEstimate,
+    budget: TrainingMemoryBudget,
+) -> TrainingResult<QwenTrainingMemoryEstimate> {
     if estimate.total_device_bytes > budget.job_budget_bytes {
         return Err(QwenTrainingError::InsufficientMemory {
             domain: MemoryDomain::JobBudget,
@@ -1221,6 +1228,47 @@ impl SplitMix64 {
         let u = ((self.next_u64() >> 40) as f32) / ((1u64 << 24) as f32);
         (u * 2.0 - 1.0) * bound
     }
+}
+
+/// Stable per-target seeding, including the optional proof-only nonzero B.
+pub(crate) fn init_lora_pair(
+    device: &Device,
+    init_seed: u64,
+    layer: usize,
+    target_idx: usize,
+    (out_features, in_features): (usize, usize),
+    packed_rank: usize,
+    nonzero_b: bool,
+) -> TrainingResult<(Var, Var)> {
+    let target_seed = init_seed
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(((layer as u64) << 16) ^ (target_idx as u64 + 1));
+    let mut rng = SplitMix64::new(target_seed);
+    let a_bound = (1.0f32 / (in_features as f32).sqrt()).min(0.1);
+    let a_vals: Vec<f32> = (0..packed_rank * in_features)
+        .map(|_| rng.next_uniform(a_bound))
+        .collect();
+    let lora_a = Var::from_tensor(&Tensor::from_vec(
+        a_vals,
+        (packed_rank, in_features),
+        device,
+    )?)?;
+
+    let lora_b = if nonzero_b {
+        let b_bound = (0.05f32 / (packed_rank as f32).sqrt()).min(0.05);
+        let b_vals: Vec<f32> = (0..out_features * packed_rank)
+            .map(|_| rng.next_uniform(b_bound))
+            .collect();
+        Var::from_tensor(&Tensor::from_vec(
+            b_vals,
+            (out_features, packed_rank),
+            device,
+        )?)?
+    } else {
+        Var::zeros((out_features, packed_rank), DType::F32, device)?
+    };
+
+    Ok((lora_a, lora_b))
 }
 
 /// One trainable LoRA target bound to `(layer, projection)` with master F32 `Var`s.
@@ -1504,34 +1552,15 @@ impl QwenTrainableLora {
                     reason: "rank * num_experts overflow".into(),
                 })?;
 
-            let target_seed = lora_spec
-                .init_seed
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                .wrapping_add(((layer as u64) << 16) ^ (target_idx as u64 + 1));
-            let mut rng = SplitMix64::new(target_seed);
-            let a_bound = (1.0f32 / (in_features as f32).sqrt()).min(0.1);
-            let a_vals: Vec<f32> = (0..packed_rank * in_features)
-                .map(|_| rng.next_uniform(a_bound))
-                .collect();
-            let lora_a = Var::from_tensor(&Tensor::from_vec(
-                a_vals,
-                (packed_rank, in_features),
+            let (lora_a, lora_b) = init_lora_pair(
                 &model.device,
-            )?)?;
-
-            let lora_b = if nonzero_b {
-                let b_bound = (0.05f32 / (packed_rank as f32).sqrt()).min(0.05);
-                let b_vals: Vec<f32> = (0..out_features * packed_rank)
-                    .map(|_| rng.next_uniform(b_bound))
-                    .collect();
-                Var::from_tensor(&Tensor::from_vec(
-                    b_vals,
-                    (out_features, packed_rank),
-                    &model.device,
-                )?)?
-            } else {
-                Var::zeros((out_features, packed_rank), DType::F32, &model.device)?
-            };
+                lora_spec.init_seed,
+                layer,
+                target_idx,
+                (out_features, in_features),
+                packed_rank,
+                nonzero_b,
+            )?;
 
             install_slot(&mut layer_slots[layer], proj, target_idx)?;
             targets.push(TrainableLoraTarget {
@@ -1730,25 +1759,6 @@ impl QwenTrainableLora {
                 },
             ));
         }
-        let encode = |vals: &[f32]| -> Vec<u8> {
-            match export_dtype {
-                SafetensorsDType::F32 => {
-                    let mut bytes = Vec::with_capacity(vals.len() * 4);
-                    for &v in vals {
-                        bytes.extend_from_slice(&v.to_le_bytes());
-                    }
-                    bytes
-                }
-                SafetensorsDType::BF16 => {
-                    let mut bytes = Vec::with_capacity(vals.len() * 2);
-                    for &v in vals {
-                        bytes.extend_from_slice(&half::bf16::from_f32(v).to_le_bytes());
-                    }
-                    bytes
-                }
-                _ => unreachable!("export_dtype validated above"),
-            }
-        };
         let mut out = Vec::with_capacity(self.targets.len());
         for t in &self.targets {
             let a_vec = t
@@ -1772,11 +1782,31 @@ impl QwenTrainableLora {
                 rank: t.rank,
                 in_features: t.in_features,
                 out_features: t.out_features,
-                lora_a_bytes: encode(&a_vec),
-                lora_b_bytes: encode(&b_vec),
+                lora_a_bytes: encode_factor(&a_vec, export_dtype),
+                lora_b_bytes: encode_factor(&b_vec, export_dtype),
             });
         }
         Ok(out)
+    }
+}
+
+pub(crate) fn encode_factor(vals: &[f32], export_dtype: SafetensorsDType) -> Vec<u8> {
+    match export_dtype {
+        SafetensorsDType::F32 => {
+            let mut bytes = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            bytes
+        }
+        SafetensorsDType::BF16 => {
+            let mut bytes = Vec::with_capacity(vals.len() * 2);
+            for &v in vals {
+                bytes.extend_from_slice(&half::bf16::from_f32(v).to_le_bytes());
+            }
+            bytes
+        }
+        _ => unreachable!("export_dtype validated above"),
     }
 }
 
@@ -2604,6 +2634,35 @@ pub fn masked_cross_entropy_loss(
     Ok((weighted_nll * (1.0 / mask_sum))?)
 }
 
+/// Native decoders supply their own normalization, language head and logit transform.
+/// The bounded loss, sampler math and head VJP are common.
+pub(crate) trait TrainingHead {
+    fn vocab(&self) -> usize;
+    fn project(&self, hidden: &Tensor) -> TrainingResult<Tensor>;
+    fn chunk_gradient(&self, grads: &GradStore, hidden: &Var) -> TrainingResult<Tensor> {
+        Ok(match grads.get(hidden.as_tensor()) {
+            Some(g) => g.detach().to_dtype(hidden.dtype())?,
+            None => hidden.as_tensor().zeros_like()?,
+        })
+    }
+    fn check_chunk(&self) -> TrainingResult<()> {
+        Ok(())
+    }
+}
+
+impl TrainingHead for Qwen35Model {
+    fn vocab(&self) -> usize {
+        self.cfg.vocab_size as usize
+    }
+    fn project(&self, hidden: &Tensor) -> TrainingResult<Tensor> {
+        let h_norm = match &self.qwen4 {
+            Some(q4) => q4.mixer.mix(hidden)?,
+            None => self.normalize(hidden)?,
+        };
+        Ok(__model_proof_output!(self.project_normalized(&h_norm))?)
+    }
+}
+
 /// Chunked final norm/mixer + `lm_head` + masked cross-entropy loss and boundary cotangent over
 /// detached `[B, S, stream_width]` state `h`.
 ///
@@ -2612,8 +2671,8 @@ pub fn masked_cross_entropy_loss(
 /// extracting the detached chunk cotangent (or zeros for an unmasked chunk), and dropping the
 /// chunk's `GradStore` and vocab-sized intermediates before advancing to the next chunk. Peak
 /// vocab memory is strictly `O(1 chunk)` regardless of sequence length `S`.
-fn chunked_head_loss_and_cotangent(
-    model: &Qwen35Model,
+pub(crate) fn chunked_head_loss_and_cotangent(
+    model: &impl TrainingHead,
     h_detached: &Tensor,
     target_ids: &[Vec<u32>],
     loss_mask: &[Vec<f32>],
@@ -2621,13 +2680,14 @@ fn chunked_head_loss_and_cotangent(
 ) -> TrainingResult<(f32, Tensor)> {
     let (b, s, stream_width) = h_detached.dims3()?;
     let h_dtype = h_detached.dtype();
-    let vocab = model.cfg.vocab_size as usize;
+    let vocab = model.vocab();
     let dev = h_detached.device();
     let mut total_loss_f64 = 0.0f64;
     let mut any_supervised = false;
     let mut cot_chunks: Vec<Tensor> = Vec::with_capacity(s.div_ceil(LOSS_LM_HEAD_CHUNK_TOKENS));
 
     for start in (0..s).step_by(LOSS_LM_HEAD_CHUNK_TOKENS) {
+        model.check_chunk()?;
         let len = LOSS_LM_HEAD_CHUNK_TOKENS.min(s - start);
         let mut chunk_targets = Vec::with_capacity(b * len);
         let mut chunk_mask = Vec::with_capacity(b * len);
@@ -2650,11 +2710,7 @@ fn chunked_head_loss_and_cotangent(
 
         let h_slice = h_detached.narrow(1, start, len)?.contiguous()?.detach();
         let h_chunk_var = Var::from_tensor(&h_slice)?;
-        let h_norm = match &model.qwen4 {
-            Some(q4) => q4.mixer.mix(h_chunk_var.as_tensor())?,
-            None => model.normalize(h_chunk_var.as_tensor())?,
-        };
-        let logits = __model_proof_output!(model.project_normalized(&h_norm))?;
+        let logits = model.project(h_chunk_var.as_tensor())?;
         let n = b * len;
         let logits_2d = logits.reshape((n, vocab))?.to_dtype(DType::F32)?;
         let max_val = logits_2d.max_keepdim(1)?.detach();
@@ -2669,10 +2725,7 @@ fn chunked_head_loss_and_cotangent(
         total_loss_f64 += f64::from(chunk_loss.to_dtype(DType::F32)?.to_scalar::<f32>()?);
 
         let chunk_grads = chunk_loss.backward()?;
-        let g_chunk = match chunk_grads.get(h_chunk_var.as_tensor()) {
-            Some(g) => g.detach().to_dtype(h_dtype)?,
-            None => h_chunk_var.as_tensor().zeros_like()?,
-        };
+        let g_chunk = model.chunk_gradient(&chunk_grads, &h_chunk_var)?;
         // Drop chunk autograd graph & vocab-sized tensors before moving to the next chunk.
         drop(chunk_grads);
         drop(chunk_loss);
@@ -2682,7 +2735,6 @@ fn chunked_head_loss_and_cotangent(
         drop(shifted);
         drop(logits_2d);
         drop(logits);
-        drop(h_norm);
         drop(h_chunk_var);
         cot_chunks.push(g_chunk);
     }
@@ -3171,7 +3223,6 @@ pub(crate) fn grpo_turn_ref_logprobs(
     sampling_support: &SamplingSupport,
 ) -> TrainingResult<Vec<f32>> {
     validate_grpo_sampling_support(sampling_support, 0)?;
-    let temperature = grpo_logprob_temperature(sampling_support);
     let Qwen35Stack::Resident(layers) = &model.stack else {
         return Err(QwenTrainingError::UnsupportedArchitecture {
             reason: "resident decoder stack required".into(),
@@ -3186,7 +3237,6 @@ pub(crate) fn grpo_turn_ref_logprobs(
             ),
         });
     }
-    let vocab = model.cfg.vocab_size as usize;
     let prep = prepare_sequence_inputs(model, &[input_ids.to_vec()])?;
     let empty_slots = LayerTargetSlots::default();
 
@@ -3208,44 +3258,55 @@ pub(crate) fn grpo_turn_ref_logprobs(
         }
         trim_cuda_mem_pool(&model.device);
 
-        let tail_start = prompt_len - 1;
-        let mut out = Vec::with_capacity(g);
-        let mut offset = 0usize;
-        while offset < g {
-            let len = LOSS_LM_HEAD_CHUNK_TOKENS.min(g - offset);
-            let h_chunk = h
-                .narrow(1, tail_start + offset, len)?
-                .contiguous()?
-                .detach();
-            let h_norm = match &model.qwen4 {
-                Some(q4) => q4.mixer.mix(&h_chunk)?,
-                None => model.normalize(&h_chunk)?,
-            };
-            let logits = __model_proof_output!(model.project_normalized(&h_norm))?;
-            let logits_f32 = logits.reshape((len, vocab))?.to_dtype(DType::F32)?;
-            let chunk_ids = &sampled_ids[offset..offset + len];
-            let plan = if grpo_support_requires_filtering(sampling_support) {
-                let host_logits = logits_f32
-                    .detach()
-                    .to_device(&Device::Cpu)?
-                    .flatten_all()?
-                    .to_vec1::<f32>()?;
-                let rows: Vec<&[f32]> = host_logits.chunks_exact(vocab).collect();
-                build_grpo_filtered_support_plan(&rows, chunk_ids, sampling_support)?
-            } else {
-                None
-            };
-            let scaled = (&logits_f32 * (1.0 / temperature))?;
-            let picked = candle_processed_selected_logprobs(&scaled, chunk_ids, plan.as_ref())?
-                .to_device(&Device::Cpu)?
-                .to_vec1::<f32>()?;
-            out.extend_from_slice(&picked);
-            offset += len;
-        }
+        let out = chunked_reference_logprobs(model, &h, prompt_len, sampled_ids, sampling_support)?;
         drop(h);
         trim_cuda_mem_pool(&model.device);
         Ok(out)
     })
+}
+
+pub(crate) fn chunked_reference_logprobs(
+    model: &impl TrainingHead,
+    h: &Tensor,
+    prompt_len: usize,
+    sampled_ids: &[u32],
+    sampling_support: &SamplingSupport,
+) -> TrainingResult<Vec<f32>> {
+    let temperature = grpo_logprob_temperature(sampling_support);
+    let g = sampled_ids.len();
+    let vocab = model.vocab();
+    let tail_start = prompt_len - 1;
+    let mut out = Vec::with_capacity(g);
+    let mut offset = 0usize;
+    while offset < g {
+        model.check_chunk()?;
+        let len = LOSS_LM_HEAD_CHUNK_TOKENS.min(g - offset);
+        let h_chunk = h
+            .narrow(1, tail_start + offset, len)?
+            .contiguous()?
+            .detach();
+        let logits = model.project(&h_chunk)?;
+        let logits_f32 = logits.reshape((len, vocab))?.to_dtype(DType::F32)?;
+        let chunk_ids = &sampled_ids[offset..offset + len];
+        let plan = if grpo_support_requires_filtering(sampling_support) {
+            let host_logits = logits_f32
+                .detach()
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let rows: Vec<&[f32]> = host_logits.chunks_exact(vocab).collect();
+            build_grpo_filtered_support_plan(&rows, chunk_ids, sampling_support)?
+        } else {
+            None
+        };
+        let scaled = (&logits_f32 * (1.0 / temperature))?;
+        let picked = candle_processed_selected_logprobs(&scaled, chunk_ids, plan.as_ref())?
+            .to_device(&Device::Cpu)?
+            .to_vec1::<f32>()?;
+        out.extend_from_slice(&picked);
+        offset += len;
+    }
+    Ok(out)
 }
 
 /// Manual per-layer segmented VJP gradient-checkpointed GRPO forward + backward over one rollout
@@ -3290,90 +3351,18 @@ pub(crate) fn grpo_turn_forward_and_backward_checkpointed(
     }
 
     let prep = prepare_sequence_inputs(model, &[turn.input_ids.to_vec()])?;
-    let vocab = model.cfg.vocab_size as usize;
 
     with_op_mode(OpMode::Composable, || {
         // 1. Stash forward: retain ONLY detached boundary tensors across layers with `no_grad = true`.
         let mut states = stash_forward_layers(layers, &prep, lora, &model.device)?;
         let h_last = states.pop().expect("final layer state");
-        let (b, _s, stream_width) = h_last.dims3()?;
-        let h_dtype = h_last.dtype();
-        let dev = h_last.device();
-
-        // 2. Chunked GRPO tail loss + cotangent ONLY over `[prompt_len - 1 .. prompt_len - 1 + G]`.
-        let tail_start = turn.prompt_len - 1;
-        let mut cot_chunks: Vec<Tensor> = Vec::new();
-        if tail_start > 0 {
-            cot_chunks.push(Tensor::zeros((b, tail_start, stream_width), h_dtype, dev)?);
-        }
-
-        let mut total_loss_contrib = 0.0f64;
-        let mut policy_loss_sum = 0.0f64;
-        let mut kl_sum = 0.0f64;
-        let mut clipped_tokens = 0usize;
-
-        let mut offset = 0usize;
-        while offset < g {
-            let len = LOSS_LM_HEAD_CHUNK_TOKENS.min(g - offset);
-            let h_slice = h_last
-                .narrow(1, tail_start + offset, len)?
-                .contiguous()?
-                .detach();
-            let h_chunk_var = Var::from_tensor(&h_slice)?;
-            let h_norm = match &model.qwen4 {
-                Some(q4) => q4.mixer.mix(h_chunk_var.as_tensor())?,
-                None => model.normalize(h_chunk_var.as_tensor())?,
-            };
-            let logits = __model_proof_output!(model.project_normalized(&h_norm))?;
-            let logits_2d = logits.reshape((len, vocab))?;
-            let breakdown = candle_grpo_surrogate_and_kl_loss_tensors(
-                &logits_2d,
-                &turn.sampled_ids[offset..offset + len],
-                &turn.behavior_logprobs[offset..offset + len],
-                turn.ref_logprobs.map(|r| &r[offset..offset + len]),
-                &turn.sampled_action_mask[offset..offset + len],
-                turn.sampling_support,
-                turn.advantage,
-                turn.clip_eps_low,
-                turn.clip_eps_high,
-                turn.kl_beta,
-                turn.group_token_denom,
-            )?;
-
-            total_loss_contrib += f64::from(
-                breakdown
-                    .total_loss
-                    .to_dtype(DType::F32)?
-                    .to_scalar::<f32>()?,
-            );
-            policy_loss_sum += breakdown.policy_loss_sum;
-            kl_sum += breakdown.kl_sum;
-            clipped_tokens = clipped_tokens.saturating_add(breakdown.clipped_tokens);
-
-            let chunk_grads = breakdown.total_loss.backward()?;
-            let g_chunk = match chunk_grads.get(h_chunk_var.as_tensor()) {
-                Some(g) => g.detach().to_dtype(h_dtype)?,
-                None => h_chunk_var.as_tensor().zeros_like()?,
-            };
-            drop(chunk_grads);
-            drop(breakdown);
-            drop(logits_2d);
-            drop(logits);
-            drop(h_norm);
-            drop(h_chunk_var);
-            cot_chunks.push(g_chunk);
-            offset += len;
-        }
-        drop(h_last);
-        trim_cuda_mem_pool(&model.device);
-
-        let cot = if cot_chunks.len() == 1 {
-            cot_chunks.pop().expect("single chunk")
-        } else {
-            Tensor::cat(&cot_chunks, 1)?
-        };
-        drop(cot_chunks);
-
+        let GrpoHeadOutput {
+            total_loss_contrib,
+            policy_loss_sum,
+            kl_sum,
+            clipped_tokens,
+            cot,
+        } = chunked_grpo_loss_and_cotangent(model, h_last, turn)?;
         // 3. Reverse per-layer checkpointed VJP using per-expert leaf `Var`s.
         let master = backward_layers_checkpointed(layers, states, &prep, lora, cot, &model.device)?;
 
@@ -3384,6 +3373,101 @@ pub(crate) fn grpo_turn_forward_and_backward_checkpointed(
             clipped_tokens,
             grads: master,
         })
+    })
+}
+
+pub(crate) struct GrpoHeadOutput {
+    pub total_loss_contrib: f64,
+    pub policy_loss_sum: f64,
+    pub kl_sum: f64,
+    pub clipped_tokens: usize,
+    pub cot: Tensor,
+}
+
+pub(crate) fn chunked_grpo_loss_and_cotangent(
+    model: &impl TrainingHead,
+    h_last: Tensor,
+    turn: &CandleGrpoTurnInput<'_>,
+) -> TrainingResult<GrpoHeadOutput> {
+    let g = turn.sampled_ids.len();
+    let vocab = model.vocab();
+    let (b, _s, stream_width) = h_last.dims3()?;
+    let h_dtype = h_last.dtype();
+    let dev = h_last.device().clone();
+
+    // 2. Chunked GRPO tail loss + cotangent ONLY over `[prompt_len - 1 .. prompt_len - 1 + G]`.
+    let tail_start = turn.prompt_len - 1;
+    let mut cot_chunks: Vec<Tensor> = Vec::new();
+    if tail_start > 0 {
+        cot_chunks.push(Tensor::zeros((b, tail_start, stream_width), h_dtype, &dev)?);
+    }
+
+    let mut total_loss_contrib = 0.0f64;
+    let mut policy_loss_sum = 0.0f64;
+    let mut kl_sum = 0.0f64;
+    let mut clipped_tokens = 0usize;
+
+    let mut offset = 0usize;
+    while offset < g {
+        model.check_chunk()?;
+        let len = LOSS_LM_HEAD_CHUNK_TOKENS.min(g - offset);
+        let h_slice = h_last
+            .narrow(1, tail_start + offset, len)?
+            .contiguous()?
+            .detach();
+        let h_chunk_var = Var::from_tensor(&h_slice)?;
+        let logits = model.project(h_chunk_var.as_tensor())?;
+        let logits_2d = logits.reshape((len, vocab))?;
+        let breakdown = candle_grpo_surrogate_and_kl_loss_tensors(
+            &logits_2d,
+            &turn.sampled_ids[offset..offset + len],
+            &turn.behavior_logprobs[offset..offset + len],
+            turn.ref_logprobs.map(|r| &r[offset..offset + len]),
+            &turn.sampled_action_mask[offset..offset + len],
+            turn.sampling_support,
+            turn.advantage,
+            turn.clip_eps_low,
+            turn.clip_eps_high,
+            turn.kl_beta,
+            turn.group_token_denom,
+        )?;
+
+        total_loss_contrib += f64::from(
+            breakdown
+                .total_loss
+                .to_dtype(DType::F32)?
+                .to_scalar::<f32>()?,
+        );
+        policy_loss_sum += breakdown.policy_loss_sum;
+        kl_sum += breakdown.kl_sum;
+        clipped_tokens = clipped_tokens.saturating_add(breakdown.clipped_tokens);
+
+        let chunk_grads = breakdown.total_loss.backward()?;
+        let g_chunk = model.chunk_gradient(&chunk_grads, &h_chunk_var)?;
+        drop(chunk_grads);
+        drop(breakdown);
+        drop(logits_2d);
+        drop(logits);
+        drop(h_chunk_var);
+        cot_chunks.push(g_chunk);
+        offset += len;
+    }
+    drop(h_last);
+    trim_cuda_mem_pool(&dev);
+
+    let cot = if cot_chunks.len() == 1 {
+        cot_chunks.pop().expect("single chunk")
+    } else {
+        Tensor::cat(&cot_chunks, 1)?
+    };
+    drop(cot_chunks);
+
+    Ok(GrpoHeadOutput {
+        total_loss_contrib,
+        policy_loss_sum,
+        kl_sum,
+        clipped_tokens,
+        cot,
     })
 }
 

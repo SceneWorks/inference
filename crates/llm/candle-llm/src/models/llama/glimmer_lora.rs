@@ -18,6 +18,23 @@ type Slots = LinearAdapters<{ Target::ALL.len() }>;
 pub(super) struct Layer(Option<Arc<Slots>>);
 
 impl Layer {
+    /// Training builds transposes from the current F32 leaves on each replay.
+    /// Retaining them across optimizer updates would freeze the previous step.
+    pub(super) fn for_replay<'a>(
+        factors: impl Iterator<Item = (Target, &'a Tensor, &'a Tensor, f64)>,
+        tracked: bool,
+    ) -> Result<Self> {
+        let mut slots = Slots::default();
+        let leaf = |x: &Tensor| if tracked { x.clone() } else { x.detach() };
+        for (kind, a, b, scale) in factors {
+            slots.insert(
+                kind as usize,
+                LinearFactors::new(&leaf(a), &leaf(b), DType::F32, scale)?,
+            );
+        }
+        Ok(Self(slots.active().then(|| Arc::new(slots))))
+    }
+
     #[inline]
     pub(super) fn add(&self, projection: Target, x: &Tensor, base: Tensor) -> Result<Tensor> {
         match &self.0 {

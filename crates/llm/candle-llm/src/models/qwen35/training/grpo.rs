@@ -580,7 +580,7 @@ where
     })
 }
 
-fn build_turn_inputs(turn: &core_llm::training::RolloutTurn) -> (Vec<u32>, Vec<f32>) {
+pub(crate) fn build_turn_inputs(turn: &core_llm::training::RolloutTurn) -> (Vec<u32>, Vec<f32>) {
     let prompt_len = turn.prompt_token_ids.len();
     let g = turn.sampled_token_ids.len();
     let mut input_ids = Vec::with_capacity(prompt_len + g - 1);
