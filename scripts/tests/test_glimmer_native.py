@@ -133,7 +133,7 @@ class NativeGlimmerMetadata(unittest.TestCase):
             controller.exact_request('adapter',dict(request('adapter','mlx','mlx_q8','native-bf16kv'),adapted_bf16_reference=None),SOURCE)
 
     def test_profiles_and_shared_request_discriminator(self):
-        text=(controller.ROOT/controller.CALLER).read_text()
+        text=(controller.ROOT/controller.CALLER).read_text(encoding='utf-8')
         for kind in controller.KINDS:
             name=controller.selection(kind)
             expected=controller.caller_fragment(kind,text)
@@ -170,14 +170,20 @@ class NativeGlimmerMetadata(unittest.TestCase):
         paths=('Cargo.toml','Cargo.lock','vendor','crates','scripts',' .github'.strip())
         identity=dict(revision=SOURCE,tree='c'*40)
         shared=SimpleNamespace(SOURCE_CLOSURE_PATHS=paths,source_identity=mock.Mock(return_value=identity))
+        read_text=Path.read_text
+        caller=controller.ROOT/controller.CALLER
+        def windows_read(path,encoding=None,**kwargs):
+            return read_text(path,encoding=encoding or 'cp1252',**kwargs)
         def git(*args):
             if args==('rev-parse','HEAD'):return SOURCE
             if args[:3]==('ls-tree','HEAD','--'):return 'tree-object:'+args[3]
             raise AssertionError(args)
         with mock.patch.dict(sys.modules,{'scripts.ci.glimmer_source_closure':shared}),mock.patch.object(controller,'git',side_effect=git), \
-                mock.patch.object(controller.native,'repository_identity',return_value=identity),mock.patch.object(controller,'metadata',return_value={}), \
-                mock.patch.object(controller.snapshots,'staged_model',return_value={}),mock.patch.object(controller,'digest',return_value='d'*64):
+                mock.patch.object(controller.native,'repository_identity',return_value=identity),mock.patch.object(controller,'metadata',return_value={}) as metadata, \
+                mock.patch.object(controller.snapshots,'staged_model',return_value={}),mock.patch.object(controller,'digest',return_value='d'*64), \
+                mock.patch.object(Path,'read_text',windows_read):
             planned=controller.plan('draft',value,SOURCE)
+            metadata.assert_called_once_with(value,SOURCE,read_text(caller,encoding='utf-8'))
             shared.source_identity.assert_called_once_with(SOURCE,controller.ROOT)
             for path in paths:self.assertEqual(planned['native_files'][path+'#git-object'],'tree-object:'+path)
             shared.source_identity.side_effect=ValueError('changed shared kernel or supervisor closure')

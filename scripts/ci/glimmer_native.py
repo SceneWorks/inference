@@ -216,7 +216,7 @@ def git(*args):
     return subprocess.check_output(['git',*args],cwd=ROOT,text=True,encoding='utf-8').strip()
 
 
-def metadata(request,source):
+def metadata(request,source,caller):
     manifest=quant_art.read_json(ROOT/quant_ctrl.MODEL_FILES)
     model=draft_fmt.target_model(request['build'],manifest)
     bref=request['bf16_reference']['source_sha']
@@ -233,7 +233,7 @@ def metadata(request,source):
         old_target=json.loads(git('show',f'{ancestor}:{quant_ctrl.MODEL_FILES}'))
         if (draft_fmt.pinned_draft(request['draft_tier'],old_manifest)!=draft or draft_fmt.pinned_draft(request['draft_tier'],previous)!=draft
                 or draft_fmt.target_model(request['build'],old_target)!=target or target!=model
-                or draft_ctrl.caller_fragment(git('show',f'{ancestor}:{CALLER}'))!=draft_ctrl.caller_fragment((ROOT/CALLER).read_text())):
+                or draft_ctrl.caller_fragment(git('show',f'{ancestor}:{CALLER}'))!=draft_ctrl.caller_fragment(caller)):
             raise ValueError('native draft reference source, pairing or selected caller changed')
         result.update(draft=draft)
         result['reference_files']['draft']=files
@@ -242,7 +242,7 @@ def metadata(request,source):
         ancestor=request['adapter_reference']['source_sha']
         files=history.checked_files('adapter',files,request['adapter_reference'],request,source)
         old_target=json.loads(git('show',f'{ancestor}:{quant_ctrl.MODEL_FILES}'))
-        if adapter_fmt.model_for(request['build'],old_target)!=adapted_model or adapter_ctrl.caller_route(git('show',f'{ancestor}:{CALLER}'))!=adapter_ctrl.caller_route((ROOT/CALLER).read_text()):
+        if adapter_fmt.model_for(request['build'],old_target)!=adapted_model or adapter_ctrl.caller_route(git('show',f'{ancestor}:{CALLER}'))!=adapter_ctrl.caller_route(caller):
             raise ValueError('native adapter reference source, pairing or selected caller changed')
         adapter_ctrl.verify_references_ancestry(request,source)
         result.update(adapter=adapter)
@@ -258,7 +258,8 @@ def plan(kind,request,source,*,replay=False):
     identity=source_identity(source, ROOT)
     if not replay and exact!=identity:
         raise ValueError('native producer identity differs from the shared release source closure')
-    bound=metadata(request,current if replay else source)
+    caller=(ROOT/CALLER).read_text(encoding='utf-8')
+    bound=metadata(request,current if replay else source,caller)
     common=['scripts/ci/glimmer_native.py','scripts/ci/glimmer_quant_native.py',quant_art.HISTORY,history.PATH,'scripts/ci/glimmer_model_snapshot.py',
             f'scripts/ci/glimmer_{kind}_native.py',workflow(kind),registry_path(kind),proof['source'],
             'crates/llm/test-support/glimmer_native.rs','crates/llm/test-support/glimmer_reference.rs',
@@ -271,7 +272,7 @@ def plan(kind,request,source,*,replay=False):
     files.update({path+'#git-object':git('ls-tree','HEAD','--',path) for path in SOURCE_CLOSURE_PATHS})
     return dict(schema=selection(kind)+'-plan-v1',source=identity,request=request,proof=proof,policy=policy,runner=runner,
                 staged_model=snapshots.staged_model(request['build']),native_files=files,
-                caller_route_sha256=hashlib.sha256(canonical(caller_fragment(kind,(ROOT/CALLER).read_text()))).hexdigest(),**bound)
+                caller_route_sha256=hashlib.sha256(canonical(caller_fragment(kind,caller))).hexdigest(),**bound)
 
 
 def require_checkout(kind,document,env):
