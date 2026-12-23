@@ -290,7 +290,10 @@ class NativeQuantTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'wrong-sized'):
                     comp.verify_scratch(root)
             scales.write_bytes(bytes.fromhex('803f00c0'))
-            self.assertEqual(comp.predictor_digest(scales), hashlib.sha256(struct.pack('<ff', 1., -2.)).hexdigest())
+            with mock.patch.object(comp, 'PREDICTORS', 1):
+                self.assertEqual(comp.bf16_hashes(scales, 1),
+                                 tuple(hashlib.sha256(struct.pack('<'+'f'*len(r), *r)).hexdigest()
+                                       for r in [(1., -2.), (-2.,)]))
 
     def test_w8a16_diagnostic_binds_predictors_source_and_same_input(self):
         comp = ctrl.w8a16_components
@@ -319,7 +322,9 @@ class NativeQuantTests(unittest.TestCase):
         with (tempfile.TemporaryDirectory() as tmp,
               mock.patch.object(comp, 'case', return_value=comp.case()),
               mock.patch.object(comp, 'scratch_hashes', return_value={}),
-              mock.patch.object(comp, 'predictor_digest', return_value='a'*64),
+              mock.patch.object(comp, 'bf16_hashes', return_value=('a'*64, 'a'*64)),
+              mock.patch.object(comp, 'packed_hashes', return_value={k: ('a'*64, 'a'*64) for k in
+                                ('native', 'tiled', 'rounded_native', 'rounded_tiled')}),
               mock.patch.object(ctrl.artifact, 'file_digest', return_value='a'*64),
               mock.patch.object(ctrl.artifact, 'read_json', return_value={'q8_producer_identity': {'id':'v4'}})):
             scratch = Path(tmp)
@@ -344,6 +349,52 @@ class NativeQuantTests(unittest.TestCase):
                 node[field] = bad
                 with self.assertRaises(ValueError, msg=path):
                     comp.verify_report(doc, changed, 'b'*64, Path('quant'), scratch)
+
+            # Consistent substitutions used to pass the cross-arm checks.
+            for plane in ('layer', 'native', 'tiled', 'rounded'):
+                changed = deepcopy(report)
+                pack = changed['packed']['up']
+                if plane == 'layer':
+                    for key in ('observed', 'same_input', 'same_input_chunked'):
+                        changed['layers']['0'][key]['attention']['actual_sha256'] = 'b'*64
+                elif plane == 'native':
+                    for key in ('full', 'chunked', 'gemv_vs_tiled'):
+                        pack[key]['actual_predictor_sha256'] = 'b'*64
+                elif plane == 'tiled':
+                    pack['gemv_vs_tiled']['expected_sha256'] = 'b'*64
+                    pack['tiled_vs_chunked']['actual_sha256'] = 'b'*64
+                else:
+                    pack['rounded']['expected_predictor_sha256'] = 'b'*64
+                with self.assertRaisesRegex(ValueError, 'substituted W8A16 operand', msg=plane):
+                    comp.verify_report(doc, changed, 'b'*64, Path('quant'), scratch)
+
+    def test_w8a16_native_hash_replay_reorders_tiles_and_substitutes_only_decode(self):
+        comp = ctrl.w8a16_components
+        self.assertEqual(comp.round_bf16(struct.pack('<II', 0x3f808000, 0x3f818000)),
+                         struct.pack('<II', 0x3f800000, 0x3f820000))
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(
+                comp, MLP=3, TILES=[2, 1], ROWS=8, PREDICTORS=3, CAPTURE=[2, 2, 1, 1]):
+            folder = Path(tmp)
+            rows = [[3*i+j for j in range(3)] for i in range(8)]
+            def encode(items):
+                return b''.join(struct.pack('<f', value) for r in items for value in r)
+            def pair(items):
+                return tuple(hashlib.sha256(encode(r)).hexdigest() for r in (items, items[-3:]))
+            native = rows[:2] + rows[4:]
+            tiled = deepcopy(native)
+            tiled[-1][1] = 42
+            (folder / 'up.tiles').write_bytes(b''.join(
+                encode([r[a:b] for r in chunk])
+                for chunk in (tiled[:2], tiled[2:4], tiled[4:5], tiled[5:])
+                for a, b in ((0, 2), (2, 3))))
+            (folder / 'up.gemv').write_bytes(encode(native[-2:]))
+            raw = encode(rows)
+            (folder / '0.up').write_bytes(b''.join(raw[i:i+2] for i in range(2, len(raw), 4)))
+            self.assertEqual(comp.packed_hashes(folder, 'up'), dict(
+                native=pair(native), tiled=pair(tiled), rounded_native=pair(native), rounded_tiled=pair(tiled)))
+            (folder / 'up.gemv').write_bytes(encode(tiled[-2:]))
+            with self.assertRaisesRegex(ValueError, 'does not round'):
+                comp.packed_hashes(folder, 'up')
 
     def test_nvfp4_component_policy_and_bounded_geometry(self):
         comp = ctrl.nvfp4_components

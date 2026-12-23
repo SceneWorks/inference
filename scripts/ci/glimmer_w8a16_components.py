@@ -1,6 +1,7 @@
 """Manual W8A16 window diagnostic. Only bounded comparisons leave the guarded job."""
 from __future__ import annotations
 
+from array import array
 import hashlib
 from pathlib import Path
 import struct
@@ -94,12 +95,71 @@ def scratch_hashes(root):
     return {p.relative_to(root).as_posix(): artifact.file_digest(p) for p in verify_scratch(root)}
 
 
-def predictor_digest(path):
-    # BF16 bits are the high half of the exact widening to FP32LE.
-    raw = path.read_bytes()
+def widened(raw):
+    # The stored BF16 bits are the high half of the exact FP32LE widening.
     data = bytearray(len(raw) * 2)
     data[2::4], data[3::4] = raw[::2], raw[1::2]
-    return hashlib.sha256(data).hexdigest()
+    return data
+
+
+def bf16_hashes(path, width):
+    # Bound the verifier independently of the number of captured tokens.
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for block in iter(lambda: stream.read(2 << 20), b''):
+            digest.update(widened(block))
+        stream.seek(-PREDICTORS * width * 2, 2)
+        return digest.hexdigest(), hashlib.sha256(widened(stream.read())).hexdigest()
+
+
+def round_bf16(raw):
+    # Native GEMV and the tiled comparison both round to nearest, ties to
+    # even. An exact widened result has its low sixteen bits cleared.
+    words = array('I', raw)
+    if sys.byteorder != 'little':
+        words.byteswap()
+    result = array('I', ((v + 0x7fff + ((v >> 16) & 1)) & 0xffff0000 for v in words))
+    if sys.byteorder != 'little':
+        result.byteswap()
+    return result.tobytes()
+
+
+def packed_hashes(folder, name):
+    # Stream at most one launch. Native tiles are contiguous within an
+    # output-column slice, while report hashes use row-major FP32LE.
+    hashes = {arm: (hashlib.sha256(), hashlib.sha256())
+              for arm in ('native', 'tiled', 'rounded_native', 'rounded_tiled')}
+    pitch = MLP * 4
+    with ((folder / f'{name}.tiles').open('rb') as tiles,
+          (folder / f'{name}.gemv').open('rb') as gemv,
+          (folder / f'0.{name}').open('rb') as bf16):
+        for i, n in enumerate(CAPTURE):
+            tiled = bytearray(n * pitch)
+            col = 0
+            for width in TILES:
+                size = width * 4
+                for row in range(n):
+                    start = row * pitch + col
+                    tiled[start:start + size] = tiles.read(size)
+                col += size
+            # The last prefill row and all forced steps are predictors.
+            start = 0 if i == 0 else (ROWS - sum(CAPTURE[i:]))
+            tail = min(n, max(0, ROWS - PREDICTORS - start)) * pitch
+            native = gemv.read(pitch) if n == 1 else tiled
+            rounded = round_bf16(native)
+            bf16.seek(start * MLP * 2)
+            if rounded != widened(bf16.read(n * MLP * 2)):
+                raise ValueError('native W8A16 FP32 capture does not round to the actual BF16 rows')
+            for arm, block in [('native', native), ('tiled', tiled), ('rounded_native', rounded),
+                               ('rounded_tiled', round_bf16(tiled) if n == 1 else rounded)]:
+                hashes[arm][0].update(block)
+                hashes[arm][1].update(memoryview(block)[tail:])
+    return {arm: (a.hexdigest(), b.hexdigest()) for arm, (a, b) in hashes.items()}
+
+
+def verify_side(value, side, hashes):
+    if (value[f'{side}_sha256'], value[f'{side}_predictor_sha256']) != hashes:
+        raise ValueError('substituted W8A16 operand or predictor digest')
 
 
 def verify_report(plan, report, plan_sha, quant_root, scratch):
@@ -122,8 +182,7 @@ def verify_report(plan, report, plan_sha, quant_root, scratch):
     folder = scratch / 'window.current'
     for i, value in report['predictors'].items():
         metrics.verify_metrics(value, PREDICTORS, HIDDEN, PREDICTORS)
-        if value['actual_sha256'] != predictor_digest(folder / f'predictor.{i}'):
-            raise ValueError('substituted native window predictor')
+        verify_side(value, 'actual', bf16_hashes(folder / f'predictor.{i}', HIDDEN))
     metrics.verify_metrics(report['logits'], PREDICTORS, VOCAB, PREDICTORS)
     if report['logits']['actual_sha256'] != artifact.file_digest(folder / 'logits.f32le'):
         raise ValueError('substituted native logits')
@@ -139,6 +198,8 @@ def verify_report(plan, report, plan_sha, quant_root, scratch):
                 raise ValueError('incomplete W8A16 operands')
             for key, value in items.items():
                 metrics.verify_metrics(value, ROWS, WIDTHS[key], PREDICTORS)
+                if group == 'observed':
+                    verify_side(value, 'actual', bf16_hashes(folder / f'{i}.{key}', WIDTHS[key]))
                 if group == 'same_input' and not metrics.same_native(value, layer['observed'][key]):
                     raise ValueError('W8A16 local comparison substituted native input')
         for key, effect in layer['chunk_effect'].items():
@@ -155,6 +216,11 @@ def verify_report(plan, report, plan_sha, quant_root, scratch):
         metrics.verify_chunk_effect(pack['full'], pack['chunked'], pack['effect'])
         metrics.verify_chunk_effect(pack['chunked'], pack['gemv_vs_tiled'], pack['tiled_vs_chunked'])
         metrics.verify_metrics(pack['rounded'], DIRECT, MLP, PREDICTORS)
+        hashes = packed_hashes(folder, name)
+        verify_side(pack['full'], 'actual', hashes['native'])
+        verify_side(pack['gemv_vs_tiled'], 'expected', hashes['tiled'])
+        verify_side(pack['rounded'], 'actual', hashes['rounded_native'])
+        verify_side(pack['rounded'], 'expected', hashes['rounded_tiled'])
         if (pack['rounded']['actual_predictor_sha256']
                 != report['layers']['0']['observed'][name]['actual_predictor_sha256']):
             raise ValueError('substituted rounded W8A16 predictor')
