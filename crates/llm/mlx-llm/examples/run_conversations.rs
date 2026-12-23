@@ -212,6 +212,10 @@ fn run_anchor(
     header.insert("family".into(), json!(provider.descriptor().family));
     if let Some(anchor) = anchor {
         header.insert(
+            "glimmer_draft_max_depth".into(),
+            json!(anchor.proposer_depth(&provider.descriptor().capabilities)?),
+        );
+        header.insert(
             "glimmer".into(),
             anchor.settled(
                 provider.glimmer_base(),
@@ -237,8 +241,18 @@ fn run_anchor(
         used: &used,
         peak: Some((&settle, &peak)),
     };
-    let mut document =
-        core_llm_testkit::run_conversations(&measured, scenario, record, header, Some(&memory))?;
+    let mut document = if let Some(mut anchor) = anchor {
+        core_llm_testkit::conversations::run_conversations_with_guard(
+            &measured,
+            scenario,
+            record,
+            header,
+            Some(&memory),
+            &mut anchor,
+        )?
+    } else {
+        core_llm_testkit::run_conversations(&measured, scenario, record, header, Some(&memory))?
+    };
     measured.settle();
     let current = mlx_rs::Stream::task_local_or_default()
         .get_device()

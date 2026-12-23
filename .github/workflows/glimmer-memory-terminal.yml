@@ -53,6 +53,7 @@ jobs:
     timeout-minutes: 300
     env:
       GLIMMER_MEMORY_REQUEST: ${{ inputs.request }}
+      MODEL_PROOF_RUNNER_ENVIRONMENT: ${{ runner.environment }}
       CARGO_PROFILE_RELEASE_STRIP: none
       CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP: none
     steps:
@@ -94,6 +95,7 @@ jobs:
     timeout-minutes: 300
     env:
       GLIMMER_MEMORY_REQUEST: ${{ inputs.request }}
+      MODEL_PROOF_RUNNER_ENVIRONMENT: ${{ runner.environment }}
       CUDA_DEVICE_ORDER: PCI_BUS_ID
       CUDA_COMPUTE_CAP: '120'
       CUDA_PATH: 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9'

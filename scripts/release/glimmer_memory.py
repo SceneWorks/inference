@@ -32,6 +32,7 @@ PROFILE = "glimmer-memory-terminal"
 SCHEMA = "glimmer-native-memory-two-anchor-v1"
 GIB = 1024**3
 BUDGET = 96
+DRAFT_DEPTH = 8
 MODES = {
     "bf16": ("native-bf16kv", "native-bf16kv"),
     "mlx_q8": ("native-bf16kv", "native-bf16kv"),
@@ -91,9 +92,25 @@ def scenario(draft: bool):
                     "max_new_tokens": BUDGET, "turns": [{"images": [IMAGE], "text":
                         "The following station log is context for a photo.\n" + acceptance.logbook(450) +
                         "\nWrite a 500-word detailed description of the photograph, its subject, lighting, colours and setting."}]}
-    if draft:
-        conversation["speculative"] = {"proposer": "block_draft", "depth": 8, "verify": "linear"}
+    conversation["speculative"] = {"proposer": "block_draft", "depth": DRAFT_DEPTH, "verify": "linear"} if draft else "off"
     return {"conversations": [conversation]}
+
+
+def estimator_identity(backend):
+    # Record exact pricing/measurement source content. The release verifier can
+    # distinguish a changed estimator from the still-measured raw observations.
+    engine = "mlx" if backend == "mlx" else "candle"
+    paths = ["crates/contracts/core-llm/src/glimmer/source.rs", "crates/contracts/core-llm/src/glimmer/draft.rs",
+             "crates/contracts/core-llm/src/block_draft.rs", "crates/contracts/core-llm/src/adapter/glimmer.rs",
+             f"crates/llm/{engine}-llm/src/provider.rs", f"crates/llm/{engine}-llm/examples/run_conversations.rs",
+             "crates/llm/test-support/glimmer_memory.rs", "crates/contracts/core-llm/core-llm-testkit/src/conversations.rs",
+             "crates/contracts/core-llm/core-llm-testkit/src/speculative.rs", "scripts/release/glimmer_memory.py"]
+    if backend == "mlx":
+        paths += ["crates/llm/mlx-llm/src/load_memory.rs", "crates/llm/test-support/mlx_memory.rs",
+                  "crates/llm/mlx-llm/src/provider/glimmer.rs"]
+    else:
+        paths += ["crates/llm/candle-llm/src/provider/glimmer.rs", "crates/llm/test-support/cuda_memory.rs"]
+    return {name: sha256(ROOT / name) for name in paths}
 
 
 def make_plan(source_sha, backend, build, adapter, draft, *, device_index, host_gib, device_gib):
@@ -106,17 +123,16 @@ def make_plan(source_sha, backend, build, adapter, draft, *, device_index, host_
     else:
         demand(device_index is None and device_gib is None, "Metal does not use CUDA card settings")
     manifest = load(SOURCE)
-    row = select(manifest["builds"], "build", build)
-    # Reuse the independent pinned metadata validation. Q8 remains refused until
-    # its exact prepared release row is present; there is no BF16 substitution.
-    if build == "bf16":
-        from scripts.ci.glimmer_reference import pinned_build
-        pinned_build(manifest)
-    else:
-        from scripts.ci.glimmer_quant_reference_formats import pinned_model
-        pinned_model(build, manifest)
+    # Shared cold native allowlist includes publisher sidecars absent from the
+    # deliberately frozen oracle inventory. Q8 uses its own exact prepared row.
+    from scripts.ci import glimmer_model_snapshot as snapshots
+    model = snapshots.staged_model(build)
+    base = {"repository": model["repo"], "revision": model["revision"],
+            "files": [{"path": name, "size": model["file_sizes"][name], "sha256": model["sha256"][name]}
+                      for name in sorted(model["sha256"])]}
     return {"schema": SCHEMA, "source_sha": source_sha, "backend": backend, "build": build,
-            "base": pin(row), "adapter": adapter_pin(build, manifest) if adapter else None,
+            "base": base, "native_model": model, "supplemental_manifest_sha256": snapshots.SUPPLEMENT_SHA256,
+            "estimator_identity": estimator_identity(backend), "adapter": adapter_pin(build, manifest) if adapter else None,
             "draft": pin(select(load(DRAFTS)["drafts"], "tier", origin(build)), draft=True) if draft else None,
             "endpoints": dict(zip(ENDPOINTS, MODES[build], strict=True)), "geometry": scenario(draft),
             "image_sha256": sha256(ROOT / IMAGE), "device_index": device_index,
@@ -194,12 +210,14 @@ def capture(plan, binary: Path, output: Path):
     inputs = load(Path(os.environ["GITHUB_EVENT_PATH"]))["inputs"]
     demand(inputs["profile"] == PROFILE and dispatch_plan(json.loads(inputs["glimmer_qualification_request"])) == plan,
            "terminal capture differs from dispatched profile request")
-    repository_identity(plan["source_sha"])
+    source_identity = repository_identity(plan["source_sha"])
+    binary_sha = sha256(binary)
     demand((plan["backend"] == "mlx" and sys.platform == "darwin") or
            (plan["backend"] == "candle-cuda" and os.name == "nt"), "capture backend does not match host")
     output.mkdir(parents=True, exist_ok=False)
     dump(output / "plan.json", plan)
-    snapshot = stage(plan["base"])
+    from scripts.ci import glimmer_model_snapshot as snapshots
+    snapshot = snapshots.stage(plan["native_model"])
     draft = stage(plan["draft"]) if plan["draft"] else None
     adapted = ADAPTERS / plan["adapter"]["origin"] if plan["adapter"] else None
     hardware = device_identity(plan)
@@ -222,11 +240,12 @@ def capture(plan, binary: Path, output: Path):
         # not hash the whole source a second time in an unguarded estimate process.
         supervision = guarded(args, plan["backend"], load_policy(directory / "policy.json"), directory, dict(env), label="capture")
         estimate = load(directory / "record.json")["load_estimate"]
-        key = "required_bytes" if plan["backend"] == "mlx" else "device_required_bytes"
-        demand(0 < estimate[key] <= (plan["device_cap_bytes"] or plan["host_cap_bytes"]),
-               f"{endpoint} load estimate exceeds guarded capacity")
-        dump(directory / "run.json", {"source_sha": plan["source_sha"], "run_id": os.environ["GITHUB_RUN_ID"],
-             "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"], "binary_sha256": sha256(binary), "argv": args,
+        verify_estimate(estimate, plan)
+        demand(sha256(binary) == binary_sha and repository_identity(plan["source_sha"]) == source_identity,
+               "compiled conversation capture or checkout changed during guarded execution")
+        dump(directory / "run.json", {"source_sha": plan["source_sha"], "source_identity": source_identity,
+             "run_id": os.environ["GITHUB_RUN_ID"], "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+             "binary_sha256": binary_sha, "argv": args,
              "hardware": hardware, "load_estimate": estimate, "supervision": supervision,
              "engine_controls": {key: env.get(key) for key in acceptance.qwen4_lora.CUDA_SWITCHES
                                  if plan["backend"] == "candle-cuda"}})
@@ -241,6 +260,17 @@ def number(value, label, *, positive=False, integer=False):
     return value
 
 
+def verify_estimate(estimate, plan):
+    if plan["backend"] == "mlx":
+        required = number(estimate["required_bytes"], "MLX load estimate", positive=True, integer=True)
+        room = number(estimate["working_room_bytes"], "MLX estimated working room", integer=True)
+        demand(required + room <= plan["host_cap_bytes"], "MLX estimate exceeds guarded host capacity")
+    else:
+        host = number(estimate["host_required_bytes"], "CUDA host load estimate", positive=True, integer=True)
+        device = number(estimate["device_required_bytes"], "CUDA device load estimate", positive=True, integer=True)
+        demand(host <= plan["host_cap_bytes"] and device <= plan["device_cap_bytes"], "CUDA estimate exceeds guard")
+
+
 def observed_endpoint(directory, plan, endpoint):
     request, scenario_data, run, record, limits = [load(directory / f"{name}.json") for name in
                                                    ("request", "scenario", "run", "record", "policy")]
@@ -248,7 +278,8 @@ def observed_endpoint(directory, plan, endpoint):
     demand(request == expected and bool(request["draft_path"]) == bool(plan["draft"]) and
            bool(request["adapter_path"]) == bool(plan["adapter"]) and scenario_data == plan["geometry"], "endpoint inputs differ")
     hardware = run["hardware"]
-    demand(run["source_sha"] == plan["source_sha"] and SHA256.fullmatch(run["binary_sha256"]) and
+    demand(run["source_sha"] == run["source_identity"]["revision"] == plan["source_sha"] and
+           SHA.fullmatch(run["source_identity"]["tree"]) and SHA256.fullmatch(run["binary_sha256"]) and
            all(str(run[key]).isdigit() and int(run[key]) > 0 for key in ("run_id", "run_attempt")) and
            limits == policy(plan, hardware), "run/source/guard identity mismatch")
     argv = run["argv"]
@@ -256,20 +287,31 @@ def observed_endpoint(directory, plan, endpoint):
     demand(len(argv) == 5 and argv[1] == "glimmer-anchor" and [path_type(arg).name for arg in argv[2:]] ==
            ["request.json", "scenario.json", "record.json"] and all(path_type(arg).parent.name == endpoint for arg in argv[2:]),
            "wrong native measurement entrypoint")
-    process = run["supervision"]["process"]
-    demand(process["returncode"] == 0 and 0 < process["peak_host_bytes"] <= plan["host_cap_bytes"] and process["samples"],
-           "guarded process failed or did not record a footprint")
+    from scripts.ci.glimmer_quant_native import verify_supervision
+    verify_supervision({"policy": limits}, run["supervision"], argv)
+    hardware = run["hardware"]
     if plan["backend"] == "candle-cuda":
-        from scripts.ci.model_proof_resources import REGISTERED_CUDA_CARDS, shared_owned_completion
-        claim = run["supervision"]["device_claim"]
+        from scripts.ci.model_proof_resources import REGISTERED_CUDA_CARDS
+        live = record["glimmer_cuda_device"]
         demand(REGISTERED_CUDA_CARDS.get(hardware["uuid"]) == plan["device_index"] and
-               claim["device_uuid"] == hardware["uuid"] and shared_owned_completion(claim) and
-               claim["lease_released"] and claim["post_execution_verified"], "CUDA guard lost physical ownership")
-        if process["peak_gpu_bytes"] is not None:
-            demand(0 < process["peak_gpu_bytes"] <= plan["device_cap_bytes"], "observed CUDA guard exceeded cap")
+               live["uuid"] == live["visibility"] == hardware["uuid"] and live["ordinal"] == 0 and
+               live["compute_capability"] == [int(n) for n in hardware["compute_cap"].split(".")],
+               "native CUDA device differs from registered guarded physical device")
+        if plan["build"] == "nvfp4":
+            demand(live["compute_capability"][0] >= 12, "NVFP4 did not execute on Blackwell")
+        controls = run["engine_controls"]
+        from scripts.release.qwen4_lora import CUDA_SWITCHES
+        demand(set(controls) == set(CUDA_SWITCHES) and controls["CANDLE_LLM_DEVICE"] in (None, "", "auto"),
+               "missing CUDA execution settings")
     else:
+        claim = run["supervision"]["device_claim"]
         demand(all(hardware.get(key) for key in ("model", "soc", "os_build", "total_bytes")) and
-               record["metal_device"]["active_stream"] == "mlx-metal", "missing Metal accelerator identity")
+               record["metal_device"]["active_stream"] == "mlx-metal" and
+               claim.get("census") == "existing yue2_precision_proof.metal_census; no universal process-coverage claim",
+               "missing Metal accelerator identity or owned post-census")
+        controls = record["mlx_switches"]
+        demand(set(controls) == {"gdn", "pipelining", "device_sampler", "fused_rotation"} and
+               all(type(state) is bool for state in controls.values()), "missing actual MLX engine settings")
     settled = record["glimmer"]
     resident = endpoint == "resident"
     want_residency = "resident" if resident else "sequential"
@@ -280,13 +322,23 @@ def observed_endpoint(directory, plan, endpoint):
            settled["draft_source"] == request["draft_path"] and settled["cuda_graphs"] in (False, None) and
            settled["prefix_cache_bytes"] == (GIB if resident else 0) and
            (settled["adapter"] or {}).get("adapter_digest") == request["adapter_digest"], "settled model differs from endpoint")
+    demand(settled["block_draft"] == ({"source": request["draft_path"], "refusal": None} if plan["draft"] else None),
+           "missing dedicated block-draft load report")
+    if plan["draft"]:
+        demand(type(record["glimmer_draft_max_depth"]) is int and record["glimmer_draft_max_depth"] >= DRAFT_DEPTH,
+               "requested draft depth exceeds actual advertised maximum")
+    else:
+        demand(record["glimmer_draft_max_depth"] is None, "plain anchor attached a block draft")
     committed = record["glimmer_committed"]
-    demand(committed["vision_resident"] is resident and (committed["stream"] is None) == resident,
-           "vision or streamed residency did not settle as requested")
+    demand(committed["vision_resident"] is resident and (committed["stream"] is None) == resident and
+           type(committed["prefix_cache_resident_bytes"]) is int and
+           0 <= committed["prefix_cache_resident_bytes"] <= settled["prefix_cache_bytes"],
+           "vision, prefix or streamed residency did not settle as requested")
     if not resident:
         stream = committed["stream"]
-        demand(stream["layers_materialized"] == stream["view_drains"] > 0 and stream["layers_in_last_pass"] == 52 and
-               stream["completed_passes"] > 0 and committed["prefix_cache_resident_bytes"] == 0, "incomplete optimized streaming")
+        demand(all(type(stream[key]) is int for key in ("layers_materialized", "view_drains", "completed_passes", "layers_in_last_pass")) and
+               stream["layers_materialized"] == stream["view_drains"] == 52 * stream["completed_passes"] > 0 and
+               stream["layers_in_last_pass"] == 52 and committed["prefix_cache_resident_bytes"] == 0, "incomplete optimized streaming")
     conversations = record["conversations"]
     demand(len(conversations) == 1 and conversations[0]["id"] == "representative" and conversations[0]["error"] is None and
            len(conversations[0]["replies"]) == 1, "representative scenario failed or has different geometry")
@@ -296,12 +348,21 @@ def observed_endpoint(directory, plan, endpoint):
            sample["generated_tokens"] == BUDGET and reply["finish_reason"] in ("length", "stop") and
            reply["token_ids"], "observed generation did not match the long context/token budget")
     decode = reply["decode"]
+    demand(conversations[0]["speculative"] == plan["geometry"]["conversations"][0]["speculative"] and
+           decode["fallbacks"] == [] and decode["speculative_demoted_at"] is None and decode["adaptive_speculative"] is None,
+           "speculative mode changed or decode fell back/demoted")
     if plan["draft"]:
-        demand(decode["proposer"] == "block_draft" and decode["proposed_tokens"] > 0 and "block_draft" in record["proposers"],
-               "paired draft did not execute")
+        demand(decode["proposer"] == "block_draft" and decode["draft_tokens"] == DRAFT_DEPTH and
+               type(decode["proposed_tokens"]) is int and type(decode["accepted_tokens"]) is int and
+               decode["proposed_tokens"] > 0 and 0 <= decode["accepted_tokens"] <= decode["proposed_tokens"] and
+               "block_draft" in record["proposers"] and
+               (decode["draft"] is None or decode["draft"]["source"] == request["draft_path"]),
+               "paired draft did not execute the exact requested depth")
     else:
-        demand(decode["proposed_tokens"] == 0, "plain endpoint drafted unexpectedly")
-    demand(record["load_estimate"] == run["load_estimate"], "load estimator differed between the check and capture")
+        demand(decode["proposer"] == "none" and decode["draft_tokens"] is None and decode["draft"] is None and
+               decode["proposed_tokens"] == decode["accepted_tokens"] == 0, "plain endpoint drafted unexpectedly")
+    demand(record["load_estimate"] == run["load_estimate"], "load estimator differs from captured estimate")
+    verify_estimate(record["load_estimate"], plan)
     cap = plan["device_cap_bytes"] or plan["host_cap_bytes"]
     demand(record["load_admission_cap_bytes"] == record["physical_admission_cap_bytes"] == cap,
            "native load was not admitted against the guarded capacity")
@@ -322,22 +383,27 @@ def observed_endpoint(directory, plan, endpoint):
                ("load_peak_bytes", "device_bytes_load_peak"))}
     memory["conversation_peak_bytes"] = number(sample["peak_memory_bytes"], "request peak", integer=True, positive=True)
     memory["request_before_bytes"] = number(sample["memory_before_bytes"], "request start", integer=True, positive=True)
-    demand(memory["load_peak_bytes"] >= memory["after_load_bytes"] and memory["conversation_peak_bytes"] >= memory["request_before_bytes"],
-           "impossible allocator high-water marks")
+    demand(memory["load_peak_bytes"] >= max(memory["before_load_bytes"], memory["after_load_bytes"]) and
+           memory["conversation_peak_bytes"] >= memory["request_before_bytes"] and
+           max(memory["load_peak_bytes"], memory["conversation_peak_bytes"]) <= cap,
+           "impossible or out-of-cap allocator high-water marks")
+    demand(reply["timing_source"] == "backend", "native timing breakdown was not observed")
     for key in ("ttft_ms", "prefill_ms", "decode_ms", "decode_tok_s", "wall_ms"):
         number(sample[key], key, positive=True)
     files = {str(path.relative_to(directory.parent)).replace("\\", "/"): sha256(path) for path in
              (directory / f"{name}.json" for name in ("request", "scenario", "run", "record", "policy"))}
     return {"evidence": "measured", "mode": request["mode"], "settled": settled, "committed": committed,
-            "memory": memory | {"load_estimate": record["load_estimate"], "load_admission_cap_bytes": record["load_admission_cap_bytes"],
+            "memory": memory | {"load_estimate": record["load_estimate"], "load_estimate_evidence": "estimated", "load_admission_cap_bytes": record["load_admission_cap_bytes"],
                                 "physical_admission_cap_bytes": record["physical_admission_cap_bytes"],
                                 "requests_available_bytes": admission, "source": record["memory"],
                                 "whole_process_guard": run["supervision"]},
-            "latency": {"load_seconds": number(record["load_seconds"], "load time", positive=True), "request": sample},
+            "latency": {"load_seconds": number(record["load_seconds"], "load time", positive=True), "timing_source": reply["timing_source"],
+                        "request": sample, "decode_rate": "derived from observed token count and backend decode time"},
             "geometry": {"prompt_tokens": reply["prompt_tokens"], "generated_tokens": sample["generated_tokens"], "max_new_tokens": BUDGET},
-            "device": hardware, "controls": run.get("engine_controls", {}),
+            "device": hardware, "controls": controls,
             "source_paths": {name: request[name] for name in ("snapshot", "draft_path", "adapter_path")},
             "run_id": run["run_id"], "run_attempt": run["run_attempt"], "binary_sha256": run["binary_sha256"],
+            "source_identity": run["source_identity"],
             "file_sha256": files}
 
 
@@ -346,15 +412,17 @@ def verify_pair(directory: Path) -> dict:
     expected = make_plan(plan["source_sha"], plan["backend"], plan["build"], bool(plan["adapter"]), bool(plan["draft"]),
                          device_index=plan["device_index"], host_gib=plan["host_cap_bytes"] // GIB,
                          device_gib=plan["device_cap_bytes"] // GIB if plan["device_cap_bytes"] else None)
-    demand(expected == plan, "capture plan differs from pinned metadata")
+    demand(expected == plan, "capture plan differs from pinned metadata and estimator identity")
     endpoints = {name: observed_endpoint(directory / name, plan, name) for name in ENDPOINTS}
     left, right = (endpoints[name] for name in ENDPOINTS)
-    for key in ("device", "controls", "source_paths", "geometry", "run_id", "run_attempt", "binary_sha256"):
+    for key in ("device", "controls", "source_paths", "geometry", "run_id", "run_attempt", "binary_sha256", "source_identity"):
         demand(left[key] == right[key], f"paired anchors differ in {key}")
     return {"schema": SCHEMA, "evidence": "measured", "source_sha": plan["source_sha"], "backend": plan["backend"],
             "build": plan["build"], "base": plan["base"], "adapter": plan["adapter"], "draft": plan["draft"],
             "endpoints": endpoints, "image_sha256": plan["image_sha256"], "plan_sha256": sha256(directory / "plan.json"),
-            "estimator_binding": {"geometry": left["geometry"], "method": "two observed fits; use established estimator for other geometries/compositions",
+            "estimator_binding": {"source_sha": plan["source_sha"], "file_sha256": plan["estimator_identity"],
+                                  "geometry": left["geometry"], "method": "two observed fits; use established estimator for other geometries/compositions",
+                                  "derived_cells": "not captured; publish separately as estimated with uncertainty",
                                   "scope": "allocator start/load/request/peak and guarded process are separate scopes; estimates are not measurements"}}
 
 

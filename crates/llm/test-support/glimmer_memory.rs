@@ -11,6 +11,8 @@ use core_llm::{
 use serde_json::{json, Value};
 use std::path::Path;
 
+pub const DRAFT_DEPTH: u32 = 8;
+
 pub struct Anchor {
     pub spec: LoadSpec,
     pub mode: Mode,
@@ -175,6 +177,22 @@ impl Anchor {
         })
     }
 
+    pub fn proposer_depth(
+        &self,
+        capabilities: &core_llm::TextLlmCapabilities,
+    ) -> Result<Option<u32>, String> {
+        let actual = capabilities
+            .proposer(core_llm::SpeculativeProposer::BlockDraft)
+            .map(|p| p.max_depth);
+        match (self.spec.block_draft_source.is_some(), actual) {
+            (true, Some(maximum)) if maximum >= DRAFT_DEPTH => Ok(Some(maximum)),
+            (false, None) => Ok(None),
+            _ => {
+                Err("Glimmer anchor's actual advertised draft depth differs from weight set".into())
+            }
+        }
+    }
+
     pub fn settled(
         &self,
         base: Option<&Base>,
@@ -205,14 +223,18 @@ impl Anchor {
         {
             return Err("settled Glimmer adapter differs from endpoint".into());
         }
-        let draft = report.block_draft.as_ref().or(report.draft.as_ref());
+        // Only the named dedicated block-draft report attests this weight set.
+        if report.draft.is_some() {
+            return Err("generic draft was attached instead of the dedicated block draft".into());
+        }
+        let draft = report.block_draft.as_ref();
         match (&self.spec.block_draft_source, draft) {
             (None, None) => {}
             (Some(path), Some(draft)) if draft.is_resident() && &draft.source == path => {}
             _ => return Err("settled Glimmer draft differs from endpoint".into()),
         }
         Ok(
-            json!({"build": build_label(base.variant()), "repository": base.repository(), "revision": base.revision(), "config_sha256": base.config_sha256(), "mode": mode_label(self.mode), "endpoint": self.endpoint, "layer_residency": residency_label(layer), "offload_policy": residency_label(component), "adapter": report.adapter, "draft_source": draft.map(|d| &d.source), "prefix_cache_bytes": report.prefix_cache_bytes, "cuda_graphs": report.cuda_graphs}),
+            json!({"build": build_label(base.variant()), "repository": base.repository(), "revision": base.revision(), "config_sha256": base.config_sha256(), "mode": mode_label(self.mode), "endpoint": self.endpoint, "layer_residency": residency_label(layer), "offload_policy": residency_label(component), "adapter": report.adapter, "draft_source": draft.map(|d| &d.source), "block_draft": draft.map(|d| json!({"source": d.source, "refusal": d.refusal})), "prefix_cache_bytes": report.prefix_cache_bytes, "cuda_graphs": report.cuda_graphs}),
         )
     }
 
@@ -226,7 +248,9 @@ impl Anchor {
             let observed = stream.ok_or("missing sequential Glimmer stream observation")?;
             if observed.layers_materialized() == 0
                 || observed.layers_materialized() != observed.view_drains()
-                || observed.layers_in_last_pass() != 52
+                || observed.passes().checked_mul(core_llm::glimmer::NUM_LAYERS)
+                    != Some(observed.layers_materialized())
+                || observed.layers_in_last_pass() != core_llm::glimmer::NUM_LAYERS
                 || vision_resident != Some(false)
                 || prefix_bytes != 0
             {
@@ -244,5 +268,70 @@ impl Anchor {
         Ok(
             json!({"vision_resident": vision_resident, "prefix_cache_resident_bytes": prefix_bytes, "stream": stream.map(|s| json!({"layers_materialized": s.layers_materialized(), "view_drains": s.view_drains(), "completed_passes": s.passes(), "layers_in_last_pass": s.layers_in_last_pass()}))}),
         )
+    }
+}
+
+/// Preserve the existing conversation receipt schema. The explicit terminal
+/// anchor alone requires the settled speculative depth and dedicated draft path.
+impl core_llm_testkit::conversations::ConversationRequestGuard for &Anchor {
+    fn run<T>(
+        &mut self,
+        request: &core_llm::TextLlmRequest,
+        observe: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let expected = if self.spec.block_draft_source.is_some() {
+            core_llm::Speculative::proposer(core_llm::SpeculativeProposer::BlockDraft, DRAFT_DEPTH)
+        } else {
+            core_llm::Speculative::Off
+        };
+        if request.speculative != Some(expected)
+            || request.speculative_verify != core_llm::SpeculativeVerify::Linear
+        {
+            return Err("Glimmer anchor must use the explicit fixed speculative setting".into());
+        }
+        observe()
+    }
+
+    fn record_decode(
+        &mut self,
+        report: Option<&core_llm::DecodeReport>,
+        reply: &mut Value,
+    ) -> Result<(), String> {
+        let report = report.ok_or("missing actual Glimmer decode report")?;
+        if report.speculative_demoted_at.is_some()
+            || report.adaptive_speculative.is_some()
+            || !report.fallbacks.is_empty()
+        {
+            return Err(
+                "Glimmer anchor decoded with fallback, adaptive speculation or demotion".into(),
+            );
+        }
+        if self.spec.block_draft_source.is_some() {
+            if report.proposer != core_llm::ProposerKind::BlockDraft
+                || report.draft_tokens != Some(DRAFT_DEPTH)
+                || report.proposed_tokens == 0
+            {
+                return Err(
+                    "Glimmer anchor did not execute the exact requested draft depth".into(),
+                );
+            }
+        } else if report.proposer != core_llm::ProposerKind::None
+            || report.draft_tokens.is_some()
+            || report.proposed_tokens != 0
+            || report.accepted_tokens != 0
+        {
+            return Err("plain Glimmer anchor drafted unexpectedly".into());
+        }
+        if let Some(draft) = &report.draft {
+            if self.spec.block_draft_source.as_deref() != Some(draft.source.as_str()) {
+                return Err("decode report identifies a different draft source".into());
+            }
+        }
+        reply["decode"]["draft_tokens"] = json!(report.draft_tokens);
+        reply["decode"]["draft"] = json!(report
+            .draft
+            .as_ref()
+            .map(|d| json!({"source": d.source, "format": d.format, "precision": d.precision})));
+        Ok(())
     }
 }

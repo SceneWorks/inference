@@ -357,6 +357,41 @@ fn sequence(
     })
 }
 
+#[cfg(feature = "cuda")]
+fn glimmer_cuda_device(provider: &LlamaProvider) -> Result<serde_json::Value, String> {
+    use std::fmt::Write;
+    let devices = provider.devices();
+    let [device] = devices.as_slice() else {
+        return Err("Glimmer anchor requires exactly one accelerator".into());
+    };
+    let candle_core::DeviceLocation::Cuda { gpu_id } = device.location() else {
+        return Err("Glimmer CUDA anchor did not load on CUDA".into());
+    };
+    let cuda = device.as_cuda_device().map_err(|err| err.to_string())?;
+    let context = cuda.cuda_stream().context().clone();
+    let mut uuid = String::from("GPU-");
+    for (i, byte) in context
+        .uuid()
+        .map_err(|err| err.to_string())?
+        .bytes
+        .into_iter()
+        .enumerate()
+    {
+        if [4, 6, 8, 10].contains(&i) {
+            uuid.push('-');
+        }
+        write!(&mut uuid, "{:02x}", byte as u8).map_err(|err| err.to_string())?;
+    }
+    let visibility = std::env::var("CUDA_VISIBLE_DEVICES").map_err(|err| err.to_string())?;
+    if gpu_id != 0 || uuid != visibility {
+        return Err("actual Glimmer CUDA device differs from the guarded UUID".into());
+    }
+    Ok(
+        json!({"ordinal": gpu_id, "uuid": uuid, "visibility": visibility,
+        "compute_capability": context.compute_capability().map_err(|err| err.to_string())?}),
+    )
+}
+
 // The CUDA load estimate is mode-independent; global KV is allocated and priced per request.
 fn estimate_glimmer(anchor: &glimmer_memory::Anchor) -> Result<serde_json::Value, String> {
     estimate(&anchor.spec)
@@ -456,6 +491,15 @@ fn run_anchor(
     header.insert("family".into(), json!(provider.descriptor().family));
     if let Some(anchor) = anchor {
         header.insert(
+            "glimmer_draft_max_depth".into(),
+            json!(anchor.proposer_depth(&provider.descriptor().capabilities)?),
+        );
+        #[cfg(feature = "cuda")]
+        header.insert(
+            "glimmer_cuda_device".into(),
+            glimmer_cuda_device(&provider)?,
+        );
+        header.insert(
             "glimmer".into(),
             anchor.settled(
                 provider.glimmer_base(),
@@ -488,6 +532,15 @@ fn run_anchor(
         )?;
         document["vision_admission_probes"] = json!(guard.probes);
         document
+    } else if let Some(mut anchor) = anchor {
+        core_llm_testkit::conversations::run_conversations_with_guard(
+            &provider,
+            scenario,
+            record,
+            header,
+            memory.as_ref(),
+            &mut anchor,
+        )?
     } else {
         core_llm_testkit::run_conversations(&provider, scenario, record, header, memory.as_ref())?
     };
