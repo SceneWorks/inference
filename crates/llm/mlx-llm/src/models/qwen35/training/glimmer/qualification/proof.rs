@@ -695,7 +695,7 @@ fn native_glimmer_training() {
         std::env::var("MODEL_INFERENCE_CASE_FQN").as_deref(),
         Ok(CASE)
     );
-    let inputs = shared::Inputs::load();
+    let mut inputs = shared::Inputs::load();
     metal();
     let baseline = crate::primitives::weights::footprint::current();
     assert!(baseline > 0);
@@ -703,6 +703,22 @@ fn native_glimmer_training() {
     POST_DROP_LIMIT
         .set(baseline + memory.runtime_reserve_bytes)
         .unwrap();
+    if inputs.staged() {
+        assert_eq!(inputs.mode, "grpo");
+        assert_eq!(memory.runtime_reserve_bytes, 4_299_161_600);
+        inputs.measure_parent = Some(|| {
+            use crate::primitives::weights::footprint;
+            let limit = *POST_DROP_LIMIT.get().unwrap();
+            MlxExecPolicy::new().synchronize().unwrap();
+            mlx_rs::memory::clear_cache();
+            footprint::wait_until_at_most(&mut footprint::current, limit);
+            (
+                limit - 4_299_161_600,
+                footprint::current(),
+                mlx_rs::memory::get_active_memory() as u64,
+            )
+        });
+    }
     mlx_rs::memory::reset_peak_memory();
     match inputs.mode.as_str() {
         "numerical" => numerical(&inputs).unwrap(),

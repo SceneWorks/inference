@@ -38,6 +38,11 @@ BOUNDED_MLX = {
     'mlx-nax-bf16-512-v1': 'mlx-nax',
     'mlx-nax-cv-validation-bf16-512-v1': 'mlx-nax-cv-validation',
 }
+STAGED_GRPO = {
+    'mlx-nax-grpo-staged-v1': 'mlx-nax',
+    'mlx-nax-cv-validation-grpo-staged-v1': 'mlx-nax-cv-validation',
+}
+STAGED_DRAW = 'draw-staged-mlx'
 POLICIES = {
     'gpu0': bridge.POLICIES['glimmer-bridge-cuda'],
     'gpu1': dict(bridge.POLICIES['glimmer-bridge-cuda'], cudaDeviceUuid=guard.oracle.GPU1),
@@ -45,6 +50,8 @@ POLICIES = {
     'mlx-nax-cv-validation': bridge.POLICIES['glimmer-bridge-mlx'],
     **{name: dict(bridge.POLICIES['glimmer-bridge-mlx'], childFootprintCapBytes=56 << 30)
        for name in BOUNDED_MLX},
+    **{name: dict(bridge.POLICIES['glimmer-bridge-mlx'], childFootprintCapBytes=64 << 30)
+       for name in STAGED_GRPO},
 }
 # The initial DW-688 proof revision predates serving adapted Glimmer policies.
 UNADAPTED = 'f70a1b67b52e2147c4de82368aa14e2b99130374'
@@ -87,6 +94,8 @@ def exact_request(request, source):
         raise ValueError('wrong native device policy')
     if policy in BOUNDED_MLX and request['mode'] not in ('numerical', 'supervised'):
         raise ValueError('bounded MLX training requires the fixed numerical or supervised case')
+    if policy in STAGED_GRPO and request['mode'] != 'grpo':
+        raise ValueError('staged GRPO requires live MLX draws')
     if request['mode'] == 'grpo':
         bridge.exact_sha(request['devworks_sha'])
         if request['runtime_sha'] != source or source == UNADAPTED or policy == 'gpu1':
@@ -155,6 +164,40 @@ def mlx_512_estimate(staged, policy):
                 estimated_peak_bytes=max(training, serving))
 
 
+def staged_grpo_estimate(staged, policy):
+    # Same sealed targets and staged serving geometry as the short jobs.
+    # The live job raises only the sequence bound. Its native regression
+    # prices 4096 positions, including recomputation and optimizer state.
+    short = mlx_512_estimate(staged, policy)
+    post_drop = short['post_drop_allowance_bytes']
+    training = 45_555_205_120 + 2 * short['largest_source_bytes'] + (4 << 30)
+    sampler = short['staged_serving_bytes'] - post_drop
+    # A draw is a synchronous child. Require a measured parent for each
+    # spawn and again after child exit, before opening the next trainer.
+    max_parent = (4 << 30) + post_drop
+    peak = max(max_parent + sampler, training + post_drop)
+    if peak > policy['childFootprintCapBytes']:
+        raise ValueError('staged MLX live group exceeds policy')
+    return dict(max_seq_len=4096, training_bytes=training, sampler_bytes=sampler,
+                post_drop_allowance_bytes=post_drop, max_parent_bytes=max_parent,
+                estimated_peak_bytes=peak)
+
+
+def staged_grpo_admission():
+    # The normal consumer uses only the previously replayed committed
+    # inventory. Reject missing, foreign and stale qualification coordinates
+    # before any staging. Release authentication stays in the candidate gate.
+    from scripts.release import glimmer_qualification as gate
+    doc, _, assistants, _ = gate.inventory(ROOT)
+    rows, _ = gate._select_rows(doc, assistants, candidate=True)
+    for adapter in (None, doc['adapters']['bf16']['digest']):
+        row = rows.get(('mlx', 'bf16', gate.ORIGINAL, None, adapter))
+        if not row:
+            raise ValueError('missing qualified MLX BF16 base or standalone adapter')
+        for kind in (('native', 'adapter') if adapter else ('native',)):
+            gate.check_revision(row['proofs'][kind]['source_sha'])
+
+
 def plan(request, source):
     policy = exact_request(request, source)
     identity = native.repository_identity(source)
@@ -180,12 +223,17 @@ def plan(request, source):
              'scripts/ci/model-input-readers.json', 'scripts/ci/model_proof_inputs.py',
              'crates/llm/test-support/glimmer_training.rs', 'Cargo.lock', 'rust-toolchain.toml']
     runner = guard.RUNNERS[request['backend']]
-    if BOUNDED_MLX.get(request['policy'], request['policy']) == 'mlx-nax-cv-validation':
+    if (BOUNDED_MLX | STAGED_GRPO).get(request['policy'], request['policy']) == 'mlx-nax-cv-validation':
         runner = [*native.NAX_ROUTES['nax-cv-validation']['labels'], 'rw-llm', 'real-weights']
     staged = snapshots.staged_model('bf16')
     extra = {}
+    if request['policy'] in STAGED_GRPO:
+        staged_grpo_admission()
+        extra['staged_grpo'] = staged_grpo_estimate(staged, policy)
+        paths.extend(('release/glimmer-evidence.json', 'scripts/release/glimmer_qualification.py'))
     if request['policy'] in BOUNDED_MLX:
         extra['mlx_512_estimate'] = mlx_512_estimate(staged, policy)
+    if request['policy'] in BOUNDED_MLX or request['policy'] in STAGED_GRPO:
         paths.extend('crates/llm/mlx-llm/src/' + name for name in (
             'models/qwen35/training/glimmer.rs', 'load_memory.rs',
             'provider/glimmer_proof.rs', 'provider/glimmer_proof/memory.rs'))
@@ -246,13 +294,32 @@ def tagged(value):
     return value
 
 
+def audit_preflight(estimate, row, group, phase, baseline):
+    fields = {'baseline_bytes', 'parent_bytes', 'host_available_bytes', 'active_bytes'}
+    if (not isinstance(row, dict) or set(row) != fields | {'group', 'phase'}
+            or row['group'] != group or row['phase'] != phase
+            or any(type(row[k]) is not int or row[k] < 0 for k in fields)
+            or not 0 < row['baseline_bytes'] <= 4 << 30
+            or (baseline is not None and row['baseline_bytes'] != baseline)
+            or not 0 < row['parent_bytes'] <= row['baseline_bytes'] + estimate['post_drop_allowance_bytes']
+            or row['active_bytes'] > 128 << 20
+            or row['host_available_bytes'] < estimate[phase+'_bytes'] + (8 << 30)):
+        raise ValueError('missing release or insufficient live MLX memory')
+    return row['baseline_bytes']
+
+
 def audit_groups(doc, out, job_id, steps):
     if not isinstance(steps, list) or len(steps) != 2:
         raise ValueError('two committed current-policy updates required')
     previous, total, seen = None, 0, set()
     draw = doc['draw']
+    staged = doc.get('staged_grpo')
+    baseline = None
+    keys = {'frozen','checkpoint','adapter','draws','flat','bundles'}
+    if staged:
+        keys.add('preflight')
     for index, step in enumerate(steps):
-        if set(step) != {'frozen','checkpoint','adapter','draws','flat','bundles'}:
+        if set(step) != keys:
             raise ValueError('incomplete committed policy')
         tagged(step['checkpoint'])
         tagged(step['adapter'])
@@ -260,6 +327,8 @@ def audit_groups(doc, out, job_id, steps):
         if (previous == step['adapter'] or type(step['draws']) is not int or type(step['flat']) is not int
                 or not isinstance(step['bundles'], list) or not 1 <= len(step['bundles']) <= 8):
             raise ValueError('stale policy or exhausted draw allowance')
+        if staged and (not isinstance(step['preflight'], list) or len(step['preflight']) != len(step['bundles']) + 1):
+            raise ValueError('missing measured live MLX draw or training preflight')
         for ordinal, digest_id in enumerate(step['bundles'],1):
             total += 1
             if tagged(digest_id) in seen:
@@ -274,13 +343,18 @@ def audit_groups(doc, out, job_id, steps):
             bridge.validate_job_and_scope(job, receipt, rollout, witness, draw, job_id,
                                           bridge.witness_scope_digest(directory/'witnesses.json'),
                                           'sha256:' + files['witnesses.json']['sha256'])
+            if staged:
+                baseline = audit_preflight(staged, step['preflight'][ordinal-1], directory.name, 'sampler', baseline)
+                bridge.validate_load_observation(receipt, witness, draw)
+                if ordinal == len(step['bundles']):
+                    audit_preflight(staged, step['preflight'][-1], directory.name, 'training', baseline)
             cuda = draw['target_backend'] == 'candle-llama'
             device = dict(backend='candle-cuda' if cuda else 'mlx', device='cuda:0' if cuda else 'metal',
                           compute_capability=[12,0] if cuda else None, observations=2,
                           source='cuda-current-context' if cuda else 'mlx-selected-stream')
             tokens = sum(bridge.validate_trace(row['trace'], receipt['policy']) for row in witness['samplers'])
             if (receipt['trainable_tokens'] != tokens or receipt['flat_reward'] is not (ordinal < len(step['bundles']))
-                    or receipt['bundle_digest'] != digest_id or receipt['mode'] != 'draw' or receipt['run_id'] != job_id
+                    or receipt['bundle_digest'] != digest_id or receipt['mode'] != (STAGED_DRAW if staged else 'draw') or receipt['run_id'] != job_id
                     or receipt['backend'] != draw['target_backend'] or receipt['device'] != device
                     or witness['device'] != device or receipt['runtime_commit'] != draw['runtime_sha']
                     or receipt['policy'].get('adapter_digest') != previous
@@ -367,6 +441,8 @@ def execute(doc):
                    available_bytes=policy.get('childGpuCapBytes',policy['childFootprintCapBytes']))
     if doc['draw']:
         context.update(compile_draw(doc, work))
+        if 'staged_grpo' in doc:
+            context['staged_grpo'] = doc['staged_grpo']
     env = offline_environment()
     for key in ('PYTHONPATH', 'MODEL_INFERENCE_CASE_FQN', 'SCENEWORKS_METAL_EXECUTION_LOCK_FD', 'CANDLE_LLM_DEVICE'):
         env.pop(key, None)

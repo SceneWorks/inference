@@ -114,7 +114,7 @@ class NativeTrainingTests(unittest.TestCase):
 
     def test_only_source_pinned_execution_at_registered_devices(self):
         for mode in ('numerical','supervised'):
-            for policy in ctrl.POLICIES:
+            for policy in ctrl.POLICIES.keys() - ctrl.STAGED_GRPO.keys():
                 backend = 'mlx' if policy.startswith('mlx') else 'candle-cuda'
                 request = dict(self.request, backend=backend, mode=mode, policy=policy)
                 self.assertEqual(ctrl.exact_request(request, self.source),ctrl.POLICIES[policy])
@@ -173,6 +173,47 @@ class NativeTrainingTests(unittest.TestCase):
         with patch.object(ctrl.oracle.spec, 'read_input', return_value=b'{"max_seq_len":4096}'):
             with self.assertRaisesRegex(ValueError, 'geometry'):
                 ctrl.mlx_512_estimate(staged, policy)
+
+    def test_live_staged_grpo_has_its_own_guard_and_qualified_source(self):
+        for name, route in ctrl.STAGED_GRPO.items():
+            req = dict(self.draw, backend='mlx', policy=name)
+            for invalid in (dict(self.request, backend='mlx', policy=name),
+                            dict(self.request, backend='mlx', policy=name, mode='supervised'),
+                            dict(req, backend='candle-cuda')):
+                with self.assertRaises(ValueError):
+                    ctrl.exact_request(invalid, self.source)
+            original = self.training_plan(dict(req, policy=route))
+            with patch.object(ctrl, 'staged_grpo_admission') as admission:
+                doc = self.training_plan(req)
+                admission.assert_called_once()
+            self.assertEqual(doc['runner'], original['runner'])
+            self.assertNotIn('staged_grpo', original)
+            self.assertEqual(original['policy']['childFootprintCapBytes'], 96 << 30)
+            self.assertEqual(doc['policy'], dict(original['policy'], childFootprintCapBytes=64 << 30))
+            self.assertEqual(ctrl.metadata_policy_payload(doc['policy']), doc['policy'])
+            self.assertEqual(doc['policy']['hostFreeReserveBytes'], 8 << 30)
+            self.assertEqual(doc['staged_grpo'], dict(max_seq_len=4096, training_bytes=60_401_601_728,
+                sampler_bytes=36_037_021_696, post_drop_allowance_bytes=4_299_161_600,
+                max_parent_bytes=8_594_128_896, estimated_peak_bytes=64_700_763_328))
+            with self.assertRaisesRegex(ValueError, 'exceeds policy'):
+                ctrl.staged_grpo_estimate(doc['staged_model'], dict(doc['policy'], childFootprintCapBytes=64_700_763_327))
+        from scripts.release import glimmer_qualification as gate
+        with patch.object(gate, '_select_rows', return_value=({}, set())):
+            with self.assertRaisesRegex(ValueError, 'missing qualified'):
+                ctrl.staged_grpo_admission()
+
+    def test_staged_grpo_checks_each_live_phase_and_parent_release(self):
+        estimate = ctrl.staged_grpo_estimate(ctrl.snapshots.staged_model('bf16'),
+                                             ctrl.POLICIES['mlx-nax-grpo-staged-v1'])
+        for phase in ('sampler','training'):
+            row = dict(group='g', phase=phase, baseline_bytes=4 << 30, parent_bytes=estimate['max_parent_bytes'],
+                       host_available_bytes=estimate[phase+'_bytes'] + (8 << 30), active_bytes=128 << 20)
+            self.assertEqual(ctrl.audit_preflight(estimate, row, 'g', phase, None), 4 << 30)
+            for mutation in (dict(group='stale'), dict(phase='other'), dict(baseline_bytes=0),
+                             dict(baseline_bytes=1), dict(parent_bytes=True), dict(active_bytes=(128<<20)+1),
+                             dict(parent_bytes=row['parent_bytes']+1), dict(host_available_bytes=row['host_available_bytes']-1)):
+                with self.assertRaisesRegex(ValueError, 'live MLX memory'):
+                    ctrl.audit_preflight(estimate, dict(row, **mutation), 'g', phase, 4 << 30)
 
     def test_explicit_dispatch_and_exact_isolated_registry(self):
         text=(ctrl.ROOT / ctrl.oracle.CALLER).read_text()
@@ -279,6 +320,41 @@ class NativeTrainingTests(unittest.TestCase):
             receipt['policy']['adapter_digest']=None
             (path/'receipt.json').write_text(json.dumps(receipt))
             with self.assertRaises(ValueError):
+                ctrl.audit_groups(doc,root,'job',steps)
+
+            # Replay the same flat/retry/committed structure through the explicit
+            # staged mode. Each sampler and each training phase has a live check.
+            doc['draw'].update(route='glimmer-bridge-mlx', load_policy=ctrl.bridge.capture_load_policy('glimmer-bridge-mlx'))
+            doc['staged_grpo'] = ctrl.staged_grpo_estimate(ctrl.snapshots.staged_model('bf16'),
+                                                           ctrl.POLICIES['mlx-nax-grpo-staged-v1'])
+            for step in steps:
+                step['preflight'] = []
+            for i in range(1,4):
+                path=root/f'g-job-{i}-{i:016x}'
+                packet=json.loads((path/'receipt.json').read_text())
+                packet['policy']['adapter_digest'] = None if i < 3 else digest(4)
+                packet['mode']=ctrl.STAGED_DRAW
+                packet.update(load_policy=doc['draw']['load_policy'], settled_prefix_cache_bytes=1 << 30,
+                    stream_observation=dict(passes=4, layers_per_pass=52, layers_materialized=208,
+                                            view_drains=208, vision_encoder_loaded=False))
+                observed=json.loads((path/'witnesses.json').read_text())
+                observed.update({k:packet[k] for k in ('load_policy','settled_prefix_cache_bytes','stream_observation')})
+                (path/'receipt.json').write_text(json.dumps(packet))
+                (path/'witnesses.json').write_text(json.dumps(observed,separators=(',',':')))
+                row=dict(group=path.name, phase='sampler', baseline_bytes=1<<30, parent_bytes=2<<30,
+                         active_bytes=0, host_available_bytes=72<<30)
+                ledger=steps[int(i==3)]['preflight']
+                ledger.append(row)
+                if i>1:
+                    ledger.append(dict(row,phase='training'))
+            self.assertEqual(ctrl.audit_groups(doc,root,'job',steps),status)
+            for change in (dict(mode='draw'), dict(stream_observation=None), dict(settled_prefix_cache_bytes=2<<30)):
+                (path/'receipt.json').write_text(json.dumps(dict(packet,**change)))
+                with self.assertRaises(ValueError):
+                    ctrl.audit_groups(doc,root,'job',steps)
+            (path/'receipt.json').write_text(json.dumps(packet))
+            steps[0]['preflight'].pop(0)
+            with self.assertRaisesRegex(ValueError, 'missing measured'):
                 ctrl.audit_groups(doc,root,'job',steps)
 
 
