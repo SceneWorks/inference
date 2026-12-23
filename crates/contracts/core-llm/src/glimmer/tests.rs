@@ -164,10 +164,17 @@ fn expanded_media_order_padding_and_context() {
     video.extend([VIDEO_TOKEN_ID, VIDEO_END]);
     let start = p.ids.iter().position(|&id| id == VIDEO_START).unwrap();
     assert_eq!(&p.ids[start..start + video.len()], video);
-    req.max_new_tokens = (MAX_POSITION_EMBEDDINGS - p.ids.len()) as u32;
+    let prompt_len = p.ids.len();
+    req.max_new_tokens = (MAX_POSITION_EMBEDDINGS - prompt_len) as u32;
     chat.encode(&req, &tok).unwrap();
     req.max_new_tokens += 1;
-    assert!(chat.encode(&req, &tok).is_err());
+    assert!(matches!(
+        chat.encode(&req, &tok),
+        Err(crate::Error::InvalidRequest(reason)) if reason == format!(
+            "Glimmer positions {}+{} exceed {MAX_POSITION_EMBEDDINGS}",
+            prompt_len, req.max_new_tokens
+        )
+    ));
 }
 
 #[test]
