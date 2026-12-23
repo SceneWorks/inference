@@ -491,6 +491,11 @@ pub(super) fn vision_workspace(media: &[g::Media<'_>]) -> CoreResult<u64> {
     };
     // One pair at a time. Count the FP32 resize, patch, position gather,
     // largest activation workspace and projections held for one decoder tile.
+    // Twelve FP32 hidden planes also cover attention: up to 4 for BF16
+    // residual, normed input, QKV, rotated Q/K and the segment output,
+    // 2 for widened K/V, 2 for a contiguous copy of each, 2 for the
+    // FP32 query and output tile, and 2 for reassembly. Segments replace
+    // a dense mask. Price the three FP32 score buffers separately below.
     let n = n as u64;
     let h = g::VISION_HIDDEN_SIZE as u64;
     let attention = batched_vision_attention_bytes(

@@ -7,9 +7,7 @@
 //! (decode) and an explicit [`AttnMask::Additive`] mask (the block-causal / bidirectional paths).
 
 use mlx_layers::attention::AttentionOp;
-use mlx_rs::Array;
-#[cfg(test)]
-use mlx_rs::Dtype;
+use mlx_rs::{Array, Dtype};
 
 use crate::error::Result;
 
@@ -81,33 +79,88 @@ pub(crate) fn sdpa_bidirectional_within(
     scale: f32,
     max_scores: Option<usize>,
 ) -> Result<Array> {
-    let Some(budget) = max_scores else {
-        return sdpa(queries, keys, values, scale, AttnMask::None);
-    };
-    let q_shape = queries.shape();
-    let k_shape = keys.shape();
-    let batch = q_shape[0].max(1) as usize;
-    let heads = q_shape[1].max(1) as usize;
-    let q_len = q_shape[2];
-    let k_len = k_shape[2].max(1) as usize;
-    let row_scores = batch.saturating_mul(heads).saturating_mul(k_len).max(1);
-    let q_chunk = i32::try_from((budget / row_scores).max(1)).unwrap_or(i32::MAX);
-    if q_chunk >= q_len {
-        return sdpa(queries, keys, values, scale, AttnMask::None);
+    BidirectionalPrecision::Native.attend(queries, keys, values, scale, max_scores)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BidirectionalPrecision {
+    Native,
+    /// Glimmer vision uses FP32 (Q @ Kᵀ) * scale, softmax and @ V. MLX 0.32
+    /// instead scales Q first on its vector route (D=96), and its fallback
+    /// (D=16) additionally rounds the scores and probabilities to BF16.
+    F32PostScale,
+}
+
+impl BidirectionalPrecision {
+    fn tile_rows(self, row_scores: usize, max_scores: Option<usize>) -> i32 {
+        let budget = max_scores.unwrap_or(usize::MAX);
+        let rows = i32::try_from((budget / row_scores.max(1)).max(1)).unwrap_or(i32::MAX);
+        match self {
+            Self::Native => rows,
+            // Retain the vector query bound charged by prefill_attention_tile_bytes.
+            Self::F32PostScale => rows.min(SDPA_MAX_FUSED_QLEN),
+        }
     }
-    use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
-    use mlx_rs::ops::indexing::TryIndexOp;
-    let exec = mlx_layers::exec_policy::MlxExecPolicy::new();
-    let mut outputs = Vec::with_capacity((q_len as usize).div_ceil(q_chunk as usize));
-    for start in (0..q_len).step_by(q_chunk as usize) {
-        let end = (start + q_chunk).min(q_len);
-        let q_tile = queries.try_index((.., .., start..end, ..))?;
-        let out_tile = sdpa(&q_tile, keys, values, scale, AttnMask::None)?;
-        exec.materialize(&out_tile)?;
-        outputs.push(out_tile);
+
+    pub(crate) fn attend(
+        self,
+        queries: &Array,
+        keys: &Array,
+        values: &Array,
+        scale: f32,
+        max_scores: Option<usize>,
+    ) -> Result<Array> {
+        use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+        use mlx_rs::ops::indexing::TryIndexOp;
+        if self == Self::Native && max_scores.is_none() {
+            return sdpa(queries, keys, values, scale, AttnMask::None);
+        }
+        let q_shape = queries.shape();
+        let batch = q_shape[0].max(1) as usize;
+        let heads = q_shape[1].max(1) as usize;
+        let q_len = q_shape[2];
+        let k_len = keys.shape()[2].max(1) as usize;
+        let row_scores = batch.saturating_mul(heads).saturating_mul(k_len);
+        let q_chunk = self.tile_rows(row_scores, max_scores);
+        // Widen K/V once per independent segment, never per query tile.
+        // Cast Q per tile; the shared eager path narrows only the final output.
+        let widened = if self == Self::F32PostScale {
+            crate::decode::cancel::check_prefill()?;
+            Some((
+                keys.as_dtype(Dtype::Float32)?,
+                values.as_dtype(Dtype::Float32)?,
+            ))
+        } else {
+            None
+        };
+        let tile = |q: &Array| -> Result<Array> {
+            if let Some((k, v)) = &widened {
+                crate::decode::cancel::check_prefill()?;
+                sdpa_eager(q, k, v, scale, None, AttnMask::None)
+            } else {
+                sdpa(q, keys, values, scale, AttnMask::None)
+            }
+        };
+        let exec = mlx_layers::exec_policy::MlxExecPolicy::new();
+        if q_chunk >= q_len {
+            let out = tile(queries)?;
+            if widened.is_some() {
+                // Release the full-precision planes before the next segment.
+                exec.materialize(&out)?;
+            }
+            return Ok(out);
+        }
+        let mut outputs = Vec::with_capacity((q_len as usize).div_ceil(q_chunk as usize));
+        for start in (0..q_len).step_by(q_chunk as usize) {
+            let end = (start + q_chunk).min(q_len);
+            let q_tile = queries.try_index((.., .., start..end, ..))?;
+            let out_tile = tile(&q_tile)?;
+            exec.materialize(&out_tile)?;
+            outputs.push(out_tile);
+        }
+        let refs: Vec<&Array> = outputs.iter().collect();
+        Ok(mlx_rs::ops::concatenate_axis(&refs, 2)?)
     }
-    let refs: Vec<&Array> = outputs.iter().collect();
-    Ok(mlx_rs::ops::concatenate_axis(&refs, 2)?)
 }
 
 /// Scaled-dot-product attention over `[batch, heads, seq, head_dim]` tensors.
@@ -430,7 +483,6 @@ pub fn sdpa_capped(
     )?)
 }
 
-#[cfg(test)]
 fn sdpa_eager(
     queries: &Array,
     keys: &Array,
@@ -470,6 +522,28 @@ pub fn sliding_bidirectional_mask(q_len: i32, k_len: i32, window: i32) -> Result
 mod tests {
     use super::*;
     use mlx_rs::fast::{scaled_dot_product_attention, ScaledDotProductAttentionMask};
+
+    #[test]
+    fn glimmer_vision_attention_preserves_score_budget() {
+        // MLX 0.32 falls back to native-dtype scores for the tiny ViT,
+        // and pre-scales Q in the vector kernel for the full ViT.
+        assert!(!vector_kernel_serves(16, 16, 1));
+        assert!(vector_kernel_serves(96, 96, 1));
+        let mode = BidirectionalPrecision::F32PostScale;
+        assert_eq!(mode.tile_rows(16, Some(48)), 3);
+        assert_eq!(mode.tile_rows(16, Some(1)), 1);
+        assert_eq!(BidirectionalPrecision::Native.tile_rows(16, Some(320)), 20);
+        let heads = core_llm::glimmer::VISION_HEADS;
+        let cap = crate::models::qwen35::qwen4::SMALL_ATTN_SCORES;
+        for n in [8, 32, 1024, 4 * core_llm::glimmer::MAX_IMAGE_TOKENS] {
+            let tile = n.min(mode.tile_rows(n * heads, Some(cap)) as usize);
+            assert!(tile * n * heads <= cap);
+            // Three eager score planes; no dense mask and no KV expansion.
+            let bytes =
+                prefill_attention_tile_bytes(n as u64, heads as u64, heads as u64, 96, 4).unwrap();
+            assert!(bytes >= (tile * n * heads * 3 * 4) as u64);
+        }
+    }
 
     #[test]
     fn repeat_kv_noop_for_one_group() {
