@@ -16,6 +16,7 @@ const MLP_WIDTH: usize = 19968;
 struct Nvfp4Trace {
     index: Option<usize>,
     rows: [usize; TEXT_LAYERS],
+    chunks: [Vec<u32>; TEXT_LAYERS],
     packed_rows: [usize; 3],
     packed_calls: usize,
     scalars: [[Option<[u32; 2]>; 3]; TEXT_LAYERS],
@@ -52,6 +53,7 @@ pub(crate) fn run_nvfp4(output: &std::path::Path, forward: impl FnOnce()) {
         Some(Nvfp4Trace {
             index: None,
             rows: [0; TEXT_LAYERS],
+            chunks: std::array::from_fn(|_| Vec::new()),
             packed_rows: [0; 3],
             packed_calls: 0,
             scalars: [[None; 3]; TEXT_LAYERS],
@@ -82,6 +84,18 @@ fn run_trace(root: PathBuf, candidate: bool, nvfp4: Option<Nvfp4Trace>, forward:
             for i in NVFP4_LAYERS {
                 assert!(nvfp4.scalars[i].iter().all(Option::is_some));
             }
+            assert!(nvfp4.chunks.iter().all(|chunks| chunks == &nvfp4.chunks[0]));
+            let bytes: Vec<u8> = nvfp4
+                .chunks
+                .into_iter()
+                .flatten()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            save_bytes(
+                trace.root.join("chunks.u32le"),
+                &bytes,
+                TEXT_LAYERS * SCHEMA_ROWS * 4,
+            );
         }
     });
 }
@@ -130,9 +144,11 @@ pub(super) fn end(output: &Tensor) {
                 let i = nvfp4.index.take().unwrap();
                 let output = output.reshape(((), TEXT_WIDTH)).unwrap();
                 let old = nvfp4.rows[i];
-                let new = old + output.dim(0).unwrap();
-                assert!(new <= SCHEMA_ROWS);
+                let chunk = output.dim(0).unwrap();
+                let new = old + chunk;
+                assert!(chunk > 0 && new <= SCHEMA_ROWS);
                 nvfp4.rows[i] = new;
+                nvfp4.chunks[i].push(chunk as u32);
                 let start = old.max(SCHEMA_FIRST_PREDICTOR);
                 if start < new {
                     let predictors = output.narrow(0, start - old, new - start).unwrap();

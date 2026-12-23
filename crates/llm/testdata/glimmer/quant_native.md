@@ -87,6 +87,26 @@ difference across layers. The report includes per-predictor RMSE, maximum
 absolute error, the worst channel and exact row hashes. These observations do
 not change the frozen native proof limits.
 
+The chunk-schedule comparison records the native row counts of all 52 layers
+and verifies that every layer saw the same prompt chunks followed by the nine
+forced single-token steps. In the independent stage, the frozen full forward
+is compared with a second forward using the same equations and weights but
+the observed linear, normalization and causal query chunk boundaries. The
+attention calculation sees exactly the legal prefix of each query chunk. The
+report binds both independent schedules and native rows at all 52 predictor
+layers, and compares the two independent schedules on each selected native
+component input. The full independent logits and five selected taps still
+have to match the original primary artifact byte for byte.
+
+Layer 0 also reconstructs the native FP32 strided RMS reduction and the
+independent FP32 vectorized mean reduction on the captured BF16 operands.
+This compares the native reduction order and divide, the same sum with a
+rounded reciprocal mean multiplier, and the independent vector reduction
+against the full-reference operation. The reduction reconstructions are
+diagnostic calculations, not captured native intermediate sums.
+The independent mean order follows [PyTorch 2.11 Reduce.cuh](https://github.com/pytorch/pytorch/blob/v2.11.0/aten/src/ATen/native/cuda/Reduce.cuh)
+and its [MeanOps factor and projection](https://github.com/pytorch/pytorch/blob/v2.11.0/aten/src/ATen/native/SharedReduceOps.h#L154-L180).
+
 The job verifies the exact scratch file inventory, geometry, native multipliers
 and independent reference digests. The diagnostic scratch cap is 420 MiB,
 and the comparison report cap is 4 MiB. The guarded job uploads only the
