@@ -487,6 +487,16 @@ fn glimmer_official_metadata_refuses_generic_conversion() {
     )))
     .unwrap();
     let plan = DraftPlan::new(Variant::Bf16, DecodeBackend::Mlx, DraftTier::Bf16, &raw).unwrap();
+    assert!(uses_glimmer_rope(plan.config()));
+    assert_eq!(draft_rope_dtype(plan.config()), Dtype::Float32);
+    let mut generic = plan.config().clone();
+    generic.verifier_family = None;
+    assert!(!uses_glimmer_rope(&generic));
+    assert_eq!(draft_rope_dtype(&generic), Dtype::Bfloat16);
+    let mut tiny = plan.config().clone();
+    tiny.head_dim = 16;
+    assert!(!uses_glimmer_rope(&tiny));
+    assert_eq!(draft_rope_dtype(&tiny), Dtype::Bfloat16);
     assert!(crate::models::BlockDraft::glimmer_load_bytes(&plan).unwrap() > plan.payload_bytes());
     let mut w = Weights::from_map(HashMap::new());
     assert!(matches!(

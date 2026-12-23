@@ -1,4 +1,4 @@
-"""Manual Glimmer W4A8 tool comparison with weight-free Metal FP32 frequencies."""
+"""Manual Glimmer W4A8 regression comparison of legacy host and production Metal RoPE."""
 from __future__ import annotations
 
 import hashlib
@@ -16,7 +16,7 @@ from scripts.ci.model_inference_proofs import linked
 from scripts.media_campaign_supervisor import canonical
 
 POLICY = 'glimmer-w4a8-rope-mlx-v1'
-SCHEMA = 'glimmer-mlx-w4a8-tool-rope-v1'
+SCHEMA = 'glimmer-mlx-w4a8-tool-rope-v2'
 SCRIPT = 'scripts/ci/glimmer_mlx_rope_components.py'
 SOURCES = (SCRIPT, shared.SCRIPT, 'scripts/ci/glimmer_w4a8_components.py',
            'crates/llm/mlx-llm/src/models/llama.rs',
@@ -151,7 +151,7 @@ def comparison(plan, plan_sha, quant_root, scratch):
                 delta.append(row_comparison(host, device))
         records[key] = dict(reference_sha256=reference['sha256'], limits=reference['limits'], arms=arms, delta=delta)
     report = dict(schema=SCHEMA, accepted=False, plan_sha256=plan_sha, case_sha256=hashlib.sha256(canonical(geometry)).hexdigest(),
-                  comparison='MLX-host-versus-Metal-FP32-positive-power-reciprocal', chunks=CHUNKS,
+                  comparison='MLX-legacy-host-versus-production-Metal-FP32-positive-power-reciprocal', chunks=CHUNKS,
                   earlier=EARLIER, earlier_tap37_reproduced=records['tap37']['arms']['host']['sha256'] == EARLIER['tap37_sha256'],
                   runtime_sha256=artifact.file_digest(scratch / 'runtime.json'),
                   frequencies_sha256=artifact.file_digest(scratch / 'frequencies.json'), frequencies=frequencies, matrices=records)

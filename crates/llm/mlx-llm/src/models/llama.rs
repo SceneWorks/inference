@@ -76,7 +76,7 @@ use crate::primitives::projection::{
     infer_mlx_affine_geometry, KvProjection, Projection, QuantSpec,
 };
 use crate::primitives::quant::{QuantizedEmbedding, QuantizedLinear};
-use crate::primitives::rope::{apply_rope, Rope};
+use crate::primitives::rope::{apply_glimmer_rope, apply_rope, Rope};
 use crate::primitives::{
     select_decoder_cache, select_decoder_cache_with_reader, CompiledKernelHandle,
     ContiguousKvCache, DecoderCacheSelection, PackedCacheRequest, PagedCacheRequest,
@@ -1109,10 +1109,16 @@ impl CausalLm {
                 g.for_type(LayerAttentionType::Sliding).build_rope(),
                 Some(g.for_type(LayerAttentionType::Full).build_rope()),
             ),
+            None if cfg.architecture == Architecture::Glimmer
+                && cfg.rope_scaling.is_none()
+                && cfg.rotary_dim() == cfg.head_dim =>
+            {
+                (Rope::glimmer(cfg.head_dim, cfg.rope_theta)?, None)
+            }
             None => (cfg.build_rope(), None),
         };
-        // Nothing is evaluated here. Every tensor this constructor read is a freshly loaded buffer
-        // whose GPU view can lag the CPU's (sc-22414); the callers force them resident and verified
+        // Only the weight-free Glimmer frequency table is evaluated above. The checkpoint buffers
+        // have GPU views that can lag the CPU's (sc-22414); the callers force them resident and verified
         // *before* any forward builds a graph over them — `from_weights_with` /
         // `from_file_sequential` / `from_source_sequential` up front, the provider group by group
         // (`Weights::materialize_groups`). Under `Stack::Sequential` that is the resident set
@@ -4744,7 +4750,7 @@ impl LlamaAttention {
             // Full attention is NoPE. A local layer rotates in FP32 then
             // rounds once, before its keys enter the BF16 cache.
             let rotated = if self.sliding_window.is_some() {
-                apply_rope(x, cos, sin, false)?.as_dtype(x.dtype())?
+                apply_glimmer_rope(x, cos, sin)?
             } else {
                 x.clone()
             };

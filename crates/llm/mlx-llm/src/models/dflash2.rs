@@ -38,8 +38,9 @@ use core_llm::{BlockDraftConfig, BlockDraftHead, BlockDraftPrecision, BlockDraft
 
 use crate::error::{Error, Result};
 use crate::models::block_draft::{
-    bf16, compute_block_draft_identity, f32, identity_from_config, rows_from, BlockDraftContext,
-    BlockDraftIdentity, ContextWriter, DraftLayer, GroupReader,
+    bf16, compute_block_draft_identity, draft_rope_dtype, f32, identity_from_config, rows_from,
+    uses_glimmer_rope, BlockDraftContext, BlockDraftIdentity, ContextWriter, DraftLayer,
+    GroupReader,
 };
 use crate::primitives::attention::AttnMask;
 use crate::primitives::nn::rms_norm;
@@ -446,7 +447,8 @@ impl DFlash2Draft {
     }
 
     /// The draft over `w`, built lazily from `groups` — one per layer, then the head — each
-    /// group's arrays read only from its own tensors. Nothing is evaluated.
+    /// group's arrays read only from its own tensors. Only the weight-free
+    /// Glimmer frequency table is evaluated here.
     fn build(
         w: &Weights,
         cfg: BlockDraftConfig,
@@ -511,7 +513,11 @@ impl DFlash2Draft {
             selector: Projection::load(vec("candidate_selector.hidden_projection.weight")?, quant)?,
             predecessor: vec("candidate_selector.predecessor_codebook")?,
             successor: vec("candidate_selector.successor_codebook")?,
-            rope: Rope::standard(cfg.head_dim as i32, cfg.rope_theta),
+            rope: if uses_glimmer_rope(&cfg) {
+                Rope::glimmer(cfg.head_dim as i32, cfg.rope_theta)?
+            } else {
+                Rope::standard(cfg.head_dim as i32, cfg.rope_theta)
+            },
             layers,
             precision,
             taps: conv_kernel_size,
@@ -646,7 +652,9 @@ impl DFlash2Draft {
         }
         let t = embeds.shape()[1];
         let eps = self.cfg.rms_norm_eps;
-        let (cos, sin) = self.rope.cos_sin(t, ctx.next, ATTN_DTYPE)?;
+        let (cos, sin) = self
+            .rope
+            .cos_sin(t, ctx.next, draft_rope_dtype(&self.cfg))?;
         let additive = self.mask(ctx, t)?;
         let mask = match &additive {
             Some(m) => AttnMask::Additive(m),
