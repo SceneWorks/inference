@@ -236,7 +236,7 @@ class NativeQuantTests(unittest.TestCase):
             (work / 'body.events.jsonl').write_bytes(stream)
             with self.assertRaises(FileExistsError):
                 ctrl.prepare_event_streams(work)
-            policy = dict(eventCapBytes=len(stream))
+            policy = dict(ctrl.MLX_POLICY, eventCapBytes=len(stream))
             ctrl.copy_native_logs(work, out, policy)
             self.assertEqual((out / 'body.events.jsonl').read_bytes(), stream)
             ctrl.verify_event_streams(out, policy)
@@ -247,7 +247,36 @@ class NativeQuantTests(unittest.TestCase):
                 (out / name).write_bytes(stream)
             (work / 'discovery.events.jsonl').unlink()
             with self.assertRaises(ValueError):
-                ctrl.copy_native_logs(work, out, policy)
+                ctrl.verify_event_streams(work, policy)
+
+    def test_diagnostics_skip_invalid_streams_and_retain_unaccepted_record(self):
+        for mutation in ('oversized', 'hardlink', 'symlink'):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as tmp:
+                work, out, diagnostic = [Path(tmp) / name for name in ('work', 'out', 'diagnostic')]
+                for folder in (work, out, diagnostic):
+                    folder.mkdir()
+                (diagnostic / 'unaccepted.json').write_bytes(b'{"accepted":false}')
+                foreign = Path(tmp) / 'unrelated'
+                foreign.write_bytes(b'private')
+                for path in (work / 'body.events.jsonl', work / 'body.stdout.log', out / 'discovery.stderr.log'):
+                    if mutation == 'oversized':
+                        path.write_bytes(b'X' * 9)
+                    elif mutation == 'hardlink':
+                        path.hardlink_to(foreign)
+                    else:
+                        try:
+                            path.symlink_to(foreign)
+                        except OSError as error:
+                            self.skipTest(f'host cannot create symlinks: {error}')
+                (work / 'discovery.events.jsonl').write_bytes(b'{"n":1}\n')
+                (work / 'body.stderr.log').write_bytes(b'error')
+                policy = dict(stdoutCapBytes=8, stderrCapBytes=8, eventCapBytes=8)
+                with self.assertRaises(ValueError):
+                    ctrl.verify_event_streams(work, policy)
+                ctrl.copy_diagnostics(work, out, diagnostic, policy)
+                self.assertEqual({p.name:p.read_bytes() for p in diagnostic.iterdir()}, {
+                    'unaccepted.json': b'{"accepted":false}', 'body.stderr.log': b'error',
+                    'discovery.events.jsonl': b'{"n":1}\n'})
 
     def test_supervision_and_cross_gpu_receipts_refused(self):
         doc=self.document(dict(self.request,backend='candle-cuda',policy='glimmer-quant-native-gpu1-v1',build='int4',mode='w4a16-bf16kv'))

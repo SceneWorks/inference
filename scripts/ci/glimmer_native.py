@@ -11,7 +11,6 @@ import math
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
-import shutil
 import subprocess
 import struct
 import sys
@@ -996,10 +995,7 @@ def execute(kind,document):
             write_unaccepted_record(diagnostic,kind=prefix,coordinate=f'{source}/{run}/{attempt}',error=error)
         else:
             write(diagnostic,dict(accepted=False,kind=prefix,source_sha=source,run_id=run,run_attempt=attempt,failure=type(error).__name__))
-        for folder,names in ((work,('body.stdout.log','body.stderr.log','body.events.jsonl')),(out,('discovery.stdout.log','discovery.stderr.log'))):
-            for name in names:
-                if (folder/name).is_file():
-                    shutil.copyfile(folder/name,diagnostic.parent/name)
+        quant_native.copy_diagnostics(work,out,diagnostic.parent,policy)
         raise
 
 
