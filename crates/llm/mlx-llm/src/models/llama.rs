@@ -379,7 +379,8 @@ pub struct CausalLm {
     /// The identity of the weight files this decoder was loaded from ([`Self::with_weights_identity`];
     /// empty when the caller named none).
     weights_identity: String,
-    glimmer_adapter: Option<String>,
+    // Keep the seal through lazy materialization even after the source map drops.
+    glimmer_adapter: Option<Box<(String, core_llm::adapter::glimmer::Base)>>,
     /// Gemma scales token embeddings by √hidden; `None` ⇒ no scaling.
     embed_scale: Option<f32>,
     /// Gemma-2 final-logit soft-cap; `None` ⇒ no cap.
@@ -758,7 +759,16 @@ impl CausalLm {
 
     /// Evaluate every parameter group currently resident in this decoder.
     pub fn materialize_weights(&self) -> Result<()> {
-        crate::primitives::weights::eval_groups(&self.param_groups())
+        let check_source = || {
+            if let Some((_, base)) = self.glimmer_adapter.as_deref() {
+                base.ensure_unchanged()
+                    .map_err(|e| Error::Config(e.to_string()))?;
+            }
+            Ok(())
+        };
+        check_source()?;
+        crate::primitives::weights::eval_groups(&self.param_groups())?;
+        check_source()
     }
 
     /// Whether a forward's activations are wider than its weights: a Gemma GeGLU whose role the
@@ -874,6 +884,7 @@ impl CausalLm {
             .map_err(|e| Error::Config(e.to_string()))?;
 
         if let Some(factors) = w.glimmer_lora.as_ref() {
+            factors.ensure_unchanged()?;
             if cfg.architecture != Architecture::Glimmer
                 || num_layers_to_load != glimmer::NUM_LAYERS
                 || !prefix.is_empty()
@@ -1061,7 +1072,10 @@ impl CausalLm {
                 || sequential_native_projections,
             load_quant: quant,
             weights_identity: String::new(),
-            glimmer_adapter: w.glimmer_lora.as_ref().map(|f| f.cache_identity()),
+            glimmer_adapter: w
+                .glimmer_lora
+                .as_ref()
+                .map(|f| Box::new((f.bank.cache_identity(), f.base.clone()))),
             embed_scale: gemma.then(|| (cfg.hidden_size as f32).sqrt()),
             final_softcap: cfg.final_logit_softcap,
             compute_dtype,
@@ -1527,7 +1541,7 @@ impl CausalLm {
             self.load_quant,
             self.weights_identity
         );
-        if let Some(identity) = &self.glimmer_adapter {
+        if let Some((identity, _)) = self.glimmer_adapter.as_deref() {
             described.push_str(&format!("|glimmer_lora={identity}"));
         }
         // Preserve the exact legacy fingerprint when the frequency values are F32.
@@ -5338,6 +5352,20 @@ impl LayerPlan {
         Ok(())
     }
 
+    pub(crate) fn check_adapter_shards(
+        &self,
+        plan: &crate::residency::ShardPlan,
+        i: usize,
+    ) -> Result<()> {
+        if let Some(factors) = &self.glimmer_lora {
+            crate::primitives::glimmer_lora::check_shards(
+                factors.base.seals(),
+                plan.shards_for_layer(i)?,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Build decoder layer `i` out of `w`.
     ///
     /// `quant` is the load-time quantization request; a streaming stack replays the same value so a
@@ -5385,7 +5413,7 @@ impl LayerPlan {
         let bindings = self
             .glimmer_lora
             .as_ref()
-            .map(|f| f.for_layer(i))
+            .map(|f| f.bank.for_layer(i))
             .transpose()?;
         let bind = |projection: Projection, key: &str| match &bindings {
             Some(layer) => layer.bind(key, projection),

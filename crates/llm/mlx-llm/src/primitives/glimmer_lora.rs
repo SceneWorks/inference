@@ -18,6 +18,7 @@ type Item = ResolvedLoraProjection<Target>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Memory {
     resident: u64,
+    source: u64,
     per_row: u64,
 }
 
@@ -30,6 +31,7 @@ impl Memory {
         let mut seen = HashSet::new();
         let mut rows = [0_u64; NUM_LAYERS];
         let mut bytes = 0_u64;
+        let mut fp32 = 0_u64;
         for item in items {
             let scale = item.scale as f32;
             let (output, input) = item.projection.shape();
@@ -48,8 +50,10 @@ impl Memory {
             }
             let rank = u64::from(item.rank);
             // Widths are the fixed, validated language dimensions.
+            let elements = (input + output) as u64 * rank;
+            fp32 = fp32.checked_add(elements * 4).ok_or_else(overflow)?;
             bytes = bytes
-                .checked_add((input + output) as u64 * rank * item.dtype.byte_size())
+                .checked_add(elements * item.dtype.byte_size())
                 .ok_or_else(overflow)?;
             rows[item.layer] = rows[item.layer]
                 .checked_add(crate::load_memory::adapter_row_bytes(item).ok_or_else(overflow)?)
@@ -61,7 +65,8 @@ impl Memory {
             ));
         }
         Ok(Self {
-            resident: crate::load_memory::adapter_resident_bytes(payload, tensors)?,
+            resident: crate::load_memory::adapter_resident_bytes(fp32, tensors)?,
+            source: crate::load_memory::adapter_resident_bytes(payload, tensors)?,
             per_row: rows.into_iter().max().unwrap_or_default(),
         })
     }
@@ -72,7 +77,7 @@ impl Memory {
 
     /// Source buffers and verified live factors can coexist during load.
     pub fn load_peak_bytes(self) -> CoreResult<u64> {
-        self.resident.checked_mul(2).ok_or_else(overflow)
+        self.resident.checked_add(self.source).ok_or_else(overflow)
     }
 
     /// Sum active token rows over lanes, including all rows in a verification tile.
@@ -109,8 +114,11 @@ fn read_layers(bank: &Weights, items: &[Item]) -> Result<Vec<Layer>> {
             key(item),
             Pair {
                 target: item.projection,
-                a_t: a.t(),
-                b_t: b.t(),
+                // FactorSum casts activations to A's dtype. Widen before the
+                // transpose so both GEMMs and the scaled sum run in FP32.
+                // Transpose views share the compact converted buffers.
+                a_t: a.as_dtype(Dtype::Float32)?.t(),
+                b_t: b.as_dtype(Dtype::Float32)?.t(),
                 scale: item.scale as f32,
             },
         );
@@ -125,9 +133,15 @@ fn read_layers(bank: &Weights, items: &[Item]) -> Result<Vec<Layer>> {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Factors {
+    pub(crate) base: Base,
+    stream: Option<WeightsSource>,
+    pub(crate) bank: Bank,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Bank {
     variant: Variant,
     digest: String,
-    stream: Option<(WeightsSource, Base)>,
     layers: Vec<Layer>,
 }
 
@@ -143,28 +157,59 @@ impl Factors {
         bank.verify_accessed_gpu_view_with_cancel(cancel)
             .map_err(to_core)?;
         adapter.geometry.ensure_unchanged()?;
+        // Resolve the converted graphs once, with cancellation between layers,
+        // before dropping the file-backed source handles.
+        let groups: Vec<Vec<Array>> = layers
+            .iter()
+            .map(|layer| {
+                layer
+                    .values()
+                    .flat_map(|p| [p.a_t.clone(), p.b_t.clone()])
+                    .collect()
+            })
+            .collect();
+        super::weights::eval_groups_with_cancel(&groups, cancel).map_err(to_core)?;
+        adapter.geometry.ensure_unchanged()?;
         Ok(Self {
-            variant: adapter.geometry.variant(),
-            digest: adapter.identity.adapter_digest.clone(),
-            stream: stream.map(|s| (s.clone(), adapter.geometry.clone())),
-            layers,
+            base: adapter.geometry.clone(),
+            stream: stream.cloned(),
+            bank: Bank {
+                variant: adapter.geometry.variant(),
+                digest: adapter.identity.adapter_digest.clone(),
+                layers,
+            },
         })
     }
 
     pub(crate) fn source(&self) -> Option<&WeightsSource> {
-        self.stream.as_ref().map(|(source, _)| source)
+        self.stream.as_ref()
     }
 
-    /// Check path and file identity once per pass before reopening frozen
-    /// shards. This stat check neither rereads nor rehashes the factors.
     pub(crate) fn ensure_unchanged(&self) -> Result<()> {
-        if let Some((_, base)) = &self.stream {
-            base.ensure_unchanged()
-                .map_err(|e| Error::Config(e.to_string()))?;
-        }
-        Ok(())
+        self.base
+            .ensure_unchanged()
+            .map_err(|e| Error::Config(e.to_string()))
     }
+}
 
+/// Check only the affected physical shards around each lazy layer read.
+/// SourceSeal checks path and stat identity without hashing tensor payloads.
+pub(crate) fn check_shards(
+    seals: &[core_llm::SourceSeal],
+    paths: &[std::path::PathBuf],
+) -> Result<()> {
+    for path in paths {
+        let seal = seals
+            .iter()
+            .find(|s| s.loader_path() == path)
+            .ok_or_else(|| Error::Config(format!("unsealed Glimmer shard {}", path.display())))?;
+        seal.ensure_unchanged()
+            .map_err(|e| Error::Config(e.to_string()))?;
+    }
+    Ok(())
+}
+
+impl Bank {
     pub(crate) fn cache_identity(&self) -> String {
         format!("{:?}:{}", self.variant, self.digest)
     }
@@ -329,14 +374,19 @@ mod tests {
             items
                 .iter()
                 .flat_map(|t| {
+                    let dtype = match t.dtype {
+                        SafetensorsDType::F32 => Dtype::Float32,
+                        SafetensorsDType::F16 => Dtype::Float16,
+                        SafetensorsDType::BF16 => Dtype::Bfloat16,
+                    };
                     [
                         (
                             t.lora_a_key.clone(),
-                            view(Dtype::Float32, t.rank as i32, t.in_features as i32),
+                            view(dtype, t.rank as i32, t.in_features as i32),
                         ),
                         (
                             t.lora_b_key.clone(),
-                            view(Dtype::Float32, t.out_features as i32, t.rank as i32),
+                            view(dtype, t.out_features as i32, t.rank as i32),
                         ),
                     ]
                 })
@@ -359,11 +409,10 @@ mod tests {
     fn glimmer_all_eight_residuals_bind_again_on_each_staged_visit() {
         on_cpu(|| {
             let items = fixture();
-            let factors = Factors {
+            let factors = Bank {
                 layers: read_layers(&bank(&items), &items).unwrap(),
                 variant: Variant::Bf16,
                 digest: "first".into(),
-                stream: None,
             };
             assert_eq!(
                 items.iter().map(|t| t.projection).collect::<HashSet<_>>(),
@@ -419,11 +468,10 @@ mod tests {
         on_cpu(|| {
             let items = fixture();
             let target = &items[..1];
-            let factors = Factors {
+            let factors = Bank {
                 layers: read_layers(&bank(target), target).unwrap(),
                 variant: Variant::MlxQ8,
                 digest: "q8".into(),
-                stream: None,
             };
             let t = &target[0];
             let (n, k) = (t.out_features as i32, t.in_features as i32);
@@ -444,6 +492,59 @@ mod tests {
             assert_eq!(bound.adapter_count(), 1);
             bindings.finish().unwrap();
         });
+    }
+
+    #[test]
+    fn narrow_glimmer_sources_keep_fp32_factor_shapes_and_pay_for_conversion() {
+        on_cpu(|| {
+            for dtype in [SafetensorsDType::F16, SafetensorsDType::BF16] {
+                let mut items = fixture();
+                for item in &mut items {
+                    item.dtype = dtype;
+                }
+                let memory = Memory::checked(&items, 273_408, 16).unwrap();
+                assert_eq!(memory.resident_bytes(), 546_816 + 16 * 16_384);
+                assert_eq!(
+                    memory.load_peak_bytes().unwrap(),
+                    546_816 + 273_408 + 32 * 16_384
+                );
+                assert_eq!(memory.workspace_bytes(64).unwrap(), 818_196 * 64);
+                let layers = read_layers(&bank(&items), &items).unwrap();
+                for item in &items {
+                    let pair = &layers[item.layer][&key(item)];
+                    assert_eq!(
+                        (pair.a_t.dtype(), pair.b_t.dtype()),
+                        (Dtype::Float32, Dtype::Float32)
+                    );
+                    assert_eq!(
+                        pair.a_t.shape(),
+                        [item.in_features as i32, item.rank as i32]
+                    );
+                    assert_eq!(
+                        pair.b_t.shape(),
+                        [item.rank as i32, item.out_features as i32]
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn glimmer_shard_checks_refuse_drift_between_open_and_materialization() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [dir.path().join("first"), dir.path().join("second")];
+        for p in &paths {
+            std::fs::write(p, b"sealed").unwrap();
+        }
+        let seals = paths
+            .each_ref()
+            .map(|p| core_llm::SourceSeal::capture_identity(p).unwrap());
+        check_shards(&seals, &paths).unwrap();
+        assert!(check_shards(&seals[..1], &paths).is_err());
+        std::fs::write(&paths[1], b"replaced before lazy read").unwrap();
+        check_shards(&seals, &paths[..1]).unwrap();
+        assert!(check_shards(&seals, &paths[1..]).is_err());
+        assert!(check_shards(&seals, &paths).is_err());
     }
 
     #[test]

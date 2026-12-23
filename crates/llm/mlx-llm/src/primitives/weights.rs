@@ -213,6 +213,13 @@ impl Weights {
         Ok((lora_a, lora_b))
     }
 
+    fn check_adapter_source(&self) -> Result<()> {
+        if let Some(factors) = &self.glimmer_lora {
+            factors.ensure_unchanged()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn has_peft_bindings(&self) -> bool {
         self.peft.is_some()
     }
@@ -470,6 +477,7 @@ impl Weights {
     /// This is also the [`mlx_rs::transforms::eval`] that makes the subsequent drop a real release:
     /// MLX is lazy, so an unevaluated graph over a dropped tensor keeps the buffer alive anyway.
     pub fn materialize_accessed(&self) -> Result<()> {
+        self.check_adapter_source()?;
         let accessed = self.accessed.borrow();
         {
             use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
@@ -481,7 +489,7 @@ impl Weights {
                 self.source_reads.materialized(key, array)?;
             }
         }
-        Ok(())
+        self.check_adapter_source()
     }
 
     /// Materialize the tensors read since the last [`Weights::remove_accessed`] in bounded batches
@@ -505,6 +513,7 @@ impl Weights {
         cancel: Option<&CancelFlag>,
     ) -> Result<()> {
         check_cancel(cancel)?;
+        self.check_adapter_source()?;
         let accessed = self.accessed.borrow();
         let mut keys: Vec<&str> = accessed.iter().map(String::as_str).collect();
         keys.sort_unstable();
@@ -531,6 +540,7 @@ impl Weights {
                 self.source_reads.materialized(key, array)?;
             }
         }
+        self.check_adapter_source()?;
         check_cancel(cancel)
     }
 
@@ -587,7 +597,10 @@ impl Weights {
     /// [`Materialized::leftover`]. Sources that were already resident when this was called (an
     /// in-memory map) are verified and kept. Released keys stay [`contained`](Weights::contains).
     pub fn materialize_groups(&mut self, groups: &[Vec<Array>]) -> Result<Materialized> {
-        self.materialize_groups_paced(groups, &mut footprint::current)
+        self.check_adapter_source()?;
+        let report = self.materialize_groups_paced(groups, &mut footprint::current)?;
+        self.check_adapter_source()?;
+        Ok(report)
     }
 
     /// [`Weights::materialize_groups`] with the footprint reader injectable — the seam the pacing
