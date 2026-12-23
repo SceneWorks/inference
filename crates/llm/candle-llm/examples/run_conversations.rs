@@ -20,6 +20,9 @@
 //! draft) and `RUN_CONVERSATIONS_BLOCK_DRAFT=<directory>` sets `LoadSpec::block_draft_source`
 //! (dedicated block draft such as DFlash2 alongside an assistant draft).
 
+#[path = "../../test-support/glimmer_memory.rs"]
+mod glimmer_memory;
+
 use candle_llm::decode::step_profile::{self, Event, StepTiming};
 use candle_llm::primitives::moe::with_grouped_dispatch;
 use candle_llm::primitives::MAX_DEVICE_STEP_TOKENS;
@@ -217,6 +220,11 @@ impl ConversationRequestGuard for VisionAdmission<'_> {
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["glimmer-anchor", request, scenario, record] => {
+            glimmer_memory::require_terminal_dispatch()?;
+            let anchor = glimmer_memory::Anchor::read(request.as_ref(), core_llm::DecodeBackend::CandleCuda)?;
+            run_anchor(&anchor.spec, scenario.as_ref(), record.as_ref(), false, Some(&anchor)).map(|_| ())
+        }
         ["estimate", snapshot] => {
             println!("{}", estimate(&load_spec(snapshot))?);
             Ok(())
@@ -271,7 +279,7 @@ fn main() -> Result<(), String> {
             second.as_ref(),
             output.as_ref(),
         ),
-        _ => Err("usage: run_conversations estimate <snapshot> | run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>] | lora-estimate <snapshot> <adapter> <digest> | lora-anchor <snapshot> <adapter> <digest> <scenario> <record> | lora-qualify <snapshot> <adapter> <digest> <scenario> <record> | profile <snapshot> <profile.json> | table-failure <snapshot> <second snapshot> <record.json>".into()),
+        _ => Err("usage: run_conversations glimmer-anchor <request.json> <scenario.json> <record.json> | estimate <snapshot> | run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>] | lora-estimate <snapshot> <adapter> <digest> | lora-anchor <snapshot> <adapter> <digest> <scenario> <record> | lora-qualify <snapshot> <adapter> <digest> <scenario> <record> | profile <snapshot> <profile.json> | table-failure <snapshot> <second snapshot> <record.json>".into()),
     }
 }
 
@@ -349,6 +357,46 @@ fn sequence(
     })
 }
 
+#[cfg(feature = "cuda")]
+fn glimmer_cuda_device(provider: &LlamaProvider) -> Result<serde_json::Value, String> {
+    use std::fmt::Write;
+    let devices = provider.devices();
+    let [device] = devices.as_slice() else {
+        return Err("Glimmer anchor requires exactly one accelerator".into());
+    };
+    let candle_core::DeviceLocation::Cuda { gpu_id } = device.location() else {
+        return Err("Glimmer CUDA anchor did not load on CUDA".into());
+    };
+    let cuda = device.as_cuda_device().map_err(|err| err.to_string())?;
+    let context = cuda.cuda_stream().context().clone();
+    let mut uuid = String::from("GPU-");
+    for (i, byte) in context
+        .uuid()
+        .map_err(|err| err.to_string())?
+        .bytes
+        .into_iter()
+        .enumerate()
+    {
+        if [4, 6, 8, 10].contains(&i) {
+            uuid.push('-');
+        }
+        write!(&mut uuid, "{:02x}", byte as u8).map_err(|err| err.to_string())?;
+    }
+    let visibility = std::env::var("CUDA_VISIBLE_DEVICES").map_err(|err| err.to_string())?;
+    if gpu_id != 0 || uuid != visibility {
+        return Err("actual Glimmer CUDA device differs from the guarded UUID".into());
+    }
+    Ok(
+        json!({"ordinal": gpu_id, "uuid": uuid, "visibility": visibility,
+        "compute_capability": context.compute_capability().map_err(|err| err.to_string())?}),
+    )
+}
+
+// The CUDA load estimate is mode-independent; global KV is allocated and priced per request.
+fn estimate_glimmer(anchor: &glimmer_memory::Anchor) -> Result<serde_json::Value, String> {
+    estimate(&anchor.spec)
+}
+
 fn estimate(spec: &LoadSpec) -> Result<serde_json::Value, String> {
     let e = LlamaProvider::load_memory_estimate(spec, cfg!(feature = "cuda"))
         .map_err(|e| e.to_string())?;
@@ -365,6 +413,17 @@ fn run(
     scenario: &Path,
     record: &Path,
     optimized: bool,
+) -> Result<LlamaProvider, String> {
+    run_anchor(spec, scenario, record, optimized, None)
+}
+
+// Preserve the existing Qwen capture path; Glimmer uses its explicit typed native load.
+fn run_anchor(
+    spec: &LoadSpec,
+    scenario: &Path,
+    record: &Path,
+    optimized: bool,
+    anchor: Option<&glimmer_memory::Anchor>,
 ) -> Result<LlamaProvider, String> {
     #[cfg(feature = "cuda")]
     let small_card = SmallCard::from_environment()?;
@@ -394,7 +453,10 @@ fn run(
 
     let mut header = Map::new();
     header.insert("backend".into(), json!("candle"));
-    let estimate = estimate(spec)?;
+    let estimate = match anchor {
+        Some(anchor) => estimate_glimmer(anchor)?,
+        None => estimate(spec)?,
+    };
     let physical = core_llm::operational_memory_override().map_err(|error| error.to_string())?;
     let budget = if optimized {
         let full = estimate["device_required_bytes"]
@@ -414,8 +476,11 @@ fn run(
         json!(cuda_memory::cuda_used_and_live_bytes().map(|(used, _)| used)),
     );
     let started = Instant::now();
-    let provider = qwen4_lora::load_with_budget(budget, || LlamaProvider::load(spec))
-        .map_err(|e| format!("load: {e}"))?;
+    let provider = qwen4_lora::load_with_budget(budget, || match anchor {
+        Some(anchor) => LlamaProvider::load_glimmer(spec, anchor.mode),
+        None => LlamaProvider::load(spec),
+    })
+    .map_err(|e| format!("load: {e}"))?;
     header.insert(
         "load_seconds".into(),
         json!(started.elapsed().as_secs_f64()),
@@ -424,6 +489,27 @@ fn run(
     header.insert("device_bytes_load_peak".into(), json!(peak()));
     header.insert("provider".into(), json!(provider.descriptor().id));
     header.insert("family".into(), json!(provider.descriptor().family));
+    if let Some(anchor) = anchor {
+        header.insert(
+            "glimmer_draft_max_depth".into(),
+            json!(anchor.proposer_depth(&provider.descriptor().capabilities)?),
+        );
+        #[cfg(feature = "cuda")]
+        header.insert(
+            "glimmer_cuda_device".into(),
+            glimmer_cuda_device(&provider)?,
+        );
+        header.insert(
+            "glimmer".into(),
+            anchor.settled(
+                provider.glimmer_base(),
+                provider.glimmer_mode(),
+                provider.glimmer_residency(),
+                provider.load_report(),
+            )?,
+        );
+    }
+
     #[cfg(feature = "cuda")]
     header.insert(
         "driver_used_bytes_after_load".into(),
@@ -446,6 +532,15 @@ fn run(
         )?;
         document["vision_admission_probes"] = json!(guard.probes);
         document
+    } else if let Some(mut anchor) = anchor {
+        core_llm_testkit::conversations::run_conversations_with_guard(
+            &provider,
+            scenario,
+            record,
+            header,
+            memory.as_ref(),
+            &mut anchor,
+        )?
     } else {
         core_llm_testkit::run_conversations(&provider, scenario, record, header, memory.as_ref())?
     };
@@ -458,6 +553,13 @@ fn run(
         document["driver_used_bytes_peak"] = json!(high_water::used_peak());
         document["admission_told_bytes"] =
             json!(small_card.as_ref().map(|card| card.told.borrow().clone()));
+    }
+    if let Some(anchor) = anchor {
+        document["glimmer_committed"] = anchor.committed(
+            provider.stream_observation().map(|s| s.as_ref()),
+            provider.vision_encoder_loaded(),
+            provider.prefix_cache_resident_bytes(),
+        )?;
     }
     std::fs::write(record, document.to_string())
         .map_err(|e| format!("write {}: {e}", record.display()))?;

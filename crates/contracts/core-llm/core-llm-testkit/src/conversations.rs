@@ -63,6 +63,16 @@ pub trait ConversationRequestGuard {
         request: &TextLlmRequest,
         observe: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String>;
+
+    /// Optional qualification-specific observation after an ordinary reply.
+    /// Existing workflows keep their frozen record fields and default behavior.
+    fn record_decode(
+        &mut self,
+        _report: Option<&core_llm::DecodeReport>,
+        _reply: &mut Value,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 impl ConversationRequestGuard for () {
@@ -319,7 +329,9 @@ fn run_conversation(
             let reply = guard
                 .run(&request, || observe_with(provider, &request, memory))
                 .map_err(|e| format!("turn {turn} round {round}: {e}"))?;
-            replies.push(reply_json(turn, round, &reply));
+            let mut document = reply_json(turn, round, &reply);
+            guard.record_decode(reply.report.as_ref(), &mut document)?;
+            replies.push(document);
             let calls = reply.tool_calls.clone();
             let mut message = Message::assistant(reply.text).with_tool_calls(reply.tool_calls);
             message.thinking = reply.thinking;
