@@ -126,6 +126,28 @@ def row_comparison(a, b):
                 actual_sha256=hashlib.sha256(b.tobytes()).hexdigest())
 
 
+def compare_matrix(quant_root, geometry, key, shape, scratch, names):
+    """Compare two observed arms against the same frozen reference and each other."""
+    first, second = names
+    count, width = shape
+    reference = artifact.matrix_record(quant_root, geometry, key, [count, width], quant_root.parent / 'bf16-reference')
+    paths = {a: scratch / a / f"{geometry['name']}.{key}.native.f32le" for a in names}
+    arms = {a: dict(sha256=artifact.file_digest(paths[a]), rows=[]) for a in names}
+    delta = []
+    with (quant_root / reference['file']).open('rb') as f, paths[first].open('rb') as h, paths[second].open('rb') as d:
+        for i in range(count):
+            expected, baseline, candidate = (artifact.row(s, width) for s in (f, h, d))
+            for a, observed in [(first, baseline), (second, candidate)]:
+                row = row_comparison(expected, observed)
+                stable = key != 'logits' or reference['margins'][i] <= 2 * reference['limits']['max_abs'] or (
+                    max(range(width), key=lambda j: (observed[j], -j)) == reference['top_ids'][i])
+                row['within_frozen_limits'] = bool(stable and all(
+                    metric <= reference['limits'][name] for name, metric in row['errors'].items()))
+                arms[a]['rows'].append(row)
+            delta.append(row_comparison(baseline, candidate))
+    return dict(reference_sha256=reference['sha256'], limits=reference['limits'], arms=arms, delta=delta)
+
+
 def comparison(plan, plan_sha, quant_root, scratch):
     validate_request(plan['request'])
     geometry = shared.case()
@@ -134,22 +156,7 @@ def comparison(plan, plan_sha, quant_root, scratch):
     frequencies = verify_scratch(scratch)
     records = {}
     for key, width in WIDTHS.items():
-        reference = artifact.matrix_record(quant_root, geometry, key, [ROWS, width], quant_root.parent / 'bf16-reference')
-        paths = {a: scratch / a / f'tool.{key}.native.f32le' for a in ARMS}
-        arms = {a: dict(sha256=artifact.file_digest(paths[a]), rows=[]) for a in ARMS}
-        delta = []
-        with (quant_root / reference['file']).open('rb') as f, paths['host'].open('rb') as h, paths['device'].open('rb') as d:
-            for i in range(ROWS):
-                expected, host, device = (artifact.row(s, width) for s in (f, h, d))
-                for a, observed in [('host', host), ('device', device)]:
-                    row = row_comparison(expected, observed)
-                    stable = key != 'logits' or reference['margins'][i] <= 2 * reference['limits']['max_abs'] or (
-                        max(range(width), key=lambda j: (observed[j], -j)) == reference['top_ids'][i])
-                    row['within_frozen_limits'] = bool(stable and all(
-                        metric <= reference['limits'][name] for name, metric in row['errors'].items()))
-                    arms[a]['rows'].append(row)
-                delta.append(row_comparison(host, device))
-        records[key] = dict(reference_sha256=reference['sha256'], limits=reference['limits'], arms=arms, delta=delta)
+        records[key] = compare_matrix(quant_root, geometry, key, [ROWS, width], scratch, ARMS)
     report = dict(schema=SCHEMA, accepted=False, plan_sha256=plan_sha, case_sha256=hashlib.sha256(canonical(geometry)).hexdigest(),
                   comparison='MLX-legacy-host-versus-production-Metal-FP32-positive-power-reciprocal', chunks=CHUNKS,
                   earlier=EARLIER, earlier_tap37_reproduced=records['tap37']['arms']['host']['sha256'] == EARLIER['tap37_sha256'],

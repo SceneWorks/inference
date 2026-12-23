@@ -87,6 +87,10 @@ use crate::residency::WeightsSource;
 #[cfg(all(test, feature = "model-inference-proof"))]
 pub(crate) mod glimmer_components;
 #[cfg(all(test, feature = "model-inference-proof"))]
+pub(crate) mod glimmer_rms_diagnostic;
+#[cfg(all(test, feature = "model-inference-proof"))]
+use glimmer_rms_diagnostic::{observe as observe_rms, Site as RmsSite};
+#[cfg(all(test, feature = "model-inference-proof"))]
 pub(crate) mod glimmer_rope_diagnostic;
 
 /// Cached decode runs in bf16 (matching the reference engines).
@@ -1791,7 +1795,10 @@ impl CausalLm {
     pub fn embed(&self, input_ids: &Array) -> Result<Array> {
         let e = self.embed_raw(input_ids)?;
         if self.cfg.architecture == Architecture::Glimmer {
-            return rms_norm_unscaled(&e, self.cfg.rms_norm_eps);
+            let y = rms_norm_unscaled(&e, self.cfg.rms_norm_eps)?;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            let y = observe_rms(RmsSite::Embed, &e, None, self.cfg.rms_norm_eps, y)?;
+            return Ok(y);
         }
         match self.embed_scale {
             Some(s) => Ok(multiply(&e, &Array::from_f32(s).as_dtype(e.dtype())?)?),
@@ -4469,6 +4476,8 @@ impl LlamaLayer {
             let y = mlx_layers::norm::rms_norm_f32(x, weight, eps)?;
             #[cfg(all(test, feature = "model-inference-proof"))]
             glimmer_components::norm(x, weight, eps, &y);
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            let y = observe_rms(RmsSite::Block, x, Some(weight), eps, y)?;
             Ok(y)
         } else {
             rms_norm(x, weight, eps)
@@ -4733,7 +4742,10 @@ impl LlamaAttention {
             q = rms_norm(&q, qn, self.eps)?;
         }
         if self.glimmer_gate.is_some() {
-            q = rms_norm_unscaled(&q, self.eps)?;
+            let y = rms_norm_unscaled(&q, self.eps)?;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            let y = observe_rms(RmsSite::Query, &q, None, self.eps, y)?;
+            q = y;
             #[cfg(all(test, feature = "model-inference-proof"))]
             glimmer_components::heads("q_norm", &q);
             q = multiply(
@@ -4782,7 +4794,10 @@ impl LlamaAttention {
         }
 
         if self.glimmer_gate.is_some() {
-            k = rms_norm_unscaled(&k, self.eps)?;
+            let y = rms_norm_unscaled(&k, self.eps)?;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            let y = observe_rms(RmsSite::Key, &k, None, self.eps, y)?;
+            k = y;
             #[cfg(all(test, feature = "model-inference-proof"))]
             glimmer_components::heads("k_norm", &k);
         }

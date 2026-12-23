@@ -47,7 +47,7 @@ class NativeQuantTests(unittest.TestCase):
                     proof=row, model=model, policy=policy, runner=ctrl.runner_for(request),
                     staged_model=ctrl.snapshots.staged_model(request["build"]))
 
-    def test_materialization_only_for_explicit_int4_native_or_rope(self):
+    def test_materialization_only_for_explicit_int4_native_or_diagnostic(self):
         req = dict(self.request, policy='glimmer-quant-native-mlx-nax-packed-resident-v1',
                    build='int4', mode='w4a8-bf16kv')
         local = dict(req, materialization='verified-local-int4-v1')
@@ -172,6 +172,81 @@ class NativeQuantTests(unittest.TestCase):
             (scratch / 'foreign').touch()
             with self.assertRaisesRegex(ValueError, 'inventory'):
                 comp.verify_scratch(scratch)
+
+    def test_mlx_rms_diagnostic_requires_original_refs_and_private_snapshot(self):
+        comp = ctrl.mlx_rms_components
+        req = dict(self.request, policy=comp.POLICY, build='int4', mode='w4a8-bf16kv',
+                   materialization=ctrl.local_int4.POLICY)
+        for key, (run, digest) in comp.REFERENCE.items():
+            req[key] = dict(req[key], run_id=run, artifact_sha256=digest)
+        plan = self.document(req)
+        self.assertIs(ctrl.component_controller(req), comp)
+        self.assertEqual(plan['policy'], ctrl.MLX_PACKED_POLICY)
+        self.assertIn('scripts/ci/glimmer_w4a8_components.py', comp.SOURCES)
+        for patch in (dict(backend='candle-cuda'), dict(build='mlx_q8', mode='native-bf16kv'),
+                      dict(mode='w4a8-q4kv'), dict(mode='w4a16-bf16kv'), dict(materialization=None),
+                      dict(layer_residency='sequential'), dict(offload_policy='sequential'),
+                      dict(quant_reference=self.request['quant_reference']),
+                      dict(bf16_reference=self.request['bf16_reference'])):
+            with self.assertRaises(ValueError):
+                self.document(dict(req, **patch))
+        with self.assertRaises(ValueError):
+            self.document({k: v for k, v in req.items() if k != 'materialization'})
+        with self.assertRaisesRegex(ValueError, 'cannot qualify'):
+            ctrl.verify_child(plan, None, None, None, None, None)
+        with self.assertRaisesRegex(ValueError, 'cannot qualify'):
+            ctrl.verify_directory(None, plan, None, None, 1, 1)
+
+    def test_mlx_rms_bound_closed_normal_arm_and_controls(self):
+        comp = ctrl.mlx_rms_components
+        files = comp.inventory()
+        self.assertEqual(len(files), 41)
+        self.assertEqual(sum(files.values()), 42196880)
+        self.assertLess(sum(files.values()) + 16384, comp.MAX_SCRATCH)
+        digests = {k.removeprefix('stock/'): 'a'*64 for k in files if k.startswith('stock/')}
+        with self.assertRaisesRegex(ValueError, 'stock RMS arm'):
+            comp.require_baseline(digests)
+        with mock.patch.dict(comp.EARLIER, matrices_sha256=hashlib.sha256(canonical(digests)).hexdigest()):
+            comp.require_baseline(digests)
+            digests['image.projection.native.f32le'] = 'b'*64
+            with self.assertRaisesRegex(ValueError, 'stock RMS arm'):
+                comp.require_baseline(digests)
+        with tempfile.TemporaryDirectory() as temp:
+            scratch = Path(temp)
+            (scratch / 'runtime.json').write_bytes(b'{}')
+            for arm in comp.ARMS:
+                (scratch / arm).mkdir()
+            for name, size in files.items():
+                with (scratch / name).open('xb') as stream:
+                    stream.truncate(size)
+            comp.verify_scratch(scratch)
+            (scratch / 'image.rms.f32le').write_bytes(b'')
+            with self.assertRaisesRegex(ValueError, 'file or size'):
+                comp.verify_scratch(scratch)
+            (scratch / 'extra').touch()
+            with self.assertRaisesRegex(ValueError, 'inventory'):
+                comp.verify_scratch(scratch)
+
+    def test_mlx_rms_control_reconstructs_ordered_mean_and_rejects_drift(self):
+        comp = ctrl.mlx_rms_components
+        # 4096^2 loses all following unit contributions in a serial FP32 sum.
+        row = [4096.] + [1.] * 6655
+        self.assertEqual(comp.vector_mean(row), 2521.607666015625)
+        self.assertNotEqual(comp.vector_mean(row), comp.f32(4096.**2 / len(row)))
+        self.assertEqual(comp.vector_mean([1.]*128), 1.)
+        with self.assertRaises(ValueError):
+            comp.vector_mean([1.]*64)
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(
+                comp, 'sites', return_value=[(0, 'query', 128, 1.e-5, False)]):
+            path = Path(temp) / 'probe'
+            planes = struct.pack('<128f', *([1.]*128)) * 3
+            path.write_bytes(struct.pack('<2f', 1.e-5, 1.) + planes)
+            record, = comp.controls(path)['rows']
+            self.assertEqual(record['changed'], 0)
+            self.assertEqual(record['vector_vs_host'], 0)
+            path.write_bytes(struct.pack('<2f', 1.e-5, 1.25) + planes)
+            with self.assertRaisesRegex(ValueError, 'mean'):
+                comp.controls(path)
 
     def test_mlx_rope_diagnostic_exact_resident_tool_route(self):
         comp = ctrl.mlx_rope_components

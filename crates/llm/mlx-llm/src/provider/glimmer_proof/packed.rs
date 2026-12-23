@@ -309,43 +309,46 @@ fn scratch(proof: &NativeProof, name: &str) -> std::fs::File {
         .unwrap()
 }
 
-struct RopeArm<'a> {
+struct DiagnosticArm<'a> {
     proof: &'a NativeProof,
+    name: &'a str,
+    chunks: [usize; 6],
     output: std::path::PathBuf,
 }
 
-impl TargetProof for RopeArm<'_> {
+impl TargetProof for DiagnosticArm<'_> {
     fn inputs(&self, case: &Case, ids: &[u32], positions: &[u32], media: &[[usize; 2]]) {
-        assert_eq!(case.name, "tool");
+        assert_eq!(case.name, self.name);
         self.proof
             .reference
-            .case("tool")
+            .case(self.name)
             .unwrap()
             .verify_inputs(ids, positions, media)
             .unwrap();
     }
 
     fn chunks(&self, _: &Case, chunks: &[usize]) {
-        assert_eq!(
-            chunks,
-            crate::models::llama::glimmer_rope_diagnostic::CHUNKS
-        );
+        assert_eq!(chunks, self.chunks);
     }
 
     fn row(&self, case: &Case, key: &str, values: &[f32]) {
         use std::io::Write;
-        assert_eq!(case.name, "tool");
-        let width = match key {
-            "logits" => g::VOCAB_SIZE,
-            "tap1" | "tap13" | "tap25" | "tap37" | "tap49" => g::HIDDEN_SIZE,
-            _ => panic!("unexpected tool RoPE diagnostic matrix"),
+        assert_eq!(case.name, self.name);
+        let expected = match key {
+            "logits" => 6 * g::VOCAB_SIZE,
+            "projection" if self.name == "image" => 2 * g::HIDDEN_SIZE,
+            "tap1" | "tap13" | "tap25" | "tap37" | "tap49" => 6 * g::HIDDEN_SIZE,
+            _ => panic!("unexpected MLX diagnostic matrix"),
         };
-        assert_eq!(values.len(), 6 * width);
+        assert_eq!(values.len(), expected);
         assert!(values.iter().all(|v| v.is_finite()));
         let file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(self.output.join(format!("tool.{key}.native.f32le")))
+            .open(
+                self.output
+                    .join(format!("{}.{key}.native.f32le", self.name)),
+            )
             .unwrap();
         let mut stream = std::io::BufWriter::new(file);
         for v in values {
@@ -373,9 +376,52 @@ fn tool_rope_components(
         assert_eq!((prompt.ids.len(), case.forced_ids.len()), (724, 5));
         let output = proof.output.join(arm);
         std::fs::create_dir(&output).unwrap();
-        observe(&RopeArm { proof, output }, case, model, runtime, prompt);
+        observe(
+            &DiagnosticArm {
+                proof,
+                output,
+                name: "tool",
+                chunks: diagnostic::CHUNKS,
+            },
+            case,
+            model,
+            runtime,
+            prompt,
+        );
     });
     serde_json::to_writer(scratch(proof, "frequencies.json"), &witness).unwrap();
+}
+
+fn rms_components(
+    proof: &NativeProof,
+    tokenizer: &core_llm::Tokenizer,
+    model: &CausalLm,
+    runtime: &glimmer::Runtime,
+) {
+    use crate::models::llama::glimmer_rms_diagnostic;
+    for arm in ["stock", "vector"] {
+        let output = proof.output.join(arm);
+        std::fs::create_dir(&output).unwrap();
+        for (name, n) in [("short", 156), ("image", 159), ("tool", 724)] {
+            let case = proof.reference.case(name).unwrap();
+            let request = case.request().unwrap();
+            let prompt = g::Chat::for_request(&request)
+                .unwrap()
+                .encode(&request, tokenizer)
+                .unwrap();
+            assert_eq!((prompt.ids.len(), case.forced_ids.len()), (n, 5));
+            let controls = (arm == "stock").then(|| scratch(proof, &format!("{name}.rms.f32le")));
+            let rows = DiagnosticArm {
+                proof,
+                output: output.clone(),
+                name,
+                chunks: [n, 1, 1, 1, 1, 1],
+            };
+            glimmer_rms_diagnostic::run(n, controls, || {
+                observe(&rows, case, model, runtime, prompt)
+            });
+        }
+    }
 }
 
 pub(super) fn run() {
@@ -443,6 +489,12 @@ pub(super) fn run() {
     let runtime = provider.glimmer.as_ref().unwrap();
     let diagnostic = req["policy"] == "glimmer-w4a8-components-mlx-v1";
     let generated = if rope_diagnostic {
+        None
+    } else if req["policy"] == "glimmer-w4a8-rms-mlx-v1" {
+        assert_eq!(req["materialization"], "verified-local-int4-v1");
+        assert_eq!((*build, *name), ("int4", "w4a8-bf16kv"));
+        assert!(!layers.is_sequential() && !vision.is_sequential());
+        rms_components(&proof, &provider.tokenizer, model, runtime);
         None
     } else if diagnostic {
         assert_eq!((*build, *name), ("int4", "w4a8-bf16kv"));
