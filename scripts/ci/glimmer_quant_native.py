@@ -235,6 +235,16 @@ def verify_runtime(document, observed, generation):
             or type(generation.get('generated_tokens')) is not int or generation['generated_tokens'] != len(ids)
             or type(generation.get('target_forwards')) is not int or generation['target_forwards'] <= 0):
         raise ValueError('incomplete ordinary provider generation receipt')
+    long_case = next(case for case in artifact.read_json(formats.DATA / 'reference_inputs.json')
+                     if case['name'] == 'long')
+    if (type(generation.get('long_prompt_tokens')) is not int
+            or generation['long_prompt_tokens'] != len(long_case['input_ids'])
+            or generation['long_prompt_tokens'] < 16384
+            or type(generation.get('long_generated_tokens')) is not int
+            or generation['long_generated_tokens'] <= 0
+            or not isinstance(generation.get('long_text'), str) or not generation['long_text'].strip()
+            or generation.get('long_finish_reason') != 'stop'):
+        raise ValueError('incomplete ordinary long-context provider generation receipt')
 
 
 def verify_child(document, output, quant_root, bf16_root, bindings, plan_sha):

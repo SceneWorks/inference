@@ -132,7 +132,8 @@ class NativeQuantTests(unittest.TestCase):
 
     def generation(self):
         return dict(case='short',text='OK',token_ids=[4,5],finish_reason='stop',done_events=1,
-                    prompt_tokens=32,generated_tokens=2,target_forwards=2)
+                    prompt_tokens=32,generated_tokens=2,target_forwards=2,
+                    long_prompt_tokens=17161,long_generated_tokens=16,long_text='Complete reply',long_finish_reason='stop')
 
     def test_runtime_mutations_and_wrong_generation_refused(self):
         document=self.document()
@@ -143,7 +144,9 @@ class NativeQuantTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 ctrl.verify_runtime(document,dict(runtime,**change),generation)
         for change in (dict(text=''),dict(case='image'),dict(done_events=True),dict(token_ids=[202048]),dict(token_ids=[]),
-                       dict(finish_reason='cancelled'),dict(generated_tokens=1),dict(target_forwards=0)):
+                       dict(finish_reason='cancelled'),dict(generated_tokens=1),dict(target_forwards=0),
+                       dict(long_prompt_tokens=17160),dict(long_generated_tokens=0),dict(long_text=' '),
+                       dict(long_finish_reason='length')):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 ctrl.verify_runtime(document,runtime,dict(generation,**change))
 
