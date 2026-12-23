@@ -677,6 +677,7 @@ mod tests {
                 &Device::Cpu,
             )?;
             Ok(crate::decode::PrefixEntry::Kv {
+                window_end: Some(len),
                 layers: (0..NUM_LAYERS)
                     .map(|i| {
                         Some(if i % 4 == 3 {

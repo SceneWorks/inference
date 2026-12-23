@@ -58,11 +58,15 @@ pub use core_llm::PrefixStats;
 #[derive(Clone, Debug)]
 pub enum PrefixEntry {
     /// A softmax decoder's per-layer KV `[1, heads, len, dim]` (`None` for a layer that caches
-    /// nothing), reused by any leading run, plus an optional co-cached block-draft KV snapshot.
+    /// nothing), plus an optional co-cached block-draft KV snapshot. Packed KV and retained
+    /// suffixes require the complete entry.
     Kv {
         /// Per-layer cached `(k, v)` tensors, or the exact (codes, metadata)
         /// pair for a packed Glimmer global layer.
         layers: Vec<Option<(Tensor, Tensor)>>,
+        /// Absolute end for windowed layouts. Once every layer has evicted
+        /// rows, even the longest retained tensor is only a suffix.
+        window_end: Option<usize>,
         /// Compact block-draft KV snapshot aligned to this prefix entry (when captured).
         block_draft: Option<Box<BlockDraftPrefixSnapshot>>,
     },
@@ -83,6 +87,10 @@ impl PrefixEntry {
     /// Positions the stored state covers.
     fn positions(&self) -> usize {
         match self {
+            PrefixEntry::Kv {
+                window_end: Some(end),
+                ..
+            } => *end,
             PrefixEntry::Kv { layers, .. } => layers
                 .iter()
                 .flatten()
@@ -99,6 +107,7 @@ impl PrefixEntry {
             PrefixEntry::Kv {
                 layers,
                 block_draft,
+                ..
             } => layers
                 .iter()
                 .flatten()
@@ -131,10 +140,10 @@ impl PrefixEntry {
     pub fn with_block_draft(self, draft: Option<BlockDraftPrefixSnapshot>) -> Self {
         match self {
             PrefixEntry::Kv {
-                layers,
-                block_draft: _,
+                layers, window_end, ..
             } => PrefixEntry::Kv {
                 layers,
+                window_end,
                 block_draft: draft.map(Box::new),
             },
             PrefixEntry::Hybrid {
@@ -154,9 +163,11 @@ impl PrefixEntry {
         match self {
             PrefixEntry::Kv {
                 layers,
+                window_end,
                 block_draft: Some(_),
             } => Some(PrefixEntry::Kv {
                 layers: layers.clone(),
+                window_end: *window_end,
                 block_draft: None,
             }),
             PrefixEntry::Hybrid {
@@ -263,15 +274,18 @@ fn restore_kv(cache: &mut dyn KvCache, entry: &PrefixEntry, len: usize) -> Resul
         ));
     }
     let end = entry.positions();
+    for (k, _) in layers.iter().flatten() {
+        let rows = k.dim(SEQ_AXIS)?;
+        if rows > end || (rows < end && len != end) {
+            return Err(Error::Msg(
+                "windowed KV restores only its exact boundary".into(),
+            ));
+        }
+    }
     for (layer, kv) in layers.iter().enumerate() {
         if let Some((k, v)) = kv {
             let first = end - k.dims()[SEQ_AXIS];
-            if first > 0 && len != end {
-                return Err(Error::Msg(
-                    "windowed KV restores only its exact boundary".into(),
-                ));
-            }
-            let (k, v) = if k.dims()[SEQ_AXIS] + first == len {
+            let (k, v) = if end == len {
                 (k.clone(), v.clone())
             } else {
                 (
@@ -289,7 +303,8 @@ impl PrefixSnapshot for StepKvCache {
     const REUSE: PrefixReuse = PrefixReuse::AnyPrefix;
 
     fn snapshot(&self, len: usize) -> Result<PrefixEntry> {
-        if self.block().is_some() && len != self.positions() {
+        let window_end = self.block().map(|_| self.positions());
+        if window_end.is_some_and(|end| len != end) {
             return Err(Error::Msg(
                 "windowed KV snapshots only its exact boundary".into(),
             ));
@@ -303,6 +318,7 @@ impl PrefixSnapshot for StepKvCache {
             .collect::<Result<Vec<_>>>()
             .map(|layers| PrefixEntry::Kv {
                 layers,
+                window_end,
                 block_draft: None,
             })
     }
@@ -320,7 +336,8 @@ impl PrefixSnapshot for ContiguousKvCache {
     const REUSE: PrefixReuse = PrefixReuse::AnyPrefix;
 
     fn snapshot(&self, len: usize) -> Result<PrefixEntry> {
-        if self.block().is_some() && len != self.positions() {
+        let window_end = self.block().map(|_| self.positions());
+        if window_end.is_some_and(|end| len != end) {
             return Err(Error::Msg(
                 "windowed KV snapshots only its exact boundary".into(),
             ));
@@ -334,6 +351,7 @@ impl PrefixSnapshot for ContiguousKvCache {
             .collect::<Result<Vec<_>>>()
             .map(|layers| PrefixEntry::Kv {
                 layers,
+                window_end,
                 block_draft: None,
             })
     }
@@ -1300,9 +1318,9 @@ impl PrefixCache {
         protected: bool,
     ) -> core_llm::PrefixInsertOutcome {
         let bytes = entry.bytes();
-        // A local layer may retain fewer positions than the global ones.
-        // A uniformly short dense snapshot is still sliceable: PrefixStore
-        // clamps its reuse to the actual state when the key is too long.
+        // Compare retained rows against the absolute end, including when
+        // all windows retain equal suffixes. Only dense snapshots derive
+        // their end from the longest tensor so a longer key can be clamped.
         let held = entry.positions();
         let reuse = match &entry {
             PrefixEntry::Kv { layers, .. }
@@ -1615,6 +1633,7 @@ mod tests {
             ] {
                 let entry = PrefixEntry::Kv {
                     layers: Vec::new(),
+                    window_end: None,
                     block_draft: None,
                 };
                 assert!(
@@ -1677,6 +1696,70 @@ mod tests {
     }
 
     #[test]
+    fn uniformly_wrapped_layers_restore_only_their_absolute_boundary() -> Result<()> {
+        let layout = crate::primitives::KvLayout {
+            layers: vec![
+                Some(crate::primitives::LayerKvShape {
+                    retention: Some((3, 2)),
+                    kv_heads: 1,
+                    key_dim: 1,
+                    value_dim: 1,
+                    device: Device::Cpu,
+                });
+                2
+            ],
+            dtype: DType::F32,
+        };
+        for mut live in [
+            StepKvCache::preallocated(&layout, 12)?,
+            StepKvCache::growing(&layout),
+        ] {
+            for start in (0..8).step_by(2) {
+                let t = Tensor::arange(start as f32, (start + 2) as f32, &Device::Cpu)?
+                    .reshape((1, 1, 2, 1))?;
+                for layer in 0..2 {
+                    live.update(layer, &t, &t)?;
+                }
+            }
+            let draft = BlockDraftPrefixSnapshot::dummy_for_test(
+                BlockDraftIdentity::for_test(11),
+                2,
+                1,
+                4,
+                1,
+                8,
+            );
+            let entry = live.snapshot(8)?.with_block_draft(Some(draft));
+            assert_eq!(entry.positions(), 8);
+            let target_only = entry.without_block_draft().unwrap();
+            assert_eq!(target_only.positions(), 8);
+            let mut direct = ContiguousKvCache::with_layout(&layout);
+            assert!(direct.restore(&target_only, 4).is_err());
+            assert_eq!(direct.offset(), 0);
+            direct.restore(&target_only, 8)?;
+            assert_eq!(direct.snapshot(8)?.positions(), 8);
+
+            let mut pc = PrefixCache::with_budget(1 << 20);
+            pc.store(&[0, 1, 2, 3, 4, 5, 6, 7], &[], &live, None, None)?;
+            let mut restored = StepKvCache::growing(&layout);
+            assert!(pc
+                .restore_into(&mut restored, &[0, 1, 2, 3, 9], false)?
+                .is_none());
+            assert_eq!(restored.offset(), 0);
+            let hit = pc
+                .restore_into(&mut restored, &[0, 1, 2, 3, 4, 5, 6, 7, 8], false)?
+                .expect("complete prefix");
+            assert_eq!(hit.reused, 8);
+            assert_eq!(restored.offset(), 8);
+            for layer in 0..2 {
+                let (k, _) = restored.layer_kv(layer)?.unwrap();
+                assert_eq!(k.flatten_all()?.to_vec1::<f32>()?, [4., 5., 6., 7.]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn packed_or_windowed_kv_only_reuses_the_complete_entry() -> Result<()> {
         let mut cache = ContiguousKvCache::new(2);
         for (layer, rows) in [(0, 3), (1, 5)] {
@@ -1684,6 +1767,7 @@ mod tests {
             cache.update(layer, &t, &t)?;
         }
         let packed = PrefixEntry::Kv {
+            window_end: None,
             layers: vec![Some((
                 Tensor::zeros((1, 2, 5, 128), DType::U8, &Device::Cpu)?,
                 Tensor::ones((1, 2, 5, 16), DType::F16, &Device::Cpu)?,
