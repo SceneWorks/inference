@@ -60,6 +60,37 @@ class GlimmerMlxQ8RetentionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             diag.caller_route(text.replace(f"inputs.profile == '{diag.SELECTION}'", "inputs.profile == 'all'"))
 
+    def test_serial_release_workspace_bound_preserves_guard_caps(self):
+        policy = diag.oracle.policy_for(diag.oracle.POLICY_ID)
+        uuid = policy["cudaDeviceUuid"]
+        model = {"tensor_count": 5, "live_tensor_bytes": 500*1024**2}
+        document = dict(policy=policy, model=model, bf16_model=model,
+                        adapter={"tensor_count": 16, "live_tensor_bytes": 1024}, retained_tensors={})
+        idle = 4096
+        stage = dict(tensor_count=5, live_bytes=model["live_tensor_bytes"], allocated=model["live_tensor_bytes"]+idle,
+                     peak_allocated_bytes=550*1024**2, peak_reserved_bytes=600*1024**2,
+                     after_release=idle+diag.RELEASE_WORKSPACE_BYTES)
+        peak = {key: stage[key] for key in ("peak_allocated_bytes", "peak_reserved_bytes")}
+        device = dict(uuid=uuid, ordinal=0, visible=1, torch="2.11.0+cu130", cuda="13.0", allocator="native", tf32=False,
+                      total_bytes=policy["childGpuCapBytes"], adapter_tensor_count=16, adapter_live_bytes=1024,
+                      passes={"bf16": 8, "q8": 8, "retained": 8}, idle_allocated=idle,
+                      stages={"bf16": dict(stage), "q8": dict(stage)}, retained_peak=peak,
+                      retained_text_tensors=[], **peak)
+        admission = {**policy, "hostAvailableBytes": policy["childFootprintCapBytes"]+policy["hostFreeReserveBytes"],
+                     "gpuAvailableBytes": policy["childGpuCapBytes"]+policy["gpuFreeReserveBytes"]}
+        completion = dict(scope="supervisor-owned-windows-job", root_pid=123, root_returncode=0)
+        supervision = {"device_claim": dict(device_uuid=uuid, physical_index=0, lease_released=True, post_execution_verified=True,
+                                            owned_execution_completion=completion),
+                       "process": dict(owned_completion=completion, pid=123, returncode=0, admission=admission,
+                                       peak_host_bytes=700*1024**2, host_free_at_launch=admission["hostAvailableBytes"],
+                                       gpu_free_at_launch=admission["gpuAvailableBytes"], peak_gpu_bytes=650*1024**2,
+                                       samples=[{"phase": "process-sample", "peak_bytes": 700*1024**2}])}
+        with mock.patch.object(diag, "validate_admission", return_value=admission), mock.patch.object(diag, "shared_owned_completion", return_value=True):
+            diag.verify_execution(document, device, supervision)
+            device["stages"]["bf16"]["after_release"] += 1
+            with self.assertRaisesRegex(ValueError, "serially release"):
+                diag.verify_execution(document, device, supervision)
+
     def test_baseline_replay_requires_every_published_digest(self):
         root, bf, q8, adapted = map(Path, ("rows", "bf16", "q8", "adapted"))
         with mock.patch.object(diag, "digest", return_value="same"):
