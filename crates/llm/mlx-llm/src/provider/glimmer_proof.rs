@@ -651,10 +651,21 @@ fn serving(provider: LlamaProvider, reference: &Reference) {
     println!("Glimmer staged vision loads {stages}, resident after batch false");
     let mut oversized = request(reference, "image");
     oversized.max_new_tokens = g::MAX_POSITION_EMBEDDINGS as u32;
-    assert!(matches!(
-        provider.generate(&oversized, &mut |_| panic!("oversized request emitted a token")),
-        Err(CoreError::InvalidRequest(reason)) if reason.contains("exceeds context window")
-    ));
+    // The Glimmer renderer rejects the expanded multimodal prompt plus generation
+    // before the generic provider context check or transient memory admission.
+    let image_tokens = reference.case("image").unwrap().input_ids.len();
+    let CoreError::InvalidRequest(expected) =
+        g::check_positions(image_tokens, oversized.max_new_tokens as usize).unwrap_err()
+    else {
+        panic!("expected a structural Glimmer context refusal")
+    };
+    match provider.generate(&oversized, &mut |_| {
+        panic!("oversized request emitted an event")
+    }) {
+        Err(CoreError::InvalidRequest(reason)) => assert_eq!(reason, expected),
+        Err(error) => panic!("oversized request returned {error:?}"),
+        Ok(_) => panic!("oversized request completed"),
+    }
     let interrupted = request(reference, "short");
     let mut emitted = false;
     let partial = provider
