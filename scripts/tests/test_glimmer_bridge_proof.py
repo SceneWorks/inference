@@ -99,11 +99,100 @@ class BridgePlanTests(unittest.TestCase):
             with self.subTest(profile=profile), self.assertRaises(ValueError):
                 self.plan(profile)
 
-    def test_non_proof_runtime_change_requires_a_new_consumer_pin(self):
-        self.file(self.inference, 'crates/native/src/lib.rs', '// native runtime changed')
+    def test_reviewed_proof_and_q8_preparation_preserve_the_locked_runtime_pin(self):
+        # These are the reviewed fresh-checkout route tests, cfg(test)
+        # CUDA replay proof and SW-7611 pack-prep files, with no directory wildcard.
+        for path in ('.github/workflows/real-weights.yml', '.github/workflows/model-inference-proofs.yml',
+                     'scripts/tests/test_ci_workflow_policy.py', 'scripts/tests/test_model_workflow_routes.py',
+                     'scripts/ci/glimmer_reference_test.py',
+                     'crates/llm/candle-llm/src/provider/glimmer/tests.rs',
+                     'crates/llm/candle-llm/examples/prepare_glimmer_candle_q8.rs',
+                     'crates/llm/mlx-llm/examples/prepare_glimmer_mlx_q8.rs',
+                     'crates/llm/test-support/glimmer_q8.rs',
+                     'scripts/ci/real-weights/glimmer-q8/dev-host-slot.sh',
+                     'scripts/ci/real-weights/glimmer-q8/prepare.sh',
+                     'scripts/release/glimmer_q8.py', 'scripts/tests/test_glimmer_q8.py'):
+            self.file(self.inference, path, '// metadata fixture only')
         changed = self.commit(self.inference)
-        with self.assertRaisesRegex(ValueError, 'non-bridge runtime files'):
-            self.plan(source_sha=changed)
+        for profile in bridge.ROUTES:
+            with self.subTest(profile=profile):
+                document = self.plan(profile, source_sha=changed)
+                self.assertEqual(document['source']['revision'], changed)
+                self.assertEqual(document['runtime_sha'], self.request['runtime_sha'])
+                self.assertEqual(document['devworks']['revision'], self.request['devworks_sha'])
+
+    def test_non_proof_runtime_or_unreviewed_preparation_change_requires_a_new_consumer_pin(self):
+        source = self.request['source_sha']
+        for path in ('crates/native/src/lib.rs',
+                     'crates/llm/candle-llm/src/provider/glimmer.rs',
+                     'crates/llm/candle-llm/src/provider/glimmer/other_test.rs',
+                     'crates/llm/mlx-llm/src/provider/glimmer.rs',
+                     'crates/llm/mlx-llm/Cargo.toml', 'crates/llm/candle-llm/Cargo.toml', 'Cargo.lock',
+                     'crates/contracts/core-llm/src/glimmer/config.json',
+                     'crates/llm/mlx-llm/examples/prepare_glimmer_mlx_q8_extra.rs',
+                     'crates/llm/test-support/glimmer_q8_extra.rs',
+                     'scripts/ci/real-weights/glimmer-q8/unreviewed.sh',
+                     'scripts/release/glimmer_q8_extra.py'):
+            with self.subTest(path=path):
+                self.git(self.inference, 'reset', '--hard', source)
+                self.file(self.inference, path, '// outside reviewed proof-only paths')
+                changed = self.commit(self.inference)
+                with self.assertRaisesRegex(ValueError, 'non-bridge runtime files'):
+                    self.plan(source_sha=changed, model_manifest_sha256=bridge.digest(self.inference / bridge.MANIFEST))
+
+    def q8_row(self, backend):
+        return {'build': backend+'_q8', 'repository': f'SceneWorks/muse-glimmer-1.5-30b-{backend}-q8',
+                'revision': 'd'*40, 'files': [{'path': name, 'size': 123, 'sha256': 'e'*64}
+                 for name in ('config.json', 'model.safetensors.index.json', 'PRECISION.json',
+                              'SOURCE_REVISION.json', 'model-00001-of-00001.safetensors')]}
+
+    def manifest_revision(self, manifest):
+        self.file(self.inference, bridge.MANIFEST, json.dumps(manifest))
+        source = self.commit(self.inference)
+        return source, bridge.digest(self.inference / bridge.MANIFEST)
+
+    def test_q8_manifest_publication_can_change_full_workflow_hash_without_changing_bf16_pin(self):
+        original = json.loads((self.inference / bridge.MANIFEST).read_bytes())
+        before = self.plan()
+        manifest = copy.deepcopy(original)
+        manifest['builds'].extend([self.q8_row('mlx'), self.q8_row('candle')])
+        source, digest = self.manifest_revision(manifest)
+        for profile in bridge.ROUTES:
+            with self.subTest(profile=profile):
+                document = self.plan(profile, source_sha=source, model_manifest_sha256=digest)
+                binding = document['model_manifest_binding']
+                self.assertEqual(document['runtime_sha'], before['runtime_sha'])
+                self.assertEqual(document['model'], before['model'])
+                self.assertEqual(document['model_manifest_sha256'], digest)
+                self.assertEqual(binding['workflow_manifest_sha256'], digest)
+                self.assertEqual(binding['runtime_manifest_sha256'], self.request['model_manifest_sha256'])
+                self.assertEqual(binding['bf16_manifest_row_sha256'], before['model_manifest_binding']['bf16_manifest_row_sha256'])
+                self.assertEqual(binding['q8_builds_added'], ['mlx_q8', 'candle_q8'])
+        with self.assertRaisesRegex(ValueError, 'manifest hash differs'):
+            self.plan(source_sha=source)
+
+    def test_manifest_must_preserve_every_original_row_and_accept_only_reviewed_q8_publications(self):
+        source = self.request['source_sha']
+        original = json.loads((self.inference / bridge.MANIFEST).read_bytes())
+        changes = [lambda m: m['builds'][0].update(repository='foreign/bf16'),
+                   lambda m: m['builds'][0].update(revision='a'*40),
+                   lambda m: m['builds'][0]['files'][0].update(sha256='b'*64),
+                   lambda m: m['builds'][0].update(reference_adapter_digest='c'*64),
+                   lambda m: m['builds'][1].update(revision='a'*40),
+                   lambda m: m.update(schema_version=99),
+                   lambda m: m['builds'].append(dict(self.q8_row('mlx'), repository='foreign/q8')),
+                   lambda m: m['builds'].append(dict(self.q8_row('mlx'), revision='main')),
+                   lambda m: m['builds'].append(dict(self.q8_row('mlx'), files=[])),
+                   lambda m: m['builds'].append(dict(self.q8_row('mlx'), build='unknown', repository=None)),
+                   lambda m: m['builds'].append(copy.deepcopy(m['builds'][0]))]
+        for index, change in enumerate(changes):
+            with self.subTest(index=index):
+                self.git(self.inference, 'reset', '--hard', source)
+                manifest = copy.deepcopy(original)
+                change(manifest)
+                changed, digest = self.manifest_revision(manifest)
+                with self.assertRaises(ValueError):
+                    self.plan(source_sha=changed, model_manifest_sha256=digest)
 
     def test_cargo_lock_pin_mismatch_and_unreachable_consumer_ref(self):
         self.git(self.consumer, 'update-ref', '-d', bridge.DEVWORKS_BRANCH)
@@ -304,7 +393,9 @@ class BridgeAcceptanceTests(unittest.TestCase):
         document = dict(self.document, route='glimmer-bridge-mlx', source={'revision': '4'*40},
                         model=bridge.pinned_build(json.loads((bridge.ROOT / bridge.MANIFEST).read_bytes())),
                         policy=bridge.POLICIES['glimmer-bridge-mlx'], toolchain=bridge.TOOLCHAIN,
-                        load_policy=bridge.capture_load_policy('glimmer-bridge-mlx'))
+                        load_policy=bridge.capture_load_policy('glimmer-bridge-mlx'), model_manifest_sha256='a'*64,
+                        model_manifest_binding={'runtime_manifest_sha256':'b'*64,'workflow_manifest_sha256':'a'*64,
+                                                'bf16_manifest_row_sha256':'c'*64,'q8_builds_added':[]})
         document['verify_policy'] = bridge.verification_policy(document['policy'])
         document['mlx_memory'] = bridge.mlx_memory_plan(json.loads((bridge.ROOT / bridge.MANIFEST).read_bytes()))
         header = self.header(document)
