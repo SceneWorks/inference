@@ -361,6 +361,12 @@ fn parse_training(raw: &str) -> Option<Vec<DecodeBackend>> {
                 draft: false,
                 adapter: true,
             })
+            || !serving.contains(&Key {
+                backend,
+                mode: Mode::Bf16,
+                draft: false,
+                adapter: false,
+            })
         {
             return None;
         }

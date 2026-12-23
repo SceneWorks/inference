@@ -234,13 +234,21 @@ pub fn stage_glimmer_grpo_update(
         {
             return Err(invalid("Glimmer GRPO received a repeated group or episode").into());
         }
-        // Keep staged host evidence bounded by the existing job memory ceiling.
-        serde_json::to_writer(&mut staged_size, &bundle)
-            .map_err(|_| invalid("Glimmer staged rollouts exceed job memory ceiling"))?;
         stage.groups += 1;
         stage.eligible = matches!(eligibility, GrpoGroupEligibility::Eligible { .. });
         if !stage.eligible {
             stage.flat += 1;
+        }
+        if options.cancel.is_cancelled() {
+            stage.cancelled = true;
+            break;
+        }
+        // Keep staged host evidence bounded by the existing job memory ceiling.
+        serde_json::to_writer(&mut staged_size, &bundle)
+            .map_err(|_| invalid("Glimmer staged rollouts exceed job memory ceiling"))?;
+        if options.cancel.is_cancelled() {
+            stage.cancelled = true;
+            break;
         }
         stage.pending.push_back(Draw {
             before,
@@ -250,6 +258,12 @@ pub fn stage_glimmer_grpo_update(
         if stage.eligible {
             break;
         }
+    }
+    if options.cancel.is_cancelled() {
+        stage.cancelled = true;
+    }
+    if !stage.has_eligible_group() {
+        stage.pending.clear();
     }
     Ok(stage)
 }
