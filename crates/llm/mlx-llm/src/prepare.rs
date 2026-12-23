@@ -33,7 +33,10 @@ pub fn can_prepare(spec: &PrepareSpec) -> bool {
     match detect_format(&spec.source) {
         Ok(ModelFormat::Gguf) => true,
         Ok(ModelFormat::Safetensors) => crate::provider::read_json(&spec.source, "config.json")
-            .is_none_or(|cfg| !core_llm::glimmer::Config::recognizes(&cfg)),
+            .is_none_or(|cfg| {
+                !core_llm::glimmer::Config::recognizes(&cfg)
+                    || (spec.quantize.is_none() && crate::config::glimmer_bf16(&cfg).is_ok())
+            }),
         Err(_) => false,
     }
 }
@@ -74,7 +77,8 @@ pub fn prepare(spec: &PrepareSpec) -> CoreResult<PrepareReport> {
                 })
             }
             Some(_) => {
-                validate_supported_hf_architecture(&spec.source)?;
+                let config = validate_supported_hf_architecture(&spec.source)?;
+                crate::config::reject_generic_glimmer(&config).map_err(to_core)?;
                 core_llm::check_prepare_output(&spec.source, &spec.out_dir)?;
                 let report =
                     write_hf_snapshot(&spec.source, &spec.out_dir, quant).map_err(to_core)?;
@@ -122,7 +126,6 @@ fn validate_supported_hf_architecture(source: &Path) -> CoreResult<serde_json::V
             source.display()
         ))
     })?;
-    crate::config::reject_generic_glimmer(&config).map_err(to_core)?;
     let load_spec = LoadSpec::dense(source.to_string_lossy().to_string());
     if !crate::provider::can_load(&load_spec) && !crate::joycaption::can_load(&load_spec) {
         return Err(CoreError::Unsupported(format!(
@@ -135,6 +138,16 @@ fn validate_supported_hf_architecture(source: &Path) -> CoreResult<serde_json::V
 
 fn validate_loadable_snapshot(source: &Path) -> CoreResult<usize> {
     let config = validate_supported_hf_architecture(source)?;
+    if core_llm::glimmer::Config::recognizes(&config) {
+        let spec = LoadSpec::from_weights_source(core_llm::WeightsSource::from_path(source));
+        let base = crate::provider::glimmer::verify(&spec)?;
+        crate::load_memory::SnapshotFacts::read(source)?;
+        base.ensure_unchanged()?;
+        return Ok(crate::config::glimmer_bf16(&config)
+            .map_err(to_core)?
+            .tensors()
+            .len());
+    }
     let weights = Weights::from_configured_dir(source, &config).map_err(to_core)?;
     if weights.is_empty() {
         return Err(CoreError::Unsupported(format!(
@@ -202,22 +215,24 @@ mod tests {
     }
 
     #[test]
-    fn glimmer_cannot_enter_generic_load_or_prepare() {
+    fn glimmer_routes_native_bf16_but_rejects_missing_shards_and_generic_quantization() {
         let root = unique_dir("glimmer");
         let out = unique_out("glimmer-out");
         let raw = include_str!("../../../contracts/core-llm/src/glimmer/config.json");
         let config = serde_json::from_str(raw).unwrap();
         std::fs::write(root.join("config.json"), raw).unwrap();
-        let load = LoadSpec::dense(root.to_str().unwrap());
-        assert!(!crate::provider::can_load(&load));
-        assert!(crate::config::ModelConfig::from_json(&config).is_err());
-        assert!(
-            matches!(crate::provider::LlamaProvider::load(&load),Err(CoreError::Unsupported(reason)) if reason.contains("Glimmer"))
-        );
-        for spec in [
-            PrepareSpec::dense(&root, &out),
-            PrepareSpec::quantized(&root, &out, Quantize::Q8),
-        ] {
+        let mut load = LoadSpec::dense(root.to_str().unwrap());
+        assert!(crate::provider::can_load(&load));
+        assert!(crate::provider::weightless_vision(&load));
+        assert!(crate::config::ModelConfig::from_json(&config).is_ok());
+        assert!(crate::provider::LlamaProvider::load(&load).is_err());
+        assert!(can_prepare(&PrepareSpec::dense(&root, &out)));
+        assert!(prepare(&PrepareSpec::dense(&root, &out)).is_err());
+        for quant in [Quantize::Q4, Quantize::Q8] {
+            load.quantize = Some(quant);
+            assert!(!crate::provider::can_load(&load));
+            assert!(!crate::provider::weightless_vision(&load));
+            let spec = PrepareSpec::quantized(&root, &out, quant);
             assert!(!can_prepare(&spec));
             assert!(
                 matches!(prepare(&spec),Err(CoreError::Unsupported(reason)) if reason.contains("Glimmer"))

@@ -72,6 +72,31 @@ struct TowerSource {
     resident: u64,
 }
 
+/// Select only the files carrying the requested encoder and count its
+/// resident bytes from headers, before allocating any model arrays.
+pub(super) fn vision_shards(
+    all_shards: Vec<PathBuf>,
+    includes: impl Fn(&str) -> bool,
+) -> CoreResult<(Vec<PathBuf>, HashMap<String, u64>)> {
+    let mut vision_shards = Vec::new();
+    let mut tensors: HashMap<String, u64> = HashMap::new();
+    for shard in all_shards {
+        let shard_headers =
+            crate::load_memory::snapshot_header_bytes(std::slice::from_ref(&shard))?;
+        let mut has_vision = false;
+        for (name, bytes) in shard_headers {
+            if includes(&name) {
+                has_vision = true;
+                tensors.insert(name, bytes);
+            }
+        }
+        if has_vision {
+            vision_shards.push(shard);
+        }
+    }
+    Ok((vision_shards, tensors))
+}
+
 impl VisionTower {
     /// An encoder that stays loaded for as long as its model.
     pub(super) fn resident(tower: Qwen35VisionModel) -> Self {
@@ -94,22 +119,8 @@ impl VisionTower {
         let prefix = layout.prefix();
         let all_shards =
             crate::sensenova_snapshot::configured_shards(dir, config_val).map_err(to_core)?;
-        let mut vision_shards = Vec::new();
-        let mut tensors: HashMap<String, u64> = HashMap::new();
-        for shard in all_shards {
-            let shard_headers =
-                crate::load_memory::snapshot_header_bytes(std::slice::from_ref(&shard))?;
-            let mut has_vision = false;
-            for (name, bytes) in shard_headers {
-                if is_vision_tensor_for(&name, prefix) {
-                    has_vision = true;
-                    tensors.insert(name, bytes);
-                }
-            }
-            if has_vision {
-                vision_shards.push(shard);
-            }
-        }
+        let (vision_shards, tensors) =
+            vision_shards(all_shards, |name| is_vision_tensor_for(name, prefix))?;
         if tensors.is_empty() {
             return Ok(None);
         }

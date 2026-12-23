@@ -126,8 +126,7 @@ pub struct ModelConfig {
     pub activation_role: ActivationRole,
 }
 
-/// Glimmer's nested decoder, dedicated attention gate and partial RoPE
-/// schedule cannot use the generic Llama decoder or affine snapshot writer.
+/// Glimmer uses pinned tiers and cannot use the generic affine snapshot writer.
 pub(crate) fn reject_generic_glimmer(config: &Value) -> Result<()> {
     if core_llm::glimmer::Config::recognizes(config) {
         return Err(Error::Unsupported(
@@ -137,11 +136,22 @@ pub(crate) fn reject_generic_glimmer(config: &Value) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn glimmer_bf16(config: &Value) -> Result<core_llm::glimmer::Config> {
+    let desc =
+        core_llm::glimmer::Config::parse(config).map_err(|e| Error::Config(e.to_string()))?;
+    if desc.tier() != core_llm::glimmer::Tier::Bf16 {
+        return Err(Error::Unsupported(format!("Glimmer {:?} requires a matching packed weight loader. Select the BF16 snapshot for MLX.",desc.tier())));
+    }
+    Ok(desc)
+}
+
 impl ModelConfig {
     /// Parse from an already-decoded `config.json` value.
     pub fn from_json(top: &Value) -> Result<Self> {
-        reject_generic_glimmer(top)?;
         let architecture = Architecture::from_config(top)?;
+        if architecture == Architecture::Glimmer {
+            glimmer_bf16(top)?;
+        }
         // The hybrid Qwen3.6 decoder has its own config/weights path in the provider. Do not
         // mis-parse its VLM-wrapped config as a generic full-attention decoder here.
         if architecture == Architecture::Qwen35 {

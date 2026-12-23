@@ -1,0 +1,518 @@
+//! Native MLX consumes the same independently generated oracle as CUDA.
+//! All learned work, including the small synthetic checkpoint, is manual.
+use super::*;
+use crate::{models::glimmer_vision::Tower, primitives::nn::to_f32_host};
+use core_llm::{glimmer as g, Channel, Content, Sampling, Speculative};
+
+#[path = "../../../test-support/glimmer_reference.rs"]
+mod reference;
+use reference::{Case, Reference};
+
+fn compare(model: &CausalLm, runtime: &glimmer::Runtime, case: &Case, prompt: g::Prompt<'_>) {
+    let ids: Vec<_> = prompt.ids.iter().map(|&id| id as i32).collect();
+    let ranges: Vec<_> = prompt
+        .media
+        .iter()
+        .map(|m| [m.tokens.start, m.tokens.end])
+        .collect();
+    let mut projected = Vec::new();
+    let mut cache = model.new_cache();
+    let mut positions = (0..ids.len() as u32).collect::<Vec<_>>();
+    let logits = runtime
+        .prefill_with(model, &mut cache, &ids, &prompt.media, 0, |a| {
+            assert_eq!(a.shape()[1], model.config().hidden_size);
+            projected.extend(to_f32_host(a)?);
+            Ok(())
+        })
+        .unwrap();
+    case.verify_projection(&projected).unwrap();
+    let mut observed = to_f32_host(&logits).unwrap();
+    assert_eq!(observed.len(), model.config().vocab_size as usize);
+    assert_eq!(cache.offset() as usize, ids.len());
+    for &id in &case.forced_ids {
+        let pos = cache.offset();
+        positions.push(pos as u32);
+        let next = model
+            .decode_logits(&input_ids(&[id as i32]), &mut cache, pos)
+            .unwrap();
+        let row = to_f32_host(&next).unwrap();
+        assert_eq!(row.len(), model.config().vocab_size as usize);
+        observed.extend(row);
+    }
+    case.verify_inputs(&prompt.ids, &positions, &ranges)
+        .unwrap();
+    case.verify_logits(&observed).unwrap();
+    for layer in 0..model.config().num_layers {
+        let (k, v) = cache.peek(layer).unwrap().unwrap();
+        let end = cache.offset();
+        let rows = model
+            .config()
+            .layer_sliding_window(layer)
+            .map_or(end, |w| w.min(end));
+        assert_eq!(k.shape()[2], rows);
+        assert_eq!(v.shape()[2], rows);
+    }
+    println!(
+        "{} retained KV (bytes, absolute end, largest capacity, block) {:?}",
+        case.name,
+        cache.retained_snapshot().unwrap()
+    );
+}
+
+fn small(root: &Path) {
+    let reference = Reference::load(root, root).unwrap();
+    let raw = read_config_value(root).unwrap();
+    // Use the normal frozen layer schedule and precision policy, with only the
+    // independently validated fixture dimensions reduced. Production parsing
+    // must continue to reject a non-publisher config.
+    let real = serde_json::from_str(include_str!(
+        "../../../../contracts/core-llm/src/glimmer/config.json"
+    ))
+    .unwrap();
+    let mut cfg = ModelConfig::from_json(&real).unwrap();
+    let t = &raw["text_config"];
+    let dim = |key: &str| t[key].as_i64().unwrap() as i32;
+    cfg.hidden_size = dim("hidden_size");
+    cfg.head_dim = dim("head_dim");
+    cfg.num_layers = dim("num_hidden_layers") as usize;
+    cfg.intermediate_size = dim("intermediate_size");
+    cfg.vocab_size = dim("vocab_size");
+    cfg.num_heads = dim("num_attention_heads");
+    cfg.num_kv_heads = dim("num_key_value_heads");
+    let w = Weights::from_dir(root).unwrap();
+    let model = CausalLm::from_weights(&w, "", cfg).unwrap();
+    let tower = Tower::tiny(&w, g::Config::parse(&real).unwrap()).unwrap();
+    let runtime = glimmer::Runtime::tiny(tower);
+    for case in &reference.cases {
+        let inputs: Vec<_> = case.media.iter().map(|m| m.content().unwrap()).collect();
+        let mut media = Vec::new();
+        let mut cursor = 0;
+        for item in &inputs {
+            let (frames, video) = match item {
+                Content::Image(im) => (vec![[im, im]], false),
+                Content::Video(v) => (
+                    v.frames
+                        .chunks(2)
+                        .map(|p| [&p[0], p.last().unwrap()])
+                        .collect(),
+                    true,
+                ),
+                _ => unreachable!(),
+            };
+            for pair in frames {
+                let grid = g::Grid::new(pair[0].height, pair[0].width, video).unwrap();
+                let id = runtime.visual_ids[usize::from(video)] as u32;
+                let start = cursor
+                    + case.input_ids[cursor..]
+                        .iter()
+                        .position(|&x| x == id)
+                        .unwrap();
+                cursor = start + grid.tokens();
+                assert!(case.input_ids[start..cursor].iter().all(|&x| x == id));
+                media.push(g::Media {
+                    frames: pair,
+                    grid,
+                    tokens: start..cursor,
+                });
+            }
+        }
+        compare(
+            &model,
+            &runtime,
+            case,
+            g::Prompt {
+                ids: case.input_ids.clone(),
+                media,
+            },
+        );
+    }
+}
+
+fn request(reference: &Reference, name: &str) -> TextLlmRequest {
+    let mut req = reference.case(name).unwrap().request().unwrap();
+    req.seed = Some(1);
+    req.sampling = Sampling::greedy();
+    req.speculative = Some(Speculative::Off);
+    req.max_new_tokens = 2048;
+    req
+}
+
+fn check_stream(out: &TextLlmOutput, events: &[CoreEvent]) {
+    let mut text = String::new();
+    let mut thinking = String::new();
+    let mut commentary = String::new();
+    for (i, event) in events.iter().enumerate() {
+        match event {
+            CoreEvent::Token {
+                text: piece,
+                channel,
+                index,
+                ..
+            } => {
+                assert_eq!(i, *index);
+                match channel {
+                    Channel::Content => &mut text,
+                    Channel::Thinking => &mut thinking,
+                    Channel::Commentary => &mut commentary,
+                }
+                .push_str(piece);
+            }
+            CoreEvent::Done {
+                usage,
+                finish_reason,
+            } => {
+                assert_eq!(i + 1, events.len());
+                assert_eq!(*usage, out.usage);
+                assert_eq!(*finish_reason, CoreFinish::Stop);
+            }
+        }
+    }
+    assert!(matches!(events.last(), Some(CoreEvent::Done { .. })));
+    assert_eq!(text, out.text);
+    assert_eq!(thinking, out.thinking.as_deref().unwrap_or_default());
+    assert_eq!(commentary, out.commentary.as_deref().unwrap_or_default());
+    assert_eq!(out.finish_reason, Some(CoreFinish::Stop));
+    assert!(!out.assistant_messages.is_empty());
+    assert!(out.usage.generated_tokens > 0);
+    println!(
+        "BF16 generated {:?}, {} reasoning bytes, {} commentary bytes, {} calls, {} answer bytes",
+        out.usage,
+        thinking.len(),
+        commentary.len(),
+        out.tool_calls.len(),
+        text.len()
+    );
+}
+
+fn generate(provider: &LlamaProvider, req: &TextLlmRequest) -> TextLlmOutput {
+    let mut events = Vec::new();
+    let out = provider
+        .generate_with_strict_tool_completion(req, &mut |e| events.push(e))
+        .unwrap()
+        .output;
+    check_stream(&out, &events);
+    if req.capture_policy_trace {
+        let trace = out.policy_trace.as_ref().unwrap();
+        let identity = trace
+            .policy_identity
+            .as_ref()
+            .expect("sealed BF16 identity");
+        let base = provider.glimmer_base().unwrap();
+        assert_eq!(identity.base_family, core_llm::TrainingBaseFamily::Glimmer);
+        assert_eq!(identity.base_model_repo, base.repository());
+        assert_eq!(identity.base_model_revision, base.revision());
+        assert_eq!(identity.base_config_sha256, base.config_sha256());
+        assert_eq!(identity.adapter_digest, None);
+        assert_eq!(
+            identity.template,
+            core_llm::TemplateIdentity::official_glimmer("2026-09-02").unwrap()
+        );
+        assert_eq!(
+            provider.observed_policy_identity(None, None).as_ref(),
+            Some(identity)
+        );
+        let turn = trace.to_rollout_turn(0, 0, "glimmer-mlx-bf16", Vec::new(), Some(identity));
+        if req.has_image() || req.has_video() {
+            assert!(turn
+                .unwrap_err()
+                .to_string()
+                .contains("unbound Glimmer media"));
+        } else {
+            let turn = turn.unwrap();
+            assert_eq!(turn.sampled_token_ids, trace.sampled_token_ids);
+            assert_eq!(turn.processed_logprobs, trace.processed_logprobs);
+            assert_eq!(turn.action_mask, trace.action_mask);
+        }
+        let prompt = g::Chat::for_request(req)
+            .unwrap()
+            .encode(req, &provider.tokenizer)
+            .unwrap();
+        let drawn = trace.sampled_token_ids.len();
+        assert_eq!(trace.prompt_token_ids, prompt.ids);
+        assert_eq!(
+            trace.action_mask,
+            core_llm::build_action_mask(prompt.ids.len(), drawn)
+        );
+        assert_eq!(drawn, out.usage.generated_tokens as usize);
+        assert!(g::EOS_IDS.contains(trace.sampled_token_ids.last().unwrap()));
+        assert_eq!(trace.processed_logprobs.len(), drawn);
+        assert!(trace
+            .processed_logprobs
+            .iter()
+            .all(|p| p.is_finite() && *p <= 0.));
+        assert_eq!(
+            trace.sampling_support,
+            core_llm::SamplingSupport::from_sampling(
+                &req.sampling,
+                req.constraint
+                    .as_ref()
+                    .map(core_llm::Constraint::digest_sha256)
+            )
+        );
+        let mut replay = g::ReplyStream::new(
+            &provider.tokenizer,
+            req,
+            req.constraint.as_ref().map(|_| provider.constraint_table()),
+        )
+        .unwrap();
+        for (i, &id) in trace.sampled_token_ids.iter().enumerate() {
+            assert_eq!(replay.push(id, &mut |_| {}), i + 1 == drawn);
+        }
+        let result = replay.finish(CoreFinish::Stop, &mut |_| {}).unwrap();
+        assert_eq!(result.assistant_messages, out.assistant_messages);
+    }
+    out
+}
+
+/// Replay the exact prompt under another wall clock. Recompute processed
+/// support from the independent scoring pass and the history before each
+/// draw, including hidden reasoning, all framing tokens and the final EOS.
+fn verify_scoring(
+    provider: &LlamaProvider,
+    req: &TextLlmRequest,
+    output: &TextLlmOutput,
+    case: &Case,
+) {
+    let trace = output.policy_trace.as_ref().unwrap();
+    assert_eq!(trace.prompt_token_ids, case.input_ids);
+    let mut replay = req.clone();
+    replay.policy_trace_context = Some(core_llm::PolicyTraceContext {
+        template: Some(trace.policy_identity.as_ref().unwrap().template.clone()),
+        ..Default::default()
+    });
+    let mut mask = req
+        .constraint
+        .as_ref()
+        .map(|_| g::Mask::new(&provider.tokenizer, &replay, provider.constraint_table()));
+    let mut history = trace
+        .prompt_token_ids
+        .iter()
+        .map(|&id| id as i32)
+        .collect::<Vec<_>>();
+    let prompt_len = history.len();
+    let mut rows = 0usize;
+    let mut max_error = 0.0f64;
+    let mut nonzero = 0;
+    let scored = core_llm::template::with_template_clock(0, || {
+        provider
+            .sequence_logits(&replay, &trace.sampled_token_ids, &mut |raw| {
+                rows += 1;
+                let Some(step) = rows.checked_sub(prompt_len) else {
+                    return;
+                };
+                let Some(&token) = trace.sampled_token_ids.get(step) else {
+                    return;
+                };
+                let allowed = mask.as_mut().map(|m| m.allowed() as &[bool]);
+                if let Some(bits) = allowed {
+                    assert_eq!(bits.get(token as usize), Some(&true));
+                }
+                let reference = core_llm::processed_token_logprob_f64(
+                    raw,
+                    token,
+                    &history,
+                    &req.sampling,
+                    prompt_len,
+                    allowed,
+                )
+                .unwrap();
+                let error = (f64::from(trace.processed_logprobs[step]) - reference).abs();
+                // The same f64 host reference bound as primitives::sampler's
+                // filtered, penalized and masked sampling regression.
+                assert!(error < 1e-5, "step {step} token {token} error {error}");
+                max_error = max_error.max(error);
+                nonzero += usize::from(reference < 0.);
+                if let Some(m) = &mut mask {
+                    m.accept(token as i32);
+                }
+                history.push(token as i32);
+            })
+            .unwrap()
+    });
+    assert_eq!(rows, prompt_len + trace.sampled_token_ids.len());
+    assert_eq!(scored.ids, history);
+    for axis in scored.positions {
+        assert!(axis.into_iter().eq(0..rows as i32));
+    }
+    if req.sampling.temperature > 0. {
+        assert!(nonzero > 0 && trace.processed_logprobs.iter().any(|&p| p < 0.));
+    }
+    case.verify_projection(&scored.image_features).unwrap();
+    let prompt = g::Chat::for_request(req)
+        .unwrap()
+        .encode(req, &provider.tokenizer)
+        .unwrap();
+    let pixels = prompt
+        .media
+        .iter()
+        .flat_map(|item| item.patches().unwrap().values);
+    assert!(scored.pixels.into_iter().eq(pixels));
+    println!("{} scored {rows} rows, {nonzero} nonzero log probabilities, maximum absolute error {max_error}", case.name);
+}
+
+fn serving(provider: LlamaProvider, reference: &Reference) {
+    let mut req = request(reference, "short");
+    let answer = generate(&provider, &req);
+    assert!(answer.text.contains("OK"));
+    req.messages.extend(answer.assistant_messages);
+    req.messages.push(Message::user("Repeat the answer."));
+    let next = generate(&provider, &req);
+    assert!(next.decode.as_ref().unwrap().prefix_hit_tokens > 0);
+    assert!(!next.text.trim().is_empty());
+    // Compare cold generation to a cold scoring pass after exercising warm reuse.
+    let provider = &provider.with_prefix_budget(0);
+    let mut schema = request(reference, "schema");
+    schema.capture_policy_trace = true;
+    schema.sampling = Sampling {
+        temperature: 0.75,
+        top_k: 8,
+        top_p: 1.,
+        presence_penalty: 0.25,
+        presence_penalty_generated_only: true,
+        repetition_penalty: 1.05,
+        repetition_context: 64,
+    };
+    let output = generate(provider, &schema);
+    verify_scoring(
+        provider,
+        &schema,
+        &output,
+        reference.case("schema").unwrap(),
+    );
+    for name in ["image", "video"] {
+        let mut req = request(reference, name);
+        req.capture_policy_trace = true;
+        let response = generate(provider, &req);
+        assert!(!response.text.trim().is_empty());
+        verify_scoring(provider, &req, &response, reference.case(name).unwrap());
+    }
+    let result: serde_json::Value = serde_json::from_str(&output.text).unwrap();
+    assert_eq!(result["value"], "OK");
+    let mut tool = request(reference, "tool");
+    tool.messages = vec![Message::user(
+        "Use the lookup tool once to look up record 7.",
+    )];
+    let serial = generate(provider, &tool);
+    assert_eq!(serial.tool_calls.len(), 1);
+    assert_eq!(serial.tool_calls[0].name, "lookup");
+    assert_eq!(serial.tool_calls[0].arguments["id"], 7);
+    let after = generate(provider, &request(reference, "tool"));
+    assert!(after.text.contains("42"));
+    tool.messages = vec![Message::user(concat!(
+        "First send me a brief commentary update. Then call lookup twice in parallel, ",
+        "for record 7 and record 8. Do not answer before both calls."
+    ))];
+    tool.reasoning_effort = Some(ReasoningEffort::Medium);
+    tool.capture_policy_trace = true;
+    let parallel = generate(provider, &tool);
+    assert!(parallel.commentary.is_some_and(|s| !s.is_empty()));
+    assert!(parallel.thinking.is_some_and(|s| !s.is_empty()));
+    let mut called = parallel
+        .tool_calls
+        .iter()
+        .map(|call| {
+            assert_eq!(call.name, "lookup");
+            call.arguments["id"].as_i64().unwrap()
+        })
+        .collect::<Vec<_>>();
+    called.sort_unstable();
+    assert_eq!(called, [7, 8]);
+    let batch = [
+        request(reference, "image"),
+        request(reference, "video"),
+        request(reference, "schema"),
+    ];
+    let mut events = [Vec::new(), Vec::new(), Vec::new()];
+    let results = provider.generate_batch(&batch, &mut |i, e| events[i].push(e));
+    assert_eq!(results.len(), batch.len());
+    for (i, result) in results.into_iter().enumerate() {
+        let out = result.unwrap();
+        check_stream(&out, &events[i]);
+        let report = out.decode.as_ref().unwrap();
+        assert_eq!(report.path, "continuous");
+        assert_eq!(report.kv_cache, "growing");
+        assert!(report.prefill_forwards > 0);
+        assert!(!out.text.trim().is_empty());
+        if i == 2 {
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&out.text).unwrap()["value"],
+                "OK"
+            );
+        }
+    }
+    let mut oversized = request(reference, "image");
+    oversized.max_new_tokens = g::MAX_POSITION_EMBEDDINGS as u32;
+    assert!(matches!(
+        provider.generate(&oversized, &mut |_| panic!("oversized request emitted a token")),
+        Err(CoreError::InvalidRequest(reason)) if reason.contains("exceeds context window")
+    ));
+    let interrupted = request(reference, "short");
+    let mut emitted = false;
+    let partial = provider
+        .generate(&interrupted, &mut |event| {
+            if matches!(event, CoreEvent::Token { .. }) {
+                emitted = true;
+                interrupted.cancel.cancel();
+            }
+        })
+        .unwrap();
+    assert!(emitted);
+    assert_eq!(partial.finish_reason, Some(CoreFinish::Cancelled));
+    let cancelled = request(reference, "short");
+    cancelled.cancel.cancel();
+    assert!(matches!(
+        provider.generate(&cancelled, &mut |_| panic!(
+            "cancelled request emitted a token"
+        )),
+        Err(CoreError::Canceled)
+    ));
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn bf16_native_reference_and_generation() {
+    let root = std::path::PathBuf::from(
+        std::env::var_os("GLIMMER_REFERENCE_DIR").expect("reference directory"),
+    );
+    let dir =
+        std::path::PathBuf::from(std::env::var_os("GLIMMER_BF16_DIR").expect("BF16 directory"));
+    core_llm::template::with_template_clock(1_788_307_200, || {
+        small(&root.join("tiny"));
+        mlx_rs::memory::clear_cache();
+        let reference = Reference::load(&root, &dir).unwrap();
+        let mut spec = LoadSpec::dense(dir.display().to_string());
+        spec.prefix_cache_bytes = Some(1 << 30);
+        let provider = LlamaProvider::load(&spec).unwrap();
+        assert!(!provider.is_quantized());
+        let base = provider.glimmer_base().unwrap();
+        assert_eq!(base.variant(), core_llm::adapter::glimmer::Variant::Bf16);
+        assert_eq!(base.repository(), g::Tier::Bf16.repository());
+        assert_eq!(base.revision(), g::Tier::Bf16.revision());
+        base.ensure_unchanged().unwrap();
+        let chat = g::Chat::new();
+        let observed = provider.observed_policy_identity(None, None).unwrap();
+        core_llm::template::with_template_clock(0, || {
+            assert!(provider
+                .observed_policy_identity(None, Some(&observed.template))
+                .is_none());
+            assert_eq!(
+                provider.observed_policy_identity_for_chat(None, None, Some(&chat)),
+                Some(observed)
+            );
+        });
+        let Decoder::Causal(model) = &provider.model else {
+            panic!("Glimmer must resolve the causal provider")
+        };
+        assert_eq!(model.compute_dtype(), Dtype::Bfloat16);
+        let runtime = provider.glimmer.as_ref().unwrap();
+        for case in &reference.cases {
+            let req = case.request().unwrap();
+            let prompt = g::Chat::new().encode(&req, &provider.tokenizer).unwrap();
+            compare(model, runtime, case, prompt);
+        }
+        serving(provider, &reference);
+    });
+    crate::model_inference_device::record_model_inference_device();
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer_proof::bf16_native_reference_and_generation");
+}

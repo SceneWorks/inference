@@ -1,0 +1,532 @@
+//! Bind the shared Glimmer prompt, processor and grammar to the causal provider.
+use super::*;
+use crate::models::{glimmer_vision::Tower, qwen35::qwen4};
+use core_llm::glimmer as g;
+use mlx_rs::ops::indexing::TryIndexOp;
+
+use core_llm::adapter::glimmer::{verify_base, Base, Variant};
+use std::path::PathBuf;
+
+/// Keep the exact request renderer beside its expanded prompt for the
+/// prefix planner and policy identity, including on dated replay.
+pub(super) fn render<'a>(
+    req: &'a TextLlmRequest,
+    tokenizer: &core_llm::Tokenizer,
+) -> CoreResult<(g::Chat, g::Prompt<'a>)> {
+    let chat = g::Chat::for_request(req)?;
+    let prompt = chat.encode(req, tokenizer)?;
+    Ok((chat, prompt))
+}
+
+pub(crate) fn is_vision(name: &str) -> bool {
+    [
+        "model.vision_tower",
+        "model.vision_adapter",
+        "model.vision_projection",
+    ]
+    .iter()
+    .any(|prefix| is_vision_tensor_for(name, prefix))
+}
+
+pub(crate) fn verify(spec: &LoadSpec) -> CoreResult<Base> {
+    let base = verify_base(spec, Variant::Bf16)?;
+    let read = |name| {
+        read_json(spec.source_path(), name)
+            .ok_or_else(|| CoreError::Load(format!("Glimmer requires valid {name}")))
+    };
+    g::Config::validate_processor(&read("processor_config.json")?)?;
+    g::Config::validate_generation(&read("generation_config.json")?)?;
+    Ok(base)
+}
+
+/// Seals retain absolute lexical filenames, including Hub symlinks. Keep
+/// the parent comparison strict without resolving a symlink into its blob.
+pub(super) fn streamed_source(
+    root: &Path,
+    shards: Vec<PathBuf>,
+) -> CoreResult<crate::residency::StreamedWeightsSource> {
+    Ok(crate::residency::StreamedWeightsSource::validated_dir(
+        &std::path::absolute(root)?,
+        shards,
+    ))
+}
+
+fn stack_bytes(layer: u64, window: Option<usize>) -> u64 {
+    layer * window.unwrap_or_default().min(g::NUM_LAYERS) as u64
+}
+
+enum Encoder {
+    Resident(Box<Tower>),
+    Staged {
+        config: g::Config,
+        shards: Vec<PathBuf>,
+        bytes: u64,
+    },
+}
+
+pub(super) struct Runtime {
+    encoder: Encoder,
+    layer_bytes: u64,
+    pub(super) source: Option<Base>,
+    pub(super) visual_ids: [i32; 2],
+}
+
+impl Runtime {
+    pub(super) fn load(
+        base: Base,
+        cfg: &serde_json::Value,
+        weights: &Weights,
+        stage: bool,
+    ) -> CoreResult<Box<Self>> {
+        let config = crate::config::glimmer_bf16(cfg).map_err(to_core)?;
+        let encoder = if stage {
+            let (shards, tensors) = vision_tower::vision_shards(
+                base.shards().map(Path::to_owned).collect(),
+                is_vision,
+            )?;
+            Encoder::Staged {
+                config,
+                shards,
+                bytes: tensors.values().sum(),
+            }
+        } else {
+            Encoder::Resident(Box::new(Tower::load(weights, config).map_err(to_core)?))
+        };
+        base.ensure_unchanged()?;
+        Ok(Box::new(Self {
+            encoder,
+            layer_bytes: crate::load_memory::glimmer_decoder_layer_bytes(config),
+            source: Some(base),
+            visual_ids: [g::IMAGE_TOKEN_ID as i32, g::VIDEO_TOKEN_ID as i32],
+        }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn tiny(tower: Tower) -> Self {
+        Self {
+            encoder: Encoder::Resident(Box::new(tower)),
+            layer_bytes: 0,
+            source: None,
+            visual_ids: [254, 255],
+        }
+    }
+
+    /// Charged once per forward, including when all live lanes share a stack.
+    pub(super) fn stack_bytes(&self, model: &CausalLm) -> u64 {
+        stack_bytes(self.layer_bytes, model.stream_window_size())
+    }
+
+    /// Staged decoder layers and the on-demand tower use only the sealed
+    /// shard inventory. Recheck file identity before and after reading.
+    pub(super) fn check_source(&self) -> CoreResult<()> {
+        if let Some(base) = &self.source {
+            base.ensure_unchanged()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn vision_workspace(&self, media: &[g::Media<'_>]) -> CoreResult<u64> {
+        let bytes = match &self.encoder {
+            Encoder::Staged { bytes, .. } if !media.is_empty() => *bytes,
+            _ => 0,
+        };
+        vision_workspace(media)?
+            .checked_add(bytes)
+            .ok_or_else(|| CoreError::InvalidRequest("Glimmer staged encoder size overflow".into()))
+    }
+
+    /// Materialize one bounded decoder tile at a time. A large image can
+    /// straddle two tiles, but each independent pair is encoded only once.
+    pub(super) fn prefill(
+        &self,
+        model: &CausalLm,
+        cache: &mut dyn KvCache,
+        ids: &[i32],
+        media: &[g::Media<'_>],
+        start: usize,
+    ) -> crate::Result<Array> {
+        self.prefill_with(model, cache, ids, media, start, |_| Ok(()))
+    }
+
+    pub(super) fn prefill_with(
+        &self,
+        model: &CausalLm,
+        cache: &mut dyn KvCache,
+        ids: &[i32],
+        media: &[g::Media<'_>],
+        start: usize,
+        mut observe: impl FnMut(&Array) -> crate::Result<()>,
+    ) -> crate::Result<Array> {
+        if media.is_empty() {
+            return model.decode_logits(&input_ids(&ids[start..]), cache, start as i32);
+        }
+        let mut logits = None;
+        self.for_each_tile(
+            model,
+            ids,
+            media,
+            start,
+            |_, a| observe(a),
+            |x, left| {
+                let last = model.decode_logits_from_embeds(x, cache, left as i32)?;
+                if left + (x.shape()[1] as usize) < ids.len() {
+                    MlxExecPolicy::new().materialize(&last)?;
+                } else {
+                    logits = Some(last);
+                }
+                Ok(())
+            },
+        )?;
+        logits.ok_or_else(|| crate::Error::Msg("empty Glimmer prefill suffix".into()))
+    }
+
+    /// Serving and sequence scoring use the same ordered embedding slices.
+    /// Consume a tile before another encoder pair can displace its buffers.
+    pub(super) fn for_each_tile(
+        &self,
+        model: &CausalLm,
+        ids: &[i32],
+        media: &[g::Media<'_>],
+        start: usize,
+        mut observe: impl FnMut(&[f32], &Array) -> crate::Result<()>,
+        mut consume: impl FnMut(&Array, usize) -> crate::Result<()>,
+    ) -> crate::Result<()> {
+        crate::decode::cancel::check_prefill()?;
+        let staged;
+        let tower = match &self.encoder {
+            _ if media.is_empty() => None,
+            Encoder::Resident(t) => Some(t.as_ref()),
+            Encoder::Staged { config, shards, .. } => {
+                let _load_cancel = crate::decode::cancel::prefill_load()?;
+                let weights = Weights::from_selected_shards(shards, is_vision)?;
+                staged = Tower::load(&weights, *config)?;
+                self.check_source()
+                    .map_err(|e| crate::Error::Msg(e.to_string()))?;
+                Some(&staged)
+            }
+        };
+        let mut cursor = 0;
+        let mut current = None;
+        for range in qwen4::prefill_pieces((ids.len() - start) as i32) {
+            crate::decode::cancel::check_prefill()?;
+            let left = start + range.start as usize;
+            let right = start + range.end as usize;
+            let tokens = &ids[left..right];
+            let mut features = Vec::new();
+            while let Some(item) = media.get(cursor) {
+                if item.tokens.start >= right {
+                    break;
+                }
+                let encoded = match current.take() {
+                    Some(a) => a,
+                    None => {
+                        let (pixels, a) = tower.expect("non-empty Glimmer media").encode(item)?;
+                        observe(&pixels, &a)?;
+                        a
+                    }
+                };
+                let a = left.saturating_sub(item.tokens.start) as i32;
+                let b = (right.min(item.tokens.end) - item.tokens.start) as i32;
+                features.push(encoded.try_index((a..b, ..))?);
+                if item.tokens.end > right {
+                    current = Some(encoded);
+                    break;
+                }
+                cursor += 1;
+            }
+            let mut x = model.embed_input_ids(&input_ids(tokens))?;
+            if !features.is_empty() {
+                let refs: Vec<_> = features.iter().collect();
+                let rows = concatenate_axis(&refs, 0)?;
+                x = model.splice_vision_features(&x, tokens, &rows, &self.visual_ids)?;
+            }
+            consume(&x, left)?;
+            if right < ids.len() {
+                qwen4::between_pieces()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ConstraintMask for g::Mask<'_> {
+    fn allowed(&mut self) -> &[bool] {
+        self.allowed()
+    }
+    fn allowed_packed_cached(
+        &mut self,
+        vocab: usize,
+    ) -> (std::borrow::Cow<'_, [u32]>, Option<u64>, bool) {
+        self.allowed_packed_cached(vocab)
+    }
+    fn accept(&mut self, token: i32) {
+        self.accept(token);
+    }
+}
+impl RewindableConstraintMask for g::Mask<'_> {
+    fn checkpoint(&self) -> usize {
+        self.checkpoint()
+    }
+    fn rewind(&mut self, checkpoint: usize) {
+        self.rewind(checkpoint);
+    }
+    fn forced_tokens(&mut self, len: usize) -> Vec<i32> {
+        self.forced_tokens(len)
+    }
+}
+
+pub(super) fn vision_workspace(media: &[g::Media<'_>]) -> CoreResult<u64> {
+    let Some(n) = media.iter().map(|m| m.grid.height * m.grid.width).max() else {
+        return Ok(0);
+    };
+    // One pair at a time. Count the FP32 resize, patch, position gather,
+    // largest activation workspace and projections held for one decoder tile.
+    let n = n as u64;
+    let h = g::VISION_HIDDEN_SIZE as u64;
+    let attention = batched_vision_attention_bytes(
+        1,
+        n as usize,
+        g::VISION_HEADS as i32,
+        g::VISION_HEADS as i32,
+        (g::VISION_HIDDEN_SIZE / g::VISION_HEADS) as i32,
+    )
+    .ok_or_else(|| CoreError::InvalidRequest("Glimmer vision attention overflow".into()))?;
+    let features = (2 * g::MAX_IMAGE_TOKENS as u64 + qwen4::prefill_tokens() as u64)
+        * g::HIDDEN_SIZE as u64
+        * 2;
+    Ok(attention
+        + 4 * n * (3 * g::PATCH_FEATURES as u64 + 12 * h + 2 * g::VISION_INTERMEDIATE_SIZE as u64)
+        + features)
+}
+
+pub(super) fn kv_bytes(cfg: &ModelConfig, positions: u64, element: u64) -> Option<u64> {
+    let block = crate::primitives::kv_cache::KV_BLOCK_TOKENS as u64;
+    let global = round_up(positions, block)?;
+    (0..cfg.num_layers).try_fold(0_u64, |sum, i| {
+        let attn = cfg.layer_attention(i);
+        let rows = attn
+            .sliding_window
+            .map_or(global, |w| positions.min(w as u64));
+        sum.checked_add(checked_product([
+            rows,
+            attn.num_kv_heads as u64,
+            attn.head_dim as u64,
+            2,
+            element,
+        ])?)
+    })
+}
+
+/// Includes the old K/V beside the growing global buffers and the local
+/// tile before compaction. This is an allocation bound, not measured capacity.
+pub(super) fn request_bytes(
+    cfg: &ModelConfig,
+    prompt: usize,
+    new: u32,
+    geometry: LlmMemoryGeometry,
+    vision: u64,
+    width: u32,
+) -> Option<u64> {
+    let total = (prompt as u64).checked_add(new as u64)?;
+    let active = prompt.min(qwen4::prefill_tokens() as usize);
+    let kv = kv_bytes(cfg, total, geometry.element_bytes)?;
+    let attention = prefill_attention_tile_bytes(
+        total,
+        geometry.query_heads,
+        geometry.kv_heads,
+        geometry.head_dim,
+        geometry.score_element_bytes,
+    )?;
+    let base = core_llm::estimate_tiled_request_bytes_with_kv_bytes(
+        active, geometry, vision, width, attention, 1, kv,
+    )?;
+    let runtime = mlx_runtime_request_bytes_with_kv_position(
+        active,
+        total,
+        width as u64,
+        (active as u64).min(SDPA_MAX_FUSED_QLEN as u64),
+        geometry,
+        0,
+        false,
+    )?;
+    let row = checked_product([
+        2,
+        geometry.kv_heads,
+        geometry.head_dim,
+        geometry.element_bytes,
+    ])?;
+    let capacity = round_up(total, crate::primitives::kv_cache::KV_BLOCK_TOKENS as u64)?;
+    let global = (0..cfg.num_layers)
+        .filter(|&i| cfg.layer_sliding_window(i).is_none())
+        .count() as u64;
+    let retired = checked_product([global.min(MLX_EVAL_BUFFER_WINDOW), row, capacity])?;
+    let local = checked_product([
+        cfg.num_layers as u64 - global,
+        row,
+        g::SLIDING_WINDOW as u64 + active as u64,
+    ])?;
+    let gate = checked_product([active as u64, geometry.query_heads, geometry.head_dim, 4, 3])?;
+    checked_sum([base, runtime, retired, local, gate, geometry.vocab_size * 4])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glimmer_serving_and_scoring_render_exact_schema_ids_after_the_clock_changes() {
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../../testdata/glimmer/chat_oracle.json"))
+                .unwrap();
+        let case = &fixtures["schema"];
+        let input = &case["inputs"];
+        let schema = &input["response_format"]["json_schema"]["schema"];
+        let date = input["current_date"].as_str().unwrap();
+        let user = input["messages"][0]["content"].as_str().unwrap();
+        let mut req = TextLlmRequest::new(vec![Message::user(user)], 64);
+        req.constraint = Some(core_llm::Constraint::JsonSchema(
+            core_llm::JsonSchema::compile(schema).unwrap(),
+        ));
+        req.policy_trace_context = Some(core_llm::PolicyTraceContext {
+            template: Some(core_llm::TemplateIdentity::official_glimmer(date).unwrap()),
+            ..Default::default()
+        });
+        let tokenizer = core_llm::Tokenizer::from_json(include_str!(
+            "../../../testdata/glimmer/tokenizer_subset.json"
+        ))
+        .unwrap();
+        let (chat, prompt) =
+            core_llm::template::with_template_clock(0, || render(&req, &tokenizer)).unwrap();
+        assert_eq!(chat.date(), date);
+        assert_eq!(serde_json::json!(prompt.ids), case["ids"]);
+    }
+
+    #[test]
+    fn glimmer_staged_load_propagates_prefill_cancellation_to_shards_and_verification() {
+        use crate::decode::cancel::{prefill_load, watch_prefill};
+        let request = core_llm::CancelFlag::new();
+        let _request = watch_prefill(&request);
+        let _ambient = core_llm::install_load_cancel(None);
+        {
+            let _stage = prefill_load().unwrap();
+            request.cancel();
+            assert!(matches!(
+                Weights::from_selected_shards(&[PathBuf::from("unread.safetensors")], is_vision),
+                Err(crate::Error::Canceled)
+            ));
+            let weights = Weights::from_map(Default::default());
+            let flag = core_llm::active_load_cancel();
+            assert!(matches!(
+                weights.verify_accessed_gpu_view_with_cancel(flag.as_ref()),
+                Err(crate::Error::Canceled)
+            ));
+            let raw = serde_json::from_str(include_str!(
+                "../../../../contracts/core-llm/src/glimmer/config.json"
+            ))
+            .unwrap();
+            let config = g::Config::parse(&raw).unwrap();
+            assert!(matches!(
+                Tower::load(&weights, config),
+                Err(crate::Error::Canceled)
+            ));
+        }
+        assert!(core_llm::active_load_cancel().is_none());
+        assert!(matches!(prefill_load(), Err(crate::Error::Canceled)));
+    }
+
+    #[test]
+    fn glimmer_relative_snapshot_preserves_the_sealed_inventory() {
+        let root = Path::new("relative/model");
+        let sealed = std::path::absolute(root.join("model.safetensors")).unwrap();
+        let source = streamed_source(root, vec![sealed.clone()]).unwrap();
+        source.resolve_shard_plan().unwrap();
+        let wrong = streamed_source(Path::new("other"), vec![sealed]).unwrap();
+        assert!(wrong.resolve_shard_plan().is_err());
+    }
+
+    #[test]
+    fn glimmer_prices_actual_resident_layers_without_claiming_device_capacity() {
+        let raw = serde_json::from_str(include_str!(
+            "../../../../contracts/core-llm/src/glimmer/config.json"
+        ))
+        .unwrap();
+        let cfg = ModelConfig::from_json(&raw).unwrap();
+        let contract = g::Config::parse(&raw).unwrap();
+        let cap = descriptor_for(&cfg).capabilities;
+        assert_eq!(cap.max_context_tokens, g::MAX_POSITION_EMBEDDINGS);
+        assert!(
+            cap.supports_vision
+                && cap.supports_video
+                && cap.supports_tools
+                && cap.supports_commentary
+                && cap.always_on_reasoning
+        );
+        assert_eq!(cfg.rope_theta, g::ROPE_THETA as f32);
+        assert_eq!(
+            cfg.final_logit_softcap,
+            Some(g::FINAL_LOGIT_SOFTCAPPING as f32)
+        );
+        for i in 0..cfg.num_layers {
+            let layer = cfg.layer_attention(i);
+            assert_eq!(layer.num_kv_heads, 2);
+            assert_eq!(layer.head_dim, 128);
+            assert_eq!(
+                layer.sliding_window,
+                contract.attention(i).unwrap().rope_theta().map(|_| 2048)
+            );
+        }
+        assert_eq!(
+            kv_bytes(&cfg, 1 << 20, 2),
+            Some((13 * (1 << 20) + 39 * 2048) * 1024)
+        );
+        assert_eq!(
+            kv_bytes(&cfg, 16384, 2),
+            Some((13 * 16384 + 39 * 2048) * 1024)
+        );
+        assert_eq!(kv_bytes(&cfg, u64::MAX, 2), None);
+        let geometry = LlmMemoryGeometry {
+            query_heads: 32,
+            kv_heads: 2,
+            head_dim: 128,
+            layers: 52,
+            element_bytes: 2,
+            score_element_bytes: EAGER_SCORE_ELEMENT_BYTES,
+            hidden_size: 6656,
+            intermediate_size: 19968,
+            vocab_size: 202048,
+            recurrent_bytes: 0,
+        };
+        let request = request_bytes(&cfg, 16384, 64, geometry, 0, 0).unwrap();
+        assert!(request > kv_bytes(&cfg, 16448, 2).unwrap());
+        let layer = crate::load_memory::glimmer_decoder_layer_bytes(contract);
+        assert!(layer >= 967_888_896);
+        let resident = request + stack_bytes(layer, None);
+        let streamed = request + stack_bytes(layer, Some(1));
+        assert_eq!(resident, request);
+        assert_eq!(stack_bytes(layer, Some(2)), 2 * layer);
+        let available = resident + layer / 2;
+        let admit = |n| {
+            core_llm::admit_request_memory_with_geometry(
+                16384,
+                64,
+                cap.max_context_tokens,
+                n,
+                available,
+            )
+        };
+        assert!(admit(resident).is_ok());
+        assert!(matches!(
+            admit(streamed),
+            Err(CoreError::RequestResourceExhausted(_))
+        ));
+
+        assert!(request_bytes(&cfg, 16384, 64, geometry, 1 << 30, 0).unwrap() > request);
+        assert!(request_bytes(&cfg, 16384, 64, geometry, u64::MAX, 0).is_none());
+        assert!(
+            validate_context_window(cap.max_context_tokens, cap.max_context_tokens - 1, 1).is_ok()
+        );
+        assert!(
+            validate_context_window(cap.max_context_tokens, cap.max_context_tokens - 1, 2).is_err()
+        );
+    }
+}

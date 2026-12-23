@@ -320,6 +320,8 @@ struct LayerSlot {
     keys: Array,
     /// `[batch, n_kv_heads, capacity, v_head_dim]`; positions `offset..capacity` are padding.
     values: Array,
+    /// Absolute position of the first resident row. Only local layers evict rows.
+    start: i32,
     /// Live positions (`<= capacity`).
     offset: i32,
     /// Whether the buffers belong to someone else — a [`ContiguousKvCache::seeded`] slot holds the
@@ -329,6 +331,26 @@ struct LayerSlot {
 }
 
 impl LayerSlot {
+    /// Compact to independent buffers. Slices alone pin the entire prefill tile.
+    fn retain_window(&mut self, width: i32, end: i32) -> Result<()> {
+        let begin = (end - width).max(0);
+        if begin < self.start || end > self.start + self.offset {
+            return Err(crate::Error::Msg(
+                "windowed KV rollback needs evicted history".into(),
+            ));
+        }
+        if begin != self.start || end != self.start + self.offset {
+            let range = begin - self.start..end - self.start;
+            self.keys = materialize(&self.keys.try_index((.., .., range.clone(), ..))?)?;
+            self.values = materialize(&self.values.try_index((.., .., range, ..))?)?;
+            use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+            mlx_layers::exec_policy::MlxExecPolicy::new().async_eval([&self.keys, &self.values])?;
+            self.start = begin;
+            self.offset = end - begin;
+        }
+        Ok(())
+    }
+
     fn capacity(&self) -> i32 {
         self.keys.shape()[SEQ_AXIS as usize]
     }
@@ -363,6 +385,8 @@ fn materialize(a: &Array) -> Result<Array> {
 #[derive(Clone, Debug)]
 pub struct ContiguousKvCache {
     layers: Vec<Option<LayerSlot>>,
+    windows: Option<Vec<Option<i32>>>,
+    speculative: bool,
     /// Growth granularity along the sequence axis.
     block: i32,
     /// Ownership events, recorded only once a campaign observer asked for them
@@ -384,8 +408,80 @@ impl ContiguousKvCache {
         Self {
             layers: (0..num_layers).map(|_| None).collect(),
             events: None,
+            windows: None,
+            speculative: false,
             block,
         }
+    }
+
+    pub(crate) fn with_windows(windows: Vec<Option<i32>>) -> Self {
+        let mut cache = Self::new(windows.len());
+        cache.windows = Some(windows);
+        cache
+    }
+
+    pub(crate) fn windowed(&self) -> bool {
+        self.windows.is_some()
+    }
+
+    /// A prefill tile needs W-1 old positions and *all* incoming positions. Retain
+    /// just the final W, except until a provisional verify is committed or rejected.
+    fn append_window(
+        &mut self,
+        layer: usize,
+        keys: &Array,
+        values: &Array,
+        width: i32,
+    ) -> Result<(Array, Array)> {
+        let old = self.layers[layer].as_ref();
+        let end = old.map_or(0, |s| s.start + s.offset);
+        let n = keys.shape()[2];
+        let keep = old.map_or(0, |s| {
+            if self.speculative {
+                s.offset
+            } else {
+                s.offset.min(width - 1)
+            }
+        });
+        let append = |a: &Array, b: &Array, offset: i32| -> Result<Array> {
+            Ok(concatenate_axis(
+                &[&a.try_index((.., .., offset - keep..offset, ..))?, b],
+                SEQ_AXIS,
+            )?)
+        };
+        let (k, v) = match old {
+            Some(slot) if keep > 0 => (
+                append(&slot.keys, keys, slot.offset)?,
+                append(&slot.values, values, slot.offset)?,
+            ),
+            _ => (keys.clone(), values.clone()),
+        };
+        let mut slot = LayerSlot {
+            keys: k,
+            values: v,
+            start: end - keep,
+            offset: keep + n,
+            borrowed: false,
+        };
+        let skip = (keep - width + 1).max(0);
+        let live = (
+            slot.keys.try_index((.., .., skip.., ..))?,
+            slot.values.try_index((.., .., skip.., ..))?,
+        );
+        if !self.speculative {
+            slot.retain_window(width, end + n)?;
+        }
+        let bytes = array_bytes(&slot.keys)? + array_bytes(&slot.values)?;
+        self.note(CacheEvent {
+            layer,
+            operation: "append",
+            role: "cache",
+            lifetime: "persistent",
+            bytes,
+            tokens: (end + n) as u64,
+        });
+        self.layers[layer] = Some(slot);
+        Ok(live)
     }
 
     /// The currently-cached `(keys, values)` for `layer` — views over the live positions only —
@@ -489,9 +585,9 @@ impl ContiguousKvCache {
         }
         let mut total_bytes = 0_u64;
         let mut retained_tokens = None;
-        let mut allocated_tokens = None;
+        let mut allocated_tokens: Option<u64> = None;
         for slot in self.layers.iter().flatten() {
-            let key_tokens = u64::try_from(slot.offset)
+            let key_tokens = u64::try_from(slot.start + slot.offset)
                 .map_err(|_| crate::error::Error::Msg("KV sequence length overflows u64".into()))?;
             if retained_tokens.is_some_and(|tokens| tokens != key_tokens) {
                 return Err(crate::error::Error::Msg(
@@ -502,12 +598,12 @@ impl ContiguousKvCache {
             let capacity = u64::try_from(slot.capacity()).map_err(|_| {
                 crate::error::Error::Msg("KV allocated capacity overflows u64".into())
             })?;
-            if allocated_tokens.is_some_and(|tokens| tokens != capacity) {
+            if !self.windowed() && allocated_tokens.is_some_and(|tokens| tokens != capacity) {
                 return Err(crate::error::Error::Msg(
                     "dense KV cache has inconsistent allocated capacities".into(),
                 ));
             }
-            allocated_tokens = Some(capacity);
+            allocated_tokens = Some(allocated_tokens.unwrap_or_default().max(capacity));
             let pair_bytes = array_bytes(&slot.keys)?
                 .checked_add(array_bytes(&slot.values)?)
                 .ok_or_else(|| {
@@ -547,6 +643,7 @@ impl ContiguousKvCache {
                 .map(|(keys, values)| {
                     let offset = keys.shape()[SEQ_AXIS as usize];
                     let slot = LayerSlot {
+                        start: 0,
                         keys,
                         values,
                         offset,
@@ -563,6 +660,8 @@ impl ContiguousKvCache {
                 .collect(),
             block: KV_BLOCK_TOKENS,
             events: None,
+            windows: None,
+            speculative: false,
         }
     }
 
@@ -621,8 +720,21 @@ impl ContiguousKvCache {
     /// `len` would hold, as the prefix cache's boundary snapshot taken after a prefill that ran
     /// past it (sc-24446). Positions past `len` in the copy are padding no attention reads (the
     /// next update writes from `len`). Never shares a buffer with `self`. A layer holding fewer
-    /// than `len` positions is an error.
+    /// than `len` positions is an error. A windowed cache instead returns a
+    /// copy-on-write snapshot at the exact current position; eviction makes
+    /// an earlier snapshot impossible to reconstruct in general.
     pub fn prefix(&self, len: i32) -> Result<Self> {
+        if self.windowed() {
+            if len != self.offset() || self.speculative {
+                return Err(crate::Error::Msg(
+                    "windowed KV needs a committed, exact-position snapshot".into(),
+                ));
+            }
+            let mut snapshot = self.clone();
+            snapshot.events = None;
+            snapshot.truncate(len)?;
+            return Ok(snapshot);
+        }
         let layers = self
             .layers
             .iter()
@@ -637,6 +749,7 @@ impl ContiguousKvCache {
                         }
                         let capacity = self.blocks_for(len).min(s.capacity());
                         Ok(LayerSlot {
+                            start: 0,
                             keys: materialize(&s.keys.try_index((.., .., ..capacity, ..))?)?,
                             values: materialize(&s.values.try_index((.., .., ..capacity, ..))?)?,
                             offset: len,
@@ -657,6 +770,8 @@ impl ContiguousKvCache {
             layers,
             block: self.block,
             events: None,
+            windows: None,
+            speculative: false,
         })
     }
 
@@ -687,7 +802,13 @@ impl ContiguousKvCache {
     /// seeded/rolled-back tail) to the live length and append whole zero blocks. This is the one
     /// place a layer's buffer changes size.
     fn grow(&self, slot: &mut LayerSlot, n: i32) -> Result<()> {
-        let extra = self.blocks_for(n);
+        // A checkpoint split can leave a partially full global block. Keep
+        // its physical end on the same absolute block grid used at admission.
+        let extra = if self.windowed() {
+            self.blocks_for(slot.offset + n) - slot.offset
+        } else {
+            self.blocks_for(n)
+        };
         let (live_k, live_v) = if slot.offset == slot.capacity() {
             (slot.keys.clone(), slot.values.clone())
         } else {
@@ -710,6 +831,9 @@ impl ContiguousKvCache {
 impl KvCache for ContiguousKvCache {
     fn update(&mut self, layer: usize, keys: &Array, values: &Array) -> Result<(Array, Array)> {
         let n = keys.shape()[SEQ_AXIS as usize];
+        if let Some(width) = self.windows.as_ref().and_then(|ws| ws[layer]) {
+            return self.append_window(layer, keys, values, width);
+        }
         // A borrowed (seeded) slot's buffers stay owned by the prefix store, so growing out of
         // them retires nothing: only an owned buffer becomes a transient.
         let prior_bytes = self.layers[layer]
@@ -724,6 +848,7 @@ impl KvCache for ContiguousKvCache {
         let mut slot = match self.layers[layer].take() {
             Some(slot) => slot,
             None => LayerSlot {
+                start: 0,
                 keys: self.zero_block(keys, self.blocks_for(n))?,
                 values: self.zero_block(values, self.blocks_for(n))?,
                 offset: 0,
@@ -786,7 +911,7 @@ impl KvCache for ContiguousKvCache {
         self.layers
             .first()
             .and_then(|s| s.as_ref())
-            .map_or(0, |s| s.offset)
+            .map_or(0, |s| s.start + s.offset)
     }
 
     fn batch_size(&self) -> i32 {
@@ -816,6 +941,20 @@ impl KvCache for ContiguousKvCache {
                 "truncate: negative len {len}"
             )));
         }
+        if let Some(widths) = &self.windows {
+            for (slot, width) in self.layers.iter_mut().zip(widths) {
+                if let Some(slot) = slot {
+                    let end = len.min(slot.start + slot.offset);
+                    if let Some(width) = width {
+                        slot.retain_window(*width, end)?;
+                    } else {
+                        slot.offset = end;
+                    }
+                }
+            }
+            self.speculative = false;
+            return Ok(());
+        }
         // Rolling back is a bookkeeping change: the positions past `len` stay in the buffer as
         // padding and are overwritten by the next update.
         for slot in self.layers.iter_mut().flatten() {
@@ -824,7 +963,13 @@ impl KvCache for ContiguousKvCache {
         Ok(())
     }
 
+    fn begin_speculation(&mut self) -> Result<()> {
+        self.speculative = self.windowed();
+        Ok(())
+    }
+
     fn reset(&mut self) -> Result<()> {
+        self.speculative = false;
         let bytes = self
             .layers
             .iter()
@@ -860,10 +1005,15 @@ impl KvCache for ContiguousKvCache {
     }
 
     fn supports_tree_verify(&self) -> bool {
-        true
+        !self.windowed()
     }
 
     fn compact_tail(&mut self, base: i32, rows: &[i32]) -> Result<()> {
+        if self.windowed() {
+            return Err(crate::Error::Unsupported(
+                "tree verification cannot retain a sliding window".into(),
+            ));
+        }
         let keep = base + rows.len() as i32;
         let in_place = rows.iter().enumerate().all(|(i, &r)| r == i as i32);
         let sources: Vec<i32> = rows.iter().map(|r| base + r).collect();
@@ -985,6 +1135,66 @@ mod tests {
         let n = (b * h * s * d) as usize;
         let data: Vec<f32> = (0..n).map(|i| i as f32).collect();
         Array::from_slice(&data, &[b, h, s, d])
+    }
+
+    #[test]
+    fn glimmer_local_tiles_keep_absolute_offsets_exact_prefixes_and_verify_rollback() {
+        use crate::decode::prefix::{Boundary, PrefixCache};
+        use core_llm::PrefixKind;
+        on_cpu(|| {
+            let mut cache = ContiguousKvCache::with_windows(vec![Some(2048), None]);
+            let range = |a, b| (a..b).map(|i| i as f32).collect::<Vec<_>>();
+            let tile = |a, b| Array::from_slice(&range(a, b), &[1, 1, b - a, 1]);
+            let append = |cache: &mut ContiguousKvCache, a: i32, b: i32| {
+                let k = tile(a, b);
+                let (local, local_v) = cache.update(0, &k, &k).unwrap();
+                let (global, _) = cache.update(1, &k, &k).unwrap();
+                assert_eq!(host(&local), range((a - 2047).max(0), b));
+                assert_eq!(host(&local_v), host(&local));
+                assert_eq!(host(&global), range(0, b));
+                assert_eq!(cache.offset(), b);
+            };
+            append(&mut cache, 0, 7);
+            append(&mut cache, 7, 2048);
+            assert_eq!(cache.layers[1].as_ref().unwrap().capacity(), 2048);
+            append(&mut cache, 2048, 2053);
+            assert_eq!(cache.layers[0].as_ref().unwrap().capacity(), 2048);
+            assert_eq!(host(&cache.peek(0).unwrap().unwrap().0), range(5, 2053));
+            assert!(cache.prefix(2052).is_err());
+            let mut store = PrefixCache::with_budget(1 << 20);
+            let ids = (0..2054).collect::<Vec<_>>();
+            let boundary = Boundary::new(
+                2053,
+                cache.prefix(2053).unwrap(),
+                PrefixKind::Conversation,
+                false,
+            );
+            store.store(&ids[..2053], &[], cache.clone(), Some(boundary), None);
+            assert!(store
+                .restore::<ContiguousKvCache>(&ids[..2053], false)
+                .unwrap()
+                .is_none());
+            cache.begin_speculation().unwrap();
+            append(&mut cache, 2053, 2060);
+            cache.truncate(2055).unwrap();
+            assert_eq!(host(&cache.peek(0).unwrap().unwrap().0), range(7, 2055));
+            cache.begin_speculation().unwrap();
+            append(&mut cache, 2055, 2061);
+            cache.truncate(2055).unwrap();
+            append(&mut cache, 2055, 2056);
+            let mut restored = store
+                .restore::<ContiguousKvCache>(&ids, false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(restored.reused, 2053);
+            append(&mut restored.cache, 2053, 2056);
+            assert_eq!(
+                restored.cache.retained_snapshot().unwrap(),
+                cache.retained_snapshot().unwrap()
+            );
+            cache.reset().unwrap();
+            assert_eq!(cache.offset(), 0);
+        });
     }
 
     #[test]

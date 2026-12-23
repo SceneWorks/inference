@@ -59,6 +59,9 @@ pub(crate) fn without_qwen4_head_with_adapter(
         ));
     }
     let mut facts = SnapshotFacts::read(path)?;
+    if spec.quantize.is_some() {
+        crate::config::reject_generic_glimmer(&facts.config).map_err(crate::error::to_core)?;
+    }
     if spec.offload_policy.is_sequential() {
         facts.drop_vision_tensors()?;
     }
@@ -120,6 +123,9 @@ pub(crate) fn required_bytes_with_adapter(
     }
     let quant = spec.quantize.map(crate::provider::quant_spec).transpose()?;
     let mut facts = SnapshotFacts::read(path)?;
+    if spec.quantize.is_some() {
+        crate::config::reject_generic_glimmer(&facts.config).map_err(crate::error::to_core)?;
+    }
     if spec.offload_policy.is_sequential() {
         facts.drop_vision_tensors()?;
     }
@@ -294,6 +300,25 @@ impl SnapshotFacts {
             }
             headers.push(header);
         }
+        if core_llm::glimmer::Config::recognizes(&config) {
+            let desc = crate::config::glimmer_bf16(&config).map_err(crate::error::to_core)?;
+            let mut entries = Vec::new();
+            for header in &headers {
+                for t in header_tensors(header)? {
+                    let shape = t
+                        .shape
+                        .iter()
+                        .map(|&n| usize::try_from(n).map_err(|_| overflow()))
+                        .collect::<Result<Vec<_>>>()?;
+                    entries.push((t.name, t.dtype, shape));
+                }
+            }
+            desc.validate_tensors(
+                entries
+                    .iter()
+                    .map(|(name, dtype, shape)| (*name, *dtype, shape.as_slice())),
+            )?;
+        }
         let source_load_extra = source_load_extra(&shards, &headers)?;
         let mut facts = Self {
             config,
@@ -351,8 +376,12 @@ impl SnapshotFacts {
     /// Forget deferred VLM vision-tower tensors (`model.visual.*` / `vision_tower.*`) when
     /// sequential residency stages them on demand (`SW-7429` / `OPT-2`).
     fn drop_vision_tensors(&mut self) -> Result<()> {
-        let is_vision =
-            |name: &str| name.starts_with("model.visual.") || name.starts_with("vision_tower.");
+        let glimmer = core_llm::glimmer::Config::recognizes(&self.config);
+        let is_vision = |name: &str| {
+            name.starts_with("model.visual.")
+                || name.starts_with("vision_tower.")
+                || (glimmer && crate::provider::glimmer::is_vision(name))
+        };
         for header in &mut self.headers {
             for tensor in header_tensors(header)? {
                 if is_vision(tensor.name) {
@@ -432,7 +461,9 @@ impl SnapshotFacts {
                 core_llm::model_config::Architecture::from_config(&self.config),
                 Ok(core_llm::model_config::Architecture::Gemma4)
             );
-        let arrays = if qwen4 || gemma4 || cell.is_in(MATERIALIZED_VERIFIED) {
+        let glimmer =
+            cell.conversion.is_some() && core_llm::glimmer::Config::recognizes(&self.config);
+        let arrays = if qwen4 || gemma4 || glimmer || cell.is_in(MATERIALIZED_VERIFIED) {
             let is_qwen35 = qwen4
                 || matches!(
                     cell.model_type.as_str(),
@@ -892,6 +923,23 @@ pub(crate) fn companion_head_bytes(dir: &Path) -> Result<u64> {
 /// MLX rounds every Metal buffer above one page up to a whole 16 KiB page; each allocation below
 /// is charged this rounding once.
 const ALLOCATION_ROUNDING: u64 = 16 * 1024;
+
+/// SnapshotFacts validated the exact inventory before load. Glimmer has a
+/// homogeneous decoder, so the first physical layer prices every live one.
+/// Its four learned vectors are expanded from BF16 to FP32 and offset by one.
+pub(crate) fn glimmer_decoder_layer_bytes(config: core_llm::glimmer::Config) -> u64 {
+    let mut total = 0u64;
+    for (key, (_, shape)) in config.tensors() {
+        if crate::residency::layer_index_of(&key) == Some(0) {
+            let elements = shape.iter().product::<usize>() as u64;
+            total += elements * 2 + ALLOCATION_ROUNDING;
+            if shape.len() == 1 {
+                total += 2 * (elements * 4 + ALLOCATION_ROUNDING);
+            }
+        }
+    }
+    total
+}
 
 /// Bytes the MLX safetensors loaders allocate **beyond** the stored payload, from the headers
 /// alone (sc-24446) — the peak of the earlier verify-everything-then-derive order, which the
@@ -1393,6 +1441,44 @@ mod tests {
     fn each_buffer_is_charged_a_metal_page_of_rounding() {
         let one = json!({"m.weight": {"dtype": "BF16", "shape": [64, 64]}});
         assert_eq!(derived_bytes(&[one], None).unwrap(), R);
+    }
+
+    #[test]
+    fn glimmer_admission_prices_the_frozen_inventory_and_only_the_active_staged_layers() {
+        let config = serde_json::from_str(include_str!(
+            "../../../contracts/core-llm/src/glimmer/config.json"
+        ))
+        .unwrap();
+        let tensors = core_llm::glimmer::Config::parse(&config).unwrap().tensors();
+        let mut header = serde_json::Map::new();
+        let mut payload = 0;
+        for (key, (dtype, shape)) in tensors {
+            payload += 2 * shape.iter().product::<usize>() as u64;
+            header.insert(key, json!({"dtype":dtype, "shape":shape}));
+        }
+        assert_eq!(payload, 59_553_253_376);
+        let mut facts = SnapshotFacts {
+            config,
+            headers: vec![Value::Object(header)],
+            payload,
+            tokenizer_bytes: 0,
+            source_load_extra: 0,
+        };
+        let resident = facts.required(None).unwrap();
+        assert!(resident > payload + H && resident < 2 * payload);
+        facts.drop_vision_tensors().unwrap();
+        let text = facts.required(None).unwrap();
+        assert!(text < resident && text > facts.payload + H);
+        assert!(!facts.stores("model.vision_adapter.fc1.weight"));
+        assert!(!facts.stores("model.vision_projection.weight"));
+        assert!(!facts.stores("model.vision_tower.layers.0.attn.k_proj.weight"));
+        facts.keep_largest_decoder_layer_window(1).unwrap();
+        assert!(facts.stores("model.language_model.layers.0.self_attn.gate_proj.weight"));
+        assert!(!facts.stores("model.language_model.layers.1.self_attn.gate_proj.weight"));
+        assert!(facts.stores("model.language_model.embed_tokens.weight"));
+        assert!(facts.stores("lm_head.weight"));
+        let streamed = facts.required(None).unwrap();
+        assert!(streamed < text && streamed > facts.payload + H);
     }
 
     /// A one-file snapshot with zeroed payloads for `tensors` (name, dtype, shape) under

@@ -35,3 +35,12 @@ pub(crate) fn check_prefill() -> Result<()> {
     }
     Ok(())
 }
+
+/// Let a component staged during prefill use the same cancellation checks
+/// as a resident load, including per-shard reads and GPU verification batches.
+pub(crate) fn prefill_load() -> Result<Option<core_llm::LoadCancelGuard>> {
+    check_prefill()?;
+    core_llm::check_load_canceled().map_err(|_| Error::Canceled)?;
+    let request = PREFILL_CANCEL.with(|c| c.borrow().clone());
+    Ok(request.map(|flag| core_llm::install_load_cancel(Some(flag))))
+}

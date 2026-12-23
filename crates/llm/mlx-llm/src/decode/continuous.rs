@@ -1036,7 +1036,7 @@ impl<'a> ContinuousDriver<'a> for CausalDriver<'a, '_> {
 }
 
 pub(crate) struct PrefilledCausalSlot {
-    pub cache: PagedKvCache,
+    pub cache: Box<dyn KvCache>,
     pub logits: Array,
     pub history: Vec<i32>,
 }
@@ -1056,12 +1056,14 @@ pub(crate) type CausalPrefillFn<'a> = Box<
 
 /// A lazy prefill slot for [`generate_continuous_causal_slots`]: allows mixed multimodal and
 /// text-only [`CausalLm`] requests (e.g. Gemma 4 image/video + text) to prefill independently into
-/// [`PagedKvCache`]s and share batched per-step decoding.
+/// their own caches and share batched per-step decoding.
 pub(crate) struct CausalContinuousSlot<'a> {
     pub request: BatchRequest,
     pub prompt_len: usize,
     pub cancel: CancelFlag,
     pub prefill: CausalPrefillFn<'a>,
+    pub constraint: Option<&'a mut dyn RewindableConstraintMask>,
+    pub should_stop: Option<&'a dyn Fn() -> bool>,
 }
 
 pub(crate) struct CausalContinuousOutput {
@@ -1080,7 +1082,7 @@ struct CausalSlotDriver<'m, 'a> {
 }
 
 impl<'a> ContinuousDriver<'a> for CausalSlotDriver<'_, 'a> {
-    type Cache = PagedKvCache;
+    type Cache = Box<dyn KvCache>;
     type Logits = Array;
 
     fn cancelled(&self, ri: usize) -> bool {
@@ -1092,7 +1094,7 @@ impl<'a> ContinuousDriver<'a> for CausalSlotDriver<'_, 'a> {
         ri: usize,
         seq: SeqId,
         _sched: &mut Scheduler,
-    ) -> PreparedLane<'a, PagedKvCache, Array> {
+    ) -> PreparedLane<'a, Box<dyn KvCache>, Array> {
         let slot = self.slots[ri].take().expect("slot admitted once");
         core_llm::report_generation_phase_for(ri, Some(core_llm::GenerationPhase::Prefilling));
         let _cancel = watch_prefill(&slot.cancel);
@@ -1121,15 +1123,15 @@ impl<'a> ContinuousDriver<'a> for CausalSlotDriver<'_, 'a> {
                 history: prefilled.history,
                 next_token: 0,
                 position_delta: 0,
-                constraint: None,
-                should_stop: None,
+                constraint: slot.constraint,
+                should_stop: slot.should_stop,
             },
             prefilled.logits,
         )))
     }
 
-    fn step_logits(&mut self, lanes: &mut [Lane<'a, PagedKvCache>]) -> Result<Vec<Array>> {
-        step_logits_causal_dyn(self.model, lanes, |c| c as &mut dyn KvCache, self.exactness)
+    fn step_logits(&mut self, lanes: &mut [Lane<'a, Box<dyn KvCache>>]) -> Result<Vec<Array>> {
+        step_logits_causal_dyn(self.model, lanes, |c| c.as_mut(), self.exactness)
     }
 
     fn sample_logits(
