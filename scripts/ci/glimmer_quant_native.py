@@ -354,6 +354,31 @@ def verify_loaded_shards(document, assessment, snapshot):
         raise ValueError('native tokenizer or configuration reader does not bind the selected source')
 
 
+EVENT_STREAMS = ('discovery.events.jsonl', 'body.events.jsonl')
+
+
+def prepare_event_streams(work):
+    # run_guarded caps child observer output, but never writes it. Discovery
+    # and libtest can both complete without emitting any observer events.
+    # Own the empty streams before launch, separate from supervisor samples.
+    for name in EVENT_STREAMS:
+        (work / name).touch(exist_ok=False)
+
+
+def verify_event_streams(folder, policy):
+    for name in EVENT_STREAMS:
+        path = folder / name
+        if (native.linked(path) or not path.is_file() or path.stat().st_nlink != 1
+                or path.stat().st_size > policy['eventCapBytes']):
+            raise ValueError('missing, linked or oversized native observer stream')
+
+
+def copy_native_logs(work, out, policy):
+    verify_event_streams(work, policy)
+    for name in ('body.stdout.log', 'body.stderr.log', *EVENT_STREAMS):
+        shutil.copyfile(work / name, out / name)
+
+
 def execute(document):
     request, proof, policy = document['request'], document['proof'], document['policy']
     backend, source = request['backend'], request['source_sha']
@@ -388,6 +413,7 @@ def execute(document):
             env.pop('CANDLE_LLM_DEVICE', None)
         metadata_policy = metadata_policy_payload(policy)
         write(work / 'metadata-policy.json', metadata_policy)
+        prepare_event_streams(work)
         discovery_argv = native.command(proof, True)
         discovery = run_guarded(discovery_argv, cwd=ROOT, env=dict(env, CUDA_VISIBLE_DEVICES=''),
                                 policy=load_policy(work / 'metadata-policy.json'), stdout_path=out / 'discovery.stdout.log',
@@ -412,8 +438,7 @@ def execute(document):
         argv = [compiled['executable'], proof['fqn'], '--exact', '--ignored', '--nocapture', '--test-threads=1']
         supervision = guarded(argv, backend, load_policy(work / 'policy.json'), work, env, label='body')
         verify_supervision(document, supervision, argv)
-        for name in ('body.stdout.log', 'body.stderr.log', 'body.events.jsonl', 'discovery.events.jsonl'):
-            shutil.copyfile(work / name, out / name)
+        copy_native_logs(work, out, policy)
         text = (out / 'body.stdout.log').read_text(encoding='utf-8') + '\n' + (out / 'body.stderr.log').read_text(encoding='utf-8')
         execution = native.verify_execution(proof, text)
         input_assessment = assess_inputs(proof, text)
@@ -477,6 +502,7 @@ def verify_directory(out, document, quant_root, bf16_root, run, attempt):
         raise ValueError('native proof compiled target differs')
     if receipt['body_argv'] != [discovery['executable'], proof['fqn'], '--exact', '--ignored', '--nocapture', '--test-threads=1']:
         raise ValueError('native body is not the selected discovered test')
+    verify_event_streams(out, document['policy'])
     verify_process(receipt['discovery'], metadata_policy_payload(document['policy']))
     verify_supervision(document, receipt['supervision'], receipt['body_argv'])
     text = (out / 'body.stdout.log').read_text(encoding='utf-8') + '\n' + (out / 'body.stderr.log').read_text(encoding='utf-8')
