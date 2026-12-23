@@ -89,6 +89,43 @@ class BridgePlanTests(unittest.TestCase):
                     self.assertIsNone(document['mlx_memory'])
                 self.assertEqual(bridge.sha(document), bridge.sha(self.plan(profile)))
 
+    def test_hosted_metadata_plan_replays_from_isolated_run_source_and_consumer(self):
+        workspace = Path(self.scratch.name).resolve() / 'runner-workspace'
+        fresh = workspace / 'glimmer-bridge-src-12345-2'
+        consumer = fresh / 'bridge-devworks'
+        workspace.mkdir()
+        shutil.copytree(self.inference, fresh)
+        shutil.copytree(self.consumer, consumer)
+        environment = dict(GITHUB_ACTIONS='true', GITHUB_EVENT_NAME='workflow_dispatch',
+                           GITHUB_RUN_ID='12345', GITHUB_RUN_ATTEMPT='2', GITHUB_WORKSPACE=str(workspace),
+                           GLIMMER_BRIDGE_CWD=fresh.name)
+        previous = Path.cwd()
+        try:
+            os.chdir(fresh)
+            bridge.require_run_checkout(fresh, consumer, environment)
+            for profile in bridge.ROUTES:
+                with self.subTest(profile=profile):
+                    planned = self.plan(profile)
+                    replayed = bridge.plan(profile, self.request, self.request['source_sha'], consumer, fresh)
+                    self.assertEqual(planned, replayed)
+                    self.assertEqual(bridge.sha(planned), bridge.sha(replayed))
+            # Different run attempts, a stale checkout, or working from the old
+            # default workspace must fail before executing any native command.
+            old = workspace / 'glimmer-bridge-src-12345-1'
+            stale_consumer = old / 'bridge-devworks'
+            stale_consumer.mkdir(parents=True)
+            for stale_source, candidate, env in ((old, consumer, environment),
+                                                 (fresh, stale_consumer, environment),
+                                                 (fresh, consumer, dict(environment, GITHUB_RUN_ATTEMPT='1')),
+                                                 (fresh, consumer, dict(environment, GLIMMER_BRIDGE_CWD='.'))):
+                with self.subTest(stale_source=stale_source, candidate=candidate, env=env), self.assertRaises(ValueError):
+                    bridge.require_run_checkout(stale_source, candidate, env)
+            os.chdir(old)
+            with self.assertRaises(ValueError):
+                bridge.require_run_checkout(fresh, consumer, environment)
+        finally:
+            os.chdir(previous)
+
     def test_requests_fail_closed_before_any_native_compute(self):
         for changes in ({'source_sha': '0'*40}, {'devworks_sha': '1'*40}, {'runtime_sha': '2'*40},
                         {'model_manifest_sha256': '3'*64}, {'policy': 'unbounded'}, {'repo': 'attacker/project'},
@@ -233,6 +270,40 @@ class BridgeDispatchContractTests(unittest.TestCase):
             self.assertIs(checkout['with']['persist-credentials'], False)
             self.assertEqual(job['steps'][-1]['with']['if-no-files-found'], 'error')
         self.assertEqual(workflow_errors(workflow, 'real-weights.yml'), [])
+
+    def test_self_hosted_checkouts_and_every_repository_step_share_run_attempt_root(self):
+        workflow = yaml.safe_load((bridge.ROOT / '.github/workflows/real-weights.yml').read_text())
+        cwd = '${{ env.GLIMMER_BRIDGE_CWD }}'
+        checkout_group = '${{ format(\'glimmer-bridge-src-{0}-{1}\', github.run_id, github.run_attempt) }}'
+        for profile in bridge.ROUTES:
+            with self.subTest(profile=profile):
+                job = workflow['jobs'][profile]
+                self.assertEqual(job['env']['GLIMMER_BRIDGE_CWD'], checkout_group)
+                source, consumer = job['steps'][:2]
+                self.assertEqual(source['id'], 'bridge_source')
+                self.assertEqual(source['with']['path'], cwd)
+                self.assertEqual(source['with']['ref'], '${{ github.sha }}')
+                self.assertEqual(consumer['id'], 'bridge_consumer')
+                self.assertEqual(consumer['with']['path'], "${{ format('{0}/bridge-devworks', env.GLIMMER_BRIDGE_CWD) }}")
+                self.assertEqual(consumer['with']['ref'], '${{ needs.glimmer-bridge-plan.outputs.devworks_sha }}')
+                for checkout in (source, consumer):
+                    self.assertEqual(checkout['with']['fetch-depth'], 0)
+                    self.assertIs(checkout['with']['persist-credentials'], False)
+                for step in job['steps'][2:]:
+                    if 'run' in step:
+                        self.assertEqual(step['working-directory'], cwd)
+                        self.assertNotIn('if', step, 'repository commands must stop when checkout fails')
+                diagnostic = next(step for step in job['steps'] if step.get('name', '').startswith('Upload sanitized bridge diagnostics'))
+                self.assertEqual(diagnostic['if'], "always() && steps.bridge_source.outcome == 'success' && steps.bridge_consumer.outcome == 'success'")
+                self.assertNotIn('if', job['steps'][-1])
+                self.assertEqual(diagnostic['with']['if-no-files-found'], 'warn')
+                slot = next(step for step in job['steps'] if step.get('name') == 'Use the dev-host build slot')
+                self.assertNotIn('GITHUB_WORKSPACE', slot['run'])
+                if profile == 'glimmer-bridge-cuda':
+                    self.assertIn('Join-Path $PWD.Path "bridge-devworks"', slot['run'])
+        helper = (bridge.ROOT / 'scripts/ci/real-weights/glimmer-bridge-mlx/dev-host-slot.sh').read_text()
+        self.assertIn('--worktree "$PWD/bridge-devworks"', helper)
+        self.assertNotIn('GITHUB_WORKSPACE/bridge-devworks', helper)
 
     def test_no_reconstructed_sampling_fields(self):
         policy = {'policy_version': 'base'}

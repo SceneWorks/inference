@@ -6536,6 +6536,9 @@ jobs:
     runs-on: [self-hosted, macOS, ARM64, rw-llm]
     timeout-minutes: 360
     env:
+      # Full-history checkout must start fresh on a persistent listener. The
+      # consumer is nested under this exact run-attempt source root.
+      GLIMMER_BRIDGE_CWD: ${{ format('glimmer-bridge-src-{0}-{1}', github.run_id, github.run_attempt) }}
       GLIMMER_BRIDGE_PROFILE: ${{ inputs.profile }}
       GLIMMER_BRIDGE_REQUEST: ${{ inputs.glimmer_bridge_request }}
       GLIMMER_BRIDGE_PLAN_SHA256: ${{ needs.glimmer-bridge-plan.outputs.plan_sha256 }}
@@ -6543,33 +6546,42 @@ jobs:
       CARGO_BUILD_JOBS: '4'
       MACOSX_DEPLOYMENT_TARGET: '26.2'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+      - name: Check out isolated inference proof source
+        id: bridge_source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
+          path: ${{ env.GLIMMER_BRIDGE_CWD }}
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+      - name: Check out isolated exact DevWorks candidate
+        id: bridge_consumer
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           repository: SceneWorks/DevWorks
           ref: ${{ needs.glimmer-bridge-plan.outputs.devworks_sha }}
-          path: bridge-devworks
+          path: ${{ format('{0}/bridge-devworks', env.GLIMMER_BRIDGE_CWD) }}
           fetch-depth: 0
           persist-credentials: false
       - name: Verify exact hosted plan again before compilation or model provisioning
+        working-directory: ${{ env.GLIMMER_BRIDGE_CWD }}
         run: python3.12 -I scripts/ci/glimmer_bridge_proof.py verify
       - name: Select DevWorks pinned native Rust toolchain
+        working-directory: ${{ env.GLIMMER_BRIDGE_CWD }}
         shell: bash
         run: source scripts/ci/real-weights/glimmer-bridge-mlx/toolchain.sh
       - name: Use the dev-host build slot
+        working-directory: ${{ env.GLIMMER_BRIDGE_CWD }}
         shell: bash
         run: source scripts/ci/real-weights/glimmer-bridge-mlx/dev-host-slot.sh
       - name: Capture native MLX bridge under external guards
+        working-directory: ${{ env.GLIMMER_BRIDGE_CWD }}
         shell: bash
         env:
           MODEL_PROOF_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: source scripts/ci/real-weights/glimmer-bridge-mlx/capture.sh
       - name: Upload sanitized bridge diagnostics (raw logs retained locally)
-        if: always()
+        if: always() && steps.bridge_source.outcome == 'success' && steps.bridge_consumer.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: glimmer-bridge-mlx-diagnostic-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -6590,6 +6602,9 @@ jobs:
     runs-on: [self-hosted, windows, cuda, real-weights]
     timeout-minutes: 360
     env:
+      # Full-history checkout must start fresh on a persistent listener. The
+      # consumer is nested under this exact run-attempt source root.
+      GLIMMER_BRIDGE_CWD: ${{ format('glimmer-bridge-src-{0}-{1}', github.run_id, github.run_attempt) }}
       GLIMMER_BRIDGE_PROFILE: ${{ inputs.profile }}
       GLIMMER_BRIDGE_REQUEST: ${{ inputs.glimmer_bridge_request }}
       GLIMMER_BRIDGE_PLAN_SHA256: ${{ needs.glimmer-bridge-plan.outputs.plan_sha256 }}
@@ -6598,16 +6613,21 @@ jobs:
       CUDA_COMPUTE_CAP: '120'
       CUDA_PATH: 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+      - name: Check out isolated inference proof source
+        id: bridge_source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
+          path: ${{ env.GLIMMER_BRIDGE_CWD }}
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+      - name: Check out isolated exact DevWorks candidate
+        id: bridge_consumer
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           repository: SceneWorks/DevWorks
           ref: ${{ needs.glimmer-bridge-plan.outputs.devworks_sha }}
-          path: bridge-devworks
+          path: ${{ format('{0}/bridge-devworks', env.GLIMMER_BRIDGE_CWD) }}
           fetch-depth: 0
           persist-credentials: false
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
@@ -6615,24 +6635,29 @@ jobs:
           version: "0.12.3"
           enable-cache: false
       - name: Install reviewed CPython 3.12 on Windows
+        working-directory: ${{ env.GLIMMER_BRIDGE_CWD }}
         shell: cmd
         run: call scripts\ci\real-weights\candle-llm\install-reviewed-cpython-3-12.cmd
       - name: Verify exact hosted plan again before compilation or model provisioning
+        working-directory: ${{ env.GLIMMER_BRIDGE_CWD }}
         shell: cmd
         run: '"%REVIEWED_PYTHON%" -I scripts\ci\glimmer_bridge_proof.py verify'
       - name: Select DevWorks pinned native Rust toolchain
+        working-directory: ${{ env.GLIMMER_BRIDGE_CWD }}
         shell: powershell
         run: . ./scripts/ci/real-weights/glimmer-bridge-cuda/toolchain.ps1
       - name: Use the dev-host build slot
+        working-directory: ${{ env.GLIMMER_BRIDGE_CWD }}
         shell: powershell
-        run: ./scripts/ci/dev-host-slot.ps1 -Project devworks -Worktree "$env:GITHUB_WORKSPACE\bridge-devworks"
+        run: ./scripts/ci/dev-host-slot.ps1 -Project devworks -Worktree (Join-Path $PWD.Path "bridge-devworks")
       - name: Capture native CUDA bridge under external guards
+        working-directory: ${{ env.GLIMMER_BRIDGE_CWD }}
         shell: cmd
         env:
           MODEL_PROOF_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: call scripts\ci\real-weights\glimmer-bridge-cuda\capture.cmd
       - name: Upload sanitized bridge diagnostics (raw logs retained locally)
-        if: always()
+        if: always() && steps.bridge_source.outcome == 'success' && steps.bridge_consumer.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: glimmer-bridge-cuda-diagnostic-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
