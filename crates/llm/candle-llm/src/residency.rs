@@ -140,6 +140,7 @@ struct IndexedShardPlan {
 /// or `model.safetensors.index.json` JSON parsing on every layer of every token.
 #[derive(Clone, Debug)]
 pub(crate) struct ShardPlan {
+    pub(crate) glimmer: Option<std::sync::Arc<crate::models::glimmer_source::Source>>,
     all_shards: Vec<PathBuf>,
     indexed: Option<IndexedShardPlan>,
     pins: Option<core_llm::PreparedSourcePins>,
@@ -201,7 +202,14 @@ impl ShardPlan {
         let keep =
             |k: &str| layer_index_of(k) == Some(layer_idx) && !core_llm::qwen4::is_table_tensor(k);
         check()?;
-        let read = Weights::from_shards_without(shards.to_vec(), device, &|k| !keep(k));
+        let read = if let Some(source) = &self.glimmer {
+            if self.pins.is_none() {
+                return Err(Error::Config("unsealed Glimmer layer".into()));
+            }
+            source.read_layer(device, layer_idx)
+        } else {
+            Weights::from_shards_without(shards.to_vec(), device, &|k| !keep(k))
+        };
         // Check even on a read failure, before a layer can update any KV.
         check()?;
         read
@@ -248,6 +256,7 @@ impl StreamedWeightsSource {
                 all_shards: vec![p.clone()],
                 indexed: None,
                 pins: None,
+                glimmer: None,
             }),
             Self::Dir(dir) => {
                 let allowed = direct_safetensors_shards(dir)?;
@@ -329,6 +338,7 @@ impl StreamedWeightsSource {
             all_shards: allowed_shards.to_vec(),
             indexed,
             pins: None,
+            glimmer: None,
         })
     }
 

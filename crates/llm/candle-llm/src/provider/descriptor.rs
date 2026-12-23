@@ -283,8 +283,9 @@ pub fn can_load_vision(spec: &LoadSpec) -> bool {
         return cfg!(feature = "cuda")
             && spec.projector_source.is_none()
             && spec.quantize.is_none()
-            && core_llm::glimmer::Config::parse(&v)
-                .is_ok_and(|c| c.tier() == core_llm::glimmer::Tier::Bf16);
+            && core_llm::glimmer::source::Package::parse(&v)
+                .and_then(|p| p.select(core_llm::DecodeBackend::CandleCuda, None))
+                .is_ok();
     }
     if v.get("model_type").and_then(Value::as_str) == Some("prism_hadamard_qwen35") {
         return spec.projector_source.is_none()
@@ -402,8 +403,9 @@ pub fn can_load(spec: &LoadSpec) -> bool {
         return cfg!(feature = "cuda")
             && spec.projector_source.is_none()
             && spec.quantize.is_none()
-            && core_llm::glimmer::Config::parse(&v)
-                .is_ok_and(|c| c.tier() == core_llm::glimmer::Tier::Bf16);
+            && core_llm::glimmer::source::Package::parse(&v)
+                .and_then(|p| p.select(core_llm::DecodeBackend::CandleCuda, None))
+                .is_ok();
     }
     if v.get("model_type").and_then(Value::as_str) == Some("prism_hadamard_qwen35") {
         return spec.projector_source.is_none();

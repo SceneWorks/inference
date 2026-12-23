@@ -100,12 +100,25 @@ pub enum DraftSource {
 enum DraftInput<'a> {
     Directory(&'a Path),
     Glimmer(&'a core_llm::glimmer::draft::VerifiedDraft),
+    GlimmerBase(&'a core_llm::SourceSeal),
 }
 
 impl DraftSource {
     /// Map every `*.safetensors` shard in `dir`.
     pub fn open(dir: &Path) -> Result<Self> {
         Self::open_on_device(DraftInput::Directory(dir), &Device::Cpu)
+    }
+
+    /// The target shares the draft's audited reader. Map each selected
+    /// shard separately to preserve physical ownership and duplicates.
+    pub(crate) fn open_glimmer_shard(
+        seal: &core_llm::SourceSeal,
+    ) -> Result<candle_core::safetensors::MmapedSafetensors> {
+        let Self::Disk(mapped) = Self::open_on_device(DraftInput::GlimmerBase(seal), &Device::Cpu)?
+        else {
+            return Err(Error::Msg("expected original Glimmer shard".into()));
+        };
+        Ok(mapped)
     }
 
     fn open_on_device(input: DraftInput<'_>, device: &Device) -> Result<Self> {
@@ -124,6 +137,11 @@ impl DraftSource {
                 shards.sort();
                 shards
             }
+            DraftInput::GlimmerBase(seal) => {
+                seal.ensure_unchanged()
+                    .map_err(|e| Error::Msg(e.to_string()))?;
+                vec![seal.loader_path().to_owned()]
+            }
             DraftInput::Glimmer(verified) => {
                 verified
                     .ensure_unchanged()
@@ -138,6 +156,9 @@ impl DraftSource {
         crate::model_input_proof::record_reader_paths(
             match input {
                 DraftInput::Directory(_) => "candle-llm::models::block_draft::BlockDraft::load",
+                DraftInput::GlimmerBase(_) => {
+                    "candle-llm::models::block_draft::DraftSource::open_glimmer_shard"
+                }
                 DraftInput::Glimmer(_) => {
                     "candle-llm::models::block_draft::BlockDraft::load_glimmer"
                 }
@@ -145,7 +166,7 @@ impl DraftSource {
             crate::model_input_proof::InputRole::ModelWeights,
             &shards,
         );
-        if matches!(input, DraftInput::Glimmer(_)) {
+        if !matches!(input, DraftInput::Directory(_)) {
             return Ok(Self::Disk(mapped));
         }
         Ok(
@@ -219,16 +240,17 @@ enum GlimmerPacked {
     ),
 }
 
-fn draft_raw_range(
+pub(crate) fn glimmer_raw_range(
     mapped: &candle_core::safetensors::MmapedSafetensors,
     name: &str,
     range: std::ops::Range<usize>,
 ) -> candle_core::Result<Vec<u8>> {
     core_llm::check_load_canceled().map_err(candle_core::Error::wrap)?;
     let view = mapped.get(name)?;
-    let data = view.data().get(range).ok_or_else(|| {
-        candle_core::Error::Msg(format!("Glimmer draft operand range outside {name}"))
-    })?;
+    let data = view
+        .data()
+        .get(range)
+        .ok_or_else(|| candle_core::Error::Msg(format!("Glimmer operand range outside {name}")))?;
     Ok(candle_core::safetensors::read_source_bytes(data, |bytes| {
         bytes.to_vec()
     }))
@@ -253,7 +275,7 @@ impl GlimmerPacked {
             reader
                 .check_group(name)
                 .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
-            draft_raw_range(mapped, name, range)
+            glimmer_raw_range(mapped, name, range)
         };
         let op: Arc<dyn candle_nn::linear::NativeLinearWeight> = match self {
             Self::Int4(plan) => Arc::new(candle_layers::glimmer_int4::Packed::load(
@@ -2205,7 +2227,7 @@ impl BlockDraft {
                     let loader = crate::modelopt::glimmer::Loader::require(device)
                         .map_err(|e| BlockDraftRefusal::Precision(e.to_string()))?;
                     let packed = core_llm::modelopt::glimmer::Plan::from_draft(verified, |name| {
-                        let bytes = draft_raw_range(mapped, name, 0..4)
+                        let bytes = glimmer_raw_range(mapped, name, 0..4)
                             .map_err(|e| core_llm::Error::Load(e.to_string()))?;
                         bytes
                             .try_into()

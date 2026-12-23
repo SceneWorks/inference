@@ -11,7 +11,8 @@ use super::*;
 use crate::models::glimmer_vision;
 use core_llm::adapter::glimmer::Base;
 use core_llm::glimmer;
-pub(super) type GlimmerTower = VisionTower<(glimmer::Config, Base), glimmer_vision::Vision>;
+pub(super) type GlimmerTower =
+    VisionTower<(glimmer::Config, Base, Option<Arc<super::PackedGlimmer>>), glimmer_vision::Vision>;
 
 /// The module a standard Qwen-VL snapshot stores its vision encoder under.
 const VISION_PREFIX: &str = "model.visual";
@@ -206,6 +207,7 @@ impl GlimmerTower {
         device: &Device,
         config: glimmer::Config,
         base: Base,
+        packed: Option<&Arc<super::PackedGlimmer>>,
         resident: Option<&Weights>,
     ) -> CoreResult<Self> {
         let loaded = resident
@@ -216,15 +218,20 @@ impl GlimmerTower {
             dir: dir.to_owned(),
             device: device.clone(),
             layout: VisionTowerLayout::Standard,
-            resident: config
-                .tensors()
-                .into_iter()
-                .filter(|(k, _)| glimmer_vision::is_vision(k))
-                .map(|(_, (_, shape))| shape.iter().product::<usize>() as u64 * 2)
-                .sum(),
+            resident: packed.map_or_else(
+                || {
+                    config
+                        .tensors()
+                        .into_iter()
+                        .filter(|(k, _)| glimmer_vision::is_vision(k))
+                        .map(|(_, (_, shape))| shape.iter().product::<usize>() as u64 * 2)
+                        .sum()
+                },
+                |p| p.plan.layout().vision,
+            ),
         });
         Ok(Self {
-            config: (config, base),
+            config: (config, base, packed.filter(|_| loaded.is_none()).cloned()),
             attention_scores: 0,
             source,
             loaded: Mutex::new(loaded),
@@ -233,7 +240,12 @@ impl GlimmerTower {
 
     pub(super) fn get_glimmer(&self) -> CoreResult<Arc<glimmer_vision::Vision>> {
         self.get_or_read(|src| {
-            let (config, base) = &self.config;
+            let (config, base, packed) = &self.config;
+            if let Some(source) = packed {
+                let weights =
+                    source.load(&src.device, |c| c == glimmer::source::Component::Vision)?;
+                return glimmer_vision::Vision::load(&weights, *config);
+            }
             let check = || {
                 base.ensure_unchanged()
                     .map_err(|e| crate::Error::Config(e.to_string()))

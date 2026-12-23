@@ -134,3 +134,25 @@ extern "C" void launch_mmq_gguf_q8_0(
 
     launch_mmq_case_q8_0((float *)tmp_fixup_ptr, args, (cudaStream_t)stream, cc, nsm, smpbo, warp_size_host);
 }
+
+// Check all dispatch widths and their aligned, edge and stream-K kernels.
+template <int width>
+static int require_mmq_q8_0_width() {
+    cudaFuncAttributes attr;
+    const void *functions[] = {
+        (const void *)mul_mat_q<GGML_TYPE_Q8_0, width, false>,
+        (const void *)mul_mat_q<GGML_TYPE_Q8_0, width, true>,
+        (const void *)mul_mat_q_stream_k_fixup<GGML_TYPE_Q8_0, width, false>,
+        (const void *)mul_mat_q_stream_k_fixup<GGML_TYPE_Q8_0, width, true>,
+    };
+    for (const void *fn : functions) {
+        cudaError_t status = cudaFuncGetAttributes(&attr, fn);
+        if (status != cudaSuccess) return status;
+    }
+    if constexpr (width < 128) return require_mmq_q8_0_width<width + 8>();
+    return cudaSuccess;
+}
+
+extern "C" int require_mmq_q8_0() {
+    return require_mmq_q8_0_width<8>();
+}

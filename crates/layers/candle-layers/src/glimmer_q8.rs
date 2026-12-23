@@ -66,10 +66,114 @@ fn bind(
     // explicitly. QMatMul::from_qtensor can expand a whole table when
     // CANDLE_DEQUANTIZE_ALL or CANDLE_DEQUANTIZE_ALL_F16 is set.
     let q = from_ggml_block_tensor(blocks, device)?;
+    #[cfg(feature = "cuda")]
+    let q = if device.is_cuda() {
+        q.require_native_q8_1()?
+    } else {
+        q
+    };
     Ok(Weight::Projection(Projection::Quantized(QuantizedLinear {
         inner: QuantizedWeight::Matmul(QMatMul::QTensor(q.into())),
         bias,
     })))
+}
+
+/// The provider binds bias separately, just as it does for the other
+/// native projections. Quantize the input with MMVQ/MMQ and retain F32
+/// through the vision bias addition before the one BF16 rounding.
+pub struct Packed {
+    weight: Weight,
+    dims: (usize, usize),
+    bytes: u64,
+    device: Device,
+    biased: bool,
+}
+
+impl Packed {
+    pub fn load(matrix: &Matrix, blocks: &Tensor, device: &Device) -> Result<Self> {
+        if matrix.variant() != Variant::CandleQ8 || !device.is_cuda() {
+            return Err(Error::Unsupported("Glimmer requires CUDA Q8_0".into()));
+        }
+        Ok(Self {
+            weight: bind(
+                matrix.name(),
+                matrix.dims(),
+                matrix.embedding(),
+                blocks,
+                None,
+                device,
+            )?,
+            dims: matrix.dims(),
+            bytes: matrix.packed_bytes(),
+            device: device.clone(),
+            biased: matrix.biased(),
+        })
+    }
+}
+
+impl candle_nn::linear::NativeLinearWeight for Packed {
+    fn forward(&self, x: &Tensor, bias: Option<&Tensor>) -> candle_core::Result<Tensor> {
+        let Weight::Projection(projection) = &self.weight else {
+            candle_core::bail!("Glimmer embedding does not implement a projection")
+        };
+        if x.dtype() != DType::BF16
+            || !x.device().same_device(&self.device)
+            || self.biased != bias.is_some()
+            || bias.is_some_and(|b| b.dtype() != DType::BF16 || b.dims() != [self.dims.0])
+        {
+            candle_core::bail!("invalid Glimmer Q8 operand")
+        }
+        let x = x.contiguous()?;
+        let y = projection
+            .forward(&if bias.is_some() {
+                x.to_dtype(DType::F32)?
+            } else {
+                x
+            })
+            .map_err(candle_core::Error::wrap)?;
+        if let Some(b) = bias {
+            y.broadcast_add(&b.to_dtype(DType::F32)?)?
+                .to_dtype(DType::BF16)
+        } else {
+            Ok(y)
+        }
+    }
+
+    fn supports_embedding_lookup(&self) -> bool {
+        matches!(self.weight, Weight::Embedding(_))
+    }
+
+    fn embedding_lookup(&self, ids: &Tensor, dtype: DType) -> candle_core::Result<Tensor> {
+        let Weight::Embedding(table) = &self.weight else {
+            candle_core::bail!("Glimmer Q8 projection cannot embed")
+        };
+        if dtype != DType::BF16 {
+            candle_core::bail!("Glimmer Q8 requires BF16 embeddings")
+        }
+        table
+            .forward(ids)
+            .map_err(candle_core::Error::wrap)?
+            .to_dtype(dtype)
+    }
+
+    fn dense_weight(&self) -> candle_core::Result<Tensor> {
+        candle_core::bail!("Glimmer Q8 requires packed execution")
+    }
+    fn checkpoint_bias_dtype(&self) -> Option<DType> {
+        self.biased.then_some(DType::BF16)
+    }
+    fn format_id(&self) -> &'static str {
+        "glimmer-q8-0"
+    }
+    fn resident_bytes(&self) -> u64 {
+        self.bytes
+    }
+    fn dims(&self) -> (usize, usize) {
+        self.dims
+    }
+    fn device(&self) -> &Device {
+        &self.device
+    }
 }
 
 #[cfg(test)]

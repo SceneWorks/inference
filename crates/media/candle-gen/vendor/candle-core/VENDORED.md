@@ -1,5 +1,13 @@
 # Vendored `candle-core` — CUDA-graph parameter cache (sc-24441)
 
+SW-7629 adds an opt-in Q8_1 requirement to CUDA Q8_0 tensors. The provider
+queries the linked MMVQ and MMQ kernel attributes in the selected context before
+import. The per-storage flag survives row slicing and refuses alternate
+activation math if dispatch fails or the shared DMMV preference changes.
+On these tensors MMQ computes Q8_1 codes by division and rounds the scale
+to binary16 before placing it in the existing D4 slot, matching MMVQ.
+Ordinary QTensor dispatch retains its previous policy.
+
 SW-7442 (`OPT-15`, 2026-12-06): `src/cuda_backend/device.rs` and `src/cuda_backend/mod.rs` add
 the scoped thread-local `CudaDevice::with_async_h2d_staging` / `CudaH2dStagingSink` seam used by
 `candle-layers::pinned_prefetch::PinnedBlockPrefetcher` and `CandleBlockStack` for E11 droppable
