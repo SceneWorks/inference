@@ -190,18 +190,18 @@
         },
         {
           "path": "PRECISION.json",
-          "sha256": "48216830bf4acd00c8a29ed439a87ae0db7e8246fda7cadcdd53750816ce2e32",
-          "size": 256058
+          "sha256": "19a34f2af28c18aa175dd2a1a80a6bfcf44b3d8ad4a2d76fa65ec05642ba86e8",
+          "size": 256064
         },
         {
           "path": "README.md",
-          "sha256": "af08ad7e52c4351f7aee20491bd6f8b1ebe90f5bfd491e0ab7c828e8447eae7e",
-          "size": 947
+          "sha256": "5c8a33f4dd162b53a19e263c0af9d1a6ec4d3332d5db6af80c6951d66d496f57",
+          "size": 1002
         },
         {
           "path": "SOURCE_REVISION.json",
-          "sha256": "8316dc044313c952c7fcbd24d8b27529ded89b155cd43baceb38b5a59abd4b74",
-          "size": 5995
+          "sha256": "48d7802a7c7d4345180a75800726eed21b5336af543334cf2ce807a75e6653e4",
+          "size": 6051
         },
         {
           "path": "USAGE_POLICY.md",
@@ -280,12 +280,12 @@
         },
         {
           "path": "model-00012-of-00012.safetensors",
-          "sha256": "47879fe62b020f63022863192e3fcf69c196ffc36522dbb91aec8a05d6e517c8",
-          "size": 2857186704
+          "sha256": "8e8bc0b97aa8fc9cb5fc1fd747fd704bb278315d511c59627db44f49ca4d60a3",
+          "size": 4589794992
         },
         {
           "path": "model.safetensors.index.json",
-          "sha256": "e152814092d163a861c46825ba9376a69d0f2f773f31b87fe04d34d94cf1503a",
+          "sha256": "43898a016687b06892b8546149fd1f34f6f43e41471c8d8e4512015369b30b32",
           "size": 132636
         },
         {
@@ -304,8 +304,8 @@
           "size": 79967
         }
       ],
-      "repository": "SceneWorks/muse-glimmer-1.5-30b-candle-q8-v2",
-      "revision": "154ff448ff8f8dad1f733bdbdbf729fcf455bb82"
+      "repository": "SceneWorks/muse-glimmer-1.5-30b-candle-q8-v3",
+      "revision": "2b9873751be221dfaad9c1dbe143ee2681aee62a"
     },
     {
       "build": "mlx_q8",
