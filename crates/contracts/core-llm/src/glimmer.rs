@@ -6,6 +6,7 @@
 
 mod chat;
 mod config;
+pub mod draft;
 #[cfg(test)]
 mod geometry_tests;
 pub mod int4;

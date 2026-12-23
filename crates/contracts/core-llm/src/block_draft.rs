@@ -323,6 +323,9 @@ pub enum BlockDraftFamily {
     /// mapped via `idx - 1`), and DFlash2 consumes raw unscaled `embed_tokens` with no
     /// `final_logit_softcapping`.
     Gemma4,
+    /// Muse Glimmer 1.5: zero-based decoder output rows, raw target token embeddings and
+    /// LM head as declared by its official DFlash2 draft contract.
+    Glimmer,
 }
 
 /// What a target offers a block draft: the geometry the draft must match.
@@ -867,6 +870,10 @@ impl BlockDraftConfig {
             out.push(BlockDraftRefusal::TargetFamily(
                 "this block draft was not trained for a Gemma 4 target".into(),
             ));
+        } else if target.family == BlockDraftFamily::Glimmer {
+            out.push(BlockDraftRefusal::TargetFamily(
+                "Glimmer requires its exact official block-draft pairing".into(),
+            ));
         }
         // The drafts for Qwen3.6-35B-A3B have the width, vocabulary, depth and mask token of one for
         // Qwen4, but they are not causal.
@@ -894,7 +901,9 @@ impl BlockDraftConfig {
         // The mask token of Qwen4's draft is the first id that its target's tokenizer does not
         // define. The target's embedding has a row for it.
         let defined = match target.family {
-            BlockDraftFamily::Qwen35 | BlockDraftFamily::Gemma4 => target.tokenizer_vocab,
+            BlockDraftFamily::Qwen35 | BlockDraftFamily::Gemma4 | BlockDraftFamily::Glimmer => {
+                target.tokenizer_vocab
+            }
             BlockDraftFamily::Qwen4 => target.vocab_size,
         };
         let mask_ok = usize::try_from(self.mask_token_id)
@@ -910,7 +919,9 @@ impl BlockDraftConfig {
         sorted.sort_unstable();
         sorted.dedup();
         let tapped = match target.family {
-            BlockDraftFamily::Qwen35 | BlockDraftFamily::Gemma4 => target.num_layers,
+            BlockDraftFamily::Qwen35 | BlockDraftFamily::Gemma4 | BlockDraftFamily::Glimmer => {
+                target.num_layers
+            }
             BlockDraftFamily::Qwen4 => target.num_layers.saturating_sub(1),
         };
         if self
