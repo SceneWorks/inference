@@ -101,7 +101,23 @@ pub(super) fn verify_glimmer_boundary_marker(
         std::fs::read(marker.join(RESUME_OPTIMIZER_FILENAME)).unwrap(),
         std::fs::read(committed.resume_dir.join(RESUME_OPTIMIZER_FILENAME)).unwrap()
     );
-    assert!(read_and_validate_resume(marker, job).is_err());
+    if job.grpo.is_some() {
+        let policy: core_llm::training::PolicyResumeState = serde_json::from_slice(
+            &std::fs::read(marker.join(core_llm::training::RESUME_POLICY_FILENAME)).unwrap(),
+        )
+        .unwrap();
+        let mut expected = original.policy_state;
+        expected.policy_version.push_str("-cancelled");
+        assert_eq!(policy, expected);
+        assert_eq!(state.policy_version, expected.policy_version);
+    }
+    assert!(matches!(
+        read_and_validate_resume(marker, job),
+        Err(TrainingContractError::NonResumableCheckpointStatus {
+            status: CheckpointStatus::Cancelled,
+            ..
+        })
+    ));
 }
 
 fn tiny_qwen4_dir() -> PathBuf {
