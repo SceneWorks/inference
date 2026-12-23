@@ -46,6 +46,10 @@ operators. All retained BF16 tensors keep their publisher precision, including c
 candidate-selector projections. The generic affine draft conversion and shadow-head path are
 not used. Native source identity includes the complete weight digest and exact target build;
 provider cache namespace must additionally identify the active target adapter.
+Candle uses its existing eager static ring for the official draft. Both append and block CUDA graph
+captures are explicitly refused because their retained per-shape graph pools are not yet included
+in the draft memory estimate. The provider can report the named refusal with its target graph
+telemetry. SW-7600 must qualify and price the pools before enabling draft graph capture.
 
 Device verification belongs in the dedicated model-inference workflow. The independent eager
 reference should bind the exact assistant revision, target revision/variant, inputs, frozen

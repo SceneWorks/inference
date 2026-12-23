@@ -1193,3 +1193,18 @@ fn glimmer_official_metadata_refuses_generic_conversion() {
         Err(BlockDraftRefusal::Precision(_))
     ));
 }
+
+#[test]
+fn glimmer_draft_graph_capture_refusal_keeps_eager_static_ring() {
+    // Both append and block call the same selection gate. A ring remains
+    // eligible for eager execution even when capture pools are unqualified.
+    assert!(!dflash_capture_allowed(true, true));
+    assert!(!dflash_capture_allowed(true, false));
+    assert_eq!(
+        dflash_graph_refusal(true),
+        Some("Glimmer official draft CUDA graph pools are not memory-qualified")
+    );
+    assert!(dflash_capture_allowed(false, true));
+    assert!(!dflash_capture_allowed(false, false));
+    assert_eq!(dflash_graph_refusal(false), None);
+}

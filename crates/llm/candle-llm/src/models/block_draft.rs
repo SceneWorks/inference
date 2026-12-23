@@ -94,32 +94,60 @@ pub enum DraftSource {
     Map(HashMap<String, Tensor>),
 }
 
+/// Both draft routes share the registered mmap reader. Glimmer supplies only
+/// the verified publisher file and handles its exact native layout explicitly.
+#[derive(Clone, Copy)]
+enum DraftInput<'a> {
+    Directory(&'a Path),
+    Glimmer(&'a core_llm::glimmer::draft::VerifiedDraft),
+}
+
 impl DraftSource {
     /// Map every `*.safetensors` shard in `dir`.
     pub fn open(dir: &Path) -> Result<Self> {
-        Self::open_on_device(dir, &Device::Cpu)
+        Self::open_on_device(DraftInput::Directory(dir), &Device::Cpu)
     }
 
-    fn open_on_device(dir: &Path, device: &Device) -> Result<Self> {
-        let mut shards: Vec<_> = std::fs::read_dir(dir)?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
-            .collect();
-        if shards.is_empty() {
-            return Err(Error::Msg(format!(
-                "no .safetensors files in {}",
-                dir.display()
-            )));
-        }
-        shards.sort();
+    fn open_on_device(input: DraftInput<'_>, device: &Device) -> Result<Self> {
+        let shards = match input {
+            DraftInput::Directory(dir) => {
+                let mut shards: Vec<_> = std::fs::read_dir(dir)?
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
+                    .collect();
+                if shards.is_empty() {
+                    return Err(Error::Msg(format!(
+                        "no .safetensors files in {}",
+                        dir.display()
+                    )));
+                }
+                shards.sort();
+                shards
+            }
+            DraftInput::Glimmer(verified) => {
+                verified
+                    .ensure_unchanged()
+                    .map_err(|err| Error::Msg(err.to_string()))?;
+                vec![verified.weights().to_owned()]
+            }
+        };
         // SAFETY: the shards are read-only checkpoint files the load does not modify while mapped.
+        // The Glimmer variant also retains its verified source seal through every native read.
         let mapped = unsafe { candle_core::safetensors::MmapedSafetensors::multi(&shards)? };
         #[cfg(feature = "model-inference-proof")]
         crate::model_input_proof::record_reader_paths(
-            "candle-llm::models::block_draft::BlockDraft::load",
+            match input {
+                DraftInput::Directory(_) => "candle-llm::models::block_draft::BlockDraft::load",
+                DraftInput::Glimmer(_) => {
+                    "candle-llm::models::block_draft::BlockDraft::load_glimmer"
+                }
+            },
             crate::model_input_proof::InputRole::ModelWeights,
             &shards,
         );
+        if matches!(input, DraftInput::Glimmer(_)) {
+            return Ok(Self::Disk(mapped));
+        }
         Ok(
             match candle_checkpoint::ProjectionSource::from_mapped(mapped, &shards, device)? {
                 Ok(source) => Self::Checkpoint(source),
@@ -1847,6 +1875,19 @@ pub struct DFlash2Draft {
     official: Option<core_llm::glimmer::draft::DraftIdentity>,
 }
 
+/// Captures retain independent pools for multiple append and block shapes.
+/// The official assistant's source-bound estimate currently accounts only
+/// for eager request workspace. Expose that refusal until SW-7600 qualifies
+/// and prices those additional pools.
+fn dflash_graph_refusal(official_glimmer: bool) -> Option<&'static str> {
+    official_glimmer.then_some("Glimmer official draft CUDA graph pools are not memory-qualified")
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn dflash_capture_allowed(official_glimmer: bool, has_ring: bool) -> bool {
+    has_ring && dflash_graph_refusal(official_glimmer).is_none()
+}
+
 impl DFlash2Draft {
     fn build(
         source: &DraftSource,
@@ -2004,7 +2045,7 @@ impl DFlash2Draft {
                 .map_err(|err| Error::Msg(err.to_string()))?;
         }
         #[cfg(feature = "cuda")]
-        if ctx.ring.is_some() {
+        if dflash_capture_allowed(self.official.is_some(), ctx.ring.is_some()) {
             return dflash_graphs::block_step(self, ctx, embeds);
         }
         self.block_eager(ctx, embeds)
@@ -2075,7 +2116,7 @@ impl BlockDraft {
         device: &Device,
         dtype: DType,
     ) -> std::result::Result<Self, BlockDraftRefusal> {
-        let source = DraftSource::open_on_device(dir, device)
+        let source = DraftSource::open_on_device(DraftInput::Directory(dir), device)
             .map_err(|e| BlockDraftRefusal::Tensors(format!("read the weights: {e}")))?;
         Self::from_source(&source, cfg, Some(precision), device, dtype)
     }
@@ -2128,17 +2169,13 @@ impl BlockDraft {
         }
         verified.ensure_unchanged().map_err(refused)?;
         core_llm::check_load_canceled().map_err(refused)?;
-        // SAFETY: the verified source is immutable and kept sealed through all
-        // mmap-backed reads; no other file in the directory is opened.
-        let mapped =
-            unsafe { candle_core::safetensors::MmapedSafetensors::new(verified.weights()) }
-                .map_err(|e| BlockDraftRefusal::Tensors(e.to_string()))?;
-        #[cfg(feature = "model-inference-proof")]
-        crate::model_input_proof::record_reader_paths(
-            "candle-llm::models::block_draft::BlockDraft::load_glimmer",
-            crate::model_input_proof::InputRole::ModelWeights,
-            &[verified.weights()],
-        );
+        let source = DraftSource::open_on_device(DraftInput::Glimmer(verified), device)
+            .map_err(tensor_error)?;
+        let DraftSource::Disk(mapped) = &source else {
+            return Err(BlockDraftRefusal::Tensors(
+                "Glimmer requires the original mapped source".into(),
+            ));
+        };
         let stored = mapped.tensors();
         let expected = plan.tensors();
         if stored.len() != expected.len()
@@ -2168,7 +2205,7 @@ impl BlockDraft {
                     let loader = crate::modelopt::glimmer::Loader::require(device)
                         .map_err(|e| BlockDraftRefusal::Precision(e.to_string()))?;
                     let packed = core_llm::modelopt::glimmer::Plan::from_draft(verified, |name| {
-                        let bytes = draft_raw_range(&mapped, name, 0..4)
+                        let bytes = draft_raw_range(mapped, name, 0..4)
                             .map_err(|e| core_llm::Error::Load(e.to_string()))?;
                         bytes
                             .try_into()
@@ -2179,7 +2216,6 @@ impl BlockDraft {
                 }
             }
         };
-        let source = DraftSource::Disk(mapped);
         let mut draft = DFlash2Draft::build(
             &source,
             plan.config().clone(),
@@ -2236,6 +2272,13 @@ impl BlockDraft {
             0
         };
         plan.load_bytes().checked_add(workspace)
+    }
+
+    /// Named refusal for the official draft's unqualified per-shape graph
+    /// capture pools. The shared eager static-ring path remains available.
+    /// Target graph controls remain independent.
+    pub fn glimmer_graph_capture_refusal(&self) -> Option<&'static str> {
+        dflash_graph_refusal(self.glimmer_identity().is_some())
     }
 
     pub fn glimmer_identity(&self) -> Option<&core_llm::glimmer::draft::DraftIdentity> {
@@ -2471,7 +2514,7 @@ impl BlockDraft {
         let layers = self.layers();
         #[cfg(feature = "cuda")]
         if let Self::DFlash2(d) = self {
-            if ctx.ring.is_some() {
+            if dflash_capture_allowed(d.official.is_some(), ctx.ring.is_some()) {
                 return dflash_graphs::append_step(d, &layers, ctx, taps);
             }
         }
