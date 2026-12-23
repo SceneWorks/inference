@@ -131,6 +131,15 @@ jobs:
           uv venv --no-config --python "%REVIEWED_PYTHON%" "%VENV%" || exit /b 1
           uv pip install --no-config --index https://download.pytorch.org/whl/cu130 --index-strategy unsafe-first-match --only-binary=:all: --require-hashes --python "%PYTHON%" -r .github/requirements/real-weights-sensenova-loop-reference-windows-x64-py312.txt || exit /b 1
           "%PYTHON%" -I scripts\ci\glimmer_reference.py --execute --backend candle-cuda --request-env MODEL_PROOF_REQUEST --expected-sha "%GITHUB_SHA%"
+      - name: Retain unaccepted supervisor diagnostics separately
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-diagnostic-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/glimmer-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}/unaccepted.json
+            ${{ runner.temp }}/glimmer-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}/unaccepted.json.sha256
+          if-no-files-found: warn
       - name: Publish the complete sealed reference
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

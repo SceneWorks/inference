@@ -81,14 +81,18 @@ def checkpoint(snapshot, model):
     index = None if tiny else json.loads((snapshot / "model.safetensors.index.json").read_bytes())["weight_map"]
     weights = {}
     for shard in sorted(name for name in model["sha256"] if name.endswith(".safetensors")):
-        with safe_open(snapshot / shard, framework="pt", device="cpu") as source:
+        # safetensors 0.8.0 pread keeps the file handle after header validation
+        # and reads one tensor into host memory. Release it before the next read.
+        print(f"opening {shard}, CUDA allocated={torch.cuda.memory_allocated()}", flush=True)
+        with safe_open(snapshot / shard, framework="pt", device="cpu", backend="pread") as source:
             for name in source.keys():
                 if name in weights or (index is not None and index.get(name) != shard):
                     raise ValueError(f"unexpected tensor {name} in {shard}")
                 tensor = source.get_tensor(name)
                 if tensor.dtype != torch.bfloat16:
                     raise ValueError(f"wrong precision for {name}")
-                weights[name] = tensor.to(DEVICE)
+                weights[name] = tensor.to(DEVICE, non_blocking=False)
+                del tensor
     if index is not None and (weights.keys() != index.keys() or len(weights) != 1436):
         raise ValueError("incomplete indexed BF16 model")
     return config, weights
