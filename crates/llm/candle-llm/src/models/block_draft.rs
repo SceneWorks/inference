@@ -30,6 +30,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use candle_core::quantized::QTensor;
 use candle_core::{DType, Device, Tensor, D};
@@ -93,32 +94,60 @@ pub enum DraftSource {
     Map(HashMap<String, Tensor>),
 }
 
+/// Both draft routes share the registered mmap reader. Glimmer supplies only
+/// the verified publisher file and handles its exact native layout explicitly.
+#[derive(Clone, Copy)]
+enum DraftInput<'a> {
+    Directory(&'a Path),
+    Glimmer(&'a core_llm::glimmer::draft::VerifiedDraft),
+}
+
 impl DraftSource {
     /// Map every `*.safetensors` shard in `dir`.
     pub fn open(dir: &Path) -> Result<Self> {
-        Self::open_on_device(dir, &Device::Cpu)
+        Self::open_on_device(DraftInput::Directory(dir), &Device::Cpu)
     }
 
-    fn open_on_device(dir: &Path, device: &Device) -> Result<Self> {
-        let mut shards: Vec<_> = std::fs::read_dir(dir)?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
-            .collect();
-        if shards.is_empty() {
-            return Err(Error::Msg(format!(
-                "no .safetensors files in {}",
-                dir.display()
-            )));
-        }
-        shards.sort();
+    fn open_on_device(input: DraftInput<'_>, device: &Device) -> Result<Self> {
+        let shards = match input {
+            DraftInput::Directory(dir) => {
+                let mut shards: Vec<_> = std::fs::read_dir(dir)?
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
+                    .collect();
+                if shards.is_empty() {
+                    return Err(Error::Msg(format!(
+                        "no .safetensors files in {}",
+                        dir.display()
+                    )));
+                }
+                shards.sort();
+                shards
+            }
+            DraftInput::Glimmer(verified) => {
+                verified
+                    .ensure_unchanged()
+                    .map_err(|err| Error::Msg(err.to_string()))?;
+                vec![verified.weights().to_owned()]
+            }
+        };
         // SAFETY: the shards are read-only checkpoint files the load does not modify while mapped.
+        // The Glimmer variant also retains its verified source seal through every native read.
         let mapped = unsafe { candle_core::safetensors::MmapedSafetensors::multi(&shards)? };
         #[cfg(feature = "model-inference-proof")]
         crate::model_input_proof::record_reader_paths(
-            "candle-llm::models::block_draft::BlockDraft::load",
+            match input {
+                DraftInput::Directory(_) => "candle-llm::models::block_draft::BlockDraft::load",
+                DraftInput::Glimmer(_) => {
+                    "candle-llm::models::block_draft::BlockDraft::load_glimmer"
+                }
+            },
             crate::model_input_proof::InputRole::ModelWeights,
             &shards,
         );
+        if matches!(input, DraftInput::Glimmer(_)) {
+            return Ok(Self::Disk(mapped));
+        }
         Ok(
             match candle_checkpoint::ProjectionSource::from_mapped(mapped, &shards, device)? {
                 Ok(source) => Self::Checkpoint(source),
@@ -178,6 +207,68 @@ impl DraftSource {
     }
 }
 
+/// Exact original publisher projection bindings for a source-sealed assistant.
+/// Only the packed weights use these readers; retained BF16 arrays still use
+/// the ordinary group-local dense loader.
+enum GlimmerPacked {
+    Int4(core_llm::glimmer::int4::Plan),
+    #[cfg(feature = "cuda")]
+    Nvfp4(
+        core_llm::modelopt::glimmer::Plan,
+        crate::modelopt::glimmer::Loader,
+    ),
+}
+
+fn draft_raw_range(
+    mapped: &candle_core::safetensors::MmapedSafetensors,
+    name: &str,
+    range: std::ops::Range<usize>,
+) -> candle_core::Result<Vec<u8>> {
+    core_llm::check_load_canceled().map_err(candle_core::Error::wrap)?;
+    let view = mapped.get(name)?;
+    let data = view.data().get(range).ok_or_else(|| {
+        candle_core::Error::Msg(format!("Glimmer draft operand range outside {name}"))
+    })?;
+    Ok(candle_core::safetensors::read_source_bytes(data, |bytes| {
+        bytes.to_vec()
+    }))
+}
+
+impl GlimmerPacked {
+    fn contains(&self, module: &str) -> bool {
+        match self {
+            Self::Int4(plan) => plan.matrix(module).is_some(),
+            #[cfg(feature = "cuda")]
+            Self::Nvfp4(plan, _) => plan.matrix(module).is_some(),
+        }
+    }
+
+    fn projection(&self, reader: &GroupReader<'_>, module: &str) -> Result<Projection> {
+        let DraftSource::Disk(mapped) = reader.source else {
+            return Err(Error::Msg(
+                "Glimmer draft requires the original sealed safetensors mapping".into(),
+            ));
+        };
+        let read = |name: &str, range| {
+            reader
+                .check_group(name)
+                .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+            draft_raw_range(mapped, name, range)
+        };
+        let op: Arc<dyn candle_nn::linear::NativeLinearWeight> = match self {
+            Self::Int4(plan) => Arc::new(candle_layers::glimmer_int4::Packed::load(
+                plan,
+                module,
+                reader.device,
+                read,
+            )?),
+            #[cfg(feature = "cuda")]
+            Self::Nvfp4(plan, loader) => Arc::new(loader.load(plan, module, read)?),
+        };
+        Projection::from_native(candle_nn::Linear::from_native(op, None))
+    }
+}
+
 /// One load group's view of the source ([`BlockDraftConfig::load_groups`]): a read outside the
 /// group's tensors is an error, so the draft converts exactly what the group was priced for. Each
 /// read is converted at once; its host source is dropped with the read.
@@ -186,6 +277,7 @@ pub(crate) struct GroupReader<'a> {
     pub(crate) tensors: &'a [String],
     pub(crate) device: &'a Device,
     pub(crate) dtype: DType,
+    glimmer: Option<&'a GlimmerPacked>,
 }
 
 impl<'a> GroupReader<'a> {
@@ -200,6 +292,7 @@ impl<'a> GroupReader<'a> {
             tensors: &group.tensors,
             device,
             dtype,
+            glimmer: None,
         }
     }
 
@@ -221,6 +314,18 @@ impl<'a> GroupReader<'a> {
     /// Coefficients such as a norm, codebook or convolution kernel in the requested compute dtype.
     pub(crate) fn dense(&self, name: &str) -> Result<Tensor> {
         self.check_group(name)?;
+        if self.glimmer.is_some() {
+            let DraftSource::Disk(mapped) = self.source else {
+                return Err(Error::Msg(
+                    "Glimmer requires its sealed draft mapping".into(),
+                ));
+            };
+            if format!("{:?}", mapped.get(name)?.dtype()) != "BF16" {
+                return Err(Error::Msg(format!(
+                    "packed Glimmer draft tensor {name} cannot be read as dense"
+                )));
+            }
+        }
         if let DraftSource::Checkpoint(s) = self.source {
             if s.reader().planned(name).is_some() {
                 return Ok(s.on_device(self.device)?.reader().read_dense(
@@ -240,6 +345,17 @@ impl<'a> GroupReader<'a> {
     /// The `[out, in]` matrix `name` as a projection: quantized on the host and placed on the
     /// device as GGML blocks under `quant`, else dense in the compute dtype.
     pub(crate) fn proj(&self, name: &str, quant: Option<QuantSpec>) -> Result<Projection> {
+        if let Some(glimmer) = self.glimmer {
+            let module = name.strip_suffix(".weight").unwrap_or(name);
+            if glimmer.contains(module) {
+                if quant.is_some() {
+                    return Err(Error::Msg(
+                        "cannot requantize a Glimmer draft projection".into(),
+                    ));
+                }
+                return glimmer.projection(self, module);
+            }
+        }
         if let DraftSource::Checkpoint(source) = self.source {
             if source.reader().planned(name).is_some() {
                 self.check_group(name)?;
@@ -682,6 +798,7 @@ pub struct BlockDraftIdentity {
     dtype_tag: &'static str,
     head_tag: u64,
     weight_digest: u64,
+    official: Option<core_llm::glimmer::draft::DraftIdentity>,
 }
 
 impl std::hash::Hash for BlockDraftIdentity {
@@ -705,6 +822,7 @@ impl std::hash::Hash for BlockDraftIdentity {
         self.dtype_tag.hash(state);
         self.head_tag.hash(state);
         self.weight_digest.hash(state);
+        self.official.hash(state);
     }
 }
 
@@ -732,6 +850,7 @@ impl BlockDraftIdentity {
             dtype_tag: "f32",
             head_tag: 0,
             weight_digest: tag,
+            official: None,
         }
     }
 }
@@ -851,6 +970,14 @@ fn compute_block_draft_identity(
         mix_tensor_sample(&mut digest, t);
     }
 
+    identity_from_body(body, digest, None)
+}
+
+fn identity_from_body(
+    body: &DraftBody,
+    digest: u64,
+    official: Option<core_llm::glimmer::draft::DraftIdentity>,
+) -> BlockDraftIdentity {
     let cfg = &body.cfg;
     BlockDraftIdentity {
         format_tag: match cfg.format {
@@ -878,6 +1005,7 @@ fn compute_block_draft_identity(
         dtype_tag: dtype_tag(body.dtype),
         head_tag: hash_head(&cfg.head),
         weight_digest: digest,
+        official,
     }
 }
 
@@ -1388,6 +1516,7 @@ impl DSpineDraft {
             tensors: &checks.tensors,
             device: &Device::Cpu,
             dtype: DType::F32,
+            glimmer: None,
         };
         let (markers, out) = checks.tensors.split_at(checks.tensors.len() - 1);
         for marker in markers {
@@ -1743,6 +1872,20 @@ pub struct DFlash2Draft {
     output_multiplier: f32,
     softcap: Option<f32>,
     identity: std::sync::OnceLock<BlockDraftIdentity>,
+    official: Option<core_llm::glimmer::draft::DraftIdentity>,
+}
+
+/// Captures retain independent pools for multiple append and block shapes.
+/// The official assistant's source-bound estimate currently accounts only
+/// for eager request workspace. Expose that refusal until SW-7600 qualifies
+/// and prices those additional pools.
+fn dflash_graph_refusal(official_glimmer: bool) -> Option<&'static str> {
+    official_glimmer.then_some("Glimmer official draft CUDA graph pools are not memory-qualified")
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn dflash_capture_allowed(official_glimmer: bool, has_ring: bool) -> bool {
+    has_ring && dflash_graph_refusal(official_glimmer).is_none()
 }
 
 impl DFlash2Draft {
@@ -1753,6 +1896,7 @@ impl DFlash2Draft {
         groups: &[BlockDraftLoadGroup],
         device: &Device,
         dtype: DType,
+        glimmer: Option<&GlimmerPacked>,
     ) -> Result<Self> {
         let BlockDraftHead::DFlash2 {
             conv_kernel_size,
@@ -1767,7 +1911,10 @@ impl DFlash2Draft {
             return Err(Error::Msg("not a DFlash2 config".into()));
         };
         let quant = quant_spec(precision);
-        let reader = |g| GroupReader::of(source, g, device, dtype);
+        let reader = |g| GroupReader {
+            glimmer,
+            ..GroupReader::of(source, g, device, dtype)
+        };
         let (head, layer_groups) = groups
             .split_last()
             .ok_or_else(|| Error::Msg("a DFlash2 load has a head group".into()))?;
@@ -1810,6 +1957,7 @@ impl DFlash2Draft {
             output_multiplier,
             softcap: final_logit_softcapping,
             identity: std::sync::OnceLock::new(),
+            official: None,
         })
     }
 
@@ -1892,8 +2040,12 @@ impl DFlash2Draft {
     /// final-normalized draft rows (block rows `1..`) `[T - 1, hidden]`. Captures fixed-`T`
     /// steps in a CUDA graph when `ctx` carries a `StaticRing` on CUDA and CUDA graphs are on.
     fn block(&self, ctx: &BlockDraftContext, embeds: &Tensor) -> Result<Tensor> {
+        if self.official.is_some() {
+            core_llm::glimmer::draft::check_block_input(&self.body.cfg, ctx.next, embeds.dims())
+                .map_err(|err| Error::Msg(err.to_string()))?;
+        }
         #[cfg(feature = "cuda")]
-        if ctx.ring.is_some() {
+        if dflash_capture_allowed(self.official.is_some(), ctx.ring.is_some()) {
             return dflash_graphs::block_step(self, ctx, embeds);
         }
         self.block_eager(ctx, embeds)
@@ -1964,7 +2116,7 @@ impl BlockDraft {
         device: &Device,
         dtype: DType,
     ) -> std::result::Result<Self, BlockDraftRefusal> {
-        let source = DraftSource::open_on_device(dir, device)
+        let source = DraftSource::open_on_device(DraftInput::Directory(dir), device)
             .map_err(|e| BlockDraftRefusal::Tensors(format!("read the weights: {e}")))?;
         Self::from_source(&source, cfg, Some(precision), device, dtype)
     }
@@ -1978,6 +2130,11 @@ impl BlockDraft {
         device: &Device,
         dtype: DType,
     ) -> std::result::Result<Self, BlockDraftRefusal> {
+        if cfg.verifier_family == Some(core_llm::BlockDraftFamily::Glimmer) {
+            return Err(BlockDraftRefusal::Precision(
+                "Glimmer requires the sealed original draft loader".into(),
+            ));
+        }
         let stored = source.names();
         cfg.check_tensors(|name| source.shape(name), stored.iter().map(String::as_str))?;
         let groups = cfg.load_groups();
@@ -1986,10 +2143,148 @@ impl BlockDraft {
                 DSpineDraft::load(source, cfg, precision, &groups, device, dtype).map(Self::DSpine)
             }
             BlockDraftFormat::DFlash2 => {
-                DFlash2Draft::build(source, cfg, precision, &groups, device, dtype)
+                DFlash2Draft::build(source, cfg, precision, &groups, device, dtype, None)
                     .map(Self::DFlash2)
                     .map_err(|e| BlockDraftRefusal::Tensors(e.to_string()))
             }
+        }
+    }
+
+    /// Original BF16 or official packed W4A16 assistant. The exact sealed
+    /// target/draft pairing must already have passed core metadata admission.
+    /// This constructs the resident native draft only; provider and learned
+    /// support are qualified independently.
+    pub fn load_glimmer(
+        verified: &core_llm::glimmer::draft::VerifiedDraft,
+        device: &Device,
+    ) -> std::result::Result<Self, BlockDraftRefusal> {
+        use core_llm::glimmer::draft::DraftTier;
+        let refused = |e: core_llm::Error| BlockDraftRefusal::Tensors(e.to_string());
+        let tensor_error = |e: Error| BlockDraftRefusal::Tensors(e.to_string());
+        let plan = verified.plan();
+        if plan.backend() != core_llm::DecodeBackend::CandleCuda || !device.is_cuda() {
+            return Err(BlockDraftRefusal::Precision(
+                "Glimmer Candle draft requires CUDA".into(),
+            ));
+        }
+        verified.ensure_unchanged().map_err(refused)?;
+        core_llm::check_load_canceled().map_err(refused)?;
+        let source = DraftSource::open_on_device(DraftInput::Glimmer(verified), device)
+            .map_err(tensor_error)?;
+        let DraftSource::Disk(mapped) = &source else {
+            return Err(BlockDraftRefusal::Tensors(
+                "Glimmer requires the original mapped source".into(),
+            ));
+        };
+        let stored = mapped.tensors();
+        let expected = plan.tensors();
+        if stored.len() != expected.len()
+            || stored.iter().any(|(name, view)| {
+                expected.get(name).is_none_or(|(dtype, shape)| {
+                    *dtype != format!("{:?}", view.dtype()) || shape.as_slice() != view.shape()
+                })
+            })
+        {
+            return Err(BlockDraftRefusal::Tensors(
+                "Glimmer CUDA draft reader changed the exact original layout".into(),
+            ));
+        }
+        drop(stored);
+        let packed = match plan.tier() {
+            DraftTier::Bf16 => None,
+            DraftTier::Int4 => Some(GlimmerPacked::Int4(
+                core_llm::glimmer::int4::Plan::from_draft(verified).map_err(refused)?,
+            )),
+            DraftTier::Nvfp4 => {
+                #[cfg(not(feature = "cuda"))]
+                return Err(BlockDraftRefusal::Precision(
+                    "Glimmer NVFP4 requires native CUDA Blackwell".into(),
+                ));
+                #[cfg(feature = "cuda")]
+                {
+                    let loader = crate::modelopt::glimmer::Loader::require(device)
+                        .map_err(|e| BlockDraftRefusal::Precision(e.to_string()))?;
+                    let packed = core_llm::modelopt::glimmer::Plan::from_draft(verified, |name| {
+                        let bytes = draft_raw_range(mapped, name, 0..4)
+                            .map_err(|e| core_llm::Error::Load(e.to_string()))?;
+                        bytes
+                            .try_into()
+                            .map_err(|_| core_llm::Error::Load(format!("wrong scalar size {name}")))
+                    })
+                    .map_err(refused)?;
+                    Some(GlimmerPacked::Nvfp4(packed, loader))
+                }
+            }
+        };
+        let mut draft = DFlash2Draft::build(
+            &source,
+            plan.config().clone(),
+            None,
+            &plan.load_groups(),
+            device,
+            DType::BF16,
+            packed.as_ref(),
+        )
+        .map_err(tensor_error)?;
+        let mut quantized = usize::from(draft.body.fc.is_quantized());
+        for layer in &draft.layers {
+            quantized += [
+                &layer.body.q_proj,
+                &layer.body.k_proj,
+                &layer.body.v_proj,
+                &layer.body.o_proj,
+                &layer.body.gate_proj,
+                &layer.body.up_proj,
+                &layer.body.down_proj,
+            ]
+            .iter()
+            .filter(|p| p.is_quantized())
+            .count();
+            if layer.attention_conv.kernel_projection.is_quantized()
+                || layer.mlp_conv.kernel_projection.is_quantized()
+            {
+                return Err(BlockDraftRefusal::Tensors(
+                    "Glimmer draft convolution projection must remain BF16".into(),
+                ));
+            }
+        }
+        if quantized != plan.packed_matrices().len() || draft.selector.is_quantized() {
+            return Err(BlockDraftRefusal::Tensors(
+                "incomplete Glimmer draft native projections or converted selector".into(),
+            ));
+        }
+        draft.official = Some(verified.identity().clone());
+        verified.ensure_unchanged().map_err(refused)?;
+        core_llm::check_load_canceled().map_err(refused)?;
+        Ok(Self::DFlash2(draft))
+    }
+
+    /// Original source load accounting plus any shared CUDA native workspace.
+    /// All official NVFP4 draft dimensions already align to scale atoms.
+    pub fn glimmer_load_bytes(plan: &core_llm::glimmer::draft::DraftPlan) -> Option<u64> {
+        use core_llm::glimmer::draft::DraftTier;
+        if plan.backend() != core_llm::DecodeBackend::CandleCuda {
+            return None;
+        }
+        let workspace = if plan.tier() == DraftTier::Nvfp4 {
+            crate::modelopt::glimmer::WORKSPACE_BYTES as u64
+        } else {
+            0
+        };
+        plan.load_bytes().checked_add(workspace)
+    }
+
+    /// Named refusal for the official draft's unqualified per-shape graph
+    /// capture pools. The shared eager static-ring path remains available.
+    /// Target graph controls remain independent.
+    pub fn glimmer_graph_capture_refusal(&self) -> Option<&'static str> {
+        dflash_graph_refusal(self.glimmer_identity().is_some())
+    }
+
+    pub fn glimmer_identity(&self) -> Option<&core_llm::glimmer::draft::DraftIdentity> {
+        match self {
+            Self::DFlash2(draft) => draft.official.as_ref(),
+            Self::DSpine(_) => None,
         }
     }
 
@@ -2012,7 +2307,7 @@ impl BlockDraft {
         &self.body().cfg
     }
 
-    /// The load precision (`None`: dense).
+    /// Generic conversion precision. Exact Glimmer storage is identified by `glimmer_identity`.
     pub fn precision(&self) -> Option<BlockDraftPrecision> {
         self.body().precision
     }
@@ -2029,6 +2324,9 @@ impl BlockDraft {
                 )
             }),
             Self::DFlash2(d) => d.identity.get_or_init(|| {
+                if let Some(identity) = &d.official {
+                    return identity_from_body(&d.body, 0, Some(identity.clone()));
+                }
                 let layers: Vec<&DraftLayer> = d.layers.iter().map(|l| &l.body).collect();
                 compute_block_draft_identity(&d.body, &layers, &[&d.predecessor, &d.successor])
             }),
@@ -2209,10 +2507,14 @@ impl BlockDraft {
     /// Append target rows `taps` `[1, n, tap_width]` — positions `ctx.next..` — to the context,
     /// then drop rows no later block can see.
     pub fn append_context(&self, ctx: &mut BlockDraftContext, taps: &Tensor) -> Result<()> {
+        if self.glimmer_identity().is_some() {
+            core_llm::glimmer::draft::check_context_input(self.config(), ctx.next, taps.dims())
+                .map_err(|err| Error::Msg(err.to_string()))?;
+        }
         let layers = self.layers();
         #[cfg(feature = "cuda")]
         if let Self::DFlash2(d) = self {
-            if ctx.ring.is_some() {
+            if dflash_capture_allowed(d.official.is_some(), ctx.ring.is_some()) {
                 return dflash_graphs::append_step(d, &layers, ctx, taps);
             }
         }

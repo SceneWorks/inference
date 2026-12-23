@@ -475,3 +475,44 @@ fn fused_convolve2_metal_and_greedy_chain_match_reference() {
     assert_eq!(gpu_chain.as_slice::<i32>(), &[30, 21]);
     assert_eq!(cpu_chain.as_slice::<i32>(), &[30, 21]);
 }
+
+#[test]
+fn glimmer_official_metadata_refuses_generic_conversion() {
+    use core_llm::adapter::glimmer::Variant;
+    use core_llm::glimmer::draft::{DraftIdentity, DraftPlan, DraftTier};
+    use core_llm::DecodeBackend;
+    let raw = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../contracts/core-llm/src/glimmer/draft/bf16.json"
+    )))
+    .unwrap();
+    let plan = DraftPlan::new(Variant::Bf16, DecodeBackend::Mlx, DraftTier::Bf16, &raw).unwrap();
+    assert!(crate::models::BlockDraft::glimmer_load_bytes(&plan).unwrap() > plan.payload_bytes());
+    let mut w = Weights::from_map(HashMap::new());
+    assert!(matches!(
+        DFlash2Draft::from_weights(&mut w, plan.config().clone(), Some(BlockDraftPrecision::Q8)),
+        Err(BlockDraftRefusal::Precision(_))
+    ));
+    let official = DraftIdentity {
+        tier: DraftTier::Bf16,
+        target: Variant::Bf16,
+        backend: DecodeBackend::Mlx,
+        target_repository: "bound".into(),
+        target_revision: "revision-a".into(),
+        target_config_sha256: "config".into(),
+        weight_sha256: [1; 32],
+    };
+    let original = identity_from_config(plan.config(), None, 0, Some(official.clone()));
+    let mut changed = official.clone();
+    changed.target_revision = "revision-b".into();
+    assert_ne!(
+        original,
+        identity_from_config(plan.config(), None, 0, Some(changed))
+    );
+    let mut changed = official;
+    changed.weight_sha256 = [2; 32];
+    assert_ne!(
+        original,
+        identity_from_config(plan.config(), None, 0, Some(changed))
+    );
+}

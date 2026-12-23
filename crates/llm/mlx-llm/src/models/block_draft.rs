@@ -55,12 +55,43 @@ pub(crate) struct GroupReader<'a> {
 }
 
 impl GroupReader<'_> {
-    pub(crate) fn require(&self, name: &str) -> Result<&Array> {
+    pub(crate) fn projection(&self, name: &str, quant: Option<QuantSpec>) -> Result<Projection> {
+        let module = name.strip_suffix(".weight").unwrap_or(name);
+        if let Some(matrix) = mlx_layers::MlxWeightSource::glimmer_int4_matrix(self.w, module) {
+            if quant.is_some() {
+                return Err(Error::Msg(
+                    "cannot requantize a Glimmer draft projection".into(),
+                ));
+            }
+            let format = matrix.format();
+            for suffix in [Some(format.codes()), Some("weight_scale"), format.shift()]
+                .into_iter()
+                .flatten()
+            {
+                self.check_group(&format!("{module}.{suffix}"))?;
+            }
+            let p = Projection::from_named(self.w, name, None, Some(Dtype::Bfloat16))?;
+            if !matches!(p, Projection::Native(_)) {
+                return Err(Error::Msg(format!(
+                    "Glimmer draft native projection {name} was not bound"
+                )));
+            }
+            return Ok(p);
+        }
+        Projection::load(bf16(self.require(name)?)?, quant)
+    }
+
+    fn check_group(&self, name: &str) -> Result<()> {
         if !self.tensors.iter().any(|t| t == name) {
             return Err(Error::Msg(format!(
                 "`{name}` is read outside its priced load group"
             )));
         }
+        Ok(())
+    }
+
+    pub(crate) fn require(&self, name: &str) -> Result<&Array> {
+        self.check_group(name)?;
         self.w.require(name)
     }
 }
@@ -84,7 +115,7 @@ pub(crate) struct DraftLayer {
 impl DraftLayer {
     /// Layer `i` from its group (`quant`: the projections' load precision, `None`: dense BF16).
     pub(crate) fn load(r: &GroupReader<'_>, i: usize, quant: Option<QuantSpec>) -> Result<Self> {
-        let proj = |s: &str| Projection::load(bf16(r.require(&format!("layers.{i}.{s}"))?)?, quant);
+        let proj = |s: &str| r.projection(&format!("layers.{i}.{s}"), quant);
         let vec = |s: &str| bf16(r.require(&format!("layers.{i}.{s}"))?);
         Ok(Self {
             q_proj: proj("self_attn.q_proj.weight")?,
@@ -255,6 +286,7 @@ pub struct BlockDraftIdentity {
     dtype_tag: &'static str,
     head_tag: u64,
     weight_digest: u64,
+    official: Option<core_llm::glimmer::draft::DraftIdentity>,
 }
 
 impl std::hash::Hash for BlockDraftIdentity {
@@ -278,6 +310,7 @@ impl std::hash::Hash for BlockDraftIdentity {
         self.dtype_tag.hash(state);
         self.head_tag.hash(state);
         self.weight_digest.hash(state);
+        self.official.hash(state);
     }
 }
 
@@ -305,6 +338,7 @@ impl BlockDraftIdentity {
             dtype_tag: "bf16",
             head_tag: 0,
             weight_digest: tag,
+            official: None,
         }
     }
 }
@@ -414,6 +448,15 @@ pub(crate) fn compute_block_draft_identity(
         }
     }
 
+    identity_from_config(cfg, precision, digest, None)
+}
+
+pub(crate) fn identity_from_config(
+    cfg: &BlockDraftConfig,
+    precision: Option<BlockDraftPrecision>,
+    digest: u64,
+    official: Option<core_llm::glimmer::draft::DraftIdentity>,
+) -> BlockDraftIdentity {
     BlockDraftIdentity {
         format_tag: match cfg.format {
             BlockDraftFormat::DSpine => 1,
@@ -440,6 +483,7 @@ pub(crate) fn compute_block_draft_identity(
         dtype_tag: "bf16",
         head_tag: hash_head(&cfg.head),
         weight_digest: digest,
+        official,
     }
 }
 
@@ -622,6 +666,17 @@ impl ContextWriter<'_> {
     }
 }
 
+fn proposal_rows(shape: &[i32], n: usize) -> Result<(i32, i32)> {
+    let t = *shape
+        .get(1)
+        .ok_or_else(|| Error::Msg("block draft: missing sequence axis in embeddings".into()))?;
+    let n = i32::try_from(n)
+        .ok()
+        .filter(|&n| n >= 1 && n < t)
+        .ok_or_else(|| Error::Msg(format!("block draft: {n} rows scored of a {t}-row block")))?;
+    Ok((t, n))
+}
+
 /// A loaded block draft in the format its checkpoint's `architectures` names (E2, AC2).
 #[derive(Debug)]
 pub enum BlockDraft {
@@ -645,6 +700,30 @@ impl BlockDraft {
         }
     }
 
+    /// Build the exact sealed BF16 or original INT4 W4A16 assistant.
+    /// The normal target provider admits/qualifies this route separately.
+    pub fn load_glimmer(
+        draft: &core_llm::glimmer::draft::VerifiedDraft,
+    ) -> std::result::Result<Self, BlockDraftRefusal> {
+        DFlash2Draft::load_glimmer(draft).map(Self::DFlash2)
+    }
+
+    pub fn glimmer_identity(&self) -> Option<&core_llm::glimmer::draft::DraftIdentity> {
+        match self {
+            Self::DFlash2(draft) => draft.official.as_ref(),
+            Self::DSpine(_) => None,
+        }
+    }
+
+    /// Original source load accounting plus the shared Metal pacing allowance.
+    pub fn glimmer_load_bytes(plan: &core_llm::glimmer::draft::DraftPlan) -> Option<u64> {
+        if plan.backend() != core_llm::DecodeBackend::Mlx {
+            return None;
+        }
+        plan.load_bytes()
+            .checked_add(crate::primitives::weights::MATERIALIZE_PACE_SLACK_BYTES)
+    }
+
     /// The parsed config.
     pub fn config(&self) -> &BlockDraftConfig {
         match self {
@@ -653,7 +732,7 @@ impl BlockDraft {
         }
     }
 
-    /// The load precision (`None`: dense BF16).
+    /// Generic conversion precision. Exact Glimmer storage is identified by `glimmer_identity`.
     pub fn precision(&self) -> Option<BlockDraftPrecision> {
         match self {
             Self::DSpine(d) => d.precision(),
@@ -775,13 +854,7 @@ impl BlockDraft {
         head: &dyn Fn(&Array) -> Result<Array>,
         head_rows: &dyn Fn(&Array) -> Result<Array>,
     ) -> Result<(Array, Array)> {
-        let t = embeds.shape()[1];
-        let n = i32::try_from(n)
-            .ok()
-            .filter(|&n| n >= 1 && n < t)
-            .ok_or_else(|| {
-                Error::Msg(format!("block draft: {n} rows scored of a {t}-row block"))
-            })?;
+        let (t, n) = proposal_rows(embeds.shape(), n)?;
         match self {
             // Causal: the proposer runs only the rows it scores.
             Self::DSpine(_) if n != t - 1 => Err(Error::Msg(format!(
@@ -1009,4 +1082,21 @@ pub(crate) fn build_draft_shadow_lm_head(
         p
     };
     Ok(Some(proj))
+}
+
+#[cfg(test)]
+mod proposal_geometry_tests {
+    use super::proposal_rows;
+
+    #[test]
+    fn malformed_block_embeddings_refuse_before_proposal() {
+        for shape in [&[][..], &[16][..]] {
+            assert!(proposal_rows(shape, 1).is_err());
+        }
+        assert_eq!(proposal_rows(&[1, 16, 6656], 1).unwrap(), (16, 1));
+        assert_eq!(proposal_rows(&[1, 16, 6656], 15).unwrap(), (16, 15));
+        assert!(proposal_rows(&[1, 16, 6656], 0).is_err());
+        assert!(proposal_rows(&[1, 16, 6656], 16).is_err());
+        assert!(proposal_rows(&[1, 16, 6656], usize::MAX).is_err());
+    }
 }

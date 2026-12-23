@@ -22,6 +22,7 @@ pub struct Matrix {
     format: Format,
     embedding: bool,
     biased: bool,
+    allow_zero_block_scales: bool,
 }
 
 impl Matrix {
@@ -36,6 +37,11 @@ impl Matrix {
     }
     pub fn biased(self) -> bool {
         self.biased
+    }
+    /// The draft's pinned W4A16 format allows a zero block scale for zero-valued
+    /// weights. Keep the target's stricter text-scale validation unchanged.
+    pub fn allow_zero_block_scales(self) -> bool {
+        self.allow_zero_block_scales
     }
     pub fn format_id(self) -> &'static str {
         match self.format {
@@ -72,6 +78,44 @@ impl Plan {
         Self::from_headers(config, entries, read_scalar)
     }
 
+    /// The assistant has independent W4A16 scalar globals and no static
+    /// activation scales, embedding, vision or fused target projection groups.
+    pub fn from_draft(
+        draft: &crate::glimmer::draft::VerifiedDraft,
+        read_scalar: impl FnMut(&str) -> Result<[u8; 4]>,
+    ) -> Result<Self> {
+        draft.ensure_unchanged()?;
+        let plan = Self::from_draft_plan(draft.plan(), read_scalar)?;
+        draft.ensure_unchanged()?;
+        Ok(plan)
+    }
+
+    fn from_draft_plan(
+        plan: &crate::glimmer::draft::DraftPlan,
+        mut read_scalar: impl FnMut(&str) -> Result<[u8; 4]>,
+    ) -> Result<Self> {
+        if plan.tier() != crate::glimmer::draft::DraftTier::Nvfp4 {
+            return Err(Error::Unsupported("official NVFP4 draft required".into()));
+        }
+        let mut matrices = BTreeMap::new();
+        for (name, (rows, cols)) in plan.packed_matrices() {
+            let scalar_name = format!("{name}{}", super::WEIGHT_SCALE_2);
+            let global = checked_scale(&scalar_name, read_scalar(&scalar_name)?)?;
+            matrices.insert(
+                name,
+                Matrix {
+                    rows,
+                    cols,
+                    format: Format::W4A16 { global },
+                    embedding: false,
+                    biased: false,
+                    allow_zero_block_scales: true,
+                },
+            );
+        }
+        Ok(Self(matrices))
+    }
+
     fn from_headers<'a>(
         config: &Value,
         entries: impl IntoIterator<Item = (&'a str, &'a str, &'a [usize])>,
@@ -87,13 +131,7 @@ impl Plan {
         cfg.validate_tensors(entries)?;
         let headers = cfg.tensors();
         let mut matrices = BTreeMap::new();
-        let mut scalar = |name: &str| -> Result<f32> {
-            let value = f32::from_le_bytes(read_scalar(name)?);
-            if !(value > 0. && value.is_finite() && value.recip().is_normal()) {
-                return Err(Error::Load(format!("invalid Glimmer scale {name}")));
-            }
-            Ok(value)
-        };
+        let mut scalar = |name: &str| -> Result<f32> { checked_scale(name, read_scalar(name)?) };
         for (name, spec) in config["quantization_config"]["quantized_layers"]
             .as_object()
             .expect("validated layer map")
@@ -143,6 +181,7 @@ impl Plan {
                     format,
                     embedding: name == "model.language_model.embed_tokens",
                     biased: headers.contains_key(&format!("{name}.bias")),
+                    allow_zero_block_scales: headers.contains_key(&format!("{name}.bias")),
                 },
             );
         }
@@ -175,6 +214,14 @@ impl Plan {
     }
 }
 
+fn checked_scale(name: &str, raw: [u8; 4]) -> Result<f32> {
+    let value = f32::from_le_bytes(raw);
+    if !(value > 0. && value.is_finite() && value.recip().is_normal()) {
+        return Err(Error::Load(format!("invalid Glimmer scale {name}")));
+    }
+    Ok(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,6 +233,51 @@ mod tests {
         ))
         .unwrap();
         fixture["publisher"]["nvfp4"]["config"].take()
+    }
+
+    #[test]
+    fn assistant_plan_reads_36_independent_weight_only_globals() {
+        use crate::glimmer::draft::{DraftPlan, DraftTier};
+        let config = serde_json::from_str(include_str!("../glimmer/draft/nvfp4.json")).unwrap();
+        let draft = DraftPlan::new(
+            Variant::Nvfp4,
+            crate::DecodeBackend::CandleCuda,
+            DraftTier::Nvfp4,
+            &config,
+        )
+        .unwrap();
+        let mut read_names = std::collections::BTreeSet::new();
+        let plan = Plan::from_draft_plan(&draft, |name| {
+            assert!(name.ends_with(".weight_scale_2"));
+            assert!(read_names.insert(name.to_owned()));
+            Ok((read_names.len() as f32 / 16.).to_le_bytes())
+        })
+        .unwrap();
+        assert_eq!(read_names.len(), 36);
+        assert_eq!(plan.matrices().count(), 36);
+        for (name, matrix) in plan.matrices() {
+            assert!(matches!(matrix.format(), Format::W4A16 { global } if global > 0.));
+            assert!(!matrix.embedding() && !matrix.biased());
+            assert!(matrix.allow_zero_block_scales());
+            assert_eq!(
+                draft.tensors()[&format!("{name}.weight")].1,
+                [matrix.dims().0, matrix.dims().1 / 2]
+            );
+            assert!(matrix.dims().0.is_multiple_of(128));
+            assert!((matrix.dims().1 / 16).is_multiple_of(4));
+        }
+        for value in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
+            assert!(Plan::from_draft_plan(&draft, |_| Ok(value.to_le_bytes())).is_err());
+        }
+        let config = serde_json::from_str(include_str!("../glimmer/draft/bf16.json")).unwrap();
+        let dense = DraftPlan::new(
+            Variant::Bf16,
+            crate::DecodeBackend::CandleCuda,
+            DraftTier::Bf16,
+            &config,
+        )
+        .unwrap();
+        assert!(Plan::from_draft_plan(&dense, |_| panic!("no scalar reads")).is_err());
     }
 
     #[test]

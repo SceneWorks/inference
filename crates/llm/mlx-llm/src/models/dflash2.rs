@@ -38,8 +38,8 @@ use core_llm::{BlockDraftConfig, BlockDraftHead, BlockDraftPrecision, BlockDraft
 
 use crate::error::{Error, Result};
 use crate::models::block_draft::{
-    bf16, compute_block_draft_identity, f32, rows_from, BlockDraftContext, BlockDraftIdentity,
-    ContextWriter, DraftLayer, GroupReader,
+    bf16, compute_block_draft_identity, f32, identity_from_config, rows_from, BlockDraftContext,
+    BlockDraftIdentity, ContextWriter, DraftLayer, GroupReader,
 };
 use crate::primitives::attention::AttnMask;
 use crate::primitives::nn::rms_norm;
@@ -92,6 +92,7 @@ pub struct DFlash2Draft {
     output_multiplier: f32,
     softcap: Option<f32>,
     identity: OnceLock<BlockDraftIdentity>,
+    pub(crate) official: Option<core_llm::glimmer::draft::DraftIdentity>,
 }
 
 /// Rows `0..n` of `[1, T, ..]` along axis 1.
@@ -353,6 +354,11 @@ impl DFlash2Draft {
         precision: Option<BlockDraftPrecision>,
     ) -> std::result::Result<Self, BlockDraftRefusal> {
         let tensors = |e: Error| BlockDraftRefusal::Tensors(e.to_string());
+        if cfg.verifier_family == Some(core_llm::BlockDraftFamily::Glimmer) {
+            return Err(BlockDraftRefusal::Precision(
+                "Glimmer requires the sealed original draft loader".into(),
+            ));
+        }
         let stored: Vec<String> = w.keys().map(str::to_string).collect();
         cfg.check_tensors(
             |name| {
@@ -365,6 +371,77 @@ impl DFlash2Draft {
         let draft = Self::build(w, cfg, precision, &groups).map_err(tensors)?;
         w.materialize_groups(&draft.param_groups())
             .map_err(tensors)?;
+        Ok(draft)
+    }
+
+    pub(crate) fn load_glimmer(
+        verified: &core_llm::glimmer::draft::VerifiedDraft,
+    ) -> std::result::Result<Self, BlockDraftRefusal> {
+        use core_llm::glimmer::draft::DraftTier;
+        let refused = |e: core_llm::Error| BlockDraftRefusal::Tensors(e.to_string());
+        let tensors = |e: Error| BlockDraftRefusal::Tensors(e.to_string());
+        let plan = verified.plan();
+        if plan.backend() != core_llm::DecodeBackend::Mlx || plan.tier() == DraftTier::Nvfp4 {
+            return Err(BlockDraftRefusal::Precision(
+                "Glimmer MLX draft requires BF16 or official INT4 W4A16".into(),
+            ));
+        }
+        verified.ensure_unchanged().map_err(refused)?;
+        core_llm::check_load_canceled().map_err(refused)?;
+        // Use the shared lazy safetensors reader, bypassing generic checkpoint
+        // reinterpretation: the source-sealed publisher header is authoritative.
+        let paths = [verified.weights().to_owned()];
+        crate::load_progress::register_files(&paths);
+        let raw = crate::load_progress::load(verified.weights())
+            .map_err(|e| BlockDraftRefusal::Tensors(e.to_string()))?;
+        #[cfg(feature = "model-inference-proof")]
+        crate::model_input_proof::record_reader_paths(
+            "mlx-llm::models::dflash2::DFlash2Draft::load_glimmer",
+            crate::model_input_proof::InputRole::ModelWeights,
+            &paths,
+        );
+        let expected = plan.tensors();
+        if raw.len() != expected.len()
+            || expected.iter().any(|(name, (dtype, shape))| {
+                let Some(array) = raw.get(name) else {
+                    return true;
+                };
+                let dtype = match *dtype {
+                    "BF16" => Dtype::Bfloat16,
+                    "F16" => Dtype::Float16,
+                    "U8" => Dtype::Uint8,
+                    _ => return true,
+                };
+                array.dtype() != dtype
+                    || array
+                        .shape()
+                        .iter()
+                        .map(|&d| d as usize)
+                        .ne(shape.iter().copied())
+            })
+        {
+            return Err(BlockDraftRefusal::Tensors(
+                "Glimmer MLX draft reader changed the exact original layout".into(),
+            ));
+        }
+        let mut w = Weights::from_map(raw);
+        if plan.tier() == DraftTier::Int4 {
+            let packed = core_llm::glimmer::int4::Plan::from_draft(verified).map_err(refused)?;
+            w = w.with_glimmer_int4(packed);
+        }
+        let mut draft =
+            Self::build(&w, plan.config().clone(), None, &plan.load_groups()).map_err(tensors)?;
+        if w.native_bindings() != plan.packed_matrices().len() as u64 || !w.unused_keys().is_empty()
+        {
+            return Err(BlockDraftRefusal::Tensors(
+                "incomplete Glimmer draft native projection or source tensor binding".into(),
+            ));
+        }
+        draft.official = Some(verified.identity().clone());
+        w.materialize_groups(&draft.param_groups())
+            .map_err(tensors)?;
+        verified.ensure_unchanged().map_err(refused)?;
+        core_llm::check_load_canceled().map_err(refused)?;
         Ok(draft)
     }
 
@@ -428,7 +505,7 @@ impl DFlash2Draft {
         };
         let vec = |name: &str| bf16(r.require(name)?);
         Ok(Self {
-            fc: Projection::load(vec("fc.weight")?, quant)?,
+            fc: r.projection("fc.weight", quant)?,
             hidden_norm: vec("hidden_norm.weight")?,
             norm: vec("norm.weight")?,
             selector: Projection::load(vec("candidate_selector.hidden_projection.weight")?, quant)?,
@@ -445,12 +522,16 @@ impl DFlash2Draft {
             softcap: final_logit_softcapping,
             cfg,
             identity: OnceLock::new(),
+            official: None,
         })
     }
 
     /// Lightweight immutable identity fingerprint for prefix-cache isolation.
     pub(crate) fn identity(&self) -> &BlockDraftIdentity {
         self.identity.get_or_init(|| {
+            if let Some(identity) = &self.official {
+                return identity_from_config(&self.cfg, None, 0, Some(identity.clone()));
+            }
             compute_block_draft_identity(
                 &self.cfg,
                 self.precision,
@@ -508,6 +589,11 @@ impl DFlash2Draft {
     /// Append target rows `taps` `[1, n, tap_width]` — positions `ctx.next..` — to the context,
     /// then drop rows no later block can see.
     pub fn append_context(&self, ctx: &mut BlockDraftContext, taps: &Array) -> Result<()> {
+        if self.official.is_some() {
+            let shape: Vec<_> = taps.shape().iter().map(|&d| d as usize).collect();
+            core_llm::glimmer::draft::check_context_input(&self.cfg, ctx.next, &shape)
+                .map_err(|err| Error::Msg(err.to_string()))?;
+        }
         ContextWriter {
             cfg: &self.cfg,
             rope: &self.rope,
@@ -553,6 +639,11 @@ impl DFlash2Draft {
     /// `[anchor, mask × (T - 1)]`) at positions `ctx.next..`: the final-normalized draft rows
     /// (block rows `1..`) `[T - 1, hidden]`. The context is read, not written.
     pub fn block(&self, ctx: &BlockDraftContext, embeds: &Array) -> Result<Array> {
+        if self.official.is_some() {
+            let shape: Vec<_> = embeds.shape().iter().map(|&d| d as usize).collect();
+            core_llm::glimmer::draft::check_block_input(&self.cfg, ctx.next, &shape)
+                .map_err(|err| Error::Msg(err.to_string()))?;
+        }
         let t = embeds.shape()[1];
         let eps = self.cfg.rms_norm_eps;
         let (cos, sin) = self.rope.cos_sin(t, ctx.next, ATTN_DTYPE)?;

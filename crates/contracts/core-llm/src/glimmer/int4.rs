@@ -156,6 +156,36 @@ impl Plan {
         Self::from_headers(config, execution, entries)
     }
 
+    /// The pinned assistant has only fractional-Q4 W4A16 projections. Its
+    /// verified header plan covers all 36 packed matrices and BF16 tensors.
+    pub fn from_draft(draft: &super::draft::VerifiedDraft) -> Result<Self> {
+        draft.ensure_unchanged()?;
+        Self::from_draft_plan(draft.plan())
+    }
+
+    fn from_draft_plan(plan: &super::draft::DraftPlan) -> Result<Self> {
+        if plan.tier() != super::draft::DraftTier::Int4 {
+            return Err(Error::Unsupported("official INT4 draft required".into()));
+        }
+        Ok(Self(
+            plan.packed_matrices()
+                .into_iter()
+                .map(|(name, (rows, cols))| {
+                    (
+                        name,
+                        Matrix {
+                            format: Format::FractionalQ4,
+                            rows,
+                            cols,
+                            embedding: false,
+                            execution: Execution::W4A16,
+                        },
+                    )
+                })
+                .collect(),
+        ))
+    }
+
     fn from_headers<'a>(
         config: Config,
         execution: Execution,
@@ -230,6 +260,40 @@ mod tests {
         value["quantization_config"] =
             serde_json::from_str(include_str!("int4_quant.json")).unwrap();
         Config::parse(&value).unwrap()
+    }
+
+    #[test]
+    fn assistant_plan_uses_only_the_36_pinned_fractional_w4a16_matrices() {
+        use crate::glimmer::draft::{DraftPlan, DraftTier};
+        let config = serde_json::from_str(include_str!("draft/int4.json")).unwrap();
+        let draft = DraftPlan::new(
+            Variant::Int4,
+            crate::DecodeBackend::Mlx,
+            DraftTier::Int4,
+            &config,
+        )
+        .unwrap();
+        let plan = Plan::from_draft_plan(&draft).unwrap();
+        assert_eq!(plan.matrices().count(), 36);
+        for (name, matrix) in plan.matrices() {
+            assert_eq!(matrix.format(), Format::FractionalQ4);
+            assert_eq!(matrix.format_id(), "glimmer-int4-w4a16");
+            assert!(!matrix.embedding() && !matrix.biased() && !matrix.dynamic_input());
+            assert_eq!(
+                draft.tensors()[&format!("{name}.weight_packed")].1,
+                [matrix.dims().0, matrix.dims().1 / 2]
+            );
+        }
+        assert_eq!(plan.matrix("fc").unwrap().dims(), (6656, 33280));
+        let config = serde_json::from_str(include_str!("draft/bf16.json")).unwrap();
+        let dense = DraftPlan::new(
+            Variant::Bf16,
+            crate::DecodeBackend::Mlx,
+            DraftTier::Bf16,
+            &config,
+        )
+        .unwrap();
+        assert!(Plan::from_draft_plan(&dense).is_err());
     }
 
     #[test]
