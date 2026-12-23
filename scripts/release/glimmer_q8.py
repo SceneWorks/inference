@@ -45,7 +45,8 @@ EXTRA = {
 MLX_GROUP = 32
 QUANT = {"candle": {"bits": 8, "storage": "ggml"}, "mlx": {"bits": 8, "group_size": MLX_GROUP}}
 RECIPE = {
-    "candle": "Candle CPU Q8_0 v3. Pack only decoder layer matrices. Keep the entire vision tower, "
+    "candle": "Candle CPU Q8_0 v4. Pack only the decoder MLP gate and up projections in all 52 layers. "
+              "Keep all attention and MLP down projections, the entire vision tower, "
               "untied token embedding and output head in BF16. "
               "Each packed row block of 32 values stores a little-endian FP16 scale "
               "followed by 32 signed bytes. Compute d=max(abs(x))/127 in FP32. Round x*(1/d) "
@@ -56,9 +57,9 @@ RECIPE = {
            "low byte first in U32, four codes per word, then BF16 scales s and biases b. "
            "RNE rounds to nearest with ties to even.",
 }
-REPOSITORIES = {"candle": "SceneWorks/muse-glimmer-1.5-30b-candle-q8-v3",
+REPOSITORIES = {"candle": "SceneWorks/muse-glimmer-1.5-30b-candle-q8-v4",
                 "mlx": "SceneWorks/muse-glimmer-1.5-30b-mlx-q8-v2"}
-PAYLOAD_BYTES = {"candle": 35_962_259_456, "mlx": 33_564_436_480}
+PAYLOAD_BYTES = {"candle": 46_594_820_096, "mlx": 33_564_436_480}
 # One streamed candidate, no shard-sized scratch copies. The 64 MiB allowance
 # covers the 28,244,791 bytes of publisher sidecars, <2 MiB for shard headers,
 # index, config, card and records, temporary JSON writes and filesystem padding.
@@ -107,9 +108,11 @@ def precision(backend):
         keep = int4.get(key) == dense[key]
         if keep != (nv.get(key) == dense[key]) or dtype != "BF16":
             raise ValueError(f"inconsistent publisher precision for {key}")
-        # Keep the entire multimodal path and both vocabulary matrices byte-identical
-        # to the BF16 source. Candle v2 missed the frozen media projection limits.
-        if backend == "candle" and not key.startswith("model.language_model.layers."):
+        # Pack the two projections of the normalized MLP input.
+        # Preserve attention and both residual outputs without Q8_1 input rounding.
+        if backend == "candle" and key not in (
+                "model.language_model.layers.{}.mlp.gate_proj.weight",
+                "model.language_model.layers.{}.mlp.up_proj.weight"):
             keep = True
         count = 1 if "{}" not in key else 50 if ".vision_tower." in key else 52
         for layer in range(count):
@@ -132,7 +135,7 @@ def precision(backend):
                 else:
                     parts = {name: ["U8", [rows, cols // 32, 34]]}
             result[name] = dict(source=[dtype, shape], retained=keep, stored=parts)
-    census = {"candle": (416, 1020, 25_163_726_848, 4_612_899_840),
+    census = {"candle": (104, 1332, 13_822_328_832, 15_954_297_856),
               "mlx": (718, 718, 29_701_505_024, 75_121_664)}
     if (packed, retained, packed_values, retained_values) != census[backend]:
         raise ValueError("wrong Glimmer Q8 precision census")

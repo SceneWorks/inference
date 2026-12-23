@@ -34,15 +34,21 @@ const CHUNK_VALUES: usize = if cfg!(test) {
 
 // Applied only after validating every key against the frozen dense schema.
 // Norms, biases, patch/position tables, vision adapter and projector stay BF16.
-// Candle v3 keeps the entire vision tower and both untied vocabulary matrices in BF16.
+// Candle v4 packs only the two MLP expansions fed by the same normalized rows.
 fn packed(name: &str, shape: &[usize]) -> bool {
-    let vocabulary = matches!(
-        name,
-        "lm_head.weight" | "model.language_model.embed_tokens.weight"
-    );
-    shape.len() == 2
-        && (name.starts_with("model.language_model.layers.")
-            || (crate::MLX && (vocabulary || name.starts_with("model.vision_tower.layers."))))
+    if shape.len() != 2 {
+        return false;
+    }
+    if name.starts_with("model.language_model.layers.") {
+        return crate::MLX
+            || name.ends_with(".mlp.gate_proj.weight")
+            || name.ends_with(".mlp.up_proj.weight");
+    }
+    crate::MLX
+        && (matches!(
+            name,
+            "lm_head.weight" | "model.language_model.embed_tokens.weight"
+        ) || name.starts_with("model.vision_tower.layers."))
 }
 
 // Output parts are stored consecutively, in the order returned by pack().
@@ -230,17 +236,14 @@ mod tests {
         for (name, (_, shape)) in dense.tensors() {
             let pack = packed(&name, &shape);
             if !crate::MLX {
-                assert_eq!(
-                    pack,
-                    name.starts_with("model.language_model.layers.") && shape.len() == 2
-                );
+                assert_eq!(pack, name.contains(".mlp.") && shape == [19_968, 6_656]);
             }
             counts[usize::from(pack)] += 1;
             if pack {
                 assert_eq!(shape[1] % 64, 0);
             }
         }
-        assert_eq!(counts, if crate::MLX { [718, 718] } else { [1020, 416] });
+        assert_eq!(counts, if crate::MLX { [718, 718] } else { [1332, 104] });
         for key in ["lm_head.weight", "model.language_model.embed_tokens.weight"] {
             assert_eq!(packed(key, &[202048, 6656]), crate::MLX);
         }
@@ -255,7 +258,7 @@ mod tests {
             .map(|v| bf16::from_f32(((v * 17) % 233) as f32 - 120.))
             .collect();
         let n = values.len() * 2;
-        let key = "model.language_model.layers.0.self_attn.q_proj.weight";
+        let key = "model.language_model.layers.0.mlp.up_proj.weight";
         let bias = "model.vision_tower.layers.0.attn.q_proj.bias";
         let header = json!({
             (key): {"shape":[values.len()/128,128], "dtype":"BF16", "data_offsets":[0,n]},
