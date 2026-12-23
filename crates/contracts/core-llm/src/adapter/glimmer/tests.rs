@@ -253,6 +253,20 @@ fn strict_header_checks_raw_duplicates_gaps_and_unreferenced_bytes() {
 // Synthetic trusted manifests exercise the real verifier with small files.
 // Only this test module constructs them. The public path uses OFFICIAL.
 fn snapshot(root: &Path, variant: Variant, receipt: Option<Value>) -> (base::Build, LoadSpec) {
+    snapshot_with_index(
+        root,
+        variant,
+        receipt,
+        br#"{"weight_map":{"weight":"model.safetensors"}}"#,
+    )
+}
+
+fn snapshot_with_index(
+    root: &Path,
+    variant: Variant,
+    receipt: Option<Value>,
+    index: &[u8],
+) -> (base::Build, LoadSpec) {
     let mut files = Vec::new();
     let mut add = |path: &str, data: &[u8]| {
         fs::write(root.join(path), data).unwrap();
@@ -261,10 +275,7 @@ fn snapshot(root: &Path, variant: Variant, receipt: Option<Value>) -> (base::Bui
         );
     };
     add("config.json", include_bytes!("../../glimmer/config.json"));
-    add(
-        "model.safetensors.index.json",
-        br#"{"weight_map":{"weight":"model.safetensors"}}"#,
-    );
+    add("model.safetensors.index.json", index);
     add("model.safetensors", b"test payload");
     if let Some(v) = receipt {
         add("SOURCE_REVISION.json", &serde_json::to_vec(&v).unwrap());
@@ -275,6 +286,68 @@ fn snapshot(root: &Path, variant: Variant, receipt: Option<Value>) -> (base::Bui
     }))
     .unwrap();
     (build, LoadSpec::dense(root.to_str().unwrap()))
+}
+
+#[test]
+fn glimmer_source_plan_reuses_verified_adapter_geometry_and_sealed_shard_paths() {
+    use crate::glimmer::source::{Header, Kv, Mode, Plan, Weights};
+    use crate::DecodeBackend::Mlx;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut raw: Value = serde_json::from_str(include_str!("../../glimmer/config.json")).unwrap();
+    let tensors = model::Config::parse(&raw).unwrap().tensors();
+    let index = tensors
+        .keys()
+        .map(|key| (key.clone(), json!("model.safetensors")))
+        .collect::<serde_json::Map<_, _>>();
+    let (build, load) = snapshot_with_index(
+        tmp.path(),
+        Variant::Bf16,
+        None,
+        &serde_json::to_vec(&json!({"weight_map":index})).unwrap(),
+    );
+    let base = build.verify(&load).unwrap();
+    let adapter = validate_peft_dir_for_base(&fixture("bf16"), &base).unwrap();
+    let shard = adapter.geometry.shards().next().unwrap();
+    let mut entries = tensors
+        .iter()
+        .map(|(name, (dtype, shape))| Header {
+            shard,
+            name,
+            dtype,
+            shape,
+            bytes: 2 * shape.iter().product::<usize>() as u64,
+        })
+        .collect::<Vec<_>>();
+    let bind = |raw: &Value, entries: &[Header<'_>]| {
+        Plan::new(&adapter.geometry, raw, Mlx, None, entries, |_| {
+            panic!("unexpected scalar read")
+        })
+    };
+    let plan = bind(&raw, &entries).unwrap();
+    assert_eq!(plan.mode(), Mode::Bf16);
+    assert!(matches!(plan.weights(), Weights::Bf16));
+    assert_eq!(plan.layout().payload_bytes(), 59_553_253_376);
+    assert_eq!(plan.cache(0, 4095).unwrap(), (Kv::Bf16, 2048..4096));
+    assert_eq!(plan.cache(3, 4095).unwrap(), (Kv::Bf16, 0..4096));
+    assert!(plan.cache(52, 0).is_err());
+    assert!(plan.cache(3, model::MAX_POSITION_EMBEDDINGS).is_err());
+    let first = entries[0];
+    for bad in [
+        entries[1],
+        Header { bytes: 0, ..first },
+        Header {
+            shard: Path::new("/foreign/model.safetensors"),
+            ..first
+        },
+    ] {
+        entries[0] = bad;
+        assert!(bind(&raw, &entries).is_err());
+    }
+    entries[0] = first;
+    raw["quantization"] = json!({"bits":8,"group_size":64});
+    assert!(bind(&raw, &entries).is_err());
+    fs::write(shard, b"changed").unwrap();
+    assert!(plan.base().ensure_unchanged().is_err());
 }
 
 #[test]

@@ -103,6 +103,16 @@ impl Base {
     pub fn seals(&self) -> &[SourceSeal] {
         &self.seals
     }
+    pub(crate) fn sidecar(&self, name: &str) -> Result<&SourceSeal> {
+        self.seals()
+            .iter()
+            .find(|seal| seal.loader_path().file_name() == Some(name.as_ref()))
+            .ok_or_else(|| Error::Load(format!("missing Glimmer {name}")))
+    }
+    pub(crate) fn metadata(&self, name: &str) -> Result<Value> {
+        serde_json::from_slice(&std::fs::read(self.sidecar(name)?.loader_path())?)
+            .map_err(|_| Error::Load(format!("invalid Glimmer {name}")))
+    }
     pub fn shards(&self) -> impl Iterator<Item = &Path> {
         self.seals
             .iter()

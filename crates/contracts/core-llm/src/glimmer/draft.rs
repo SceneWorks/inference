@@ -5,6 +5,7 @@
 //! are separate from this metadata contract. In particular, the Q8/BF16-draft
 //! pairs are candidates until their real speculative-decode evidence passes.
 
+use super::config::tensor_bytes;
 use crate::adapter::glimmer::{Base, Variant};
 use crate::adapter::{peft, resolve_base_config_path_for, verified_seal};
 use crate::{
@@ -38,18 +39,12 @@ impl DraftTier {
     /// Q8 uses the unmodified BF16 assistant, never either QAD assistant. This
     /// describes the permitted pairing; it does not report learned qualification.
     pub fn for_target(target: Variant, backend: DecodeBackend) -> Result<Self> {
-        use DecodeBackend::{CandleCuda, Mlx};
-        match (target, backend) {
-            (Variant::Bf16, Mlx | CandleCuda)
-            | (Variant::MlxQ8, Mlx)
-            | (Variant::CandleQ8, CandleCuda) => Ok(Self::Bf16),
-            (Variant::Int4, Mlx | CandleCuda) => Ok(Self::Int4),
-            // The actual CUDA device must pass the native NVFP4 capability checks.
-            (Variant::Nvfp4, CandleCuda) => Ok(Self::Nvfp4),
-            _ => Err(Error::Unsupported(format!(
-                "no Glimmer DFlash2 pairing for {target:?} on {backend:?}"
-            ))),
-        }
+        target.check_backend(backend)?;
+        Ok(match target.origin() {
+            super::Tier::Bf16 => Self::Bf16,
+            super::Tier::Int4 => Self::Int4,
+            super::Tier::Nvfp4 => Self::Nvfp4,
+        })
     }
 
     /// Exact immutable Hub identity, required runtime file digests and publisher
@@ -353,16 +348,6 @@ struct Entry {
     dtype: String,
     shape: Vec<usize>,
     data_offsets: [u64; 2],
-}
-
-fn tensor_bytes(dtype: &str, shape: &[usize]) -> u64 {
-    let bytes = match dtype {
-        "BF16" | "F16" => 2,
-        "F32" => 4,
-        "U8" | "F8_E4M3" => 1,
-        _ => unreachable!("expected Glimmer draft dtype"),
-    };
-    shape.iter().map(|&dim| dim as u64).product::<u64>() * bytes
 }
 
 fn parse_json(bytes: &[u8]) -> Result<Value> {
