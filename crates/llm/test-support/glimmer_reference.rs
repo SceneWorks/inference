@@ -762,23 +762,50 @@ fn read_rows(root: &Path, blob: &Value, shape: [usize; 2]) -> Result<Vec<f32>> {
     Ok(values)
 }
 
+// The reference uses NumPy's pairwise reductions. Sequential f64 addition
+// over 202,048 logits can accumulate enough rounding error to reject a valid
+// calibration receipt, especially after subtracting the cosine from one.
+#[derive(Default)]
+struct CompensatedSum {
+    total: f64,
+    correction: f64,
+}
+
+impl CompensatedSum {
+    fn add(&mut self, term: f64) {
+        let next = self.total + term;
+        self.correction += if self.total.abs() >= term.abs() {
+            (self.total - next) + term
+        } else {
+            (term - next) + self.total
+        };
+        self.total = next;
+    }
+
+    fn value(self) -> f64 {
+        self.total + self.correction
+    }
+}
+
 fn row_errors(expected: &[f32], observed: &[f32]) -> Result<[f64; 3]> {
     let mut maximum = 0.0f64;
-    let mut squared = 0.0;
-    let mut norm_expected = 0.0;
-    let mut norm_observed = 0.0;
-    let mut dot = 0.0;
+    let mut squared = CompensatedSum::default();
+    let mut norm_expected = CompensatedSum::default();
+    let mut norm_observed = CompensatedSum::default();
+    let mut dot = CompensatedSum::default();
     for (&a, &b) in expected.iter().zip(observed) {
         let (a, b) = (f64::from(a), f64::from(b));
         require(a.is_finite() && b.is_finite(), || {
             "nonfinite row value".into()
         })?;
         maximum = maximum.max((a - b).abs());
-        squared += (a - b) * (a - b);
-        norm_expected += a * a;
-        norm_observed += b * b;
-        dot += a * b;
+        squared.add((a - b) * (a - b));
+        norm_expected.add(a * a);
+        norm_observed.add(b * b);
+        dot.add(a * b);
     }
+    let norm_expected = norm_expected.value();
+    let norm_observed = norm_observed.value();
     require(
         !expected.is_empty()
             && expected.len() == observed.len()
@@ -786,8 +813,8 @@ fn row_errors(expected: &[f32], observed: &[f32]) -> Result<[f64; 3]> {
             && norm_observed > 0.,
         || "invalid row shape or zero norm".into(),
     )?;
-    let rmse = (squared / expected.len() as f64).sqrt();
-    let cosine = (1.0 - dot / (norm_expected * norm_observed).sqrt()).clamp(0., 2.);
+    let rmse = (squared.value() / expected.len() as f64).sqrt();
+    let cosine = (1.0 - dot.value() / (norm_expected * norm_observed).sqrt()).clamp(0., 2.);
     Ok([maximum, rmse, cosine])
 }
 
@@ -942,5 +969,33 @@ mod tests {
         assert!(basename("../reference.f32le").is_err());
         assert!(basename("other/reference.f32le").is_err());
         assert!(basename("other\\reference.f32le").is_err());
+    }
+
+    #[test]
+    fn reference_full_width_calibration_matches_pairwise_reduction() {
+        let width = glimmer::VOCAB_SIZE;
+        let bf16 = [f32::from_bits(0x3e48d105), f32::from_bits(0x3ec8cc14)];
+        let fp32 = [f32::from_bits(0x3e56df66), f32::from_bits(0x3ecfd2bb)];
+        let delta = [
+            f64::from(bf16[0]) - f64::from(fp32[0]),
+            f64::from(bf16[1]) - f64::from(fp32[1]),
+        ];
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut entry = blob(root, "full.bf16.f32le", &bf16.repeat(width / 2));
+        entry["fp32"] = blob(root, "full.fp32.f32le", &fp32.repeat(width / 2));
+        entry["shape"] = json!([1, width]);
+        entry["dtype"] = json!("f32le");
+        // NumPy's float64 cosine-distance limit for the full repeated row.
+        // Uncompensated sequential addition yields 0.0003611295680490123,
+        // too far away to satisfy the receipt's existing 1e-12 comparison.
+        entry["limits"] = json!({
+            "max_abs": 2. * delta[0].abs().max(delta[1].abs()),
+            "rmse": 2. * ((delta[0] * delta[0] + delta[1] * delta[1]) / 2.).sqrt(),
+            "cosine_distance": 0.00036112957743084095,
+        });
+        assert!(Rows::load(root, &entry, [1, width]).is_ok());
+        entry["limits"]["cosine_distance"] = json!(0.00036112957743084095 + 1e-9);
+        assert!(Rows::load(root, &entry, [1, width]).is_err());
     }
 }
