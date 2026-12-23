@@ -1255,7 +1255,7 @@ fn glimmer_packed_native_provider() {
             proof.request["policy"].as_str(),
             Some("glimmer-nvfp4-components-gpu0-v1" | "glimmer-nvfp4-components-gpu1-v1")
         );
-        let w8a16_diagnostic = proof.request["policy"] == "glimmer-w8a16-components-gpu1-v1";
+        let w8a16_diagnostic = proof.request["policy"] == "glimmer-w8a16-components-gpu1-v2";
         let diagnostic = w4a8_diagnostic || nvfp4_diagnostic || w8a16_diagnostic;
         assert!(!diagnostic || cfg!(feature = "model-inference-proof"));
         if diagnostic {
