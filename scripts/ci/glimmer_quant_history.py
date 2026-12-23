@@ -27,7 +27,11 @@ ORIGINAL = {
     "nvfp4": "e382b21216dd647ff8d35d049a00e61f3c54d54565a9f183e1ca36c01518f4fa",
     "mlx_q8": "58720280b14b37b887bc6ecbba6d57dc5c013a5171732a100daa177862a4b293",
 }
-AUDITED = {}
+AUDITED = {
+    "int4": "c3951abdfee640d8e492f5bee1715a40e6db56b6a50f824659d601ae33655043",
+    "nvfp4": "65c13495ef8ee9bccc02266d622df37ab3f484002be7ab7045f629b553898f09",
+    "mlx_q8": "9d9a369f6e4142f993fcc2670ac285179335570e39a9f9c0b433c251b460f62f",
+}
 
 
 def blob(revision, path):

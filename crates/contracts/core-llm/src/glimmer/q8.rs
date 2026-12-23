@@ -7,8 +7,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path};
 
-/// Sum of all payloads, excluding headers and sidecars.
-pub const PAYLOAD_BYTES: u64 = 31_708_092_416;
+/// Tensor payloads, excluding headers and sidecars. Candle v2 retains the
+/// two untied BF16 vocabulary matrices.
+pub const CANDLE_PAYLOAD_BYTES: u64 = 34_229_651_456;
+pub const MLX_PAYLOAD_BYTES: u64 = 31_708_092_416;
 
 // SHA-256 of the converter's canonical PRECISION.json and index, computed
 // from the BF16 precision map and pinned 12-shard assignment. Independent
@@ -18,6 +20,7 @@ struct Recipe {
     descriptor: Value,
     precision: &'static str,
     index: &'static str,
+    payload: u64,
 }
 
 fn recipe(variant: Variant) -> Result<Recipe> {
@@ -25,14 +28,16 @@ fn recipe(variant: Variant) -> Result<Recipe> {
         Variant::CandleQ8 => Ok(Recipe {
             backend: "candle",
             descriptor: json!({"bits":8, "storage":"ggml"}),
-            precision: "f0466abce048f3fd331489965b5f2eafa131e42b69ee792cac136e6c39c073e6",
-            index: "8794ea13005a55b6dab2f06d286bc69451fa8a82821f3ed5833af6eaf7b754cc",
+            precision: "48216830bf4acd00c8a29ed439a87ae0db7e8246fda7cadcdd53750816ce2e32",
+            index: "e152814092d163a861c46825ba9376a69d0f2f773f31b87fe04d34d94cf1503a",
+            payload: CANDLE_PAYLOAD_BYTES,
         }),
         Variant::MlxQ8 => Ok(Recipe {
             backend: "mlx",
             descriptor: json!({"bits":8, "group_size":64}),
             precision: "52ad80fd06d3c3862db76c0bb3a410d168db57fce0593a790acb216d96b7312d",
             index: "ab055fea6c7b36490f4295b3f9a0db61ca0817f1b49604545e7300edb81a32ff",
+            payload: MLX_PAYLOAD_BYTES,
         }),
         _ => Err(invalid("variant")),
     }
@@ -197,11 +202,13 @@ impl Layout {
         let mut matrices = BTreeMap::new();
         for (key, source) in config.tensors() {
             let mut stored = BTreeMap::new();
+            let vocabulary = matches!(
+                key.as_str(),
+                "lm_head.weight" | "model.language_model.embed_tokens.weight"
+            );
             let retained = !(source.1.len() == 2
-                && (matches!(
-                    key.as_str(),
-                    "lm_head.weight" | "model.language_model.embed_tokens.weight"
-                ) || key.starts_with("model.language_model.layers.")
+                && ((variant == Variant::MlxQ8 && vocabulary)
+                    || key.starts_with("model.language_model.layers.")
                     || key.starts_with("model.vision_tower.layers.")));
             if retained {
                 stored.insert(key.clone(), source.clone());
@@ -255,9 +262,14 @@ impl Layout {
     ) -> Result<BTreeMap<String, Matrix>> {
         // Compare against the sealed canonical bytes, including the exact
         // recipe in SOURCE_REVISION. No second parse or hash of the shards.
+        let mut values = [0u64; 2];
+        for row in self.tensors.values() {
+            values[usize::from(row.retained)] += row.source.1.iter().product::<usize>() as u64;
+        }
         let precision = json!({
-            "backend":spec.backend, "packed":718, "packed_values":29_701_505_024u64,
-            "recipe":recipe, "retained":718, "retained_values":75_121_664, "tensors":self.tensors
+            "backend":spec.backend, "packed":self.matrices.len(), "packed_values":values[0],
+            "recipe":recipe, "retained":self.tensors.len() - self.matrices.len(),
+            "retained_values":values[1], "tensors":self.tensors
         });
         let mut encoded = serde_json::to_vec(&precision).map_err(|_| invalid("precision"))?;
         encoded.push(b'\n');
@@ -292,7 +304,7 @@ impl Layout {
         let index = json!({"metadata":{"total_size":bytes}, "weight_map":weight_map});
         let encoded = serde_json::to_vec_pretty(&index).map_err(|_| invalid("index"))?;
         if !parts.is_empty()
-            || bytes != PAYLOAD_BYTES
+            || bytes != spec.payload
             || shards.len() != 12
             || format!("{:x}", Sha256::digest(encoded)) != spec.index
         {
@@ -350,7 +362,8 @@ mod tests {
     #[test]
     fn glimmer_q8_cross_checks_the_preparers_and_rejects_bad_inventory() {
         let candle = concat!(
-            "Candle CPU Q8_0. Each row block of 32 values stores a little-endian FP16 scale ",
+            "Candle CPU Q8_0 v2. Keep the untied token embedding and output head in BF16. ",
+            "Each packed row block of 32 values stores a little-endian FP16 scale ",
             "followed by 32 signed bytes. Compute d=max(abs(x))/127 in FP32. Round x*(1/d) ",
             "to nearest, ties away from zero. Use inverse zero for d=0."
         );
@@ -413,15 +426,27 @@ mod tests {
             assert!(spec.config(config, &record).is_err());
             let layout = Layout::derive(cfg, variant).unwrap();
             let matrices = &layout.matrices;
-            assert_eq!(matrices.len(), 718);
+            let mlx = variant == Variant::MlxQ8;
+            assert_eq!(matrices.len(), if mlx { 718 } else { 716 });
             assert_eq!(matrices.values().filter(|m| m.biased()).count(), 300);
             assert_eq!(
                 matrices.values().map(Matrix::packed_bytes).sum::<u64>(),
-                31_557_849_088
+                if mlx { 31_557_849_088 } else { 28_700_082_176 }
             );
-            assert_eq!(matrices["lm_head"].dims(), (202048, 6656));
-            assert!(!matrices["lm_head"].embedding());
-            assert!(matrices["model.language_model.embed_tokens"].embedding());
+            if mlx {
+                assert_eq!(matrices["lm_head"].dims(), (202048, 6656));
+                assert!(!matrices["lm_head"].embedding());
+                assert!(matrices["model.language_model.embed_tokens"].embedding());
+            } else {
+                for stem in ["lm_head", "model.language_model.embed_tokens"] {
+                    assert!(!matrices.contains_key(stem));
+                    let key = format!("{stem}.weight");
+                    assert_eq!(
+                        layout.tensors[&key].stored[&key],
+                        ("BF16".into(), vec![202048, 6656])
+                    );
+                }
+            }
             assert!(matrices.contains_key("model.language_model.layers.51.self_attn.gate_proj"));
             assert!(!matrices.contains_key("model.vision_projection"));
 
@@ -462,12 +487,26 @@ mod tests {
             let recipe = &record["recipe"];
             check(&entries, recipe).unwrap();
             let bytes = crate::glimmer::source::Layout::checked(&entries).unwrap();
-            assert_eq!(bytes.payload_bytes(), PAYLOAD_BYTES);
-            assert_eq!(bytes.fixed, 2_857_780_224);
+            assert_eq!(bytes.payload_bytes(), spec.payload);
+            assert_eq!(bytes.fixed, if mlx { 2_857_780_224 } else { 5_379_339_264 });
             assert_eq!(bytes.vision, 2_111_083_520);
             assert_eq!(bytes.layers, [514_215_936; crate::glimmer::NUM_LAYERS]);
             assert!(check(&entries, &json!("wrong rounding")).is_err());
             assert!(check(&entries[1..], recipe).is_err());
+            if !mlx {
+                let mut v1 = entries.clone();
+                for h in &mut v1 {
+                    if matches!(
+                        h.name,
+                        "lm_head.weight" | "model.language_model.embed_tokens.weight"
+                    ) {
+                        h.dtype = "U8";
+                        h.shape = &[202048, 208, 34];
+                        h.bytes = 202048 * 208 * 34;
+                    }
+                }
+                assert!(check(&v1, recipe).is_err());
+            }
             let first = entries[0];
             entries.push(first);
             assert!(check(&entries, recipe).is_err());

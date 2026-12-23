@@ -50,7 +50,7 @@ does not depend on vLLM extensions, FlashInfer, or model-repository Python.
 | `int4` | 2,772 tensors; 16,019,885,056 data bytes | `w4a8-q4kv`, `w4a8-bf16kv`, `w4a16-q4kv`, `w4a16-bf16kv` |
 | `nvfp4` | 2,778 tensors; 17,401,086,400 data bytes | `mixed-bf16kv`, `mixed-nvfp4kv` |
 | `mlx_q8` | 2,872 tensors; 31,708,092,416 data bytes | `native-bf16kv` |
-| `candle_q8` | 1,436 tensors; 31,708,092,416 data bytes | `native-bf16kv` |
+| `candle_q8` | 1,436 tensors, 34,229,651,456 data bytes | `native-bf16kv` |
 
 The producer refuses absent Q8 manifest rows. Both Q8 builds must be the exact
 separately published source-derived conversion of official BF16
@@ -58,20 +58,29 @@ separately published source-derived conversion of official BF16
 all file sizes and digests, the complete `PRECISION.json` precision map, and
 `SOURCE_REVISION.json` source, output, and producer identity (including its
 ancestral Git commit, exact tree and Cargo.lock digest). The independent
-reader derives the expected map from the dense publisher tensors: 718 packed
-language/vision layer matrices, 718 retained BF16 tensors, and no re-quantizing
-from an alternate checkpoint. MLX affine Q8 keeps low-byte-first U32 words,
+reader derives both maps from the dense publisher tensors. Both builds pack
+416 decoder and 300 vision layer matrices. MLX also packs the two untied
+vocabulary matrices and retains 718 BF16 tensors. Candle v2 retains the
+original BF16 token embedding and output head, for 720 retained tensors.
+MLX affine Q8 keeps low-byte-first U32 words,
 BF16 group-64 scale and bias, and weight-only activations. Candle Q8_0 uses
 the 34-byte group-32 signed-code/FP16-scale blocks. Its normal CUDA QMatMul
 contract is Q8_1 activation quantization for MMQ/MMVQ: the FP32 `amax/127`
 divisor determines half-away-from-zero codes before the FP16 scale is stored.
 The reference implements the mathematically equivalent FP32 sum with those
 actual two stored scales, and then narrows to the consuming dtype. Embeddings
-gather only requested Q8 rows and never quantize token IDs. A forced dense
+gather only requested rows at the stored precision. A forced dense
 QMatMul fallback is a different arithmetic route and earns no evidence from
 this mode. The native proof must identify the actual selected route. Both
 Q8 formats preserve the single rounding after the BF16-origin vision bias
 epilogue.
+
+Candle v1 failed the frozen window NLL gate in run `51236005542`. The
+separate `candle-q8-v2` publication requires a fresh reference at the same
+limits. Native and adapter consumers may replay only the seven pinned,
+unchanged INT4, NVFP4 and MLX references from `a4e510aa2` across this change.
+They check both complete source closures, the original receipt and all raw
+rows. Fresh producers always verify their own source.
 
 INT4 preserves low-even and high-odd nibbles, per-256 FP16 fractional offset
 and scale, and BF16 `(q + offset) * scale` decoded values for the 418 language
@@ -212,7 +221,8 @@ Windows runner. Both exact card policies use the existing shared resource superv
 device cap plus 6 GiB reserve, and a 96 GiB owned Job host cap plus 8 GiB
 reserve. These are conservative ceilings reused from the accepted BF16 guard,
 not measured packed reference fit estimates. Packed resident payload is
-approximately 14.92 GiB INT4, 16.21 GiB NVFP4 and 29.53 GiB Q8. At the
+approximately 14.92 GiB INT4, 16.21 GiB NVFP4, 29.53 GiB MLX Q8 and
+31.88 GiB Candle Q8 v2. At the
 longest case 17,167 rows, a FP32 `[rows,19968]` activation has about 1.28 GiB,
 and one 1,024 by 19,968 FP32 weight tile about 78 MiB. Only one model and one
 mode execute per dispatch. Use the exact device, process, completed lease and
