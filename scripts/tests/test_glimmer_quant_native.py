@@ -47,6 +47,32 @@ class NativeQuantTests(unittest.TestCase):
                     proof=row, model=model, policy=policy, runner=ctrl.runner_for(request),
                     staged_model=ctrl.snapshots.staged_model(request["build"]))
 
+    def test_materialization_only_for_explicit_int4_native_or_rope(self):
+        req = dict(self.request, policy='glimmer-quant-native-mlx-nax-packed-resident-v1',
+                   build='int4', mode='w4a8-bf16kv')
+        local = dict(req, materialization='verified-local-int4-v1')
+        for mode in formats.MODES['int4']:
+            self.assertEqual(self.document(dict(local, mode=mode))['policy'], self.document(req)['policy'])
+        rope = self.document(dict(local, policy=ctrl.mlx_rope_components.POLICY))
+        with self.assertRaisesRegex(ValueError, 'cannot qualify'):
+            ctrl.verify_directory(None, rope, None, None, 1, 1)
+        for patch in (dict(materialization=None), dict(materialization=True), dict(materialization='local'),
+                      dict(path='caller-supplied'), dict(layer_residency='sequential'), dict(offload_policy='sequential'),
+                      dict(policy=ctrl.mlx_components.POLICY), dict(policy='glimmer-quant-native-mlx-nax-v1'),
+                      dict(policy='glimmer-quant-native-mlx-nax-cv-validation-packed-resident-v1'),
+                      dict(policy='glimmer-quant-native-gpu0-v1', backend='candle-cuda'),
+                      dict(policy='glimmer-quant-native-mlx-nax-q8-resident-v2', build='mlx_q8', mode='native-bf16kv')):
+            with self.assertRaises(ValueError):
+                self.document(dict(local, **patch))
+        steps = yaml.safe_load((ctrl.ROOT / ctrl.WORKFLOW).read_text())['jobs']['native']['steps']
+        cleanup = steps[-1]
+        self.assertIn('--cleanup', cleanup['run'])
+        self.assertIn("needs.plan.outputs.local_snapshot == 'true'", cleanup['if'])
+        for step in ('proof', 'components', 'failed'):
+            self.assertIn(f"steps.{step}.outputs.artifact-id != ''", cleanup['if'])
+            upload, = [s for s in steps[:-1] if s.get('id') == step]
+            self.assertIn('actions/upload-artifact@', upload['uses'])
+
     def test_components_exact_cuda_request_cannot_qualify(self):
         for index in (0, 1):
             request = dict(self.request, backend='candle-cuda', build='int4', mode='w4a8-bf16kv',

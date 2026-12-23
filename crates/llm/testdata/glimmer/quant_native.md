@@ -19,6 +19,18 @@ Both providers accept the exact official `int4` package with `w4a8-q4kv`,
 mode. Candle sequential decoder residency stages vision, so its request must
 also select sequential component offload when decoder residency is sequential.
 
+For an official INT4 model with both placements set to `resident`, the
+`glimmer-quant-native-mlx-nax-packed-resident-v1` policy and the diagnostic
+`glimmer-w4a8-rope-mlx-v1` policy also accept
+`"materialization":"verified-local-int4-v1"`. Omit this field to keep using
+the shared snapshot. The explicit option requires a complete, warm Hub cache.
+The runner hashes the pinned source, copies each file to private internal APFS
+storage under dev-host, and checks the hashes, file identities and actual reader
+paths. It reserves the full copy, 20 GiB for the build and 384 MiB for evidence.
+It rechecks both snapshots after execution and removes only this run's copy
+after uploading evidence. This option changes neither the memory guard nor
+the diagnostic's exclusion from qualification.
+
 | Policy | Runner selection | Guard |
 | --- | --- | --- |
 | `glimmer-quant-native-gpu0-v1` | Registered CUDA physical GPU0 | 80 GiB GPU cap, 6 GiB GPU reserve, 96 GiB host cap, 8 GiB host reserve, 7,200 s |
