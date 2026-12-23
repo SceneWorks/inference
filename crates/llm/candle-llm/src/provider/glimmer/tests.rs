@@ -1016,9 +1016,12 @@ fn glimmer_admission_binds_exact_mode_draft_and_adapter_before_weights() {
                 let admitted = expected.is_ok() && (source == 0 || cfg!(unix));
                 let result = preflight(&spec, &raw, Some(mode));
                 assert_eq!(
-                    result.as_ref().ok().map(|(_, m)| *m),
+                    result.as_ref().ok().map(|(_, m, _)| *m),
                     admitted.then_some(mode)
                 );
+                if let Ok((_, _, draft)) = result {
+                    assert_eq!(draft.is_some(), source != 0);
+                }
                 if default == mode {
                     let probe = cfg!(feature = "cuda") && admitted;
                     assert_eq!(can_load(&spec), probe);
@@ -1185,7 +1188,7 @@ fn glimmer_packed_native_provider() {
         };
         let visibility = std::env::var("CUDA_VISIBLE_DEVICES").unwrap();
         assert_eq!(proof.plan["policy"]["cudaDeviceUuid"], visibility);
-        let estimate = LlamaProvider::load_memory_estimate(&spec, true).unwrap();
+        let estimate = LlamaProvider::glimmer_load_memory_estimate(&spec, requested, true).unwrap();
         let policy = &proof.plan["policy"];
         assert!(estimate.host_required_bytes <= policy["childFootprintCapBytes"].as_u64().unwrap());
         assert!(
@@ -1273,6 +1276,58 @@ fn glimmer_dflash_native_provider() {
 fn glimmer_adapter_native_provider() {
     native::run("glimmer-adapter-native");
     println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::glimmer_adapter_native_provider");
+}
+
+#[test]
+fn glimmer_requested_estimate_adds_draft_once_without_another_prefix_budget() {
+    let target = LoadMemoryEstimate {
+        payload_bytes: 11,
+        host_required_bytes: 12,
+        device_required_bytes: Some(13),
+        source_bytes: 14,
+        cast_copy_bytes: 15,
+        quantized_copy_bytes: 16,
+        graph_param_cache_bytes: 0,
+        prefix_cache_bytes: 17,
+    };
+    assert_eq!(requested_estimate(target, None).unwrap(), target);
+    let plan = DraftPlan::new(
+        core_llm::adapter::glimmer::Variant::Nvfp4,
+        core_llm::DecodeBackend::CandleCuda,
+        DraftTier::Nvfp4,
+        &serde_json::from_str(include_str!(
+            "../../../../../contracts/core-llm/src/glimmer/draft/nvfp4.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let draft = draft_price(&plan).unwrap();
+    let expected = LoadMemoryEstimate {
+        payload_bytes: target.payload_bytes + plan.payload_bytes(),
+        host_required_bytes: target.host_required_bytes + plan.load_bytes(),
+        device_required_bytes: Some(
+            13 + plan.load_bytes() + crate::modelopt::glimmer::WORKSPACE_BYTES as u64,
+        ),
+        source_bytes: target.source_bytes + plan.payload_bytes(),
+        ..target
+    };
+    assert_eq!(requested_estimate(target, Some(draft)).unwrap(), expected);
+    for invalid in [
+        LoadMemoryEstimate {
+            host_required_bytes: u64::MAX,
+            ..target
+        },
+        LoadMemoryEstimate {
+            device_required_bytes: Some(u64::MAX),
+            ..target
+        },
+        LoadMemoryEstimate {
+            device_required_bytes: None,
+            ..target
+        },
+    ] {
+        assert!(requested_estimate(invalid, Some(draft)).is_err());
+    }
 }
 
 #[test]

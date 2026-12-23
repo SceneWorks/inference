@@ -536,15 +536,9 @@ pub(super) fn run(selection: &str) {
         let visibility = std::env::var("CUDA_VISIBLE_DEVICES").unwrap();
         let policy = &proof.plan["policy"];
         assert_eq!(policy["cudaDeviceUuid"], visibility);
-        let estimate = LlamaProvider::load_memory_estimate(&spec, true).unwrap();
-        let mut host = estimate.host_required_bytes;
-        let mut device = estimate.device_required_bytes.unwrap();
-        if let Some(dir) = &proof.draft_path {
-            let raw = read_json(spec.source_path(), "config.json").unwrap();
-            let draft = draft_estimate(&spec, dir, &raw, true).unwrap();
-            host += draft.host_required_bytes;
-            device += draft.device_required_bytes.unwrap();
-        }
+        let estimate = LlamaProvider::glimmer_load_memory_estimate(&spec, requested, true).unwrap();
+        let host = estimate.host_required_bytes;
+        let device = estimate.device_required_bytes.unwrap();
         assert!(host <= policy["childFootprintCapBytes"].as_u64().unwrap());
         assert!(device <= policy["childGpuCapBytes"].as_u64().unwrap());
         let provider = LlamaProvider::load_glimmer(&spec, requested).unwrap();

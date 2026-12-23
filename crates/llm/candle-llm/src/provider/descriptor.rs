@@ -265,7 +265,7 @@ pub(super) fn load_registered(spec: &LoadSpec) -> CoreResult<Box<dyn TextLlm>> {
 /// The structural probes may inspect metadata but never hash weight shards.
 fn can_load_glimmer(spec: &LoadSpec, raw: &Value) -> bool {
     cfg!(feature = "cuda")
-        && glimmer::preflight(spec, raw, None).is_ok_and(|(package, _)| {
+        && glimmer::preflight(spec, raw, None).is_ok_and(|(package, _, _)| {
             spec.adapter.as_ref().is_none_or(|adapter| {
                 core_llm::adapter::glimmer::probe_adapter(adapter, package.variant()).is_ok()
             })

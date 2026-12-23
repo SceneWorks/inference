@@ -2383,7 +2383,7 @@ impl LlamaProvider {
         let selected = glimmer
             .map(|raw| glimmer::preflight(spec, raw, requested))
             .transpose()?
-            .map(|(_, mode)| mode);
+            .map(|(_, mode, _)| mode);
         if requested.is_some() && selected.is_none() {
             return Err(CoreError::Unsupported("expected a Glimmer package".into()));
         }
@@ -3627,12 +3627,15 @@ impl LlamaProvider {
     /// resident for the process ([`LoadMemoryEstimate::graph_param_cache_bytes`], sc-24441) —
     /// doubled for a load with an MTP head, whose hidden-row steps are captures of their own
     /// (sc-24446).
+    ///
+    /// Glimmer includes its requested draft. If capacity is insufficient,
+    /// the loader can separately decline it and report the effective recipe.
     pub fn load_memory_estimate(spec: &LoadSpec, cuda: bool) -> CoreResult<LoadMemoryEstimate> {
         Self::load_memory_estimate_as(spec, cuda, true)
     }
 
-    /// Price the exact recipe requested by [`Self::load_glimmer`]. Two
-    /// recipes with the same storage can have different release evidence.
+    /// Price the exact recipe requested by [`Self::load_glimmer`], including
+    /// its adapter and optional draft. Recipes can have distinct release evidence.
     pub fn glimmer_load_memory_estimate(
         spec: &LoadSpec,
         mode: GlimmerMode,
@@ -3673,7 +3676,7 @@ impl LlamaProvider {
             }
         }
         let validated_adapter = validated_adapter_for_load(spec)?;
-        Self::estimate_selected_mode(
+        let (base, draft) = Self::estimate_selected_mode(
             spec,
             cuda,
             target,
@@ -3681,7 +3684,8 @@ impl LlamaProvider {
             validated_adapter.as_ref(),
             true,
             requested,
-        )
+        )?;
+        glimmer::requested_estimate(base, draft)
     }
 
     /// Per-rank load memory estimate for `tensor_parallel=2` (`SW-7362`): reads safetensors headers
@@ -3808,6 +3812,7 @@ impl LlamaProvider {
             native_head,
             None,
         )
+        .map(|(base, _)| base)
     }
 
     fn estimate_selected_mode(
@@ -3818,7 +3823,7 @@ impl LlamaProvider {
         validated_adapter: Option<&ValidatedAdapter>,
         native_head: bool,
         requested_mode: Option<GlimmerMode>,
-    ) -> CoreResult<LoadMemoryEstimate> {
+    ) -> CoreResult<(LoadMemoryEstimate, Option<LoadMemoryEstimate>)> {
         validate_sequential_layer_residency(spec)?;
         let source = spec.source_path();
         let config = source
@@ -3833,15 +3838,19 @@ impl LlamaProvider {
         }
         if validate_tensor_parallel_load(spec, config.as_ref())? == 2 {
             return Self::load_memory_estimate_tp2_inner(spec, cuda, target, native_head)
-                .map(|(est, _, _)| est);
+                .map(|(est, _, _)| (est, None));
         }
-        if let Some(v) = glimmer {
-            let (_, mode) = glimmer::preflight(spec, v, requested_mode)?;
+        let draft = if let Some(v) = glimmer {
+            let (_, mode, draft) = glimmer::preflight(spec, v, requested_mode)?;
             if let Some(source) = PackedGlimmer::prepare(spec, v, Some(mode), cuda, device)? {
-                return glimmer::packed_estimate(spec, &source.plan, validated_adapter);
+                let base = glimmer::packed_estimate(spec, &source.plan, validated_adapter)?;
+                return Ok((base, draft));
             }
             glimmer::validate_snapshot(v, source, cuda, spec.quantize.is_some())?;
-        }
+            draft
+        } else {
+            None
+        };
         let loop_config = config
             .as_ref()
             .filter(|v| v["model_type"] == "sensenova_loop");
@@ -4113,7 +4122,7 @@ impl LlamaProvider {
                     .ok_or_else(overflow)
             })
             .transpose()?;
-        Ok(LoadMemoryEstimate {
+        let base = LoadMemoryEstimate {
             payload_bytes: payload,
             host_required_bytes: host_required,
             device_required_bytes: device_required,
@@ -4125,7 +4134,8 @@ impl LlamaProvider {
             cast_copy_bytes: on_device(working.cast),
             quantized_copy_bytes: on_device(working.copy),
             graph_param_cache_bytes: graph_param_cache,
-        })
+        };
+        Ok((base, draft))
     }
 
     /// Load from an HF snapshot directory (config.json + tokenizer.json + safetensors shards).

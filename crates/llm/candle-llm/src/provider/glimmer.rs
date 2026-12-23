@@ -13,17 +13,41 @@ pub(super) fn preflight(
     spec: &LoadSpec,
     raw: &Value,
     requested: Option<GlimmerMode>,
-) -> CoreResult<(GlimmerPackage, GlimmerMode)> {
+) -> CoreResult<(GlimmerPackage, GlimmerMode, Option<LoadMemoryEstimate>)> {
     let package = GlimmerPackage::parse(raw)?;
     let mode = crate::models::glimmer_source::qualified_mode(spec, package, requested)?;
-    if let Some(path) = spec
+    let draft = spec
         .draft_source
         .as_deref()
         .or(spec.block_draft_source.as_deref())
-    {
-        draft_estimate(spec, Path::new(path), raw, true)?;
-    }
-    Ok((package, mode))
+        .map(|path| draft_estimate(spec, Path::new(path), raw, true))
+        .transpose()?;
+    Ok((package, mode, draft))
+}
+
+/// Public estimates price the requested combination. The loader admits the
+/// target and optional draft separately so it can report a capacity refusal.
+pub(super) fn requested_estimate(
+    mut target: LoadMemoryEstimate,
+    draft: Option<LoadMemoryEstimate>,
+) -> CoreResult<LoadMemoryEstimate> {
+    let Some(draft) = draft else {
+        return Ok(target);
+    };
+    let add = |a: u64, b| {
+        a.checked_add(b)
+            .ok_or_else(|| CoreError::Load("Glimmer combined load size overflow".into()))
+    };
+    target.host_required_bytes = add(target.host_required_bytes, draft.host_required_bytes)?;
+    let (Some(device), Some(extra)) = (target.device_required_bytes, draft.device_required_bytes)
+    else {
+        return Err(CoreError::Load("missing Glimmer CUDA load estimate".into()));
+    };
+    target.device_required_bytes = Some(add(device, extra)?);
+    target.payload_bytes = add(target.payload_bytes, draft.payload_bytes)?;
+    target.source_bytes = add(target.source_bytes, draft.source_bytes)?;
+    // DFlash2 is eager and shares the target's prefix cache budget.
+    Ok(target)
 }
 
 pub(super) fn draft_estimate(
