@@ -145,6 +145,7 @@ fn validate_pair(p: &Pair, a: &Tensor, b: &Tensor, device: &Device) -> Result<()
 impl CausalLm {
     /// Host staging, device source + scratch, and persistent FP32 bytes.
     pub(crate) fn glimmer_lora_load_bytes(adapter: &Adapter) -> core_llm::Result<(u64, u64, u64)> {
+        core_llm::check_load_canceled()?;
         let identity = &adapter.identity;
         let bytes = factor_bytes(&adapter.projections, identity.use_rslora)
             .map_err(crate::error::to_core)?;
@@ -192,6 +193,7 @@ impl CausalLm {
         let weights = Weights::from_file(&adapter.weights_path, &self.device)
             .map_err(crate::error::to_core)?;
         let layers = prepare(&adapter.projections, &weights).map_err(crate::error::to_core)?;
+        core_llm::check_load_canceled()?;
         adapter.geometry.ensure_unchanged()?;
         let workspace = layers
             .iter()
@@ -206,12 +208,18 @@ impl CausalLm {
                     .map(LlamaLayer::glimmer_slots)
                     .collect::<Result<Vec<_>>>()
                     .map_err(crate::error::to_core)?;
+                // One cancellation boundary before the infallible commit.
+                // An interrupted preparation must never install a partial stack.
+                core_llm::check_load_canceled()?;
                 for ((attention, mlp), factors) in slots.into_iter().zip(layers) {
                     *attention = factors.clone();
                     *mlp = factors;
                 }
             }
-            Stack::Sequential(stack) => stack.glimmer_lora = layers,
+            Stack::Sequential(stack) => {
+                core_llm::check_load_canceled()?;
+                stack.glimmer_lora = layers;
+            }
         }
         self.glimmer_lora_workspace_per_row = workspace;
         Ok(())
@@ -226,6 +234,7 @@ fn prepare(pairs: &[Pair], weights: &Weights) -> Result<Vec<Layer>> {
     }
     let mut slots: Vec<Slots> = (0..g::NUM_LAYERS).map(|_| Slots::default()).collect();
     for p in pairs {
+        core_llm::check_load_canceled().map_err(|_| Error::Canceled)?;
         let a = weights.require(&p.lora_a_key)?;
         let b = weights.require(&p.lora_b_key)?;
         validate_pair(p, a, b, weights.device())?;
@@ -349,6 +358,27 @@ mod tests {
                 4 * (g::HIDDEN_SIZE + 1 + 4 * g::INTERMEDIATE_SIZE) as u64
             );
         }
+    }
+
+    #[test]
+    fn canceled_preparation_refuses_before_factor_conversion_and_can_retry() {
+        let p = pairs().remove(0);
+        let dev = Device::Cpu;
+        let a = Tensor::zeros((p.rank as usize, p.in_features), DType::F32, &dev).unwrap();
+        let b = Tensor::zeros((p.out_features, p.rank as usize), DType::F32, &dev).unwrap();
+        let weights = Weights::from_map(
+            HashMap::from([(p.lora_a_key.clone(), a), (p.lora_b_key.clone(), b)]),
+            dev,
+        );
+        let cancel = CancelFlag::new();
+        let _scope = core_llm::install_load_cancel(Some(cancel.clone()));
+        cancel.cancel();
+        assert!(matches!(
+            prepare(std::slice::from_ref(&p), &weights),
+            Err(Error::Canceled)
+        ));
+        cancel.reset();
+        assert!(prepare(&[p], &weights).is_ok());
     }
 
     #[test]
