@@ -35,7 +35,8 @@ env:
   CARGO_PROFILE_TEST_BUILD_OVERRIDE_STRIP: none
   CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP: none
   MODEL_PROOF_SCRIPT: >-
-    ${{ inputs.flux1_pair == 'none' && fromJSON(inputs.request).selection == 'scail2-plural-fit' && 'scail2_plural_fit.py'
+    ${{ fromJSON(inputs.request).selection == 'glimmer-reference' && 'glimmer_reference.py'
+    || inputs.flux1_pair == 'none' && fromJSON(inputs.request).selection == 'scail2-plural-fit' && 'scail2_plural_fit.py'
     || inputs.flux1_pair == 'none' && fromJSON(inputs.request).selection == 'wan-curated-tier1' && 'wan_tier1_comparison.py'
     || inputs.flux1_pair == 'none' && contains(fromJSON('["mochi-tier1","scail2-tier1"]'), fromJSON(inputs.request).selection) && 'video_tier1_comparison.py'
     || inputs.flux1_pair == 'none' && fromJSON(inputs.request).selection == 'sga-dec1-pilots' && 'sga_dec1_pilot_comparison.py'
@@ -63,7 +64,7 @@ jobs:
           ref: ${{ github.sha }}
           # Paired video proofs verify their migration base as an ancestor before building; the
           # adapter, terminal and Dec 1 pilot pairs verify their exact ancestor with bounded history.
-          fetch-depth: ${{ (fromJSON(inputs.request).selection == 'wan-curated-tier1' || contains(fromJSON('["mochi-tier1","scail2-tier1"]'), fromJSON(inputs.request).selection)) && '0' || (env.MODEL_PROOF_SCRIPT == 'sga_adapter_comparison.py' || env.MODEL_PROOF_SCRIPT == 'sga_terminal_comparison.py' || env.MODEL_PROOF_SCRIPT == 'sga_dec1_pilot_comparison.py') && '128' || '1' }}
+          fetch-depth: ${{ (fromJSON(inputs.request).glimmer_reference || fromJSON(inputs.request).selection == 'wan-curated-tier1' || contains(fromJSON('["mochi-tier1","scail2-tier1"]'), fromJSON(inputs.request).selection)) && '0' || (env.MODEL_PROOF_SCRIPT == 'sga_adapter_comparison.py' || env.MODEL_PROOF_SCRIPT == 'sga_terminal_comparison.py' || env.MODEL_PROOF_SCRIPT == 'sga_dec1_pilot_comparison.py') && '128' || '1' }}
           persist-credentials: false
       - name: Install pinned uv on Linux
         if: runner.os == 'Linux'
@@ -96,16 +97,54 @@ jobs:
           paired = setup in ("wan-curated-tier1", "mochi-tier1", "scail2-tier1")
           fresh_source = paired or plan.get("protocol") == "scail2-plural-fit-v1"
           canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"), allow_nan=False).encode() if fresh_source else b""
-          row = {"runner": plan["runner"], "asset_setup": setup, "paired_source": paired, "fresh_source": fresh_source,
+          row = {"runner": plan["runner"], "asset_setup": setup, "glimmer": "glimmer_reference" in plan, "paired_source": paired, "fresh_source": fresh_source,
                  "video_plan_sha256": hashlib.sha256(canonical).hexdigest() if canonical else ""}
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               print("matrix=" + json.dumps({"include": [row]}, separators=(",", ":")), file=output)
           PYTHON
 
+  glimmer-reference:
+    name: Independent Glimmer BF16 and FP32 reference
+    needs: plan
+    if: github.event_name == 'workflow_dispatch' && fromJSON(needs.plan.outputs.matrix).include[0].asset_setup == 'glimmer-reference'
+    runs-on: ${{ fromJSON(needs.plan.outputs.matrix).include[0].runner }}
+    timeout-minutes: 210
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: '0.12.3'
+          enable-cache: false
+      - name: Install reviewed CPython 3.12 on Windows
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-llm\install-reviewed-cpython-3-12.cmd
+      - name: Generate both witnesses under the physical GPU0 lease
+        shell: cmd
+        env:
+          MODEL_PROOF_REQUEST: ${{ inputs.request }}
+        run: |
+          set "VENV=%RUNNER_TEMP%\glimmer-venv-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
+          set "PYTHON=%VENV%\Scripts\python.exe"
+          uv venv --no-config --python "%REVIEWED_PYTHON%" "%VENV%" || exit /b 1
+          uv pip install --no-config --index https://download.pytorch.org/whl/cu130 --index-strategy unsafe-first-match --only-binary=:all: --require-hashes --python "%PYTHON%" -r .github/requirements/real-weights-sensenova-loop-reference-windows-x64-py312.txt || exit /b 1
+          "%PYTHON%" -I scripts\ci\glimmer_reference.py --execute --backend candle-cuda --request-env MODEL_PROOF_REQUEST --expected-sha "%GITHUB_SHA%"
+      - name: Publish the complete sealed reference
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-reference-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-reference-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+
   prove:
+    permissions:
+      contents: read
+      actions: read
     name: Explicit ${{ inputs.backend }} model tests
     needs: plan
-    if: ${{ fromJSON(inputs.request).selection != 'flux1-asset-inventory' }}
+    if: ${{ fromJSON(inputs.request).selection != 'flux1-asset-inventory' && fromJSON(inputs.request).selection != 'glimmer-reference' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 360
     strategy:
@@ -148,7 +187,7 @@ jobs:
           path: ${{ env.MODEL_PROOF_CWD }}
           ref: ${{ github.sha }}
           # Paired video proofs verify their migration base as an ancestor before building.
-          fetch-depth: ${{ matrix.paired_source && '0' || (env.MODEL_PROOF_SCRIPT == 'sga_adapter_comparison.py' || env.MODEL_PROOF_SCRIPT == 'sga_terminal_comparison.py' || env.MODEL_PROOF_SCRIPT == 'sga_dec1_pilot_comparison.py') && '128' || '1' }}
+          fetch-depth: ${{ (matrix.paired_source || matrix.glimmer) && '0' || (env.MODEL_PROOF_SCRIPT == 'sga_adapter_comparison.py' || env.MODEL_PROOF_SCRIPT == 'sga_terminal_comparison.py' || env.MODEL_PROOF_SCRIPT == 'sga_dec1_pilot_comparison.py') && '128' || '1' }}
           persist-credentials: false
       - name: Own disposable Windows proof storage
         if: runner.os == 'Windows' && !matrix.fresh_source
@@ -380,6 +419,15 @@ jobs:
           >>"%GITHUB_ENV%" echo MINIMAX_H3_SNAPSHOT=%MINIMAX_H3_SNAPSHOT%
           >>"%GITHUB_ENV%" echo MINIMAX_H3_REFMOD_DIT=%MINIMAX_H3_REFMOD_DIT%
           >>"%GITHUB_ENV%" echo MINIMAX_H3_REFMOD_TE=%MINIMAX_H3_REFMOD_TE%
+      - name: Verify exact Glimmer reference source and successful artifact
+        if: matrix.glimmer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODEL_PROOF_HUB_ROOT: ${{ inputs.backend == 'mlx' && vars.MLX_GEN_MODELS_ROOT || vars.CANDLE_GEN_MODELS_ROOT }}
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then PYTHON=python3.12; else PYTHON="$REVIEWED_PYTHON"; fi
+          "$PYTHON" -I scripts/ci/glimmer_reference_artifact.py
       - name: Stage and bind declared pinned Hub snapshots (Linux/macOS)
         working-directory: ${{ env.MODEL_PROOF_CWD }}
         if: matrix.asset_setup == 'hub-snapshots' && runner.os != 'Windows'
