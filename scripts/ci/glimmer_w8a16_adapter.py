@@ -34,6 +34,8 @@ SITES = dict(q=4096, k=256, gate=4096)
 EXTRA_BYTES = 512 << 20
 RAW_BYTES = 416 << 20
 REPORT_BYTES = 4 << 20
+NUMERIC_FAILURE = 'native adapted numerical row exceeds independent bound'
+FIDELITY_FAILURE = 'native adapted Q8 fidelity to same adapted BF16 failed'
 
 
 def geometry():
@@ -84,6 +86,25 @@ def window():
     return case
 
 
+def plain_rows(archive, rows, receipt):
+    case, = [c for c in receipt['result']['cases'] if c['name'] == 'window']
+    names = archive.namelist()
+    verified = {}
+    for key, shape in raw.matrix_shapes(window()).items():
+        name = f'window.{key}.native.f32le'
+        member = 'rows/' + name
+        size = 4 * math.prod(shape)
+        if names.count(member) != 1 or archive.getinfo(member).file_size != size:
+            raise ValueError('missing, duplicate or wrong-sized prior matrix')
+        data = archive.read(member)
+        sha = hashlib.sha256(data).hexdigest()
+        if (len(data) != size or canonical(rows.get(name)) != canonical(dict(shape=shape, sha256=sha))
+                or receipt['files'].get(member) != sha):
+            raise ValueError('prior matrix disagrees with child or receipt')
+        verified[key] = sha, case[key]
+    return verified
+
+
 def authenticate_prior():
     with prior_archive(PRIOR, 'glimmer-adapter-native-diagnostic', 'failure', REPORT_BYTES) as archive:
         if archive.getinfo('unaccepted.json').file_size > 4096:
@@ -97,14 +118,13 @@ def authenticate_prior():
         if sum(m.file_size for m in archive.infolist()) > 64 << 20:
             raise ValueError('oversized prior plain archive')
         content = archive.read('receipt.json')
-        if hashlib.sha256(content).hexdigest() != PLAIN_RECEIPT or json.loads(content)['accepted'] is not True:
+        receipt = json.loads(content)
+        if hashlib.sha256(content).hexdigest() != PLAIN_RECEIPT or receipt['accepted'] is not True:
             raise ValueError('wrong original plain W8A16 receipt')
         child = archive.read('rows/native.json')
-        if hashlib.sha256(child).hexdigest() != json.loads(content)['files']['rows/native.json']:
+        if hashlib.sha256(child).hexdigest() != receipt['files']['rows/native.json']:
             raise ValueError('plain W8A16 child changed')
-        rows = json.loads(child)['rows']
-        case, = [c for c in json.loads(content)['result']['cases'] if c['name'] == 'window']
-        return {key: (rows[f'window.{key}.native.f32le']['sha256'], case[key]) for key in raw.matrix_shapes(window())}
+        return plain_rows(archive, json.loads(child)['rows'], receipt)
 
 
 def inventory():
@@ -165,9 +185,9 @@ def compare(folder, roots, hashes, plain):
             try:
                 gate = peft.verify_native_rows(path, oracle, req, case, key, shape, base, adapted)
             except ValueError as error:
-                if str(error) not in ('native adapted numerical row exceeds independent bound',
-                                      'native adapted Q8 fidelity to same adapted BF16 failed',
-                                      'native adapted stable top token differs'):
+                # Stable top IDs have margin > 2 * max_abs. A flip after
+                # passing the row bound contradicts the calibrated gate.
+                if str(error) not in (NUMERIC_FAILURE, FIDELITY_FAILURE):
                     raise
                 forced = case['forced_ids'] if key == 'logits' else None
                 cross = raw.analyze_matrix(path, shadow, shape, adapted/primary.name, forced)[3]
@@ -241,9 +261,57 @@ def verify_runtime(document, runtime):
         raise ValueError('missing workspace or insufficient extra adapter comparison allowance')
 
 
+def verify_delta(values, logits):
+    keys = {'max_relative_rmse', 'max_relative_abs', 'max_cosine_distance'}
+    if logits:
+        keys.update(('max_case_mean_kl_nats', 'max_case_mean_js_nats', 'mean_top5_overlap',
+                     'max_case_mean_nll_increase_nats'))
+    parity.exact_keys(values, keys, 'comparison with reference')
+    for k, v in values.items():
+        if type(v) is not float or not math.isfinite(v) or (v < 0 and k != 'max_case_mean_nll_increase_nats'):
+            raise ValueError('invalid adapted comparison metric')
+    if (values['max_cosine_distance'] > 2 or logits and
+            (values['mean_top5_overlap'] > 1 or values['max_case_mean_js_nats'] > math.log(2) + 1e-12)):
+        raise ValueError('out-of-range adapted comparison metric')
+
+
+def verify_gate(gate, limits, worst, margins):
+    # The shared verifier checks numerical rows before the BF16 fidelity
+    # comparison. A numeric miss can therefore coexist with a fidelity miss.
+    if not isinstance(gate, dict):
+        raise ValueError('missing typed adapter comparison')
+    fields = {'limits', 'adapted_bf16_fidelity'}
+    fields.update(('failure',) if 'failure' in gate else ('errors', 'stable_top_ids', 'unadapted_delta'))
+    parity.exact_keys(gate, fields, 'adapted comparison')
+    observed = gate['limits']
+    if not raw.equivalent(observed, limits) or not all(type(x) is float and nonnegative(x) for x in observed.values()):
+        raise ValueError('incorrect frozen gate')
+    fidelity = gate['adapted_bf16_fidelity']
+    verify_delta(fidelity, bool(margins))
+    if any(worst[k] > limits[k] for k in limits):
+        failure = NUMERIC_FAILURE
+    elif any(v > peft.fmt.Q8_FIDELITY[k] for k, v in fidelity.items() if k in peft.fmt.Q8_FIDELITY):
+        failure = FIDELITY_FAILURE
+    else:
+        failure = None
+    if failure is not None:
+        if gate.get('failure') != failure:
+            raise ValueError('wrong adapted failure reason')
+        return
+    stable = sum(margin > 2*limits['max_abs'] for margin in margins)
+    if ('failure' in gate or canonical(gate['errors']) != canonical(worst)
+            or not parity.integer(gate['stable_top_ids'], stable, stable)):
+        raise ValueError('inconsistent adapted gate outcome')
+    verify_delta(gate['unadapted_delta'], bool(margins))
+
+
 def verify_matrices(matrices, roots):
     case = window()
     shapes = raw.matrix_shapes(case)
+    oracle = roots['adapter_reference']
+    gates = {key: raw.analyze_matrix(oracle / f'window.{key}.primary.f32le', oracle / f'window.{key}.shadow.f32le',
+                                     shape, forced=case['forced_ids'] if key == 'logits' else None)
+             for key, shape in shapes.items()}
     parity.exact_keys(matrices, ('plain', *ARMS), 'window arms')
     for arm, results in matrices.items():
         parity.exact_keys(results, shapes, 'window matrices')
@@ -254,21 +322,16 @@ def verify_matrices(matrices, roots):
             record = results[key]
             parity.exact_keys(record, ('rows', 'gate'), 'observed rows')
             gate, rows = record['gate'], record['rows']
-            oracle = roots['adapter_reference']
-            limits = raw.analyze_matrix(oracle / f'window.{key}.primary.f32le',
-                                        oracle / f'window.{key}.shadow.f32le', shape)[0]
-            if not raw.equivalent(gate['limits'], limits) or len(rows) != shape[0]:
-                raise ValueError('incorrect frozen gate or predictors')
+            limits, _, margins, _ = gates[key]
+            if not isinstance(rows, list) or len(rows) != shape[0]:
+                raise ValueError('incorrect frozen predictors')
             for i, row in enumerate(rows):
                 parity.exact_keys(row, raw.METRICS, 'row distances')
-                if not all(nonnegative(error) for error in row.values()):
+                if not all(type(error) is float and nonnegative(error) for error in row.values()) or row['cosine_distance'] > 2:
                     raise ValueError('invalid adapted numerical metrics')
                 failures.extend((key, i, k, v, limits[k]) for k, v in row.items() if v > limits[k])
             worst = {k: max(row[k] for row in rows) for k in limits}
-            failed = any(worst[k] > limits[k] for k in limits)
-            if (failed != (gate.get('failure') == 'native adapted numerical row exceeds independent bound')
-                    or 'failure' not in gate and gate['errors'] != worst):
-                raise ValueError('inconsistent adapted gate outcome')
+            verify_gate(gate, limits, worst, margins)
         if arm == 'stock':
             verify_stock(failures)
 

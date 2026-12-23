@@ -1,9 +1,13 @@
 """No-model controls for the private W8A16 PEFT diagnostic."""
 import copy
+import hashlib
+import io
 import math
 from pathlib import Path
 import tempfile
 import unittest
+import zipfile
+from unittest import mock
 
 from scripts.ci import glimmer_native as g, glimmer_w8a16_adapter as w
 
@@ -95,3 +99,58 @@ class AdapterWindow(unittest.TestCase):
                     dict(first_row=None), dict(predictor_max_abs=.02)):
             with self.assertRaises(ValueError):
                 w.check_delta(dict(d, **bad), 256, False)
+
+    def test_prior_member_requires_both_manifests_and_actual_bytes(self):
+        name = 'window.tap1.native.f32le'
+        member = 'rows/' + name
+        data = bytes(8)
+        sha = hashlib.sha256(data).hexdigest()
+
+        def check(content=data, shape=None, child_sha=sha, outer_sha=sha):
+            rows = {name: dict(shape=shape or [1, 2], sha256=child_sha)}
+            receipt = dict(files={member: outer_sha}, result=dict(cases=[dict(name='window', tap1={})]))
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, 'w') as z:
+                if content is not None:
+                    z.writestr(member, content)
+            with zipfile.ZipFile(buffer) as z, mock.patch.object(w.raw, 'matrix_shapes', return_value={'tap1': [1, 2]}):
+                return w.plain_rows(z, rows, receipt)
+
+        self.assertEqual(check(), {'tap1': (sha, {})})
+        for bad in (dict(content=None), dict(content=data[:-1]), dict(shape=[2, 1]), dict(content=b'1'*8),
+                    dict(child_sha='b'*64), dict(outer_sha='b'*64), dict(outer_sha='b'*64, child_sha='b'*64)):
+            with self.assertRaises(ValueError):
+                check(**bad)
+
+    def test_adapted_gate_exact_outcome_and_private_field_refusals(self):
+        limits = dict.fromkeys(w.raw.METRICS, .25)
+        errors = dict.fromkeys(w.raw.METRICS, .125)
+        relative = dict(max_relative_rmse=.01, max_relative_abs=.03, max_cosine_distance=.001)
+        logits = dict(relative, mean_top5_overlap=.8, max_case_mean_kl_nats=.001,
+                      max_case_mean_js_nats=.001, max_case_mean_nll_increase_nats=-.01)
+        gate = dict(errors=errors, limits=limits, stable_top_ids=1,
+                    unadapted_delta=logits, adapted_bf16_fidelity=logits)
+        margins = [.5, .75]
+        w.verify_gate(gate, limits, errors, margins)
+        w.verify_gate(dict(gate, stable_top_ids=0, unadapted_delta=relative,
+                           adapted_bf16_fidelity=relative), limits, errors, [])
+        miss = dict(max_abs=.5, rmse=.125, cosine_distance=.125)
+        numeric = dict(failure=w.NUMERIC_FAILURE, limits=limits, adapted_bf16_fidelity=logits)
+        fidelity = dict(numeric, failure=w.FIDELITY_FAILURE,
+                        adapted_bf16_fidelity=dict(logits, max_relative_rmse=1.))
+        w.verify_gate(numeric, limits, miss, margins)
+        w.verify_gate(fidelity, limits, errors, margins)
+        for bad in (dict(gate, raw=[1]), dict(gate, stable_top_ids=True), dict(gate, stable_top_ids=2),
+                    dict(gate, limits=dict(limits, max_abs=.5)), dict(gate, errors=dict(errors, rmse=math.nan)),
+                    dict(gate, unadapted_delta=dict(logits, mean_top5_overlap=1.1)),
+                    dict(gate, unadapted_delta=relative), dict(gate, adapted_bf16_fidelity=relative),
+                    dict(gate, adapted_bf16_fidelity=dict(logits, max_relative_abs=math.inf)),
+                    dict(gate, adapted_bf16_fidelity=dict(logits, max_relative_rmse=1.)),
+                    dict(gate, adapted_bf16_fidelity=dict(logits, raw=[])), numeric,
+                    dict(numeric, failure='unknown'), dict(numeric, failure=w.FIDELITY_FAILURE),
+                    dict(fidelity, failure=w.NUMERIC_FAILURE), dict(fidelity, stable_top_ids=1)):
+            with self.assertRaises(ValueError):
+                w.verify_gate(bad, limits, errors, margins)
+        for bad in (dict(numeric, failure=w.FIDELITY_FAILURE), dict(numeric, raw=[1]), gate):
+            with self.assertRaises(ValueError):
+                w.verify_gate(bad, limits, miss, margins)
