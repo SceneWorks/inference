@@ -91,10 +91,36 @@ class ForwardComparisonTests(unittest.TestCase):
                 if mode == 'success':
                     execute()
                 else:
-                    with self.assertRaises(ValueError):
+                    with patch('builtins.print') as report, self.assertRaises(ValueError) as failure:
                         execute()
+                    if mode == 'unknown':
+                        message = 'forward boundaries=retained-completion-unverified'
+                        self.assertEqual(failure.exception.__notes__, [message])
+                        report.assert_called_once_with(message, file=forward.sys.stderr, flush=True)
+                    else:
+                        report.assert_not_called()
                 self.assertEqual(raw.exists(), mode == 'unknown')
                 self.assertEqual((out/'receipt.json').read_bytes(), b'local claim')
+
+    def test_cleanup_error_preserves_original_rejection(self):
+        for secondary in (ValueError('foreign'), OSError('private')):
+            with self.subTest(error=type(secondary)), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                out = root/'training'
+                out.mkdir()
+                primary = ValueError('original')
+                with patch.object(forward, '_discard', side_effect=secondary), \
+                        patch('builtins.print', side_effect=BrokenPipeError) as report:
+                    with self.assertRaises(ValueError) as failure:
+                        with forward.disposable(root, out):
+                            raise primary
+                    self.assertIs(failure.exception, primary)
+                    message = 'forward boundaries=cleanup-refused-or-incomplete'
+                    self.assertEqual(primary.__notes__, [message])
+                    report.assert_called_once_with(message, file=forward.sys.stderr, flush=True)
+                    with self.assertRaises(type(secondary)):
+                        with forward.disposable(root, out):
+                            pass
 
     def test_cleanup_refuses_linked_or_foreign_members(self):
         for mode in ('directory','file','foreign'):

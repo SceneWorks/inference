@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import shutil
+import sys
 from contextlib import contextmanager
 
 from scripts.ci import glimmer_training_artifact as artifact, glimmer_training_rms as rms
@@ -99,11 +100,33 @@ def disposable(root, out):
             raise ValueError('missing closed CUDA process tree')
         return watch
 
+    def cleanup():
+        if not terminal:
+            return 'retained-completion-unverified'
+        _discard(root, out, original)
+        return None
+
     try:
         yield run
-    finally:
-        if terminal:
-            _discard(root, out, original)
+    except BaseException as error:
+        try:
+            reason = cleanup()
+        except Exception:
+            reason = 'cleanup-refused-or-incomplete'
+        if reason:
+            # The caller reports only the primary exception type. Emit a
+            # fixed status here, without any path or secondary error text.
+            message = 'forward boundaries=' + reason
+            error.add_note(message)
+            try:
+                print(message, file=sys.stderr, flush=True)
+            except Exception:
+                pass
+        raise
+    else:
+        reason = cleanup()
+        if reason:
+            raise ValueError('forward boundaries=' + reason)
 
 
 def inventory(out):
