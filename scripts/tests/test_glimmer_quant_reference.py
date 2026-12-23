@@ -2,8 +2,11 @@
 from copy import deepcopy
 import hashlib
 import json
+import math
 from pathlib import Path
 import os
+import struct
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -14,6 +17,7 @@ import yaml
 
 from scripts.ci import glimmer_quant_reference as ctrl
 from scripts.ci import glimmer_quant_reference_formats as formats
+from scripts.ci import glimmer_quant_reference_artifact as artifact
 from scripts.media_campaign_supervisor import (
     canonical, load_policy, runtime_guarded_admission, SupervisionError,
 )
@@ -375,6 +379,176 @@ class GlimmerQuantReferenceTests(unittest.TestCase):
 
 def bf16_gib():
     return ctrl.bf16.GIB
+
+
+class QuantFormatMetadataTests(unittest.TestCase):
+    def test_frozen_exact_header_counts_and_distinct_kv_modes(self):
+        expected = {"int4": (2772, 16019885056), "nvfp4": (2778, 17401086400),
+                    "mlx_q8": (2872, 31708092416), "candle_q8": (1436, 31708092416)}
+        for build, (count, payload) in expected.items():
+            headers = formats.expected_headers(build)
+            self.assertEqual(len(headers), count)
+            self.assertEqual(sum(formats.WIDTH[dt] * math.prod(shape)
+                                 for dt, shape in headers.values()), payload)
+        self.assertEqual(formats.INDEX_TOTAL_SIZE["nvfp4"], 17401429896)
+        self.assertEqual(formats.expected_headers("mlx_q8")["lm_head.weight"], ["U32", [202048, 1664]])
+        self.assertEqual(formats.expected_headers("candle_q8")["lm_head.weight"], ["U8", [202048, 208, 34]])
+        self.assertEqual(len(formats.MODES["int4"]), 4)
+        self.assertIn("mixed-bf16kv", formats.MODES["nvfp4"])
+
+    def test_header_only_bounds_duplicate_and_extent_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model.safetensors"
+            def make(header, payload):
+                path.write_bytes(struct.pack("<Q", len(header)) + header + payload)
+            make(b'{"w":{"dtype":"U8","shape":[2],"data_offsets":[0,2]}}', b"\x01\x02")
+            self.assertEqual(formats.read_shard_header(path), {"w": ["U8", [2]]})
+            for header in (b'{"w":{"dtype":"U8","shape":[2],"data_offsets":[0,3]}}',
+                           b'{"w":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}}',
+                           b'{"w":{"dtype":"U8","shape":[2],"data_offsets":[0,2]},"w":{}}'):
+                make(header, b"\x01\x02")
+                with self.assertRaises((ValueError, KeyError)):
+                    formats.read_shard_header(path)
+
+    def test_exact_prepared_q8_identity_and_format_documents(self):
+        manifest = json.loads((ctrl.ROOT / ctrl.MODEL_FILES).read_bytes())
+        base = ctrl.bf16.pinned_build(manifest)
+        for build in ("mlx_q8", "candle_q8"):
+            backend = build.removesuffix("_q8")
+            geometry = formats.q8_precision(build)
+            names = {k for k in base['sha256'] if k.endswith(".safetensors")} | set(formats.SOURCE_SIDECARS) | {
+                "config.json", "model.safetensors.index.json", "PRECISION.json", "SOURCE_REVISION.json", "README.md"}
+            rows = [dict(path=name, sha256=formats.SOURCE_SIDECARS.get(name, "a" * 64), size=1) for name in sorted(names)]
+            fake = {"builds": [r for r in manifest["builds"] if r["build"] != build] + [
+                dict(build=build, repository=f"SceneWorks/muse-glimmer-1.5-30b-{backend}-q8", revision="b" * 40, files=rows)]}
+            selected = formats.pinned_model(build, fake)
+            cfg = deepcopy(json.loads((formats.DATA / "geometry.json").read_bytes())["publisher"]["bf16"]["config"])
+            cfg["quantization"] = {"bits": 8, "group_size": 64} if backend == "mlx" else {"bits": 8, "storage": "ggml"}
+            precision = dict(backend=backend, recipe=formats.Q8_RECIPES[backend], packed=718, retained=718,
+                             packed_values=29701505024, retained_values=75121664, tensors=geometry)
+            receipt = dict(schema_version=1, build=build, backend=backend, tier="q8", producer="SceneWorks/inference",
+                           source_repo=base["repo"], source_revision=base["revision"], source_config_sha256=base["sha256"]["config.json"],
+                           source_index_sha256=base["sha256"]["model.safetensors.index.json"],
+                           source_files={**base["sha256"], **formats.SOURCE_SIDECARS}, producer_revision="c"*40,
+                           producer_tree="d"*40, cargo_lock_sha256="e"*64, license="Apache-2.0", usage_policy="USAGE_POLICY.md",
+                           command=f"prepare_glimmer_{backend}_q8 <source> <output>", recipe=precision["recipe"],
+                           files=[r for r in rows if r["path"] != "SOURCE_REVISION.json"])
+            producer = formats.verify_q8_documents(build, precision, receipt, cfg, base, selected)
+            revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=formats.ROOT).decode().strip()
+            tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=formats.ROOT).decode().strip()
+            lock = subprocess.check_output(["git", "show", "HEAD:Cargo.lock"], cwd=formats.ROOT)
+            producer.update(producer_revision=revision, producer_tree=tree, cargo_lock_sha256=hashlib.sha256(lock).hexdigest())
+            formats.verify_q8_producer(producer, revision, selected)
+            with self.assertRaises(ValueError):
+                formats.verify_q8_producer(dict(producer, producer_tree="1"*40), revision, selected)
+            for mutation in (dict(receipt, source_revision="f" * 40), dict(receipt, recipe="alternate"),
+                             dict(receipt, files=receipt["files"][:-1])):
+                with self.assertRaises(ValueError):
+                    formats.verify_q8_documents(build, precision, mutation, cfg, base, selected)
+            malformed = deepcopy(precision)
+            malformed["tensors"]["lm_head.weight"]["source"][1][0] += 1
+            with self.assertRaises(ValueError):
+                formats.verify_q8_documents(build, malformed, receipt, cfg, base, selected)
+
+    def test_exact_shape_inventory_and_operator_equation_digests(self):
+        observed = artifact.cases()
+        self.assertEqual(sum(artifact.matrix_shapes(c)["logits"][0] for c in observed), 48)
+        for c in observed:
+            shapes = artifact.matrix_shapes(c)
+            self.assertEqual([k for k in shapes if k.startswith("tap")], [f"tap{i}" for i in formats.TAP_LAYERS])
+            self.assertEqual(shapes["tap49"], [shapes["logits"][0], 6656])
+        bytes_ = 8 * sum(math.prod(shape) for c in observed for shape in artifact.matrix_shapes(c).values())
+        self.assertLess(bytes_, artifact.MAX_BYTES)
+        for build in formats.MODES:
+            for w in formats.operator_expected(build):
+                if "projections" in w:
+                    self.assertEqual([item["shape"][0] for item in w["projections"]], [1, 8, 9, 1025])
+                    self.assertEqual(w["projections"][0]["sha256"], hashlib.sha256(struct.pack("<f", w["fixture"]["dot"]) * 16).hexdigest())
+
+    def test_format_parity_and_bf16_fidelity_independent_comparisons(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            primary, shadow, base = (root / label for label in ("primary", "shadow", "bf16"))
+            p = [1., 2., 3., 4., 5.] * 2
+            primary.write_bytes(struct.pack("<10f", *p))
+            shadow.write_bytes(struct.pack("<10f", *p))
+            base.write_bytes(struct.pack("<10f", *[2., 4., 6., 8., 10.] * 2))
+            limits, top, margin, quality = artifact.analyze_matrix(primary, shadow, [2, 5], base, [4])
+            self.assertEqual(limits, {"max_abs": 0., "rmse": 0., "cosine_distance": 0.})
+            self.assertEqual(top, [4, 4])
+            self.assertEqual(margin, [1., 1.])
+            self.assertAlmostEqual(quality["max_relative_rmse"], .5)
+            self.assertAlmostEqual(quality["max_relative_abs"], .5)
+            self.assertGreater(quality["max_case_mean_kl_nats"], 0.)
+            case = artifact.cases()[0]
+            result = dict(case)
+            result.update({k: (dict(bf16_fidelity=quality) if k == "logits" else {}) for k in artifact.matrix_shapes(case)})
+            self.assertFalse(artifact.fidelity_decision("mlx_q8", [result])["passed"])
+            self.assertIsNone(artifact.fidelity_decision("int4", [result])["passed"])
+            shadow.write_bytes(struct.pack("<10f", *p[:-1], float("nan")))
+            with self.assertRaises(ValueError):
+                artifact.analyze_matrix(primary, shadow, [2, 5])
+
+    def test_reference_artifact_refuses_resealed_limits_and_native_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "quant"
+            bf16 = Path(directory) / "bf16"
+            root.mkdir()
+            bf16.mkdir()
+            case = dict(name="small", forced_ids=[4], media=[])
+            source = "c" * 40
+            coordinate = dict(source_sha="a"*40, run_id=31, run_attempt=1, artifact_id=32, artifact_sha256="b"*64)
+            request = dict(selection=ctrl.SELECTION, policy=ctrl.POLICY_ID, source_sha=source, download_missing=True,
+                           build="int4", mode="w4a8-q4kv", bf16_reference=coordinate)
+            model = formats.pinned_model("int4", json.loads((ctrl.ROOT / ctrl.MODEL_FILES).read_bytes()))
+            files = {ctrl.SCRIPT: "d" * 64}
+            shape = [2, 5]
+            raw = struct.pack("<10f", *([1.,2.,3.,4.,5.] * 2))
+            (root / "small.logits.primary.f32le").write_bytes(raw)
+            (root / "small.logits.shadow.f32le").write_bytes(raw)
+            (bf16 / "small.logits.bf16.f32le").write_bytes(raw)
+            native = Path(directory) / "native.f32le"
+            native.write_bytes(raw)
+            self.assertEqual(artifact.verify_native_rows(native, root, case, "logits", shape, bf16)["stable_top_ids"], 2)
+            native.write_bytes(struct.pack("<10f", *([1.,2.,3.,4.,6.] * 2)))
+            with self.assertRaises(ValueError):
+                artifact.verify_native_rows(native, root, case, "logits", shape, bf16)
+
+            witnesses = formats.operator_expected("int4")
+            device = dict(operator_witnesses=witnesses, compute_capability=[12,0])
+            conditions = dict(source_sha=source, dtype="bfloat16", shadow_dtype="float32", build="int4", mode="w4a8-q4kv",
+                              torch="2.11.0+cu130", device="cuda:0", device_uuid=ctrl.GPU0, tf32=False,
+                              teacher_forced=True, query_tile=128, output_row_tile=1024, reference_script_sha256=files[ctrl.SCRIPT])
+            bf16_receipt = "e" * 64
+            record = artifact.matrix_record(root, case, "logits", shape, bf16)
+            parsed = dict(**case, logits=record)
+            manifest = dict(schema=artifact.SCHEMA, model=model, request=request, sources=artifact.source_metadata(),
+                            bf16_receipt_sha256=bf16_receipt, calibration=formats.CALIBRATION, conditions=conditions,
+                            operator_witnesses=witnesses, nvfp4_scalar_bits={}, q8_producer_identity=None, cases=[parsed],
+                            bf16_fidelity_decision=artifact.fidelity_decision("int4", [parsed]))
+            (root / "device.json").write_bytes(formats.canonical(device))
+
+            def seal():
+                (root / "manifest.json").write_bytes(formats.canonical(manifest))
+                receipt = dict(source_sha=source, run_id=41, run_attempt=1, model=model, request=request,
+                               reference_files=files, reference_script_sha256=files[ctrl.SCRIPT], supervision={},
+                               manifest_sha256=artifact.file_digest(root / "manifest.json"), policy=ctrl.POLICY,
+                               bf16_receipt_sha256=bf16_receipt, device=device)
+                (root / "receipt.json").write_bytes(formats.canonical(receipt))
+            seal()
+            with mock.patch.object(artifact, "cases", return_value=[case]), \
+                    mock.patch.object(artifact, "matrix_shapes", return_value={"logits": shape}), \
+                    mock.patch.object(ctrl, "closure", return_value=(files, model)), \
+                    mock.patch.object(ctrl, "verify_execution"), \
+                    mock.patch.object(artifact.bf16_artifact, "verify_directory", return_value=bf16_receipt):
+                self.assertEqual(artifact.verify_directory(root, source, 41, 1, bf16), artifact.file_digest(root / "receipt.json"))
+                record["limits"]["max_abs"] = 1.
+                seal()
+                with self.assertRaisesRegex(ValueError, "altered quantized reference rows or limits"):
+                    artifact.verify_directory(root, source, 41, 1, bf16)
+                (root / "foreign").write_bytes(b"unexpected")
+                with self.assertRaisesRegex(ValueError, "unexpected or incomplete"):
+                    artifact.verify_directory(root, source, 41, 1, bf16)
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 import re
 import struct
+import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = ROOT / "crates/llm/testdata/glimmer"
@@ -78,9 +79,13 @@ def operator_expected(build):
                              "values": [x / 32 for x in [-127, -1, 0, 1, 127, 2, -2, 3]],
                              "k": 32, "dot": .375},
         "per_token_int8": {"input": [-127., -2.5, -1.5, -.5, 0., .5, 1.5, 2.5, 127.],
-                           "codes": [-127, -2, -2, 0, 0, 0, 2, 2, 127], "stored_fp16_scale": 1.},
+                           "codes": [-127, -2, -2, 0, 0, 0, 2, 2, 127], "stored_fp16_scale": 1.,
+                           "minimum_input": [x * 2.**-24 for x in [-2.5, -.5, .5, 2.5]],
+                           "minimum_codes": [-2, 0, 0, 2], "minimum_fp16_scale": 2.**-24},
         "global_q4kv": {"input": [-8., -7., -6., -5., -4., -3., -2., -1., 0., 1., 2., 3., 4., 5., 6., 7.] * 2,
-                        "codes": list(range(16)) * 2, "stored_fp16_scale": 1., "stored_fp16_offset": -8.},
+                        "codes": list(range(16)) * 2, "stored_fp16_scale": 1., "stored_fp16_offset": -8.,
+                        "constant_value": 2., "constant_fp16_scale": .13330078125, "constant_fp16_offset": 15.,
+                        "constant_decoded_value": 1.99951171875, "zero_fp16_scale": 2.**-24},
         "fp4_e2m1_e4m3": {"codes": list(range(16)), "values": [0., .5, 1., 1.5, 2., 3., 4., 6., -0., -.5, -1.,
                                                                  -1.5, -2., -3., -4., -6.],
                             "block_scale_codes": [56, 57, 126, 1], "block_scale_values": [1., 1.125, 448., .001953125],
@@ -89,11 +94,14 @@ def operator_expected(build):
                                    0., .25, .75, 1.25, 1.75, 2.5, 3.5, 6.]],
                          "codes": [15, 14, 14, 12, 12, 10, 10, 8, 0, 0, 2, 2, 4, 4, 6, 7],
                          "block_scale_code": 56, "input_scale": .5, "weight_global_scale": .25,
-                         "k": 32, "dot": -1.},
+                         "k": 32, "dot": -1., "saturated_input": 4096., "saturated_scale_code": 126,
+                         "saturated_code": 7},
         "global_nvfp4kv": {"input": [0., .5, 1., 1.5, 2., 3., 4., 6., -0., -.5, -1., -1.5, -2., -3., -4., -6.],
                             "codes": list(range(16)), "block_scale_code": 56, "input_scale": 1.},
         "mxfp8_e8m0": {"input": [448., -448., 224., -224., 1., 2., -1., 0.] * 4,
-                       "scale_code": 127, "half_scale_code": 126, "weight_code": 56, "k": 32, "dot": 8.},
+                       "scale_code": 127, "half_scale_code": 126, "weight_code": 56, "k": 32, "dot": 8.,
+                       "raw_scale_codes": [0, 1, 127, 128, 254],
+                       "raw_scale_values": [2.**-127, 2.**-126, 1., 2., 2.**127]},
         "mlx_affine_q8": {"codes": [0, 1, 127, 255], "word_le": 4286513408,
                           "stored_bf16_scale": .25, "stored_bf16_bias": -1.,
                           "values": [-1., -.75, 30.75, 62.75], "k": 64, "dot": 30.75},
@@ -261,6 +269,29 @@ def verify_q8_documents(build, precision, receipt, cfg, base, selected):
                                                        if k != "SOURCE_REVISION.json"} or sizes != {
             k: v for k, v in selected["file_sizes"].items() if k != "SOURCE_REVISION.json"}:
         raise ValueError("Q8 converter output file identity differs from pinned release")
+    return dict(producer_revision=receipt["producer_revision"], producer_tree=receipt["producer_tree"],
+                cargo_lock_sha256=receipt["cargo_lock_sha256"],
+                receipt_sha256=selected["sha256"]["SOURCE_REVISION.json"],
+                precision_sha256=selected["sha256"]["PRECISION.json"])
+
+
+def verify_q8_producer(identity, source, model):
+    """Check the producer revision's tree and lock from immutable local Git objects."""
+    keys = {"producer_revision", "producer_tree", "cargo_lock_sha256", "receipt_sha256", "precision_sha256"}
+    if (not isinstance(identity, dict) or set(identity) != keys
+            or any(not isinstance(identity[k], str) or not re.fullmatch("[0-9a-f]{40}", identity[k])
+                   for k in ("producer_revision", "producer_tree"))
+            or any(not isinstance(identity[k], str) or not re.fullmatch("[0-9a-f]{64}", identity[k])
+                   for k in ("cargo_lock_sha256", "receipt_sha256", "precision_sha256"))
+            or identity["receipt_sha256"] != model["sha256"]["SOURCE_REVISION.json"]
+            or identity["precision_sha256"] != model["sha256"]["PRECISION.json"]):
+        raise ValueError("invalid prepared Q8 producer identity")
+    revision = identity["producer_revision"]
+    subprocess.run(["git", "merge-base", "--is-ancestor", revision, source], cwd=ROOT, check=True)
+    tree = subprocess.check_output(["git", "rev-parse", f"{revision}^{{tree}}"], cwd=ROOT).decode().strip()
+    lock = subprocess.check_output(["git", "show", f"{revision}:Cargo.lock"], cwd=ROOT)
+    if tree != identity["producer_tree"] or hashlib.sha256(lock).hexdigest() != identity["cargo_lock_sha256"]:
+        raise ValueError("Q8 converter tree or dependency lock mismatch")
 
 
 def read_shard_header(path):

@@ -160,6 +160,41 @@ def matrix_record(root, case, key, shape, bf16_root):
     return entry
 
 
+def verify_native_rows(observed, root, case, key, shape, bf16_root):
+    """Compare actual source-bound native output rows after artifact verification.
+
+    The calling native proof still owns device, source, input and output
+    attribution. Recompute limits from the independent rows, never candidate values.
+    """
+    name = case["name"]
+    primary = root / f"{name}.{key}.primary.f32le"
+    shadow = root / f"{name}.{key}.shadow.f32le"
+    forced = case["forced_ids"] if key == "logits" else None
+    record = matrix_record(root, case, key, shape, bf16_root)
+    limits = record["limits"]
+    if observed.stat().st_size != 4 * math.prod(shape):
+        raise ValueError("native output has wrong tensor byte length")
+    maxima = [0.] * len(METRICS)
+    stable = 0
+    with observed.open("rb") as native, primary.open("rb") as independent:
+        for i in range(shape[0]):
+            native_values, expected = row(native, shape[1]), row(independent, shape[1])
+            distances_, _, _ = distances(expected, native_values)
+            for metric, value in zip(METRICS, distances_, strict=True):
+                if value > limits[metric]:
+                    raise ValueError(f"{name}.{key} native row {i}: {metric} {value} > {limits[metric]}")
+            maxima = [max(a, b) for a, b in zip(maxima, distances_, strict=True)]
+            if forced is not None and record["margins"][i] > 2 * limits["max_abs"]:
+                best = max(range(shape[1]), key=lambda j: (native_values[j], -j))
+                if best != record["top_ids"][i]:
+                    raise ValueError(f"{name} native stable top ID mismatch on row {i}")
+                stable += 1
+    baseline = None if key.startswith("tap") else bf16_root / f"{name}.{key}.bf16.f32le"
+    _, _, _, cross = analyze_matrix(observed, shadow, shape, baseline, forced)
+    return dict(errors=dict(zip(METRICS, maxima, strict=True)), limits=limits, stable_top_ids=stable,
+                bf16_fidelity=cross)
+
+
 def fidelity_decision(build, rows):
     if not build.endswith("_q8"):
         return dict(method="report-only-separate-QAD-checkpoint", limits=None, passed=None)
@@ -216,6 +251,10 @@ def verify_directory(root, source, run_id, attempt, bf16_root):
     if any(receipt.get(k) != v for k, v in expected.items()):
         raise ValueError("quantized reference receipt identity differs")
     controller.verify_execution(device, receipt["supervision"], model)
+    cap = device.get("compute_capability")
+    if (not isinstance(cap, list) or len(cap) != 2 or any(type(x) is not int or x < 0 for x in cap)
+            or (request["build"] == "nvfp4" and cap < [12, 0])):
+        raise ValueError("missing or incorrect quantized reference device capability")
     witness = fmt.operator_expected(request["build"])
     if not equivalent(device["operator_witnesses"], witness):
         raise ValueError("missing or altered quantized operator witnesses")
@@ -247,6 +286,11 @@ def verify_directory(root, source, run_id, attempt, bf16_root):
                     raise ValueError("inconsistent fused NVFP4 scalar evidence")
     elif bits != {}:
         raise ValueError("foreign NVFP4 scalar bit evidence")
+    producer = manifest["q8_producer_identity"]
+    if request["build"] in ("mlx_q8", "candle_q8"):
+        fmt.verify_q8_producer(producer, source, model)
+    elif producer is not None:
+        raise ValueError("foreign Q8 producer metadata")
     recomputed = []
     for observed, case in zip(manifest["cases"], cases(), strict=True):
         expected = dict(case)

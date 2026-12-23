@@ -58,6 +58,13 @@ def e4m3_codes(value):
     return value.clamp(-448., 448.).to(torch.float8_e4m3fn).view(torch.uint8)
 
 
+def e8m0_scale(code):
+    # Raw code 0 denotes 2^-127, represent it by IEEE FP32 bits rather
+    # than an exp2 call that may flush this one subnormal scale to zero.
+    bits = code.to(torch.int32) << 23
+    return torch.where(code != 0, bits, 1 << 22).view(torch.float32)
+
+
 def e2m1_codes(value):
     a = value.abs()
     result = torch.full_like(a, 7, dtype=torch.uint8)
@@ -69,7 +76,9 @@ def e2m1_codes(value):
 
 
 def round_away(value):
-    return torch.sign(value) * torch.floor(value.abs() + .5)
+    magnitude = value.abs()
+    truncated = magnitude.floor()
+    return torch.sign(value) * (truncated + ((magnitude - truncated) >= .5).float())
 
 
 def per_token_int8(x):
@@ -177,12 +186,14 @@ def checked_tensor(name, tensor, dtype, shape, build):
     return tensor
 
 
-def checkpoint(snapshot, model, base):
+def checkpoint(snapshot, model, base, source_sha):
     build = model["build"]
     cfg = json.loads((snapshot / "config.json").read_bytes())
+    producer = None
     if build in ("mlx_q8", "candle_q8"):
-        fmt.verify_q8_documents(build, json.loads((snapshot / "PRECISION.json").read_bytes()),
-                                json.loads((snapshot / "SOURCE_REVISION.json").read_bytes()), cfg, base, model)
+        producer = fmt.verify_q8_documents(build, json.loads((snapshot / "PRECISION.json").read_bytes()),
+                                           json.loads((snapshot / "SOURCE_REVISION.json").read_bytes()), cfg, base, model)
+        fmt.verify_q8_producer(producer, source_sha, model)
     elif cfg != json.loads((fmt.DATA / "geometry.json").read_bytes())["publisher"][build]["config"]:
         raise ValueError("wrong exact publisher configuration")
     bindings, shards = fmt.check_headers(snapshot, model)
@@ -214,7 +225,7 @@ def checkpoint(snapshot, model, base):
                                           ("mlp", ["gate", "up"], "input_scale")]:
                 if len({scalar_bits[f"{prefix}.{module}.{part}_proj.{suffix}"] for part in parts}) != 1:
                     raise ValueError(f"inconsistent fused scale: {prefix}.{module}")
-    return cfg, weights, scalars, scalar_bits
+    return cfg, weights, scalars, scalar_bits, producer
 
 
 class QuantReference(Reference):
@@ -269,6 +280,8 @@ class QuantReference(Reference):
     def linear(self, value, name, bias=False):
         n, k = self.dense[name + ".weight"][1]
         flat = value.reshape(-1, k).float()
+        if not bool(flat.isfinite().all().item()):
+            raise ValueError(f"nonfinite input to quantized equation: {name}")
         # Dense retained operands use the exact existing architecture's
         # primary/shadow epilogue. All other branches consume stored planes.
         stored = self.weights.get(name + ".weight")
@@ -322,9 +335,16 @@ class QuantReference(Reference):
         for first in range(0, tokens.numel(), EMBED_TILE):
             stop = min(tokens.numel(), first + EMBED_TILE)
             rows = tokens[first:stop]
-            values = self.matrix(name, rows)
             if self.build == "nvfp4":
-                values = values * self.global_scale(name)
+                # Pinned vLLM NVFP4 embedding gather multiplies the block
+                # scale by the global before the E2M1 code, unlike GEMM's
+                # global post-accumulation epilogue.
+                codes = self.weight(name + ".weight")[rows]
+                scales = self.weight(name + ".weight_scale")[rows]
+                q = e2m1(unpack4(codes)).reshape(-1, k // 16, 16)
+                values = (q * (e4m3(scales) * self.global_scale(name)).unsqueeze(-1)).reshape(-1, k)
+            else:
+                values = self.matrix(name, rows)
             out[first:stop] = values.to(self.dtype)
         return out
 
@@ -420,12 +440,28 @@ def operator_witnesses(build):
             q, scale = per_token_int8(tensor(f["input"])[None])
             same(q, f["codes"])
             same(scale, [f["stored_fp16_scale"]])
+            q, scale = per_token_int8(tensor(f["minimum_input"])[None])
+            same(q, f["minimum_codes"])
+            same(scale, [f["minimum_fp16_scale"]])
+            q, scale = per_token_int8(tensor([0.] * 4)[None])
+            same(q, [0] * 4)
+            same(scale, [f["minimum_fp16_scale"]])
         elif name == "global_q4kv":
             q, scale, offset = fractional_quant(tensor(f["input"]), 32)
             same(q, f["codes"])
             same(scale, [f["stored_fp16_scale"]])
             same(offset, [f["stored_fp16_offset"]])
             same(fractional_cache(tensor(f["input"])), f["input"])
+            const = tensor([f["constant_value"]] * 32)
+            q, scale, offset = fractional_quant(const, 32)
+            same(q, [0] * 32)
+            same(scale, [f["constant_fp16_scale"]])
+            same(offset, [f["constant_fp16_offset"]])
+            same(fractional_cache(const), [f["constant_decoded_value"]] * 32)
+            q, scale, offset = fractional_quant(tensor([0.] * 32), 32)
+            same(q, [0] * 32)
+            same(scale, [f["zero_fp16_scale"]])
+            same(offset, [0.])
         elif name == "fp4_e2m1_e4m3":
             w = e2m1(tensor(f["codes"], torch.uint8))
             same(w, f["values"])
@@ -442,12 +478,19 @@ def operator_witnesses(build):
                 x = nvfp4_local(raw, f["input_scale"]).repeat(2)
                 w = torch.ones_like(x)
                 alpha = f["input_scale"] * f["weight_global_scale"]
+                q, scale = nvfp4_input(tensor([0.] * 16), f["input_scale"])
+                same(q, [0] * 16)
+                same(scale, [0])
+                q, scale = nvfp4_input(tensor([f["saturated_input"]] * 16), f["input_scale"])
+                same(q, [f["saturated_code"]] * 16)
+                same(scale, [f["saturated_scale_code"]])
         elif name == "mxfp8_e8m0":
             raw = tensor(f["input"])
             _, scale = mxfp8_input(raw)
             _, half = mxfp8_input(raw / 2)
             same(scale, [f["scale_code"]])
             same(half, [f["half_scale_code"]])
+            same(e8m0_scale(tensor(f["raw_scale_codes"], torch.uint8)), f["raw_scale_values"])
             x = mxfp8_dequant(raw)
             w = torch.ldexp(e4m3(tensor([f["weight_code"]], torch.uint8)),
                             tensor([f["scale_code"] - 127], torch.int32)).repeat(32)
@@ -525,7 +568,7 @@ def main(plan_file, snapshot, out, bf16_root):
     bf16_sha = bf16_artifact.verify_directory(bf16_root, ref["source_sha"], ref["run_id"], ref["run_attempt"])
     witnesses = operator_witnesses(build)
     torch.cuda.empty_cache()
-    cfg, weights, scalars, scalar_bits = checkpoint(snapshot, model, base)
+    cfg, weights, scalars, scalar_bits, producer = checkpoint(snapshot, model, base, requested["source_sha"])
     loaded = torch.cuda.memory_allocated()
     reference = QuantReference(cfg, weights, torch.bfloat16, build, mode, scalars)
     shadow = QuantReference(cfg, weights, torch.float32, build, mode, scalars)
@@ -557,7 +600,8 @@ def main(plan_file, snapshot, out, bf16_root):
                                       sources=artifact.source_metadata(), conditions=conditions,
                                       calibration=fmt.CALIBRATION, bf16_receipt_sha256=bf16_sha,
                                       bf16_fidelity_decision=artifact.fidelity_decision(build, rows),
-                                      nvfp4_scalar_bits=scalar_bits, operator_witnesses=witnesses, cases=rows))
+                                      nvfp4_scalar_bits=scalar_bits, q8_producer_identity=producer,
+                                      operator_witnesses=witnesses, cases=rows))
     write(out / "device.json", dict(uuid=uuid, ordinal=torch.cuda.current_device(), visible=torch.cuda.device_count(),
                                     name=info.name, cuda=torch.version.cuda, compute_capability=list(cap),
                                     total_bytes=info.total_memory, peak_allocated_bytes=torch.cuda.max_memory_allocated(),

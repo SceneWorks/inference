@@ -56,7 +56,8 @@ The producer refuses absent Q8 manifest rows. Both Q8 builds must be the exact
 separately published source-derived conversion of official BF16
 `4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa`. Verify the prepared configuration,
 all file sizes and digests, the complete `PRECISION.json` precision map, and
-`SOURCE_REVISION.json` source, output, and producer identity. The independent
+`SOURCE_REVISION.json` source, output, and producer identity (including its
+ancestral Git commit, exact tree and Cargo.lock digest). The independent
 reader derives the expected map from the dense publisher tensors: 718 packed
 language/vision layer matrices, 718 retained BF16 tensors, and no re-quantizing
 from an alternate checkpoint. MLX affine Q8 keeps low-byte-first U32 words,
@@ -124,6 +125,9 @@ zero-based target taps 1, 13, 25, 37 and 49 (post-layer, pre-final-norm) at
 the same selected predictor rows for the later DFlash2 proof. It does not
 collect hidden states over the whole sequence. SGLang fe4a794a
 `spec_aux_hidden_state.py` maps these indices to the one-based layer outputs.
+The separate draft proposal must gather the raw target embedding and apply
+the raw target head, bypassing input RMS normalization and the target's logit
+multiplier/softcap for proposal only. Target verification uses normal logits.
 
 The pre-native same-format error rule is the inherited triangular hypothesis:
 calculate in f64 the maximum per-row absolute error, RMSE and cosine distance
