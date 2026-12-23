@@ -96,7 +96,7 @@ class NativeQuantTests(unittest.TestCase):
             "needs.plan.outputs.components == 'true' && needs.plan.outputs.nvfp4_components == 'true'",
             "needs.plan.outputs.components == 'false'",
         ])
-        for step, name in zip(publish[:2], ('glimmer-w4a8-components-', 'glimmer-nvfp4-components-'), strict=True):
+        for step, name in zip(publish[:2], ('glimmer-w4a8-components-', '${{ needs.plan.outputs.component_stem }}-'), strict=True):
             self.assertIn(name, step['with']['name'])
             self.assertEqual(len(step['with']['path'].splitlines()), 2)
             self.assertNotIn('rows', step['with']['path'])
@@ -230,6 +230,171 @@ class NativeQuantTests(unittest.TestCase):
             (scratch / 'frequencies.json').write_bytes(canonical(broken))
             with self.assertRaisesRegex(ValueError, 'trigonometric comparison'):
                 comp.verify_scratch(scratch)
+
+    def test_w8a16_exact_gpu1_window_components_never_qualify(self):
+        comp = ctrl.w8a16_components
+        req = dict(self.request, backend='candle-cuda', policy=comp.POLICY,
+                   build='candle_q8', mode='w8a16-bf16kv')
+        doc = self.document(req)
+        self.assertIs(ctrl.component_controller(req), comp)
+        self.assertEqual(doc['policy'], ctrl.POLICIES['glimmer-quant-native-gpu1-v1'])
+        self.assertNotIn(comp.POLICY, ctrl.POLICIES)
+        for patch in (dict(policy=comp.POLICY.replace('gpu1', 'gpu0')), dict(mode='native-bf16kv'),
+                      dict(build='int4', mode='w4a8-bf16kv'), dict(layer_residency='sequential'),
+                      dict(offload_policy='sequential'), dict(backend='mlx')):
+            with self.assertRaises(ValueError):
+                self.document(dict(req, **patch))
+        with self.assertRaisesRegex(ValueError, 'cannot qualify'):
+            ctrl.verify_directory(None, doc, None, None, 1, 1)
+        with self.assertRaisesRegex(ValueError, 'cannot qualify'):
+            ctrl.verify_child(doc, None, None, None, None, None)
+        workflow = (ctrl.ROOT / ctrl.WORKFLOW).read_text()
+        self.assertIn(f"'glimmer-w8a16-components' if '{comp.SCRIPT}' in plan['native_files'] "
+                      "else 'glimmer-nvfp4-components'", workflow)
+        self.assertIn(comp.metrics.SCRIPT, comp.SOURCES)
+        self.assertIn(comp.shared.SCRIPT, comp.SOURCES)
+        self.assertTrue(all((ctrl.ROOT / name).is_file() for name in comp.SOURCES))
+        self.assertEqual(len(comp.case()['input_ids']), 2361)
+        self.assertEqual(comp.CHUNKS, [256] * 9 + [57] + [1] * 6)
+        self.assertEqual(comp.schedule.static_first(2361, 2048), 58)
+        self.assertEqual(sum(comp.TILES), comp.MLP)
+        sizes = comp.inventory()
+        self.assertEqual(len(sizes), 104)
+        self.assertEqual(sum(sizes.values()), 1_439_147_264)
+        self.assertEqual(sizes['mlp_gate.tiles'], 319 * 19_968 * 4)
+        self.assertEqual(sizes['up.sha256'], 20 * 32)
+        self.assertEqual(sizes['up.gemv'], 6 * 19_968 * 4)
+        with mock.patch.object(comp, 'MAX_SCRATCH', sum(sizes.values())):
+            with self.assertRaisesRegex(ValueError, 'cap'):
+                self.document(req)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / 'window.current'
+            folder.mkdir()
+            (root / 'runtime.json').write_text('{}')
+            encoded = struct.pack('<16I', *comp.CHUNKS) * comp.TEXT_LAYERS
+            chunks = folder / 'chunks.u32le'
+            chunks.write_bytes(encoded)
+            scales = folder / 'up.sha256'
+            scales.write_bytes(bytes(640))
+            with self.assertRaisesRegex(ValueError, 'inventory'):
+                comp.verify_scratch(root)
+            with mock.patch.object(comp, 'inventory', return_value={
+                'chunks.u32le': len(encoded), 'up.sha256': 640,
+            }):
+                self.assertEqual(len(comp.verify_scratch(root)), 3)
+                chunks.write_bytes(encoded[:-1] + bytes([1]))
+                with self.assertRaisesRegex(ValueError, 'schedule'):
+                    comp.verify_scratch(root)
+                scales.write_bytes(bytes(639))
+                with self.assertRaisesRegex(ValueError, 'wrong-sized'):
+                    comp.verify_scratch(root)
+            scales.write_bytes(bytes.fromhex('803f00c0'))
+            with mock.patch.object(comp, 'PREDICTORS', 1):
+                self.assertEqual(comp.bf16_hashes(scales, 1),
+                                 tuple(hashlib.sha256(struct.pack('<'+'f'*len(r), *r)).hexdigest()
+                                       for r in [(1., -2.), (-2.,)]))
+
+    def test_w8a16_diagnostic_binds_predictors_source_and_same_input(self):
+        comp = ctrl.w8a16_components
+        doc = self.document(dict(self.request, backend='candle-cuda', policy=comp.POLICY,
+                                 build='candle_q8', mode='w8a16-bf16kv'))
+        def measure(n, width):
+            def witness(i):
+                return dict(row=i, col=0, actual=0., expected=0.)
+            return dict(shape=[n, width], actual_sha256='a'*64, expected_sha256='a'*64,
+                        actual_predictor_sha256='a'*64, expected_predictor_sha256='a'*64,
+                        mismatched_rows=0, mismatched_values=0, first=None, worst=witness(0),
+                        max_abs=0., rmse=0., predictor_errors=[0]*7, predictor_max_abs=[0.]*7,
+                        predictor_rmse=[0.]*7, predictor_worst=[witness(i) for i in range(n-7, n)])
+
+        report = dict(schema=comp.SCHEMA, accepted=False, plan_sha256='b'*64,
+                      device_uuid=doc['policy']['cudaDeviceUuid'], torch='2.11.0+cu130',
+                      peak_allocated_bytes=1, peak_reserved_bytes=2, quant_reference_receipt_sha256='a'*64,
+                      case_sha256=hashlib.sha256(canonical(comp.case())).hexdigest(), producer={'id': 'v4'},
+                      chunks=comp.CHUNKS, scratch={}, layers={}, packed={}, logits=measure(7, comp.VOCAB),
+                      predictors={str(i): measure(7, comp.HIDDEN) for i in range(52)})
+        for i in ('0', '1'):
+            report['layers'][i] = {
+                group: {key: measure(comp.ROWS, w) for key, w in comp.WIDTHS.items()
+                        if key != 'input' or group == 'observed'}
+                for group in ('observed', 'same_input', 'same_input_chunked', 'chunk_effect')}
+        with (tempfile.TemporaryDirectory() as tmp,
+              mock.patch.object(comp, 'case', return_value=comp.case()),
+              mock.patch.object(comp, 'scratch_hashes', return_value={}),
+              mock.patch.object(comp, 'bf16_hashes', return_value=('a'*64, 'a'*64)),
+              mock.patch.object(comp, 'packed_hashes', return_value={k: ('a'*64, 'a'*64) for k in
+                                ('native', 'tiled', 'rounded_native', 'rounded_tiled')}),
+              mock.patch.object(ctrl.artifact, 'file_digest', return_value='a'*64),
+              mock.patch.object(ctrl.artifact, 'read_json', return_value={'q8_producer_identity': {'id':'v4'}})):
+            scratch = Path(tmp)
+            folder = scratch / 'window.current'
+            folder.mkdir()
+            for name in comp.PACKED:
+                (folder / f'{name}.sha256').write_bytes(bytes(640))
+                report['packed'][name] = dict(tiles='00'*640, **{
+                    key: measure(comp.DIRECT, comp.MLP)
+                    for key in ('full', 'chunked', 'effect', 'gemv_vs_tiled', 'tiled_vs_chunked', 'rounded')})
+            comp.verify_report(doc, report, 'b'*64, Path('quant'), scratch)
+            for path, bad in [('accepted', True), ('producer', {}), ('layers.1.observed.tap.actual_predictor_sha256','0'*64),
+                              ('predictors.37.expected_sha256','0'*64), ('packed.mlp_gate.tiles','ff'*640),
+                              ('packed.up.tiled_vs_chunked.actual_sha256','0'*64),
+                              ('packed.up.rounded.actual_predictor_sha256','0'*64),
+                              ('layers.0.same_input_chunked.attention.actual_sha256','0'*64)]:
+                changed = deepcopy(report)
+                node = changed
+                *steps, field = path.split('.')
+                for step in steps:
+                    node = node[step]
+                node[field] = bad
+                with self.assertRaises(ValueError, msg=path):
+                    comp.verify_report(doc, changed, 'b'*64, Path('quant'), scratch)
+
+            # Consistent substitutions used to pass the cross-arm checks.
+            for plane in ('layer', 'native', 'tiled', 'rounded'):
+                changed = deepcopy(report)
+                pack = changed['packed']['up']
+                if plane == 'layer':
+                    for key in ('observed', 'same_input', 'same_input_chunked'):
+                        changed['layers']['0'][key]['attention']['actual_sha256'] = 'b'*64
+                elif plane == 'native':
+                    for key in ('full', 'chunked', 'gemv_vs_tiled'):
+                        pack[key]['actual_predictor_sha256'] = 'b'*64
+                elif plane == 'tiled':
+                    pack['gemv_vs_tiled']['expected_sha256'] = 'b'*64
+                    pack['tiled_vs_chunked']['actual_sha256'] = 'b'*64
+                else:
+                    pack['rounded']['expected_predictor_sha256'] = 'b'*64
+                with self.assertRaisesRegex(ValueError, 'substituted W8A16 operand', msg=plane):
+                    comp.verify_report(doc, changed, 'b'*64, Path('quant'), scratch)
+
+    def test_w8a16_native_hash_replay_reorders_tiles_and_substitutes_only_decode(self):
+        comp = ctrl.w8a16_components
+        self.assertEqual(comp.round_bf16(struct.pack('<II', 0x3f808000, 0x3f818000)),
+                         struct.pack('<II', 0x3f800000, 0x3f820000))
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(
+                comp, MLP=3, TILES=[2, 1], ROWS=8, PREDICTORS=3, CAPTURE=[2, 2, 1, 1]):
+            folder = Path(tmp)
+            rows = [[3*i+j for j in range(3)] for i in range(8)]
+            def encode(items):
+                return b''.join(struct.pack('<f', value) for r in items for value in r)
+            def pair(items):
+                return tuple(hashlib.sha256(encode(r)).hexdigest() for r in (items, items[-3:]))
+            native = rows[:2] + rows[4:]
+            tiled = deepcopy(native)
+            tiled[-1][1] = 42
+            (folder / 'up.tiles').write_bytes(b''.join(
+                encode([r[a:b] for r in chunk])
+                for chunk in (tiled[:2], tiled[2:4], tiled[4:5], tiled[5:])
+                for a, b in ((0, 2), (2, 3))))
+            (folder / 'up.gemv').write_bytes(encode(native[-2:]))
+            raw = encode(rows)
+            (folder / '0.up').write_bytes(b''.join(raw[i:i+2] for i in range(2, len(raw), 4)))
+            self.assertEqual(comp.packed_hashes(folder, 'up'), dict(
+                native=pair(native), tiled=pair(tiled), rounded_native=pair(native), rounded_tiled=pair(tiled)))
+            (folder / 'up.gemv').write_bytes(encode(tiled[-2:]))
+            with self.assertRaisesRegex(ValueError, 'does not round'):
+                comp.packed_hashes(folder, 'up')
 
     def test_nvfp4_component_policy_and_bounded_geometry(self):
         comp = ctrl.nvfp4_components

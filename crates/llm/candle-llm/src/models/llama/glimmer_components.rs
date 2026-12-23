@@ -13,7 +13,12 @@ const TEXT_LAYERS: usize = 52;
 const TEXT_WIDTH: usize = 6656;
 const MLP_WIDTH: usize = 19968;
 
-struct Nvfp4Trace {
+const WINDOW_ROWS: usize = 2367;
+const WINDOW_FIRST_PREDICTOR: usize = 2360;
+const WINDOW_TAIL: usize = 2304;
+
+struct ChunkTrace {
+    w8a16: bool,
     index: Option<usize>,
     rows: [usize; TEXT_LAYERS],
     chunks: [Vec<u32>; TEXT_LAYERS],
@@ -25,7 +30,7 @@ struct Nvfp4Trace {
 struct Trace {
     root: PathBuf,
     candidate: bool,
-    nvfp4: Option<Nvfp4Trace>,
+    chunks: Option<ChunkTrace>,
     layer: Option<usize>,
     weighted: usize,
     unscaled: usize,
@@ -47,10 +52,19 @@ pub(crate) fn run(output: &std::path::Path, name: &str, candidate: bool, forward
 }
 
 pub(crate) fn run_nvfp4(output: &std::path::Path, forward: impl FnOnce()) {
+    run_chunks(output.join("schema.current"), false, forward);
+}
+
+pub(crate) fn run_w8a16(output: &std::path::Path, forward: impl FnOnce()) {
+    run_chunks(output.join("window.current"), true, forward);
+}
+
+fn run_chunks(root: PathBuf, w8a16: bool, forward: impl FnOnce()) {
     run_trace(
-        output.join("schema.current"),
+        root,
         false,
-        Some(Nvfp4Trace {
+        Some(ChunkTrace {
+            w8a16,
             index: None,
             rows: [0; TEXT_LAYERS],
             chunks: std::array::from_fn(|_| Vec::new()),
@@ -62,14 +76,14 @@ pub(crate) fn run_nvfp4(output: &std::path::Path, forward: impl FnOnce()) {
     );
 }
 
-fn run_trace(root: PathBuf, candidate: bool, nvfp4: Option<Nvfp4Trace>, forward: impl FnOnce()) {
+fn run_trace(root: PathBuf, candidate: bool, chunks: Option<ChunkTrace>, forward: impl FnOnce()) {
     std::fs::create_dir(&root).unwrap();
     TRACE.with(|slot| {
         assert!(slot
             .replace(Some(Trace {
                 root,
                 candidate,
-                nvfp4,
+                chunks,
                 layer: None,
                 weighted: 0,
                 unscaled: 0
@@ -78,14 +92,26 @@ fn run_trace(root: PathBuf, candidate: bool, nvfp4: Option<Nvfp4Trace>, forward:
         forward();
         let trace = slot.take().unwrap();
         assert!(trace.layer.is_none());
-        if let Some(nvfp4) = trace.nvfp4 {
-            assert!(nvfp4.index.is_none());
-            assert_eq!(nvfp4.rows, [SCHEMA_ROWS; TEXT_LAYERS]);
-            for i in NVFP4_LAYERS {
-                assert!(nvfp4.scalars[i].iter().all(Option::is_some));
-            }
-            assert!(nvfp4.chunks.iter().all(|chunks| chunks == &nvfp4.chunks[0]));
-            let bytes: Vec<u8> = nvfp4
+        if let Some(capture) = trace.chunks {
+            assert!(capture.index.is_none());
+            let rows = if capture.w8a16 {
+                assert_eq!(
+                    capture.chunks[0],
+                    [256, 256, 256, 256, 256, 256, 256, 256, 256, 57, 1, 1, 1, 1, 1, 1]
+                );
+                WINDOW_ROWS
+            } else {
+                for i in NVFP4_LAYERS {
+                    assert!(capture.scalars[i].iter().all(Option::is_some));
+                }
+                SCHEMA_ROWS
+            };
+            assert_eq!(capture.rows, [rows; TEXT_LAYERS]);
+            assert!(capture
+                .chunks
+                .iter()
+                .all(|chunks| chunks == &capture.chunks[0]));
+            let bytes: Vec<u8> = capture
                 .chunks
                 .into_iter()
                 .flatten()
@@ -94,7 +120,7 @@ fn run_trace(root: PathBuf, candidate: bool, nvfp4: Option<Nvfp4Trace>, forward:
             save_bytes(
                 trace.root.join("chunks.u32le"),
                 &bytes,
-                TEXT_LAYERS * SCHEMA_ROWS * 4,
+                TEXT_LAYERS * rows * 4,
             );
         }
     });
@@ -107,13 +133,20 @@ pub(crate) fn active() -> bool {
 pub(super) fn start(index: usize) {
     TRACE.with(|slot| {
         if let Some(trace) = &mut *slot.borrow_mut() {
-            trace.layer = if let Some(nvfp4) = &mut trace.nvfp4 {
-                assert!(index < TEXT_LAYERS && nvfp4.index.replace(index).is_none());
-                nvfp4.packed_calls = 0;
-                nvfp4.packed_rows = [0; 3];
-                let selected = NVFP4_LAYERS.contains(&index);
+            trace.layer = if let Some(capture) = &mut trace.chunks {
+                assert!(index < TEXT_LAYERS && capture.index.replace(index).is_none());
+                capture.packed_calls = 0;
+                capture.packed_rows = [0; 3];
+                let selected = if capture.w8a16 {
+                    if witness_chunk(capture, index) {
+                        candle_layers::glimmer_q8::w8a16_witness(Some(capture_w8a16));
+                    }
+                    index < 2
+                } else {
+                    NVFP4_LAYERS.contains(&index)
+                };
                 #[cfg(feature = "cuda")]
-                if selected {
+                if selected && !capture.w8a16 {
                     candle_quant_kernels::cublaslt::modelopt_static_witness(Some(capture_pack));
                 }
                 selected.then_some(index)
@@ -132,34 +165,126 @@ pub(super) fn end(output: &Tensor) {
         if let Some(trace) = &mut *slot.borrow_mut() {
             if let Some(layer) = trace.layer.take() {
                 assert_eq!((trace.weighted, trace.unscaled), (4, 2));
-                if let Some(nvfp4) = &trace.nvfp4 {
-                    assert_eq!(nvfp4.index, Some(layer));
-                    assert_eq!(nvfp4.packed_calls, 3);
-                    assert_eq!(nvfp4.packed_rows, [output.elem_count() / TEXT_WIDTH; 3]);
-                    #[cfg(feature = "cuda")]
-                    candle_quant_kernels::cublaslt::modelopt_static_witness(None);
+                if let Some(capture) = &trace.chunks {
+                    assert_eq!(capture.index, Some(layer));
+                    if capture.w8a16 {
+                        if witness_chunk(capture, layer) {
+                            candle_layers::glimmer_q8::w8a16_witness(None);
+                            assert_eq!(capture.packed_calls, 2);
+                        }
+                    } else {
+                        assert_eq!(capture.packed_calls, 3);
+                        assert_eq!(capture.packed_rows, [output.elem_count() / TEXT_WIDTH; 3]);
+                        #[cfg(feature = "cuda")]
+                        candle_quant_kernels::cublaslt::modelopt_static_witness(None);
+                    }
                 }
             }
-            if let Some(nvfp4) = &mut trace.nvfp4 {
-                let i = nvfp4.index.take().unwrap();
+            if let Some(capture) = &mut trace.chunks {
+                let i = capture.index.take().unwrap();
                 let output = output.reshape(((), TEXT_WIDTH)).unwrap();
-                let old = nvfp4.rows[i];
+                let old = capture.rows[i];
                 let chunk = output.dim(0).unwrap();
                 let new = old + chunk;
-                assert!(chunk > 0 && new <= SCHEMA_ROWS);
-                nvfp4.rows[i] = new;
-                nvfp4.chunks[i].push(chunk as u32);
-                let start = old.max(SCHEMA_FIRST_PREDICTOR);
+                let (rows, first) = if capture.w8a16 {
+                    (WINDOW_ROWS, WINDOW_FIRST_PREDICTOR)
+                } else {
+                    (SCHEMA_ROWS, SCHEMA_FIRST_PREDICTOR)
+                };
+                assert!(chunk > 0 && new <= rows);
+                capture.rows[i] = new;
+                capture.chunks[i].push(chunk as u32);
+                let start = old.max(first);
                 if start < new {
                     let predictors = output.narrow(0, start - old, new - start).unwrap();
                     save_tensor(
                         trace.root.join(format!("predictor.{i}")),
                         &predictors,
-                        (SCHEMA_ROWS - SCHEMA_FIRST_PREDICTOR) * TEXT_WIDTH * 2,
+                        (rows - first) * TEXT_WIDTH * 2,
                     );
                 }
             }
         }
+    });
+}
+
+fn witness_chunk(capture: &ChunkTrace, index: usize) -> bool {
+    index == 0 && (capture.rows[index] == 0 || capture.rows[index] >= WINDOW_TAIL)
+}
+
+// Keep the FP32 output of the first and last prefill calls and the forced
+// singletons. Files follow actual tile order, not a synthetic row-major GEMM.
+fn capture_w8a16(matrix: &candle_core::quantized::QTensor, first: usize, y: &Tensor) {
+    use sha2::{Digest, Sha256};
+    TRACE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let trace = slot.as_mut().unwrap();
+        let capture = trace.chunks.as_mut().unwrap();
+        assert!(capture.w8a16 && capture.index == Some(0));
+        let call = capture.packed_calls;
+        let name = ["mlp_gate", "up"][call];
+        let start = capture.rows[0];
+        let (rows, width) = y.dims2().unwrap();
+        assert_eq!(y.dtype(), DType::F32);
+        assert!(matrix.device().is_cuda());
+        assert_eq!(matrix.dtype(), candle_core::quantized::GgmlDType::Q8_0);
+        assert_eq!(matrix.shape().dims(), &[MLP_WIDTH, TEXT_WIDTH]);
+        if width == MLP_WIDTH {
+            assert!(start > WINDOW_FIRST_PREDICTOR && first == 0 && rows == 1);
+            save_tensor(
+                trace.root.join(format!("{name}.gemv")),
+                y,
+                6 * MLP_WIDTH * 4,
+            );
+            return;
+        }
+        assert_eq!(
+            rows,
+            match start {
+                0 => 256,
+                WINDOW_TAIL => 57,
+                _ => 1,
+            }
+        );
+        assert_eq!(first, capture.packed_rows[call]);
+        assert_eq!(width, 1024.min(MLP_WIDTH - first));
+        if start == 0 {
+            let tile = matrix.narrow_rows(first, width).unwrap();
+            let raw = tile.data().unwrap();
+            assert_eq!(raw.len(), width * TEXT_WIDTH / 32 * 34);
+            save_bytes(
+                trace.root.join(format!("{name}.sha256")),
+                &Sha256::digest(raw.as_ref()),
+                20 * 32,
+            );
+        }
+        save_tensor(
+            trace.root.join(format!("{name}.tiles")),
+            y,
+            (256 + WINDOW_ROWS - WINDOW_TAIL) * MLP_WIDTH * 4,
+        );
+        capture.packed_rows[call] += width;
+        if capture.packed_rows[call] == MLP_WIDTH {
+            capture.packed_calls += 1;
+        }
+    });
+}
+
+pub(crate) fn capture_logits(rows: &[f32]) {
+    TRACE.with(|slot| {
+        let slot = slot.borrow();
+        let Some(trace) = slot
+            .as_ref()
+            .filter(|t| t.chunks.as_ref().is_some_and(|c| c.w8a16))
+        else {
+            return;
+        };
+        assert_eq!(
+            rows.len(),
+            (WINDOW_ROWS - WINDOW_FIRST_PREDICTOR) * core_llm::glimmer::VOCAB_SIZE
+        );
+        let bytes: Vec<u8> = rows.iter().copied().flat_map(f32::to_le_bytes).collect();
+        save_bytes(trace.root.join("logits.f32le"), &bytes, bytes.len());
     });
 }
 
@@ -177,7 +302,7 @@ fn capture_pack(
         let mut slot = slot.borrow_mut();
         let trace = slot.as_mut().unwrap();
         let layer = trace.layer.unwrap();
-        let nvfp4 = trace.nvfp4.as_mut().unwrap();
+        let nvfp4 = trace.chunks.as_mut().unwrap();
         assert_eq!(nvfp4.index, Some(layer));
         let call = nvfp4.packed_calls;
         let (name, want_k, want_n) = [
@@ -216,18 +341,23 @@ fn capture_pack(
 
 fn save(trace: &Trace, key: &str, t: &Tensor) {
     let Some(layer) = trace.layer else { return };
-    let cap = if trace.nvfp4.is_some() {
+    let cap = if let Some(capture) = &trace.chunks {
         let width = match key {
             "q" | "q_norm" | "q_rope" | "attention" | "gate" | "o_in" => 4096,
             "k" | "v" | "k_norm" | "k_rope" => 256,
             "mlp_gate" | "up" | "down_in" => MLP_WIDTH,
             "input" | "norm" | "o" | "post_attn" | "residual" | "pre_ff" | "down" | "post_ff"
             | "tap" => TEXT_WIDTH,
-            other => panic!("unexpected NVFP4 component {other}"),
+            other => panic!("unexpected decoder component {other}"),
         };
         assert_eq!(t.dtype(), DType::BF16);
         assert_eq!(t.elem_count() % width, 0);
-        SCHEMA_ROWS * width * 2
+        let rows = if capture.w8a16 {
+            WINDOW_ROWS
+        } else {
+            SCHEMA_ROWS
+        };
+        rows * width * 2
     } else {
         729 * MLP_WIDTH * 2
     };
@@ -243,6 +373,12 @@ fn save_tensor(path: PathBuf, t: &Tensor, cap: usize) {
             .unwrap()
             .into_iter()
             .flat_map(bf16::to_le_bytes)
+            .collect(),
+        DType::F32 => flat
+            .to_vec1::<f32>()
+            .unwrap()
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
             .collect(),
         DType::F16 => flat
             .to_vec1::<f16>()
@@ -297,7 +433,7 @@ pub(super) fn rms_norm(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> 
         };
         save(trace, input, x);
         save(trace, output, &y);
-        if output == "norm" && trace.nvfp4.is_none() {
+        if output == "norm" && trace.chunks.is_none() {
             let (codes, scale) = candle_layers::glimmer_int4::activation_witness(&y)?;
             save(trace, "codes", &codes.to_dtype(DType::BF16)?);
             save(trace, "scale", &scale);

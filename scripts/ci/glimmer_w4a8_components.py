@@ -266,7 +266,10 @@ def guarded_reference(plan_path, snapshot, scratch, policies, validate, verify, 
     torch.use_deterministic_algorithms(True)
     torch.cuda.set_per_process_memory_fraction(policy['childGpuCapBytes'] / info.total_memory, q.DEVICE)
     torch.cuda.reset_peak_memory_stats(q.DEVICE)
-    checkpoint = q.checkpoint(snapshot, plan['model'], None, source)
+    base = None
+    if request['build'] == 'candle_q8':
+        base = oracle.bf16.pinned_build(artifact.read_json(ROOT / oracle.MODEL_FILES))
+    checkpoint = q.checkpoint(snapshot, plan['model'], base, source)
     return plan, plan_sha, q, uuid, checkpoint
 
 

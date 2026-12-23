@@ -315,6 +315,7 @@ fn verify_rows(
     case.verify_inputs(&p.ids, &positions, &ranges).unwrap();
     #[cfg(feature = "model-inference-proof")]
     if crate::models::llama::glimmer_components::active() {
+        crate::models::llama::glimmer_components::capture_logits(&observed);
         return;
     }
     let mut projected = Vec::new();
@@ -1254,12 +1255,15 @@ fn glimmer_packed_native_provider() {
             proof.request["policy"].as_str(),
             Some("glimmer-nvfp4-components-gpu0-v1" | "glimmer-nvfp4-components-gpu1-v1")
         );
-        let diagnostic = w4a8_diagnostic || nvfp4_diagnostic;
+        let w8a16_diagnostic = proof.request["policy"] == "glimmer-w8a16-components-gpu1-v1";
+        let diagnostic = w4a8_diagnostic || nvfp4_diagnostic || w8a16_diagnostic;
         assert!(!diagnostic || cfg!(feature = "model-inference-proof"));
         if diagnostic {
             assert_eq!(
                 (build, mode),
-                if nvfp4_diagnostic {
+                if w8a16_diagnostic {
+                    ("candle_q8", "w8a16-bf16kv")
+                } else if nvfp4_diagnostic {
                     ("nvfp4", "mixed-bf16kv")
                 } else {
                     ("int4", "w4a8-bf16kv")
@@ -1271,7 +1275,9 @@ fn glimmer_packed_native_provider() {
             if w4a8_diagnostic && !matches!(case.name.as_str(), "short" | "image" | "tool") {
                 continue;
             }
-            if nvfp4_diagnostic && case.name != "schema" {
+            if (w8a16_diagnostic && case.name != "window")
+                || (nvfp4_diagnostic && case.name != "schema")
+            {
                 continue;
             }
             let req = case.request().unwrap();
@@ -1293,6 +1299,13 @@ fn glimmer_packed_native_provider() {
                     Some(native::Rows::Quant(&proof)),
                 )
             };
+            #[cfg(feature = "model-inference-proof")]
+            if w8a16_diagnostic {
+                assert_eq!((case.input_ids.len(), case.forced_ids.len()), (2361, 6));
+                assert!(case.media.is_empty());
+                crate::models::llama::glimmer_components::run_w8a16(&proof.output, run);
+                continue;
+            }
             #[cfg(feature = "model-inference-proof")]
             if nvfp4_diagnostic {
                 assert_eq!((case.input_ids.len(), case.forced_ids.len()), (206, 9));

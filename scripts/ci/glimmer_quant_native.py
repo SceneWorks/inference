@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT))
 from scripts.ci import glimmer_local_int4 as local_int4
 from scripts.ci import glimmer_model_snapshot as snapshots, glimmer_w4a8_components as components
 from scripts.ci import glimmer_nvfp4_components as nvfp4_components
+from scripts.ci import glimmer_w8a16_components as w8a16_components
 from scripts.ci import glimmer_mlx_components as mlx_components
 from scripts.ci import glimmer_mlx_rope_components as mlx_rope_components
 from scripts.ci import glimmer_quant_reference as oracle, glimmer_quant_reference_artifact as artifact
@@ -113,6 +114,8 @@ def component_controller(request):
         return mlx_rope_components
     if request['policy'] == mlx_components.POLICY:
         return mlx_components
+    if request['policy'] == w8a16_components.POLICY:
+        return w8a16_components
     if components.selected(request):
         return components
     if nvfp4_components.selected(request):
@@ -121,7 +124,7 @@ def component_controller(request):
 
 
 def exact_request(request, source):
-    policies = POLICIES | components.POLICIES | nvfp4_components.POLICIES | {
+    policies = POLICIES | components.POLICIES | nvfp4_components.POLICIES | w8a16_components.POLICIES | {
         mlx_components.POLICY: MLX_PACKED_POLICY, mlx_rope_components.POLICY: MLX_PACKED_POLICY}
     if (not isinstance(request, dict) or set(request) not in (FIELDS, FIELDS | {'materialization'})
             or request['selection'] != SELECTION
@@ -578,7 +581,7 @@ def execute(document):
             independent = guarded(command, backend, load_policy(work / 'policy.json'), work, env, label='components')
             verify_supervision(document, independent, command)
             comparison = artifact.read_json(work / 'comparison.json')
-            if controller in (nvfp4_components, mlx_components, mlx_rope_components):
+            if controller in (nvfp4_components, w8a16_components, mlx_components, mlx_rope_components):
                 controller.verify_report(document, comparison, plan_sha, quant_root, child)
             else:
                 controller.verify_report(document, comparison, plan_sha, quant_root)
@@ -621,6 +624,12 @@ def execute(document):
                 if (work / log).is_file():
                     copy_native_log(work / log, error_path.parent, policy)
         raise
+    finally:
+        # The W8A16 probe holds over a GiB of raw intermediates. Never
+        # retain them on a failed independent arm or include them in logs.
+        if (controller is w8a16_components and child.is_dir()
+                and not native.linked(work) and not native.linked(child)):
+            shutil.rmtree(child)
 
 
 def verify_directory(out, document, quant_root, bf16_root, run, attempt):

@@ -3,7 +3,16 @@ from contextlib import contextmanager
 import struct
 
 
-def causal_prefixes(torch, q, k, v, positions, window, lengths):
+def static_first(stop, window):
+    """Candle StepKvCache retains W-1 plus the admitted 256-row prefill block.
+
+    The chronological view can include masked positions before the first
+    legal key, even for a one-token query. Keep that physical reduction width.
+    """
+    return max(0, stop - (window - 1 + 256)) if window else 0
+
+
+def causal_prefixes(torch, q, k, v, positions, window, lengths, *, static_attention=False):
     """The reference causal attention equation over the observed native query chunks."""
     tokens, heads, dim = q.shape
     if tokens != sum(lengths):
@@ -13,26 +22,39 @@ def causal_prefixes(torch, q, k, v, positions, window, lengths):
     start = 0
     for rows in lengths:
         stop = start + rows
-        first = max(0, start + 1 - window) if window else 0
-        query = q[start:stop].reshape(rows, kv, heads // kv, dim).transpose(0, 1)
+        if static_attention:
+            # Candle attend_llm_gqa flattens groups then query rows.
+            first = static_first(stop, window)
+            query = q[start:stop].transpose(0, 1).contiguous()
+            key = k[first:stop].transpose(0, 1).contiguous()
+            value = v[first:stop].transpose(0, 1).contiguous()
+        else:
+            first = max(0, start + 1 - window) if window else 0
+            query = q[start:stop].reshape(rows, kv, heads // kv, dim).transpose(0, 1)
+            key = k[first:stop].transpose(0, 1)
+            value = v[first:stop].transpose(0, 1)
         query = query.reshape(kv, -1, dim).float()
-        key = k[first:stop].transpose(0, 1).float()
+        key = key.float()
         scores = torch.bmm(query, key.transpose(1, 2)).mul_(dim ** -0.5)
-        scores = scores.view(kv, rows, heads // kv, stop - first)
         delta = positions[start:stop, None] - positions[None, first:stop]
         blocked = delta < 0
         if window:
             blocked |= delta >= window
-        scores.masked_fill_(blocked[None, :, None, :], -float('inf'))
-        probs = scores.view(kv, -1, stop - first).softmax(-1)
-        result = torch.bmm(probs, v[first:stop].transpose(0, 1).float())
-        out[start:stop] = result.view(kv, rows, heads // kv, dim).transpose(0, 1).reshape(rows, heads, dim)
+        if static_attention:
+            scores.view(kv, heads // kv, rows, stop - first).masked_fill_(blocked[None, None], -1e30)
+        else:
+            scores.view(kv, rows, heads // kv, stop - first).masked_fill_(blocked[None, :, None, :], -float('inf'))
+        result = torch.bmm(scores.softmax(-1), value.float())
+        if static_attention:
+            out[start:stop] = result.view(heads, rows, dim).transpose(0, 1)
+        else:
+            out[start:stop] = result.view(kv, rows, heads // kv, dim).transpose(0, 1).reshape(rows, heads, dim)
         start = stop
     return out.flatten(1)
 
 
 @contextmanager
-def chunked_reference(module, lengths, predictors):
+def chunked_reference(module, lengths, predictors, *, static_attention=False):
     """Reuse the stored-weight/reference formulas; change only their row scheduling.
 
     Linear row tiles reuse exactly the same decoded weight matrix. The final
@@ -59,7 +81,8 @@ def chunked_reference(module, lengths, predictors):
         return torch.cat([original_rms(part, eps, weight, offset) for part in split(value)], dim=0)
 
     def attention(query, key, value, positions, window):
-        return causal_prefixes(torch, query, key, value, positions, window, lengths)
+        return causal_prefixes(torch, query, key, value, positions, window, lengths,
+                               static_attention=static_attention)
 
     try:
         module.F.linear = linear
