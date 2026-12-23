@@ -383,6 +383,15 @@ impl TextLlm for LlamaProvider {
         })
     }
 
+    fn glimmer_load(
+        &self,
+    ) -> Option<(
+        &core_llm::adapter::glimmer::Base,
+        core_llm::glimmer::source::Mode,
+    )> {
+        Some((self.glimmer_base()?, self.glimmer_mode()?))
+    }
+
     fn adapter_identity(&self) -> Option<&core_llm::AdapterIdentity> {
         self.adapter_identity.as_ref()
     }

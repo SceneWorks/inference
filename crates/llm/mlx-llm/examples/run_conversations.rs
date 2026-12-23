@@ -26,6 +26,9 @@ mod metal_work;
 #[path = "../../test-support/mlx_memory.rs"]
 mod mlx_memory;
 
+#[path = "../../test-support/glimmer_memory.rs"]
+mod glimmer_memory;
+
 use core_llm::{
     GenerationPhase, GenerationProgressObserver, LoadSpec, StreamEvent, TextLlm, TextLlmDescriptor,
     TextLlmOutput, TextLlmRequest,
@@ -66,6 +69,11 @@ fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (snapshot, scenario, record, compare) =
         match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            ["glimmer-anchor", request, scenario, record] => {
+                glimmer_memory::require_terminal_dispatch()?;
+                let anchor = glimmer_memory::Anchor::read(request.as_ref(), core_llm::DecodeBackend::Mlx)?;
+                return run_anchor(&anchor.spec, scenario.as_ref(), record.as_ref(), false, Some(&anchor)).map(|_| ());
+            }
             ["estimate", snapshot] => {
                 println!("{}", estimate(&load_spec(snapshot))?);
                 return Ok(());
@@ -101,7 +109,7 @@ fn main() -> Result<(), String> {
                     output.as_ref(),
                 )
             }
-            _ => return Err("usage: run_conversations estimate <snapshot> | run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>] | lora-estimate <snapshot> <adapter> <digest> | lora-anchor <snapshot> <adapter> <digest> <scenario> <record> | lora-qualify <snapshot> <adapter> <digest> <scenario> <record> | profile <snapshot> <profile.json> | table-failure <snapshot> <second snapshot> <record.json>".into()),
+            _ => return Err("usage: run_conversations glimmer-anchor <request.json> <scenario.json> <record.json> | estimate <snapshot> | run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>] | lora-estimate <snapshot> <adapter> <digest> | lora-anchor <snapshot> <adapter> <digest> <scenario> <record> | lora-qualify <snapshot> <adapter> <digest> <scenario> <record> | profile <snapshot> <profile.json> | table-failure <snapshot> <second snapshot> <record.json>".into()),
         };
     let spec = load_spec(snapshot);
     let provider = run(&spec, scenario.as_ref(), record.as_ref(), false)?;
@@ -130,6 +138,17 @@ fn run(
     record: &Path,
     optimized: bool,
 ) -> Result<LlamaProvider, String> {
+    run_anchor(spec, scenario, record, optimized, None)
+}
+
+// Preserve the existing Qwen capture path; Glimmer uses its explicit typed native load.
+fn run_anchor(
+    spec: &LoadSpec,
+    scenario: &Path,
+    record: &Path,
+    optimized: bool,
+    anchor: Option<&glimmer_memory::Anchor>,
+) -> Result<LlamaProvider, String> {
     let free = core_llm::operational_memory_override().map_err(|e| e.to_string())?;
     apply_memory_limit()?;
     let mut header = Map::new();
@@ -148,7 +167,10 @@ fn run(
         "host_available_bytes_before_load".into(),
         json!(core_llm::available_host_memory_bytes()),
     );
-    let estimate = estimate(spec)?;
+    let estimate = match anchor {
+        Some(anchor) => estimate_glimmer(anchor)?,
+        None => estimate(spec)?,
+    };
     let physical = free;
     let budget = if optimized {
         let full = estimate["required_bytes"]
@@ -169,8 +191,11 @@ fn run(
     );
     mlx_memory::begin("load");
     let started = Instant::now();
-    let provider = qwen4_lora::load_with_budget(budget, || LlamaProvider::load(spec))
-        .map_err(|e| format!("load: {e}"))?;
+    let provider = qwen4_lora::load_with_budget(budget, || match anchor {
+        Some(anchor) => LlamaProvider::load_glimmer(spec, anchor.mode),
+        None => LlamaProvider::load(spec),
+    })
+    .map_err(|e| format!("load: {e}"))?;
     header.insert(
         "load_seconds".into(),
         json!(started.elapsed().as_secs_f64()),
@@ -185,6 +210,21 @@ fn run(
     header.insert("memory_after_load".into(), Reading::settled().to_json());
     header.insert("provider".into(), json!(provider.descriptor().id));
     header.insert("family".into(), json!(provider.descriptor().family));
+    if let Some(anchor) = anchor {
+        header.insert(
+            "glimmer_draft_max_depth".into(),
+            json!(anchor.proposer_depth(&provider.descriptor().capabilities)?),
+        );
+        header.insert(
+            "glimmer".into(),
+            anchor.settled(
+                provider.glimmer_base(),
+                provider.glimmer_mode(),
+                provider.glimmer_residency(),
+                provider.load_report(),
+            )?,
+        );
+    }
 
     let measured = Measured {
         provider: &provider,
@@ -201,8 +241,18 @@ fn run(
         used: &used,
         peak: Some((&settle, &peak)),
     };
-    let mut document =
-        core_llm_testkit::run_conversations(&measured, scenario, record, header, Some(&memory))?;
+    let mut document = if let Some(mut anchor) = anchor {
+        core_llm_testkit::conversations::run_conversations_with_guard(
+            &measured,
+            scenario,
+            record,
+            header,
+            Some(&memory),
+            &mut anchor,
+        )?
+    } else {
+        core_llm_testkit::run_conversations(&measured, scenario, record, header, Some(&memory))?
+    };
     measured.settle();
     let current = mlx_rs::Stream::task_local_or_default()
         .get_device()
@@ -215,6 +265,13 @@ fn run(
             "mlx-cpu"
         });
     document["memory_requests"] = json!(measured.requests.take());
+    if let Some(anchor) = anchor {
+        document["glimmer_committed"] = anchor.committed(
+            provider.stream_observation().map(|s| s.as_ref()),
+            provider.vision_encoder_loaded(),
+            provider.prefix_cache_resident_bytes(),
+        )?;
+    }
     let text = serde_json::to_string_pretty(&document).map_err(|e| e.to_string())?;
     std::fs::write(record, text + "\n").map_err(|e| format!("write {}: {e}", record.display()))?;
     println!("wrote {}", record.display());
@@ -294,6 +351,14 @@ fn sequence(
         pixels: inputs.pixels,
         image_features: inputs.image_features,
     })
+}
+
+fn estimate_glimmer(anchor: &glimmer_memory::Anchor) -> Result<Value, String> {
+    let e = LlamaProvider::glimmer_load_memory_estimate(&anchor.spec, anchor.mode)
+        .map_err(|e| e.to_string())?;
+    Ok(
+        json!({"required_bytes": e.required_bytes, "without_mtp_head_bytes": e.without_mtp_head_bytes, "working_room_bytes": e.working_room_bytes}),
+    )
 }
 
 fn estimate(spec: &LoadSpec) -> Result<Value, String> {

@@ -123,6 +123,14 @@ pub trait TextLlm {
         None
     }
 
+    /// Verified source and effective arithmetic of a loaded Glimmer decoder. Generic
+    /// quantization and cache labels cannot distinguish its local and global KV formats.
+    fn glimmer_load(
+        &self,
+    ) -> Option<(&crate::adapter::glimmer::Base, crate::glimmer::source::Mode)> {
+        None
+    }
+
     /// Validated external PEFT LoRA adapter identity currently bound to this loaded provider, or
     /// `None` for unadapted base execution (SW-F382).
     fn adapter_identity(&self) -> Option<&crate::adapter::AdapterIdentity> {

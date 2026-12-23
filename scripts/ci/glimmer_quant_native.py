@@ -151,8 +151,13 @@ def verify_reference_ancestry(request, source):
 
 
 def plan(request, expected):
+    return plan_for_source(request, native.repository_identity(expected))
+
+
+def plan_for_source(request, source):
+    """Rebuild the sealed plan for an independently verified revision/tree during release replay."""
+    expected = source['revision']
     proof, policy = exact_request(request, expected)
-    source = native.repository_identity(expected)
     reference_files, model = verify_reference_ancestry(request, expected)
     route = caller_fragment((ROOT / CALLER).read_text(encoding='utf-8'))
     paths = (SCRIPT, WORKFLOW, REGISTRY, history.SCRIPT, snapshots.SUPPLEMENT, 'scripts/ci/glimmer_model_snapshot.py',

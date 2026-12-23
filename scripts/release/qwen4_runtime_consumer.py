@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and qualify the external, tag-pinned Qwen 4 LLM-only release consumer."""
+"""Build and qualify a clean, tag-pinned Qwen 4 or Glimmer LLM-only consumer."""
 from __future__ import annotations
 
 import argparse
@@ -128,6 +128,7 @@ def proof_workflow() -> dict:
 
 def verify_bundle(
     output: Path, tag: str, commit: str, candidate: str, proof_mode: str, repo_manifest: bytes,
+    *, manifest_name=MANIFEST, sealed_files=None,
 ) -> dict:
     provenance = unpack_ci_bundle(output, tag, commit, candidate, proof_mode)
     bundle = output / "bundle"
@@ -145,14 +146,22 @@ def verify_bundle(
     archive = assets[f"{tag}.tar.gz"]
     if archive["kind"] != "source-tar-gzip":
         raise ValueError("runtime manifest did not identify a source archive")
+    inputs = {f"release/{manifest_name}": repo_manifest, **(sealed_files or {})}
+    expected = {f"inference-{tag}/{path}": data for path, data in inputs.items()}
+    seen = set()
     with tarfile.open(bundle / archive["name"], "r|gz") as tar:
-        member = next((item for item in tar if item.name == f"inference-{tag}/release/{MANIFEST}"), None)
-        archive_manifest = tar.extractfile(member) if member and member.isfile() else None
-        if archive_manifest is None or archive_manifest.read() != repo_manifest:
-            raise ValueError("official model manifest does not match the tagged release archive")
+        for member in tar:
+            if member.name in expected:
+                data = expected[member.name]
+                if (member.name in seen or not member.isfile() or member.size != len(data)
+                        or tar.extractfile(member).read() != data):
+                    raise ValueError(f"release archive input differs: {member.name}")
+                seen.add(member.name)
+    if seen != expected.keys():
+        raise ValueError("missing tagged release archive inputs")
     shutil.copyfile(bundle / "runtime-manifest.json", output / "runtime-manifest.json")
     shutil.copyfile(bundle / "SHA256SUMS", output / "SHA256SUMS")
-    (output / MANIFEST).write_bytes(repo_manifest)
+    (output / manifest_name).write_bytes(repo_manifest)
     return {**provenance, "archive": archive, "runtime_manifest_sha256": sha256(manifest_bytes)}
 
 
@@ -239,20 +248,44 @@ def prepare(args: argparse.Namespace) -> None:
     tag = proof_tag(candidate, args.tag, args.proof_mode)
     strict = args.proof_mode == "candidate"
     bundle, target = TARGETS[args.backend]
-    repo_manifest = (runtime / "release" / MANIFEST).read_bytes()
+    family = getattr(args, "family", "qwen4")
+    glimmer = family == "glimmer"
+    manifest_name = "glimmer-official-manifest.json" if glimmer else MANIFEST
+    repo_manifest = (runtime / "release" / manifest_name).read_bytes()
     commit = command("git", "rev-parse", "HEAD", cwd=runtime).decode().strip()
     proof, release = None, None
+    sealed = {}
     if not args.preflight:
         proof = proof_workflow()
         if command("git", "status", "--porcelain=v1", "--untracked-files=all", cwd=runtime):
             raise ValueError("expected a pristine checkout of the tagged runtime source")
-        release = verify_bundle(args.output, tag, commit, candidate, args.proof_mode, repo_manifest)
-    models = json.loads(repo_manifest)
-    builds = {tier: select_build(models, args.backend, tier) for tier in TIERS}
+        if glimmer and (proof["sha"] != commit or proof["ref"] != f"refs/tags/{tag}"
+                        or os.environ["GITHUB_REPOSITORY"].lower() != "sceneworks/inference"):
+            raise ValueError("dispatch Glimmer from the exact runtime tag")
+    if glimmer:
+        from scripts.release import glimmer_release
+        if not args.preflight:
+            from scripts.ci.model_inference_proofs import repository_identity
+            repository_identity(commit)
+        snapshots, sealed = glimmer_release.prepare(runtime, args.backend, online=not args.preflight)
+        if not args.preflight:
+            # Artifact authentication is complete. Cargo never needs the Actions credential.
+            os.environ.pop("GH_TOKEN", None)
+    if not args.preflight:
+        release = verify_bundle(args.output, tag, commit, candidate, args.proof_mode, repo_manifest,
+                                manifest_name=manifest_name, sealed_files=sealed)
+    if not glimmer:
+        models = json.loads(repo_manifest)
+        builds = {tier: select_build(models, args.backend, tier) for tier in TIERS}
+        snapshots = {tier: {"provider": build["evidence"]["provider"],
+                            **{key: build[key] for key in ("repository", "revision", "subfolder", "files", "total_bytes", "source")}}
+                     for tier, build in builds.items()}
     project = args.output / "consumer"
     (project / "src").mkdir(parents=True)
     # The reviewed workflow supplies the candidate probe. Final mode keeps the tagged probe.
-    if strict and proof is not None:
+    if glimmer:
+        source = sealed[glimmer_release.PROBE]
+    elif strict and proof is not None:
         source = command("git", "show", f"{proof['sha']}:{CONSUMER_SOURCE.as_posix()}", cwd=ROOT)
     else:
         source = ((ROOT if strict else runtime) / CONSUMER_SOURCE).read_bytes()
@@ -262,7 +295,8 @@ def prepare(args: argparse.Namespace) -> None:
     # patches as Git dependencies on the same tag, including the CUDA graph ABI fix.
     workspace = tomllib.loads((runtime / "Cargo.toml").read_text(encoding="utf-8"))
     git_pin = f'git = "{ORIGIN}", tag = "{tag}"'
-    manifest = ["[package]", 'name = "qwen4-release-consumer"', 'version = "0.0.0"',
+    package = f"{family}-release-consumer"
+    manifest = ["[package]", f'name = "{package}"', 'version = "0.0.0"',
                 'edition = "2021"', "", "[features]", "strict-tool-completion = []"]
     if strict:
         manifest.append('default = ["strict-tool-completion"]')
@@ -274,6 +308,10 @@ def prepare(args: argparse.Namespace) -> None:
         # Reuse the linked MLX dependency solely to observe the live stream in the consumer.
         fields = ", ".join(f"{key} = {json.dumps(mlx_probe[key])}" for key in ("package", "git", "rev"))
         manifest.append(f"mlx_probe = {{ {fields} }}")
+    elif glimmer:
+        # Observe the CUDA context during generation using the same driver as the runtime.
+        manifest.append('cudarc = { version = "=0.19.8", default-features = false, '
+                        'features = ["std","driver","cuda-version-from-build-system","dynamic-linking"] }')
     patches = workspace["patch"]
     names = set()
     for packages in patches.values():
@@ -288,8 +326,10 @@ def prepare(args: argparse.Namespace) -> None:
     else:
         metadata, resolution = resolve_consumer(project, manifest, patches, git_pin, bundle, args.backend, target,
                                                 f"git+{ORIGIN}?tag={tag}#{commit}")
+        if glimmer:
+            glimmer_release.verify_graph(metadata, args.backend, f"git+{ORIGIN}?tag={tag}#{commit}")
         write_json(args.output / "cargo-metadata.json", metadata)
-    [consumer] = [pkg for pkg in metadata["packages"] if pkg["name"] == "qwen4-release-consumer"]
+    [consumer] = [pkg for pkg in metadata["packages"] if pkg["name"] == package]
     [dependency] = [dep for dep in consumer["dependencies"] if dep["rename"] == "runtime"]
     if (dependency["name"], dependency["uses_default_features"], dependency["features"]) != (bundle, False, []):
         raise ValueError("consumer did not request the LLM-only runtime bundle")
@@ -299,11 +339,13 @@ def prepare(args: argparse.Namespace) -> None:
         "proof_mode": args.proof_mode, "consumer_source_sha256": sha256(source),
         "proof_workflow": proof, "cargo_resolution": resolution,
         "official_manifest_sha256": sha256(repo_manifest),
-        "snapshots": {tier: {"provider": build["evidence"]["provider"],
-                             **{key: build[key] for key in ("repository", "revision", "subfolder", "files", "total_bytes", "source")}}
-                      for tier, build in builds.items()},
+        "snapshots": snapshots,
+        **({"family": family, "sealed_files": {name: sha256(data) for name, data in sealed.items()}} if glimmer else {}),
         "metadata_only": args.preflight,
     })
+    if glimmer and not args.preflight:
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+            print("glimmer_plan_sha256=" + sha256((args.output / "plan.json").read_bytes()), file=stream)
     print(f"Generated {project / 'Cargo.toml'} ({'metadata-only' if args.preflight else commit})")
 
 
@@ -343,7 +385,8 @@ def verify_model_receipt(model: dict, tier: str, *, strict: bool) -> None:
             raise ValueError("the q4 candidate receipt did not prove strict tool completion")
 
 
-def run_tier(backend: str, tier: str, build: dict, binary: Path, output: Path, *, strict: bool) -> dict:
+def run_tier(backend: str, tier: str, build: dict, binary: Path, output: Path, *, strict: bool,
+             glimmer_root: Path | None = None) -> dict:
     from scripts.ci import stage_pinned_hub_snapshots as staging
     from scripts.release import qwen4_acceptance as acceptance
 
@@ -368,7 +411,11 @@ def run_tier(backend: str, tier: str, build: dict, binary: Path, output: Path, *
     snapshot = verified_snapshot(build, receipt, tier)
     write_json(output / "hub-snapshot-receipt.json", receipt)
     model_path = output / "model.json"
-    invocation = [str(binary), str(snapshot), build["provider"], tier, str(model_path)]
+    if glimmer_root is not None:
+        from scripts.release import glimmer_release
+        invocation = glimmer_release.invocation(glimmer_root, binary, snapshot, build, model_path)
+    else:
+        invocation = [str(binary), str(snapshot), build["provider"], tier, str(model_path)]
     try:
         weight_bytes = acceptance.weight_bytes(snapshot)
         if backend == "candle":
@@ -395,7 +442,10 @@ def run_tier(backend: str, tier: str, build: dict, binary: Path, output: Path, *
             if not hardware["guard"]:
                 raise ValueError(f"MLX released runtime lacked the expected process guard record for {tier}")
         model = json.loads(model_path.read_bytes())
-        verify_model_receipt(model, tier, strict=strict)
+        if glimmer_root is not None:
+            glimmer_release.verify_model_receipt(model, build, hardware)
+        else:
+            verify_model_receipt(model, tier, strict=strict)
     finally:
         if staging.snapshot_versions(base, names) != authenticated:
             raise ValueError(f"the {tier} shared-cache file identity changed during the release proof")
@@ -404,7 +454,17 @@ def run_tier(backend: str, tier: str, build: dict, binary: Path, output: Path, *
 
 def run(args: argparse.Namespace) -> None:
     output = args.output
-    plan = json.loads((output / "plan.json").read_bytes())
+    data = (output / "plan.json").read_bytes()
+    plan = json.loads(data)
+    family = getattr(args, "family", "qwen4")
+    glimmer = family == "glimmer"
+    if plan.get("family", "qwen4") != family:
+        raise ValueError("consumer family changed")
+    if glimmer:
+        from scripts.release import glimmer_release
+        if sha256(data) != os.environ.get("GLIMMER_PLAN_SHA256"):
+            raise ValueError("Glimmer proof plan changed after verification")
+        glimmer_release.check_seals(args.runtime_source, plan)
     if plan["metadata_only"]:
         raise ValueError("a metadata-only preflight cannot run acceptance")
     if plan["proof_workflow"] != proof_workflow():
@@ -424,16 +484,36 @@ def run(args: argparse.Namespace) -> None:
     if runtime["target"] != triple:
         raise ValueError("prepared runtime platform does not match this proof")
     # dev-host: allow-path the Windows target is the existing managed slot for this runner checkout; MLX owns its proof directory.
+    build_env = None
+    if glimmer and args.backend == "mlx":
+        target = Path(os.environ["CARGO_TARGET_DIR"])
+        from scripts.release.glimmer_q8 import mlx_environment
+        build_env = mlx_environment(os.environ, output)
+        for key in ("PMETAL_MLX_PREBUILT_DIR", "PMETAL_METALLIB_PATH"):
+            if key in build_env:
+                os.environ[key] = build_env[key]
+            else:
+                os.environ.pop(key, None)
     subprocess.run(["cargo", "build", "--locked", "--release", "--target", triple, "--target-dir", str(target)],
-                   cwd=project, check=True)
-    binary = target / triple / "release" / ("qwen4-release-consumer.exe" if os.name == "nt" else "qwen4-release-consumer")
+                   cwd=project, check=True, env=build_env)
+    binary = target / triple / "release" / (family + "-release-consumer" + (".exe" if os.name == "nt" else ""))
+    if glimmer:
+        binary_sha = glimmer_release.file_sha(binary)
     shutil.copyfile(project / "Cargo.lock", output / "consumer-Cargo.lock")
     shutil.copyfile(project / "Cargo.toml", output / "consumer-Cargo.toml")
     # Each process unloads before the next tier can claim a GPU or stage a model.
     strict = args.proof_mode == "candidate"
     proofs = {tier: run_tier(args.backend, tier, plan["snapshots"][tier], binary, output / tier,
-                            strict=strict) for tier in TIERS}
-    write_json(output / "acceptance.json", {"schema_version": 1, "item": "SW-7462" if strict else "SW-7390",
+                             strict=strict, glimmer_root=args.runtime_source if glimmer else None)
+              for tier in (("q8", "int4") if glimmer else TIERS)}
+    if glimmer:
+        glimmer_release.check_seals(args.runtime_source, plan)
+        if glimmer_release.file_sha(binary) != binary_sha:
+            raise ValueError("Glimmer consumer changed while running")
+    item = "SW-7607" if glimmer else ("SW-7462" if strict else "SW-7390")
+    write_json(output / "acceptance.json", {"schema_version": 1, "item": item,
+               **({"family": args.family, "sealed_files": plan["sealed_files"],
+                   "binary_sha256": binary_sha} if glimmer else {}),
                "passed": True, "proof_mode": args.proof_mode, "runtime": runtime,
                "consumer_source_sha256": plan["consumer_source_sha256"],
                "official_manifest_sha256": plan["official_manifest_sha256"],
@@ -446,6 +526,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("prepare", "run"))
     parser.add_argument("--backend", required=True, choices=TARGETS)
+    parser.add_argument("--family", choices=("qwen4", "glimmer"), default="qwen4")
     parser.add_argument("--output", required=True, type=lambda path: Path(path).resolve())
     parser.add_argument("--tag")
     parser.add_argument("--proof-mode", choices=("final", "candidate"), default="final")
@@ -455,7 +536,7 @@ def main() -> int:
     try:
         (prepare if args.action == "prepare" else run)(args)
     except (KeyError, OSError, RuntimeError, ValueError, tarfile.TarError, zipfile.BadZipFile, subprocess.SubprocessError) as exc:
-        print(f"Qwen 4 release consumer: {exc}", file=sys.stderr)
+        print(f"{args.family} release consumer: {exc}", file=sys.stderr)
         return 1
     return 0
 

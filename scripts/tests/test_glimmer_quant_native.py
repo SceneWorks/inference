@@ -275,6 +275,8 @@ class NativeQuantTests(unittest.TestCase):
                 mock.patch.object(ctrl,"verify_reference_ancestry",return_value=oracle.closure("int4")), \
                 mock.patch.object(oracle,"stage") as stage:
             result = ctrl.plan(request,self.source)
+            self.assertEqual(result, ctrl.plan_for_source(request, result["source"]))
+            self.assertEqual(result["native_files"][ctrl.snapshots.SUPPLEMENT], ctrl.snapshots.SUPPLEMENT_SHA256)
             self.assertNotIn("tokenizer.json", result["model"]["sha256"])
             self.assertEqual(result["staged_model"]["sha256"],
                              result["model"]["sha256"] | formats.SOURCE_SIDECARS)
