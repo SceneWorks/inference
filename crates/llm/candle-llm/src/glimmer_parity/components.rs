@@ -410,6 +410,7 @@ pub(crate) fn attend(
     v: &Tensor,
     scale: f32,
     mask: AttnMask<'_>,
+    mode: core_llm::glimmer::source::Mode,
     stock: impl FnOnce() -> Result<Tensor>,
 ) -> Result<Tensor> {
     assert!(
@@ -463,7 +464,7 @@ pub(crate) fn attend(
             ACTIVE.with_borrow_mut(|slot| slot.as_mut().unwrap().arm = Arm::Attention(row));
             let singleton = observed_gqa(|| {
                 crate::primitives::attention::glimmer_gqa_f32_unrounded(
-                    &query, &key, &value, scale, mask,
+                    &query, &key, &value, scale, mask, mode,
                 )
             })?;
             assert_eq!(singleton.dims(), query.dims());

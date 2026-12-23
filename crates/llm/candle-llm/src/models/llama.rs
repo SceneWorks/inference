@@ -4204,6 +4204,7 @@ impl CausalLm {
                 };
                 let (cos_d, sin_d) = tables_d.for_type(self.cfg.layer_type(i));
                 let mut state = LayerState {
+                    glimmer_mode: self.glimmer_mode(),
                     cache: None,
                     layer_idx: i,
                     shared_kv,
@@ -4544,6 +4545,7 @@ impl CausalLm {
                                 h_piece = h_piece.to_device(dev)?;
                             }
                             let mut state = LayerState {
+                                glimmer_mode: self.glimmer_mode(),
                                 cache: Some(&mut *cache),
                                 layer_idx: i,
                                 shared_kv: &mut shared_kv,
@@ -4610,6 +4612,7 @@ impl CausalLm {
                     h = h.to_device(dev)?;
                 }
                 let mut state = LayerState {
+                    glimmer_mode: self.glimmer_mode(),
                     cache: Some(&mut *cache),
                     layer_idx: i,
                     shared_kv: &mut shared_kv,
@@ -5346,6 +5349,7 @@ impl CausalLm {
             };
             let (cos_d, sin_d) = tables_d.for_type(layer_kind);
             let mut state = LayerState {
+                glimmer_mode: self.glimmer_mode(),
                 cache: Some(&mut *cache),
                 layer_idx: i,
                 shared_kv: &mut shared_kv,
@@ -5539,6 +5543,7 @@ impl CausalLm {
             let kind0 = self.cfg.layer_type(0);
             let (cos0, sin0) = tables.for_type(kind0);
             let mut state0 = LayerState {
+                glimmer_mode: self.glimmer_mode(),
                 cache: Some(&mut cache),
                 layer_idx: 0,
                 shared_kv: &mut shared_kv,
@@ -5554,6 +5559,7 @@ impl CausalLm {
             let kind = self.cfg.layer_type(i);
             let (cos_i, sin_i) = tables.for_type(kind);
             let mut state = LayerState {
+                glimmer_mode: self.glimmer_mode(),
                 cache: Some(&mut cache),
                 layer_idx: i,
                 shared_kv: &mut shared_kv,
@@ -6139,6 +6145,8 @@ struct KvShare {
 /// parameters — they always travel together, and the layer/attention forwards were at the argument
 /// limit already.
 struct LayerState<'a> {
+    /// Sealed Glimmer text arithmetic, carried across resident and staged layers.
+    glimmer_mode: GlimmerMode,
     cache: Option<&'a mut dyn KvCache>,
     layer_idx: usize,
     shared_kv: &'a mut SharedKv,
@@ -6966,6 +6974,7 @@ impl LlamaAttention {
         v: &Tensor,
         mask: AttnMask<'_>,
         narrowing: MaskNarrowing,
+        mode: GlimmerMode,
     ) -> Result<Tensor> {
         let mut mask_buf = None;
         let mask = self.layer_mask(mask, narrowing, q, k.dim(2)?, &mut mask_buf)?;
@@ -6979,10 +6988,12 @@ impl LlamaAttention {
                 let start = keys - count;
                 let k = k.narrow(2, start, count)?;
                 let v = v.narrow(2, start, count)?;
-                return crate::primitives::attention::sdpa_gqa_f32(q, &k, &v, self.scale, mask);
+                return crate::primitives::attention::sdpa_gqa_f32(
+                    q, &k, &v, self.scale, mask, mode,
+                );
             }
         }
-        crate::primitives::attention::sdpa_gqa_f32(q, k, v, self.scale, mask)
+        crate::primitives::attention::sdpa_gqa_f32(q, k, v, self.scale, mask, mode)
     }
 
     // Preserve the batched projections, cache packing/write, and layer output;
@@ -7177,12 +7188,19 @@ impl LlamaAttention {
             let out = self.verify_glimmer_queries(&q, base, k_all.dim(2)?, |query, keys| {
                 let k = k_all.narrow(2, keys.start, keys.len())?;
                 let v = v_all.narrow(2, keys.start, keys.len())?;
-                self.attend_glimmer_dense(query, &k, &v, mask, state.narrowing)
+                self.attend_glimmer_dense(query, &k, &v, mask, state.narrowing, state.glimmer_mode)
             })?;
             return self.output(x, &out);
         }
         if self.glimmer_gate.is_some() {
-            let out = self.attend_glimmer_dense(&q, &k_all, &v_all, mask, state.narrowing)?;
+            let out = self.attend_glimmer_dense(
+                &q,
+                &k_all,
+                &v_all,
+                mask,
+                state.narrowing,
+                state.glimmer_mode,
+            )?;
             return self.output(x, &out);
         }
         let mut mask_buf = None;

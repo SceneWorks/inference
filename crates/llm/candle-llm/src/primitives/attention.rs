@@ -48,6 +48,7 @@ use candle_core::{DType, Device, Tensor};
 #[cfg(test)]
 use candle_layers::attention::gemm_rhs_readable;
 use candle_layers::attention::AttentionOp;
+use core_llm::glimmer::source::Mode as GlimmerMode;
 
 use crate::error::Result;
 
@@ -221,6 +222,15 @@ pub fn sdpa_gqa_causal(
     sdpa_gqa(queries, keys, values, scale, AttnMask::Causal)
 }
 
+// The original NVFP4 text pipeline met its frozen target fidelity gate with
+// standard reciprocal normalization. Direct CUDA division supported the
+// independent dense and W8A16 corrections but changed NVFP4's target fidelity.
+// Keep the sealed package choice for ordinary decode and candidate verification,
+// regardless of the global KV format.
+fn glimmer_text_direct_softmax(mode: GlimmerMode) -> bool {
+    !matches!(mode, GlimmerMode::Nvfp4 { .. })
+}
+
 /// The Glimmer decoder computes both attention products in FP32, rounding once
 /// when returning the attended values. The resident cache stays BF16.
 pub(crate) fn sdpa_gqa_f32(
@@ -229,6 +239,7 @@ pub(crate) fn sdpa_gqa_f32(
     v: &Tensor,
     scale: f32,
     mask: AttnMask<'_>,
+    mode: GlimmerMode,
 ) -> Result<Tensor> {
     let m;
     let mask = match mask {
@@ -245,10 +256,11 @@ pub(crate) fn sdpa_gqa_f32(
         }
         other => other,
     };
-    let stock = || glimmer_gqa_f32_unrounded(q, k, v, scale, mask);
+    let stock = || glimmer_gqa_f32_unrounded(q, k, v, scale, mask, mode);
     #[cfg(all(test, feature = "model-inference-proof"))]
     if crate::glimmer_parity::components::active() {
-        let attended = crate::glimmer_parity::components::attend(q, k, v, scale, mask, stock)?;
+        let attended =
+            crate::glimmer_parity::components::attend(q, k, v, scale, mask, mode, stock)?;
         return Ok(attended.to_dtype(q.dtype())?);
     }
     Ok(stock()?.to_dtype(q.dtype())?)
@@ -262,11 +274,20 @@ pub(crate) fn glimmer_gqa_f32_unrounded(
     v: &Tensor,
     scale: f32,
     mask: AttnMask<'_>,
+    mode: GlimmerMode,
 ) -> Result<Tensor> {
+    let (q, k, v) = (
+        q.to_dtype(DType::F32)?,
+        k.to_dtype(DType::F32)?,
+        v.to_dtype(DType::F32)?,
+    );
+    if !glimmer_text_direct_softmax(mode) {
+        return sdpa_gqa(&q, &k, &v, scale, mask);
+    }
     Ok(AttentionOp::attend_llm_gqa_with_softmax(
-        &q.to_dtype(DType::F32)?,
-        &k.to_dtype(DType::F32)?,
-        &v.to_dtype(DType::F32)?,
+        &q,
+        &k,
+        &v,
         scale,
         mask,
         Some(&crate::primitives::kv_cache::note_kv_materialize),
@@ -329,6 +350,24 @@ pub(crate) fn try_flash_attn_varlen(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glimmer_text_normalization_uses_sealed_build_not_cache_mode() {
+        use core_llm::glimmer::{int4::Execution, source::Kv};
+        assert!(glimmer_text_direct_softmax(GlimmerMode::Bf16));
+        assert!(glimmer_text_direct_softmax(GlimmerMode::CandleQ8W8A16));
+        for kv in [Kv::Bf16, Kv::Nvfp4] {
+            assert!(!glimmer_text_direct_softmax(GlimmerMode::Nvfp4 { kv }));
+        }
+        for activation in [Execution::W4A8, Execution::W4A16] {
+            for kv in [Kv::Bf16, Kv::Int4] {
+                assert!(glimmer_text_direct_softmax(GlimmerMode::Int4 {
+                    activation,
+                    kv
+                }));
+            }
+        }
+    }
 
     fn arange4(b: usize, h: usize, s: usize, d: usize) -> Tensor {
         let n = (b * h * s * d) as f32;
@@ -542,7 +581,7 @@ mod tests {
             additive: &tail,
             window: 4,
         };
-        let folded = sdpa_gqa_f32(&q, &k, &v, 0.5, band).unwrap();
+        let folded = sdpa_gqa_f32(&q, &k, &v, 0.5, band, GlimmerMode::Bf16).unwrap();
         let expanded = sdpa_eager(
             &q,
             &repeat_kv(&k, groups).unwrap(),
