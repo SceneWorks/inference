@@ -92,7 +92,7 @@ const BODY: &str = r#"
             sum += simd_shuffle_down(sum, offset);
         }
         if (lane == 0) {
-            result[row] = SCALE ? metal::precise::rsqrt(sum * reciprocal[0] + eps[0]) : sum;
+            result[row] = SCALE ? metal::precise::rsqrt(sum * reciprocal + eps) : sum;
         }
     }
 "#;
@@ -105,6 +105,7 @@ fn reduce(x: &Array, geom: Geometry, eps: f32, scale: bool) -> Result<Array> {
     if x.dtype() != Dtype::Float32 || !crate::prism::stream_is_gpu(&stream) {
         return Err(failure());
     }
+    // Rank-zero inputs bind as constant float references in Metal.
     let eps = Array::from_f32(eps);
     let reciprocal = Array::from_f32(1.0 / geom.width as f32);
     mlx_rs::transforms::compile::prepare_retained_compilation_thread();
@@ -116,7 +117,8 @@ fn reduce(x: &Array, geom: Geometry, eps: f32, scale: bool) -> Result<Array> {
                     &["x", "eps", "reciprocal"],
                     &["result"],
                     BODY,
-                    "#pragma clang fp contract(off)",
+                    // MLX prepends this verbatim before the generated template.
+                    "#pragma clang fp contract(off)\n",
                     true,
                     false,
                 )
