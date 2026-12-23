@@ -144,7 +144,25 @@ pub(crate) fn admit(spec: &LoadSpec, requested: Option<Mode>) -> CoreResult<Opti
 
 /// Price the peak bounded weight tile, activation conversion and online
 /// attention intermediates in addition to the ordinary BF16 decoder.
-pub(in crate::provider) fn workspace(mode: Mode, active: usize) -> Option<u64> {
+pub(in crate::provider) fn workspace(mode: Mode, active: usize, keys: u64) -> Option<u64> {
+    if mode == Mode::MlxQ8 {
+        let h = g::HIDDEN_SIZE as u64;
+        let n = g::INTERMEDIATE_SIZE as u64;
+        // The MLP expansion has the largest output and group table. Each
+        // projection materializes its narrowed output before the next call.
+        // The existing decoder estimate owns the BF16 activations and KV.
+        let table = checked_product([h / g::q8::MLX_GROUP_SIZE as u64, n, 2, 4])?;
+        let rows = active as u64;
+        let activations = checked_product([rows, checked_sum([h, n])?, 4])?;
+        let attention = mlx_layers::attention::grouped_fp32_workspace(
+            rows,
+            keys,
+            g::NUM_HEADS as u64,
+            g::KV_HEADS as u64,
+            g::HEAD_DIM as u64,
+        )?;
+        return checked_sum([table, activations, attention]);
+    }
     let Mode::Int4 { activation, kv } = mode else {
         return Some(0);
     };
@@ -282,9 +300,12 @@ mod tests {
 
     #[test]
     fn glimmer_native_workspace_accounts_for_mode_without_dense_expansion() {
-        let cost = |activation, kv| workspace(Mode::Int4 { activation, kv }, 256).unwrap();
+        let cost = |activation, kv| workspace(Mode::Int4 { activation, kv }, 256, 2048).unwrap();
         let base = cost(W4A16, Kv::Bf16);
-        assert_eq!(workspace(Mode::MlxQ8, 256), Some(0));
+        assert_eq!(workspace(Mode::Bf16, 256, 2048), Some(0));
+        assert_eq!(workspace(Mode::MlxQ8, 256, 2048), Some(127_598_592));
+        assert!(workspace(Mode::MlxQ8, usize::MAX, 1).is_none());
+        assert!(workspace(Mode::MlxQ8, 1, u64::MAX).is_none());
         assert_eq!(
             cost(W4A8, Kv::Bf16) - base,
             256 * g::INTERMEDIATE_SIZE as u64 * 4 * 8
@@ -299,7 +320,8 @@ mod tests {
                 activation: W4A8,
                 kv: Kv::Int4
             },
-            usize::MAX
+            usize::MAX,
+            2048
         )
         .is_none());
     }

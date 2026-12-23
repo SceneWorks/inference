@@ -1,6 +1,6 @@
 //! Bind an exact Glimmer Q8 source through MLX's existing access-tracked
 //! weight map, retaining the original words and BF16 affine parameters.
-use crate::{MlxWeightSource, Projection, QuantizedEmbedding, QuantizedLinear, Result};
+use crate::{LinearBase, MlxWeightSource, Projection, QuantizedEmbedding, QuantizedLinear, Result};
 use core_llm::{
     adapter::glimmer::Variant,
     glimmer::q8::{Matrix, MLX_GROUP_SIZE},
@@ -66,6 +66,42 @@ fn bind(
     Ok(Weight::Projection(Projection::Quantized(
         QuantizedLinear::from_stored(weight, scales, biases, GROUP_SIZE, 8, bias, bf)?,
     )))
+}
+
+/// Compute the decoder affine projection in FP32 without widening or
+/// decoding its packed words. Synchronize each BF16 result before widening
+/// the next pair of scale/offset arrays. In particular, the residual below
+/// sees the original BF16 input and rounded base just as on the dense path.
+pub fn decoder_affine(q: &QuantizedLinear, x: &Array) -> Result<Array> {
+    if x.dtype() != Dtype::Bfloat16 || q.bits != 8 || q.group_size != GROUP_SIZE || q.bias.is_some()
+    {
+        return Err("expected Glimmer Q8 affine decoder operands".into());
+    }
+    let y = q.forward_upcast(&x.as_dtype(Dtype::Float32)?)?;
+    if y.dtype() != Dtype::Float32 {
+        return Err("wrong Glimmer Q8 product precision".into());
+    }
+    let out = y.as_dtype(Dtype::Bfloat16)?;
+    crate::exec_policy::materialize(&out)?;
+    Ok(out)
+}
+
+/// Only the language layer projections use this recipe. The retained
+/// dense attention output and MLP down matrices still use ordinary BF16.
+pub fn decoder_projection(p: &Projection, x: &Array) -> Result<Array> {
+    match p {
+        Projection::Quantized(q) => decoder_affine(q, x),
+        Projection::Adapted(a) => match &a.base {
+            LinearBase::Quantized(q) => {
+                let base = decoder_affine(&QuantizedLinear::from_mlx_quantized(q), x)?;
+                a.apply_adapters_with_scales(x, base, None)
+            }
+            LinearBase::Dense(_) => a.forward(x),
+            _ => Err("wrong Glimmer Q8 adapter base".into()),
+        },
+        Projection::Dense { .. } => Ok(p.forward(x)?),
+        _ => Err("wrong Glimmer Q8 decoder projection".into()),
+    }
 }
 
 #[cfg(test)]

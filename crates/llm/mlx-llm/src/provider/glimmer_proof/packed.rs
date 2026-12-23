@@ -571,6 +571,70 @@ fn q8_components(
     }
 }
 
+/// Manual device witnesses only. Detect BF16 rounding of the decoded
+/// weight, and BF16 or TF32 rounding of the probability before the V dot.
+pub(in crate::provider) fn verify_q8_rounding() -> crate::Result<()> {
+    use mlx_layers::attention::{AttentionOp, AttnMask};
+    let bf = |v: &[f32], shape: &[i32]| Array::from_slice(v, shape).as_dtype(Dtype::Bfloat16);
+    // Codes 0,1 give 1 and 1 + 1/256, identical after early BF16 rounding.
+    let matrix = mlx_layers::QuantizedLinear::from_stored(
+        Array::from_slice(&vec![0x100u32; 256 * 128], &[256, 128]),
+        bf(&vec![1. / 256.; 256 * 16], &[256, 16])?,
+        bf(&vec![1.; 256 * 16], &[256, 16])?,
+        32,
+        8,
+        None,
+        Dtype::Bfloat16,
+    )?;
+    let mut x = [0.; 512];
+    x[..2].copy_from_slice(&[1., -1.]);
+    for rows in [1, 2, 16] {
+        let input = bf(&x.repeat(rows), &[1, rows as i32, 512])?;
+        let y = mlx_layers::glimmer_q8::decoder_affine(&matrix, &input)?;
+        assert_eq!(to_f32_host(&y)?, vec![-1. / 256.; rows * 256]);
+    }
+
+    // Two batches with opposite signs. Group zero sees the first key,
+    // group one the last. The second query attends the entire prefix.
+    let q = bf(&vec![0.; 2 * 32 * 2 * 128], &[2, 32, 2, 128])?;
+    let k = bf(&vec![0.; 2 * 2 * 9 * 128], &[2, 2, 9, 128])?;
+    let mut v = vec![0.; 2 * 2 * 9 * 128];
+    for b in 0..2 {
+        let sign = if b == 0 { 1. } else { -1. };
+        let offset = b * 18 * 128;
+        v[offset..offset + 128].fill(sign * 1.0703125);
+        v[offset + 17 * 128..offset + 18 * 128].fill(sign * 5.);
+    }
+    let v = bf(&v, k.shape())?;
+    let mut mask = [0.; 2 * 2 * 9];
+    for row in mask.chunks_exact_mut(9) {
+        row[0] = -1e30;
+    }
+    let padding = bf(&mask, &[2, 1, 2, 9])?;
+    for (mask, expected) in [
+        (
+            AttnMask::Causal,
+            [[1.0703125 / 8., 244. / 2048.], [0., 142. / 256.]],
+        ),
+        (
+            AttnMask::SlidingCausal { window: 3 },
+            [[0., 0.], [0., 213. / 128.]],
+        ),
+        (AttnMask::Additive(&padding), [[0., 0.], [5. / 8., 5. / 8.]]),
+    ] {
+        let out = AttentionOp::attend_grouped_fp32(&q, &k, &v, 1., mask, || Ok(()))?;
+        let data = to_f32_host(&out)?;
+        assert_eq!(out.shape(), q.shape());
+        for (index, row) in data.chunks_exact(128).enumerate() {
+            let sign = if index < 64 { 1. } else { -1. };
+            let value = sign * expected[(index / 32) % 2][index % 2];
+            assert!(row.iter().all(|x| *x == value));
+        }
+    }
+    println!("Glimmer Q8 packed projection, FP32 grouped attention and mask rounding verified");
+    Ok(())
+}
+
 pub(super) fn run() {
     let proof = NativeProof::load("mlx").unwrap();
     let req = &proof.request;
@@ -601,6 +665,9 @@ pub(super) fn run() {
         Ok(mlx_rs::DeviceType::Gpu)
     ));
     super::verify_rounding().unwrap();
+    if *mode == Mode::MlxQ8 {
+        verify_q8_rounding().unwrap();
+    }
     mlx_rs::memory::reset_peak_memory();
     let mut provider = LlamaProvider::load_glimmer(&spec, *mode).unwrap();
     let actual = provider.glimmer_mode().unwrap();

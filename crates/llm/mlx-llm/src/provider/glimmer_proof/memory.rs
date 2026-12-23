@@ -81,7 +81,7 @@ pub(super) fn check_profiles(
             "mlx_q8",
             Variant::MlxQ8,
             dense.len() + affine,
-            70_679_759_736,
+            70_839_929_720,
             66,
         ),
         ("int4", Variant::Int4, int4.len(), 45_778_080_840, 56),
@@ -159,13 +159,30 @@ pub(super) fn check_profiles(
                     kv: Kv::Int4,
                 },
                 active,
+                long as u64 + GENERATION as u64 + 1,
             )
             .unwrap(),
             Variant::MlxQ8 => {
                 assert_eq!(load, 42_062_493_576);
                 assert_eq!(views, 7_384_682_352);
                 assert_eq!(glimmer::affine_vision_bytes(), 3_476_480);
-                2 * glimmer::affine_vision_bytes()
+                // Keep both full shard views, draft and PEFT allowances.
+                // Price widened operations on the long request and on the
+                // three-lane continuous batch separately. Prefill is serial,
+                // decode projects one row per lane and attends per cache.
+                // Summed prompts bound both the widest simultaneous QMM
+                // input and every individual KV prefix, including overshoot.
+                let extra = |rows: usize, prompt: usize| {
+                    glimmer::packed::workspace(
+                        Mode::MlxQ8,
+                        rows,
+                        prompt as u64 + GENERATION as u64 + 1,
+                    )
+                    .unwrap()
+                };
+                let peak =
+                    (long_target + extra(active, long)).max(batch + extra(media_rows, media_rows));
+                2 * glimmer::affine_vision_bytes() + (peak - batch)
             }
             _ => 0,
         };
@@ -205,7 +222,7 @@ pub(super) fn check_profiles(
             )
             .unwrap();
             let staged_peak = peak - load + staged_load;
-            assert_eq!(staged_peak, 35_747_126_136);
+            assert_eq!(staged_peak, 35_907_296_120);
             assert!(staged_peak <= 34 << 30);
         }
     }

@@ -5,7 +5,6 @@ use crate::primitives::nn::to_f32_host;
 use core_llm::glimmer::{
     HEAD_DIM, HIDDEN_SIZE, INTERMEDIATE_SIZE, KV_HEADS, NUM_HEADS, NUM_LAYERS,
 };
-use mlx_layers::{exec_policy::MlxExecPolicy, gen_core::exec_policy::ExecPolicy};
 use mlx_rs::{
     ops::{dequantize, indexing::TryIndexOp, matmul},
     Array, Dtype,
@@ -61,14 +60,7 @@ pub(super) fn active() -> bool {
 }
 
 fn widened(q: &QuantizedLinear, x: &Array) -> Result<Array> {
-    // Cast only the live activation and affine metadata. The controller
-    // disables MLX TF32 before launch. Materialize every BF16 result so
-    // the graph cannot retain the transient FP32 operands of a layer.
-    let wide = q.forward_upcast(&x.as_dtype(Dtype::Float32)?)?;
-    assert_eq!(wide.dtype(), Dtype::Float32);
-    let result = wide.as_dtype(Dtype::Bfloat16)?;
-    MlxExecPolicy::new().materialize(&result)?;
-    Ok(result)
+    Ok(mlx_layers::glimmer_q8::decoder_affine(q, x)?)
 }
 
 /// Run the two packed kernels on exactly the same x and original full

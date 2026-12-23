@@ -606,7 +606,7 @@ pub(super) fn request_bytes(
         Some(m) => m.workspace_bytes(active_rows).ok()?,
         None => 0,
     };
-    let packed = packed::workspace(mode, active_rows)?;
+    let packed = packed::workspace(mode, active_rows, total.checked_add(width as u64)?)?;
     checked_sum([
         base,
         runtime,

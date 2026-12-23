@@ -4811,10 +4811,32 @@ struct LlamaAttention {
 }
 
 impl LlamaAttention {
+    fn attend(&self, q: &Array, k: &Array, v: &Array, mask: AttnMask<'_>) -> Result<Array> {
+        let grouped = self.glimmer_mode == Some(glimmer::source::Mode::MlxQ8);
+        // The historical diagnostic has its own pinned fused and grouped
+        // controls. Ordinary proofs always follow production arithmetic.
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let grouped = grouped && !glimmer_q8_diagnostic::active();
+        if grouped {
+            return Ok(mlx_layers::attention::AttentionOp::attend_grouped_fp32(
+                q,
+                k,
+                v,
+                self.scale,
+                mask.to_layers(),
+                || crate::decode::cancel::check_prefill().map_err(Into::into),
+            )?);
+        }
+        sdpa_capped(q, k, v, self.scale, self.softcap, mask)
+    }
+
     fn proj_forward(&self, p: &Projection, x: &Array) -> Result<Array> {
         #[cfg(all(test, feature = "model-inference-proof"))]
         if let Some(y) = glimmer_q8_diagnostic::project(p, x)? {
             return Ok(y);
+        }
+        if self.glimmer_mode == Some(glimmer::source::Mode::MlxQ8) {
+            return Ok(mlx_layers::glimmer_q8::decoder_projection(p, x)?);
         }
         if self.upcast {
             p.forward_upcast(x)
@@ -4824,11 +4846,15 @@ impl LlamaAttention {
     }
 
     fn kv_forward(&self, kv: &KvProjection, x: &Array) -> Result<(Array, Array)> {
-        #[cfg(all(test, feature = "model-inference-proof"))]
-        if glimmer_q8_diagnostic::active() {
+        if self.glimmer_mode == Some(glimmer::source::Mode::MlxQ8) {
             return Ok((
                 self.proj_forward(kv.key(), x)?,
-                self.proj_forward(kv.value().unwrap(), x)?,
+                self.proj_forward(
+                    kv.value().ok_or_else(|| {
+                        Error::Config("missing Glimmer Q8 value projection".into())
+                    })?,
+                    x,
+                )?,
             ));
         }
         if self.upcast {
@@ -5186,7 +5212,7 @@ impl LlamaAttention {
         {
             return self.output(&result, x);
         }
-        let out = sdpa_capped(&q, &k_all, &v_all, self.scale, self.softcap, mask)?;
+        let out = self.attend(&q, &k_all, &v_all, mask)?;
         #[cfg(all(test, feature = "model-inference-proof"))]
         glimmer_components::attention(&q, &k_all, &v_all, &out);
         self.output(&out, x)
@@ -5292,14 +5318,7 @@ impl LlamaAttention {
                 qi.dtype(),
                 &mut buf,
             )?;
-            outs[i] = Some(sdpa_capped(
-                &qi,
-                &k_all,
-                &v_all,
-                self.scale,
-                self.softcap,
-                mask,
-            )?);
+            outs[i] = Some(self.attend(&qi, &k_all, &v_all, mask)?);
         }
         let outs = outs
             .into_iter()
@@ -5580,6 +5599,7 @@ enum DenseActivation {
 }
 #[derive(Debug)]
 struct LlamaMlp {
+    glimmer_mode: Option<glimmer::source::Mode>,
     gate_up: GateUp,
     down: Projection,
     activation: DenseActivation,
@@ -5614,6 +5634,9 @@ impl LlamaMlp {
         #[cfg(all(test, feature = "model-inference-proof"))]
         if let Some(y) = glimmer_q8_diagnostic::project(p, x)? {
             return Ok(y);
+        }
+        if self.glimmer_mode == Some(glimmer::source::Mode::MlxQ8) {
+            return Ok(mlx_layers::glimmer_q8::decoder_projection(p, x)?);
         }
         if self.upcast {
             p.forward_upcast(x)
@@ -6083,6 +6106,10 @@ impl LayerPlan {
                 inter
             };
             Ok(LlamaMlp {
+                glimmer_mode: self
+                    .glimmer_plan
+                    .as_deref()
+                    .map(glimmer::source::Plan::mode),
                 gate_up,
                 down: proj(lp("mlp.down_proj.weight"), Some(down_in))?,
                 activation: if glimmer {
@@ -6195,6 +6222,7 @@ impl LayerPlan {
             )?);
             let down = proj_b(lp("mlp.dense_4h_to_h.weight"), Some(inter))?;
             Ffn::Dense(LlamaMlp {
+                glimmer_mode: None,
                 gate_up,
                 down,
                 activation: DenseActivation::Silu,
