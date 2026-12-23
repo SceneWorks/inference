@@ -239,6 +239,39 @@ fn finish_status(
     }
 }
 
+/// Accumulate each completed turn in FP32, in rollout order, before clipping.
+pub(super) fn accumulate_turn_grads(
+    accum_grads: &mut Option<QwenLoraParams>,
+    grads: QwenLoraParams,
+) -> Result<(), QwenTrainingError> {
+    match accum_grads {
+        None => {
+            let mut first = HashMap::with_capacity(grads.len());
+            for (k, g) in grads {
+                first.insert(k, g.as_dtype(Dtype::Float32)?);
+            }
+            MlxExecPolicy::new()
+                .materialize_all(first.values())
+                .map_err(Error::from)?;
+            *accum_grads = Some(first);
+        }
+        Some(acc) => {
+            for (k, g) in grads {
+                let g_f32 = g.as_dtype(Dtype::Float32)?;
+                let prev = acc.get(&k).ok_or_else(|| QwenTrainingError::InvalidBatch {
+                    reason: format!("missing accumulated gradient key `{k}`"),
+                })?;
+                acc.insert(k, add(prev, &g_f32)?);
+            }
+            MlxExecPolicy::new()
+                .materialize_all(acc.values())
+                .map_err(Error::from)?;
+        }
+    }
+    mlx_rs::memory::clear_cache();
+    Ok(())
+}
+
 pub(super) fn run_session<F>(
     session: &impl super::NativeSession,
     job: &NativeTrainingJobSpec,
@@ -495,35 +528,7 @@ where
                         kl_sum += turn_out.kl_sum;
                         clipped_tokens = clipped_tokens.saturating_add(turn_out.clipped_tokens);
 
-                        match &mut accum_grads {
-                            None => {
-                                let mut first = HashMap::with_capacity(turn_out.grads.len());
-                                for (k, g) in turn_out.grads {
-                                    first.insert(k, g.as_dtype(Dtype::Float32)?);
-                                }
-                                MlxExecPolicy::new()
-                                    .materialize_all(first.values())
-                                    .map_err(Error::from)?;
-                                accum_grads = Some(first);
-                            }
-                            Some(acc) => {
-                                for (k, g) in turn_out.grads {
-                                    let g_f32 = g.as_dtype(Dtype::Float32)?;
-                                    let prev = acc.get(&k).ok_or_else(|| {
-                                        QwenTrainingError::InvalidBatch {
-                                            reason: format!(
-                                                "missing accumulated gradient key `{k}`"
-                                            ),
-                                        }
-                                    })?;
-                                    acc.insert(k, add(prev, &g_f32)?);
-                                }
-                                MlxExecPolicy::new()
-                                    .materialize_all(acc.values())
-                                    .map_err(Error::from)?;
-                            }
-                        }
-                        mlx_rs::memory::clear_cache();
+                        accumulate_turn_grads(&mut accum_grads, turn_out.grads)?;
                     }
                 }
 

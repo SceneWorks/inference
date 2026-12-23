@@ -1,5 +1,6 @@
 //! Manual, device-attested qualification of the real frozen BF16 training path.
 //! The arithmetic fixture grants no permission to consume a live rollout.
+use super::super::super::tests::verify_glimmer_boundary_marker;
 use super::*;
 use core_llm::training::{
     decode_adamw_state_safetensors, read_and_validate_resume, verify_resume_peft_binding,
@@ -123,25 +124,94 @@ fn supervised_rows(
     };
     let batch = supervised::sequence_to_mlx_batch(example)?;
     assert_eq!(batch.loss_mask[0], [vec![0.; 154], vec![1.; 15]].concat());
-    let valid = batch.validate(g::VOCAB_SIZE, session.max_seq_len)?;
-    let mut tape = session.stash(&batch.input_ids[0], Some(&params))?;
-    let h = tape.saved.pop().unwrap();
-    // Preserve the exact classifier GEMM shape from the masked CE tail.
-    let chunk = session.tail_chunk_tokens() as i32;
-    let start = 154 / chunk * chunk;
-    let selected = session
-        .logits(&h.try_index((.., start..169, ..))?)?
-        .try_index((.., 154 - start.., ..))?;
-    assert_eq!(selected.shape(), [1, 15, g::VOCAB_SIZE as i32]);
-    rows.insert("sft.logits".into(), to_f32_host(&selected)?);
-    let (loss, cotangent) = session.tail_loss_and_vjp(&h, &valid)?;
-    rows.insert("sft.loss".into(), vec![loss]);
-    let grads = session.backward(tape, &params, cotangent)?;
-    optimizer_rows(session, &probe.sft, params, grads, "sft", rows)
+    // Capture the active logits with the same classifier shape as the CE
+    // tail. Only the real microbatch supplies the loss and gradients.
+    let logits = with_op_mode(OpMode::Composable, || -> ProofResult<Vec<f32>> {
+        let mut tape = session.stash(&batch.input_ids[0], Some(&params))?;
+        let h = tape.saved.pop().unwrap();
+        let chunk = session.tail_chunk_tokens() as i32;
+        let start = 154 / chunk * chunk;
+        let selected = session
+            .logits(&h.try_index((.., start..169, ..))?)?
+            .try_index((.., 154 - start.., ..))?;
+        assert_eq!(selected.shape(), [1, 15, g::VOCAB_SIZE as i32]);
+        Ok(to_f32_host(&selected)?)
+    })?;
+    rows.insert("sft.logits".into(), logits);
+    let output = session.microbatch(&batch, &params)?;
+    assert_eq!(output.mask_weight_sum, 15.);
+    rows.insert("sft.loss".into(), vec![output.loss]);
+    optimizer_rows(session, &probe.sft, params, output.grads, "sft", rows)
 }
 
-/// The four one-token turns share one prefix. As in the oracle, add the
-/// differentiable losses before taking the BF16 cotangent of the shared row.
+/// Collect only the support diagnostics absent from the public turn result.
+/// Check these use the same loss as the turn that produced the gradients.
+fn turn_diagnostics(
+    logits: &Array,
+    turn: &MlxGrpoTurnInput<'_>,
+    output: &MlxGrpoTurnOutput,
+    rows: &mut Rows,
+) -> ProofResult<()> {
+    let filter = MlxGrpoFilteredSupport::from_logits_and_support(
+        logits,
+        &[turn.sampled_ids[0] as u32],
+        turn.sampling_support,
+    )?
+    .expect("filtered current support");
+    let single = |values: &[f32]| Array::from_slice(values, &[1, 1]);
+    let result = mlx_grpo_surrogate_and_kl_loss_tensors(
+        logits,
+        &Array::from_slice(turn.sampled_ids, &[1, 1]),
+        &single(turn.behavior_logprobs),
+        Some(&single(turn.ref_logprobs.unwrap())),
+        &single(turn.sampled_action_mask),
+        turn.sampling_support,
+        Some(&filter),
+        turn.advantage,
+        turn.clip_eps_low,
+        turn.clip_eps_high,
+        turn.kl_beta,
+        turn.group_token_denom,
+    )?;
+    let (lp, ratio, clamped) = result.probe;
+    MlxExecPolicy::new()
+        .materialize_all([
+            &result.total_loss,
+            &result.policy_loss_sum,
+            &result.kl_sum,
+            &result.clipped_count,
+            &lp,
+            &ratio,
+            &clamped,
+        ])
+        .map_err(Error::from)?;
+    assert_eq!(
+        f64::from(result.total_loss.item::<f32>()),
+        output.total_loss_contrib
+    );
+    assert_eq!(
+        f64::from(result.policy_loss_sum.item::<f32>()),
+        output.policy_loss_sum
+    );
+    assert_eq!(f64::from(result.kl_sum.item::<f32>()), output.kl_sum);
+    assert_eq!(
+        result.clipped_count.item::<f32>() as usize,
+        output.clipped_tokens
+    );
+    for (key, x) in [
+        ("logprob", lp.item::<f32>()),
+        ("ratio", ratio.item::<f32>()),
+        ("clamped", clamped.item::<f32>()),
+        ("surrogate", -output.policy_loss_sum as f32),
+        ("kl", output.kl_sum as f32),
+    ] {
+        rows.entry(format!("grpo.{key}")).or_default().push(x);
+    }
+    Ok(())
+}
+
+/// Each action is a separate one-token turn. Never combine cotangents at
+/// the BF16 hidden state, even when the four prompts happen to be equal.
 fn group_rows(session: &Session, probe: &shared::Probe, rows: &mut Rows) -> ProofResult<()> {
     let job = &probe.grpo;
     let cfg = job.grpo.as_ref().unwrap();
@@ -152,90 +222,52 @@ fn group_rows(session: &Session, probe: &shared::Probe, rows: &mut Rows) -> Proo
         .map(|&token| i32::try_from(token).unwrap())
         .collect();
     let n = ids.len() as i32;
-    let last = |hidden: &Array| -> MlxResult<Array> { hidden.try_index((.., n - 1..n, ..)) };
-    let base = session.stash(&ids, None)?;
-    let frozen = session.logits(&last(&base.saved[0])?)?;
-    rows.insert("grpo.base".into(), to_f32_host(&frozen)?);
-    let mut tape = session.stash(&ids, Some(&params))?;
-    let h = last(&tape.saved.pop().unwrap())?;
-    let current = session.logits(&h)?;
-    rows.insert("grpo.logits".into(), to_f32_host(&current)?);
-    let mut actions = vec![];
-    for &sampled in &probe.sampled {
-        let action = Array::from_slice(&[sampled as i32], &[1, 1]);
-        let support = |logits: &Array| {
-            MlxGrpoFilteredSupport::from_logits_and_support(logits, &[sampled], &probe.support)
+    let current = with_op_mode(OpMode::Composable, || -> ProofResult<Array> {
+        let last_logits = |factors| -> ProofResult<Array> {
+            let mut tape = session.stash(&ids, factors)?;
+            let h = tape.saved.pop().unwrap();
+            let logits = session.logits(&h.try_index((.., n - 1..n, ..))?)?;
+            assert_eq!(logits.shape(), [1, 1, g::VOCAB_SIZE as i32]);
+            Ok(logits)
         };
-        let frozen_support = support(&frozen)?.expect("filtered frozen support");
-        let inv_temp = Array::from_f32(1. / grpo_logprob_temperature(&probe.support) as f32);
-        let reference = mlx_processed_selected_logprobs(
-            &multiply(&frozen.as_dtype(Dtype::Float32)?, &inv_temp)?,
-            &action,
-            Some(&frozen_support),
-        )?;
+        rows.insert("grpo.base".into(), to_f32_host(&last_logits(None)?)?);
+        let logits = last_logits(Some(&params))?;
+        rows.insert("grpo.logits".into(), to_f32_host(&logits)?);
+        Ok(logits)
+    })?;
+    assert_eq!(probe.sampled.len(), 4);
+    let mut loss = 0.0f64;
+    let mut grads = None;
+    for (index, &sampled) in probe.sampled.iter().enumerate() {
+        let action = [i32::try_from(sampled).unwrap()];
+        let reference = session.grpo_turn_ref_logprobs(&ids, ids.len(), &action, &probe.support)?;
+        assert_eq!(reference.len(), 1);
         rows.entry("grpo.reference".into())
             .or_default()
-            .extend(to_f32_host(&reference)?);
-        actions.push((
-            action,
-            support(&current)?.expect("filtered current support"),
-            reference,
-        ));
+            .push(reference[0]);
+        let turn = MlxGrpoTurnInput {
+            input_ids: &ids,
+            prompt_len: ids.len(),
+            sampled_ids: &action,
+            behavior_logprobs: &probe.behavior[index..=index],
+            ref_logprobs: Some(&reference),
+            sampled_action_mask: &[1.0],
+            sampling_support: &probe.support,
+            advantage: probe.advantages[index] as f32,
+            clip_eps_low: cfg.clip_eps_low as f32,
+            clip_eps_high: cfg.clip_eps_high as f32,
+            kl_beta: cfg.kl_beta as f32,
+            group_token_denom: probe.sampled.len() as f32,
+        };
+        let output = session.grpo_turn_value_and_grad(&turn, &params)?;
+        with_op_mode(OpMode::Composable, || {
+            turn_diagnostics(&current, &turn, &output, rows)
+        })?;
+        loss += output.total_loss_contrib;
+        grpo::accumulate_turn_grads(&mut grads, output.grads)?;
     }
-    assert_eq!(actions.len(), 4);
-    let fields = ["logprob", "ratio", "clamped", "surrogate", "kl"];
-    let mut seeds = vec![Array::from_f32(0.); 1 + fields.len() * actions.len()];
-    seeds[0] = Array::from_f32(1.);
-    let (outputs, cotangents) = fallible_vjp(
-        |xs: &[Array]| -> MlxResult<Vec<Array>> {
-            let logits = session.logits(&xs[0]).map_err(mlx_err)?;
-            let mut out = vec![Array::from_f32(0.)];
-            for (i, (action, filter, reference)) in actions.iter().enumerate() {
-                let result = mlx_grpo_surrogate_and_kl_loss_tensors(
-                    &logits,
-                    action,
-                    &Array::from_slice(&[probe.behavior[i]], &[1, 1]),
-                    Some(reference),
-                    &Array::from_slice(&[1f32], &[1, 1]),
-                    &probe.support,
-                    Some(filter),
-                    probe.advantages[i] as f32,
-                    cfg.clip_eps_low as f32,
-                    cfg.clip_eps_high as f32,
-                    cfg.kl_beta as f32,
-                    actions.len() as f32,
-                )
-                .map_err(mlx_err)?;
-                out[0] = add(&out[0], &result.total_loss)?;
-                let (lp, ratio, clamped) = result.probe;
-                out.extend([
-                    lp.reshape(&[])?,
-                    ratio.reshape(&[])?,
-                    clamped.reshape(&[])?,
-                    negative(&result.policy_loss_sum)?,
-                    result.kl_sum,
-                ]);
-            }
-            Ok(out)
-        },
-        &[h],
-        &seeds,
-    )?;
-    MlxExecPolicy::new()
-        .materialize_all(outputs.iter().chain(cotangents.iter()))
-        .map_err(Error::from)?;
-    rows.insert("grpo.loss".into(), vec![outputs[0].item::<f32>()]);
-    for action in outputs[1..].chunks_exact(fields.len()) {
-        for (field, output) in fields.iter().zip(action) {
-            rows.entry(format!("grpo.{field}"))
-                .or_default()
-                .push(output.item::<f32>());
-        }
-    }
-    let zero = zeros_dtype(&[1, n - 1, g::HIDDEN_SIZE as i32], cotangents[0].dtype())?;
-    let cotangent = concatenate_axis(&[&zero, &cotangents[0]], 1)?;
-    let grads = session.backward(tape, &params, cotangent)?;
-    optimizer_rows(session, job, params, grads, "grpo", rows)
+    rows.insert("grpo.loss".into(), vec![loss as f32]);
+    optimizer_rows(session, job, params, grads.unwrap(), "grpo", rows)
 }
 
 fn numerical(inputs: &shared::Inputs) -> ProofResult<()> {
@@ -247,11 +279,9 @@ fn numerical(inputs: &shared::Inputs) -> ProofResult<()> {
     let session = Session::open(&inputs.root, &probe.sft, &TrainingCancelFlag::new())?;
     let before = session.digest()?;
     let mut rows = Rows::new();
-    with_op_mode(OpMode::Composable, || -> ProofResult<()> {
-        supervised_rows(&session, inputs, &probe, &mut rows)?;
-        assert_eq!(before, session.digest()?);
-        group_rows(&session, &probe, &mut rows)
-    })?;
+    supervised_rows(&session, inputs, &probe, &mut rows)?;
+    assert_eq!(before, session.digest()?);
+    group_rows(&session, &probe, &mut rows)?;
     assert_eq!(before, session.digest()?);
     println!("Glimmer numerical immutable BF16 {before}");
     inputs.write_numerical(rows);
@@ -411,14 +441,8 @@ fn supervised_training(inputs: &shared::Inputs) -> ProofResult<()> {
     };
     assert_eq!(stopped.optimizer_steps_completed, 1);
     assert_eq!(stopped.step_records.len(), 1);
-    assert!(matches!(
-        read_and_validate_resume(marker, job),
-        Err(TrainingContractError::NonResumableCheckpointStatus {
-            status: core_llm::training::CheckpointStatus::Cancelled,
-            ..
-        })
-    ));
     let first = stopped.resume_receipt.as_ref().unwrap();
+    verify_glimmer_boundary_marker(marker, job, first);
     let adapter = stopped.peft_receipt.as_ref().unwrap();
     let initial_version = check_committed(job, adapter, first);
     assert!(!interrupted.peft_output_dir.exists() && !interrupted.resume_output_dir.exists());
@@ -576,20 +600,27 @@ fn fresh_training(inputs: &shared::Inputs) {
     inputs.closed_loop(|job, options, batch| {
         metal();
         assert_eq!(options.resume_from.is_some(), committed != 0);
-        // The trusted parent has finished scoring the current policy before
-        // loading the trainer. Exhausting this batch returns None, never a
-        // nested sampler launch with the decoder still resident.
+        // Stop at the first post-commit draw boundary. No additional draw,
+        // cursor advance or grant consumption occurs until committed resume.
+        let mut boundary = None;
         let result = grpo_job(
             &inputs.root,
             job,
             options,
             inputs.available_bytes,
-            |policy, rng, index| Ok(batch.next(policy, rng, index)),
+            |policy, rng, index| {
+                if batch.is_empty() {
+                    assert_eq!(committed, 0);
+                    assert!(boundary.replace((policy.clone(), rng.state())).is_none());
+                    options.cancel.cancel();
+                    return Ok(None);
+                }
+                Ok(batch.next(policy, rng, index))
+            },
         )
         .unwrap();
         release(inputs.available_bytes);
         committed += 1;
-        assert_eq!(result.status, GrpoJobStatus::Completed);
         assert_eq!(result.optimizer_steps_completed, committed);
         assert_eq!(result.policy_state.accepted_groups, u64::from(committed));
         assert_eq!(
@@ -617,7 +648,29 @@ fn fresh_training(inputs: &shared::Inputs) {
         let peft = result.peft_receipt.unwrap();
         let receipt = result.resume_receipt.unwrap();
         assert_eq!(check_committed(job, &peft, &receipt), current);
-        if committed == job.max_steps {
+        if committed == 1 {
+            let GrpoJobStatus::Cancelled {
+                last_committed_step: 1,
+                cancelled_resume_dir: Some(marker),
+            } = &result.status
+            else {
+                panic!("expected GRPO cancellation after first commit")
+            };
+            let (policy, cursor) = boundary.unwrap();
+            assert_eq!(policy.policy_version, current);
+            assert_eq!(policy.adapter_digest, Some(peft.adapter_digest.clone()));
+            let saved = read_and_validate_resume(&receipt.resume_dir, job).unwrap();
+            assert_eq!(saved.state.rng_state, cursor);
+            assert_eq!(saved.policy_state, result.policy_state);
+            verify_glimmer_boundary_marker(marker, job, &receipt);
+            println!(
+                "MLX GRPO cancelled at {} draw={} checkpoint={}",
+                current, cursor.draw_counter, receipt.checkpoint_digest
+            );
+        } else {
+            assert_eq!(committed, job.max_steps);
+            assert_eq!(result.status, GrpoJobStatus::Completed);
+            assert!(boundary.is_none());
             serve(&inputs.root, job, &peft, &current);
             release(inputs.available_bytes);
         }
