@@ -105,6 +105,14 @@ fn glimmer_vector_rms(width: usize, dtype: Dtype, training: bool) -> bool {
 }
 
 fn glimmer_text_rms(x: &Array, weight: Option<&Array>, eps: f32, training: bool) -> Result<Array> {
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    if training {
+        if let Some(y) =
+            mlx_layers::strict_training::diagnostic_rms::normalize(x, weight, eps, false)?
+        {
+            return Ok(y);
+        }
+    }
     let width = x.shape().last().copied().unwrap_or_default() as usize;
     if glimmer_vector_rms(width, x.dtype(), training) {
         return crate::primitives::nn::rms_norm_vector(x, weight, eps);
@@ -3752,6 +3760,15 @@ impl CausalLm {
 
     fn final_norm(&self, hidden: &Array, weight: &Array) -> Result<Array> {
         if self.cfg.architecture == Architecture::Glimmer {
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            if let Some(y) = mlx_layers::strict_training::diagnostic_rms::normalize(
+                hidden,
+                Some(weight),
+                self.cfg.rms_norm_eps,
+                false,
+            )? {
+                return Ok(y);
+            }
             // The output scale is learned directly. Apply it in FP32 before
             // narrowing, without the four block norms' unit offset.
             Ok(mlx_layers::norm::rms_norm_f32(

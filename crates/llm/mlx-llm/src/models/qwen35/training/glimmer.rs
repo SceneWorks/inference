@@ -626,6 +626,8 @@ mod qualification {
 
         fn stage(&self, i: usize) -> Result<Weights, QwenTrainingError> {
             self.check_cancel()?;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            mlx_layers::strict_training::diagnostic_rms::flush().map_err(Error::from)?;
             mlx_rs::memory::clear_cache();
             let paths = self.shards.shards_for_layer(i)?;
             let seals = self.targets.geometry.seals();
@@ -759,7 +761,20 @@ mod qualification {
             // Match the differentiable block path, including the frozen
             // reference pass. Serving uses a distinct full-row Metal kernel.
             let raw = self.decoder.embed_raw(&Array::from_slice(ids, &[1, n]))?;
-            let mut h = crate::primitives::nn::rms_norm_unscaled(&raw, self.cfg.rms_norm_eps)?;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            let observed = mlx_layers::strict_training::diagnostic_rms::normalize(
+                &raw,
+                None,
+                self.cfg.rms_norm_eps,
+                true,
+            )
+            .map_err(Error::from)?;
+            #[cfg(not(all(test, feature = "model-inference-proof")))]
+            let observed = None;
+            let mut h = match observed {
+                Some(y) => y,
+                None => crate::primitives::nn::rms_norm_unscaled(&raw, self.cfg.rms_norm_eps)?,
+            };
             let policy = MlxExecPolicy::new();
             policy
                 .materialize_all([&cos, &sin, &h])
@@ -833,6 +848,8 @@ mod qualification {
                 return Err(Error::Canceled.into());
             }
             let grads = grads?;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            mlx_layers::strict_training::diagnostic_rms::flush().map_err(Error::from)?;
             self.targets
                 .geometry
                 .ensure_unchanged()
