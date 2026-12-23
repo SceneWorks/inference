@@ -117,6 +117,9 @@ pub fn estimate_training_memory(
 
 #[cfg(feature = "model-inference-proof")]
 pub mod qualification {
+    #[cfg(test)]
+    mod proof;
+
     use super::*;
     use crate::config::ModelConfig;
     use crate::models::llama::{CausalLm, LayerPlan, MaskNarrowing, RopeTables, SharedKv};
