@@ -1,0 +1,127 @@
+{
+  "schema_version": 1,
+  "drafts": [
+    {
+      "tier": "bf16",
+      "repository": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+      "revision": "f8417c127ef82fd30337acd210ea2a89c9f9f65c",
+      "license_and_usage_files": [
+        {
+          "path": "LICENSE",
+          "size": 11358,
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        },
+        {
+          "path": "USAGE_POLICY.md",
+          "size": 5238,
+          "sha256": "d04f6dc1bba1bdef906c089b0e1b773dbdcc2189165f8ee776ba8f54081056af"
+        }
+      ],
+      "files": [
+        {
+          "path": "config.json",
+          "size": 1173,
+          "sha256": "95cc5118840ab82671bce4f68b05d670b27794a1c7eedc4fdfe15e39a404f92c"
+        },
+        {
+          "path": "model.safetensors",
+          "size": 5544328424,
+          "sha256": "8efd4ed1bdafd9f0b606a58a5c6d7fe36ae56cc0b64989140a0c5f1a8cbeecfa"
+        }
+      ],
+      "safetensors_header": {
+        "size": 8928,
+        "sha256": "9e37d992653b60ea5c75714e75b66115c4443c626ce1fd5152b6bad522807292"
+      },
+      "license": "apache-2.0"
+    },
+    {
+      "tier": "int4",
+      "repository": "meta-models/Muse-Glimmer-1.5-30B-INT4-assistant",
+      "revision": "1966a87abdb368b106ae19d1382667ecf6d0b928",
+      "license_and_usage_files": [
+        {
+          "path": "LICENSE",
+          "size": 11358,
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        },
+        {
+          "path": "USAGE_POLICY.md",
+          "size": 5238,
+          "sha256": "d04f6dc1bba1bdef906c089b0e1b773dbdcc2189165f8ee776ba8f54081056af"
+        }
+      ],
+      "files": [
+        {
+          "path": "config.json",
+          "size": 1356,
+          "sha256": "f513e471699003d152b5bebebe8c79eae13847deb014818500339fa0d6b6cf34"
+        },
+        {
+          "path": "model.safetensors",
+          "size": 1750416504,
+          "sha256": "65247c973f2469b9766c89d3792a57f58977aef0231b0509dab86810ba5d962e"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "size": 10047,
+          "sha256": "7878963f57d684a9d35d4f8685e4af302aa9bdbf9f814bc0b403348ee5af37a4"
+        },
+        {
+          "path": "packed_quant_config.json",
+          "size": 1503,
+          "sha256": "825d068c2cc2506fb5ad0335a963bf6013ee655392c0dea5016e8aa65359714d"
+        }
+      ],
+      "safetensors_header": {
+        "size": 17008,
+        "sha256": "096f0e6f9858751defece03dfe067e811b4cc0012dcaa0824222385c2c784ada"
+      },
+      "license": "apache-2.0"
+    },
+    {
+      "tier": "nvfp4",
+      "repository": "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
+      "revision": "29586efd3008f8df8f0c6fd573ec283e3cd85e43",
+      "license_and_usage_files": [
+        {
+          "path": "LICENSE",
+          "size": 11358,
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        },
+        {
+          "path": "USAGE_POLICY.md",
+          "size": 5238,
+          "sha256": "d04f6dc1bba1bdef906c089b0e1b773dbdcc2189165f8ee776ba8f54081056af"
+        }
+      ],
+      "files": [
+        {
+          "path": "config.json",
+          "size": 1473,
+          "sha256": "f9fc7c8777e92da5c9802b34b0940f57500080cb78f413ac59a867b2c6e45b53"
+        },
+        {
+          "path": "hf_quant_config.json",
+          "size": 333,
+          "sha256": "fcb7a7553b54ad019a26b22b97ec0adac44c7144d0504f1f1ff124e17acfb397"
+        },
+        {
+          "path": "model.safetensors",
+          "size": 1870223840,
+          "sha256": "afc273ea55477d3a64e32082ad3b06f4b55004146d4f7e96e4f990eef0a07cfe"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "size": 9831,
+          "sha256": "0d7703c703be551e4c570f26189fc97e44ab3d14f13a5d4ec10f80feb0c37bc2"
+        }
+      ],
+      "safetensors_header": {
+        "size": 16200,
+        "sha256": "a30396961bc762b6405096dbadde3720d3a1b71b969cd612fae7f168bac5adf4"
+      },
+      "license": "apache-2.0"
+    }
+  ]
+}

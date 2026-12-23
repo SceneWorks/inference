@@ -193,7 +193,7 @@ pub(super) fn module_regex(pattern: &str) -> Result<regex::Regex> {
 }
 
 /// Read the repository and immutable revision carried by a Hub cache snapshot path.
-pub(super) fn hub_identity(folder: &Path) -> Option<(String, &str)> {
+pub(crate) fn hub_identity(folder: &Path) -> Option<(String, &str)> {
     folder.ancestors().find_map(|revision_dir| {
         let snapshots = revision_dir.parent()?;
         if snapshots.file_name()? != "snapshots" {
@@ -213,7 +213,7 @@ pub(super) fn hub_identity(folder: &Path) -> Option<(String, &str)> {
 
 /// serde_json::Value silently replaces an earlier field. Visit the original
 /// spelling (including escaped names) before trusting Glimmer metadata.
-pub(super) fn check_unique(raw: &str) -> Result<()> {
+pub(crate) fn check_unique(raw: &str) -> Result<()> {
     use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
     #[derive(Clone, Copy)]
     struct Check;

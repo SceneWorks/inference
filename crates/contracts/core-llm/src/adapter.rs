@@ -1739,7 +1739,7 @@ pub fn resolve_base_config_path(base_source: &str) -> Result<PathBuf> {
     resolve_base_config_path_for(Path::new(trimmed))
 }
 
-fn resolve_base_config_path_for(path: &Path) -> Result<PathBuf> {
+pub(crate) fn resolve_base_config_path_for(path: &Path) -> Result<PathBuf> {
     if path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty()) {
         return Err(Error::Load("base model source must not be empty".into()));
     }
@@ -2011,7 +2011,7 @@ fn verified_digest(path: &Path, load: Option<&LoadSpec>) -> Result<String> {
     verified_seal(path, load)?.require_content_sha256_hex()
 }
 
-fn verified_seal(path: &Path, load: Option<&LoadSpec>) -> Result<crate::SourceSeal> {
+pub(crate) fn verified_seal(path: &Path, load: Option<&LoadSpec>) -> Result<crate::SourceSeal> {
     let cancel = load.and_then(|s| s.cancel.as_ref());
     if let Some(flag) = cancel {
         flag.check()?;
