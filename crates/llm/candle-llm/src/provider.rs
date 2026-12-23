@@ -2616,7 +2616,7 @@ impl LlamaProvider {
                 ));
             }
             let mut prov = Self::load_dir(
-                source_path,
+                spec,
                 &devices,
                 requested.as_ref(),
                 native_head,
@@ -3031,7 +3031,7 @@ impl LlamaProvider {
                     )
                 } else {
                     Self::load_dir(
-                        path,
+                        &LoadSpec::from_weights_source(core_llm::WeightsSource::from_path(path)),
                         std::slice::from_ref(device),
                         requested,
                         true,
@@ -3550,7 +3550,7 @@ impl LlamaProvider {
         let payload = if qwen4.is_some() {
             qwen4_checkpoint_bytes(source, !without_head)?.0
         } else if spec.offload_policy.is_sequential() {
-            checkpoint_bytes_without_vision(source)?.0
+            checkpoint_bytes_without_vision(source, false)?.0
         } else {
             core_llm::checkpoint_payload_bytes(source)?
         };
@@ -3664,8 +3664,13 @@ impl LlamaProvider {
             }
             None => false,
         };
-        let defer_vision = qwen4.is_some() || spec.offload_policy.is_sequential();
+        let glimmer = config
+            .as_ref()
+            .is_some_and(core_llm::glimmer::Config::recognizes);
         let sequential_layers = spec.layer_residency.is_sequential();
+        let defer_vision = qwen4.is_some()
+            || spec.offload_policy.is_sequential()
+            || (glimmer && sequential_layers);
         let (payload, staging) = if let Some(v) = loop_config {
             core_llm::sensenova_loop::SenseNovaLoop::from_config(v).map_err(CoreError::Load)?;
             let projection = match requested {
@@ -3689,7 +3694,15 @@ impl LlamaProvider {
                 crate::sensenova_loop::indexed_sizes(source, tier).map_err(to_core)?
             }
         } else if sequential_layers {
-            if qwen4.is_some() {
+            if glimmer {
+                window_bytes_filtered(
+                    &snapshot_shards(source)?,
+                    true,
+                    false,
+                    1,
+                    crate::models::glimmer_vision::is_vision,
+                )?
+            } else if qwen4.is_some() {
                 let shards = core_llm::qwen4::weight_shards(source)?;
                 sequential_window_bytes_for_shards(&shards, defer_vision, without_head, 1)?
             } else {
@@ -3698,7 +3711,7 @@ impl LlamaProvider {
         } else if qwen4.is_some() {
             qwen4_checkpoint_bytes(source, !without_head)?
         } else if spec.offload_policy.is_sequential() && !crate::gguf::is_gguf_file_path(source) {
-            checkpoint_bytes_without_vision(source)?
+            checkpoint_bytes_without_vision(source, glimmer)?
         } else {
             (
                 core_llm::checkpoint_payload_bytes(source)?,
@@ -3764,7 +3777,9 @@ impl LlamaProvider {
             {
                 let mut tensors = snapshot_tensor_headers(source)?;
                 tensors.retain(|name, _| {
-                    !(defer_vision && is_any_vision_tensor(name)
+                    !(defer_vision
+                        && (is_any_vision_tensor(name)
+                            || (glimmer && crate::models::glimmer_vision::is_vision(name)))
                         || without_head && is_mtp_tensor(name)
                         || qwen4.is_some() && core_llm::qwen4::is_table_tensor(name))
                 });
@@ -3933,13 +3948,14 @@ impl LlamaProvider {
     /// Without `native_head` a Qwen4 snapshot's own MTP head stays in its files: the caller found
     /// no room for it.
     fn load_dir(
-        dir: &Path,
+        spec: &LoadSpec,
         devices: &[Device],
         requested: Option<&ProjectionFormat>,
         native_head: bool,
         offload_policy: core_llm::OffloadPolicy,
         layer_residency: core_llm::LayerResidency,
     ) -> CoreResult<Self> {
+        let dir = spec.source_path();
         let device = devices
             .first()
             .ok_or_else(|| CoreError::Load("load_dir requires at least one device".into()))?;
@@ -3949,6 +3965,16 @@ impl LlamaProvider {
         let glimmer_config = core_llm::glimmer::Config::recognizes(&cfg_value)
             .then(|| {
                 glimmer::validate_snapshot(&cfg_value, dir, device.is_cuda(), requested.is_some())
+            })
+            .transpose()?;
+        // Only the shared manifest verifier selects Glimmer shards. Verify
+        // the seals again after all metadata and tensor reads complete.
+        let glimmer_base = glimmer_config
+            .map(|_| {
+                core_llm::adapter::glimmer::verify_base(
+                    spec,
+                    core_llm::adapter::glimmer::Variant::Bf16,
+                )
             })
             .transpose()?;
         let is_prism =
@@ -4016,7 +4042,12 @@ impl LlamaProvider {
             || (glimmer_config.is_some() && layer_residency.is_sequential());
         let sequential_layers = layer_residency.is_sequential();
         let stream_source = if sequential_layers || tp2 {
-            Some(if loop_model.is_some() {
+            Some(if let Some(base) = &glimmer_base {
+                crate::residency::StreamedWeightsSource::validated_dir(
+                    dir,
+                    base.shards().map(Path::to_owned).collect(),
+                )
+            } else if loop_model.is_some() {
                 crate::residency::StreamedWeightsSource::validated_dir(
                     dir,
                     crate::sensenova_loop::shards(dir),
@@ -4091,6 +4122,17 @@ impl LlamaProvider {
                 })
                 .map_err(to_core)?;
             (weights, None, None)
+        } else if let Some(base) = &glimmer_base {
+            (
+                Weights::from_shards_without(
+                    base.shards().map(Path::to_owned).collect(),
+                    device,
+                    &|name| stage_vision && crate::models::glimmer_vision::is_vision(name),
+                )
+                .map_err(to_core)?,
+                None,
+                None,
+            )
         } else if loop_model.is_some() {
             (
                 Weights::from_shards_without(crate::sensenova_loop::shards(dir), device, &|name| {
@@ -4418,17 +4460,22 @@ impl LlamaProvider {
         }
 
         let glimmer_vision = glimmer_config
-            .map(|cfg| {
+            .zip(glimmer_base)
+            .map(|(cfg, base)| {
                 vision_tower::GlimmerTower::glimmer(
                     dir,
                     device,
                     cfg,
+                    base,
                     (!stage_vision).then_some(&weights),
                 )
             })
             .transpose()?;
         let qwen4 = model.qwen4();
         let tokenizer = load_provider_tokenizer(dir, arch, qwen4)?;
+        if let Some(tower) = &glimmer_vision {
+            tower.ensure_unchanged()?;
+        }
         let mut vision = vision;
         if let Some(ref mut vis) = vision {
             if vis.vision_start_token_id.is_none() {

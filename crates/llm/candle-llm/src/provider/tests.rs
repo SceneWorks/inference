@@ -5926,7 +5926,7 @@ fn prism_provider(head: Option<&std::path::Path>) -> (tempfile::TempDir, super::
     )
     .unwrap();
     let mut provider = super::LlamaProvider::load_dir(
-        target.path(),
+        &core_llm::LoadSpec::from_weights_source(core_llm::WeightsSource::from_path(target.path())),
         &[candle_core::Device::Cpu],
         None,
         true,

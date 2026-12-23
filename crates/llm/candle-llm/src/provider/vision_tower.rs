@@ -9,8 +9,9 @@ use candle_layers::attention::CONSTRAINED_ATTN_SCORES_BUDGET;
 
 use super::*;
 use crate::models::glimmer_vision;
+use core_llm::adapter::glimmer::Base;
 use core_llm::glimmer;
-pub(super) type GlimmerTower = VisionTower<glimmer::Config, glimmer_vision::Vision>;
+pub(super) type GlimmerTower = VisionTower<(glimmer::Config, Base), glimmer_vision::Vision>;
 
 /// The module a standard Qwen-VL snapshot stores its vision encoder under.
 const VISION_PREFIX: &str = "model.visual";
@@ -32,9 +33,7 @@ pub(super) fn is_vision_tensor(name: &str) -> bool {
 /// Whether a snapshot's tensor belongs to any Qwen-VL / Prism vision encoder (`model.visual.*` or
 /// `vision_tower.*`).
 pub(super) fn is_any_vision_tensor(name: &str) -> bool {
-    is_vision_tensor_for(name, VISION_PREFIX)
-        || is_vision_tensor_for(name, PRISM_VISION_PREFIX)
-        || glimmer_vision::is_vision(name)
+    is_vision_tensor_for(name, VISION_PREFIX) || is_vision_tensor_for(name, PRISM_VISION_PREFIX)
 }
 
 /// Which on-disk layout and compute dtype an on-demand Qwen-VL vision tower loads with.
@@ -206,6 +205,7 @@ impl GlimmerTower {
         dir: &Path,
         device: &Device,
         config: glimmer::Config,
+        base: Base,
         resident: Option<&Weights>,
     ) -> CoreResult<Self> {
         let loaded = resident
@@ -224,7 +224,7 @@ impl GlimmerTower {
                 .sum(),
         });
         Ok(Self {
-            config,
+            config: (config, base),
             attention_scores: 0,
             source,
             loaded: Mutex::new(loaded),
@@ -233,11 +233,27 @@ impl GlimmerTower {
 
     pub(super) fn get_glimmer(&self) -> CoreResult<Arc<glimmer_vision::Vision>> {
         self.get_or_read(|src| {
-            let weights = Weights::from_dir_without(&src.dir, &src.device, |name| {
-                !glimmer_vision::is_vision(name)
-            })?;
-            glimmer_vision::Vision::load(&weights, self.config)
+            let (config, base) = &self.config;
+            let check = || {
+                base.ensure_unchanged()
+                    .map_err(|e| crate::Error::Config(e.to_string()))
+            };
+            check()?;
+            let weights = Weights::from_shards_without(
+                base.shards().map(Path::to_owned).collect(),
+                &src.device,
+                &|name| !glimmer_vision::is_vision(name),
+            )?;
+            check()?;
+            glimmer_vision::Vision::load(&weights, *config)
         })
+    }
+
+    pub(super) fn base(&self) -> &Base {
+        &self.config.1
+    }
+    pub(super) fn ensure_unchanged(&self) -> CoreResult<()> {
+        self.base().ensure_unchanged()
     }
 }
 

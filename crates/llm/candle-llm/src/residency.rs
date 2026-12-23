@@ -69,6 +69,7 @@ pub(crate) fn layer_index_of(key: &str) -> Option<usize> {
         || key.starts_with("vision_model.")
         || key.starts_with("visual.")
         || key.starts_with("model.visual.")
+        || key.starts_with("model.vision_tower.")
         || key.starts_with("model.image_encoder.")
         || key.starts_with("model.vision_embedder.")
         || key.starts_with("model.audio_embedder.")
@@ -533,6 +534,10 @@ mod tests {
 
     #[test]
     fn layer_index_of_matches_decoder_layers_and_excludes_vision_and_mtp() {
+        assert_eq!(
+            layer_index_of("model.vision_tower.layers.0.attn.q_proj.weight"),
+            None
+        );
         assert_eq!(
             layer_index_of("model.layers.0.self_attn.q_proj.weight"),
             Some(0)

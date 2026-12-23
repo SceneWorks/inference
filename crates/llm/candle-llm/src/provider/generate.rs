@@ -360,6 +360,11 @@ impl TextLlm for LlamaProvider {
     }
 
     fn validate(&self, req: &TextLlmRequest) -> CoreResult<()> {
+        if self.stream_observation().is_some() {
+            if let Some(tower) = &self.glimmer_vision {
+                tower.ensure_unchanged()?;
+            }
+        }
         if self.descriptor.family == "sensenova_loop" {
             core_llm::sensenova_loop::validate_messages(&req.messages)
                 .map_err(CoreError::InvalidRequest)?;
