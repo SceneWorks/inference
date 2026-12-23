@@ -147,11 +147,11 @@ impl Default for Chat {
     }
 }
 impl Chat {
-    pub fn new() -> Self {
+    pub(crate) fn native_source() -> String {
         // MiniJinja needs parentheses around conditional keyword values.
         // Drop transformers' training loss annotations while preserving
         // whitespace controls, macros and escaping rules.
-        let source = include_str!("chat_template.jinja")
+        include_str!("chat_template.jinja")
             .replace(
                 "namespace(name=tcid if tcid else '')",
                 "namespace(name=(tcid if tcid else ''))",
@@ -163,7 +163,11 @@ impl Chat {
                 "{{- esc(v | tojson) if v is number else esc(v) -}}",
             )
             .replace("{%- generation %}", "{#- generation #}")
-            .replace("{%- endgeneration %}", "{#- endgeneration #}");
+            .replace("{%- endgeneration %}", "{#- endgeneration #}")
+    }
+
+    pub fn new() -> Self {
+        let source = Self::native_source();
         Self {
             template: JinjaChatTemplate::with_tokens(
                 source,
@@ -175,6 +179,28 @@ impl Chat {
                 .expect("UTC date")
                 .to_string(),
         }
+    }
+
+    /// The UTC date used by encode() for this generation.
+    pub fn date(&self) -> &str {
+        &self.date
+    }
+
+    pub(crate) fn validate_date(date: &str) -> Result<()> {
+        if date.len() != 10
+            || !date.bytes().enumerate().all(|(i, c)| {
+                if matches!(i, 4 | 7) {
+                    c == b'-'
+                } else {
+                    c.is_ascii_digit()
+                }
+            })
+        {
+            return Err(Error::InvalidRequest(
+                "Glimmer current_date requires YYYY-MM-DD".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Structured publisher messages also support named / ID-linked tool
@@ -219,19 +245,7 @@ impl Chat {
             }
         }
         let date = opts.date_string.unwrap_or(&self.date);
-        if date.len() != 10
-            || !date.bytes().enumerate().all(|(i, c)| {
-                if matches!(i, 4 | 7) {
-                    c == b'-'
-                } else {
-                    c.is_ascii_digit()
-                }
-            })
-        {
-            return Err(Error::InvalidRequest(
-                "Glimmer current_date requires YYYY-MM-DD".into(),
-            ));
-        }
+        Self::validate_date(date)?;
         let mut extra = vec![("current_date", json!(date))];
         if let Some(tools) = tools {
             if !opts.tools.is_empty() {

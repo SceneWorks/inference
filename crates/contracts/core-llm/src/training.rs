@@ -79,9 +79,10 @@ pub use runtime::{
 };
 pub use sampling::{
     apply_penalties_and_mask, build_action_mask, build_grpo_filtered_support_plan,
-    config_has_persisted_quantization, default_policy_version, observe_snapshot_policy_base,
-    processed_log_probs_f64, processed_token_logprob_f64, sample_processed_with_logprob,
-    tensor_key_indicates_quantization, GrpoFilteredSupportPlan, ObservedBasePolicy,
+    config_has_persisted_quantization, default_policy_version, observe_glimmer_policy_base,
+    observe_glimmer_policy_base_for_chat, observe_snapshot_policy_base, processed_log_probs_f64,
+    processed_token_logprob_f64, sample_processed_with_logprob, tensor_key_indicates_quantization,
+    GrpoFilteredSupportPlan, ObservedBasePolicy,
 };
 
 /// Schema version of the DevWorks rollout and supervised interchange format (`DW-475`).
