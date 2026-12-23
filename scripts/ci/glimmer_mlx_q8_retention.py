@@ -102,9 +102,8 @@ def retained(arm, key):
 
 def retained_tensors(arm):
     dense = fmt.quant.expand("bf16")
-    packed = fmt.quant.expected_headers("mlx_q8")
     return {key: shape for key, (_, shape) in dense.items()
-            if len(shape) == 2 and packed[key][0] == "U32" and retained(arm, key)}
+            if fmt.quant.mlx_v2_packed(key, shape) and retained(arm, key)}
 
 
 def payload_bytes(arm):

@@ -27,6 +27,14 @@ class GlimmerMlxQ8RetentionTests(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 diag.ordinary_request({**req, **changes})
 
+    def test_v2_diagnostic_refuses_selected_v3(self):
+        manifest = diag.quant_artifact.read_json(diag.ROOT / diag.fmt.MODEL_FILES)
+        model = diag.fmt.model_for("mlx_q8", manifest)
+        self.assertEqual(model["repo"], "SceneWorks/muse-glimmer-1.5-30b-mlx-q8-v3")
+        with mock.patch.object(diag.adapter, "plan", return_value=dict(model=model)):
+            with self.assertRaisesRegex(ValueError, "v2 package"):
+                diag.plan(self.request(), "a"*40)
+
     def test_uniform_retention_and_exact_payloads(self):
         for arm, count, payload in (("residual-writers", 104, 40_852_170_752),
                                     ("attention-down", 312, 43_488_159_744),

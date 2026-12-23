@@ -1,4 +1,4 @@
-"""Replay exactly the unaffected BF16, QAD and MLX v2 draft, adapter and training inputs."""
+"""Replay exactly the unaffected BF16, QAD and Candle W8A16 draft, adapter and training inputs."""
 import hashlib
 import re
 import subprocess
@@ -7,13 +7,23 @@ from scripts.ci import glimmer_quant_reference_formats as fmt
 
 PATH = "scripts/ci/glimmer_reference_history.py"
 SOURCE = "bdac9ad52ce2cbd41e899c333a10598292b0b593"
-MLX_SOURCE = "760cac8fe1e6cc2e62a42e771957893add7fbcce"
-MLX_ARCHIVE = (17647861471, "d0ea3eeafde7862ec64159d4d1d8bcef463916f3649ff1e5543919b8f33ce2a4")
-MLX_RECEIPT = "85aeffeedc1e8cbfd5638c8b9f63ca28b60003e92fbd36f172b2576dd762b44d"
-MLX_RUNS = {
-    51296599131: (("draft", "mlx_q8", "native-bf16kv", "mlx"), "491b1282ab4abca5c3f0b19796887f89d2efda28855d4ce5eeb9e3bd8341a1a3"),
+CANDLE_SOURCE = "5f0d71480ea49515ab3dafd0852c673e16a7c143"
+CANDLE_ARCHIVES = {
+    "draft": (17652892682, "2eb2b85844b1b849fe45755fe25cfdbccf825a4d0e762ed57672aeab3503721d"),
+    "adapter": (17654098348, "c1a4f1a520a4d914623e2c9de59058efed333848fb66a5419198163b52c5a00b"),
 }
-MLX_CLOSURE = ("35663cddb5c11dd4d020b045194d66477a9e728f4623f0a36a41808ed4e245b2", "00f32b5d2569c62044efe3069ae8d14fcbee90313a7fdfbcbc0642947e2b3897")
+CANDLE_RECEIPTS = {
+    "draft": "4fb37959db1d3f149781cec139abd56f64f328825c0b47bbbadc74f24f460dec",
+    "adapter": "50a358a2acf3349efd4fc031a07f8da45ab46025eb7c4ebdf78750104a1d6e7e",
+}
+CANDLE_RUNS = {
+    51310185771: (("draft", "candle_q8", "w8a16-bf16kv", "candle-cuda"), "016ba9c5f63ef476181fcfd635aff5e4e5ff71b9a7bc09b26002af0b797034df"),
+    51311637970: (("adapter", "candle_q8", "w8a16-bf16kv", None), "21b17e097a65de42556461bde8b8e34c9f82a703fe73433337a42b8ce42e20b4"),
+}
+CANDLE_CLOSURES = {
+    "draft": ("4dd643cbcdc61c45c64ed6a1bbd81f459c1d64d039dccfb113f218901f50d932", "352267fab6a2eb0172e7c8aaa6232f20b4ccc546b6094fb8ad15ba45596c8dd0"),
+    "adapter": ("8b1d148c0f44fe5b3af476fb54c9bda6d6c4641b33c5fdc71698156c38ca5548", "5388498b6bd62a5b6b8968260747a2d58bb7643e35d75a58658567505069e54f"),
+}
 # Attempt 1 only. Registration binds the dispatched request and grants no
 # success: fetch still authenticates Actions, archive and complete raw receipt.
 RUNS = {
@@ -43,19 +53,19 @@ RUNS = {
 # fixtures). The new history module has no old blob and is hashed separately.
 CLOSURES = {
     ("adapter", "bf16"): ("e36d3d89e22e8663c9c407d4341ee69983878f3461a80a77f073875ca629acd8",
-            "835592290a7a1def0492042bf4043940c4a24471fa7943033781901e27d1abf1"),
+            "fc5348607134e7160abb76f11fe12a7521a1e253b14a68c5a3897084cebc6a53"),
     ("adapter", "int4"): ("31657d1bbda5a99f120a8509fc5e7610ea833532121bab7d6538ffd68eb32bd8",
-            "187140fa964fcb89a33ad04a0ef8328f8c72a450337ee9d248ef2b98263d75f9"),
+            "d9491022821996253368cef5edb32ceffeb3b3e6e48d650dd1dc605bce2f6939"),
     ("adapter", "nvfp4"): ("18197a6d6ff96ffbd596a1a118ff55b4944bd778bd80e887f51044541c6f0ec8",
-            "f71935a67b42e0d54add6aece4b5d2cde77f9a937c2dec88b1f54add4549171a"),
+            "b4f28a622012858e3bdd4ebcec3f45f81c50482fde839a5942e2a0cb58d504e2"),
     ("draft", "bf16"): ("22d748dc1a03389961471cc61776a460334fb43b4ae9244d613684505be66f68",
-            "c67a4d94361c5c992b127e90b6b5940ea5a142a59b87fbd82d002f2822502bbc"),
+            "e04dbe52a1a97444e59fb794bc98a2945efd46f0126882667273b228a38d5565"),
     ("draft", "int4"): ("270477cd5711e3df7d91e3f47b1d0a2ee5466c31ace979da063a58081f7c41ab",
-            "756574c3566f0826a3dd3897edcb414b4c596ba4a914e6c3daef970b60ba7acb"),
+            "21eb3dc61004cdb46b7af3614053123ff9ee6e82fe9866cb1e280bdf4d238bbf"),
     ("draft", "nvfp4"): ("0ddb81788a0b1adbbd594eee10b677b1793d85c80febe2809f02ceb7a5eb7a83",
-            "7b5de48c9abfa2da08fdbc3fd043af23daf5c38df8c8df550263dc0bf8e87cc8"),
+            "ad34775c82f278b96c357f15ad4d565132333c5376930ad3fd3776c7383f8ec7"),
     ("training", "bf16"): ("b32c86ba930e7a2dc83231aa8e8b7d6f570aa5a3a846a6cab2d71ee4eb2b8363",
-            "c0bd89bf8a8002cb93f5bc4e7377c87bcae95c3368445b99b74db9fb56e02df0"),
+            "6a63c72a25faf8d440cb0f7a0799f1df19139f9c99a04b19105869c80348ec22"),
 }
 CHANGED = {
     "scripts/ci/glimmer_quant_reference_formats.py", "scripts/ci/glimmer_quant_history.py",
@@ -77,7 +87,7 @@ def checked_files(kind, files, ref, selection, consumer=None):
     source = ref["source_sha"]
     receipt = consumer is None
     if receipt:
-        if source not in (SOURCE, MLX_SOURCE):
+        if source not in (SOURCE, CANDLE_SOURCE):
             return files
         consumer = git("rev-parse", "HEAD").decode().strip()
     if not all(isinstance(s, str) and re.fullmatch("[0-9a-f]{40}", s) for s in (source, consumer)):
@@ -85,32 +95,33 @@ def checked_files(kind, files, ref, selection, consumer=None):
     git("merge-base", "--is-ancestor", source, consumer)
     paths = sorted(p for p in files if "#" not in p)
     changed = set(git("diff", "--name-only", "--no-renames", source, consumer, "--", *paths).decode().splitlines())
-    if source not in (SOURCE, MLX_SOURCE):
+    if source not in (SOURCE, CANDLE_SOURCE):
         if changed:
             raise ValueError("independent Glimmer reference source changed")
         return files
-    mlx = source == MLX_SOURCE
-    if mlx and not receipt and (ref.get("artifact_id"), ref.get("artifact_sha256")) != MLX_ARCHIVE:
-        raise ValueError("wrong MLX v2 draft archive")
-    row = (MLX_RUNS if mlx else RUNS).get(ref["run_id"])
+    candle = source == CANDLE_SOURCE
+    if candle and not receipt and (ref.get("artifact_id"), ref.get("artifact_sha256")) != CANDLE_ARCHIVES.get(kind):
+        raise ValueError("wrong Candle W8A16 archive")
+    row = (CANDLE_RUNS if candle else RUNS).get(ref["run_id"])
     key = (kind, selection.get("build", "bf16"), selection.get("mode"),
            selection.get("backend") if kind == "draft" else selection.get("gpu"))
     if (not row or row[0] != key or type(ref["run_id"]) is not int
             or type(ref["run_attempt"]) is not int or ref["run_attempt"] != 1
             or (receipt and fmt.digest(selection) != row[1])):
         raise ValueError("unreviewed historical reference request")
-    original, audited = MLX_CLOSURE if mlx else CLOSURES[key[:2]]
+    original, audited = CANDLE_CLOSURES[kind] if candle else CLOSURES[key[:2]]
     prior = dict(files)
+    # The Candle producer already included this reader and the current
+    # projection equations. Reconstruct the original reader as well.
     expected = CHANGED.intersection(paths) | {PATH}
-    if mlx:
-        # The v2 draft already contained the prior history reader and
-        # unchanged draft controller. Reconstruct its original reader blob.
-        expected.remove("scripts/ci/glimmer_draft_reference.py")
+    if candle:
+        expected -= {"scripts/ci/glimmer_quant_reference_model.py", "scripts/ci/glimmer_draft_reference.py",
+                     "scripts/ci/glimmer_adapter_reference.py", "scripts/tests/test_glimmer_adapter_reference.py"}
     if (changed != expected
             or prior.pop(PATH, None) != hashlib.sha256(git("show", f"{consumer}:{PATH}")).hexdigest()
             or fmt.digest(prior) != audited):
         raise ValueError("unreviewed historical source change")
-    for path in (changed if mlx else changed - {PATH}):
+    for path in (changed if candle else changed - {PATH}):
         prior[path] = hashlib.sha256(git("show", f"{source}:{path}")).hexdigest()
     if fmt.digest(prior) != original:
         raise ValueError("wrong original historical closure")

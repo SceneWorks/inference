@@ -19,12 +19,12 @@ MODES = {
     "mlx_q8": ("native-bf16kv",),
     "candle_q8": ("w8a16-bf16kv",),
 }
-PAYLOAD = {"int4": 16019885056, "nvfp4": 17401086400, "mlx_q8": 33564436480,
+PAYLOAD = {"int4": 16019885056, "nvfp4": 17401086400, "mlx_q8": 40852170752,
            "candle_q8": 46594820096}
 # The pinned NVFP4 index records whole shard file sizes, not just data
 # extents (the other three index types record tensor payload sizes).
 INDEX_TOTAL_SIZE = {**PAYLOAD, "nvfp4": 17401429896}
-TENSOR_COUNT = {"int4": 2772, "nvfp4": 2778, "mlx_q8": 2872, "candle_q8": 1436}
+TENSOR_COUNT = {"int4": 2772, "nvfp4": 2778, "mlx_q8": 2664, "candle_q8": 1436}
 WIDTH = {"BF16": 2, "F16": 2, "F32": 4, "F8_E4M3": 1, "I8": 1, "U8": 1, "U32": 4}
 OFFICIAL_FILE_INVENTORY = {
     "int4": "ef2bc1d653b68f97b581c0c5f5b9d66f14932535c9887a127393779172bdf4c7",
@@ -44,7 +44,9 @@ Q8_RECIPES = {
     "Each packed row block of 32 values stores a little-endian FP16 scale "
     "followed by 32 signed bytes. Compute d=max(abs(x))/127 in FP32. Round x*(1/d) "
     "to nearest, ties away from zero. Use inverse zero for d=0.",
-    "mlx": "MLX CPU affine Q8 v2. Each row group of 32 uses FP32 intermediates. Set s=max((max-min)/255,1e-7). "
+    "mlx": "MLX CPU affine Q8 v3. Retain the original BF16 attention output and MLP down projection "
+    "weights in all 52 decoder layers. Pack every other v2 packed matrix on the same affine grid. "
+    "Each row group of 32 uses FP32 intermediates. Set s=max((max-min)/255,1e-7). "
     "If abs(min)>abs(max), edge=min, else edge=max and negate s. For q=RNE(edge/s), "
     "if q is nonzero set s=edge/q and b=edge, else b=0. Store clamp(RNE((x-b)/s),0,255) "
     "low byte first in U32, four codes per word, then BF16 scales s and biases b. "
@@ -148,11 +150,17 @@ def expand(tier):
     return result
 
 
-def q8_packed(build, name, shape):
+def mlx_v2_packed(name, shape):
+    """The historical retention diagnostic compares v3 with this original scope."""
     vocabulary = name in {"model.language_model.embed_tokens.weight", "lm_head.weight"}
+    return len(shape) == 2 and (vocabulary or name.startswith(("model.language_model.layers.", "model.vision_tower.layers.")))
+
+
+def q8_packed(build, name, shape):
     layer = name.startswith("model.language_model.layers.")
     if build == "mlx_q8":
-        return len(shape) == 2 and (vocabulary or layer or name.startswith("model.vision_tower.layers."))
+        retained = layer and name.endswith((".self_attn.o_proj.weight", ".mlp.down_proj.weight"))
+        return mlx_v2_packed(name, shape) and not retained
     return len(shape) == 2 and layer and name.endswith((".mlp.gate_proj.weight", ".mlp.up_proj.weight"))
 
 
@@ -224,7 +232,7 @@ def pinned_model(build, manifest):
             if shas.get(name) != geometry["sha256"][name]:
                 raise ValueError(f"wrong QAD metadata: {name}")
     else:
-        expected = "candle-q8-v4" if build == "candle_q8" else "mlx-q8-v2"
+        expected = "candle-q8-v4" if build == "candle_q8" else "mlx-q8-v3"
         if row["repository"] != f"SceneWorks/muse-glimmer-1.5-30b-{expected}":
             raise ValueError("foreign Q8 source")
         base, = [r for r in manifest["builds"] if r["build"] == "bf16"]
@@ -249,17 +257,18 @@ def verify_q8_documents(build, precision, receipt, cfg, base, selected):
     expected = {**base_cfg, "quantization": quantization}
     if cfg != expected:
         raise ValueError("wrong prepared Q8 configuration")
-    census = {"candle": (104, 1332, 13822328832, 15954297856), "mlx": (718, 718, 29701505024, 75121664)}
+    census = {"candle": (104, 1332, 13822328832, 15954297856), "mlx": (614, 822, 21372665856, 8403960832)}
     if (precision["backend"] != backend or precision["tensors"] != q8_precision(build)
             or (precision["packed"], precision["retained"], precision["packed_values"], precision["retained_values"])
             != census[backend]
             or precision["recipe"] != Q8_RECIPES[backend]):
         raise ValueError("wrong prepared Q8 precision declaration")
+    prefix = "GLIMMER_Q8_RECIPE=mlx-q8-v3 " if backend == "mlx" else ""
     required = {"schema_version": 1, "source_repo": base["repo"], "source_revision": base["revision"],
                 "source_config_sha256": base["sha256"]["config.json"],
                 "source_index_sha256": base["sha256"]["model.safetensors.index.json"], "build": build,
                 "backend": backend, "tier": "q8", "producer": "SceneWorks/inference",
-                "command": f"prepare_glimmer_{backend}_q8 <source> <output>", "recipe": precision["recipe"]}
+                "command": f"{prefix}prepare_glimmer_{backend}_q8 <source> <output>", "recipe": precision["recipe"]}
     if any(receipt.get(key) != value for key, value in required.items()):
         raise ValueError("prepared Q8 receipt changed source, format or producer")
     if receipt["source_files"] != {**base["sha256"], **SOURCE_SIDECARS} or any(

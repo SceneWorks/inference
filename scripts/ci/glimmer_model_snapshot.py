@@ -6,7 +6,7 @@ from scripts.ci.glimmer_quant_reference_artifact import file_digest, read_json
 from scripts.ci.sensenova_loop_assets import check_source_disk
 
 SUPPLEMENT = "release/glimmer-supplemental-manifest.json"
-SUPPLEMENT_SHA256 = "aef5de40be226db3e2eb8cb904b7325ec2835d2c760d23880ac8da1231919b16"
+SUPPLEMENT_SHA256 = "bd5d1c8215e816768dbcb95af10d2772b85b5a5c8258aee329649d233dc9f861"
 ORIGINS = {"bf16", "int4", "nvfp4"}
 
 

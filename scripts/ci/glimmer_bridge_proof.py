@@ -156,7 +156,7 @@ def proof_path(path):
 
 
 Q8_MANIFEST_DESTINATIONS = {
-    'mlx_q8': 'SceneWorks/muse-glimmer-1.5-30b-mlx-q8-v2',
+    'mlx_q8': 'SceneWorks/muse-glimmer-1.5-30b-mlx-q8-v3',
     'candle_q8': 'SceneWorks/muse-glimmer-1.5-30b-candle-q8-v4',
 }
 
