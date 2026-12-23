@@ -27,16 +27,15 @@ const CHUNK_VALUES: usize = if cfg!(test) {
 
 // Applied only after validating every key against the frozen dense schema.
 // Norms, biases, patch/position tables, vision adapter and projector stay BF16.
-// Candle v2 also keeps both untied vocabulary matrices in the source precision.
+// Candle v3 keeps the entire vision tower and both untied vocabulary matrices in BF16.
 fn packed(name: &str, shape: &[usize]) -> bool {
     let vocabulary = matches!(
         name,
         "lm_head.weight" | "model.language_model.embed_tokens.weight"
     );
     shape.len() == 2
-        && ((crate::MLX && vocabulary)
-            || name.starts_with("model.language_model.layers.")
-            || name.starts_with("model.vision_tower.layers."))
+        && (name.starts_with("model.language_model.layers.")
+            || (crate::MLX && (vocabulary || name.starts_with("model.vision_tower.layers."))))
 }
 
 // Output parts are stored consecutively, in the order returned by pack().
@@ -221,12 +220,18 @@ mod tests {
         let mut counts = [0; 2];
         for (name, (_, shape)) in dense.tensors() {
             let pack = packed(&name, &shape);
+            if !crate::MLX {
+                assert_eq!(
+                    pack,
+                    name.starts_with("model.language_model.layers.") && shape.len() == 2
+                );
+            }
             counts[usize::from(pack)] += 1;
             if pack {
                 assert_eq!(shape[1] % 64, 0);
             }
         }
-        assert_eq!(counts, if crate::MLX { [718, 718] } else { [720, 716] });
+        assert_eq!(counts, if crate::MLX { [718, 718] } else { [1020, 416] });
         for key in ["lm_head.weight", "model.language_model.embed_tokens.weight"] {
             assert_eq!(packed(key, &[202048, 6656]), crate::MLX);
         }
@@ -241,7 +246,7 @@ mod tests {
             .map(|v| bf16::from_f32(((v * 17) % 233) as f32 - 120.))
             .collect();
         let n = values.len() * 2;
-        let key = "model.vision_tower.layers.0.attn.q_proj.weight";
+        let key = "model.language_model.layers.0.self_attn.q_proj.weight";
         let bias = "model.vision_tower.layers.0.attn.q_proj.bias";
         let header = json!({
             (key): {"shape":[values.len()/128,128], "dtype":"BF16", "data_offsets":[0,n]},
@@ -256,8 +261,8 @@ mod tests {
         fs::write(&input, bytes).unwrap();
         let mut header = inspect_safetensors_header(&input).unwrap();
         let (layout, size) = convert(&input, &header, &output).unwrap();
-        let mut expected = vec![5, 6, 7, 8];
-        expected.extend(crate::pack(&values, 128).unwrap().concat());
+        let mut expected = crate::pack(&values, 128).unwrap().concat();
+        expected.extend([5, 6, 7, 8]);
         let bytes = fs::read(&output).unwrap();
         let start = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
         assert_eq!(size as usize, expected.len());
@@ -266,7 +271,7 @@ mod tests {
             serde_json::from_slice::<Value>(&bytes[8..start]).unwrap(),
             layout
         );
-        assert_eq!(layout[key]["data_offsets"][0], 4);
+        assert_eq!(layout[key]["data_offsets"][0], 0);
         assert_eq!(layout[bias]["dtype"], "BF16");
         header.tensors.get_mut(key).unwrap().shape[1] = 96;
         assert!(super::layout(&header).is_err());
