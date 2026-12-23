@@ -10,7 +10,6 @@ import io
 import json
 from pathlib import Path
 import re
-import subprocess
 import tempfile
 import zipfile
 
@@ -19,8 +18,9 @@ if __name__ == "__main__":
 
 from scripts.ci import glimmer_reference_artifact as actions
 from scripts.ci import glimmer_quant_reference_artifact as oracle
+from scripts.ci.glimmer_source_closure import source_identity
 from scripts.release.glimmer_q8 import unique
-from scripts.release.glimmer_release import DRAFTS, OFFICIAL, SUPPLEMENT, file_sha, files_by_name, formats, inventory, require
+from scripts.release.glimmer_release import file_sha, files_by_name, formats, inventory, require
 
 REAL = ".github/workflows/real-weights.yml"
 METRICS = {"resident", "optimized"}
@@ -42,16 +42,7 @@ def coordinate(link, *, packed=False):
 
 
 def check_revision(sha):
-    # Freeze both the runtime and the producer, including the actual workflow,
-    # resource guards, acceptance code and test fixtures. Release metadata can
-    # record proof coordinates later without changing those inputs.
-    paths = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", "vendor", "crates",
-             ".github", "scripts", "tests/fixtures", OFFICIAL, DRAFTS, SUPPLEMENT]
-    subprocess.run(["git", "merge-base", "--is-ancestor", sha, "HEAD"], cwd=formats.ROOT, check=True)
-    subprocess.run(["git", "diff", "--exit-code", "--quiet", sha, "HEAD", "--", *paths],
-                   cwd=formats.ROOT, check=True)
-    tree = subprocess.check_output(["git", "rev-parse", f"{sha}^{{tree}}"], cwd=formats.ROOT, text=True)
-    return {"revision": sha, "tree": tree.strip()}
+    return source_identity(sha, formats.ROOT)
 
 
 def artifact(link, workflow, prefix, receipt_name, raw=()):
@@ -195,9 +186,12 @@ def combination_replay(kind, link):
 def combination_receipt(kind, link, row, build, draft):
     # Explicit interface for the adapter and drafter qualification producers.
     # Successful memory observations never grant either capability.
-    source, backend = link["source_sha"], row["backend"]
+    backend = row["backend"]
+    components = {name for name, selected in (("adapter", row["adapter_digest"]), ("draft", draft)) if selected}
+    require(kind in components, "unrequested native Glimmer component")
     receipt = combination_replay(kind, link)
-    require(receipt["schema"] == f"glimmer-{kind}-receipt-v1" and receipt["accepted"] is True
+    schemas = {f"glimmer-{name}-receipt-v1" for name in components}
+    require(receipt["schema"] in schemas and receipt["accepted"] is True
             and all(receipt[k] == link[k] for k in ("source_sha", "run_id", "run_attempt"))
             and all(receipt[k] == row[k] for k in ("build", "backend", "mode", "adapter_digest"))
             and receipt["base_revision"] == build["revision"]
@@ -206,14 +200,15 @@ def combination_receipt(kind, link, row, build, draft):
             and receipt["device"] == DEVICES[backend] and receipt["target_parity"] is True
             and receipt["cache_isolation"] is True and receipt["body_completed"] is True,
             f"missing native Glimmer {kind} acceptance")
-    if kind == "adapter":
-        require(receipt["exact_base_reference"] is True and receipt["peft_parity"] is True
-                and (receipt["bf16_transfer"] == "qualified"
-                     or (row["build"] in ("int4", "nvfp4") and receipt["bf16_transfer"] == "refused"))
-                and (receipt["bf16_transfer"] != "qualified" or receipt["transfer_parity"] is True),
+    # Either producer can seal a paired run. Each replay must prove every active component.
+    if "adapter" in components:
+        qad = row["build"] in ("int4", "nvfp4")
+        require(receipt.get("exact_base_reference") is True and receipt.get("peft_parity") is True
+                and receipt.get("bf16_transfer") == ("refused" if qad else "qualified")
+                and (qad or receipt.get("transfer_parity") is True),
                 "missing separate exact-base and BF16 transfer decision")
-    else:
-        require(receipt["draft_parity"] is True and receipt["rollback"] is True, "missing draft parity")
+    if "draft" in components:
+        require(receipt.get("draft_parity") is True and receipt.get("rollback") is True, "missing draft parity")
 
 
 def required_identities(doc):
