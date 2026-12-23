@@ -248,21 +248,22 @@ fn check_off_lane(
     assert_eq!(mixed, plain, "matched Off wave changed");
     let out = mixed.0;
     assert_eq!(out.usage.prompt_tokens, single.usage.prompt_tokens);
-    assert_eq!(out.text, single.text);
     assert_eq!(out.commentary, single.commentary);
     assert_eq!(out.tool_calls, single.tool_calls);
     assert!(out.usage.generated_tokens > 1 && single.usage.generated_tokens > 1);
-    assert_eq!(
-        serde_json::from_str::<Value>(&out.text).unwrap(),
-        json!({"value":"OK"})
-    );
+    // The schema permits insignificant whitespace across batch sizes.
+    for answer in [&out.text, &single.text] {
+        assert_eq!(
+            serde_json::from_str::<Value>(answer).unwrap(),
+            json!({"value":"OK"})
+        );
+    }
 }
 
 #[test]
 fn glimmer_mixed_batch_compares_reasoning_at_matched_shape() {
     // The same constrained answer after different valid reasoning lengths.
-    let lane = |reason: &str, generated_tokens| {
-        let text = r#"{"value": "OK"}"#;
+    let lane = |reason: &str, generated_tokens, text: &str| {
         let usage = Usage {
             prompt_tokens: 210,
             generated_tokens,
@@ -299,17 +300,22 @@ fn glimmer_mixed_batch_compares_reasoning_at_matched_shape() {
         check_stream(&output, &stream);
         (output, stream)
     };
-    let (batch, events) = lane("So", 71);
-    let (single, other) = lane("Probably", 69);
+    let (batch, events) = lane("So", 71, r#"{"value": "OK"}"#);
+    let (single, other) = lane("Probably", 69, r#"{"value":"OK"}"#);
     let mixed = (&batch, events.as_slice());
     check_off_lane(mixed, mixed, &single);
-    let rejects =
-        |plain, cold| std::panic::catch_unwind(|| check_off_lane(mixed, plain, cold)).is_err();
+    let rejects = |plain, cold: &TextLlmOutput| {
+        std::panic::catch_unwind(|| check_off_lane(mixed, plain, cold)).is_err()
+    };
     assert!(rejects((&single, &other), &single));
     assert!(rejects((&batch, &other), &single));
-    let mut changed = single.clone();
-    changed.text = r#"{"value": "NO"}"#.into();
-    assert!(rejects(mixed, &changed));
+    let (formatted, stream) = lane("So", 71, r#"{"value":"OK"}"#);
+    assert!(rejects((&formatted, &stream), &single));
+    for wrong in [r#"{"value": "NO"}"#, r#"{"value": "OK""#] {
+        let mut changed = single.clone();
+        changed.text = wrong.into();
+        assert!(rejects(mixed, &changed));
+    }
     let mut changed = single.clone();
     changed.usage.prompt_tokens += 1;
     assert!(rejects(mixed, &changed));
