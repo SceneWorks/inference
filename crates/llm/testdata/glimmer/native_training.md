@@ -47,6 +47,19 @@ runs only its registered ignored test under the physical device lease.
   require `gpu0`. Both backends require adapter serving. The procedure
   accepts no saved grant, imported group, or user-selected command.
 
+For a nonqualifying CUDA comparison only, set `mode` to `rms-diagnostic`,
+`policy` to `gpu1` and use the exact original training reference
+[51250600832/1](https://github.com/SceneWorks/inference/actions/runs/51250600832)
+pinned in `scripts/ci/glimmer_training_rms.py`. The ignored numerical test
+compares ordinary and vector RMS on each real activation, then compares
+both reciprocal-square-root derivatives on each actual cotangent. It runs
+the vector forward with the original backward first. If cotangents differ,
+it releases the trainer and repeats with the saved-scale derivative. Both
+passes must produce identical forward logits. The same grants, device lease,
+limits and independent comparator apply. The receiver publishes only
+`diagnostic.json` with `accepted=false`, counts, digests and the 145 row
+ratios for each pass. No tensors or prompts leave the host.
+
 For the fixed 512-token `numerical` and `supervised` jobs only, select
 `mlx-nax-bf16-512-v1` or `mlx-nax-cv-validation-bf16-512-v1` to use the
 same respective MLX routes with a 56 GiB process cap for both compilation

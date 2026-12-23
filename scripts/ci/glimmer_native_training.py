@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT))
 from scripts.ci import glimmer_bridge_proof as bridge, glimmer_quant_native as guard
 from scripts.ci import glimmer_adapter_reference_formats as peft, glimmer_model_snapshot as snapshots
 from scripts.ci import glimmer_reference as bf16, glimmer_training_artifact as artifact
-from scripts.ci import glimmer_reference_history as history
+from scripts.ci import glimmer_reference_history as history, glimmer_training_rms as rms
 from scripts.ci import glimmer_training_reference as oracle, model_inference_proofs as native
 from scripts.ci.glimmer_quant_reference import mapping_block
 from scripts.ci.model_proof_inputs import assess_inputs, validate_contract
@@ -87,7 +87,7 @@ def exact_request(request, source):
     keys = {'selection', 'source_sha', 'policy', 'backend', 'mode', 'training_reference', 'download_missing'}
     if (not isinstance(request, dict) or request.get('selection') != NAME or request.get('download_missing') is not True
             or request.get('source_sha') != bridge.exact_sha(source)
-            or request.get('mode') not in ('numerical', 'supervised', 'grpo')
+            or request.get('mode') not in ('numerical', 'supervised', 'grpo', rms.MODE)
             or set(request) != (keys | {'devworks_sha', 'runtime_sha'} if request['mode'] == 'grpo' else keys)):
         raise ValueError('expected a single exact native training selection and source')
     policy = request['policy']
@@ -108,6 +108,8 @@ def exact_request(request, source):
         raise ValueError('exact supervised reference artifact binding required')
     bridge.exact_sha(ref['source_sha'])
     bridge.exact_sha(ref['artifact_sha256'], 64)
+    if request['mode'] == rms.MODE and (policy != 'gpu1' or ref != rms.REFERENCE):
+        raise ValueError('RMS control requires the original GPU1 and training oracle')
     return POLICIES[policy]
 
 
@@ -232,6 +234,8 @@ def plan_for_source(request, identity, *, replay_consumer=None):
              snapshots.SUPPLEMENT, 'scripts/ci/glimmer_model_snapshot.py', 'scripts/ci/glimmer_adapter_reference_formats.py',
              'scripts/ci/model-input-readers.json', 'scripts/ci/model_proof_inputs.py',
              'crates/llm/test-support/glimmer_training.rs', 'Cargo.lock', 'rust-toolchain.toml']
+    if request['mode'] == rms.MODE:
+        paths.extend(rms.SOURCES)
     runner = guard.RUNNERS[request['backend']]
     if (BOUNDED_MLX | STAGED_GRPO).get(request['policy'], request['policy']) == 'mlx-nax-cv-validation':
         runner = [*native.NAX_ROUTES['nax-cv-validation']['labels'], 'rw-llm', 'real-weights']
@@ -394,7 +398,7 @@ def audit_groups(doc, out, job_id, steps):
                 grant=grant, commits=commits)
 
 
-def matrix_failures(reference, expected, data):
+def matrix_failures(reference, expected, data, *, include_ratios=False):
     """Count failed matrix rows after rejection. Never use diagnostics for acceptance."""
     def sealed(name, limit, sha):
         path = reference / name
@@ -413,7 +417,7 @@ def matrix_failures(reference, expected, data):
                for role in spec.ROLES]
     sources.append(artifact.decode(data))
     initial = spec.initial_values()
-    failures = []
+    failures, ratios = [], []
     count = 0
     for index, name in enumerate(spec.layout()):
         parts = [source[name] for source in sources]
@@ -426,12 +430,19 @@ def matrix_failures(reference, expected, data):
         for offset in range(0, len(parts[0]), width):
             count += 1
             try:
-                artifact.compare_rows(*(row[offset:offset+width] for row in parts), name)
+                metrics = artifact.compare_rows(*(row[offset:offset+width] for row in parts), name)
             except ValueError as error:
                 if not str(error).startswith(name + ': max abs, RMSE, cosine distance '):
                     raise
                 failures.append([index, offset // width])
-    return dict(matrix_rows=count, failed_rows=failures)
+                if include_ratios:
+                    metrics = rms.rejected_metrics(error, name)
+            if include_ratios:
+                ratios.append([index, offset // width, *rms.ratios(metrics)])
+    summary = dict(matrix_rows=count, failed_rows=failures)
+    if include_ratios:
+        summary['ratios'] = ratios
+    return summary
 
 
 def report_rejection(error, reference, expected, data):
@@ -450,6 +461,8 @@ def report_rejection(error, reference, expected, data):
 def child_result(doc, out, context, reference, expected):
     request = doc['request']
     mode = request['mode']
+    if mode == rms.MODE:
+        return rms.result(out, context, reference, expected, matrix_failures)
     coordinate = request['training_reference']
     child = bridge.load_artifact(out / 'receipt.json')
     details = child['details']
@@ -529,7 +542,7 @@ def verify_readers(doc, inputs, snapshot, reference, manifest_sha256, out, resul
     reader = doc['proof']['package'] + '::primitives::Weights::from_file'
     rows = inputs['actual_inputs']
     serving = [row for row in rows if row['reader'] == reader]
-    if request['mode'] == 'numerical':
+    if request['mode'] in ('numerical', rms.MODE):
         if serving:
             raise ValueError('unexpected adapter in numerical proof')
     else:
@@ -576,6 +589,9 @@ def execute(doc):
     snapshot = snapshots.stage_bf16(doc, work / 'disk.json')
     context = dict(source=source, manifest=digest(reference/'manifest.json'), job_id=f'train-{run}-{attempt}',
                    available_bytes=policy.get('childGpuCapBytes',policy['childFootprintCapBytes']))
+    diagnostic = request['mode'] == rms.MODE
+    if diagnostic:
+        context['rms_diagnostic'] = True
     phase('build')
     if doc['draw']:
         context.update(compile_draw(doc, work))
@@ -598,7 +614,7 @@ def execute(doc):
         raise ValueError('unverified test compiler output')
     binary_sha = digest(binary)
     env.update(MODEL_INFERENCE_CASE_FQN=proof['fqn'], GLIMMER_BF16_DIR=str(snapshot),
-               GLIMMER_TRAINING_MODE=request['mode'], GLIMMER_TRAINING_OUTPUT_DIR=str(child),
+               GLIMMER_TRAINING_MODE='numerical' if diagnostic else request['mode'], GLIMMER_TRAINING_OUTPUT_DIR=str(child),
                GLIMMER_TRAINING_CONTEXT=json.dumps(context), GLIMMER_TRAINING_REFERENCE_DIR=str(reference))
     write(work/'policy.json', policy)
     argv = [str(binary),proof['fqn'],'--exact','--ignored','--nocapture','--test-threads=1']
@@ -643,10 +659,13 @@ def execute(doc):
                    reference_receipt_sha256=expected,evidence_sha256=digest(work/'evidence.json'),
                    supervision_sha256=bridge.sha(supervision),inputs_sha256=bridge.sha(inputs),
                    policy_sha256=bridge.sha(policy),result=result)
+    if diagnostic:
+        receipt.update(schema=rms.SCHEMA, accepted=False)
     temp = Path(os.environ['RUNNER_TEMP'])
     out = native.owned_output(temp / name, temp)
-    write(out / 'receipt.json', receipt)
-    print(json.dumps(dict(accepted=True, mode=request['mode'], backend=backend, receipt_sha256=digest(out/'receipt.json'))))
+    file = out / ('diagnostic.json' if diagnostic else 'receipt.json')
+    write(file, receipt)
+    print(json.dumps(dict(accepted=receipt['accepted'], mode=request['mode'], backend=backend, receipt_sha256=digest(file))))
 
 
 def main():

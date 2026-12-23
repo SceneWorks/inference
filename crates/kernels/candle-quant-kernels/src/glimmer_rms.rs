@@ -11,7 +11,13 @@ use core_llm::glimmer::{HEAD_DIM, HIDDEN_SIZE};
 
 pub const GLIMMER_RMS_SRC: crate::KernelSource = crate::KernelSource {
     name: "candle_quant_kernels_glimmer_text_rms",
+    #[cfg(not(feature = "model-inference-proof"))]
     src: include_str!("glimmer_rms.cu"),
+    #[cfg(feature = "model-inference-proof")]
+    src: concat!(
+        include_str!("glimmer_rms.cu"),
+        include_str!("glimmer_rms_diagnostic.cu")
+    ),
     cc_floor: (8, 0),
 };
 
@@ -101,6 +107,17 @@ pub fn normalize(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
     candle_core::bail!("Glimmer text RMS requires native CUDA")
 }
 
+/// Inspect the same per-row CUDA scale on a promoted training activation.
+#[cfg(all(feature = "cuda", feature = "model-inference-proof"))]
+pub fn diagnostic_scales(x: &Tensor, eps: f64) -> Result<Tensor> {
+    let Device::Cuda(dev) = x.device() else {
+        candle_core::bail!("Glimmer RMS diagnostic requires CUDA")
+    };
+    let width = x.dim(candle_core::D::Minus1)?;
+    let p = plan(x.dims(), &[width], x.dtype(), DType::F32, eps)?;
+    cuda::scales(dev, &p, &x.contiguous()?)
+}
+
 #[cfg(feature = "cuda")]
 mod cuda {
     use super::*;
@@ -138,6 +155,47 @@ mod cuda {
             .entry(ordinal)
             .or_insert(pair)
             .clone())
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    pub(super) fn scales(dev: &CudaDevice, p: &Plan, x: &Tensor) -> Result<Tensor> {
+        let module = GLIMMER_RMS_SRC
+            .compiled(dev)
+            .map_err(candle_core::Error::wrap)?;
+        let function = module
+            .function("glimmer_rms_scales")
+            .map_err(candle_core::Error::wrap)?;
+        let (xs, xl) = x.storage_and_layout();
+        let Storage::Cuda(xs) = &*xs else {
+            candle_core::bail!("expected CUDA Glimmer RMS storage")
+        };
+        let values = xs.as_cuda_slice::<f32>()?.slice(xl.start_offset()..);
+        let mut out = unsafe { dev.alloc::<f32>(p.rows as usize) }?;
+        // One lane of each admitted warp writes one scalar to the row buffer.
+        unsafe {
+            dev.cuda_stream()
+                .launch_builder(&function)
+                .arg(&values)
+                .arg(&mut out)
+                .arg(&p.rows)
+                .arg(&p.width)
+                .arg(&p.mean_factor)
+                .arg(&p.eps)
+                .launch(LaunchConfig {
+                    grid_dim: (p.blocks, 1, 1),
+                    block_dim: (THREADS as u32, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+        }
+        .map_err(candle_core::Error::wrap)?;
+        let mut shape = x.dims().to_vec();
+        *shape.last_mut().unwrap() = 1;
+        Ok(Tensor::from_storage(
+            Storage::Cuda(CudaStorage::wrap_cuda_slice(out, dev.clone())),
+            shape,
+            BackpropOp::none(),
+            false,
+        ))
     }
 
     pub(super) fn normalize(
