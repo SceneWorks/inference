@@ -93,6 +93,8 @@ use glimmer_rms_diagnostic::{observe as observe_rms, Site as RmsSite};
 #[cfg(all(test, feature = "model-inference-proof"))]
 pub(crate) mod glimmer_rope_diagnostic;
 
+pub(crate) mod glimmer_training_attention;
+
 /// Cached decode runs in bf16 (matching the reference engines).
 const COMPUTE_DTYPE: Dtype = Dtype::Bfloat16;
 
@@ -4695,6 +4697,7 @@ struct LlamaAttention {
     qkv: QkvWeights,
     /// Muse gates the attended channels with the normalized block input.
     glimmer_gate: Option<Box<Projection>>,
+    glimmer_training: bool,
     o: Projection,
     q_norm: Option<Array>,
     /// `None` for an architecture without q/k norm, and for a KV-sharing tail layer (which
@@ -4971,7 +4974,12 @@ impl LlamaAttention {
                 .reshape(&[b, s, self.num_heads * self.head_dim])?;
         let merged = if let Some(gate) = &self.glimmer_gate {
             let g = self.proj_forward(gate, x)?;
-            multiply(&merged, crate::primitives::nn::sigmoid_fp32(&g)?)?
+            let gate = if self.glimmer_training {
+                mlx_layers::strict_training::sigmoid_bf16(&g)?
+            } else {
+                crate::primitives::nn::sigmoid_fp32(&g)?
+            };
+            multiply(&merged, gate)?
         } else {
             merged
         };
@@ -4991,6 +4999,17 @@ impl LlamaAttention {
         shared: &mut SharedKv,
     ) -> Result<Array> {
         let (q, kv_opt) = self.project_qkv(x, cos, sin)?;
+        if self.glimmer_training {
+            if cache.is_some() || !matches!(mask, AttnMask::Causal) || self.stores_kv {
+                return Err(Error::Config(
+                    "Glimmer training attention requires stateless causal Q/K/V".into(),
+                ));
+            }
+            let (k, v) =
+                kv_opt.ok_or_else(|| Error::Config("missing Glimmer training Q/K/V".into()))?;
+            let out = glimmer_training_attention::attend(&q, &k, &v, self.sliding_window)?;
+            return self.output(&out, x);
+        }
         // A KV-sharing tail layer neither projects nor caches K/V — it reads the full-length K/V the
         // last earlier layer of its type stored. Everything else projects and optionally updates
         // its cache (when `cache` is `None` — encoder tap forwards — K/V caching is skipped
@@ -5779,6 +5798,12 @@ impl LayerPlan {
         // standard `rms_norm` applies it. (Llama / Qwen3 / Qwen3-VL / Qwen2.5-VL / GLM-4 / ChatGLM3
         // and Gemma 4 norm weights are standard RMSNorm — used verbatim.)
         let glimmer = cfg.architecture == Architecture::Glimmer;
+        let glimmer_training = bindings.as_ref().is_some_and(|b| b.is_training());
+        if glimmer_training && !glimmer {
+            return Err(Error::Config(
+                "Glimmer training factors require a Glimmer layer".into(),
+            ));
+        }
         let norm_offset = cfg.architecture.norm_unit_offset();
         let gemma = cfg.architecture.is_gemma();
         let norm_w = |key: String| -> Result<Array> {
@@ -5827,6 +5852,7 @@ impl LayerPlan {
             Attention::Gqa(LlamaAttention {
                 qkv,
                 glimmer_gate: None,
+                glimmer_training: false,
                 o,
                 q_norm: None,
                 k_norm: None,
@@ -5896,6 +5922,7 @@ impl LayerPlan {
                     .then(|| proj_b(lp("self_attn.gate_proj.weight"), Some(cfg.hidden_size)))
                     .transpose()?
                     .map(Box::new),
+                glimmer_training,
                 o: proj_b(lp("self_attn.o_proj.weight"), Some(qd))?,
                 q_norm,
                 k_norm,

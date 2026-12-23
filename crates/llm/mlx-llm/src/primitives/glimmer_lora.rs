@@ -224,6 +224,7 @@ impl Bank {
             .ok_or_else(|| Error::Config("Glimmer adapter layer out of bounds".into()))?;
         Ok(Bindings {
             variant: self.variant,
+            training: false,
             layer,
             bound: std::cell::Cell::new(0),
         })
@@ -281,6 +282,7 @@ impl TrainingFactors {
     pub(crate) fn bindings(&self) -> Bindings<'_> {
         Bindings {
             variant: Variant::Bf16,
+            training: true,
             layer: &self.0,
             bound: std::cell::Cell::new(0),
         }
@@ -291,11 +293,16 @@ impl TrainingFactors {
 /// replay must independently consume every target at exactly one projection.
 pub(crate) struct Bindings<'a> {
     variant: Variant,
+    training: bool,
     layer: &'a Layer,
     bound: std::cell::Cell<u8>,
 }
 
 impl Bindings<'_> {
+    pub(crate) fn is_training(&self) -> bool {
+        self.training
+    }
+
     pub(crate) fn bind(&self, key: &str, projection: Projection) -> Result<Projection> {
         let Some(pair) = self.layer.get(key) else {
             return Ok(projection);
@@ -339,7 +346,11 @@ impl Bindings<'_> {
         // Preserve the native packed/dense base. PEFT sees the original input
         // and adds in factor precision before the final cast to base dtype.
         let mut linear = projection.to_adaptable_linear()?;
-        linear.push_peft_lora_fp32(pair.a_t.clone(), pair.b_t.clone(), pair.scale);
+        if self.training {
+            linear.push_glimmer_training_lora_fp32(pair.a_t.clone(), pair.b_t.clone(), pair.scale);
+        } else {
+            linear.push_peft_lora_fp32(pair.a_t.clone(), pair.b_t.clone(), pair.scale);
+        }
         #[cfg(all(test, feature = "model-inference-proof"))]
         linear.observe_peft(
             key.trim_end_matches(".weight").to_owned(),

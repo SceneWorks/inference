@@ -53,8 +53,15 @@ same respective MLX routes with a 56 GiB process cap for both compilation
 and execution. Both phases require 64 GiB free at launch including the
 unchanged 8 GiB reserve. These short policies reject live GRPO requests.
 
+The MLX trainer uses the same stateless grouped 128-query attention tiles in
+its forward boundaries and reverse recomputation. Scores, probabilities and
+value products stay FP32, including the FP32 LoRA projections and adjoints.
+Its GEMV products avoid TF32 without changing ordinary inference settings.
+The native estimate charges twelve FP32 score planes across retained global
+tiles, including mask, probability, gradient and layout-copy storage.
+
 The plan records estimates for two separate phases. Training costs
-15,057,157,120 bytes plus two largest shard mappings and 4 GiB of process
+15,107,488,768 bytes plus two largest shard mappings and 4 GiB of process
 overhead. The supervised proof releases the trainer before serving the
 export with one staged layer, a staged vision tower, 1 GiB prefix cache and
 four generated tokens. The 32 GiB staged proof bound includes process and
@@ -70,9 +77,9 @@ driver. The 64 GiB cap and unchanged 8 GiB reserve require 72 GiB free at
 admission for each guarded build and the training process tree. Ordinary
 `mlx-nax` and `mlx-nax-cv-validation` retain their original 96 GiB cap.
 
-At 4,096 tokens the native trainer estimate is 45,555,205,120 bytes. The
+At 4,096 tokens the native trainer estimate is 45,957,858,304 bytes. The
 controller adds two source mappings and 4 GiB process allowance. Including
-post-release slack, this phase costs at most 64,700,763,328 estimated
+post-release slack, this phase costs at most 65,103,416,512 estimated
 bytes. The synchronous child allowance is 36,037,021,696 bytes for staged
 BF16 and the adapter. Before every child, including retries, and again
 after child exit before each training update, the parent synchronizes

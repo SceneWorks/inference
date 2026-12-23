@@ -79,10 +79,14 @@ pub fn estimate_training_memory(
     let f = g::INTERMEDIATE_SIZE as u64;
     let v = g::VOCAB_SIZE as u64;
     // Hold every BF16 boundary. Bound one recomputed layer with FP32
-    // attention scores, masks, probabilities and their cotangents even if
-    // forward SDPA tiled. Allow Q/K/V, norms, gates, SiLU and reverse work.
+    // attention scores, masks, probabilities, their cotangents and strict
+    // FP32 GEMV layout copies. Allow Q/K/V, norms, gates, SiLU and reverse work.
     let boundaries = (g::NUM_LAYERS as u64 + 1) * s * h * 2;
-    let scores = 6 * 4 * g::NUM_HEADS as u64 * s * s;
+    let scores = crate::models::llama::glimmer_training_attention::score_workspace_bytes(
+        s,
+        g::NUM_HEADS as u64,
+    )
+    .ok_or_else(mem_overflow)?;
     let active =
         4 * s * (32 * h + 12 * f) + 3 * s * lora_rows.into_iter().max().unwrap_or_default();
     // CE and filtered-support GRPO use the same chunk limit. Include CPU
@@ -239,6 +243,8 @@ pub mod qualification {
             rope: &RopeTables,
             overlay: &TrainingFactors,
         ) -> MlxLlmResult<Array> {
+            let flag = self.cancel.as_load_cancel();
+            let _watch = crate::decode::cancel::watch_prefill(&flag);
             let layer =
                 self.layers
                     .load_with_bindings(w, &self.cfg, None, i, Some(overlay.bindings()))?;
@@ -348,6 +354,7 @@ pub mod qualification {
             cotangent: Array,
         ) -> Result<QwenLoraParams, QwenTrainingError> {
             let rope = RopeTables::uniform(tape.cos, tape.sin);
+            let canceled = std::cell::Cell::new(false);
             let grads = backward_recomputed(
                 &self.targets,
                 tape.saved,
@@ -368,9 +375,18 @@ pub mod qualification {
                             )
                             .map_err(mlx_err)?;
                     }
-                    self.layer(i, w, &xs[0], &rope, &overlay).map_err(mlx_err)
+                    self.layer(i, w, &xs[0], &rope, &overlay).map_err(|error| {
+                        if matches!(&error, Error::Canceled) {
+                            canceled.set(true);
+                        }
+                        mlx_err(error)
+                    })
                 },
-            )?;
+            );
+            if canceled.get() {
+                return Err(Error::Canceled.into());
+            }
+            let grads = grads?;
             self.targets
                 .geometry
                 .ensure_unchanged()

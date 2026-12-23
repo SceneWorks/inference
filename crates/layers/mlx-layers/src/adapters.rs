@@ -826,6 +826,7 @@ enum PeftPrecision {
     Base,
     FactorInput,
     FactorSum,
+    GlimmerTrainingFactorSum,
 }
 
 /// Frozen inference residuals, optional phase bindings, and ordered dense folds (`WGT-3`) for a
@@ -1053,6 +1054,13 @@ impl AdaptableLinear {
     /// converting the final result back to the frozen base output dtype.
     pub fn push_peft_lora_fp32(&mut self, a: Array, b: Array, scale: f32) {
         self.peft_precision = PeftPrecision::FactorSum;
+        self.push(Adapter::Lora { a, b, scale });
+    }
+
+    /// Training has FP32 master factors and requires exact FP32 products in
+    /// both directions. Ordinary PEFT serving retains its native projection.
+    pub fn push_glimmer_training_lora_fp32(&mut self, a: Array, b: Array, scale: f32) {
+        self.peft_precision = PeftPrecision::GlimmerTrainingFactorSum;
         self.push(Adapter::Lora { a, b, scale });
     }
 
@@ -1830,7 +1838,10 @@ impl AdaptableLinear {
     }
 
     fn finish_adapters(&self, out: Array, base_dtype: Dtype) -> Result<Array> {
-        if self.peft_precision == PeftPrecision::FactorSum {
+        if matches!(
+            self.peft_precision,
+            PeftPrecision::FactorSum | PeftPrecision::GlimmerTrainingFactorSum
+        ) {
             let result = out.as_dtype(base_dtype)?;
             #[cfg(feature = "model-inference-proof")]
             if let Some((key, observe)) = &self.peft_observer {
@@ -1856,21 +1867,36 @@ impl AdaptableLinear {
         }
         let casted;
         let adapter_x = match (self.peft_precision, adapter) {
-            (PeftPrecision::FactorInput | PeftPrecision::FactorSum, Adapter::Lora { a, .. })
-                if x.dtype() != a.dtype() =>
-            {
+            (
+                PeftPrecision::FactorInput
+                | PeftPrecision::FactorSum
+                | PeftPrecision::GlimmerTrainingFactorSum,
+                Adapter::Lora { a, .. },
+            ) if x.dtype() != a.dtype() => {
                 casted = x.as_dtype(a.dtype())?;
                 &casted
             }
             _ => x,
         };
-        let residual = adapter.residual_with_scale(adapter_x, scale)?;
-        let residual =
-            if self.peft_precision == PeftPrecision::FactorSum || residual.dtype() == out.dtype() {
-                residual
-            } else {
-                residual.as_dtype(out.dtype())?
+        let residual = if self.peft_precision == PeftPrecision::GlimmerTrainingFactorSum {
+            let Adapter::Lora { a, b, .. } = adapter else {
+                return Err(Error::Msg(
+                    "Glimmer training requires original FP32 LoRA factors".into(),
+                ));
             };
+            crate::strict_training::lora_residual(adapter_x, a, b, scale)?
+        } else {
+            adapter.residual_with_scale(adapter_x, scale)?
+        };
+        let residual = if matches!(
+            self.peft_precision,
+            PeftPrecision::FactorSum | PeftPrecision::GlimmerTrainingFactorSum
+        ) || residual.dtype() == out.dtype()
+        {
+            residual
+        } else {
+            residual.as_dtype(out.dtype())?
+        };
         #[cfg(feature = "model-inference-proof")]
         if let Some((key, observe)) = &self.peft_observer {
             observe(key, "input", x);
