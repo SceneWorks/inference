@@ -98,14 +98,13 @@ impl Tower {
         )
     }
 
-    pub(crate) fn encode(&self, media: &Media<'_>) -> Result<Array> {
+    pub(crate) fn encode(&self, media: &Media<'_>) -> Result<(Vec<f32>, Array)> {
         crate::decode::cancel::check_prefill()?;
         let grid = media.grid;
         let patches = media.patches().map_err(|e| Error::Msg(e.to_string()))?;
         let n = patches.rows as i32;
         let input = Array::from_slice(&patches.values, &[n, g::PATCH_FEATURES as i32])
             .as_dtype(self.table.dtype())?;
-        drop(patches);
         let hidden = self.pre.forward(&add(
             self.patch.forward(&input)?,
             self.position_embedding(grid)?,
@@ -152,7 +151,7 @@ impl Tower {
         let x = gelu(&self.fc2.forward(&x)?)?;
         let features = rms_norm_unscaled(&self.project.forward(&x)?, g::RMS_NORM_EPS as f32)?;
         exec.materialize(&features)?;
-        Ok(features)
+        Ok((patches.values, features))
     }
 }
 

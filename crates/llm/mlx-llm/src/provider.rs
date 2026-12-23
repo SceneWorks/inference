@@ -3519,6 +3519,14 @@ impl LlamaProvider {
     /// double-loading large checkpoints).
     #[doc(hidden)]
     pub fn proof_step0_logits(&self, req: &TextLlmRequest) -> CoreResult<(Vec<i32>, Vec<f32>)> {
+        if self.glimmer.is_some() {
+            let mut last = Vec::new();
+            let inputs = self.sequence_logits(req, &[], &mut |row| {
+                last.clear();
+                last.extend_from_slice(row);
+            })?;
+            return Ok((inputs.ids, last));
+        }
         self.note_execution_stream().map_err(to_core)?;
         let (_, prompt_ids) = self.render_prompt(req, &req.messages)?;
         let ids = input_ids(&prompt_ids);
@@ -5956,7 +5964,8 @@ impl LlamaProvider {
                 let (prompt_ids, opens_thinking, admitted_prompt, vision_ws, multimodal) =
                     if let Some(runtime) = &self.glimmer {
                         runtime.check_source()?;
-                        let p = core_llm::glimmer::Chat::new().encode(req, &self.tokenizer)?;
+                        let p = core_llm::glimmer::Chat::for_request(req)?
+                            .encode(req, &self.tokenizer)?;
                         stream = Some(core_llm::glimmer::ReplyStream::new(
                             &self.tokenizer,
                             req,
@@ -8083,7 +8092,8 @@ impl LlamaProvider {
         let chat = self
             .glimmer
             .as_ref()
-            .map(|_| core_llm::glimmer::Chat::new());
+            .map(|_| core_llm::glimmer::Chat::for_request(req))
+            .transpose()?;
         let glimmer_prompt = chat
             .as_ref()
             .map(|chat| chat.encode(req, &self.tokenizer))

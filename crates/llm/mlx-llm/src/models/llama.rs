@@ -2125,8 +2125,6 @@ impl CausalLm {
         video_token_id: Option<i32>,
         on_row: &mut dyn FnMut(&[f32]),
     ) -> Result<()> {
-        use mlx_rs::ops::indexing::TryIndexOp;
-        const CHUNK: i32 = 16;
         let s = input_embeds.shape()[1];
         let h = {
             use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
@@ -2142,9 +2140,37 @@ impl CausalLm {
             mlx_layers::exec_policy::MlxExecPolicy::new().materialize(&hidden)?;
             hidden
         };
+        self.each_projected_row(&h, s, on_row)
+    }
+
+    /// Score one causal prefill tile, projecting the final row on its own
+    /// exactly as generation does before the first draw.
+    pub(crate) fn each_logits_causal_tile(
+        &self,
+        x: &Array,
+        cache: &mut dyn KvCache,
+        offset: i32,
+        on_row: &mut dyn FnMut(&[f32]),
+    ) -> Result<()> {
+        use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+        let n = x.shape()[1];
+        let ropes = self.stack_rope(n, offset)?;
+        let h = self.run_decoder_stack(x, cache, &ropes, AttnMask::Causal)?;
+        mlx_layers::exec_policy::MlxExecPolicy::new().materialize(&h)?;
+        self.each_projected_row(&h, n - 1, on_row)?;
+        let logits = self.project_logits(&take_last(&h, n)?)?;
+        on_row(&crate::primitives::nn::to_f32_host(&logits)?);
+        Ok(())
+    }
+
+    pub(crate) const SCORE_ROWS: i32 = 16;
+
+    fn each_projected_row(&self, h: &Array, s: i32, on_row: &mut dyn FnMut(&[f32])) -> Result<()> {
+        use mlx_rs::ops::indexing::TryIndexOp;
+        let chunk = Self::SCORE_ROWS;
         let vocab = self.cfg.vocab_size as usize;
-        for start in (0..s).step_by(CHUNK as usize) {
-            let end = s.min(start + CHUNK);
+        for start in (0..s).step_by(chunk as usize) {
+            let end = s.min(start + chunk);
             let slice = h.try_index((.., start..end, ..))?;
             let logits = self.project_logits(&slice)?;
             let flat = crate::primitives::nn::to_f32_host(&logits)?;

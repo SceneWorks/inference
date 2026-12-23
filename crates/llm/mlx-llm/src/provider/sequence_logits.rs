@@ -20,7 +20,7 @@ impl LlamaProvider {
     /// Run `req`'s prompt followed by `continuation` through the decoder from an empty cache and
     /// hand `on_row` each position's logits. Given another implementation's tokens as the
     /// continuation, every position stays comparable after the two would have diverged. Supports
-    /// Qwen3.5 vision decoders (without DeepStack) and Gemma 4 / generic causal decoders.
+    /// Qwen3.5 vision decoders (without DeepStack), Glimmer, Gemma 4 and generic causal decoders.
     pub fn sequence_logits(
         &self,
         req: &TextLlmRequest,
@@ -37,7 +37,14 @@ impl LlamaProvider {
                 self.sequence_logits_qwen35_text(model, req, continuation, on_row)
             }
             (Decoder::Causal(model), _) => {
-                self.sequence_logits_causal(model, req, continuation, on_row)
+                if let Some(runtime) = &self.glimmer {
+                    let result =
+                        self.sequence_logits_glimmer(model, runtime, req, continuation, on_row);
+                    self.release_qwen4_request();
+                    result
+                } else {
+                    self.sequence_logits_causal(model, req, continuation, on_row)
+                }
             }
         }
     }
@@ -115,6 +122,108 @@ impl LlamaProvider {
         Ok(SequenceInputs {
             ids: prepared.expanded_ids,
             positions: [t, h, w],
+            pixels,
+            image_features,
+        })
+    }
+
+    /// The prompt uses serving's dated chat, schema and media expansion. Feed
+    /// the given continuation one position at a time to reproduce decode rows
+    /// even when GEMV and GEMM round BF16 differently.
+    fn sequence_logits_glimmer(
+        &self,
+        model: &CausalLm,
+        runtime: &glimmer::Runtime,
+        req: &TextLlmRequest,
+        continuation: &[u32],
+        on_row: &mut dyn FnMut(&[f32]),
+    ) -> CoreResult<SequenceInputs> {
+        use core_llm::glimmer as g;
+        req.cancel.check()?;
+        let _watch = crate::decode::cancel::watch_prefill(&req.cancel);
+        runtime.check_source()?;
+        let prompt = g::Chat::for_request(req)?.encode(req, &self.tokenizer)?;
+        let len = prompt.ids.len();
+        let new = u32::try_from(continuation.len()).map_err(|_| {
+            CoreError::InvalidRequest("Glimmer continuation length overflow".into())
+        })?;
+        validate_context_window(g::MAX_POSITION_EMBEDDINGS, len, new)?;
+        if continuation.iter().any(|&id| id as usize >= g::VOCAB_SIZE) {
+            return Err(CoreError::InvalidRequest(
+                "Glimmer continuation outside vocabulary".into(),
+            ));
+        }
+        let overflow = || CoreError::InvalidRequest("Glimmer scoring workspace overflow".into());
+        let vision = runtime
+            .vision_workspace(&prompt.media)?
+            .checked_add(request_media_workspace_bytes(&req.messages)?)
+            .ok_or_else(overflow)?;
+        let request = self
+            .speculative_request_bytes(SpeculativeRoute::Plain, None, len, new, vision)
+            .ok_or_else(overflow)?;
+        // Unlike generation the comparison returns every patch and feature
+        // in host FP32. The host projection callback consumes a tile at a time.
+        let pixels = prompt
+            .media
+            .iter()
+            .map(|m| m.grid.height * m.grid.width * g::PATCH_FEATURES)
+            .sum::<usize>();
+        let features = prompt
+            .media
+            .iter()
+            .map(|m| m.grid.tokens() * g::HIDDEN_SIZE)
+            .sum::<usize>();
+        let workspace = checked_sum([
+            request,
+            4 * (pixels + features) as u64,
+            4 * 4 * CausalLm::SCORE_ROWS as u64 * g::VOCAB_SIZE as u64,
+        ])
+        .ok_or_else(overflow)?;
+        core_llm::admit_request_memory_with_geometry(
+            len,
+            new,
+            g::MAX_POSITION_EMBEDDINGS,
+            workspace,
+            core_llm::effective_memory_budget(
+                core_llm::available_host_memory_bytes(),
+                core_llm::operational_memory_override()?,
+            )?,
+        )?;
+        self.note_execution_stream().map_err(to_core)?;
+        let mut ids = prompt.ids.iter().map(|&t| t as i32).collect::<Vec<_>>();
+        let mut pixels = Vec::with_capacity(pixels);
+        let mut image_features = Vec::with_capacity(features);
+        let mut cache = model.new_cache();
+        runtime
+            .for_each_tile(
+                model,
+                &ids,
+                &prompt.media,
+                0,
+                |patches, projected| {
+                    pixels.extend_from_slice(patches);
+                    image_features.extend(to_f32_host(projected)?);
+                    Ok(())
+                },
+                |embeds, start| {
+                    model.each_logits_causal_tile(embeds, &mut cache, start as i32, on_row)
+                },
+            )
+            .map_err(to_core)?;
+        for &id in continuation {
+            req.cancel.check()?;
+            let id = id as i32;
+            let row = model
+                .decode_logits(&input_ids(&[id]), &mut cache, ids.len() as i32)
+                .map_err(to_core)?;
+            on_row(&to_f32_host(&row).map_err(to_core)?);
+            ids.push(id);
+        }
+        runtime.check_source()?;
+        let pos = (0..ids.len() as i32).collect::<Vec<_>>();
+        Ok(SequenceInputs {
+            ids,
+            positions: [pos.clone(), pos.clone(), pos],
             pixels,
             image_features,
         })

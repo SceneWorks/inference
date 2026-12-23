@@ -149,21 +149,53 @@ impl Runtime {
         if media.is_empty() {
             return model.decode_logits(&input_ids(&ids[start..]), cache, start as i32);
         }
+        let mut logits = None;
+        self.for_each_tile(
+            model,
+            ids,
+            media,
+            start,
+            |_, a| observe(a),
+            |x, left| {
+                let last = model.decode_logits_from_embeds(x, cache, left as i32)?;
+                if left + (x.shape()[1] as usize) < ids.len() {
+                    MlxExecPolicy::new().materialize(&last)?;
+                } else {
+                    logits = Some(last);
+                }
+                Ok(())
+            },
+        )?;
+        logits.ok_or_else(|| crate::Error::Msg("empty Glimmer prefill suffix".into()))
+    }
+
+    /// Serving and sequence scoring use the same ordered embedding slices.
+    /// Consume a tile before another encoder pair can displace its buffers.
+    pub(super) fn for_each_tile(
+        &self,
+        model: &CausalLm,
+        ids: &[i32],
+        media: &[g::Media<'_>],
+        start: usize,
+        mut observe: impl FnMut(&[f32], &Array) -> crate::Result<()>,
+        mut consume: impl FnMut(&Array, usize) -> crate::Result<()>,
+    ) -> crate::Result<()> {
+        crate::decode::cancel::check_prefill()?;
         let staged;
         let tower = match &self.encoder {
-            Encoder::Resident(t) => t.as_ref(),
+            _ if media.is_empty() => None,
+            Encoder::Resident(t) => Some(t.as_ref()),
             Encoder::Staged { config, shards, .. } => {
                 let _load_cancel = crate::decode::cancel::prefill_load()?;
                 let weights = Weights::from_selected_shards(shards, is_vision)?;
                 staged = Tower::load(&weights, *config)?;
                 self.check_source()
                     .map_err(|e| crate::Error::Msg(e.to_string()))?;
-                &staged
+                Some(&staged)
             }
         };
         let mut cursor = 0;
         let mut current = None;
-        let mut logits = None;
         for range in qwen4::prefill_pieces((ids.len() - start) as i32) {
             crate::decode::cancel::check_prefill()?;
             let left = start + range.start as usize;
@@ -177,8 +209,8 @@ impl Runtime {
                 let encoded = match current.take() {
                     Some(a) => a,
                     None => {
-                        let a = tower.encode(item)?;
-                        observe(&a)?;
+                        let (pixels, a) = tower.expect("non-empty Glimmer media").encode(item)?;
+                        observe(&pixels, &a)?;
                         a
                     }
                 };
@@ -197,15 +229,12 @@ impl Runtime {
                 let rows = concatenate_axis(&refs, 0)?;
                 x = model.splice_vision_features(&x, tokens, &rows, &self.visual_ids)?;
             }
-            let last = model.decode_logits_from_embeds(&x, cache, left as i32)?;
+            consume(&x, left)?;
             if right < ids.len() {
-                MlxExecPolicy::new().materialize(&last)?;
                 qwen4::between_pieces()?;
-            } else {
-                logits = Some(last);
             }
         }
-        logits.ok_or_else(|| crate::Error::Msg("empty Glimmer prefill suffix".into()))
+        Ok(())
     }
 }
 
