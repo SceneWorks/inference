@@ -40,8 +40,9 @@ const TILE: Tile = Tile {
 
 /// The rows of one dispatch. Eight rows of Glimmer's head, its largest matrix, took 5.5 ms on an M5
 /// Max, so this is about 45 ms there. More rows take more dispatches. MLX ends a command buffer once
-/// its inputs pass 50 Mi elements, about 105 MB of BF16, so the dispatches of a larger matrix do not
-/// share one; those of a smaller matrix can, and are short.
+/// its inputs pass 50 Mi elements on a Max or Ultra chip and 40 Mi on a base or Pro chip, about 105 and
+/// 84 MB of BF16, so the dispatches of a larger matrix do not share one; those of a smaller matrix can,
+/// and are short.
 const DISPATCH_ROWS: i32 = 64;
 
 /// A matrix of `n` outputs by `k` inputs.
