@@ -487,7 +487,7 @@ class NativeGlimmerMetadata(unittest.TestCase):
         payload_rows=[[3.,2.,1.,0.],[2.,3.,1.,0.]]
         def records(sources):
             return [dict(position=19+i,history=[0,1][:i],token_id=i,
-                         processed_logprob=math.log(controller.processed(row)[i]),source=source)
+                         processed_logprob=math.log(controller.processed(row,keep_ties=True)[i]),source=source)
                     for i,(row,source) in enumerate(zip(payload_rows,sources,strict=True))]
         sampled=dict(baseline=run(),selected=run(True),policy=controller.SAMPLE_POLICY,prompt_token_ids=prompt,
                      committed_token_ids=[0,1],rows=2,distribution_path='actual_verify',
@@ -513,6 +513,60 @@ class NativeGlimmerMetadata(unittest.TestCase):
                 with self.subTest(change=change),self.assertRaises(ValueError):controller.sampled_comparison(doc,root,bad)
             (root/'sampled.selected.f32le').write_bytes(struct.pack('<8f',-100.,3.,1.,0.,2.,3.,1.,0.))
             with self.assertRaises(ValueError):controller.sampled_comparison(doc,root,sampled)
+
+    def test_mlx_sampled_rows_keep_tokens_tied_at_the_nucleus_edge(self):
+        # Row 10 of MLX Q8 draft run 51605608552: its 66 largest logits in token order. Tokens 3096
+        # and 22621 tie, and the first of them already reaches top-p. MLX kept both.
+        row=[15.192173957824707,8.212428092956543,6.91068172454834,8.971837043762207,7.759133338928223,6.2992167472839355,
+             6.255016803741455,8.212428092956543,7.71744441986084,7.842274188995361,12.101502418518066,5.78690242767334,
+             6.431404113769531,9.47360897064209,7.125637054443359,13.5414400100708,13.326188087463379,10.644598960876465,
+             8.615907669067383,6.953820705413818,6.343348026275635,6.255016803741455,6.255016803741455,8.615907669067383,
+             7.039876461029053,6.780828475952148,9.320792198181152,8.048724174499512,7.168404579162598,8.334343910217285,
+             7.591904640197754,17.58663558959961,9.282367706298828,10.78442668914795,6.2992167472839355,9.700182914733887,
+             5.988409996032715,12.586992263793945,9.47360897064209,9.625014305114746,9.923547744750977,8.495739936828613,
+             9.35912799835205,7.296257019042969,8.73531723022461,15.150541305541992,6.693897724151611,13.5414400100708,
+             8.171624183654785,8.695598602294922,6.737399101257324,5.966085433959961,6.737399101257324,6.4753289222717285,
+             6.953820705413818,13.646949768066406,9.39737606048584,6.953820705413818,5.899012565612793,7.082794189453125,
+             10.36054515838623,5.899012565612793,8.932631492614746,8.575935363769531,7.082794189453125,7.633829116821289]
+        first,second,token=15,47,31
+        device,host=-0.20960476360817987,-0.1953071492133654
+        ties,count=(controller.processed(row,keep_ties=keep) for keep in (True,False))
+        self.assertEqual(ties.keys()-count.keys(),{second})
+        self.assertIn(first,count)
+        self.assertEqual(ties[first],ties[second])
+        self.assertAlmostEqual(math.log(ties[token]),device,delta=1e-5)
+        self.assertAlmostEqual(math.log(count[token]),host,delta=1e-5)
+        # A tie at the top-k edge stays too; an untied row is the same under both rules.
+        with mock.patch.dict(controller.SAMPLE_POLICY,top_k=2,top_p=1.):
+            self.assertEqual(controller.processed([1.,0.,0.,-1.],keep_ties=True).keys(),{0,1,2})
+            self.assertEqual(controller.processed([1.,0.,0.,-1.],keep_ties=False).keys(),{0,1})
+        self.assertEqual(*(controller.processed([3.,2.,1.,0.],keep_ties=keep) for keep in (True,False)))
+
+        prompt=[0]*20
+        def compare(backend,build,mode,recorded,drawn=token):
+            doc=dict(request=request('draft',backend,build,mode,True,False),draft={},adapter=None)
+            entry=lambda source:dict(position=19,history=[],token_id=drawn,processed_logprob=recorded,source=source)
+            def one(drafter):return dict(run(drafter),token_ids=[drawn],generated_tokens=1)
+            sampled=dict(baseline=one(False),selected=one(True),policy=controller.SAMPLE_POLICY,prompt_token_ids=prompt,
+                         committed_token_ids=[drawn],rows=1,distribution_path='actual_verify',
+                         decision_rows=[entry('actual_verify')],baseline_rows=[entry('ordinary_replay')])
+            with (tempfile.TemporaryDirectory() as temporary,mock.patch.object(draft,'VOCAB',len(row)),
+                  mock.patch.object(controller,'verify_run',side_effect=lambda value,*_,**__:value),
+                  mock.patch.object(controller.quant_art,'cases',return_value=[dict(name='short',input_ids=prompt)])):
+                for label in ('baseline','selected'):
+                    (Path(temporary)/f'sampled.{label}.f32le').write_bytes(struct.pack(f'<{len(row)}f',*row))
+                return controller.sampled_comparison(doc,Path(temporary),sampled)
+        mlx=('mlx','mlx_q8','native-mlx-q8');cuda=('candle-cuda','bf16','native-bf16kv')
+        self.assertLess(compare(*mlx,device)['errors']['observed_logprob_abs'],1e-5)
+        self.assertLess(compare(*cuda,host)['errors']['observed_logprob_abs'],1e-5)
+        # Either sampler may draw the first tied token; only MLX's may draw the second.
+        compare(*mlx,math.log(ties[second]),second)
+        for arm,recorded,drawn,message in (
+                (mlx,host,token,'logprob differs'),(cuda,device,token,'logprob differs'),
+                (mlx,device-.002,token,'logprob differs'),(mlx,device+.002,token,'logprob differs'),
+                (cuda,math.log(ties[second]),second,'outside'),(mlx,-5.,16,'outside')):
+            with self.subTest(arm=arm,recorded=recorded,drawn=drawn),self.assertRaisesRegex(ValueError,message):
+                compare(*arm,recorded,drawn)
 
     def test_every_mandatory_case_and_actual_cache_rollback_control(self):
         doc=dict(request=request('draft','mlx','bf16','native-bf16kv',True,False),draft={},adapter=None)

@@ -89,6 +89,22 @@ pub(crate) fn target_probabilities(probs: &Array, history: &[i32]) {
         }
     });
 }
+/// The log probability of `token` under the rule MLX's device sampler draws `row` with. It keeps
+/// every token tied with the last kept one. The host rule does not, so a row that the host draws
+/// is refused here.
+fn drawn_logprob(row: &[f32], token: i32, sampling: &Sampling) -> f64 {
+    use crate::primitives::sampler::{sampler_path, shape_probs_rows_device, SamplingParams};
+    let params = SamplingParams::from(sampling);
+    assert_eq!(
+        sampler_path(&params, false),
+        core_llm::SamplerPath::Device,
+        "a sampled proof row was drawn on the host"
+    );
+    assert!(!params.is_penalized());
+    let row = Array::from_slice(row, &[1, row.len() as i32]);
+    let probs = to_f32_host(&shape_probs_rows_device(&row, &params).unwrap()).unwrap();
+    f64::from(probs[token as usize]).ln()
+}
 fn decision_row(position: usize, history: &[i32], token: i32, logprob: f64, source: &str) -> Value {
     assert!(logprob.is_finite());
     json!({"position":position,"history":history,"token_id":token,"processed_logprob":logprob,"source":source})
@@ -115,15 +131,8 @@ pub(crate) fn verify_rows(
                 let (lp, source) = if let Some(p) = &target {
                     (f64::from(p[offset + token as usize]).ln(), "actual_verify")
                 } else {
-                    let lp = core_llm::processed_token_logprob_f64(
-                        &values[offset..offset + g::VOCAB_SIZE],
-                        token as u32,
-                        &prior,
-                        s.sampling.as_ref().unwrap(),
-                        s.prompt.len(),
-                        None,
-                    )
-                    .unwrap();
+                    let row = &values[offset..offset + g::VOCAB_SIZE];
+                    let lp = drawn_logprob(row, token, s.sampling.as_ref().unwrap());
                     (
                         lp,
                         if s.decisions.is_empty() {
@@ -289,15 +298,7 @@ fn sampled(provider: &LlamaProvider, proof: &NativeProof, mode: Speculative) -> 
                 i += 1;
                 if i >= prompt.len() {
                     let token = ids[i - prompt.len()];
-                    let lp = core_llm::processed_token_logprob_f64(
-                        row,
-                        token,
-                        &history,
-                        &req.sampling,
-                        prompt.len(),
-                        None,
-                    )
-                    .unwrap();
+                    let lp = drawn_logprob(row, token as i32, &req.sampling);
                     rows.push(decision_row(
                         i - 1,
                         &history[prompt.len()..],
