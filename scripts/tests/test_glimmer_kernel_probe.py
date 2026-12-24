@@ -28,14 +28,21 @@ def timed(median, read):
     return dict(samples=41, median_ns=median, min_ns=90, max_ns=900, weight_bytes_read=read)
 
 
+# Row counts of a block, and how many of the 16 inputs fill whole blocks.
+BLOCKS = {1: 16, 2: 16, 3: 15, 4: 16, 5: 15, 8: 16}
+
+
 def adapter(rows, columns):
-    return dict(comparisons={f'{n}_rows{end}': compared(16*rows) for n in (1, 2, 4, 8) for end in ('', '_large_neighbours')},
-                timings={f'{n}_rows': timed(100+n, 64*(rows+columns)) for n in (1, 2, 4, 8)})
+    return dict(comparisons={**{f'{n}_rows': compared(inputs*rows) for n, inputs in BLOCKS.items()},
+                             **{f'{n}_rows_large_neighbours': compared(16*rows) for n in BLOCKS},
+                             '1_row_against_ordinary': dict(compared(16*rows), differing=70)},
+                timings={f'{n}_rows': timed(100+n, 64*(rows+columns)) for n in BLOCKS})
 
 
 def attention(name, held):
-    return dict(cache=name, held=held, comparisons={f'{n}_rows_{kind}': compared(n*4096) for n in (1, 2, 4, 8) for kind in ('other', 'large')},
-                timings={**{f'{n}_rows': timed(100*n, 0) for n in (1, 2, 4, 8)}, 'ordinary_1_row': timed(700, 0)})
+    return dict(cache=name, held=held, comparisons={**{f'{n}_rows_{kind}': compared(n*4096) for n in BLOCKS for kind in ('other', 'large')},
+                                                          '1_row_against_ordinary': dict(compared(8*4096), differing=90)},
+                timings={**{f'{n}_rows': timed(100*n, 0) for n in BLOCKS}, 'ordinary_1_row': timed(700, 0)})
 
 
 def matrix(key, build):
@@ -44,7 +51,7 @@ def matrix(key, build):
     size = rows*columns*2 if dense else rows*columns//32*34
     names, reads = (probe.DENSE_COMPARISONS, probe.DENSE_READS) if dense else (probe.Q8_COMPARISONS, probe.Q8_READS)
     return dict(tensor=key, dtype='BF16' if dense else 'U8', rows=rows, columns=columns, weight_bytes=size,
-                comparisons={name: compared(16*rows) for name in names},
+                comparisons={name: compared({'shared_read_3_rows': 15, 'shared_read_5_rows': 15}.get(name, 16)*rows) for name in names},
                 timings={name: timed(100*n, n*size) for name, n in reads.items()}, adapter=adapter(rows, columns))
 
 
@@ -147,10 +154,12 @@ class KernelProbe(unittest.TestCase):
         result = probe.summarize(request(W8A16), value)
         self.assertEqual([m['shared_read']['rows_differing'] for m in result['matrices']], [0, 2, 0, 0, 0, 0, 0])
         for m in result['matrices']:
-            self.assertEqual(m['shared_read']['in_one_row_times'], {1: 1, 2: 1, 4: 1.3, 8: 1})
-            self.assertEqual((m['adapter']['rows_differing'], m['adapter']['median_ns']), (24, {1: 101, 2: 102, 4: 104, 8: 108}))
+            self.assertEqual(m['shared_read']['in_one_row_times'], {1: 1, 2: 1, 3: 1, 4: 1.3, 5: 1, 8: 1})
+            self.assertEqual((m['adapter']['rows_differing'], m['adapter']['median_ns']), (36, {1: 101, 2: 102, 3: 103, 4: 104, 5: 105, 8: 108}))
+            self.assertEqual(m['adapter']['against_ordinary'], dict(compared(16*m['shape'][0]), differing=70, note=probe.ORDINARY_NOTE))
         self.assertEqual([(a['cache'], a['rows_differing'], a['ordinary_1_row_ns'], a['in_one_row_times']) for a in result['attention']],
-                         [(name, 24, 700, {1: 1, 2: 2, 4: 4, 8: 8}) for name in ('global_short', 'local_wrapped', 'global_long')])
+                         [(name, 36, 700, {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 8: 8}) for name in ('global_short', 'local_wrapped', 'global_long')])
+        self.assertEqual([a['against_ordinary']['differing'] for a in result['attention']], [90]*3)
         self.assertEqual(probe.summarize(request(NVFP4), generation(NVFP4))['attention'], [])
 
     def test_every_decoder_product_has_a_tested_shape_and_gaps_are_named(self):
@@ -224,11 +233,16 @@ class KernelProbe(unittest.TestCase):
             adapter=lambda v: first(v).pop('adapter'),
             adapter_rows=lambda v: first(v)['adapter']['comparisons'].pop('4_rows_large_neighbours'),
             adapter_values=lambda v: first(v)['adapter']['comparisons']['8_rows'].update(values=8*4096),
+            block_values=lambda v: first(v)['comparisons']['shared_read_5_rows'].update(values=16*4096),
+            adapter_blocks=lambda v: first(v)['adapter']['comparisons']['3_rows'].update(values=16*4096),
+            adapter_ordinary=lambda v: first(v)['adapter']['comparisons'].pop('1_row_against_ordinary'),
             adapter_reads=lambda v: first(v)['adapter']['timings']['1_rows'].update(weight_bytes_read=0),
             cache_absent=lambda v: v['one_matrix']['attention'].pop(),
             cache_order=lambda v: v['one_matrix']['attention'].reverse(),
             cache_held=lambda v: v['one_matrix']['attention'][1].update(held=2048),
             cache_values=lambda v: v['one_matrix']['attention'][0]['comparisons']['2_rows_other'].update(values=4096),
+            cache_ordinary=lambda v: v['one_matrix']['attention'][0]['comparisons'].pop('1_row_against_ordinary'),
+            cache_ordinary_values=lambda v: v['one_matrix']['attention'][0]['comparisons']['1_row_against_ordinary'].update(values=4096),
             cache_timing=lambda v: v['one_matrix']['attention'][0]['timings'].pop('ordinary_1_row'),
             case=lambda v: v['requests'].reverse(),
             run_order=lambda v: runs(v).reverse(),
@@ -297,7 +311,7 @@ class KernelProbe(unittest.TestCase):
         for _, build, *_, keys in probe.POLICIES.values():
             arm = text.split(f'"{build}" => &[', 1)[1].split(']', 1)[0]
             self.assertEqual([part.strip().strip('"') for part in arm.split(',') if part.strip()], keys)
-        self.assertIn(f'const SHARED_ROWS: [usize; 4] = {probe.SHARED_ROWS};', text)
+        self.assertIn(f'const SHARED_ROWS: [usize; 6] = {probe.SHARED_ROWS};', text)
         self.assertIn(f'const RANK: usize = {probe.ADAPTER_RANK};', text)
         self.assertIn('const NEIGHBOURS: [&str; 3] = ["zeros", "other", "large"];', text)
         self.assertEqual(probe.NEIGHBOURS, ('zeros', 'other', 'large'))
@@ -310,6 +324,7 @@ class KernelProbe(unittest.TestCase):
                 self.assertIn(f'"{name}"', text)
         for name in ('shared_read_{count}_rows', 'shared_read_{count}_rows_{neighbours}_{position}', '{count}_rows_{neighbours}'):
             self.assertIn(f'format!("{name}")', text)
+        self.assertEqual(text.count('"1_row_against_ordinary".into()'), 2)
         clock_text = (g.ROOT/'crates/llm/candle-llm/src/glimmer_phases.rs').read_text(encoding='utf-8')
         for name in probe.PHASES:
             self.assertIn(f'    "{name}",\n', clock_text)

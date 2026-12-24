@@ -541,16 +541,16 @@ mod tests {
             .collect()
     }
 
-    fn tensor(rows: usize, width: usize, seed: u32) -> Result<Tensor> {
+    pub(super) fn tensor(rows: usize, width: usize, seed: u32) -> Result<Tensor> {
         Tensor::from_vec(values(rows * width, seed), (rows, width), &Device::Cpu)
     }
 
-    fn bits(t: &Tensor) -> Result<Vec<u32>> {
+    pub(super) fn bits(t: &Tensor) -> Result<Vec<u32>> {
         Ok(host(t)?.into_iter().map(f32::to_bits).collect())
     }
 
     /// Stored blocks of an `n x 32 * blocks` Q8_0 matrix.
-    fn q8_fixture(n: usize, blocks: usize) -> Result<QTensor> {
+    pub(super) fn q8_fixture(n: usize, blocks: usize) -> Result<QTensor> {
         let mut raw = Vec::new();
         for (i, v) in values(n * blocks, 5).into_iter().enumerate() {
             raw.extend(f16::from_f32(v.to_f32() / 100.).to_le_bytes());
@@ -714,5 +714,45 @@ mod tests {
             SOURCE.src.contains("block_gemv_q8_0_f32"),
             cfg!(feature = "model-inference-proof")
         );
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod cuda_tests {
+    use super::tests::{bits, q8_fixture, tensor};
+    use super::*;
+
+    /// The kernels repeat the CPU reference bit for bit at every row count, also where a launch
+    /// holds fewer rows than its compiled variant. The outputs span blocks with a partial warp.
+    #[test]
+    fn kernels_repeat_the_reference_bits() -> Result<()> {
+        let Ok(dev) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let (n, k, rank) = (300, 2080, 11);
+        let (w, x) = (tensor(n, k, 7)?, tensor(13, k, 8)?);
+        let q = q8_fixture(n, k / 32)?;
+        let blocks = QTensor::new(
+            candle_core::quantized::QStorage::from_data(q.data()?, &dev, q.dtype())?,
+            (n, k),
+        )?;
+        let a = tensor(k, rank, 9)?.to_dtype(DType::F32)?;
+        let b = tensor(rank, n, 10)?.to_dtype(DType::F32)?;
+        let base = tensor(13, n, 11)?;
+        let on = |t: &Tensor| t.to_device(&dev);
+        for rows in 1..=13 {
+            let (x, base) = (x.narrow(0, 0, rows)?, base.narrow(0, 0, rows)?);
+            let same = |kernel: &Tensor, reference: &Tensor, name: &str| -> Result<()> {
+                assert_eq!(bits(kernel)?, bits(reference)?, "{name}, {rows} rows");
+                Ok(())
+            };
+            same(&dense(&on(&w)?, &on(&x)?)?, &dense(&w, &x)?, "dense")?;
+            same(&q8_0(&blocks, &on(&x)?)?, &q8_0(&q, &x)?, "Q8_0")?;
+            let kernel = peft_lora(&on(&x)?, &on(&base)?, &on(&a)?, &on(&b)?, 0.3)?;
+            let reference = peft_lora(&x, &base, &a, &b, 0.3)?;
+            same(&kernel.0, &reference.0, "LoRA sum")?;
+            same(&kernel.1, &reference.1, "LoRA residual")?;
+        }
+        Ok(())
     }
 }

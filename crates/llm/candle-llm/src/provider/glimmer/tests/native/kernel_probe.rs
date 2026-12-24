@@ -24,8 +24,9 @@ const SAMPLES: usize = 41;
 const CASES: [(&str, u32); 2] = [("short", 48), ("long", 32)];
 const ATTENTION: usize = g::NUM_HEADS * g::HEAD_DIM;
 const NEIGHBOURS: [&str; 3] = ["zeros", "other", "large"];
-/// Row counts of the kernels that Glimmer decodes with.
-const SHARED_ROWS: [usize; 4] = [1, 2, 4, 8];
+/// Row counts of the kernels that Glimmer decodes with. Three and five rows run in
+/// the variants compiled for four and eight.
+const SHARED_ROWS: [usize; 6] = [1, 2, 3, 4, 5, 8];
 /// Rank of the generated adapter factors.
 const RANK: usize = 16;
 /// Generated attention caches: name, positions before the step, first held
@@ -217,10 +218,10 @@ impl Difference {
     }
 }
 
-/// `expected` holds one output per input row.
+/// `expected` holds one output per input row. Only whole blocks are compared.
 fn compare(expected: &[Vec<bf16>], mut run: impl FnMut(usize) -> Tensor, rows: usize) -> Value {
     let mut difference = Difference::default();
-    for first in (0..INPUTS).step_by(rows) {
+    for first in (0..=INPUTS - rows).step_by(rows) {
         difference.add(&host(&run(first)), &expected[first..first + rows].concat());
     }
     difference.json()
@@ -483,7 +484,8 @@ fn shared_read_cases(
     }
 }
 
-/// The adapter kernel on generated factors of one matrix's shape.
+/// The adapter kernel on generated factors of one matrix's shape. Its one-row result
+/// is also compared with the ordinary adapter, whose rounding it need not repeat.
 fn adapter(device: &Device, n: usize, k: usize) -> Value {
     let mut normal = Normal(7689);
     let mut factor = |rows: usize, width: usize| {
@@ -496,7 +498,21 @@ fn adapter(device: &Device, n: usize, k: usize) -> Value {
     let add = |x: &Tensor, base: &Tensor| block_gemv::peft_lora(x, base, &a, &b, 0.7).unwrap().0;
     let block = |first, count| add(&rows(&x, first, count), &rows(&base, first, count));
     let one: Vec<_> = (0..INPUTS).map(|row| host(&block(row, 1))).collect();
+    let ordinary: Vec<_> = (0..INPUTS)
+        .map(|row| {
+            let (x, base) = (rows(&x, row, 1), rows(&base, row, 1));
+            host(
+                &candle_layers::adapt::add_peft_lora_with_residual(&x, &base, &a, &b, 0.7)
+                    .unwrap()
+                    .0,
+            )
+        })
+        .collect();
     let (mut compared, mut timed) = (serde_json::Map::new(), serde_json::Map::new());
+    compared.insert(
+        "1_row_against_ordinary".into(),
+        compare(&ordinary, |row| block(row, 1), 1),
+    );
     for count in SHARED_ROWS {
         let name = format!("{count}_rows");
         timed.insert(
@@ -518,7 +534,9 @@ fn adapter(device: &Device, n: usize, k: usize) -> Value {
 }
 
 /// Decode attention on generated queries and caches. A query of a block, whose
-/// cache already holds the block's later keys, is compared with its own step.
+/// cache already holds the block's later keys, is compared with its own step,
+/// whose cache starts at its own window. The one-query result is also compared
+/// with the ordinary attention, whose rounding it need not repeat.
 fn attention(
     device: &Device,
     mode: GlimmerMode,
@@ -545,25 +563,46 @@ fn attention(
     };
     let part =
         |t: &Tensor, at: usize, count: usize| t.narrow(2, at, count).unwrap().contiguous().unwrap();
-    // `held` positions of the cache are present.
-    let attend = |q: &Tensor, k: &Tensor, v: &Tensor, at: usize, held: usize| {
+    // The cache columns, counted from `first`, that the query at `at` may see.
+    let seen = |at: usize| window.map_or(first, |w| at + 1 - w) - first..at + 1 - first;
+    // Attend from `at` on over the cache columns `held`.
+    let attend = |q: &Tensor, k: &Tensor, v: &Tensor, at: usize, held: std::ops::Range<usize>| {
         let start = Tensor::new(&[at as u32], device).unwrap();
-        let (k, v) = (part(k, 0, held), part(v, 0, held));
-        AttentionOp::attend_decode_from(q, &k, &v, &start, first, spec).unwrap()
+        let (k, v) = (
+            part(k, held.start, held.len()),
+            part(v, held.start, held.len()),
+        );
+        AttentionOp::attend_decode_from(q, &k, &v, &start, first + held.start, None, spec).unwrap()
     };
     let one: Vec<_> = (0..MOST)
         .map(|row| {
             let at = base + row;
-            host(&attend(&part(&q, row, 1), &k, &v, at, at + 1 - first))
+            host(&attend(&part(&q, row, 1), &k, &v, at, seen(at)))
         })
         .collect();
+    // The attention that one-token steps used before.
+    let ordinary = |row: usize| {
+        let seen = seen(base + row);
+        let (k, v) = (
+            part(&k, seen.start, seen.len()),
+            part(&v, seen.start, seen.len()),
+        );
+        let q = part(&q, row, 1);
+        crate::primitives::attention::sdpa_gqa_f32(&q, &k, &v, scale, AttnMask::Causal, mode)
+            .unwrap()
+    };
+    let mut against_ordinary = Difference::default();
+    for (row, one) in one.iter().enumerate() {
+        against_ordinary.add(one, &host(&ordinary(row)));
+    }
     let (mut compared, mut timed) = (serde_json::Map::new(), serde_json::Map::new());
+    compared.insert("1_row_against_ordinary".into(), against_ordinary.json());
     for count in SHARED_ROWS {
         let held = base + count - first;
         timed.insert(
             format!("{count}_rows"),
             time(device, 0, || {
-                vec![attend(&part(&q, 0, count), &k, &v, base, held)]
+                vec![attend(&part(&q, 0, count), &k, &v, base, 0..held)]
             }),
         );
         for neighbours in ["other", "large"] {
@@ -583,31 +622,22 @@ fn attention(
                     }
                     Tensor::cat(&parts, 2).unwrap()
                 };
-                let seen = 0..base + row + 1 - first;
+                let seen = seen(base + row);
                 let block = attend(
                     &others(&q, row..row + 1, count),
                     &others(&k, seen.clone(), held),
                     &others(&v, seen, held),
                     base,
-                    held,
+                    0..held,
                 );
                 difference.add(&host(&part(&block, row, 1)), one);
             }
             compared.insert(format!("{count}_rows_{neighbours}"), difference.json());
         }
     }
-    // The attention that one-token steps used before.
-    let keys = base + 1 - first;
-    let ordinary = || {
-        let count = window.map_or(keys, |w| keys.min(w));
-        let (k, v) = (part(&k, keys - count, count), part(&v, keys - count, count));
-        let q = part(&q, 0, 1);
-        crate::primitives::attention::sdpa_gqa_f32(&q, &k, &v, scale, AttnMask::Causal, mode)
-            .unwrap()
-    };
     timed.insert(
         "ordinary_1_row".into(),
-        time(device, 0, || vec![ordinary()]),
+        time(device, 0, || vec![ordinary(0)]),
     );
     json!({"cache":name,"held":base - first,"comparisons":compared,"timings":timed})
 }

@@ -23,7 +23,7 @@
 //!
 //! A query's result also does not depend on the other queries of the step, and
 //! [`decode_attention_from`] serves buffers whose first row is a later position (a local layer's
-//! retained window) with the same chunks, so with the same bits.
+//! retained window) and left-padded batches with the same chunks, so with the same bits.
 //!
 //! **CPU reference.** [`decode_attention_reference`] is the same chunked arithmetic in f32 on the
 //! host (per-chunk max / exp / sum / value accumulation, then the ascending-chunk combine), so a
@@ -37,7 +37,7 @@ use crate::nvrtc::KernelSource;
 
 /// The decode-attention kernel source; compiled once per device on first use.
 pub const DECODE_ATTENTION_SRC: KernelSource = KernelSource {
-    name: "candle_quant_kernels_decode_attention_v3",
+    name: "candle_quant_kernels_decode_attention_v4",
     src: include_str!("decode_attention.cu"),
     // Builtins, warp shuffles and software bf16 conversions only.
     cc_floor: (7, 0),
@@ -147,13 +147,14 @@ pub fn served_dtype(dtype: DType) -> bool {
 
 /// Validate `q: [B, H, M, dk]`, `k: [B, Hkv, cap, dk]`, `v: [B, Hkv, cap, dv]` and the `u32`
 /// position tensor (its first element is the step start) for [`decode_attention_from`], the
-/// buffers' first row holding position `first`.
+/// buffers' first row holding column `first` and `pads: [B]` the left padding of each sequence.
 pub fn check_decode_attention(
     q: &Tensor,
     k: &Tensor,
     v: &Tensor,
     start: &Tensor,
     first: usize,
+    pads: Option<&Tensor>,
 ) -> candle_core::Result<DecodeAttnPlan> {
     let (batch, heads, queries, key_dim) = q.dims4()?;
     let (kb, kv_heads, capacity, kd) = k.dims4()?;
@@ -195,11 +196,21 @@ pub fn check_decode_attention(
             "decode_attention: the step start must be a non-empty U32 tensor".into(),
         ));
     }
+    if pads.is_some_and(|p| p.dtype() != DType::U32 || p.dims() != [batch]) {
+        return Err(msg(format!(
+            "decode_attention: the left padding must be one U32 per sequence of {batch}"
+        )));
+    }
     let same = |t: &Tensor| t.device().same_device(q.device());
-    if !(same(k) && same(v) && same(start)) {
+    if !(same(k) && same(v) && same(start) && pads.is_none_or(same)) {
         return Err(msg("decode_attention: operands on different devices".into()));
     }
-    let chunks = (first % DECODE_ATTN_CHUNK + capacity).div_ceil(DECODE_ATTN_CHUNK);
+    // Padding shifts each sequence's chunks by its own amount: allow for the largest shift.
+    let shift = match pads {
+        Some(_) => DECODE_ATTN_CHUNK - 1,
+        None => first % DECODE_ATTN_CHUNK,
+    };
+    let chunks = (shift + capacity).div_ceil(DECODE_ATTN_CHUNK);
     let fits = |n: usize| i32::try_from(n).is_ok();
     if !(fits(first.saturating_add(capacity))
         && fits(heads)
@@ -225,7 +236,7 @@ pub fn check_decode_attention(
 /// Device bytes one [`decode_attention`] call holds for its partial-softmax workspace (freed when
 /// the call returns; a graph memory node inside a captured step): `(2 + value_dim)` f32 per
 /// (batch·query, head, chunk), the chunks covering `capacity`. Saturating. Buffers that start
-/// inside a chunk ([`decode_attention_from`]) can touch one chunk more.
+/// inside a chunk and padded ones ([`decode_attention_from`]) can touch one chunk more.
 pub fn decode_attention_workspace_bytes(
     batch: usize,
     heads: usize,
@@ -241,32 +252,36 @@ pub fn decode_attention_workspace_bytes(
         .saturating_mul(4)
 }
 
-/// The key positions query `i` of a step starting at `start` sees, of those `held`: `[lo, hi)`.
+/// The key columns query `i` of a step starting at `start` sees, of those `held` from the
+/// sequence's own first column `pad` on: `[lo, hi)`.
 fn visible_range(
     start: usize,
     i: usize,
     held: std::ops::Range<usize>,
+    pad: usize,
     window: Option<usize>,
 ) -> (usize, usize) {
     let pos = start + i;
     let hi = (pos + 1).min(held.end);
     let lo = match window {
-        Some(w) if w > 0 => (pos + 1).saturating_sub(w).max(held.start),
-        _ => held.start,
+        Some(w) if w > 0 => (pos + 1).saturating_sub(w),
+        _ => 0,
     };
+    let lo = lo.max(held.start).max(pad);
     (lo, hi)
 }
 
 /// The chunked arithmetic of [`decode_attention_from`] on the host, in f32 (see the module docs):
-/// `start` is the step start the device tensor would hold, `first` the position of the buffers'
-/// first row. Returns `[B, H, M, dv]` in `q`'s
-/// dtype on `q`'s device. Used as the CPU path and as the GPU kernel's reference.
+/// `start` is the step start the device tensor would hold, `first` the column of the buffers'
+/// first row and `pads` the left padding of each sequence (empty: none). Returns `[B, H, M, dv]`
+/// in `q`'s dtype on `q`'s device. Used as the CPU path and as the GPU kernel's reference.
 pub fn decode_attention_reference(
     q: &Tensor,
     k: &Tensor,
     v: &Tensor,
     start: usize,
     first: usize,
+    pads: &[u32],
     spec: DecodeAttnSpec,
 ) -> candle_core::Result<Tensor> {
     let (batch, heads, queries, key_dim) = q.dims4()?;
@@ -279,7 +294,14 @@ pub fn decode_attention_reference(
     if start < first || start + queries > held.end {
         return Err(msg(format!(
             "decode_attention_reference: a {queries}-query step at {start} is outside the \
-             positions {held:?}"
+             columns {held:?}"
+        )));
+    }
+    let pad = |b: usize| pads.get(b).map_or(0, |&p| p as usize);
+    if (0..batch).any(|b| pad(b) > start) || !(pads.is_empty() || pads.len() == batch) {
+        return Err(msg(format!(
+            "decode_attention_reference: left padding {pads:?} does not fit {batch} sequences \
+             at {start}"
         )));
     }
     let host = |t: &Tensor| -> candle_core::Result<Vec<f32>> {
@@ -291,18 +313,20 @@ pub fn decode_attention_reference(
     let mut out = vec![0f32; batch * heads * queries * value_dim];
     let mut scores = vec![0f32; chunk];
     for b in 0..batch {
+        let pad = pad(b);
         for h in 0..heads {
             let kvh = h / groups;
             let kbase = (b * kv_heads + kvh) * capacity * key_dim;
             let vbase = (b * kv_heads + kvh) * capacity * value_dim;
             for i in 0..queries {
                 let qrow = &qh[((b * heads + h) * queries + i) * key_dim..][..key_dim];
-                let (lo, hi) = visible_range(start, i, held.clone(), spec.window);
+                let (lo, hi) = visible_range(start, i, held.clone(), pad, spec.window);
                 // Per-chunk partial state (max, sum, acc), visible chunks only, ascending.
                 let mut partials: Vec<(f32, f32, Vec<f32>)> = Vec::new();
-                let (c_lo, c_hi) = (lo / chunk, (hi - 1) / chunk);
+                let (c_lo, c_hi) = ((lo - pad) / chunk, (hi - 1 - pad) / chunk);
                 for c in c_lo..=c_hi {
-                    let k0 = c * chunk;
+                    // Chunks align to the sequence's own positions.
+                    let k0 = c * chunk + pad;
                     let ks = k0.max(lo);
                     let k1 = (k0 + chunk).min(hi);
                     for j in ks..k1 {
@@ -375,25 +399,34 @@ pub fn decode_attention(
     start: &Tensor,
     spec: DecodeAttnSpec,
 ) -> candle_core::Result<Tensor> {
-    decode_attention_from(q, k, v, start, 0, spec)
+    decode_attention_from(q, k, v, start, 0, None, spec)
 }
 
-/// [`decode_attention`] over buffers whose first row holds position `first` instead of 0. `start`
-/// stays an absolute position. Chunks align to absolute positions, so a query that sees the same
-/// keys gets the same bits whatever `first` is.
+/// [`decode_attention`] over buffers whose first row holds column `first` instead of 0. `start`
+/// counts the same columns.
+///
+/// In a left-padded batch, sequence `b` begins at column `pads[b]` (at most `start`) and never sees
+/// a key before it. Without padding a column is an absolute position. Chunks align to each
+/// sequence's own positions, so a query that sees the same keys gets the same bits whatever
+/// `first`, its padding and the other sequences are.
 pub fn decode_attention_from(
     q: &Tensor,
     k: &Tensor,
     v: &Tensor,
     start: &Tensor,
     first: usize,
+    pads: Option<&Tensor>,
     spec: DecodeAttnSpec,
 ) -> candle_core::Result<Tensor> {
-    let plan = check_decode_attention(q, k, v, start, first)?;
+    let plan = check_decode_attention(q, k, v, start, first, pads)?;
     match q.device() {
-        Device::Cpu => decode_attention_reference(q, k, v, host_index(start)?, first, spec),
+        Device::Cpu => {
+            let pads = pads.map(Tensor::to_vec1::<u32>).transpose()?;
+            let pads = pads.unwrap_or_default();
+            decode_attention_reference(q, k, v, host_index(start)?, first, &pads, spec)
+        }
         #[cfg(feature = "cuda")]
-        Device::Cuda(_) => cuda_impl::decode_attention(q, k, v, start, spec, plan),
+        Device::Cuda(_) => cuda_impl::decode_attention(q, k, v, (start, pads), spec, plan),
         other => {
             let _ = plan;
             Err(msg(format!("decode_attention: no kernel for {other:?}")))
@@ -561,7 +594,7 @@ pub fn require(dev: &candle_core::CudaDevice) -> candle_core::Result<()> {
 mod cuda_impl {
     use super::*;
     use candle_core::backend::BackendStorage;
-    use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+    use candle_core::cuda_backend::cudarc::driver::{DevicePtr, LaunchConfig, PushKernelArg};
     use candle_core::cuda_backend::CudaDType;
     use candle_core::op::BackpropOp;
     use candle_core::{CudaStorage, InplaceOp3, Layout, Shape, Storage};
@@ -591,7 +624,7 @@ mod cuda_impl {
         q: &Tensor,
         k: &Tensor,
         v: &Tensor,
-        start: &Tensor,
+        (start, pads): (&Tensor, Option<&Tensor>),
         spec: DecodeAttnSpec,
         plan: DecodeAttnPlan,
         suffix: &str,
@@ -612,6 +645,19 @@ mod cuda_impl {
         let k_slice = kc.as_cuda_slice::<T>()?.slice(kl.start_offset()..);
         let v_slice = vc.as_cuda_slice::<T>()?.slice(vl.start_offset()..);
         let s_slice = sc.as_cuda_slice::<u32>()?.slice(sl.start_offset()..);
+        let stream = dev.cuda_stream();
+        let pads = pads.map(Tensor::contiguous).transpose()?;
+        let pads = pads.as_ref().map(Tensor::storage_and_layout);
+        let pads_slice = match &pads {
+            Some((storage, layout)) => {
+                let pads = cuda_storage(storage)?.as_cuda_slice::<u32>()?;
+                Some(pads.slice(layout.start_offset()..))
+            }
+            None => None,
+        };
+        // The kernels take a null address for "no padding".
+        let pads_in_use = pads_slice.as_ref().map(|pads| pads.device_ptr(&stream));
+        let pads_address = pads_in_use.as_ref().map_or(0, |(address, _)| *address);
         let bm = plan.batch * plan.queries;
         let ws_len = bm * plan.heads * plan.chunks * (plan.value_dim + 2);
         // SAFETY: every workspace cell the combine reads is written by the partial pass first
@@ -637,7 +683,6 @@ mod cuda_impl {
             .window
             .map(|w| i32::try_from(w).unwrap_or(i32::MAX))
             .unwrap_or(0);
-        let stream = dev.cuda_stream();
         let partial = function(&dev, &format!("decode_attn_partial_{suffix}"))?;
         // One block per (chunk, KV head × tile of the query heads sharing it, batch·query).
         let groups = plan.heads / plan.kv_heads;
@@ -659,6 +704,7 @@ mod cuda_impl {
             .arg(&k_slice)
             .arg(&v_slice)
             .arg(&s_slice)
+            .arg(&pads_address)
             .arg(&ws)
             .arg(&heads)
             .arg(&kv_heads)
@@ -683,6 +729,7 @@ mod cuda_impl {
         let mut b = stream.launch_builder(&combine);
         b.arg(&ws)
             .arg(&s_slice)
+            .arg(&pads_address)
             .arg(&out)
             .arg(&heads)
             .arg(&queries)
@@ -706,7 +753,7 @@ mod cuda_impl {
         q: &Tensor,
         k: &Tensor,
         v: &Tensor,
-        start: &Tensor,
+        (start, pads): (&Tensor, Option<&Tensor>),
         spec: DecodeAttnSpec,
         plan: DecodeAttnPlan,
     ) -> candle_core::Result<Tensor> {
@@ -716,8 +763,8 @@ mod cuda_impl {
             ));
         }
         match plan.dtype {
-            DType::F32 => launch_typed::<f32>(q, k, v, start, spec, plan, "f32"),
-            _ => launch_typed::<half::bf16>(q, k, v, start, spec, plan, "bf16"),
+            DType::F32 => launch_typed::<f32>(q, k, v, (start, pads), spec, plan, "f32"),
+            _ => launch_typed::<half::bf16>(q, k, v, (start, pads), spec, plan, "bf16"),
         }
     }
 
@@ -912,6 +959,102 @@ mod tests {
         Tensor::from_vec(data, dims, &Device::Cpu).unwrap()
     }
 
+    /// Two-query steps of three sequences padded by 0, 5 and 70 columns, with and without a
+    /// window, over buffers that start at several columns. The padding holds large values. Each
+    /// case is `(q, k, v, start, first, pads, spec)`.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn padded_cases(
+        device: &Device,
+        dtype: DType,
+    ) -> Vec<(
+        Tensor,
+        Tensor,
+        Tensor,
+        usize,
+        usize,
+        Vec<u32>,
+        DecodeAttnSpec,
+    )> {
+        let (columns, pads) = (3 * DECODE_ATTN_CHUNK + 5, vec![0u32, 5, 70]);
+        let window = DECODE_ATTN_CHUNK + 30;
+        let at = columns - 2;
+        let on = |t: Tensor| t.to_dtype(dtype).unwrap().to_device(device).unwrap();
+        let q = on(ramp(&[3, 4, 2, 16], 3, 4.0));
+        let buffer = |seed: u32| {
+            let rows: Vec<_> = (0..3)
+                .map(|b| {
+                    let pad = pads[b] as usize;
+                    let own = ramp(&[1, 2, columns - pad, 16], seed + b as u32, 1.0);
+                    Tensor::cat(&[ramp(&[1, 2, pad, 16], 99, 1e4), own], 2).unwrap()
+                })
+                .collect();
+            on(Tensor::cat(&rows, 0).unwrap())
+        };
+        let (k, v) = (buffer(5), buffer(15));
+        let mut cases = Vec::new();
+        for (window, firsts) in [
+            (None, &[0][..]),
+            (Some(window), &[0, 3, 64, 73, at + 1 - window][..]),
+        ] {
+            let spec = DecodeAttnSpec {
+                scale: 0.7,
+                softcap: None,
+                window,
+            };
+            for &first in firsts {
+                let held = |t: &Tensor| {
+                    let t = t.narrow(2, first, columns - first).unwrap();
+                    t.contiguous().unwrap()
+                };
+                cases.push((q.clone(), held(&k), held(&v), at, first, pads.clone(), spec));
+            }
+        }
+        cases
+    }
+
+    pub(super) fn padded_batches_match_single_steps(device: &Device, dtype: DType) {
+        let bits = |t: &Tensor| -> Vec<u32> {
+            let values = t.to_dtype(DType::F32).unwrap().flatten_all().unwrap();
+            let values = values.to_vec1::<f32>().unwrap();
+            values.into_iter().map(f32::to_bits).collect()
+        };
+        let start = |at: usize| Tensor::new(&[at as u32], device).unwrap();
+        for (q, k, v, at, first, pads, spec) in padded_cases(device, dtype) {
+            let on_device = Tensor::new(pads.as_slice(), device).unwrap();
+            let wave = decode_attention_from(&q, &k, &v, &start(at), first, Some(&on_device), spec)
+                .unwrap();
+            for (b, &pad) in pads.iter().enumerate() {
+                let pad = pad as usize;
+                for i in 0..2 {
+                    // The sequence alone, unpadded, one query at a time.
+                    let skipped = pad.saturating_sub(first);
+                    let own = |t: &Tensor| {
+                        let count = at + i + 1 - first - skipped;
+                        let t = t.narrow(0, b, 1).unwrap();
+                        t.narrow(2, skipped, count).unwrap().contiguous().unwrap()
+                    };
+                    let query = q.narrow(0, b, 1).unwrap().narrow(2, i, 1).unwrap();
+                    let one = decode_attention_from(
+                        &query,
+                        &own(&k),
+                        &own(&v),
+                        &start(at + i - pad),
+                        first.saturating_sub(pad),
+                        None,
+                        spec,
+                    );
+                    let row = wave.narrow(0, b, 1).unwrap().narrow(2, i, 1).unwrap();
+                    assert_eq!(
+                        bits(&row),
+                        bits(&one.unwrap()),
+                        "sequence {b}, query {i}, first {first}, window {:?}",
+                        spec.window
+                    );
+                }
+            }
+        }
+    }
+
     /// Plain (unchunked) masked softmax attention over the visible keys — the math the chunked
     /// reference must reproduce to rounding.
     fn naive(q: &Tensor, k: &Tensor, v: &Tensor, start: usize, spec: DecodeAttnSpec) -> Vec<f32> {
@@ -929,7 +1072,7 @@ mod tests {
             for hi in 0..h {
                 let kvh = hi / groups;
                 for i in 0..m {
-                    let (lo, end) = visible_range(start, i, 0..cap, spec.window);
+                    let (lo, end) = visible_range(start, i, 0..cap, 0, spec.window);
                     let q0 = ((bi * h + hi) * m + i) * dk;
                     let scores: Vec<f64> = (lo..end)
                         .map(|j| {
@@ -1111,7 +1254,7 @@ mod tests {
                 let held = |t: &Tensor| t.narrow(2, first, positions - first).unwrap();
                 let (k_held, v_held) = (held(&k), held(&v));
                 let attend = |q: &Tensor, at: usize| {
-                    decode_attention_from(q, &k_held, &v_held, &start(at as u32), first, spec)
+                    decode_attention_from(q, &k_held, &v_held, &start(at as u32), first, None, spec)
                         .unwrap()
                 };
                 let block = attend(&q, at);
@@ -1131,38 +1274,62 @@ mod tests {
         }
     }
 
+    /// Sequences of a left-padded batch get the bits of their own unpadded steps, whatever the
+    /// padding holds, over whole buffers and over a retained window.
+    #[test]
+    fn a_padded_sequence_keeps_its_bits_in_a_batch() {
+        padded_batches_match_single_steps(&Device::Cpu, DType::F32);
+    }
+
     #[test]
     fn checks_refuse_malformed_operands() {
         let q = ramp(&[1, 4, 1, 8], 1, 1.0);
         let k = ramp(&[1, 3, 16, 8], 2, 1.0);
         assert!(
-            check_decode_attention(&q, &k, &k, &start(0), 0).is_err(),
+            check_decode_attention(&q, &k, &k, &start(0), 0, None).is_err(),
             "4 % 3"
         );
         let k = ramp(&[1, 2, 16, 8], 2, 1.0);
         let v = ramp(&[1, 2, 15, 8], 2, 1.0);
         assert!(
-            check_decode_attention(&q, &k, &v, &start(0), 0).is_err(),
+            check_decode_attention(&q, &k, &v, &start(0), 0, None).is_err(),
             "cap"
         );
         assert!(
-            check_decode_attention(&q, &k, &k, &q, 0).is_err(),
+            check_decode_attention(&q, &k, &k, &q, 0, None).is_err(),
             "start dtype"
         );
-        let plan = check_decode_attention(&q, &k, &k, &start(0), 0).unwrap();
+        let plan = check_decode_attention(&q, &k, &k, &start(0), 0, None).unwrap();
         assert_eq!((plan.heads, plan.kv_heads, plan.chunks), (4, 2, 1));
         // Sixteen positions from 60 on lie in two chunks.
-        let plan = check_decode_attention(&q, &k, &k, &start(60), 60).unwrap();
+        let plan = check_decode_attention(&q, &k, &k, &start(60), 60, None).unwrap();
         assert_eq!((plan.first, plan.chunks), (60, 2));
-        assert!(check_decode_attention(&q, &k, &k, &start(0), i32::MAX as usize).is_err());
+        assert!(check_decode_attention(&q, &k, &k, &start(0), i32::MAX as usize, None).is_err());
+        // Padding may move the chunks of any sequence by up to 63 columns.
+        let plan = check_decode_attention(&q, &k, &k, &start(0), 0, Some(&start(0))).unwrap();
+        assert_eq!(plan.chunks, 2);
+        let two = Tensor::new(&[0u32, 0], &Device::Cpu).unwrap();
+        for pads in [&two, &start(0).to_dtype(DType::I64).unwrap()] {
+            assert!(check_decode_attention(&q, &k, &k, &start(0), 0, Some(pads)).is_err());
+        }
+        let spec = DecodeAttnSpec {
+            scale: 1.0,
+            softcap: None,
+            window: None,
+        };
+        let padded = |pad: u32| {
+            decode_attention_from(&q, &k, &k, &start(3), 0, Some(&start(pad)), spec).is_ok()
+        };
+        assert!(padded(3) && !padded(4), "a query lies past its padding");
         let f16 = q.to_dtype(DType::F16).unwrap();
-        assert!(check_decode_attention(&f16, &k, &k, &start(0), 0).is_err());
+        assert!(check_decode_attention(&f16, &k, &k, &start(0), 0, None).is_err());
         assert!(decode_attention_reference(
             &q,
             &k,
             &k,
             16,
             0,
+            &[],
             DecodeAttnSpec {
                 scale: 1.0,
                 softcap: None,
@@ -1438,6 +1605,7 @@ mod cuda_tests {
                         &v.to_device(&Device::Cpu).unwrap(),
                         at,
                         0,
+                        &[],
                         spec,
                     )
                     .unwrap();
@@ -1446,6 +1614,41 @@ mod cuda_tests {
                         assert!(
                             (g - w).abs() <= tol * (1.0 + w.abs()),
                             "{dtype:?} h={h} m={m} at={at} [{i}] {g} vs {w}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Buffers that start at a later column, with and without left padding, agree with the CPU
+    /// reference, and every sequence keeps the bits of its own one-query steps.
+    #[test]
+    fn retained_and_padded_buffers_match_the_reference_and_single_steps() {
+        let Some(dev) = device() else { return };
+        for dtype in [DType::F32, DType::BF16] {
+            super::tests::padded_batches_match_single_steps(&dev, dtype);
+            for (q, k, v, at, first, pads, spec) in super::tests::padded_cases(&dev, dtype) {
+                let cpu = |t: &Tensor| t.to_device(&Device::Cpu).unwrap();
+                let s = Tensor::new(&[at as u32], &dev).unwrap();
+                for pads in [vec![0; 3], pads] {
+                    let on_device = Tensor::new(pads.as_slice(), &dev).unwrap();
+                    let got = decode_attention_from(&q, &k, &v, &s, first, Some(&on_device), spec);
+                    let want = decode_attention_reference(
+                        &cpu(&q),
+                        &cpu(&k),
+                        &cpu(&v),
+                        at,
+                        first,
+                        &pads,
+                        spec,
+                    );
+                    let tol = if dtype == DType::F32 { 1e-5 } else { 1e-2 };
+                    let pairs = host(&got.unwrap()).into_iter().zip(host(&want.unwrap()));
+                    for (i, (g, w)) in pairs.enumerate() {
+                        assert!(
+                            (g - w).abs() <= tol * (1.0 + w.abs()),
+                            "{dtype:?} first={first} pads={pads:?} [{i}] {g} vs {w}"
                         );
                     }
                 }
@@ -1538,7 +1741,7 @@ mod cuda_tests {
                     let s = Tensor::new(&[at as u32], &dev).unwrap();
                     let got = host(&decode_attention(&q, &k, &v, &s, spec).unwrap());
                     let want =
-                        host(&decode_attention_reference(&qc, &kc, &vc, at, 0, spec).unwrap());
+                        host(&decode_attention_reference(&qc, &kc, &vc, at, 0, &[], spec).unwrap());
                     let tol = if dtype == DType::F32 { 1e-5 } else { 1e-2 };
                     for (i, (g, w)) in got.iter().zip(&want).enumerate() {
                         assert!(

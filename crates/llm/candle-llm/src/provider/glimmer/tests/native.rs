@@ -314,7 +314,7 @@ fn check_stream(out: &TextLlmOutput, stream: &[CoreEvent]) {
 
 /// Keep the same lane order, padding and reductions when testing whether
 /// adding the explicit single changes any Off lane. Across B=3 and B=1
-/// even greedy CUDA reductions can flip a near-tie (decode/batch.rs).
+/// the prefill reductions on CUDA can flip a near-tie (decode/batch.rs).
 /// Glimmer always reasons and applies the schema only to the final answer.
 fn check_off_lane(
     mixed: (&TextLlmOutput, &[CoreEvent]),

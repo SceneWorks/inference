@@ -21,6 +21,12 @@
 //! GPU results differ at sub-ULP — enough to occasionally flip a greedy near-tie; that is numerical,
 //! not a logic error.)
 //!
+//! Glimmer BF16 and W8A16 remove that difference from the decode steps, not from the prefill
+//! (`CausalLm::decode_logits_left_padded`). Given the same cached keys and values, every later
+//! token has the bits of batch-1 decoding, whichever sequences join or retire. The prefill still
+//! runs all prompts at once on cuBLAS, so its first token and cached values can differ from
+//! batch 1, and the text can then differ too.
+//!
 //! ## Scope
 //! This is *synchronous* dynamic batching: a batch decodes in lockstep to completion, with
 //! retirement. *Iteration-level* continuous batching — admitting a new request mid-flight, which
@@ -524,12 +530,17 @@ fn finish_batch_from_prefill(
             .map(|l| sched.offset(l.seq) as i32 - 1)
             .collect();
         let tables = model.rope_tables(&positions, b as i32, 1)?;
-        let mask = decode_mask(&active, k_total, dtype, &device)?;
 
         for lane in &active {
             decode_steps[lane.seq.0] += 1;
         }
-        let step_logits = model.decode_logits_masked(&feed, cache.as_mut(), &tables, &mask)?;
+        let step_logits = if model.decodes_waves_in_fixed_order() {
+            let pads: Vec<_> = active.iter().map(|l| l.pad_len as u32).collect();
+            model.decode_logits_left_padded(&feed, cache.as_mut(), &tables, &pads)?
+        } else {
+            let mask = decode_mask(&active, k_total, dtype, &device)?;
+            model.decode_logits_masked(&feed, cache.as_mut(), &tables, &mask)?
+        };
 
         let mut next_keep: Vec<i32> = Vec::new();
         let mut next_active: Vec<Lane> = Vec::new();

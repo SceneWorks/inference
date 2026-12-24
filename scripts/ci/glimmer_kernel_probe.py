@@ -22,7 +22,7 @@ BLOCK = 4
 CASES = [dict(case='short', max_new_tokens=48), dict(case='long', max_new_tokens=32)]
 DRAFT_ROWS = 16
 # Row counts of the kernels that BF16 and W8A16 decode with, and the rank of the generated adapter.
-SHARED_ROWS = [1, 2, 4, 8]
+SHARED_ROWS = [1, 2, 3, 4, 5, 8]
 ADAPTER_RANK = 16
 NEIGHBOURS = ('zeros', 'other', 'large')
 # Generated attention caches, with their positions before the step.
@@ -49,6 +49,8 @@ BOUNDS_NOTE = ('Derived, not measured: a fixed-order kernel reading the weights 
                'time and worst is the measured four-read time of the older kernel. shared_read holds the measured times.')
 SHARED_NOTE = ('The kernel that decodes: it reads the weights once per launch. rows_differing adds every row count, position and set of '
                'neighbours against its own one-row result.')
+ORDINARY_NOTE = ('The distance of the one-row result from the arithmetic that decoding used before. The two may round differently, so this is '
+                 'not part of rows_differing.')
 PHASE_NOTES = ('Split runs add two device waits per decoded KV tile, so kv_tiles and attention shares are not absolute times.',
                'KV packing is counted under remaining.', 'The lm_head phase includes the final norm.',
                'Prefill also includes tokenizing and request setup.')
@@ -166,13 +168,28 @@ def block_kernel(differing, medians):
     return dict(rows_differing=sum(differing), median_ns=medians, in_one_row_times={rows: medians[rows]/medians[1] for rows in medians})
 
 
+def whole_blocks(rows):
+    """The input rows that fill blocks of `rows`."""
+    return INPUTS//rows*rows
+
+
+def ordinary(comparisons, values):
+    """Take out and read the comparison with the earlier arithmetic."""
+    value = comparisons['1_row_against_ordinary']
+    read_comparison(value, values)
+    return {name: other for name, other in comparisons.items() if other is not value}, dict(value, note=ORDINARY_NOTE)
+
+
 def read_adapter(result, rows, columns):
     exact(result, ('comparisons', 'timings'), 'adapter')
     names = {f'{n}_rows': n for n in SHARED_ROWS}
-    exact(result['comparisons'], {*names, *(name+'_large_neighbours' for name in names)}, 'adapter comparisons')
+    inputs = {name: whole_blocks(n) for name, n in names.items()} | {name+'_large_neighbours': INPUTS for name in names}
+    exact(result['comparisons'], {*inputs, '1_row_against_ordinary'}, 'adapter comparisons')
     exact(result['timings'], names, 'adapter timings')
-    return block_kernel([read_comparison(value, INPUTS*rows) for value in result['comparisons'].values()],
-                        {n: read_timing(result['timings'][name], 4*ADAPTER_RANK*(rows+columns))['median_ns'] for name, n in names.items()})
+    comparisons, against_ordinary = ordinary(result['comparisons'], INPUTS*rows)
+    return dict(block_kernel([read_comparison(value, inputs[name]*rows) for name, value in comparisons.items()],
+                             {n: read_timing(result['timings'][name], 4*ADAPTER_RANK*(rows+columns))['median_ns'] for name, n in names.items()}),
+                against_ordinary=against_ordinary)
 
 
 def read_attention(result, name):
@@ -181,11 +198,12 @@ def read_attention(result, name):
         raise ValueError('wrong kernel probe cache')
     names = {f'{n}_rows': n for n in SHARED_ROWS}
     compared = {f'{name}_{neighbours}': n for name, n in names.items() for neighbours in NEIGHBOURS[1:]}
-    exact(result['comparisons'], compared, 'attention comparisons')
+    exact(result['comparisons'], {*compared, '1_row_against_ordinary'}, 'attention comparisons')
     exact(result['timings'], {*names, 'ordinary_1_row'}, 'attention timings')
-    differing = [read_comparison(result['comparisons'][key], n*HEADS*HEAD_DIM) for key, n in compared.items()]
+    comparisons, against_ordinary = ordinary(result['comparisons'], max(SHARED_ROWS)*HEADS*HEAD_DIM)
+    differing = [read_comparison(value, compared[key]*HEADS*HEAD_DIM) for key, value in comparisons.items()]
     medians = {key: read_timing(value, 0)['median_ns'] for key, value in result['timings'].items()}
-    return dict(cache=name, held=result['held'], ordinary_1_row_ns=medians.pop('ordinary_1_row'),
+    return dict(cache=name, held=result['held'], ordinary_1_row_ns=medians.pop('ordinary_1_row'), against_ordinary=against_ordinary,
                 **block_kernel(differing, {n: medians[key] for key, n in names.items()}))
 
 
@@ -199,7 +217,8 @@ def read_matrix(result, key, build):
     reads = DENSE_READS if dense else Q8_READS
     exact(result['comparisons'], DENSE_COMPARISONS if dense else Q8_COMPARISONS, 'comparisons')
     exact(result['timings'], reads, 'timings')
-    differing = {name: read_comparison(value, INPUTS*rows) for name, value in result['comparisons'].items()}
+    blocks = {f'shared_read_{n}_rows': whole_blocks(n) for n in SHARED_ROWS}
+    differing = {name: read_comparison(value, blocks.get(name, INPUTS)*rows) for name, value in result['comparisons'].items()}
     timings = {}
     for name, value in result['timings'].items():
         timings[name] = read_timing(value, reads[name]*size)
