@@ -41,7 +41,7 @@ class SpeedProbe(unittest.TestCase):
     def test_exact_route_uses_the_guarded_q8_mac_policy(self):
         _, guard, runner = g.exact_request('draft', request(), fixtures.SOURCE)
         self.assertEqual(guard, g.quant_native.MLX_Q8_POLICY)
-        self.assertEqual(runner, g.quant_native.runner_for(dict(request(), policy=speed.GUARD)))
+        self.assertEqual(runner, [*g.quant_native.runner_for(dict(request(), policy=speed.GUARD)), 'nax'])
         for change in (dict(mode='other'), dict(build='int4'), dict(draft_tier='int4'), dict(backend='candle-cuda'),
                        dict(layer_residency='sequential'), dict(offload_policy='sequential'), dict(adapter_digest='x')):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'kernel probe requires'):

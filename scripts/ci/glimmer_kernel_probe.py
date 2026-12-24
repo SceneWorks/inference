@@ -88,6 +88,10 @@ def guard_policy(policy):
     return mlx_speed.GUARD if policy == mlx_speed.POLICY else f'glimmer-quant-native-gpu{POLICIES[policy][0]}-v1'
 
 
+def extra_labels(policy):
+    return mlx_speed.LABELS if policy == mlx_speed.POLICY else ()
+
+
 def sources(policy):
     return mlx_speed.SOURCES if policy == mlx_speed.POLICY else SOURCES
 

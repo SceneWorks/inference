@@ -125,7 +125,7 @@ def policy_for(kind, request):
         return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
     if kernel_probe.route(kind,request) is not None:
         key=kernel_probe.guard_policy(value)
-        return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
+        return quant_native.POLICIES[key],[*quant_native.runner_for(dict(request,policy=key)),*kernel_probe.extra_labels(value)]
     if components.route(kind,request) is not None:
         key=f'glimmer-quant-native-gpu{components.card(request)}-v1'
         return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))

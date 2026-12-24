@@ -6,6 +6,8 @@ import statistics
 
 POLICY = 'glimmer-draft-native-mlx-q8-speed-cv-v1'
 GUARD = 'glimmer-quant-native-mlx-nax-cv-validation-q8-resident-v3'
+# The guard's own labels also match a second Mac. Times are only comparable on the Mac of the earlier runs.
+LABELS = ('nax',)
 SAMPLES, STEPS, LONG, SERVED = 15, 12, 2560, 96
 ROWS = (1, 2, 4)
 BLOCKS = (1, 2, 4, 16, 128)
