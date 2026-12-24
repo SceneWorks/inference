@@ -2929,7 +2929,7 @@ impl CausalLm {
         crate::decode::step_memory::before_step(rows as u64, &keys)
     }
 
-    fn glimmer_kernels(&self) -> Option<glimmer::source::Mode> {
+    pub(crate) fn glimmer_kernels(&self) -> Option<glimmer::source::Mode> {
         #[cfg(test)]
         if glimmer_row_choice::is_lazy_model(self) {
             return Some(glimmer::source::Mode::MlxQ8);

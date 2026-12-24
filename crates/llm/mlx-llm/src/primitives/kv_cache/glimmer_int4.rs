@@ -54,9 +54,10 @@ impl ContiguousKvCache {
         let cache = Self::glimmer_int4(config)?;
         let block = KV_BLOCK_TOKENS as usize;
         let globals = (0..NUM_LAYERS).filter(|&i| cache.glimmer_global(i)).count();
+        let positions = positions.div_ceil(block) * block;
         let local =
             (NUM_LAYERS - globals) * positions.min(SLIDING_WINDOW) * KV_HEADS * HEAD_DIM * 4;
-        let global = (globals * positions.div_ceil(block) * block).saturating_mul(KV_BYTES);
+        let global = (globals * positions).saturating_mul(KV_BYTES);
         Ok(batch.saturating_mul(local.saturating_add(global)))
     }
 
@@ -270,7 +271,7 @@ mod tests {
                     cache.update(layer, &t, &t)?;
                 }
             }
-            let bytes = 39 * 1024 + 13 * 256 * 320;
+            let bytes = 39 * 256 * 1024 + 13 * 256 * 320;
             assert_eq!(cache.bytes(), bytes);
             assert!(cache.export()?.is_none());
             assert!(cache.share_live()?.is_none());

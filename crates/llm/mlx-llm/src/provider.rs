@@ -10929,7 +10929,7 @@ impl LlamaProvider {
         let (Some(runtime), Decoder::Causal(model)) = (self.glimmer.as_deref(), &self.model) else {
             return Ok(None);
         };
-        if runtime.mode() != core_llm::glimmer::source::Mode::MlxQ8 {
+        if model.glimmer_kernels() != Some(core_llm::glimmer::source::Mode::MlxQ8) {
             return Ok(None);
         }
         let overflow = || CoreError::InvalidRequest("Glimmer step memory overflow".into());

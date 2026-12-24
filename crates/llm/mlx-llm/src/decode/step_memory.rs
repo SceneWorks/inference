@@ -18,7 +18,9 @@ pub(crate) enum Class {
     Keys { lane: usize, keys: u64 },
     /// The K/V that `lane` frees when its cache grows to a capacity of `keys`.
     Outgrown { lane: usize, keys: u64 },
-    /// The other arrays of a target step.
+    /// The local K/V of `lane`, which every step writes into new buffers of `keys` keys.
+    Window { lane: usize, keys: u64 },
+    /// The other arrays of a target step, with its logits.
     Rows { lane: usize, rows: u64, keys: u64 },
     /// The draft's K/V at a number of 16 KiB pages.
     DraftKeys { pages: u64 },
@@ -31,13 +33,14 @@ pub(crate) enum Class {
 pub(crate) struct Prices {
     /// What the classes that are held together may take, per sequence.
     pub(crate) limit: u64,
-    /// Of a step's row beyond [`Prices::step`], and of a row that the draft proposes.
+    /// Of a step's row beyond [`Prices::step`], of its logits, and of a row that the draft proposes.
     pub(crate) row: u64,
+    pub(crate) logits: u64,
     pub(crate) draft_row: u64,
     /// Of a context row in every K/V array of the draft that is alive at once.
     pub(crate) draft_key: u64,
-    /// The target's `[keys, outgrown, rest]` for `(rows, keys)`.
-    pub(crate) step: fn(u64, u64) -> Option<[u64; 3]>,
+    /// The target's `[keys, outgrown, window, rest]` for `(rows, keys)`.
+    pub(crate) step: fn(u64, u64) -> Option<[u64; 4]>,
 }
 
 #[derive(Debug)]
@@ -53,6 +56,7 @@ pub(crate) const KEYS: u64 = crate::primitives::kv_cache::KV_BLOCK_TOKENS as u64
 /// A row's scores of 32 heads take 128 bytes per key, so they grow by a page of 16 KiB.
 const SCORE_KEYS: u64 = 128;
 const PAGE: u64 = 16 << 10;
+const WINDOW: u64 = core_llm::glimmer::SLIDING_WINDOW as u64;
 
 impl Ledger {
     fn new(prices: Prices) -> Self {
@@ -93,16 +97,17 @@ impl Ledger {
     }
 
     fn target(&mut self, rows: u64, keys: &[u64]) -> crate::Result<bool> {
-        let mut next = Vec::with_capacity(2 * keys.len());
+        let mut next = Vec::with_capacity(4 * keys.len());
         for (lane, &keys) in keys.iter().enumerate() {
             let [capacity, scores] = [KEYS, SCORE_KEYS].map(|n| keys.div_ceil(n) * n);
             let priced = |keys| {
                 (self.prices.step)(rows, keys)
                     .ok_or_else(|| crate::Error::Msg("Glimmer step price overflow".into()))
             };
-            let [widened, outgrown, _] = priced(capacity)?;
-            let [_, _, rest] = priced(scores)?;
-            let rest = rest.saturating_add(rows.saturating_mul(self.prices.row));
+            let [widened, outgrown, window, _] = priced(capacity)?;
+            let [_, _, _, rest] = priced(scores)?;
+            let row = self.prices.row.saturating_add(self.prices.logits);
+            let rest = rest.saturating_add(rows.saturating_mul(row));
             next.push((
                 Class::Keys {
                     lane,
@@ -117,6 +122,13 @@ impl Ledger {
                 };
                 next.push((class, outgrown));
             }
+            next.push((
+                Class::Window {
+                    lane,
+                    keys: capacity.min(WINDOW),
+                },
+                window,
+            ));
             next.push((
                 Class::Rows {
                     lane,

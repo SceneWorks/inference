@@ -211,6 +211,11 @@ impl LlamaProvider {
                 },
             )
             .map_err(to_core)?;
+        if model.decodes_by_row() {
+            glimmer::end_prefill(&[]).map_err(to_core)?;
+        }
+        let _step_memory = self.step_memory([(len, new)], SpeculativeRoute::Plain)?;
+        let mut release = crate::decode::BufferRelease::new();
         for &id in continuation {
             req.cancel.check()?;
             let id = id as i32;
@@ -218,6 +223,8 @@ impl LlamaProvider {
                 .decode_logits(&input_ids(&[id]), &mut cache, ids.len() as i32)
                 .map_err(to_core)?;
             on_row(&to_f32_host(&row).map_err(to_core)?);
+            drop(row);
+            release.advance(1);
             ids.push(id);
         }
         runtime.check_source()?;

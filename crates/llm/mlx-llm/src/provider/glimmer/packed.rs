@@ -172,9 +172,16 @@ pub(in crate::provider) fn step_workspace(rows: u64, keys: u64) -> Option<u64> {
     ])
 }
 
-/// `[widened, outgrown, rest]`: the widened K/V of [`step_workspace`], the global K/V that a cache
-/// frees when it grows to `keys`, and the rest of the workspace.
-pub(in crate::provider) fn step_parts(rows: u64, keys: u64) -> Option<[u64; 3]> {
+/// The K/V of every local layer at `keys` keys. A step writes them into new buffers.
+pub(in crate::provider) fn window_bytes(keys: u64) -> Option<u64> {
+    let layers = g::NUM_LAYERS as u64;
+    let locals = layers - layers.div_ceil(GLOBAL_EVERY);
+    checked_product([locals, 2, 2, g::KV_HEADS as u64, g::HEAD_DIM as u64, keys])
+}
+
+/// `[widened, outgrown, window, rest]`: the widened K/V of [`step_workspace`], the global K/V that a
+/// cache frees when it grows to `keys`, the local K/V and the rest of the workspace.
+pub(in crate::provider) fn step_parts(rows: u64, keys: u64) -> Option<[u64; 4]> {
     let [kv_heads, dim] = [g::KV_HEADS, g::HEAD_DIM].map(|n| n as u64);
     let layers = MLX_EVAL_BUFFER_WINDOW;
     let global = layers.div_ceil(GLOBAL_EVERY);
@@ -187,7 +194,8 @@ pub(in crate::provider) fn step_parts(rows: u64, keys: u64) -> Option<[u64; 3]> 
     let rest = step_workspace(rows, keys)?.checked_sub(widened)?;
     let globals = (g::NUM_LAYERS as u64).div_ceil(GLOBAL_EVERY);
     let outgrown = checked_product([globals, 2, 2, kv_heads, dim, keys])?;
-    Some([widened, outgrown, rest])
+    let window = window_bytes(keys.min(g::SLIDING_WINDOW as u64))?;
+    Some([widened, outgrown, window, rest])
 }
 
 /// Price the peak bounded weight tile, activation conversion and online

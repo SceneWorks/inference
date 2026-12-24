@@ -585,7 +585,7 @@ enum EndPrefill {
 ///
 /// `kept` is all that the caller still reads from the piece. Its evaluation alone is not enough:
 /// it can return before Metal's completion handler has freed the last command buffer's arrays.
-fn end_prefill(kept: &[&Array]) -> crate::Result<()> {
+pub(super) fn end_prefill(kept: &[&Array]) -> crate::Result<()> {
     let policy = MlxExecPolicy::new();
     for part in [
         EndPrefill::Evaluate(kept.len()),
@@ -690,9 +690,7 @@ pub(super) fn kv_bytes(
     let global = round_up(positions, block)?;
     (0..cfg.num_layers).try_fold(0_u64, |sum, i| {
         let attn = cfg.layer_attention(i);
-        let rows = attn
-            .sliding_window
-            .map_or(global, |w| positions.min(w as u64));
+        let rows = attn.sliding_window.map_or(global, |w| global.min(w as u64));
         sum.checked_add(checked_product([
             rows,
             attn.num_kv_heads as u64,
@@ -774,7 +772,12 @@ pub(super) fn step_prices(
     if let Some(m) = glimmer.and_then(|r| r.adapter_memory) {
         row = row.checked_add(m.workspace_bytes(MLX_EVAL_BUFFER_WINDOW as usize).ok()?)?;
     }
+    // The rows' logits, and the copy of a full local window that the price holds beside the K/V.
+    let logits = checked_product([geometry.vocab_size, 2 * rows + 4])?;
+    let window = packed::window_bytes(g::SLIDING_WINDOW as u64)?;
     let mut limit = checked_sum([
+        logits,
+        window,
         prefill.saturating_sub(step),
         packed::step_workspace(rows, keys)?,
         retired_bytes(cfg, total, mode)?,
@@ -795,11 +798,15 @@ pub(super) fn step_prices(
     Some(crate::decode::step_memory::Prices {
         limit,
         row,
+        logits: LOGIT_BYTES.checked_mul(geometry.vocab_size)?,
         draft_row,
         draft_key,
         step: packed::step_parts,
     })
 }
+
+/// Of a row's logits: three FP32 copies, which the output multiplier and the soft cap leave.
+const LOGIT_BYTES: u64 = 12;
 
 /// The global K/V that the layers of one window outgrow together.
 fn retired_bytes(cfg: &ModelConfig, total: u64, mode: g::source::Mode) -> Option<u64> {
@@ -902,6 +909,21 @@ pub(crate) fn test_step_prices(
     .unwrap();
     let cfg = ModelConfig::from_json(&raw).unwrap();
     step_prices(&cfg, prompt, new, proof_geometry(), width, None, None).unwrap()
+}
+
+/// The BF16 price of a text request beside its global K/V and the driver's share.
+#[cfg(test)]
+pub(crate) fn test_bf16_step_price(prompt: usize, new: u32, width: u32) -> u64 {
+    let raw = serde_json::from_str(include_str!(
+        "../../../../contracts/core-llm/src/glimmer/config.json"
+    ))
+    .unwrap();
+    let cfg = ModelConfig::from_json(&raw).unwrap();
+    let price = request_bytes(&cfg, prompt, new, proof_geometry(), 0, width, None).unwrap();
+    let total = prompt as u64 + u64::from(new);
+    let globals = kv_bytes(&cfg, total, 2, None).unwrap()
+        - packed::window_bytes(total.min(g::SLIDING_WINDOW as u64)).unwrap();
+    price - globals - MLX_REQUEST_WAKE_BYTES
 }
 
 #[cfg(test)]
@@ -1297,6 +1319,30 @@ mod tests {
         for depth in 1..most {
             assert!(bytes(5, depth) < bytes(5, depth + 1));
         }
+    }
+
+    /// Only the MLX Q8 build holds its steps inside a price: its steps submit without waiting.
+    #[test]
+    fn glimmer_q8_requests_hold_their_steps_inside_the_price() {
+        use crate::provider::tests::{synthetic_causal_model, word_tokenizer};
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            for q8 in [true, false] {
+                let mut model = synthetic_causal_model(8, 1, 2, 1, 4);
+                if q8 {
+                    model = crate::models::llama::glimmer_row_choice::lazy_model(model).unwrap();
+                }
+                let mut provider = LlamaProvider::from_parts(model, word_tokenizer(24), vec![]);
+                provider.glimmer = Some(Box::new(Runtime::tiny_staged()));
+                for route in [
+                    SpeculativeRoute::Plain,
+                    SpeculativeRoute::PromptLookup { width: 3 },
+                    SpeculativeRoute::BlockDraft { width: 3 },
+                ] {
+                    let held = provider.step_memory([(20, 64), (30, 9)], route).unwrap();
+                    assert_eq!(held.is_some(), q8, "{route:?}");
+                }
+            }
+        });
     }
 
     /// A short prompt has fewer rows than the layers of a step keep alive.
