@@ -355,8 +355,40 @@ pub(crate) fn verify_opmath(device: &Device) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A tower without blocks or projection weights: each media row is its
+    /// patches' normalized position rows, `[tokens, 64]`.
+    pub(crate) fn position_tower() -> Vision {
+        use crate::models::block_draft::tests::leading_columns;
+        let (cpu, width) = (&Device::Cpu, 16);
+        let op = |out, input| {
+            Affine::Native(Box::new(leading_columns((out, input), &Default::default())))
+        };
+        let norm = || Affine::Dense {
+            w: Tensor::ones(width, DType::F32, cpu).unwrap(),
+            b: Some(Tensor::zeros(width, DType::F32, cpu).unwrap()),
+        };
+        let cells = g::VISION_WINDOW * g::VISION_WINDOW;
+        let table = (0..cells * width).map(|i| (i as f32 * 0.7).sin());
+        Vision {
+            axis: Rope::glimmer(width / 2, g::VISION_ROPE_THETA as f32, cpu).unwrap(),
+            patch: op(width, g::PATCH_FEATURES),
+            table: Tensor::from_iter(table, cpu)
+                .unwrap()
+                .reshape((cells, width))
+                .unwrap(),
+            pre: norm(),
+            post: norm(),
+            blocks: Vec::new(),
+            heads: 1,
+            fc1: op(4 * width, 4 * width),
+            fc2: op(4 * width, 4 * width),
+            projection: op(4 * width, 4 * width),
+        }
+    }
+
     #[test]
     fn glimmer_vision_rounding_witnesses_and_peak_projection_scratch() {
         let bf = |v| half::bf16::from_f32(v).to_f32();

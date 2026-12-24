@@ -1271,3 +1271,55 @@ fn glimmer_draft_graph_capture_refusal_keeps_eager_static_ring() {
     assert!(!dflash_capture_allowed(false, false));
     assert_eq!(dflash_graph_refusal(false), None);
 }
+
+/// Row counts of the products a [`leading_columns`] operand was asked for.
+pub(crate) type ProductRows = std::sync::Arc<std::sync::Mutex<Vec<usize>>>;
+
+/// An operand without weights: it notes its row count and keeps its input's first columns.
+pub(crate) fn leading_columns((out, input): (usize, usize), rows: &ProductRows) -> Projection {
+    struct Leading((usize, usize), ProductRows);
+    impl candle_nn::linear::NativeLinearWeight for Leading {
+        fn forward(&self, x: &Tensor, _: Option<&Tensor>) -> candle_core::Result<Tensor> {
+            let dim = x.rank() - 1;
+            assert_eq!(x.dim(dim)?, self.0 .1);
+            self.1.lock().unwrap().push(x.dim(dim - 1)?);
+            x.narrow(dim, 0, self.0 .0)?.contiguous()
+        }
+        fn dense_weight(&self) -> candle_core::Result<Tensor> {
+            unreachable!()
+        }
+        fn format_id(&self) -> &'static str {
+            "glimmer-q8-0-w8a16"
+        }
+        fn resident_bytes(&self) -> u64 {
+            0
+        }
+        fn dims(&self) -> (usize, usize) {
+            self.0
+        }
+        fn device(&self) -> &Device {
+            &Device::Cpu
+        }
+    }
+    let op = std::sync::Arc::new(Leading((out, input), rows.clone()));
+    Projection::from_native(candle_nn::Linear::from_native(op, None)).unwrap()
+}
+
+/// The tiny DFlash2 draft with a `window`-row window, whose context side runs on
+/// [`leading_columns`]; `rows` notes the row count of each context append.
+pub(crate) fn context_recorder_draft(window: usize, rows: &ProductRows) -> BlockDraft {
+    let mut cfg = tiny_config(BlockDraftFormat::DFlash2);
+    cfg.sliding_window = Some(window);
+    let mut draft = tiny_draft_on(cfg, None, &Device::Cpu);
+    let BlockDraft::DFlash2(d) = &mut draft else {
+        panic!("expected the DFlash2 fixture")
+    };
+    let (hidden, taps) = (d.body.cfg.hidden_size, d.body.cfg.tap_width());
+    let side = d.body.cfg.num_key_value_heads * d.body.cfg.head_dim;
+    d.body.fc = leading_columns((hidden, taps), rows);
+    for layer in &mut d.layers {
+        layer.body.k_proj = leading_columns((side, hidden), &ProductRows::default());
+        layer.body.v_proj = leading_columns((side, hidden), &ProductRows::default());
+    }
+    draft
+}

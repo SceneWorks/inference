@@ -448,13 +448,35 @@ impl<'d> BlockDraftProposer<'d> {
         Ok(())
     }
 
+    /// [`Self::begin_glimmer_prefill`] from an empty `context`: a draft outside
+    /// the official package gets no ring on the CPU.
+    #[cfg(test)]
+    pub(crate) fn begin_with_context_for_test(&mut self, context: BlockDraftContext) {
+        self.context = Some(context);
+        self.context_complete = true;
+    }
+
     pub(crate) fn tap_layers(&self) -> &[usize] {
         &self.draft.config().target_layer_ids
     }
 
-    pub(crate) fn append_glimmer_tile(&mut self, first: usize, rows: &Tensor) -> Result<()> {
-        if self.context_mut()?.next_position() != first as i32 {
+    /// Append one prefill tile. `read_at` is the first position from the
+    /// tile's end on where the context is captured or drafted from.
+    pub(crate) fn append_glimmer_tile(
+        &mut self,
+        first: usize,
+        rows: &Tensor,
+        read_at: usize,
+    ) -> Result<()> {
+        let keep = self.draft.config().context_rows();
+        let context = self.context_mut()?;
+        if context.next_position() != first as i32 {
             return Err(Error::Msg("Glimmer DFlash2 prefill gap or overlap".into()));
+        }
+        // The tile keeps its row count or is left out whole: cuBLAS rounds
+        // the retained rows by the number of rows projected with them.
+        if context.skip_unread(rows.dim(1)?, keep, read_at) {
+            return Ok(());
         }
         self.append_from(rows, first as i32)
     }

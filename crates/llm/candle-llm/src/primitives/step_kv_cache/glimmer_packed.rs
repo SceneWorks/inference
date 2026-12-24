@@ -458,13 +458,13 @@ impl GlimmerPackedKv<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::decode::PrefixSnapshot;
     use crate::primitives::{DecodeCache, KvCache, LayerKvShape};
     use candle_core::Device;
 
-    fn fixture() -> (Config, KvLayout) {
+    pub(crate) fn fixture() -> (Config, KvLayout) {
         let mut json: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../../contracts/core-llm/src/glimmer/config.json"
         ))
@@ -812,6 +812,217 @@ mod tests {
         assert_eq!(cache.append_glimmer_global(3, &t, &t)?.positions(), 3);
         layout.layers[3].as_mut().unwrap().retention = Some((2048, 256));
         assert!(StepKvCache::glimmer_int4_growing(cfg, &layout).is_err());
+        Ok(())
+    }
+
+    /// The attention as it was before a tile was shared: every part of at most
+    /// `chunk` rows decodes its own tiles.
+    fn attend_decoding_per_part(
+        q: &Tensor,
+        keys: usize,
+        scale: f64,
+        mask: Option<&Tensor>,
+        chunk: usize,
+        decode: &dyn Fn(Range<usize>) -> Result<(Tensor, Tensor)>,
+    ) -> Result<Tensor> {
+        use candle_layers::attention::MASK_NEG;
+        let (b, h, rows, d) = q.dims4()?;
+        let groups = h / KV_HEADS;
+        let mut output = Vec::new();
+        for start in (0..rows).step_by(chunk) {
+            let n = chunk.min(rows - start);
+            let query =
+                q.narrow(2, start, n)?
+                    .contiguous()?
+                    .reshape((b, KV_HEADS, groups * n, d))?;
+            let first = keys - rows + start;
+            let end = if mask.is_some() { keys } else { first + n };
+            let mut running: Option<(Tensor, Tensor, Tensor)> = None;
+            for left in (0..end).step_by(KV_TILE) {
+                let count = KV_TILE.min(end - left);
+                let (k, v) = decode(left..left + count)?;
+                let kt = k.contiguous()?.to_dtype(DType::F32)?.transpose(2, 3)?;
+                let mut scores = (query.matmul(&kt)? * scale)?;
+                let tile = match mask {
+                    Some(m) => Some(m.narrow(3, left, count)?.narrow(2, start, n)?),
+                    None if left + count > first + 1 => {
+                        let data = (0..n * count)
+                            .map(|i| {
+                                if left + i % count > first + i / count {
+                                    MASK_NEG
+                                } else {
+                                    0.
+                                }
+                            })
+                            .collect::<Vec<_>>();
+                        Some(Tensor::from_vec(data, (1, 1, n, count), q.device())?)
+                    }
+                    None => None,
+                };
+                if let Some(tile) = tile {
+                    scores = scores
+                        .reshape((b, KV_HEADS, groups, n, count))?
+                        .broadcast_add(&tile.unsqueeze(2)?)?
+                        .reshape((b, KV_HEADS, groups * n, count))?;
+                }
+                let mut peak = scores.max_keepdim(3)?.maximum(MASK_NEG)?;
+                if let Some((previous, _, _)) = &running {
+                    peak = peak.maximum(previous)?;
+                }
+                let weights = scores.broadcast_sub(&peak)?.exp()?;
+                let mut mass = weights.sum_keepdim(3)?;
+                let mut sum = weights.matmul(&v.contiguous()?.to_dtype(DType::F32)?)?;
+                if let Some((previous, denom, values)) = running {
+                    let adjust = (&previous - &peak)?.exp()?;
+                    mass = (mass + (denom * &adjust)?)?;
+                    sum = (sum + values.broadcast_mul(&adjust)?)?;
+                }
+                running = Some((peak, mass, sum));
+            }
+            let (_, mass, sum) = running.unwrap();
+            output.push(sum.broadcast_div(&mass)?.reshape((b, h, n, d))?);
+        }
+        Ok(Tensor::cat(&output, 2)?)
+    }
+
+    #[test]
+    fn a_block_decodes_each_tile_once_and_keeps_the_bits_of_every_part() -> Result<()> {
+        use crate::primitives::sampler::{SplitMix64, TokenRng};
+        use candle_layers::attention::{AttentionOp, AttnMask, MASK_NEG};
+        use candle_quant_kernels::{e4m3_to_f32, E2M1_LUT};
+        let mut rng = SplitMix64::new(7689);
+        let mut random = |shape: (usize, usize, usize, usize), size: f32| {
+            let n = shape.0 * shape.1 * shape.2 * shape.3;
+            let data = (0..n)
+                .map(|_| (rng.next_f32() - 0.5) * size)
+                .collect::<Vec<_>>();
+            Tensor::from_vec(data, shape, &Device::Cpu)
+        };
+        const KEYS: usize = 530;
+        let (cfg, layout) = fixture();
+        let mut cache = StepKvCache::glimmer_int4_growing(cfg, &layout)?;
+        let k = random((2, 2, KEYS, 128), 2.)?.to_dtype(DType::BF16)?;
+        let v = random((2, 2, KEYS, 128), 8.)?.to_dtype(DType::BF16)?;
+        let int4 = cache.append_glimmer_global(3, &k, &v)?;
+        // The NVFP4 decoder needs CUDA. This is its table on the host, over
+        // the same bytes a tile of the cache holds.
+        let mut bytes = |width, low: f64, span: f64| -> Result<Tensor> {
+            Ok(random((2, 2, KEYS, width), 1.)?
+                .affine(span, low + span / 2.)?
+                .to_dtype(DType::U8)?)
+        };
+        let codes = bytes(HEAD_DIM, 0., 255.)?;
+        let scales = bytes(NVFP4_METADATA, 40., 16.)?;
+        let nvfp4 = |rows: Range<usize>| -> Result<(Tensor, Tensor)> {
+            let part = |t: &Tensor| {
+                t.narrow(2, rows.start, rows.len())?
+                    .flatten_all()?
+                    .to_vec1()
+            };
+            let (codes, scales): (Vec<u8>, Vec<u8>) = (part(&codes)?, part(&scales)?);
+            let data = codes
+                .iter()
+                .enumerate()
+                .flat_map(|(i, code)| {
+                    let scale = e4m3_to_f32(scales[2 * i / NVFP4_BLOCK]);
+                    [code & 15, code >> 4].map(|c| E2M1_LUT[c as usize] * scale)
+                })
+                .collect::<Vec<_>>();
+            let kv = Tensor::from_vec(data, (2, 2, rows.len(), 2 * HEAD_DIM), &Device::Cpu)?
+                .to_dtype(DType::BF16)?;
+            Ok((
+                kv.narrow(3, 0, HEAD_DIM)?,
+                kv.narrow(3, HEAD_DIM, HEAD_DIM)?,
+            ))
+        };
+        let int4 = |rows: Range<usize>| int4.decode_tile(rows);
+        let bits = |t: &Tensor| -> Result<Vec<u32>> {
+            let data = t.flatten_all()?.to_vec1::<f32>()?;
+            assert!(data.iter().all(|x| x.is_finite()));
+            Ok(data.into_iter().map(f32::to_bits).collect())
+        };
+        let scale = 128f64.powf(-0.5);
+        for decode in [
+            &int4 as &dyn Fn(Range<usize>) -> Result<(Tensor, Tensor)>,
+            &nvfp4,
+        ] {
+            let attend = |q: &Tensor, keys, mask: AttnMask<'_>, rows| -> Result<Tensor> {
+                let mut tiles = Vec::new();
+                let out = AttentionOp::attend_llm_gqa_tiled(
+                    q,
+                    KV_HEADS,
+                    keys,
+                    scale as f32,
+                    mask,
+                    (rows, KV_TILE),
+                    |tile| {
+                        tiles.push(tile.clone());
+                        decode(tile).map_err(|e| candle_core::Error::msg(e).into())
+                    },
+                )?;
+                let once = (0..keys)
+                    .step_by(KV_TILE)
+                    .map(|left| left..keys.min(left + KV_TILE))
+                    .collect::<Vec<_>>();
+                assert_eq!(tiles, once, "{} rows over {keys} keys", q.dim(2)?);
+                Ok(out)
+            };
+            // Verified blocks: one-row products, each over its own prefix, on
+            // every side of a tile boundary.
+            for rows in [1, 2, 5, 16] {
+                let q = random((2, 4, rows, 128), 2.)?;
+                for keys in [rows, 255, 256, 257, 258, 511, 512, 513, 520, KEYS] {
+                    let ordinary = (0..rows)
+                        .map(|row| {
+                            let one = q.narrow(2, row, 1)?.contiguous()?;
+                            attend_decoding_per_part(
+                                &one,
+                                keys - rows + row + 1,
+                                scale,
+                                None,
+                                1,
+                                decode,
+                            )
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    assert_eq!(
+                        bits(&attend(&q, keys, AttnMask::Causal, 1)?)?,
+                        bits(&Tensor::cat(&ordinary, 2)?)?,
+                        "{rows} verified rows over {keys} keys"
+                    );
+                }
+            }
+            // Prefill blocks, causal and with leading pads in one lane.
+            for (rows, keys, chunk) in [(256, 256, 256), (256, 513, 256), (40, KEYS, 7)] {
+                let q = random((2, 4, rows, 128), 2.)?;
+                let pads = [0, keys - rows];
+                let data = (0..2 * rows * keys)
+                    .map(|i| {
+                        let (lane, row, key) = (i / (rows * keys), i / keys % rows, i % keys);
+                        let position = keys - rows + row;
+                        if key > position || key < pads[lane] {
+                            MASK_NEG
+                        } else {
+                            0.
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let padded = Tensor::from_vec(data, (2, 1, rows, keys), &Device::Cpu)?;
+                for (live, mask) in [
+                    (AttnMask::Causal, None),
+                    (AttnMask::Additive(&padded), Some(&padded)),
+                ] {
+                    assert_eq!(
+                        bits(&attend(&q, keys, live, chunk)?)?,
+                        bits(&attend_decoding_per_part(
+                            &q, keys, scale, mask, chunk, decode
+                        )?)?,
+                        "{rows} prefill rows over {keys} keys, padded: {}",
+                        mask.is_some()
+                    );
+                }
+            }
+        }
         Ok(())
     }
 }

@@ -41,6 +41,261 @@ fn glimmer_streamed_window_is_admitted_once_per_wave() {
     }
 }
 
+/// Every state read from the draft context is the one a full prefill leaves.
+/// Its rows are synthetic ring writes here: no draft layer runs.
+#[test]
+fn glimmer_prefill_skips_only_the_draft_rows_nothing_reads() {
+    use crate::models::{block_draft::tests::tiny_config, BlockDraftContext};
+    let cpu = &candle_core::Device::Cpu;
+    let mut cfg = tiny_config(core_llm::BlockDraftFormat::DFlash2);
+    cfg.sliding_window = Some(g::SLIDING_WINDOW);
+    let keep = cfg.context_rows().unwrap();
+    assert_eq!(keep, 2047);
+    let append = |ctx: &mut BlockDraftContext, n: usize| {
+        let first = ctx.next_position() as usize;
+        let shape = (cfg.num_key_value_heads, cfg.head_dim);
+        let side = |sign: f32| {
+            let rows = (first..first + n)
+                .map(|p| sign * (p + 1) as f32)
+                .collect::<Vec<_>>();
+            let rows = Tensor::from_vec(rows, (1, 1, n, 1), cpu).unwrap();
+            vec![rows.broadcast_as((1, shape.0, n, shape.1)).unwrap(); cfg.num_hidden_layers]
+        };
+        ctx.seed_ring_rows_for_test(&side(1.), &side(-1.)).unwrap();
+    };
+    let state = |ctx: &BlockDraftContext| {
+        let rows = ctx
+            .tensors()
+            .map(|t| t.flatten_all().unwrap().to_vec1::<f32>().unwrap())
+            .collect::<Vec<_>>();
+        (ctx.next_position(), ctx.ring_cursor_for_test(), rows)
+    };
+    // (captures, first media token, prompt, restored prefix, computed rows)
+    for (captures, first, prompt, restored, computed) in [
+        // Tiles end at multiples of 256; the first that reaches past
+        // 17161 - 2047 starts at 59 * 256.
+        (&[][..], 17161, 17161, 0, 17161 - 59 * 256),
+        (&[], 2303, 2303, 0, 2303 - 256),
+        (&[], 2302, 2302, 0, 2302),
+        (&[], 2047, 2047, 0, 2047),
+        // Each capture reads its own window, and later tiles start from it.
+        (
+            &[6000],
+            9000,
+            9000,
+            0,
+            6000 - 15 * 256 + 9000 - 6000 - 3 * 256,
+        ),
+        // A boundary past the first media token is not captured.
+        (&[6000], 5000, 9000, 0, 9000 - 27 * 256),
+        (&[], 9000, 9000, 6500, 9000 - 6500 - 256),
+    ] {
+        let planned = captures
+            .iter()
+            .map(|&position| PlannedBoundary {
+                position,
+                kind: core_llm::PrefixKind::NearTail,
+                protected: false,
+            })
+            .collect::<Vec<_>>();
+        let [mut full, mut live] =
+            [0; 2].map(|_| BlockDraftContext::new_ring(&cfg, cpu, DType::F32, 0).unwrap());
+        for ctx in [&mut full, &mut live] {
+            for start in (0..restored).step_by(GLIMMER_BLOCK) {
+                append(ctx, GLIMMER_BLOCK.min(restored - start));
+            }
+        }
+        let (mut cursor, mut seen) = (restored, 0);
+        while cursor < prompt {
+            let end = captures
+                .iter()
+                .copied()
+                .filter(|&p| p > cursor && p <= first)
+                .chain([prompt, cursor + GLIMMER_BLOCK])
+                .min()
+                .unwrap();
+            append(&mut full, end - cursor);
+            let read_at = draft_read_at(&planned, first, end, prompt);
+            if !live.skip_unread(end - cursor, Some(keep), read_at) {
+                append(&mut live, end - cursor);
+                seen += end - cursor;
+            }
+            cursor = end;
+            assert_eq!(live.next_position(), full.next_position());
+            if cursor == prompt || (cursor <= first && captures.contains(&cursor)) {
+                assert_eq!(state(&live), state(&full), "prompt {prompt} at {cursor}");
+            }
+        }
+        assert_eq!(seen, computed, "prompt {prompt}, captures {captures:?}");
+        // Committed blocks continue from the same ring cursor.
+        for ctx in [&mut full, &mut live] {
+            append(ctx, 5);
+        }
+        assert_eq!(state(&live), state(&full), "prompt {prompt} after a commit");
+        // Without a window every row stays readable.
+        assert!(!live.skip_unread(1, None, usize::MAX));
+    }
+}
+
+/// [`prefill`] itself, over a target, media tower and draft context side whose
+/// operands hold no weights: skipping leaves every state read from the draft
+/// context as it is when each tile is appended.
+#[test]
+fn glimmer_prefill_leaves_the_draft_context_of_a_prefill_without_skips() {
+    use crate::models::{block_draft::tests as fixture, llama, BlockDraftContext};
+    let cpu = &candle_core::Device::Cpu;
+    let vocab = fixture::TINY_VOCAB;
+    let model = llama::tests::recorder_target(vocab, 3).unwrap();
+    let tower = crate::models::glimmer_vision::tests::position_tower();
+    let rows = fixture::ProductRows::default();
+    // The context keeps 299 rows: more than a tile, fewer than two.
+    let draft = fixture::context_recorder_draft(300, &rows);
+    let proposer = || {
+        let context = BlockDraftContext::new_ring(draft.config(), cpu, DType::F32, 0).unwrap();
+        let mut proposer = BlockDraftProposer::for_causal(&draft, &model);
+        proposer.begin_with_context_for_test(context);
+        proposer
+    };
+    let state = |ctx: &BlockDraftContext| {
+        let tensors = ctx
+            .tensors()
+            .map(|t| t.flatten_all().unwrap().to_vec1::<f32>().unwrap())
+            .collect::<Vec<_>>();
+        (ctx.next_position(), ctx.ring_cursor_for_test(), tensors)
+    };
+    let grid = g::Grid::new(24 * 14, 24 * 14, false).unwrap();
+    let image = core_llm::ImageRef::new(1, 1, vec![9, 80, 200]).unwrap();
+    // 144 image tokens at 700, then 576 at 900.
+    let large = g::Grid::new(48 * 14, 48 * 14, false).unwrap();
+    assert_eq!((grid.tokens(), large.tokens()), (144, 576));
+    let media = [(grid, 700..844), (large, 900..1476)].map(|(grid, tokens)| g::Media {
+        grid,
+        frames: [&image, &image],
+        tokens,
+    });
+    // (media, captures, prompt, end of each tile, appended tiles)
+    for (media, captures, prompt, ends, appended) in [
+        (
+            &[][..],
+            &[][..],
+            1000,
+            &[256, 512, 768, 1000][..],
+            &[2, 3][..],
+        ),
+        // The tile after a capture is judged by the next read, not by that capture.
+        (
+            &[],
+            &[600],
+            1200,
+            &[256, 512, 600, 856, 1112, 1200],
+            &[1, 2, 4, 5],
+        ),
+        // The prompt ends in media tiles. No boundary past the first is captured.
+        (
+            &media[..],
+            &[700, 1000],
+            1476,
+            &[256, 512, 700, 844, 900, 1156, 1412, 1476],
+            &[1, 2, 6, 7],
+        ),
+        (
+            &media[..],
+            &[600],
+            1600,
+            &[256, 512, 600, 700, 844, 900, 1156, 1412, 1476, 1600],
+            &[1, 2, 7, 8, 9],
+        ),
+    ] {
+        let ids = (0..prompt)
+            .map(|i| (i * i + i / 7) as i32 % vocab as i32)
+            .collect::<Vec<_>>();
+        let planned = captures
+            .iter()
+            .map(|&position| PlannedBoundary {
+                position,
+                kind: core_llm::PrefixKind::NearTail,
+                protected: false,
+            })
+            .collect::<Vec<_>>();
+        let (mut live, mut full) = (proposer(), proposer());
+        let mut features = Vec::new();
+        rows.lock().unwrap().clear();
+        let (_, _, boundaries, _) = prefill(
+            &model,
+            &mut model.new_step_cache(),
+            0,
+            &ids,
+            media,
+            Some(&tower),
+            &planned,
+            false,
+            Some(&mut features),
+            Some(&mut live),
+        )
+        .unwrap();
+        let starts = [&[0], &ends[..ends.len() - 1]].concat();
+        let tiles = appended.iter().map(|&i| ends[i] - starts[i]);
+        assert_eq!(*rows.lock().unwrap(), tiles.collect::<Vec<_>>(), "{ends:?}");
+
+        // The same tiles, each read at its own end, so none can be skipped.
+        let embeds = model
+            .embed(&crate::primitives::input_ids(&ids, cpu).unwrap())
+            .unwrap();
+        let mut parts = Vec::new();
+        let mut cursor = 0;
+        for (m, features) in media.iter().zip(&features) {
+            parts.push(embeds.narrow(1, cursor, m.tokens.start - cursor).unwrap());
+            parts.push(features.unsqueeze(0).unwrap());
+            cursor = m.tokens.end;
+        }
+        parts.push(embeds.narrow(1, cursor, prompt - cursor).unwrap());
+        let embeds = Tensor::cat(&parts, 1).unwrap();
+        let mut cache = model.new_step_cache();
+        let mut captured = Vec::new();
+        for (&start, &end) in starts.iter().zip(ends) {
+            let tile = embeds.narrow(1, start, end - start).unwrap();
+            let (_, taps) = model
+                .prefill_tapped_tile(&tile, &mut cache, full.tap_layers(), false)
+                .unwrap();
+            full.append_glimmer_tile(start, &taps, end).unwrap();
+            let first = media.first().map_or(prompt, |m| m.tokens.start);
+            if end <= first && captures.contains(&end) {
+                full.capture_glimmer_boundary().unwrap();
+                captured.push(end);
+            }
+        }
+        assert_eq!(boundaries.len(), captured.len());
+        let snapshots = [&mut live, &mut full].map(|p| {
+            p.take_captured_all()
+                .iter()
+                .map(|snap| {
+                    assert_eq!(snap.rows(), 299);
+                    state(&draft.restore_context(snap).unwrap())
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(snapshots[0].len(), captured.len());
+        assert!(snapshots[0] == snapshots[1], "captures of {ends:?}");
+        let same = |live: &BlockDraftProposer<'_>, full: &BlockDraftProposer<'_>| {
+            state(live.context().unwrap()) == state(full.context().unwrap())
+        };
+        assert!(same(&live, &full), "prompt end of {ends:?}");
+        // A verified block's rows continue both contexts from the same slot.
+        let width = draft.config().tap_width();
+        let kept = (0..5 * width).map(|i| (i as f32 * 0.3).cos());
+        let kept = Tensor::from_iter(kept, cpu)
+            .unwrap()
+            .reshape((1, 5, width))
+            .unwrap();
+        for proposer in [&mut live, &mut full] {
+            proposer
+                .commit(0, &[], Some(&kept), prompt as i32 + 1)
+                .unwrap();
+        }
+        assert!(same(&live, &full), "commit after {ends:?}");
+    }
+}
+
 #[test]
 fn glimmer_keeps_drafts_within_context_and_local_block() {
     let lookup = |drafts| DecodeRoute::Engine {

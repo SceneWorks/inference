@@ -3748,13 +3748,15 @@ impl AttentionOp {
     /// Causal folded GQA over independently decoded key tiles. Both the
     /// running softmax normalizer and the value accumulator stay FP32 until
     /// the final division. Explicit masks already include padded causality.
+    /// At most `rows` query rows share one product, and each tile of `width`
+    /// keys is decoded once for all of them.
     pub fn attend_llm_gqa_tiled(
         queries: &Tensor,
         kv_heads: usize,
         keys: usize,
         scale: f32,
         mask: AttnMask<'_>,
-        width: usize,
+        (rows, width): (usize, usize),
         mut decode: impl FnMut(std::ops::Range<usize>) -> Result<(Tensor, Tensor)>,
     ) -> Result<Tensor> {
         let (b, h, q, d) = queries.dims4()?;
@@ -3778,6 +3780,7 @@ impl AttentionOp {
             || h % kv_heads != 0
             || q == 0
             || keys < q
+            || rows == 0
             || width == 0
         {
             return Err(CandleError::Msg("invalid tiled causal GQA geometry".into()));
@@ -3793,8 +3796,8 @@ impl AttentionOp {
             }
         };
         let groups = h / kv_heads;
-        let chunk = gqa_tile_rows(b, h, width);
-        let mut output = Vec::with_capacity(q.div_ceil(chunk));
+        let chunk = rows.min(gqa_tile_rows(b, h, width));
+        let mut parts = Vec::with_capacity(q.div_ceil(chunk));
         for start in (0..q).step_by(chunk) {
             let n = chunk.min(q - start);
             let query = queries
@@ -3802,17 +3805,39 @@ impl AttentionOp {
                 .contiguous()?
                 .to_dtype(DType::F32)?
                 .reshape((b, kv_heads, groups * n, d))?;
-            let first = keys - q + start;
-            let mut running: Option<(Tensor, Tensor, Tensor)> = None;
             // Additive masks can select non-contiguous padded positions.
-            let end = if additive.is_some() { keys } else { first + n };
-            for left in (0..end).step_by(width) {
-                let count = width.min(end - left);
-                let (k, v) = decode(left..left + count)?;
-                if k.dims() != [b, kv_heads, count, d] || k.dims() != v.dims() {
-                    return Err(CandleError::Msg("invalid decoded GQA tile".into()));
+            let end = if additive.is_some() {
+                keys
+            } else {
+                keys - q + start + n
+            };
+            parts.push((start, n, end, query, None::<(Tensor, Tensor, Tensor)>));
+        }
+        // The last part reads every key.
+        for left in (0..keys).step_by(width) {
+            let tile_keys = width.min(keys - left);
+            let (tile_k, tile_v) = decode(left..left + tile_keys)?;
+            if tile_k.dims() != [b, kv_heads, tile_keys, d] || tile_k.dims() != tile_v.dims() {
+                return Err(CandleError::Msg("invalid decoded GQA tile".into()));
+            }
+            // FP32 K and V over the first `count` keys. Only the parts that
+            // end inside this tile read fewer keys than it holds.
+            let mut operands: Option<(usize, Tensor, Tensor)> = None;
+            for (start, n, end, query, running) in &mut parts {
+                let (start, n) = (*start, *n);
+                if *end <= left {
+                    continue;
                 }
-                let kt = k.contiguous()?.to_dtype(DType::F32)?.transpose(2, 3)?;
+                let count = tile_keys.min(*end - left);
+                let first = keys - q + start;
+                let (_, kt, value) = match operands.take().filter(|held| held.0 == count) {
+                    Some(held) => held,
+                    None => {
+                        let f32 =
+                            |t: &Tensor| t.narrow(2, 0, count)?.contiguous()?.to_dtype(DType::F32);
+                        (count, f32(&tile_k)?.transpose(2, 3)?, f32(&tile_v)?)
+                    }
+                };
                 let mut scores = (query.matmul(&kt)? * scale as f64)?;
                 // Narrow *before* casting or broadcasting a caller's mask.
                 let tile = if let Some(mask) = additive {
@@ -3840,12 +3865,11 @@ impl AttentionOp {
                 // A tile can be entirely masked (e.g. leading left pads).
                 // Avoid -inf - -inf; its mass is zero once a valid key arrives.
                 let mut peak = scores.max_keepdim(3)?.maximum(MASK_NEG)?;
-                if let Some((ref previous, _, _)) = running {
+                if let Some((previous, _, _)) = &running {
                     peak = peak.maximum(previous)?;
                 }
                 let weights = scores.broadcast_sub(&peak)?.exp()?;
                 let mut mass = weights.sum_keepdim(3)?;
-                let value = v.contiguous()?.to_dtype(DType::F32)?;
                 let mut sum = if normalize {
                     weights.broadcast_div(&mass)?.matmul(&value)?
                 } else {
@@ -3858,9 +3882,9 @@ impl AttentionOp {
                     let stock = sum.broadcast_div(&mass)?;
                     let candidate = weights.broadcast_div(&mass)?.matmul(&value)?;
                     (control.witness)(glimmer_q4_proof::Tile {
-                        query: &query,
-                        key: &k,
-                        value: &v,
+                        query,
+                        key: &tile_k.narrow(2, 0, count)?,
+                        value: &tile_v.narrow(2, 0, count)?,
                         scores: &scores,
                         weights: &weights,
                         mass: &mass,
@@ -3868,14 +3892,17 @@ impl AttentionOp {
                         candidate: &candidate,
                     });
                 }
-                drop(value);
-                if let Some((previous, denom, values)) = running {
+                if let Some((previous, denom, values)) = running.take() {
                     let adjust = (&previous - &peak)?.exp()?;
                     mass = (mass + (denom * &adjust)?)?;
                     sum = (sum + values.broadcast_mul(&adjust)?)?;
                 }
-                running = Some((peak, mass, sum));
+                *running = Some((peak, mass, sum));
+                operands = Some((count, kt, value));
             }
+        }
+        let mut output = Vec::with_capacity(parts.len());
+        for (_, n, _, _, running) in parts {
             let (_, denom, values) =
                 running.ok_or_else(|| CandleError::Msg("empty tiled GQA".into()))?;
             let normalized = if normalize {
