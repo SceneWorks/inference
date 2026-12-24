@@ -138,17 +138,17 @@ def operations(case):
     result=[]
     def add(name,operation,output,inputs=(),module=None,**extra):
         result.append(dict(name=name,operation=operation,output=output,inputs=list(inputs),module=module,**extra))
-    S=lambda key:stock(case,key)
-    O=lambda key:operand(case,key)
+    def S(key):return stock(case,key)
+    def O(key):return operand(case,key)
     add('raw_embeddings','embedding',S('raw_embeddings'))
     add('context_fc','taps',O('context_fc'),module='fc')
     add('context_norm','norm',O('context_norm'),[O('context_fc')],'hidden_norm')
     for layer in LAYERS:
         p,m=f'layer{layer}_',f'layers.{layer}.'
         a=m+'self_attn.'
-        C=lambda key:O(p+'context_'+key)
-        A=lambda key:O(p+'attn_'+key)
-        M=lambda key:O(p+'mlp_'+key)
+        def C(key):return O(p+'context_'+key)
+        def A(key):return O(p+'attn_'+key)
+        def M(key):return O(p+'mlp_'+key)
         add(p+'context_k_proj','linear',C('k_proj'),[O('context_norm')],a+'k_proj')
         add(p+'context_k_norm','head_norm',C('k_norm'),[C('k_proj')],a+'k_norm')
         add(p+'context_k_rope','rope',C('k_rope'),[C('k_norm')],positions='context')
@@ -442,7 +442,7 @@ def table(report):
     result=[]
     for name,case in CASES.items():
         for key in body.component_order(case):
-            of=lambda arm:worst(report['arms'][arm][name]['planes'][key])
+            def of(arm):return worst(report['arms'][arm][name]['planes'][key])
             orders=[of(arm) for arm in ORDER_ARMS]
             result.append(dict(case=name,key=key,limit=body.fmt.limits_for(key),native=of('native'),native_workspace=of('native_workspace'),
                                fp32_shadow=of('fp32_shadow'),fp32_projection=of('fp32_projection'),
@@ -615,9 +615,9 @@ def retain(work,out,child_path,folder,diagnostics,error):
     if step is None:
         step='native_process' if (work/'body.stdout.log').exists() else 'setup_or_build'
     problems=[]
-    def attempt(label,action):
+    def attempt(label,action,*args):
         try:
-            action()
+            action(*args)
         except Exception as problem:
             problems.append(f'{label}: {type(problem).__name__}: {problem}'[:300])
     def copy(source,name,cap):
@@ -625,22 +625,22 @@ def retain(work,out,child_path,folder,diagnostics,error):
             if native.linked(source) or source.stat().st_size>cap:
                 raise ValueError('unsafe or oversized partial evidence')
             shutil.copyfile(source,folder/name)
-    folder.mkdir(parents=True,exist_ok=True)
-    attempt('report',lambda:copy(work/'teacher.json','report.json',REPORT_BYTES))
-    attempt('native',lambda:copy(child_path/'native.json','native.json',CHILD_BYTES))
-    attempt('plan',lambda:copy(out/'plan.json','plan.json',8*MIB))
-    for name in ('teacher.stdout.log','teacher.stderr.log','teacher.events.jsonl','teacher.failure.json'):
-        attempt(name,lambda name=name:copy(work/name,name,16*MIB))
     def rows():
         names=[p.name for p in child_path.iterdir() if p.name!='native.json' and p.is_file() and not native.linked(p)]
         if sum((child_path/name).stat().st_size for name in names)>RAW_BYTES:
             raise ValueError('partial native rows exceed their cap')
         write(folder/'raw.json',retain_raw(child_path,folder/'raw',names))
+    folder.mkdir(parents=True,exist_ok=True)
+    attempt('report',copy,work/'teacher.json','report.json',REPORT_BYTES)
+    attempt('native',copy,child_path/'native.json','native.json',CHILD_BYTES)
+    attempt('plan',copy,out/'plan.json','plan.json',8*MIB)
+    for name in ('teacher.stdout.log','teacher.stderr.log','teacher.events.jsonl','teacher.failure.json'):
+        attempt(name,copy,work/name,name,16*MIB)
     if child_path.is_dir():
         attempt('raw',rows)
-    attempt('status',lambda:write(folder/'sensitivity-status.json',dict(schema=SCHEMA,accepted=False,failed_step=step,
-            failure=type(error).__name__,message=str(error)[:300],retention_problems=problems)))
+    attempt('status',write,folder/'sensitivity-status.json',dict(schema=SCHEMA,accepted=False,failed_step=step,
+            failure=type(error).__name__,message=str(error)[:300],retention_problems=problems))
     # A stage whose device release was not verified may still own the scratch.
     if child_path.is_dir() and not isinstance(error,SupervisionError):
-        attempt('cleanup',lambda:shutil.rmtree(child_path))
+        attempt('cleanup',shutil.rmtree,child_path)
     error.add_note(f'Draft sensitivity diagnostic failed at step {step}; partial evidence retained'+(f' with problems: {problems}' if problems else ''))

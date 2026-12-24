@@ -1,16 +1,17 @@
 """Metadata, metric and refusal tests of the draft sensitivity diagnostic; no model."""
 import copy
 import hashlib
+import importlib.util
 import math
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path, PureWindowsPath
 from unittest import mock
 
-import numpy as np
-
-from scripts.ci import glimmer_draft_sensitivity as s, glimmer_draft_sensitivity_metrics as m
+from scripts.ci import glimmer_draft_sensitivity as s
 from scripts.ci import glimmer_native as g
 from scripts.ci.sensenova_loop_assets import digest
 from scripts.media_campaign_supervisor import SupervisionError
@@ -73,65 +74,14 @@ def report_fixture(doc,child,reference):
                 orders={arm:dict(contractions=3,sha256=hashlib.sha256(arm.encode()).hexdigest()) for arm in s.ORDER_ARMS},same_input=same)
 
 
-class MetricTests(unittest.TestCase):
-    def test_permuted_exact_integer_contractions_are_unchanged_and_repeatable(self):
-        rng=np.random.default_rng(1);x=rng.integers(-9,9,(5,64)).astype('<f4');w=rng.integers(-9,9,(7,64)).astype('<f4')
-        for seed in s.SEEDS:
-            order=m.order(seed,'layers.0.mlp.gate_proj',64)
-            self.assertEqual(sorted(order.tolist()),list(range(64)));self.assertNotEqual(order.tolist(),list(range(64)))
-            np.testing.assert_array_equal(order,m.order(seed,'layers.0.mlp.gate_proj',64))
-            np.testing.assert_array_equal(x[:,order]@w[:,order].T,x@w.T)
-            np.testing.assert_array_equal(np.square(x[:,order]).sum(1),np.square(x).sum(1))
-        distinct={m.order(seed,name,64).tobytes() for seed in s.SEEDS for name in ('a','b')}
-        self.assertEqual(len(distinct),16)
-        # Frozen so that a numpy release cannot silently change the reported orders.
-        self.assertEqual(m.order(1,'frozen',8).tolist(),[3,4,6,2,5,1,7,0])
-        for bad in ((1.,'a',8),(1,'a',0),(1,None,8)):
-            with self.assertRaises(ValueError):m.order(*bad)
-
-    def test_distances_equal_the_fixed_comparator(self):
-        fmt=s.body.fmt;self.assertEqual(m.DENOMINATOR_FLOOR,fmt.DENOMINATOR_FLOOR)
-        rng=np.random.default_rng(2);a=rng.normal(size=(4,256)).astype('<f4');b=(a*(1+1e-3*rng.normal(size=a.shape))).astype('<f4')
-        a[3]=0;b[3]=0;b[2]=a[2]
-        with tempfile.TemporaryDirectory() as d:
-            left,right=Path(d)/'a',Path(d)/'b';left.write_bytes(a.tobytes());right.write_bytes(b.tobytes())
-            expected=s.body.row_measurements(left,right,[4,256],'selector_hidden')
-        for row,value in zip(m.distances(a,b),expected,strict=True):
-            for x,key in zip(row,m.METRICS,strict=True):
-                self.assertAlmostEqual(x,value[key],delta=1e-12)
-
-    def test_signed_summary_separates_rounding_bias_swapped_rows_and_a_bad_channel(self):
-        rng=np.random.default_rng(3);a=rng.normal(size=(16,512));noise=rng.normal(size=a.shape)*.002
-        plain=m.signed(a,a+noise)
-        self.assertLess(abs(plain['mean_error_t']),4);self.assertLess(abs(plain['sign_balance']),.05);self.assertEqual(plain['displaced_rows'],0)
-        biased=m.signed(a,a+noise+.001)
-        self.assertGreater(biased['mean_error_t'],20);self.assertGreater(biased['sign_balance'],.2)
-        scaled=m.signed(a,(a+noise)*1.01)
-        self.assertAlmostEqual(scaled['magnitude_ratio'],1.01,places=3);self.assertGreater(scaled['magnitude_balance'],.5)
-        swapped=a+noise;swapped[[2,9]]=swapped[[9,2]];value=m.signed(a,swapped)
-        self.assertEqual(value['first_displaced_rows'],[[2,9],[9,2]])
-        one=a+noise;one[:,77]+=.1;self.assertEqual(m.signed(a,one)['worst_channel']['index'],77)
-        same=m.signed(a,a);self.assertEqual((same['changed'],same['rms_error_steps'],same['worst']['cosine_distance']),(0,0.,0.))
-        self.assertEqual(len(m.signed(np.ones((40,3)),np.ones((40,3)))['row_band_relative_rmse']),16)
-
-    def test_wrong_attention_mask_is_nearer_to_that_mask(self):
-        rng=np.random.default_rng(4);scores,values=rng.normal(size=(6,20)),rng.normal(size=(20,8))
-        def attend(mask):
-            p=np.exp(np.where(mask,scores,-np.inf));return p/p.sum(1,keepdims=True)@values
-        full=np.ones((6,20),bool);short=full.copy();short[3:,0]=False
-        noise=rng.normal(size=(6,8))*1e-4;choices=dict(teacher=attend(short),window_unmasked=attend(full))
-        self.assertEqual(m.nearest(attend(short)+noise,choices)['nearest'],'teacher')
-        self.assertEqual(m.nearest(attend(full)+noise,choices)['nearest'],'window_unmasked')
-        rows=m.signed(attend(short),attend(full))['row_relative_rmse']
-        self.assertEqual(max(rows[:3]),0);self.assertGreater(min(rows[3:]),0)
-        # Equal equations tie to the frozen one.
-        self.assertEqual(m.nearest(values,dict(teacher=values,other=values))['nearest'],'teacher')
-
-    def test_nonfinite_and_mismatched_planes_are_refused(self):
-        a=np.ones((2,4))
-        for bad in (np.full((2,4),np.nan),np.full((2,4),np.inf),np.ones((2,3)),np.ones(4)):
-            for function in (m.distances,m.signed,m.steps):
-                with self.subTest(function=function.__name__),self.assertRaises(ValueError):function(a,bad)
+class NumericTests(unittest.TestCase):
+    def test_metrics_and_teacher_equations_in_their_own_process(self):
+        # Other Glimmer tests assert that hosted planning never imports numpy or torch.
+        if importlib.util.find_spec('numpy') is None:
+            self.skipTest('numpy is not installed')
+        done=subprocess.run([sys.executable,'-m','unittest','scripts.tests.glimmer_draft_sensitivity_numeric'],cwd=g.ROOT,
+                            capture_output=True,text=True,timeout=600)
+        self.assertEqual(done.returncode,0,done.stderr[-4000:]);self.assertRegex(done.stderr,r'Ran [1-9]\d* tests')
 
 
 class ScopeTests(unittest.TestCase):
