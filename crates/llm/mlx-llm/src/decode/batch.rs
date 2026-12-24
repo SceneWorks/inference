@@ -20,10 +20,10 @@
 //! masked pad keys never contribute — the per-row logits equal the batch-1 logits, hence identical
 //! sampling.
 //!
-//! That holds up to the rounding of MLX's batched kernels. MLX Q8 Glimmer promises exact bits, so
-//! [`generate_batch`] runs it through [`continuous`](crate::decode::continuous): each prompt
-//! prefills alone in one piece, no row is padded, and every decode row takes the kernels of a
-//! one-row step. The bits are those of a lone [`generate`](crate::decode::generate). The
+//! That holds up to the rounding of MLX's batched kernels. The BF16 and MLX Q8 builds of Glimmer
+//! promise exact bits, so [`generate_batch`] runs them through
+//! [`continuous`](crate::decode::continuous): each prompt prefills alone in one piece, no row is
+//! padded, and every decode row has the bits of a one-row step. The bits are those of a lone [`generate`](crate::decode::generate). The
 //! provider cuts every prefill at fixed positions instead, for a lone request as for a group.
 //!
 //! ## Scope

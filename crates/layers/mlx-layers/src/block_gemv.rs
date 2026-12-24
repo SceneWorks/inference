@@ -7,8 +7,8 @@
 //! on how many rows share the launch or on what they hold (see the row contract in
 //! `block_gemv.metal`).
 //!
-//! No model uses these products yet: the probe in `block_gemv/tests/probe.rs` measures them against
-//! the current routes first.
+//! The BF16 build of Muse Glimmer decodes with [`projection`]. No model uses the packed product yet;
+//! the probe in `block_gemv/tests/probe.rs` measures it against the current route.
 
 use std::cell::OnceCell;
 use std::thread::LocalKey;
@@ -16,7 +16,11 @@ use std::thread::LocalKey;
 use mlx_rs::ops::{concatenate_axis, indexing::TryIndexOp};
 use mlx_rs::{fast::MetalKernel, Array, Dtype, Stream};
 
-use crate::{glimmer_q8::GROUP_SIZE, Error, KernelLaunch, QuantizedLinear, Result};
+use crate::adapters::LinearBase;
+use crate::{
+    glimmer_q8::{each_row, GROUP_SIZE},
+    Error, KernelLaunch, Projection, QuantizedLinear, Result,
+};
 
 const HEADER: &str = include_str!("block_gemv.metal");
 
@@ -91,6 +95,39 @@ const AFFINE_SOURCE: Source = Source {
 /// both BF16 or both FP32.
 pub fn dense(weight: &Array, x: &Array) -> Result<Array> {
     product(Matrix::Dense(weight), x, TILE, x.dtype())
+}
+
+/// A dense projection, with its LoRA if it has one, whose every row of `x: [batch, rows, k]` has the
+/// bits it has alone. The kernel needs a GPU; on the CPU each row takes MLX's product by itself.
+pub fn projection(p: &Projection, x: &Array) -> Result<Array> {
+    match p {
+        Projection::Dense { weight, bias: None } => dense_rows(weight, x),
+        Projection::Adapted(a) => match &a.base {
+            LinearBase::Dense(l) if l.bias.value.is_none() => {
+                let base = dense_rows(&l.weight.value, x)?;
+                // The factors are stored for `x · A · B`, the kernel reads one row per output.
+                a.apply_adapters_by(x, base, None, |x, a, b| {
+                    dense_rows(&b.t(), &dense_rows(&a.t(), x)?)
+                })
+            }
+            _ => Err(Error::Unsupported(
+                "fixed-order projection: adapter base is not dense".into(),
+            )),
+        },
+        _ => Err(Error::Unsupported(
+            "fixed-order projection: not a dense matrix without a bias".into(),
+        )),
+    }
+}
+
+/// [`dense`] for `x: [batch, rows, k]`, on any device. Every row has the bits it has alone, and up to
+/// eight rows share one read of the weight.
+pub fn dense_rows(weight: &Array, x: &Array) -> Result<Array> {
+    if crate::prism::stream_is_gpu(&Stream::task_local_or_default()) {
+        dense(weight, x)
+    } else {
+        each_row(x, |_, row| Ok(mlx_rs::ops::matmul(row, weight.t())?))
+    }
 }
 
 /// `x @ matrixᵀ` for a stored affine Q8 matrix without an output bias and BF16 rows `x: [.., k]`.

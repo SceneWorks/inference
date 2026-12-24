@@ -735,7 +735,7 @@ mod qualification {
             Ok(format!("sha256:{:x}", hash.finalize()))
         }
         fn logits(&self, h: &Array) -> MlxLlmResult<Array> {
-            self.decoder.project_logits(h)
+            self.decoder.project_training_logits(h)
         }
 
         fn stash(

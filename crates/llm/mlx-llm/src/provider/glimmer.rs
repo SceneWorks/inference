@@ -15,7 +15,7 @@ use core_llm::adapter::glimmer::{validate_adapter_load, verify_base, Adapter, Ba
 use core_llm::adapter::AdapterIdentity;
 use std::{ops::Range, path::PathBuf};
 
-/// Where the MLX Q8 build cuts a prefill: at 128 tokens, then every 512.
+/// Where the BF16 and MLX Q8 builds cut a prefill: at 128 tokens, then every 512.
 ///
 /// A product's rounding can depend on how many rows it computes, so these cuts depend on the
 /// position alone: not on a stored prefix, a draft, the group or the free memory. A snapshot ends
