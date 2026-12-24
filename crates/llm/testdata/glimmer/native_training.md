@@ -60,6 +60,24 @@ identical forward logits. The receiver publishes only `diagnostic.json`
 with `accepted=false`, counts, digests and 145 row ratios for each pass.
 No tensors or prompts leave the host.
 
+The manual `fp32-diagnostic` mode runs the numerical case with BF16
+weights and FP32 activations, like the reference's sealed `fp32` arrays,
+and compares all 145 rows and 30 scalars with them. It takes the same
+reference and policies as `rms-diagnostic`; MLX also accepts
+`mlx-nax-bf16-512-v1`. The controller prices the widened weights and
+boundaries under the existing caps. On MLX it disables TF32, which the
+BF16 path never reaches. `diagnostic.json` always has `accepted=false`.
+
+For each unit it reports the native error, the BF16 reference error and
+their ratio. We fixed this criterion before any native FP32 run. A
+rigorous bound through 52 layers is too large to be useful, so the BF16
+reference error serves as a measurement of how the decoder amplifies
+rounding. An error up to 0.0153 of it (or 32 FP32 ulp) is rounding. An
+error of 0.124 or more is evidence of a defect. Anything between needs
+FP32 runs of the reference in other summation orders before we conclude.
+`scripts/ci/glimmer_training_fp32.py` holds the derivation. The mode
+cannot test where BF16 rounds or the BF16 matrix kernels.
+
 The manual CUDA `forward-diagnostic` mode accepts only `gpu1` and the
 same original training reference. The native process must reproduce
 the exact stock numerical bytes, first scalar failure and all 25 matrix

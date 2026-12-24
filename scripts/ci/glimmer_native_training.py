@@ -18,7 +18,7 @@ from scripts.ci import glimmer_bridge_proof as bridge, glimmer_quant_native as g
 from scripts.ci import glimmer_adapter_reference_formats as peft, glimmer_model_snapshot as snapshots
 from scripts.ci import glimmer_reference as bf16, glimmer_training_artifact as artifact
 from scripts.ci import glimmer_reference_history as history, glimmer_training_rms as rms
-from scripts.ci import glimmer_training_forward as forward
+from scripts.ci import glimmer_training_forward as forward, glimmer_training_fp32 as fp32
 from scripts.ci import glimmer_training_reference as oracle, model_inference_proofs as native
 from scripts.ci import glimmer_native_misses as misses, glimmer_variants_artifact as variants
 from scripts.ci.glimmer_quant_reference import mapping_block
@@ -91,14 +91,14 @@ def exact_request(request, source):
     keys = {'selection', 'source_sha', 'policy', 'backend', 'mode', 'training_reference', 'download_missing'}
     if (not isinstance(request, dict) or request.get('selection') != NAME or request.get('download_missing') is not True
             or request.get('source_sha') != bridge.exact_sha(source)
-            or request.get('mode') not in ('numerical', 'supervised', 'grpo', rms.MODE, forward.MODE)
+            or request.get('mode') not in ('numerical', 'supervised', 'grpo', rms.MODE, forward.MODE, fp32.MODE)
             or set(request) - {variants.FIELD} != (keys | {'devworks_sha', 'runtime_sha'} if request['mode'] == 'grpo' else keys)):
         raise ValueError('expected a single exact native training selection and source')
     variants.requested(request, None if request['mode'] == 'numerical' else request['mode'])
     policy = request['policy']
     if policy not in POLICIES or request['backend'] != ('mlx' if policy.startswith('mlx-') else 'candle-cuda'):
         raise ValueError('wrong native device policy')
-    if policy in BOUNDED_MLX and request['mode'] not in ('numerical', 'supervised', rms.MODE):
+    if policy in BOUNDED_MLX and request['mode'] not in ('numerical', 'supervised', rms.MODE, fp32.MODE):
         raise ValueError('bounded MLX training requires the fixed numerical or supervised case')
     if policy in STAGED_GRPO and request['mode'] != 'grpo':
         raise ValueError('staged GRPO requires live MLX draws')
@@ -117,6 +117,8 @@ def exact_request(request, source):
         raise ValueError('RMS control requires the exact registered device policy and training oracle')
     if request['mode'] == forward.MODE and (policy != 'gpu1' or ref != rms.REFERENCE):
         raise ValueError('forward control requires original GPU1 and training oracle')
+    if request['mode'] == fp32.MODE and (policy not in fp32.POLICIES[request['backend']] or ref != rms.REFERENCE):
+        raise ValueError('FP32 control requires a registered device policy and the original training oracle')
     return POLICIES[policy]
 
 
@@ -246,6 +248,8 @@ def plan_for_source(request, identity, *, replay_consumer=None):
         paths.extend(rms.SOURCES[request['backend']])
     if request['mode'] == forward.MODE:
         paths.extend(forward.SOURCES)
+    if request['mode'] == fp32.MODE:
+        paths.extend(fp32.SOURCES[request['backend']])
     runner = guard.RUNNERS[request['backend']]
     if (BOUNDED_MLX | STAGED_GRPO).get(request['policy'], request['policy']) == 'mlx-nax-cv-validation':
         runner = [*native.NAX_ROUTES['nax-cv-validation']['labels'], 'rw-llm', 'real-weights']
@@ -260,6 +264,8 @@ def plan_for_source(request, identity, *, replay_consumer=None):
         extra['mlx_512_estimate'] = mlx_512_estimate(staged, policy)
         if request['mode'] == rms.MODE:
             extra['mlx_rms_estimate'] = rms.mlx_estimate(extra['mlx_512_estimate'], policy)
+    if request['mode'] == fp32.MODE:
+        extra['fp32_estimate'] = fp32.estimate(request['backend'], staged, policy, extra.get('mlx_512_estimate'))
     if request['policy'] in BOUNDED_MLX or request['policy'] in STAGED_GRPO:
         paths.extend('crates/llm/mlx-llm/src/' + name for name in (
             'models/qwen35/training/glimmer.rs', 'load_memory.rs',
@@ -482,6 +488,8 @@ def child_result(doc, out, context, reference, expected, limits=None):
         return forward.stock(out, context, reference, expected, matrix_failures)
     if mode == rms.MODE:
         return rms.result(out, context, reference, expected, matrix_failures, request['backend'])
+    if mode == fp32.MODE:
+        return fp32.result(out, context, reference, expected, request['backend'])
     coordinate = request['training_reference']
     child = bridge.load_artifact(out / 'receipt.json')
     details = child['details']
@@ -569,7 +577,7 @@ def verify_readers(doc, inputs, snapshot, reference, manifest_sha256, out, resul
     reader = doc['proof']['package'] + '::primitives::Weights::from_file'
     rows = inputs['actual_inputs']
     serving = [row for row in rows if row['reader'] == reader]
-    if request['mode'] in ('numerical', rms.MODE, forward.MODE):
+    if request['mode'] in ('numerical', rms.MODE, forward.MODE, fp32.MODE):
         if serving:
             raise ValueError('unexpected adapter in numerical proof')
     else:
@@ -711,10 +719,12 @@ def execute(doc):
     snapshot = snapshots.stage_bf16(doc, work / 'disk.json')
     context = dict(source=source, manifest=digest(reference/'manifest.json'), job_id=f'train-{run}-{attempt}',
                    available_bytes=policy.get('childGpuCapBytes',policy['childFootprintCapBytes']))
-    diagnostic = request['mode'] in (rms.MODE, forward.MODE)
+    diagnostic = request['mode'] in (rms.MODE, forward.MODE, fp32.MODE)
     if request['mode'] == forward.MODE:
         forward.preflight(child)
         context['forward_diagnostic'] = True
+    elif request['mode'] == fp32.MODE:
+        context['fp32_diagnostic'] = True
     elif diagnostic:
         context['rms_diagnostic'] = True
     phase('build')
@@ -743,6 +753,8 @@ def execute(doc):
     env.update(MODEL_INFERENCE_CASE_FQN=proof['fqn'], GLIMMER_BF16_DIR=str(snapshot),
                GLIMMER_TRAINING_MODE='numerical' if diagnostic else request['mode'], GLIMMER_TRAINING_OUTPUT_DIR=str(child),
                GLIMMER_TRAINING_CONTEXT=json.dumps(context), GLIMMER_TRAINING_REFERENCE_DIR=str(reference))
+    if request['mode'] == fp32.MODE:
+        env.update(fp32.ENVIRONMENT[backend])
     write(work/'policy.json', policy)
     argv = [str(binary),proof['fqn'],'--exact','--ignored','--nocapture','--test-threads=1']
     scope = forward.disposable(root, child) if request['mode'] == forward.MODE else nullcontext(guarded)
@@ -806,7 +818,7 @@ def execute(doc):
                    supervision_sha256=bridge.sha(supervision),inputs_sha256=bridge.sha(inputs),
                    policy_sha256=bridge.sha(policy),result=result)
     if diagnostic:
-        receipt.update(schema=forward.SCHEMA if request['mode'] == forward.MODE else rms.SCHEMA, accepted=False)
+        receipt.update(schema={m.MODE: m.SCHEMA for m in (rms, forward, fp32)}[request['mode']], accepted=False)
     temp = Path(os.environ['RUNNER_TEMP'])
     out = native.owned_output(temp / name, temp)
     file = out / ('diagnostic.json' if diagnostic else 'receipt.json')

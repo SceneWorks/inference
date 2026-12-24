@@ -535,6 +535,10 @@ impl Inputs {
         self.context["rms_diagnostic"].as_bool() == Some(true)
     }
 
+    pub fn fp32_diagnostic(&self) -> bool {
+        self.context["fp32_diagnostic"].as_bool() == Some(true)
+    }
+
     pub fn staged(&self) -> bool {
         self.context.get("staged_grpo").is_some()
     }
