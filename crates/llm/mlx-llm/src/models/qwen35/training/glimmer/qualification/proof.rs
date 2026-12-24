@@ -303,6 +303,56 @@ fn group_rows(
     optimizer_rows(session, job, params, grads, "grpo", rows)
 }
 
+/// Match the sealed FP32 shadow: the streamed weights stay BF16 and every
+/// activation and cotangent is FP32.
+fn widen_activations(session: &mut Session, inputs: &shared::Inputs) -> ProofResult<()> {
+    use crate::models::llama::resolve_mlx_dtypes;
+    use crate::primitives::Projection;
+    let (weights, compute) = resolve_mlx_dtypes(core_llm::ComputePrecision::F32);
+    // The BF16 path never asks Metal for an FP32 GEMM. On NAX that kernel
+    // reads TF32 operands unless the process disabled it at launch. A product
+    // with 20 significant bits must survive both projection forms in use.
+    assert_eq!(std::env::var("MLX_ENABLE_TF32").as_deref(), Ok("0"));
+    const N: usize = 64;
+    let (w, x) = (1. + 1. / 128., 1. + 1. / 4096.);
+    let diagonal = |v: f32| {
+        let values: Vec<f32> = (0..N * N)
+            .map(|i| if i % (N + 1) == 0 { v } else { 0. })
+            .collect();
+        Array::from_slice(&values, &[N as i32, N as i32])
+    };
+    let dense = Projection::Dense {
+        weight: diagonal(w).as_dtype(weights)?,
+        bias: None,
+    };
+    let adapted = Projection::Adapted(Box::new(dense.to_adaptable_linear()?));
+    let expected = to_f32_host(&diagonal(w * x))?;
+    for projection in [&dense, &adapted] {
+        let y = projection.forward_upcast(&diagonal(x))?;
+        assert_eq!(y.dtype(), compute);
+        assert_eq!(to_f32_host(&y)?, expected);
+    }
+    session.decoder.widen_glimmer_activations();
+    session.layers = LayerPlan::new(
+        &session.cfg,
+        "model.language_model".into(),
+        weights,
+        compute,
+        compute != weights,
+    );
+    let tape = with_op_mode(OpMode::Composable, || session.stash(&[0, 1], None))?;
+    assert!(!tape.saved.is_empty() && tape.saved.iter().all(|h| h.dtype() == compute));
+    fs::write(
+        inputs.out.join("fp32.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "activations": format!("{compute:?}"), "weights": format!("{weights:?}"),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    Ok(())
+}
+
 fn numerical(inputs: &shared::Inputs) -> ProofResult<()> {
     let rms = inputs.rms_diagnostic();
     rms_stage(rms, "numerical");
@@ -312,7 +362,10 @@ fn numerical(inputs: &shared::Inputs) -> ProofResult<()> {
     }
     assert_eq!(probe.sft.lora, probe.grpo.lora);
     rms_stage(rms, "session");
-    let session = Session::open(&inputs.root, &probe.sft, &TrainingCancelFlag::new())?;
+    let mut session = Session::open(&inputs.root, &probe.sft, &TrainingCancelFlag::new())?;
+    if inputs.fp32_diagnostic() {
+        widen_activations(&mut session, inputs)?;
+    }
     let before = session.digest()?;
     let mut rows = Rows::new();
     supervised_rows(&session, inputs, &probe, &mut rows)?;

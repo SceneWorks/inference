@@ -72,6 +72,10 @@ pub(super) fn grouped(
     let [1, kv, key_tokens, key_dim] = *k.shape() else {
         return Err(Error::Config("invalid Glimmer training KV geometry".into()));
     };
+    // Ordinary training stays BF16. Only the proof runs FP32 activations.
+    let dtype = q.dtype();
+    let admitted = dtype == Dtype::Bfloat16
+        || (cfg!(all(test, feature = "model-inference-proof")) && dtype == Dtype::Float32);
     if heads <= 0
         || kv <= 0
         || heads % kv != 0
@@ -81,7 +85,8 @@ pub(super) fn grouped(
         || tokens.checked_add(prefix) != Some(key_tokens)
         || dim != key_dim
         || k.shape() != v.shape()
-        || [q, k, v].iter().any(|x| x.dtype() != Dtype::Bfloat16)
+        || !admitted
+        || [k, v].iter().any(|x| x.dtype() != dtype)
         || window.is_some_and(|w| w <= 0)
     {
         return Err(Error::Config(
@@ -131,7 +136,7 @@ pub(super) fn grouped(
             .reshape(&[kv, rows, groups, dim])?
             .transpose_axes(&[0, 2, 1, 3])?
             .reshape(&[1, heads, rows, dim])?
-            .as_dtype(Dtype::Bfloat16)?;
+            .as_dtype(dtype)?;
         completed(&result)?;
         out.push(result);
     }

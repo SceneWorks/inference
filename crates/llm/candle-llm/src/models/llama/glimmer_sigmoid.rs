@@ -7,9 +7,20 @@ use candle_core::CudaStorage;
 use candle_core::MetalStorage;
 use candle_core::{backend::BackendStorage, CpuStorage, CustomOp2, DType, Layout, Shape, Tensor};
 
+/// Ordinary training saves BF16. Only the FP32 activation proof widens it, and
+/// it keeps the same saved-output VJP instead of falling back to autodiff.
+fn saves(dtype: DType) -> bool {
+    dtype == DType::BF16
+        || (cfg!(all(
+            test,
+            feature = "model-inference-proof",
+            feature = "cuda"
+        )) && dtype == DType::F32)
+}
+
 pub(super) fn apply(x: &Tensor) -> Result<Tensor> {
     let rounded = crate::primitives::nn::sigmoid_round_once(x)?;
-    if x.dtype() != DType::BF16 || !x.track_op() {
+    if !saves(x.dtype()) || !x.track_op() {
         return Ok(rounded);
     }
     // The rounded value is the saved result, not a second gradient path.
@@ -25,8 +36,8 @@ impl RoundedSigmoidVjp {
         saved: &S,
         saved_layout: &Layout,
     ) -> candle_core::Result<(S, Shape)> {
-        if original.dtype() != DType::BF16
-            || saved.dtype() != DType::BF16
+        if !saves(original.dtype())
+            || saved.dtype() != original.dtype()
             || input_layout.shape() != saved_layout.shape()
             || !saved_layout.is_contiguous()
             || saved_layout.start_offset() != 0
@@ -83,7 +94,7 @@ impl CustomOp2 for RoundedSigmoidVjp {
         _result: &Tensor,
         grad: &Tensor,
     ) -> candle_core::Result<(Option<Tensor>, Option<Tensor>)> {
-        if saved.dtype() != DType::BF16 || grad.dtype() != DType::BF16 {
+        if !saves(saved.dtype()) || grad.dtype() != saved.dtype() {
             return Err(candle_core::Error::Msg(
                 "Glimmer sigmoid VJP requires BF16 activation and cotangent".into(),
             ));

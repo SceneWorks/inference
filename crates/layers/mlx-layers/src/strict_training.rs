@@ -205,10 +205,16 @@ pub fn matmul_fp32(a: &Array, b: &Array) -> Result<Array> {
     apply([a, b], matmul_forward, matmul_backward)
 }
 
+/// Ordinary training saves BF16. Only a proof build can widen the activations,
+/// and it keeps this same saved-output adjoint.
+fn saves(dtype: Dtype) -> bool {
+    dtype == Dtype::Bfloat16 || (cfg!(feature = "model-inference-proof") && dtype == Dtype::Float32)
+}
+
 extern "C" fn sigmoid_forward(out: *mut mlx_vector_array, inputs: mlx_vector_array) -> i32 {
     respond(out, || {
         let [x] = read::<1>(inputs)?;
-        if x.dtype() != Dtype::Bfloat16 {
+        if !saves(x.dtype()) {
             return Err(failure());
         }
         Ok([sigmoid(x.as_dtype(Dtype::Float32)?)?.as_dtype(x.dtype())?])
@@ -225,7 +231,7 @@ extern "C" fn sigmoid_backward(
         let [x] = read::<1>(inputs)?;
         let [dy] = read::<1>(cotangents)?;
         let [saved] = read::<1>(outputs)?;
-        if dy.dtype() != Dtype::Bfloat16
+        if !saves(dy.dtype())
             || saved.dtype() != dy.dtype()
             || x.shape() != saved.shape()
             || dy.shape() != saved.shape()
@@ -234,7 +240,7 @@ extern "C" fn sigmoid_backward(
         }
         // The frozen CUDA sigmoid backward saves its rounded BF16 output
         // and evaluates (dy * (1 - saved)) * saved, crossing BF16 each time.
-        let one = Array::from_f32(1.).as_dtype(Dtype::Bfloat16)?;
+        let one = Array::from_f32(1.).as_dtype(saved.dtype())?;
         Ok([multiply(&multiply(&dy, subtract(&one, &saved)?)?, &saved)?])
     })
 }

@@ -102,7 +102,51 @@ fn release(t: Trainer) {
     dev.synchronize().unwrap();
 }
 
-fn start(mut t: Trainer, probe: &Probe, case: &'static str) -> Trainer {
+/// Match the sealed FP32 shadow: the resident weights stay BF16 and every
+/// activation and cotangent is FP32. This is what ComputePrecision::F32
+/// resolves to, applied after the trainer admitted its ordinary BF16 decoder.
+#[cfg(all(feature = "model-inference-proof", feature = "cuda"))]
+fn widen_activations(t: &mut Trainer, i: &Inputs) {
+    use super::super::{resolve_candle_dtypes, ComputePrecision, Ffn, Projection};
+    let (weights, compute) = resolve_candle_dtypes(t.model.dtype, ComputePrecision::F32);
+    let Stack::Resident(layers) = &mut t.model.stack else {
+        panic!("resident Glimmer layers required")
+    };
+    for layer in layers {
+        let (Attention::Gqa(attn), Ffn::Dense(mlp)) = (&mut layer.attn, &mut layer.ffn) else {
+            panic!("expected Glimmer attention and MLP")
+        };
+        attn.upcast = true;
+        mlp.upcast = true;
+    }
+    t.model.dtype = compute;
+    t.model.upcast_projections = true;
+    let Projection::Dense(head) = &t.model.lm_head.as_ref().unwrap().projection else {
+        panic!("expected a dense Glimmer head")
+    };
+    assert_eq!(head.weight().dtype(), weights);
+    let states = with_op_mode(OpMode::Composable, || t.stash(&[0, 1], false)).unwrap();
+    assert_eq!(states.inputs.len(), g::NUM_LAYERS);
+    for x in states.inputs.iter().chain([&states.output]) {
+        assert_eq!(x.dtype(), compute);
+    }
+    std::fs::write(
+        i.out.join("fp32.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "activations": format!("{compute:?}"), "weights": format!("{weights:?}"),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+fn start(mut t: Trainer, probe: &Probe, case: &'static str, i: &Inputs) -> Trainer {
+    #[cfg(all(feature = "model-inference-proof", feature = "cuda"))]
+    if i.fp32_diagnostic() {
+        widen_activations(&mut t, i);
+    }
+    #[cfg(not(all(feature = "model-inference-proof", feature = "cuda")))]
+    assert!(!i.fp32_diagnostic());
     assert_eq!(t.params.len(), 16);
     for (k, v) in &t.params {
         v.set(&Tensor::from_slice(&probe.initial[k], v.dims(), v.device()).unwrap())
@@ -172,7 +216,7 @@ fn numerical(i: &Inputs) {
         i.available_bytes,
     )
     .unwrap();
-    let mut t = start(t, &p, "sft");
+    let mut t = start(t, &p, "sft", i);
     let frozen = fingerprint(&t);
     t.supervised_step().unwrap();
     finish(t, &frozen, &mut rows);
@@ -199,6 +243,7 @@ fn numerical(i: &Inputs) {
         .unwrap(),
         &p,
         "grpo",
+        i,
     );
     let mut mask = vec![0; p.prompt.len()];
     mask.push(1);

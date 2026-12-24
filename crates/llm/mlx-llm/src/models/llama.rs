@@ -3900,6 +3900,17 @@ impl CausalLm {
         Ok((trace, logits))
     }
 
+    /// Keep the resident BF16 weights and run FP32 activations, as
+    /// [`ComputePrecision::F32`] resolves. Only the training proof calls this,
+    /// and its session streams the decoder layers through its own [`LayerPlan`].
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    pub(crate) fn widen_glimmer_activations(&mut self) {
+        assert!(self.cfg.architecture == Architecture::Glimmer);
+        let (weights, compute) = resolve_mlx_dtypes(ComputePrecision::F32);
+        self.compute_dtype = compute;
+        self.upcast_projections = compute != weights;
+    }
+
     /// Final RMSNorm + `lm_head` (+ Gemma-2 logit soft-cap) over hidden states `[batch, n, hidden]`.
     fn project_hidden_and_logits(&self, h: &Array) -> Result<(Array, Array)> {
         self.project_rows(h, MaskNarrowing::Causal)
