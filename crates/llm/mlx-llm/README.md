@@ -84,6 +84,7 @@ Apple Silicon required.
 
 ```sh
 cargo test          # unit + synthetic streaming tests (no model weights needed)
+SCENEWORKS_TEST_MLX_CPU=1 cargo test --lib   # unit tests on the CPU, for a Mac whose GPU is in use
 # Real-weights end-to-end test (downloads/points at a Llama snapshot):
 MLX_LLM_TEST_MODEL=/path/to/snapshot cargo test --test integration -- real_weights:: --ignored --nocapture
 ```
