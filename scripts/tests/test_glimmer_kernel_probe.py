@@ -56,13 +56,16 @@ def matrix(key, build):
                 timings={name: timed(100*n, n*size) for name, n in reads.items()}, adapter=adapter(rows, columns))
 
 
-def step(total, split, rows, accepted, draft_rows, tile_limits=0):
-    return clock(total, split, rows=rows, accepted=accepted, draft_rows=draft_rows, readback_wait_ns=total//4, tile_limits=tile_limits)
+def step(total, split, rows, accepted, draft_rows, tile_limits=0, device=False):
+    references = dict(compute_ns=total//10, copy_ns=total//20) if device else None
+    return clock(total, split, device, rows=rows, accepted=accepted, draft_rows=draft_rows, readback_wait_ns=total//4, tile_limits=tile_limits,
+                 references=references)
 
 
-def clock(total, split, **extra):
+def clock(total, split, device=False, **extra):
     phases = {name: total//8 for name in probe.PHASES} if split else None
-    return dict(total_ns=total, tiles=0, phases=phases, **extra)
+    device_phases = {name: total//9 for name in probe.PHASES} if device else None
+    return dict(total_ns=total, tiles=0, phases=phases, device_phases=device_phases, **extra)
 
 
 def generation(policy=BF16):
@@ -75,7 +78,7 @@ def generation(policy=BF16):
                 # The middle block has the median time. The short last block must not count.
                 steps = ([step(t, split, 4, 3, 16) for t in (900, 400, 300)]+[step(8, split, 2, 0, 2)]
                          if draft else [step(t, split, 1, 0, 0) for t in (100, 80, 160)])
-                runs.append(dict(draft=draft, clock=dict(split=split, prefill=clock(800, split), steps=steps), prompt_tokens=9,
+                runs.append(dict(draft=draft, clock=dict(split=split, device=False, prefill=clock(800, split), steps=steps), prompt_tokens=9,
                                  generated_tokens=5, proposed_tokens=4, accepted_tokens=3, elapsed_ns=5000))
         requests.append(dict(case=case['case'], same_tokens=True, runs=runs))
     environment = dict(cublas_version=120900, gpu='test', compute_capability=[12, 0])
@@ -85,7 +88,7 @@ def generation(policy=BF16):
 
 
 # The nanoseconds each route takes in step_generation, beyond a drift of 1000 per round. A split
-# doubles both.
+# doubles both, and a device run triples them.
 COSTS = dict(earlier=7000, earlier_attention=6400, tile_8=8000, tile_4=7600, tile_2=7200, tile_1=7300)
 
 
@@ -99,11 +102,12 @@ def step_generation():
     for case, prompt, reused in (('short', 156, 0), ('long', 17161, 16896)):
         runs = []
         for number in range(12):
-            for split in (False, True):
+            for factor in (1, 3, 2):
+                split, device = factor == 2, factor == 3
                 # The first of three steps on a route is slow, and must not count.
-                steps = [step((1000*number+COSTS[name]+(90000 if first else 0))*(1+split), split, 1, 0, 0, 52 if 'tile' in name else 0)
+                steps = [step((1000*number+COSTS[name]+(90000 if first else 0))*factor, split, 1, 0, 0, 52 if 'tile' in name else 0, device)
                          for visit in range(6) for name in [routes[(number+visit) % 6]] for first in (True, False, False)]
-                runs.append(dict(round=number, reused=reused, clock=dict(split=split, prefill=clock(800, split), steps=steps)))
+                runs.append(dict(round=number, reused=reused, clock=dict(split=split, device=device, prefill=clock(800, split, device), steps=steps)))
         requests.append(dict(case=case, prompt_tokens=prompt, same_tokens=True, runs=runs))
     environment = dict(cublas_version=120900, gpu='test', compute_capability=[12, 0])
     return dict(accepted=False, requests=requests, one_matrix=dict(environment=environment, attention=caches))
@@ -200,7 +204,7 @@ class KernelProbe(unittest.TestCase):
         self.assertIs(result['accepted'], False)
         self.assertEqual(result['same_bits'], ['global_short', 'local_wrapped', 'global_long'])
         for case, prompt, reused in zip(result['requests'], (156, 17161), (0, 16896), strict=True):
-            self.assertEqual((case['prompt_tokens'], case['reused'], case['same_tokens']), (prompt, [reused]*24, True))
+            self.assertEqual((case['prompt_tokens'], case['reused'], case['same_tokens']), (prompt, [reused]*36, True))
             self.assertEqual(list(case['routes']), list(COSTS))
             for name, cost in COSTS.items():
                 route = case['routes'][name]
@@ -210,6 +214,10 @@ class KernelProbe(unittest.TestCase):
                 self.assertEqual(route['split_step_ns'], dict(samples=24, median=2*cost+11000, quartiles=[2*cost+5500, 2*cost+16500], range=[2*cost, 2*cost+22000]))
                 self.assertEqual(route['readback_wait_ns']['range'], [cost//4, (cost+11000)//4])
                 self.assertEqual(route['phases_ns']['attention']['range'], [cost//4, (cost+11000)//4])
+                self.assertEqual(route['device_step_ns']['range'], [3*cost, 3*cost+33000])
+                self.assertEqual(route['device_phases_ns']['remaining']['range'], [cost//3, (cost+11000)//3])
+                self.assertEqual(route['references_ns']['compute']['range'], [3*cost//10, (3*cost+33000)//10])
+                self.assertEqual(route['references_ns']['copy']['range'], [3*cost//20, (3*cost+33000)//20])
 
     def test_a_step_request_that_stops_early_keeps_its_finished_steps(self):
         value = step_generation()
@@ -221,7 +229,8 @@ class KernelProbe(unittest.TestCase):
 
     def test_wrong_step_measurements_refuse(self):
         def tiles(v): return v['one_matrix']['attention'][1]['tiles']
-        def run(v): return v['requests'][1]['runs'][3]
+        def run(v): return v['requests'][1]['runs'][5]
+        def inside(v): return v['requests'][1]['runs'][4]['clock']
         def first(v): return run(v)['clock']['steps'][0]
         changes = dict(
             accepted=lambda v: v.update(accepted=True),
@@ -234,7 +243,7 @@ class KernelProbe(unittest.TestCase):
             cache=lambda v: v['one_matrix']['attention'].reverse(),
             case=lambda v: v['requests'].reverse(),
             round=lambda v: run(v).update(round=2),
-            split=lambda v: v['requests'][1]['runs'].insert(2, v['requests'][1]['runs'].pop(3)),
+            split=lambda v: v['requests'][1]['runs'].insert(4, v['requests'][1]['runs'].pop(5)),
             split_flag=lambda v: run(v)['clock'].update(split=False),
             absent=lambda v: v['requests'][1]['runs'].pop(),
             reused=lambda v: run(v).update(reused=17161),
@@ -244,6 +253,12 @@ class KernelProbe(unittest.TestCase):
             wait=lambda v: first(v).update(readback_wait_ns=first(v)['total_ns']+1),
             phases=lambda v: first(v).update(phases=None),
             route=lambda v: run(v)['clock']['steps'].insert(0, run(v)['clock']['steps'].pop()),
+            device_flag=lambda v: inside(v).update(device=False),
+            device_phase=lambda v: inside(v)['steps'][1]['device_phases'].pop('remaining'),
+            device_phases=lambda v: first(v).update(device_phases={}),
+            device_prefill=lambda v: inside(v)['prefill'].update(device_phases=None),
+            reference=lambda v: inside(v)['steps'][1]['references'].update(copy_ns=0),
+            foreign_reference=lambda v: first(v).update(references={}),
             limits=lambda v: run(v)['clock']['steps'][5].update(tile_limits=51),
         )
         for name, change in changes.items():

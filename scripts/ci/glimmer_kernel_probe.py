@@ -17,7 +17,7 @@ from scripts.ci import model_inference_proofs as native
 from scripts.ci.sensenova_loop_assets import digest, write
 from scripts.media_campaign_supervisor import canonical
 
-SCHEMA = 'glimmer-kernel-probe-diagnostic-v3'
+SCHEMA = 'glimmer-kernel-probe-diagnostic-v6'
 FIELD = 'kernel_probe'
 SAMPLES = 41
 INPUTS = 16
@@ -76,6 +76,8 @@ STEP_POLICIES = {
 OPTIMISED = {'glimmer-draft-native-optimised-step-probe-bf16-gpu1-v1'}
 ROUTES = ['earlier', 'earlier_attention', 'tile_8', 'tile_4', 'tile_2', 'tile_1']
 PRESENT = 'tile_8'
+# Every round measures whole steps, then the device's own phase times, then phases with a wait at each change.
+TIMINGS = ['whole', 'device', 'split']
 TILES = [8, 4, 2, 1]
 TILE_ROWS = [1, 4]
 VISIT, ROUNDS = 3, 12
@@ -85,6 +87,10 @@ STEP_DEADLINE = 900
 STEP_NOTES = ('Whole-step times come from the runs without a split, phases from the split ones. The first step of every visit is dropped.',
               'against_tile_8_ns compares the medians of a route and tile_8 within each round, so a slow period affects both.',
               'readback_wait_ns is how long the host waited for the queued work of an unsplit step. Near zero, the host was the slower side.',
+              'device_phases_ns are read from events in the queue of the GPU, without a wait. A phase includes the time in which the GPU waited '
+              'for its next launch.',
+              'references_ns time the same matrix product and the same copy after every step. When they are slower after one route, the '
+              'compute or memory clock is. When only remaining is, its own launches wait.',
               'same_tokens compares rounds that take the routes in the same order. Other rounds use the earlier arithmetic at other '
               'positions, so their tokens may differ.')
 DEBUG_NOTE = 'The test build does not optimize the workspace crates that prepare the launches, so host time is larger than in a release.'
@@ -280,10 +286,16 @@ def read_matrix(result, key, build):
                 shared_read=shared, adapter=read_adapter(result['adapter'], rows, columns), differing=differing)
 
 
-def read_clock(value, split, extra=()):
-    exact(value, {'total_ns', 'tiles', 'phases', *extra}, 'clock')
+def read_clock(value, split, extra=(), device=False):
+    exact(value, {'total_ns', 'tiles', 'phases', 'device_phases', *extra}, 'clock')
     total = count(value['total_ns'], 1)
     count(value['tiles'])
+    if device:
+        exact(value['device_phases'], PHASES, 'device phases')
+        for spent in value['device_phases'].values():
+            count(spent)
+    elif value['device_phases'] is not None:
+        raise ValueError('only a device run has device phases')
     if not split:
         if value['phases'] is not None:
             raise ValueError('an unsplit kernel probe run has phases')
@@ -293,8 +305,14 @@ def read_clock(value, split, extra=()):
         raise ValueError('kernel probe phases exceed their step')
 
 
-def read_step(step, split):
-    read_clock(step, split, ('rows', 'accepted', 'draft_rows', 'readback_wait_ns', 'tile_limits'))
+def read_step(step, split, device=False):
+    read_clock(step, split, ('rows', 'accepted', 'draft_rows', 'readback_wait_ns', 'tile_limits', 'references'), device)
+    if device:
+        exact(step['references'], ('compute_ns', 'copy_ns'), 'references')
+        for spent in step['references'].values():
+            count(spent, 1)
+    elif step['references'] is not None:
+        raise ValueError('only a device run has references')
     count(step['tile_limits'])
     count(step['readback_wait_ns'], 0, step['total_ns'])
 
@@ -318,8 +336,8 @@ def read_case(result, case):
     for (draft, split), run in zip(arms, result['runs'], strict=True):
         exact(run, ('draft', 'clock', 'prompt_tokens', 'generated_tokens', 'proposed_tokens', 'accepted_tokens', 'elapsed_ns'), 'run')
         clock = run['clock']
-        exact(clock, ('split', 'prefill', 'steps'), 'run clock')
-        if run['draft'] is not draft or clock['split'] is not split or not isinstance(clock['steps'], list):
+        exact(clock, ('split', 'device', 'prefill', 'steps'), 'run clock')
+        if run['draft'] is not draft or clock['split'] is not split or clock['device'] is not False or not isinstance(clock['steps'], list):
             raise ValueError('wrong kernel probe run order')
         count(run['prompt_tokens'], 1)
         count(run['generated_tokens'], 1, case['max_new_tokens'])
@@ -364,40 +382,43 @@ def read_steps(result, case):
         raise ValueError('wrong kernel probe step case')
     count(result['prompt_tokens'], 1)
     measured = {name: [] for name in ROUTES}
-    order = [(number, split) for number in range(ROUNDS) for split in (False, True)]
-    for (number, split), run in zip(order, result['runs'], strict=True):
+    order = [(number, timing) for number in range(ROUNDS) for timing in TIMINGS]
+    for (number, timing), run in zip(order, result['runs'], strict=True):
         exact(run, ('round', 'reused', 'clock'), 'step run')
-        exact(run['clock'], ('split', 'prefill', 'steps'), 'run clock')
+        exact(run['clock'], ('split', 'device', 'prefill', 'steps'), 'run clock')
+        split, device = timing == 'split', timing == 'device'
         # A stop token may end a request early.
         steps = run['clock']['steps']
-        if run['round'] != number or run['clock']['split'] is not split or len(steps) > len(ROUTES)*VISIT:
+        if run['round'] != number or run['clock']['split'] is not split or run['clock']['device'] is not device or len(steps) > len(ROUTES)*VISIT:
             raise ValueError('wrong kernel probe step run')
         count(run['reused'], 0, result['prompt_tokens']-1)
-        read_clock(run['clock']['prefill'], split)
+        read_clock(run['clock']['prefill'], split, device=device)
         for index, step in enumerate(steps):
-            read_step(step, split)
+            read_step(step, split, device)
             if [step['rows'], step['accepted'], step['draft_rows']] != [1, 0, 0]:
                 raise ValueError('a timed step must decode one token')
             name = ROUTES[(number+index//VISIT) % len(ROUTES)]
             if step['tile_limits'] != (LAYERS if name.startswith('tile_') else 0):
                 raise ValueError('a timed step did not run its route in every layer')
             if index % VISIT:
-                measured[name].append((number, split, step))
+                measured[name].append((number, timing, step))
     def medians(name):
         by_round = {}
-        for number, split, step in measured[name]:
-            if not split:
+        for number, timing, step in measured[name]:
+            if timing == 'whole':
                 by_round.setdefault(number, []).append(step['total_ns'])
         return {number: statistics.median(times) for number, times in by_round.items()}
     present = medians(PRESENT)
     routes = {}
     for name, taken in measured.items():
-        whole = [step for _, split, step in taken if not split]
-        parts = [step for _, split, step in taken if split]
+        whole, inside, parts = ([step for _, timing, step in taken if timing == wanted] for wanted in TIMINGS)
         paired = [time-present[number] for number, time in medians(name).items() if number in present]
         routes[name] = dict(step_ns=spread([step['total_ns'] for step in whole]),
                             readback_wait_ns=spread([step['readback_wait_ns'] for step in whole]),
-                            against_tile_8_ns=spread(paired), split_step_ns=spread([step['total_ns'] for step in parts]),
+                            against_tile_8_ns=spread(paired), device_step_ns=spread([step['total_ns'] for step in inside]),
+                            device_phases_ns={phase: spread([step['device_phases'][phase] for step in inside]) for phase in sorted(PHASES)},
+                            references_ns={key: spread([step['references'][key+'_ns'] for step in inside]) for key in ('compute', 'copy')},
+                            split_step_ns=spread([step['total_ns'] for step in parts]),
                             phases_ns={phase: spread([step['phases'][phase] for step in parts]) for phase in sorted(PHASES)})
     return dict(case=case, prompt_tokens=result['prompt_tokens'], same_tokens=result['same_tokens'],
                 reused=[run['reused'] for run in result['runs']], routes=routes)

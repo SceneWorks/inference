@@ -5,7 +5,7 @@
 //! The step probe (SW-7689) times one-token steps on several routes in one process,
 //! and requires every attention tile to give the same bits.
 use super::*;
-use crate::glimmer_phases::{self, Route};
+use crate::glimmer_phases::{self, Route, Timing};
 use candle_core::Module;
 use candle_layers::attention::{AttentionOp, AttnMask, DecodeAttnSpec};
 use candle_quant_kernels::moe_gemv::{IndexedExperts, MoeRows};
@@ -834,22 +834,22 @@ fn steps(proof: &NativeProof, provider: &LlamaProvider, device: &Device) -> Valu
     json!(STEP_CASES.map(|name| {
         let mut req = request(proof.reference.case(name).unwrap());
         req.max_new_tokens = 1 + (ROUTES.len() * VISIT) as u32;
-        let run = |round: usize, split: bool| {
-            glimmer_phases::capture_routes(device, split, &round_routes(round), || {
+        let run = |round: usize, timing: Timing| {
+            glimmer_phases::capture_routes(device, timing, &round_routes(round), || {
                 generate(provider, &req, false).0
             })
         };
         provider.clear_prefix_cache();
         // Compiles and warms every route.
-        let (first, _) = run(0, false);
+        let (first, _) = run(0, Timing::Whole);
         // Rounds in one order of routes repeat their tokens. Another order puts the earlier
         // arithmetic at other positions, which may change them.
         let mut tokens = vec![None; ROUTES.len()];
         let mut same = true;
         let mut runs = Vec::new();
         for round in 0..ROUNDS {
-            for split in [false, true] {
-                let (report, clock) = run(round, split);
+            for timing in [Timing::Whole, Timing::Device, Timing::Split] {
+                let (report, clock) = run(round, timing);
                 let reused = &report["prefix_hit_tokens"];
                 assert!(name != "long" || reused.as_u64() > Some(0));
                 let ids = &report["token_ids"];

@@ -8860,29 +8860,30 @@ pub(crate) mod tests {
             (Route::EarlierAttention, Products::FixedOrder, false),
             (Route::Tile(2), Products::FixedOrder, true),
         ] {
-            let ((), clock) = phases::capture_routes(&Device::Cpu, false, &[route], || {
-                assert_eq!(glimmer_products(GlimmerMode::Bf16), Products::FixedOrder);
-                phases::first_token();
-                phases::step_start();
-                assert_eq!(glimmer_products(GlimmerMode::Bf16), products, "{route:?}");
-                let mut state = LayerState {
-                    glimmer_mode: GlimmerMode::Bf16,
-                    cache: None,
-                    layer_idx: 0,
-                    shared_kv: &mut SharedKv::default(),
-                    formulation: AttnFormulation::Gqa,
-                    additive_gqa: false,
-                    step: StepAttention::GlimmerFixed {
-                        base,
-                        starts: &starts,
-                        pads: None,
-                    },
-                    narrowing: MaskNarrowing::Causal,
-                };
-                let out = layer.forward(&x, &unit, &unit, AttnMask::Causal, &mut state);
-                assert_eq!(out.is_err(), fixed, "{route:?}");
-                phases::step_end(1, 0);
-            });
+            let ((), clock) =
+                phases::capture_routes(&Device::Cpu, phases::Timing::Whole, &[route], || {
+                    assert_eq!(glimmer_products(GlimmerMode::Bf16), Products::FixedOrder);
+                    phases::first_token();
+                    phases::step_start();
+                    assert_eq!(glimmer_products(GlimmerMode::Bf16), products, "{route:?}");
+                    let mut state = LayerState {
+                        glimmer_mode: GlimmerMode::Bf16,
+                        cache: None,
+                        layer_idx: 0,
+                        shared_kv: &mut SharedKv::default(),
+                        formulation: AttnFormulation::Gqa,
+                        additive_gqa: false,
+                        step: StepAttention::GlimmerFixed {
+                            base,
+                            starts: &starts,
+                            pads: None,
+                        },
+                        narrowing: MaskNarrowing::Causal,
+                    };
+                    let out = layer.forward(&x, &unit, &unit, AttnMask::Causal, &mut state);
+                    assert_eq!(out.is_err(), fixed, "{route:?}");
+                    phases::step_end(1, 0);
+                });
             let limits = usize::from(matches!(route, Route::Tile(_)));
             assert_eq!(clock["steps"][0]["tile_limits"], limits, "{route:?}");
         }

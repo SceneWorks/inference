@@ -4,8 +4,9 @@
 //! A split capture synchronizes the device at every phase change and charges
 //! the elapsed time to the innermost open phase. An unsplit capture waits for
 //! the device only around the prefill and each decode step, so it shows what
-//! the extra synchronization costs.
-use candle_core::Device;
+//! the extra synchronization costs. A device capture also waits only there, and
+//! reads the time of each phase from events in the device's own queue.
+use candle_core::{DType, Device, Tensor};
 use candle_quant_kernels::decode_attention::{self, GroupTileLimit};
 use serde_json::{json, Value};
 use std::{
@@ -23,6 +24,85 @@ pub(crate) enum Phase {
     DraftForward,
     DraftContext,
     Readback,
+}
+
+/// What a capture measures inside a step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Timing {
+    Whole,
+    /// The device's time of each phase, without a wait.
+    Device,
+    /// The host's time of each phase, with a wait at every change.
+    Split,
+}
+
+/// A point in the device's queue, or in the host's time on a CPU.
+enum Mark {
+    Host(Instant),
+    #[cfg(feature = "cuda")]
+    Device(candle_core::cuda::cudarc::driver::CudaEvent),
+}
+
+impl Mark {
+    fn new(device: &Device) -> Self {
+        match device {
+            #[cfg(feature = "cuda")]
+            Device::Cuda(cuda) => {
+                use candle_core::cuda::cudarc::driver::sys::CUevent_flags;
+                let flags = Some(CUevent_flags::CU_EVENT_DEFAULT);
+                Mark::Device(cuda.cuda_stream().record_event(flags).unwrap())
+            }
+            _ => Mark::Host(Instant::now()),
+        }
+    }
+
+    fn until(&self, end: &Self) -> Duration {
+        match (self, end) {
+            (Mark::Host(start), Mark::Host(end)) => *end - *start,
+            #[cfg(feature = "cuda")]
+            (Mark::Device(start), Mark::Device(end)) => {
+                Duration::from_secs_f64(f64::from(start.elapsed_ms(end).unwrap()) / 1e3)
+            }
+            #[cfg(feature = "cuda")]
+            _ => unreachable!("marks of one device"),
+        }
+    }
+}
+
+/// The same work after every step. Its time shows the speed the device runs at: a matrix
+/// product follows the compute clock, and a large copy the memory clock.
+struct References {
+    matrix: Tensor,
+    bytes: Tensor,
+}
+
+impl References {
+    fn new(device: &Device) -> Self {
+        // A CPU runs only the clock's own tests.
+        let (side, bytes) = if device.is_cuda() {
+            (4096, 512 << 20)
+        } else {
+            (1, 1)
+        };
+        Self {
+            matrix: Tensor::ones((side, side), DType::F32, device).unwrap(),
+            bytes: Tensor::zeros(bytes, DType::U8, device).unwrap(),
+        }
+    }
+
+    /// The first product follows the step's wait and is not timed.
+    fn time(&self, device: &Device) -> Value {
+        let product = || self.matrix.matmul(&self.matrix).unwrap();
+        let mut held = vec![product()];
+        let start = Mark::new(device);
+        held.push(product());
+        let multiplied = Mark::new(device);
+        held.push(self.bytes.copy().unwrap());
+        let copied = Mark::new(device);
+        device.synchronize().unwrap();
+        json!({"compute_ns":start.until(&multiplied).as_nanos() as u64,
+            "copy_ns":multiplied.until(&copied).as_nanos() as u64})
+    }
 }
 
 /// The arithmetic of one timed decode step, for the comparison of routes in one process.
@@ -49,7 +129,10 @@ const NAMES: [&str; 8] = [
 
 struct Clock {
     device: Device,
-    split: bool,
+    timing: Timing,
+    references: Option<References>,
+    /// Every phase that ended in an open device capture, with the mark at its end.
+    marks: Vec<(Phase, Mark)>,
     /// The route of each decode step, or none for the present one.
     routes: Vec<Route>,
     open: bool,
@@ -82,17 +165,25 @@ impl Clock {
         self.tiles = 0;
         self.draft_rows = 0;
         self.open = true;
+        self.marks.clear();
+        if self.timing == Timing::Device {
+            self.marks.push((Phase::Remaining, Mark::new(&self.device)));
+        }
         self.started = Instant::now();
         self.last = self.started;
     }
 
     fn charge(&mut self) {
-        if self.split {
-            self.device.synchronize().unwrap();
-            let now = Instant::now();
-            let phase = self.stack.last().copied().unwrap_or(Phase::Remaining);
-            self.spent[phase as usize] += now - self.last;
-            self.last = now;
+        let phase = self.stack.last().copied().unwrap_or(Phase::Remaining);
+        match self.timing {
+            Timing::Whole => {}
+            Timing::Device => self.marks.push((phase, Mark::new(&self.device))),
+            Timing::Split => {
+                self.device.synchronize().unwrap();
+                let now = Instant::now();
+                self.spent[phase as usize] += now - self.last;
+                self.last = now;
+            }
         }
     }
 
@@ -102,14 +193,20 @@ impl Clock {
         self.device.synchronize().unwrap();
         let total = self.started.elapsed().as_nanos() as u64;
         self.open = false;
-        let phases = self.split.then(|| {
-            NAMES
-                .iter()
-                .zip(self.spent)
-                .map(|(name, spent)| ((*name).to_owned(), json!(spent.as_nanos() as u64)))
-                .collect::<serde_json::Map<_, _>>()
-        });
-        json!({"total_ns":total,"tiles":self.tiles,"phases":phases})
+        for pair in self.marks.windows(2) {
+            self.spent[pair[1].0 as usize] += pair[0].1.until(&pair[1].1);
+        }
+        let phases = |timing| {
+            (self.timing == timing).then(|| {
+                NAMES
+                    .iter()
+                    .zip(self.spent)
+                    .map(|(name, spent)| ((*name).to_owned(), json!(spent.as_nanos() as u64)))
+                    .collect::<serde_json::Map<_, _>>()
+            })
+        };
+        json!({"total_ns":total,"tiles":self.tiles,"phases":phases(Timing::Split),
+            "device_phases":phases(Timing::Device)})
     }
 }
 
@@ -123,13 +220,14 @@ fn with(f: impl FnOnce(&mut Clock)) {
 
 /// Time one request: from here to its first token, then every decode step.
 pub(crate) fn capture<T>(device: &Device, split: bool, run: impl FnOnce() -> T) -> (T, Value) {
-    capture_routes(device, split, &[], run)
+    let timing = if split { Timing::Split } else { Timing::Whole };
+    capture_routes(device, timing, &[], run)
 }
 
 /// [`capture`] with the decode steps on `routes`, in order.
 pub(crate) fn capture_routes<T>(
     device: &Device,
-    split: bool,
+    timing: Timing,
     routes: &[Route],
     run: impl FnOnce() -> T,
 ) -> (T, Value) {
@@ -143,7 +241,9 @@ pub(crate) fn capture_routes<T>(
     let now = Instant::now();
     let mut clock = Clock {
         device: device.clone(),
-        split,
+        timing,
+        references: (timing == Timing::Device).then(|| References::new(device)),
+        marks: Vec::new(),
         routes: routes.to_vec(),
         open: false,
         started: now,
@@ -165,7 +265,8 @@ pub(crate) fn capture_routes<T>(
     let prefill = clock.prefill.expect("the request reached its first token");
     (
         value,
-        json!({"split":split,"prefill":prefill,"steps":clock.steps}),
+        json!({"split":timing == Timing::Split,"device":timing == Timing::Device,
+            "prefill":prefill,"steps":clock.steps}),
     )
 }
 
@@ -211,6 +312,8 @@ pub(crate) fn step_end(rows: usize, accepted: usize) {
         step["accepted"] = json!(accepted);
         step["draft_rows"] = json!(clock.draft_rows);
         step["tile_limits"] = json!(clock.tile_limits);
+        let references = clock.references.as_ref();
+        step["references"] = json!(references.map(|r| r.time(&clock.device)));
         clock.steps.push(step);
     });
 }
@@ -266,9 +369,9 @@ impl Drop for Scope {
 #[test]
 fn glimmer_phase_clock_charges_the_innermost_phase_and_keeps_draft_work_whole() {
     let pause = || std::thread::sleep(Duration::from_millis(2));
-    for split in [true, false] {
+    for timing in [Timing::Split, Timing::Device, Timing::Whole] {
         drop(scope(Phase::Head));
-        let ((), clock) = capture(&Device::Cpu, split, || {
+        let ((), clock) = capture_routes(&Device::Cpu, timing, &[], || {
             {
                 let _attention = scope(Phase::Attention);
                 let _tile = scope(Phase::KvTiles);
@@ -302,11 +405,16 @@ fn glimmer_phase_clock_charges_the_innermost_phase_and_keeps_draft_work_whole() 
         assert_eq!(clock["steps"][1]["draft_rows"], 0);
         assert!(step["readback_wait_ns"].as_u64() >= Some(2_000_000));
         assert_eq!(clock["steps"][1]["readback_wait_ns"], 0);
-        assert_eq!(step["phases"].is_object(), split);
-        if split {
-            assert!(clock["prefill"]["phases"]["kv_tiles"].as_u64() > Some(0));
-            assert!(step["phases"]["draft_forward"].as_u64() > Some(0));
-            assert_eq!(step["phases"]["lm_head"], 0);
+        assert_eq!(step["references"].is_object(), timing == Timing::Device);
+        for (field, own) in [("phases", Timing::Split), ("device_phases", Timing::Device)] {
+            assert_eq!(step[field].is_object(), timing == own);
+            if timing == own {
+                let spent = |clock: &Value, name| clock[field][name].as_u64().unwrap();
+                assert!(spent(&clock["prefill"], "kv_tiles") >= 2_000_000);
+                assert!(spent(step, "draft_forward") >= 2_000_000);
+                assert!(spent(step, "readback") >= 2_000_000);
+                assert_eq!(spent(step, "lm_head"), 0);
+            }
         }
     }
     assert!(ACTIVE.with_borrow(Option::is_none));
@@ -320,7 +428,7 @@ fn glimmer_routes_apply_to_their_own_decode_step() {
     };
     let routes = [Route::Tile(2), Route::Earlier, Route::Tile(4)];
     assert_eq!(route(), None);
-    let ((), clock) = capture_routes(&Device::Cpu, false, &routes, || {
+    let ((), clock) = capture_routes(&Device::Cpu, Timing::Whole, &routes, || {
         assert_eq!((route(), tile()), (None, 8), "prefill");
         first_token();
         for (expected, heads) in routes.iter().zip([2, 8, 4]) {
