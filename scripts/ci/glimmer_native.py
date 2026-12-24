@@ -647,16 +647,18 @@ def compare_draft(document,output,roots,bindings,packet,draft_snapshot=None):
     if document['draft'] is None:
         return None
     ref=roots['draft_reference']
-    return with_books(document,roots,bindings,packet,draft_snapshot,
-                      lambda books:[draft_art.compare_native_case(ref,output,case['name'],books) for case in draft_fmt.CASES])
+    def compare(books):
+        return [draft_art.compare_native_case(ref,output,case['name'],books) for case in draft_fmt.CASES]
+    return with_books(document,roots,bindings,packet,draft_snapshot,compare)
 
 
 def grade_pass_rules(document,output,roots,bindings,packet,draft_snapshot,bound):
     """Every component under its sealed v3 limits, each with the old verdict beside it."""
     graded={}
     if 'draft' in bound:
-        graded['draft']=with_books(document,roots,bindings,packet,draft_snapshot,
-                                   lambda books:pass_rules.grade_draft(bound['draft'],output,roots['draft_reference'],books))
+        def grade(books):
+            return pass_rules.grade_draft(bound['draft'],output,roots['draft_reference'],books)
+        graded['draft']=with_books(document,roots,bindings,packet,draft_snapshot,grade)
     if 'adapter' in bound:
         graded['adapter']=pass_rules.grade_adapter(bound['adapter'],output,roots['adapter_reference'],document['adapter'])
     return graded
@@ -666,7 +668,7 @@ def record_codebooks(document,output,roots,bindings,packet,draft_snapshot,bound)
     """A recorded run keeps the codebook rows its later selector check needs. No verdict is formed or printed."""
     def read(books):
         for case in pass_rules.inputs.draft_cases(document['request'][pass_rules.FIELD]['input']):
-            pass_rules.attempted(lambda case=case:draft_art.compare_actual_selector(roots['draft_reference'],output,case,books))
+            pass_rules.attempted(draft_art.compare_actual_selector,roots['draft_reference'],output,case,books)
     if document['draft'] is not None:
         with_books(document,roots,bindings,packet,draft_snapshot,read)
 

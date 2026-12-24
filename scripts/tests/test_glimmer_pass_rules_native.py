@@ -18,7 +18,7 @@ from scripts.release import glimmer_training as release
 from scripts.tests.test_glimmer_native import COORD, SOURCE, request as native_request
 from scripts.tests.test_glimmer_pass_rules import frozen, info, measured
 
-SHA = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+SHA = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, encoding="utf-8").strip()
 
 
 def training_request(**changes):
@@ -184,7 +184,7 @@ class TrainingRecord(unittest.TestCase):
 
     def reason(self, **changes):
         value = math_record(self.folder / native.ROPE, **changes)
-        (self.folder / native.RECORD).write_text(json.dumps(value))
+        (self.folder / native.RECORD).write_text(json.dumps(value), encoding="utf-8")
         return native.check_record(self.folder, "", "bf16")
 
     def test_every_site_must_run_in_fp32(self):
@@ -219,9 +219,9 @@ class Training(unittest.TestCase):
         for prefix, activations in (("", "bf16"), ("fp32.", "fp32")):
             rope = self.rows / (prefix + native.ROPE)
             rope.write_bytes(b"\0" * 8)
-            (self.rows / (prefix + native.RECORD)).write_text(json.dumps(math_record(rope, activations)))
+            (self.rows / (prefix + native.RECORD)).write_text(json.dumps(math_record(rope, activations)), encoding="utf-8")
             (self.rows / (prefix + "native.f32le")).write_bytes(b"")
-        (self.rows / "fp32.json").write_text(json.dumps(native.fp32.WITNESS["mlx"]))
+        (self.rows / "fp32.json").write_text(json.dumps(native.fp32.WITNESS["mlx"]), encoding="utf-8")
         self.reference = self.root / "reference"
         self.reference.mkdir()
         (self.reference / "bf16.f32le").write_bytes(b"")
@@ -268,13 +268,13 @@ class Training(unittest.TestCase):
     def test_every_other_check_refuses_alone(self):
         self.assertEqual(self.grade(math=["x", None])["others"]["check_math"], "ValueError: x")
         self.assertIsNotNone(self.grade(math=[None, "x"])["others"]["FP32 check_math"])
-        (self.rows / "fp32.json").write_text("{}")
+        (self.rows / "fp32.json").write_text("{}", encoding="utf-8")
         self.assertTrue(self.grade()["refused"])
 
     def test_the_rope_tables_of_both_halves_are_one(self):
         rope = self.rows / ("fp32." + native.ROPE)
         rope.write_bytes(b"\1" + b"\0" * 7)
-        (self.rows / ("fp32." + native.RECORD)).write_text(json.dumps(math_record(rope, "fp32")))
+        (self.rows / ("fp32." + native.RECORD)).write_text(json.dumps(math_record(rope, "fp32")), encoding="utf-8")
         result = self.grade()
         self.assertEqual([name for name, reason in result["others"].items() if reason], ["RoPE table"])
         self.assertTrue(result["refused"])
@@ -294,12 +294,12 @@ class Retention(unittest.TestCase):
                 folder.mkdir()
                 (folder / "native.f32le").write_bytes(b"\0" * 4)
                 (folder / native.ROPE).write_bytes(b"\0" * 8)
-                (folder / native.RECORD).write_text("{}")
+                (folder / native.RECORD).write_text("{}", encoding="utf-8")
                 (folder / "receipt.json").write_text(json.dumps(dict(
                     schema="native-glimmer-training-v1", source=SOURCE, mode="numerical", manifest="m",
-                    details=dict(native=native.quant.file_digest(folder / "native.f32le")))))
+                    details=dict(native=native.quant.file_digest(folder / "native.f32le")))), encoding="utf-8")
                 folders.append(folder)
-            (folders[1] / "fp32.json").write_text("{}")
+            (folders[1] / "fp32.json").write_text("{}", encoding="utf-8")
             rows = native.assemble_training(root / "rows", *folders)
             native.check_training_rows(rows, SOURCE)
             document = dict(request=training_request(pass_rules=field()), source=dict(revision=SOURCE))
@@ -309,10 +309,10 @@ class Retention(unittest.TestCase):
             self.assertEqual((record["recorded_only"], record["misses"], record["executable_sha256"]), (True, [], "e" * 64))
             self.assertNotIn("pass_rules", record)
             self.assertEqual({name[5:] for name in record["files"] if name.startswith("rows/")}, native.TRAINING_FILES)
-            (out / "rows/fp32.json").write_text("{ }")
+            (out / "rows/fp32.json").write_text("{ }", encoding="utf-8")
             with self.assertRaises(ValueError):
                 misses.verify_retained(out, COORD)
-            (folders[1] / "receipt.json").write_text((folders[1] / "receipt.json").read_text().replace(SOURCE, "f" * 40))
+            (folders[1] / "receipt.json").write_text((folders[1] / "receipt.json").read_text(encoding="utf-8").replace(SOURCE, "f" * 40), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "different runs"):
                 native.check_training_rows(native.assemble_training(root / "mixed", *folders), SOURCE)
 

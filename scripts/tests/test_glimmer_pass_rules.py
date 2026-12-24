@@ -405,11 +405,11 @@ class SecondInputs(unittest.TestCase):
             path.parent.mkdir(parents=True)
             good = dict(schema=inputs.PERMISSION_SCHEMA, granted_by="synthetic test owner", granted_on="2000-01-01",
                         token_ids_sha256=inputs.TRAINING_SHA256, purpose=inputs.PURPOSE, statement="synthetic")
-            path.write_text(json.dumps(good))
+            path.write_text(json.dumps(good), encoding="utf-8")
             job = inputs.training_contract("second", root)
             self.assertEqual({key for key in job if job[key] != contract.contract()[key]}, {"token_ids"})
             for key, value in (("token_ids_sha256", "0" * 64), ("granted_by", " "), ("granted_on", "today"), ("purpose", "any")):
-                path.write_text(json.dumps(dict(good, **{key: value})))
+                path.write_text(json.dumps(dict(good, **{key: value})), encoding="utf-8")
                 with self.assertRaises(inputs.PermissionMissing):
                     inputs.permission(root)
 

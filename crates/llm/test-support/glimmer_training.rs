@@ -620,6 +620,7 @@ impl Inputs {
     }
 
     /// Whether this numerical run also records its math and RoPE tables.
+    #[cfg(feature = "model-inference-proof")]
     pub fn pass_rules(&self) -> bool {
         self.context.get("pass_rules").is_some()
     }

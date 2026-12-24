@@ -19,7 +19,7 @@ from scripts.ci import glimmer_draft_reference_formats as draft_fmt
 from scripts.ci import glimmer_pass_rules_artifact as art, glimmer_pass_rules_reference as ctrl, glimmer_pass_rules_units as units
 from scripts.ci import glimmer_second_inputs as inputs
 
-SHA = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+SHA = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, encoding="utf-8").strip()
 COORDINATE = dict(source_sha="b" * 40, run_id=5, run_attempt=1, artifact_id=6, artifact_sha256="c" * 64)
 WIDTH = 64
 # Two body rows and one head row for each toy head.
@@ -117,11 +117,11 @@ class Campaign(unittest.TestCase):
         self.stack = self.enterContext(contextlib.ExitStack())
         self.wild = {}
         self.old = lambda head, roles: dict.fromkeys(roles)
-        tree = subprocess.check_output(["git", "rev-parse", SHA + "^{tree}"], cwd=ROOT, text=True).strip()
+        tree = subprocess.check_output(["git", "rev-parse", SHA + "^{tree}"], cwd=ROOT, text=True, encoding="utf-8").strip()
         self.document = dict(request=self.request, source=dict(revision=SHA, tree=tree), policy={}, model={}, draft=None, adapter=None)
         sealed = self.temp / "sealed"
         sealed.mkdir()
-        (sealed / "receipt.json").write_text("{}")
+        (sealed / "receipt.json").write_text("{}", encoding="utf-8")
         original = art.main_names
         for change in (patch.dict(units._cache, draft=TOY), patch.object(art, "output_files", return_value=FILES),
                        patch.object(art, "HEAD_KEYS", ("raw_logits",)),
@@ -146,7 +146,7 @@ class Campaign(unittest.TestCase):
                     path = art.locate(out / "raw", "draft", role, head)(name)
                     path.parent.mkdir(parents=True, exist_ok=True)
                     if FILES[name] is None:
-                        path.write_text("{}")
+                        path.write_text("{}", encoding="utf-8")
                         continue
                     shadow = random.Random(name + (head if art.belongs_to_head(name) else ""))
                     path.write_bytes(rules.pack([shadow.uniform(-4, 4) + size * rng.gauss(0, .05) for _ in range(FILES[name] // 4)]))
@@ -172,15 +172,15 @@ class Campaign(unittest.TestCase):
         bound = self.verify(require_valid="w4a16")
         self.assertEqual(set(bound["heads"]), {"w4a16", "w4a8"})
         self.assertNotEqual(bound["heads"]["w4a16"]["limits"], bound["heads"]["w4a8"]["limits"])
-        self.assertIn("complete=true", (self.temp / "output").read_text())
+        self.assertIn("complete=true", (self.temp / "output").read_text(encoding="utf-8"))
         rows = self.temp / f"{ctrl.SELECTION}-rows-1-1"
         self.assertEqual({path.name for path in rows.iterdir()} | {"s", "v0"}, set(rules.published("draft")))
         self.assertEqual({path.name for path in (self.out / "raw").iterdir()}, {"s", "v0"})
-        records = [json.loads(line) for line in (self.out / "errors.w4a16.jsonl").read_text().splitlines()]
+        records = [json.loads(line) for line in (self.out / "errors.w4a16.jsonl").read_text(encoding="utf-8").splitlines()]
         self.assertEqual(len(records), 288)
         self.assertTrue(all(len(record["sha256"]) == 3 and len(record["errors"]) == 3 for record in records))
         art.recheck(bound)
-        (self.out / "child.json").write_text("{}")
+        (self.out / "child.json").write_text("{}", encoding="utf-8")
         with self.assertRaises(ValueError):
             art.recheck(bound)
         with self.assertRaises(ValueError):
@@ -196,21 +196,21 @@ class Campaign(unittest.TestCase):
             elif name.startswith("limits"):
                 value = json.loads(original)
                 value["limits"]["worst"] *= 2
-                path.write_text(json.dumps(value))
+                path.write_text(json.dumps(value), encoding="utf-8")
             elif name.startswith("report"):
                 value = json.loads(original)
                 value["heads"]["w4a16"]["verdict"]["conditions"]["false_refusals"]["count"] += 1
-                path.write_text(json.dumps(value))
+                path.write_text(json.dumps(value), encoding="utf-8")
             else:
                 lines = original.decode().splitlines()
                 value = json.loads(lines[40])
                 value["errors"]["short.raw_logits[0]"][0][0] *= 9
                 lines[40] = json.dumps(value)
-                path.write_text("\n".join(lines) + "\n")
+                path.write_text("\n".join(lines) + "\n", encoding="utf-8")
             # Even a receipt that was resealed over the forged file does not help.
             sealed = json.loads(receipt)
             sealed["files"][name] = art.quant.file_digest(path)
-            (self.out / "receipt.json").write_text(json.dumps(sealed))
+            (self.out / "receipt.json").write_text(json.dumps(sealed), encoding="utf-8")
             with self.assertRaises(ValueError, msg=name):
                 self.verify()
             path.write_bytes(original)
@@ -221,13 +221,13 @@ class Campaign(unittest.TestCase):
         self.wild = {f"d2-{seed}": 40. for seed in range(3101, 3105)}
         with self.assertRaisesRegex(ValueError, "RULE FAILED for draft int4 w4a16: false_refusals. The old rule stays in force"):
             self.run_campaign()
-        self.assertTrue((self.temp / "summary.md").read_text().startswith("## RULE FAILED"))
-        self.assertIn("complete=true", (self.temp / "output").read_text())
+        self.assertTrue((self.temp / "summary.md").read_text(encoding="utf-8").startswith("## RULE FAILED"))
+        self.assertIn("complete=true", (self.temp / "output").read_text(encoding="utf-8"))
         self.assertIs(self.verify()["report"]["valid"], False)
         with self.assertRaisesRegex(ValueError, "old rule stays in force"):
             self.verify(require_valid="w4a16")
         diagnostic = self.temp / "glimmer-pass-rules-diagnostic-1-1"
-        self.assertTrue(json.loads((diagnostic / "scores.json").read_text())["scores_may_exist"])
+        self.assertTrue(json.loads((diagnostic / "scores.json").read_text(encoding="utf-8"))["scores_may_exist"])
 
     def test_an_unusable_variant_in_a_fails_the_rule_with_a_report(self):
         self.wild = {"a-1005": float("nan")}
@@ -247,7 +247,7 @@ class Campaign(unittest.TestCase):
             self.run_campaign()
         self.assertFalse((self.temp / "output").exists())
         diagnostic = self.temp / "glimmer-pass-rules-diagnostic-1-1"
-        self.assertFalse(json.loads((diagnostic / "scores.json").read_text())["scores_may_exist"])
+        self.assertFalse(json.loads((diagnostic / "scores.json").read_text(encoding="utf-8"))["scores_may_exist"])
 
 
 class StoppedControl(unittest.TestCase):

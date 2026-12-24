@@ -58,7 +58,7 @@ class CommittedList(unittest.TestCase):
                         "-c", "core.hooksPath=/dev/null", *args], cwd=self.root, check=True, capture_output=True)
 
     def save(self, value, commit=False):
-        self.path.write_text(json.dumps(value))
+        self.path.write_text(json.dumps(value), encoding="utf-8")
         if commit:
             self.git("add", "-A")
             self.git("commit", "-qm", "x")
@@ -69,7 +69,7 @@ class CommittedList(unittest.TestCase):
     def test_nothing_is_graded_before_the_commit(self):
         self.save(native_list(9), commit=True)
         other = self.root / "other.json"
-        other.write_text(json.dumps(native_list(1)))
+        other.write_text(json.dumps(native_list(1)), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "commit the list"):
             grader.committed(other, self.root)
         self.read()
@@ -107,7 +107,7 @@ class CommittedList(unittest.TestCase):
                       token_ids_sha256=inputs.TRAINING_SHA256, purpose=inputs.PURPOSE, statement="synthetic")
         path = self.root / inputs.PERMISSION
         path.parent.mkdir(parents=True)
-        path.write_text(json.dumps(record))
+        path.write_text(json.dumps(record), encoding="utf-8")
         self.git("add", "-A")
         self.git("commit", "-qm", "late")
         self.assertFalse(grader.permission_recorded(first, self.root))
@@ -138,17 +138,17 @@ class CommittedList(unittest.TestCase):
 
 
 class OpenRun(unittest.TestCase):
-    def open(self, **changes):
+    def listed(self, **changes):
         listed = dict(entry(1), **changes)
         record = dict(kind="glimmer-draft-native", files={"plan.json": "1" * 64}, executable_sha256="e" * 64)
         with patch.object(grader.misses, "download"), patch.object(grader.misses, "verify_retained", return_value=(record, {}, {})):
             return grader.open_run(listed, Path("x"))
 
     def test_only_the_listed_bytes_and_binary_are_graded(self):
-        self.open()
+        self.listed()
         for changes in (dict(outputs={"plan.json": "2" * 64}), dict(executable_sha256=None)):
             with self.assertRaisesRegex(ValueError, "committed output or binary"):
-                self.open(**changes)
+                self.listed(**changes)
 
     def test_an_entry_names_no_verdict(self):
         request = native_request("draft", "mlx", "bf16", "native-bf16kv", with_adapter=False)
@@ -165,7 +165,7 @@ class OpenRun(unittest.TestCase):
             work = Path(temporary)
             (work / "retained/rows").mkdir(parents=True)
             for name in ("native.f32le", "receipt.json"):
-                (work / "retained/rows" / name).write_text("{}")
+                (work / "retained/rows" / name).write_text("{}", encoding="utf-8")
             opened = (dict(kind=native.TRAINING, accepted=False), dict(request=training_request()), {})
             with patch.object(grader, "open_run", return_value=opened), self.assertRaisesRegex(ValueError, "must be repeated"):
                 grader.grade_run(dict(entry(1), limits=dict(training=COORD)), work, SOURCE, "first")

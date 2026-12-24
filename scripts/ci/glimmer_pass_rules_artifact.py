@@ -114,10 +114,10 @@ def draft_inputs(which):
         draft_fmt.CASES = saved
 
 
-def attempt(call):
+def attempt(call, *args):
     """None, or the reason a check refuses."""
     try:
-        call()
+        call(*args)
     except (ValueError, OSError, EOFError, KeyError) as error:
         return f"{type(error).__name__}: {error}"[:600]
     return None

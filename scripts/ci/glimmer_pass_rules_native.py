@@ -168,9 +168,9 @@ def check_coverage(component, bound, reference):
 # --- One result ----------------------------------------------------------------------------------------------------
 
 
-def attempted(call):
+def attempted(call, *args):
     """None, or the reason a check refuses. A missing or unreadable file refuses too."""
-    return sealed.attempt(call)
+    return sealed.attempt(call, *args)
 
 
 def measure(bound, lookup, native):
@@ -227,12 +227,10 @@ def grade_draft(bound, output, reference, books):
     others = {
         "candidate check": attempted(lambda: [check_candidates(native, lookup, case) for case in cases]),
         # The last case reads its rows even after a refusal, so the archived codebook packet stays complete.
-        "selector check": next(filter(None, [attempted(lambda case=case: draft.compare_actual_selector(reference, output, case, books))
-                                             for case in cases]), None)}
+        "selector check": next(filter(None, [attempted(draft.compare_actual_selector, reference, output, case, books) for case in cases]), None)}
     old = None
     if which == "first":
-        reason = next(filter(None, [attempted(lambda case=case: draft.compare_native_case(reference, output, case["name"], books))
-                                    for case in cases]), None)
+        reason = next(filter(None, [attempted(draft.compare_native_case, reference, output, case["name"], books) for case in cases]), None)
         old = dict(refused=reason is not None, reason=reason, units=old_units(lambda: misses.draft_rows(reference, output), reason))
     return finish("draft", bound, comparison, others, old)
 
@@ -244,7 +242,7 @@ def grade_adapter(bound, output, reference, factors):
     errors, reasons = measure(bound, files(bound, "v0"), native)
     comparison = rules.grade("adapter", bound["frozen"], errors, reasons)
     fixture = adapter_fmt.DATA / "peft" / factors["origin"]
-    witnesses = attempted(lambda: adapter.verify_witnesses(output, factors, fixture))
+    witnesses = attempted(adapter.verify_witnesses, output, factors, fixture)
     shadow, ungraded = files(bound, "s"), {}
     for target, planes in adapter_fmt.witness_shapes().items():
         for plane in ("residual", "adapted"):
@@ -314,6 +312,10 @@ def check_record(folder, prefix, activations):
     return attempted(records)
 
 
+def check_math(path, job, actions):
+    training.check_math(training.decode(path.read_bytes()), job, actions)
+
+
 def grade_training(bound, folder, backend, reference, old_limits):
     """Both halves of section 4. folder holds TRAINING_FILES. old_limits: the authenticated v2 limits, first input only."""
     which = bound["request"]["input"]
@@ -322,8 +324,9 @@ def grade_training(bound, folder, backend, reference, old_limits):
         raise ValueError("the training campaign used another job")
     frozen, halves, errors = bound["frozen"], {}, {}
     for half, name in (("bf16", "native.f32le"), ("fp32", "fp32.native.f32le")):
-        errors[half] = measure(bound, None, lambda _, name=name: folder / name)
-        halves[half] = attempted(lambda name=name: training.check_math(training.decode((folder / name).read_bytes()), job, actions))
+        path = folder / name
+        errors[half] = measure(bound, None, lambda _, path=path: path)
+        halves[half] = attempted(check_math, path, job, actions)
     comparison = rules.grade("training", frozen, *errors["bf16"])
     second = rules.grade_fp32(frozen, *errors["fp32"])
 
