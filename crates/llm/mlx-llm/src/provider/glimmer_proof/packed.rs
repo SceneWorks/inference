@@ -186,7 +186,7 @@ pub(in crate::provider) fn observe(
     assert_eq!(
         bytes,
         13 * capacity * global
-            + 39 * end.min(g::SLIDING_WINDOW as u64) * Kv::Bf16.row_bytes() as u64
+            + 39 * capacity.min(g::SLIDING_WINDOW as u64) * Kv::Bf16.row_bytes() as u64
     );
     if packed && case.name == "window" {
         // Reject one provisional draw across a full local window, then replay

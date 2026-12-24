@@ -676,6 +676,42 @@ fn uneven_norms(mut tensors: HashMap<String, Array>) -> HashMap<String, Array> {
     tensors
 }
 
+/// SW-7690: the draft asks before its context grows and before a block, so that the buffers it leaves
+/// behind stay inside the request's price. Nothing is computed.
+#[test]
+fn a_glimmer_draft_asks_before_its_arrays_change_size() {
+    use crate::decode::step_memory::{recorded, StepMemory};
+    mlx_rs::with_new_default_stream(Stream::cpu(), || {
+        let mut draft = arithmetic_draft(Some(core_llm::BlockDraftFamily::Glimmer));
+        draft.cfg.sliding_window = Some(512);
+        let mut prices = crate::provider::glimmer::test_step_prices(20, 64, 4);
+        // Nothing fits beside another size.
+        (prices.limit, prices.draft_row, prices.draft_key) = (1, 1, 1);
+        let _held = StepMemory::begin(prices);
+        let once = ["wait", "clear"];
+        let mut ctx = BlockDraftContext::new(0);
+        let mut append = |rows| {
+            let taps = rows_of(1, rows, draft.cfg.tap_width());
+            let (out, asked) = recorded(|| draft.append_context(&mut ctx, &taps));
+            out.unwrap();
+            asked
+        };
+        assert!(append(1).is_empty());
+        // K and V of the context take 256 bytes per row, so 64 rows fill a page.
+        assert!(append(1).is_empty());
+        assert_eq!(append(64), once);
+        let block = |rows| {
+            let embeds = rows_of(2, rows, draft.cfg.hidden_size);
+            let (out, asked) = recorded(|| draft.block(&ctx, &embeds));
+            out.unwrap();
+            asked
+        };
+        assert_eq!(block(3), once);
+        assert!(block(3).is_empty());
+        assert_eq!(block(4), once);
+    });
+}
+
 /// SW-7690: only the Glimmer draft rounds its norms, SiLU and kernel projections once. A DFlash2
 /// draft of any other family keeps MLX's own BF16 operations, bit for bit, through a whole block.
 #[test]

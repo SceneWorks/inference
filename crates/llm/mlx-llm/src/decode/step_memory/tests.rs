@@ -7,9 +7,11 @@ const PIECE: u64 = PAGE;
 #[derive(Default)]
 struct Cache {
     freed: BTreeMap<u64, usize>,
-    /// What the steps hold beside the K/V: the arrays in use and the freed ones.
+    /// What the steps hold beside the global K/V: the arrays in use and the freed ones.
     held: u64,
     peak: u64,
+    /// The local K/V of 39 layers.
+    windows: Vec<u64>,
 }
 
 impl Cache {
@@ -43,8 +45,8 @@ impl Cache {
 
     /// Eleven layers, three of them global, whose arrays are all alive at once. `block` is the
     /// number of keys that widened K/V are rounded up to. A step that fills a block of the K/V
-    /// also frees the global K/V that it outgrew.
-    fn step(&mut self, rows: u64, keys: u64, block: u64) {
+    /// also frees the global K/V that it outgrew. `window` is the same for the local K/V.
+    fn step(&mut self, rows: u64, keys: u64, [block, window]: [u64; 2]) {
         let mut live = Vec::new();
         for layer in 0..11 {
             let keys = if layer < 3 {
@@ -63,29 +65,76 @@ impl Cache {
             for _ in 0..rows.min(group) * 3 {
                 live.push(self.alloc(128 * keys));
             }
+        }
+        self.others(rows, keys, window, &mut live);
+        self.free(live);
+    }
+
+    /// The fused attention kernel holds neither widened K/V nor scores.
+    fn bf16_step(&mut self, rows: u64, keys: u64, window: u64) {
+        let mut live = Vec::new();
+        self.others(rows, keys, window, &mut live);
+        self.free(live);
+    }
+
+    fn others(&mut self, rows: u64, keys: u64, window: u64, live: &mut Vec<u64>) {
+        for _ in 0..11 {
             for width in [6656, 19968, 19968, 19968, 6656, 4096, 256, 256, 4096, 6656] {
                 live.push(self.alloc(2 * rows * width));
             }
         }
+        // The head's product, then FP32 logits through the output multiplier and the soft cap.
+        for bytes in [2, 4, 4, 4] {
+            live.push(self.alloc(bytes * rows * core_llm::glimmer::VOCAB_SIZE as u64));
+        }
+        self.windows(keys, window);
         if (keys - rows).div_ceil(KEYS) != keys.div_ceil(KEYS) {
             let outgrown: Vec<_> = (0..26)
                 .map(|_| self.alloc(512 * ((keys - rows).next_multiple_of(KEYS))))
                 .collect();
             live.extend(outgrown);
         }
-        self.free(live);
     }
+
+    /// Every local layer writes its K/V into new buffers. The old ones are free once their layer
+    /// has run, eleven layers later.
+    fn windows(&mut self, keys: u64, block: u64) {
+        let size = 512 * keys.min(WINDOW).next_multiple_of(block).min(WINDOW);
+        let old = std::mem::take(&mut self.windows);
+        for i in 0..2 * 39_usize {
+            if let Some(&done) = i.checked_sub(2 * 9).and_then(|i| old.get(i)) {
+                self.free(vec![done]);
+            }
+            let new = self.alloc(size);
+            self.windows.push(new);
+        }
+        self.free(old.into_iter().skip(2 * 39 - 2 * 9).collect());
+    }
+}
+
+/// What the price holds for the local K/V in use.
+fn windows_in_use(end: u64) -> u64 {
+    39 * 1024 * end.next_multiple_of(KEYS).min(WINDOW)
 }
 
 /// Run steps whose row counts repeat `rows` over `new` tokens after a prompt. Return the peak, the
 /// limit and the number of releases.
-fn run(prompt: usize, new: u32, rows: &[u64], block: u64, check: bool) -> (u64, u64, usize) {
+fn run(
+    prompt: usize,
+    new: u32,
+    rows: &[u64],
+    blocks: [u64; 2],
+    [periodic, check]: [bool; 2],
+) -> (u64, u64, usize) {
     let width = *rows.iter().max().unwrap() as u32 - 1;
     let prices = crate::provider::glimmer::test_step_prices(prompt, new, width);
     let _held = StepMemory::begin(prices);
     let mut cache = Cache::default();
     let end = prompt as u64 + u64::from(new);
     let mut keys = prompt as u64;
+    cache.windows(keys, blocks[1]);
+    let mut release = crate::decode::BufferRelease::new();
+    release.count(1);
     for &rows in rows.iter().cycle() {
         keys += rows;
         if keys > end {
@@ -96,47 +145,75 @@ fn run(prompt: usize, new: u32, rows: &[u64], block: u64, check: bool) -> (u64, 
             assert_eq!(asked, ["wait", "clear"]);
             cache.clear();
         }
-        cache.step(rows, keys, block);
+        cache.step(rows, keys, blocks);
+        if release.count(rows as usize) && periodic {
+            cache.clear();
+        }
     }
-    (cache.peak, prices.limit, StepMemory::releases())
+    let limit = prices.limit + windows_in_use(end);
+    (cache.peak, limit, StepMemory::releases())
 }
 
 const PLAIN: &[u64] = &[1];
 const DEPTH: &[u64] = &[4];
 const CHANGING: &[u64] = &[1, 13, 2, 7, 4, 9, 3, 11, 5, 8, 6, 12, 10];
 
-/// Growing K/V at a fixed depth and changing depths both outgrow the price without the check, and
-/// neither does with it.
+const WHOLE: [u64; 2] = [KEYS, KEYS];
+
+/// Every case stays inside the price with the check, even without the release that every loop makes
+/// after 256 tokens. The last column says whether the case needs the check beside that release.
 #[test]
 fn cached_sizes_stay_inside_the_price() {
-    for (prompt, new, rows) in [
-        (17_161, 8_192, PLAIN),
-        (17_161, 8_192, DEPTH),
-        (17_161, 2_048, CHANGING),
-        (126_976, 4_096, PLAIN),
-        (126_976, 4_096, DEPTH),
-        (126_976, 4_096, CHANGING),
-        (20, 8_192, PLAIN),
-        (20, 4_096, CHANGING),
+    for (prompt, new, rows, needed) in [
+        (17_161, 8_192, PLAIN, false),
+        (17_161, 8_192, DEPTH, false),
+        (17_161, 2_048, CHANGING, false),
+        (126_976, 4_096, PLAIN, false),
+        (126_976, 4_096, DEPTH, false),
+        (126_976, 4_096, CHANGING, true),
+        (20, 8_192, PLAIN, false),
+        (20, 2_048, PLAIN, false),
+        (20, 4_096, CHANGING, true),
     ] {
-        let (peak, limit, releases) = run(prompt, new, rows, KEYS, true);
-        println!("{prompt} + {new} {rows:?}: peak {peak}, limit {limit}, {releases} releases");
-        assert!(peak <= limit, "{prompt} {rows:?}: {peak} > {limit}");
+        let peak = |periodic, check| run(prompt, new, rows, WHOLE, [periodic, check]);
+        let (checked, limit, releases) = peak(false, true);
+        let [(both, ..), (periodic, ..), (neither, ..)] =
+            [peak(true, true), peak(true, false), peak(false, false)];
+        println!("{prompt} + {new} {rows:?}: limit {limit}, check {checked} ({releases} releases), both {both}, periodic {periodic}, neither {neither}");
+        assert!(checked <= limit && both <= limit, "{prompt} {rows:?}");
         let steps = u64::from(new) * rows.len() as u64 / rows.iter().sum::<u64>();
         assert!(releases as u64 <= steps, "{prompt} {rows:?}");
-        let (unchecked, _, _) = run(prompt, new, rows, KEYS, false);
-        assert!(
-            unchecked > limit,
-            "{prompt} {rows:?}: {unchecked} <= {limit}"
-        );
+        assert_eq!(periodic > limit, needed, "{prompt} {rows:?}");
+    }
+}
+
+/// The BF16 and INT4 builds have only the periodic release. The rest of their price covers what a
+/// growing local window leaves behind between two of them. INT4 has the same terms and fewer live
+/// layers. This leaves out the driver's own share of the price.
+#[test]
+fn growing_local_windows_fit_the_bf16_price() {
+    for (rows, block, fits) in [(1, KEYS, true), (4, KEYS, true), (1, 1, false)] {
+        let price = crate::provider::glimmer::test_bf16_step_price(20, 2_048, rows as u32 - 1);
+        let mut cache = Cache::default();
+        cache.windows(20, block);
+        let mut release = crate::decode::BufferRelease::new();
+        release.count(1);
+        for keys in (20..=2_068).step_by(rows).skip(1) {
+            cache.bf16_step(rows as u64, keys, block);
+            if release.count(rows) {
+                cache.clear();
+            }
+        }
+        println!("{rows} rows, blocks of {block}: {} of {price}", cache.peak);
+        assert_eq!(cache.peak <= price, fits, "{rows} {block}");
     }
 }
 
 /// Widening to whole key blocks removes most of the growth between two periodic releases.
 #[test]
 fn whole_key_blocks_leave_fewer_sizes_behind() {
-    let (blocks, ..) = run(19_201, 254, PLAIN, KEYS, false);
-    let (pages, ..) = run(19_201, 254, PLAIN, 1, false);
+    let (blocks, ..) = run(19_201, 254, PLAIN, WHOLE, [false; 2]);
+    let (pages, ..) = run(19_201, 254, PLAIN, [1, KEYS], [false; 2]);
     println!("{blocks} with blocks, {pages} without");
     assert!(blocks < pages / 2);
 }
@@ -156,6 +233,36 @@ fn a_release_needs_a_new_size() {
     assert_eq!(step(1, &[2_001, 2_011]), 0);
     assert_eq!(step(1, &[2_002]), 2);
     assert_eq!(step(1, &[2_003]), 0);
+}
+
+/// A step counts the new copy of every local K/V and three FP32 copies of its logits.
+#[test]
+fn local_windows_and_logits_are_counted() {
+    let mut prices = crate::provider::glimmer::test_step_prices(20, 4_096, 3);
+    prices.limit = u64::MAX;
+    let _held = StepMemory::begin(prices);
+    let mut rest = Vec::new();
+    for (rows, keys, window) in [(1, 300, 512), (4, 300, 512), (1, 3_000, WINDOW)] {
+        before_step(rows, &[keys]).unwrap();
+        LEDGER.with_borrow(|l| {
+            let held = &l.as_ref().unwrap().held;
+            let class = Class::Window {
+                lane: 0,
+                keys: window,
+            };
+            assert_eq!(held[&class], 39 * 1024 * window);
+            let keys = keys.next_multiple_of(SCORE_KEYS);
+            let class = Class::Rows {
+                lane: 0,
+                rows,
+                keys,
+            };
+            let [.., scratch] = (prices.step)(rows, keys).unwrap();
+            rest.push((held[&class] - scratch) / rows);
+        });
+    }
+    let logits = 12 * core_llm::glimmer::VOCAB_SIZE as u64;
+    assert_eq!(rest, [prices.row + logits; 3]);
 }
 
 /// The draft's context grows too.

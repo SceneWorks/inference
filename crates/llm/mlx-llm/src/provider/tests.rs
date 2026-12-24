@@ -1164,7 +1164,7 @@ fn video_mrope_positions_split_frames() {
 
 /// A whitespace WordLevel tokenizer over `t0..t{vocab-1}`, so every id decodes to a distinct
 /// piece and the streamed deltas are the generated ids one-for-one.
-fn word_tokenizer(vocab: usize) -> Tokenizer {
+pub(super) fn word_tokenizer(vocab: usize) -> Tokenizer {
     let entries: Vec<String> = (0..vocab).map(|i| format!("\"t{i}\": {i}")).collect();
     Tokenizer::from_json(&format!(
         r#"{{"version": "1.0", "added_tokens": [], "normalizer": null,
