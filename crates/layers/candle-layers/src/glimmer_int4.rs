@@ -160,6 +160,11 @@ pub mod w4a16_proof {
         f();
     }
 
+    /// Whether an arm replaces the tiled products of every call.
+    pub fn active() -> bool {
+        CONTROL.get().is_some()
+    }
+
     pub(super) fn control() -> Option<(Arm, Witness)> {
         CONTROL.get()
     }

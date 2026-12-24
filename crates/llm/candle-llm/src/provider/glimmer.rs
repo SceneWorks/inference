@@ -371,7 +371,7 @@ pub(super) fn request_bytes(
 /// FP32 norm temporaries beside gate/up, attention, logits, and vision even
 /// though these operations execute serially.
 ///
-/// BF16 and W8A16 continuations need less than this: their weight products use
+/// Continuations need less than this: their weight products use
 /// no scratch, a LoRA residual stays within the factors' own per-row workspace,
 /// and [`attention_bytes`] covers their attention.
 fn row_bytes(model: &CausalLm, route: DecodeRoute, prompt: usize, max_new: u32) -> Option<u64> {
@@ -895,8 +895,7 @@ impl LlamaProvider {
         Ok(prefilled)
     }
 
-    /// A packed row for the padded wave of the modes that multiply all sequences at once and
-    /// for the per-position inspection APIs. No other prefill needs this full row.
+    /// A packed row for the per-position inspection APIs. No prefill needs this full row.
     pub(super) fn glimmer_embeds(
         &self,
         model: &CausalLm,
@@ -955,12 +954,12 @@ impl LlamaProvider {
     }
 }
 
-/// Left-padding uses the largest prompt and budget for every lane. BF16 and
-/// W8A16 need less than this: they multiply one lane's tile at a time, straight
-/// into the wave cache, without masks. Of the packed rows they hold only one
-/// tile and at most one media item per lane. The other modes keep
-/// packed rows until the scheduler returns. Compaction replaces a single
-/// K or V buffer at a time. The largest such buffer is a global layer.
+/// Left-padding uses the largest prompt and budget for every lane. A wave needs
+/// less than this: it multiplies one lane's tile at a time, straight into the
+/// wave cache, without masks, and of the packed rows it holds only one tile and at
+/// most one media item per lane. The inspection APIs keep the full packed row.
+/// Compaction replaces a single K or V buffer at a time. The largest such buffer
+/// is a global layer.
 pub(super) fn batch_bytes(
     model: &CausalLm,
     prompt: usize,

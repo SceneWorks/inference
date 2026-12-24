@@ -101,6 +101,11 @@ pub mod glimmer_q4_proof {
         f();
     }
 
+    /// Whether the proof expects its tiles from every packed attention call.
+    pub fn active() -> bool {
+        CONTROL.get().is_some()
+    }
+
     pub(super) fn control() -> Option<Control> {
         CONTROL.get()
     }

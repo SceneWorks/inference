@@ -744,8 +744,7 @@ def candle_lookup_key(ids):
 
 def tiled_snapshots(document):
     """Whether this mode keeps prefix snapshots only between whole tiles."""
-    request=document['request']
-    return request['backend']!='mlx' and (request['build'],request['mode']) in (('bf16','native-bf16kv'),('candle_q8','w8a16-bf16kv'))
+    return document['request']['backend']!='mlx'
 
 
 def verify_second_turn(document,turns):

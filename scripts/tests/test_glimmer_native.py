@@ -561,7 +561,7 @@ class NativeGlimmerMetadata(unittest.TestCase):
     def test_tiled_snapshots_need_a_warm_second_turn_equal_to_an_empty_cache(self):
         first,image=({case['name']:case['input_ids'] for case in controller.quant_art.cases()}[name] for name in ('window','image'))
         prompt=first[:2350]+image
-        for build,mode in (('bf16','native-bf16kv'),('candle_q8','w8a16-bf16kv')):
+        for build,mode in (('bf16','native-bf16kv'),('candle_q8','w8a16-bf16kv'),('int4','w4a8-q4kv'),('nvfp4','mixed-nvfp4kv')):
             doc=dict(request=request('draft','candle-cuda',build,mode,True,False),draft={},adapter=None)
             order=((None,False,0),('plain',False,2304),(None,True,0),('plain',True,0),('draft',False,2304),('draft',True,2304))
             tier=doc['request']['draft_tier'];precision=tier if tier=='bf16' else tier+'-w4a16'
@@ -600,10 +600,11 @@ class NativeGlimmerMetadata(unittest.TestCase):
                        cold_key=key,warm_key=key,fresh_key=key,foreign_key=foreign_key,foreign_fresh_key=foreign_key,foreign_identity=controller.key_hash(foreign_key),
                        foreign_max_hit_tokens=0,active_adapter_key=None,foreign_adapter_key='foreign-adapter',foreign_adapter_hit_tokens=0)
             return controller.verify_prefix(doc,value)
-        self.assertEqual(warm(0,'bf16','native-bf16kv'),0)
-        self.assertEqual(warm(5,'nvfp4','mixed-nvfp4kv'),5)
-        with self.assertRaises(ValueError):warm(5,'bf16','native-bf16kv')
-        with self.assertRaises(ValueError):warm(0,'nvfp4','mixed-nvfp4kv')
+        for build,mode in (('bf16','native-bf16kv'),('nvfp4','mixed-nvfp4kv')):
+            self.assertEqual(warm(0,build,mode),0)
+            with self.assertRaises(ValueError):warm(5,build,mode)
+        for backend in ('candle-cuda','mlx'):
+            self.assertEqual(controller.tiled_snapshots(dict(request=dict(backend=backend))),backend!='mlx')
 
     def test_archived_selector_rows_fail_closed(self):
         doc=dict(draft={'revision':'exact','sha256':{'model.safetensors':'c'*64}})
