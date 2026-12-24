@@ -6,6 +6,7 @@ no limits, always records accepted=false, and cannot be read as a proof.
 """
 import json
 import math
+import shutil
 import statistics
 
 from scripts.ci import glimmer_mlx_speed_probe as mlx_speed
@@ -257,10 +258,26 @@ def verify_child(document, child, bindings, plan_sha):
     if any(child[k] != value for k, value in expected.items()):
         raise ValueError('kernel probe child source, reference or scope changed')
     runtime = child['runtime']
-    parity.exact_keys(runtime, parity.RUNTIME_STRINGS | parity.RUNTIME_INTEGERS-{'parity_extra_bytes'} | parity.RUNTIME_NULLS, 'kernel probe runtime')
+    if request['policy'] == mlx_speed.POLICY:
+        mlx_speed.verify_runtime(runtime)
+    else:
+        parity.exact_keys(runtime, parity.RUNTIME_STRINGS | parity.RUNTIME_INTEGERS-{'parity_extra_bytes'} | parity.RUNTIME_NULLS, 'kernel probe runtime')
     g.quant_native.verify_identity(document, runtime)
     g.verify_pair(document, runtime)
     return summarize(request, child['generation'])
+
+
+def retain(out, folder, error):
+    """Keep the measurements of a refused run beside its logs. Never masks the refusal."""
+    path = out/'rows/native.json'
+    try:
+        if not path.exists():
+            return
+        if native.linked(path) or not path.is_file() or path.stat().st_size > REPORT_BYTES:
+            raise ValueError('unsafe or oversized measurements')
+        shutil.copyfile(path, folder/'native.json')
+    except (OSError, ValueError) as problem:
+        error.add_note(f'Kernel probe measurements not retained: {type(problem).__name__}: {problem}')
 
 
 def seal(out, document, run, attempt, *, bindings, plan_sha, **execution):

@@ -1405,6 +1405,8 @@ def execute(kind,document):
             write(diagnostic,dict(accepted=False,kind=prefix,source_sha=source,run_id=run,run_attempt=attempt,failure=type(error).__name__,**diagnostics))
         if not q8_only and not window_only:
             quant_native.copy_diagnostics(work,out,diagnostic.parent,policy)
+        if kernel_probe.active(document):
+            kernel_probe.retain(out,diagnostic.parent,error)
         misses.retain(error,diagnostic.parent,child,document,run,attempt)
         raise
 

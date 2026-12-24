@@ -1,5 +1,6 @@
 //! Timing diagnosis of the MLX Q8 target and its draft. It accepts nothing: it reports raw wall
 //! times, the share of each phase, and whether every variant kept the product's logits.
+use super::super::record::speed as record;
 use super::*;
 use crate::decode::{BlockDraftHost, LogitsScope, SpeculativeTarget, TappedCausalLm};
 use crate::models::BlockDraftContext;
@@ -10,35 +11,27 @@ use mlx_layers::exec_policy::{materialize, materialize_all};
 use mlx_layers::proof_timing::{self, After, Arm, Report, PRODUCT};
 use mlx_layers::QuantizedLinear;
 use mlx_rs::ops::indexing::TryIndexOp;
+use record::{BLOCKS, LONG, ROWS, SAMPLES, SERVED, STEPS};
 
 pub(in super::super) const POLICY: &str = "glimmer-draft-native-mlx-q8-speed-cv-v1";
-/// Measured repetitions of one matrix product, after two unmeasured ones.
-const SAMPLES: usize = 15;
-/// Measured forwards of one arm, after one that copies the shared KV snapshot.
-const STEPS: usize = 12;
-const ROWS: [i32; 3] = [1, 2, 4];
-/// The long prompt is this prefix of the frozen long case, past the 2,048-row window.
-const LONG: usize = 2560;
-const SERVED: u32 = 96;
 
-const fn arm(after: After, keep_tables: bool) -> Arm {
+/// The timing arm behind a name of the record.
+fn arm(name: &str) -> Arm {
+    let (after, keep_tables, split) = match name {
+        "product" => return PRODUCT,
+        "kept_tables" => (After::Wait, true, false),
+        "submit" => (After::Submit, false, false),
+        "submit_kept_tables" => (After::Submit, true, false),
+        "lazy_kept_tables" => (After::Nothing, true, false),
+        "split" => (PRODUCT.after, PRODUCT.keep_tables, true),
+        _ => panic!("unknown timing arm {name}"),
+    };
     Arm {
         after,
         keep_tables,
-        split: false,
+        split,
     }
 }
-const ARMS: [(&str, Arm); 5] = [
-    ("product", PRODUCT),
-    ("kept_tables", arm(After::Wait, true)),
-    ("submit", arm(After::Submit, false)),
-    ("submit_kept_tables", arm(After::Submit, true)),
-    ("lazy_kept_tables", arm(After::Nothing, true)),
-];
-const SPLIT: Arm = Arm {
-    split: true,
-    ..PRODUCT
-};
 
 fn ns(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_nanos()).unwrap()
@@ -56,21 +49,15 @@ fn timed(mut f: impl FnMut() -> Array) -> Vec<u64> {
 }
 
 fn report(report: &Report) -> Value {
-    let phases = report
-        .phases
-        .iter()
-        .map(|(name, p)| {
-            (
-                (*name).to_owned(),
-                json!({"calls":p.calls,"rows":p.rows,"ns":p.ns}),
-            )
-        })
-        .collect::<serde_json::Map<_, _>>();
-    json!({"waits":report.waits,"phases":phases})
+    let phases = report.phases.iter();
+    record::report(
+        report.waits,
+        phases.map(|(name, p)| (*name, [p.calls, p.rows, p.ns])),
+    )
 }
 
 /// One MLP matrix of each kind, made here: a product's time does not depend on its weights.
-fn matrices() -> Value {
+fn matrices() -> Vec<Value> {
     let (wide, hidden) = (3 * g::HIDDEN_SIZE as i32, g::HIDDEN_SIZE as i32);
     let ones = |shape: &[i32], dtype| {
         let a = mlx_rs::ops::ones_dtype(shape, dtype).unwrap();
@@ -93,33 +80,37 @@ fn matrices() -> Value {
         bias: None,
     };
     let tiny = ones(&[1], Dtype::Float32);
+    let widened = || {
+        let wide = |a: &Array| a.as_dtype(Dtype::Float32).unwrap();
+        mlx_rs::ops::concatenate_axis(&[wide(&packed.scales), wide(&packed.biases)], 0).unwrap()
+    };
     let mut out = vec![
-        json!({"name":"empty_wait","rows":1,"ns":timed(|| tiny.square().unwrap())}),
-        json!({"name":"widen_tables","rows":1,"ns":timed(|| {
-            let wide = |a: &Array| a.as_dtype(Dtype::Float32).unwrap();
-            mlx_rs::ops::concatenate_axis(&[wide(&packed.scales), wide(&packed.biases)], 0).unwrap()
-        })}),
+        record::measurement("empty_wait", 1, &timed(|| tiny.square().unwrap())),
+        record::measurement("widen_tables", 1, &timed(widened)),
     ];
-    for rows in [1, 2, 4, 16, 128] {
+    for rows in BLOCKS {
         let x = ones(&[1, rows, hidden], Dtype::Bfloat16);
         let y = ones(&[1, rows, wide], Dtype::Bfloat16);
-        let mut add = |name: &str, ns| out.push(json!({"name":name,"rows":rows,"ns":ns}));
         let product = || mlx_layers::glimmer_q8::decoder_affine(&packed, &x).unwrap();
-        add("packed_product", timed(product));
-        add(
-            "packed_kept_tables",
-            proof_timing::run(arm(After::Wait, true), || timed(product)).0,
-        );
-        // MLX's own multi-row kernel reads the weights once for a block. Its rounding differs.
-        add("packed_mlx_block", timed(|| packed.forward(&x).unwrap()));
         let rowwise =
             |by_row| mlx_layers::glimmer_q8::decoder_projection(&dense, &y, by_row).unwrap();
-        add("dense_by_row", timed(|| rowwise(true)));
-        add("dense_block", timed(|| rowwise(false)));
+        for name in record::PRODUCTS {
+            let ns = match name {
+                "packed_product" => timed(product),
+                "packed_kept_tables" => proof_timing::run(arm("kept_tables"), || timed(product)).0,
+                // MLX's own multi-row kernel reads the weights once for a block. Its rounding
+                // differs.
+                "packed_mlx_block" => timed(|| packed.forward(&x).unwrap()),
+                "dense_by_row" => timed(|| rowwise(true)),
+                "dense_block" => timed(|| rowwise(false)),
+                _ => panic!("unknown matrix product {name}"),
+            };
+            out.push(record::measurement(name, rows, &ns));
+        }
     }
     proof_timing::clear_tables();
     mlx_rs::memory::clear_cache();
-    json!(out)
+    out
 }
 
 /// A prompt's KV and target rows, computed in the pieces serving uses.
@@ -177,14 +168,14 @@ fn prompt_times(
     target: &TappedCausalLm<'_>,
     name: &str,
     ids: &[i32],
-    arms: &[(&str, Arm)],
+    arms: &[&str],
 ) -> (Value, ContiguousKvCache, Array, Vec<i32>) {
     let mut prefills = Vec::new();
     let mut seed = None;
-    for &(label, arm) in arms {
+    for name in arms {
         let start = Instant::now();
-        let (out, seen) = proof_timing::run(arm, || prefill(target, ids));
-        prefills.push(json!({"arm":label,"ns":ns(start),"report":report(&seen)}));
+        let (out, seen) = proof_timing::run(arm(name), || prefill(target, ids));
+        prefills.push(record::prefill(name, ns(start), report(&seen)));
         if seed.is_none() {
             seed = Some(out);
         }
@@ -213,22 +204,26 @@ fn prompt_times(
         if pass == 1 {
             order.reverse();
         }
-        for (label, arm) in order {
+        for name in order {
             for rows in ROWS {
                 let ((times, logits), seen) =
-                    proof_timing::run(arm, || steps(target, &cache, &tokens, rows));
+                    proof_timing::run(arm(name), || steps(target, &cache, &tokens, rows));
                 let equal = logits
                     .iter()
                     .zip(&expected)
                     .filter(|(a, b)| a.iter().zip(*b).all(|(a, b)| a.to_bits() == b.to_bits()))
                     .count();
-                measured.push(json!({"arm":label,"pass":pass,"rows":rows,"ns":times,
-                    "compared":logits.len(),"equal":equal,"report":report(&seen)}));
+                measured.push(record::step(
+                    (name, pass, rows),
+                    &times,
+                    [logits.len(), equal],
+                    report(&seen),
+                ));
             }
         }
     }
     (
-        json!({"case":name,"tokens":ids.len(),"prefill":prefills,"steps":measured}),
+        record::prompt(name, ids.len(), prefills, measured),
         cache,
         hidden,
         tokens,
@@ -242,7 +237,7 @@ fn draft_times(
     cache: &ContiguousKvCache,
     hidden: &Array,
     tokens: &[i32],
-) -> Value {
+) -> Vec<Value> {
     let evaluate = |ctx: &BlockDraftContext| materialize_all(ctx.arrays()).unwrap();
     let base = cache.offset();
     let start = base - hidden.shape()[1];
@@ -250,7 +245,11 @@ fn draft_times(
     let mut ctx = draft.new_context(start);
     draft.append_context(&mut ctx, hidden).unwrap();
     evaluate(&ctx);
-    let mut out = vec![json!({"name":"prompt_context","rows":hidden.shape()[1],"ns":[ns(begin)]})];
+    let mut out = vec![record::measurement(
+        "prompt_context",
+        hidden.shape()[1],
+        &[ns(begin)],
+    )];
     for rows in ROWS {
         let taps = hidden.try_index((.., ..rows, ..)).unwrap();
         materialize(&taps).unwrap();
@@ -264,12 +263,12 @@ fn draft_times(
             })
             .skip(2)
             .collect();
-        out.push(json!({"name":"committed_context","rows":rows,"ns":times}));
+        out.push(record::measurement("committed_context", rows, &times));
     }
     let cfg = draft.config();
     let mut block = vec![tokens[0]];
     block.resize(cfg.block_size, cfg.mask_token_id as i32);
-    for proposed in [1, 3] {
+    for proposed in record::PROPOSALS {
         let propose = || {
             let embeds = target.embed_for_block_draft(&input_ids(&block)).unwrap();
             draft
@@ -283,26 +282,21 @@ fn draft_times(
                 )
                 .unwrap()
         };
-        out.push(json!({"name":"proposal","rows":proposed,"ns":timed(propose)}));
+        out.push(record::measurement(
+            "proposal",
+            proposed as i32,
+            &timed(propose),
+        ));
     }
-    json!(out)
+    out
 }
 
-fn served(provider: &LlamaProvider, proof: &NativeProof) -> Value {
+fn served(provider: &LlamaProvider, proof: &NativeProof) -> Vec<Value> {
     let mut req = request(&proof.reference, "video");
     req.max_new_tokens = 1;
     let mut out = Vec::new();
     let mut plain: Option<Vec<i32>> = None;
-    let fast = arm(After::Submit, true);
-    for (label, arm, limit, depth) in [
-        ("product", PRODUCT, 1, 0),
-        ("product", PRODUCT, SERVED, 0),
-        ("product", PRODUCT, SERVED, 1),
-        ("product", PRODUCT, SERVED, 3),
-        ("submit_kept_tables", fast, SERVED, 0),
-        ("submit_kept_tables", fast, SERVED, 1),
-        ("submit_kept_tables", fast, SERVED, 3),
-    ] {
+    for (name, limit, depth) in record::REQUESTS {
         req.max_new_tokens = limit;
         req.speculative = Some(if depth == 0 {
             Speculative::Off
@@ -311,21 +305,22 @@ fn served(provider: &LlamaProvider, proof: &NativeProof) -> Value {
         });
         provider.clear_prefix_cache();
         let ((text, events, _, elapsed), _) =
-            proof_timing::run(arm, || observe(provider, &req, false));
+            proof_timing::run(arm(name), || observe(provider, &req, false));
         let decode = text.decode.as_ref().unwrap();
         if limit == SERVED && plain.is_none() {
             plain = Some(events.tokens.clone());
         }
         let same = plain.as_ref().is_none_or(|p| *p == events.tokens);
-        out.push(json!({"arm":label,"limit":limit,"requested_depth":depth,
-            "effective_depth":decode.draft_tokens,"prompt_tokens":text.usage.prompt_tokens,
-            "generated_tokens":text.usage.generated_tokens,"elapsed_ns":elapsed,
-            "target_forwards":decode.target_forwards,"verify_steps":decode.verify_steps,
-            "proposed_tokens":decode.proposed_tokens,"accepted_tokens":decode.accepted_tokens,
-            "same_tokens":same}));
+        out.push(record::served(
+            (name, limit, depth),
+            &text.usage,
+            decode,
+            elapsed,
+            same,
+        ));
     }
     provider.clear_prefix_cache();
-    json!(out)
+    out
 }
 
 pub(in super::super) fn diagnostic(provider: &LlamaProvider, proof: &NativeProof) -> Value {
@@ -339,17 +334,22 @@ pub(in super::super) fn diagnostic(provider: &LlamaProvider, proof: &NativeProof
         let case = proof.reference.case(name).unwrap();
         case.input_ids.iter().map(|&id| id as i32).collect()
     };
+    let publish = |part: &str, values: &[Value]| record::publish(part, &json!(values));
     let matrices = matrices();
-    let arms = [&ARMS[..], &[("split", SPLIT)]].concat();
-    let (short, cache, hidden, tokens) = prompt_times(&target, "short", &ids("short"), &arms);
+    publish("matrices", &matrices);
+    let (short, cache, hidden, tokens) =
+        prompt_times(&target, "short", &ids("short"), &record::ARMS);
+    record::publish("prompt", &short);
     let drafted = draft_times(&target, draft, &cache, &hidden, &tokens);
+    publish("draft", &drafted);
     drop((cache, hidden));
     mlx_rs::memory::clear_cache();
     let long = &ids("long")[..LONG];
-    let few = [ARMS[0], ARMS[3], ("split", SPLIT)];
-    let (long, ..) = prompt_times(&target, "long", long, &few);
+    let (long, ..) = prompt_times(&target, "long", long, &record::LONG_ARMS);
+    record::publish("prompt", &long);
     mlx_rs::memory::clear_cache();
     let served = served(provider, proof);
+    publish("served", &served);
     proof_timing::clear_tables();
-    json!({"accepted":false,"matrices":matrices,"prompts":[short,long],"draft":drafted,"served":served})
+    record::generation(matrices, [short, long], drafted, served)
 }

@@ -19,8 +19,16 @@ REQUESTS = (('product', 1, 0), *((arm, SERVED, depth) for arm in ('product', 'su
 SOURCES = ('scripts/ci/glimmer_kernel_probe.py', 'scripts/ci/glimmer_mlx_speed_probe.py',
            'crates/layers/mlx-layers/src/proof_timing.rs', 'crates/layers/mlx-layers/src/glimmer_q8.rs',
            'crates/layers/mlx-layers/src/attention.rs',
+           'crates/llm/mlx-llm/src/provider/glimmer_proof/record.rs',
            'crates/llm/mlx-llm/src/provider/glimmer_draft_proof/serving.rs',
            'crates/llm/mlx-llm/src/provider/glimmer_draft_proof/serving/speed.rs')
+# The runtime fields that glimmer_proof/record.rs writes. speed_probe_record.json holds one such record.
+STRINGS = {'build', 'mode', 'repo', 'revision', 'config_sha256', 'device', 'local_kv', 'global_kv', 'activation', 'layer_residency',
+           'offload_policy', 'draft_precision', 'draft_sha256', 'draft_revision'}
+INTEGERS = {'load_required_bytes', 'working_room_bytes', 'peak_allocated_bytes'}
+# This route loads no adapter and measures no settled BF16 footprint.
+NULLS = {'settled_load_footprint_bytes', 'bf16_transfer', 'adapter_transfer_refusal', 'adapter_digest', 'adapter_origin',
+         'adapter_base_revision'}
 NOTES = ('The split arm waits before and after every phase, so its total is longer than the product.',
          'between is the work the phase inputs still needed: norms, rotation, activations and KV updates. The final norm, '
          'the head and the graph building outside a phase are the step time that no phase holds.',
@@ -34,6 +42,14 @@ def route(kind, request):
             or any(request[k] is not None for k in ('adapter_origin', 'adapter_digest', 'adapter_reference', 'adapted_bf16_reference'))):
         raise ValueError('the Glimmer kernel probe requires its exact resident draft build without an adapter')
     return dict(samples=SAMPLES, steps=STEPS, long_prompt=LONG, served_tokens=SERVED)
+
+
+def verify_runtime(runtime):
+    from scripts.ci.glimmer_kernel_probe import exact
+    exact(runtime, STRINGS | INTEGERS | NULLS | {'supports_lora_adapter'}, 'MLX runtime')
+    if (any(type(runtime[key]) is not str for key in STRINGS) or any(type(runtime[key]) is not int for key in INTEGERS)
+            or any(runtime[key] is not None for key in NULLS) or runtime['supports_lora_adapter'] is not False):
+        raise ValueError('wrong speed probe runtime value')
 
 
 def times(values, n):
