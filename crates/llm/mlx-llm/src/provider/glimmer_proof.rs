@@ -972,6 +972,7 @@ fn bf16_native_reference_and_generation() {
             sequential_prefill(&dir, reference.case("short").unwrap(), &short.unwrap());
         }
     });
+    reference::require_limits().unwrap();
     crate::model_inference_device::record_model_inference_device();
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer_proof::bf16_native_reference_and_generation");

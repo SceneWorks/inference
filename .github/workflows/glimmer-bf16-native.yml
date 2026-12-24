@@ -1,0 +1,204 @@
+name: Native Glimmer BF16 proof with v2 limits
+
+# A separate registered manual profile. It wraps the unchanged model proof runner.
+on:
+  workflow_call:
+    inputs:
+      request:
+        description: 'Exact glimmer-bf16-native JSON: source, backend, resource policy, sealed BF16 reference and v2 limits'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      runner: ${{ steps.plan.outputs.runner }}
+      proof: ${{ steps.plan.outputs.proof }}
+      sha256: ${{ steps.plan.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: '0.12.3'
+          enable-cache: false
+      - name: Bind exact source, policy, reference and limits (metadata only)
+        id: plan
+        shell: bash
+        env:
+          GLIMMER_BF16_NATIVE_REQUEST: ${{ inputs.request }}
+        run: |
+          uv python install 3.12.10 --managed-python --no-bin --no-config
+          PYTHON="$(uv python find 3.12.10 --managed-python --no-project --no-config)"
+          "$PYTHON" -I scripts/ci/glimmer_bf16_native.py --plan --request-env GLIMMER_BF16_NATIVE_REQUEST --expected-sha "$GITHUB_SHA" > "$RUNNER_TEMP/glimmer-bf16-native-plan.json"
+          "$PYTHON" -I - <<'PYTHON'
+          import hashlib, json, os
+          from pathlib import Path
+          plan = json.loads((Path(os.environ['RUNNER_TEMP']) / 'glimmer-bf16-native-plan.json').read_bytes())
+          canonical = (json.dumps(plan, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n').encode('utf-8')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              print('runner=' + json.dumps(plan['runner'], separators=(',', ':')), file=output)
+              print('proof=' + json.dumps(plan['proof'], separators=(',', ':')), file=output)
+              print('sha256=' + hashlib.sha256(canonical).hexdigest(), file=output)
+          PYTHON
+
+  native:
+    name: Standalone native BF16 proof graded with v1 and v2 limits
+    needs: plan
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ${{ fromJSON(needs.plan.outputs.runner) }}
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GLIMMER_NATIVE_CWD: ${{ format('glimmer-bf16-native-src-{0}-{1}', github.run_id, github.run_attempt) }}
+      GLIMMER_BF16_NATIVE_REQUEST: ${{ inputs.request }}
+      GLIMMER_BF16_NATIVE_PLAN_SHA256: ${{ needs.plan.outputs.sha256 }}
+      MODEL_PROOF_REQUEST: ${{ needs.plan.outputs.proof }}
+      MODEL_PROOF_BACKEND: ${{ fromJSON(inputs.request).backend }}
+      MODEL_PROOF_HUB_ROOT: ${{ fromJSON(inputs.request).backend == 'mlx' && vars.MLX_GEN_MODELS_ROOT || vars.CANDLE_GEN_MODELS_ROOT }}
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+      CARGO_BUILD_JOBS: '4'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_STRIP: 'false'
+      CARGO_PROFILE_TEST_STRIP: 'false'
+      CARGO_PROFILE_DEV_BUILD_OVERRIDE_STRIP: none
+      CARGO_PROFILE_TEST_BUILD_OVERRIDE_STRIP: none
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: 'true'
+      CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: 'true'
+    steps:
+      - name: Select Git Bash on Windows
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          if not exist "C:\Program Files\Git\bin\bash.exe" exit /b 1
+          echo C:\Program Files\Git\bin>>"%GITHUB_PATH%"
+      - name: Create isolated run-attempt checkout
+        shell: bash
+        run: mkdir -- "$GLIMMER_NATIVE_CWD"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          path: ${{ env.GLIMMER_NATIVE_CWD }}
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      # `uses: ./...` resolves against GITHUB_WORKSPACE, not the isolated checkout.
+      - name: Check out the storage action
+        if: runner.os == 'Windows'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          path: proof-storage-action
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          sparse-checkout: .github/actions/cleanup-runner-storage
+          persist-credentials: false
+      - name: Own disposable Windows proof storage (exports DEV_HOST_JOB_ROOT)
+        if: runner.os == 'Windows'
+        uses: ./proof-storage-action/.github/actions/cleanup-runner-storage
+        with:
+          dev-host: 'true'
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: '0.12.3'
+          enable-cache: false
+      - name: Install reviewed CPython on Windows
+        if: runner.os == 'Windows'
+        working-directory: ${{ env.GLIMMER_NATIVE_CWD }}
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-llm\install-reviewed-cpython-3-12.cmd
+      - name: Install reviewed CPython on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          uv python install 3.12.10 --managed-python --no-bin --no-config
+          PYTHON="$(uv python find 3.12.10 --managed-python --no-project --no-config)"
+          "$PYTHON" -c 'import sys; assert sys.version_info[:3] == (3,12,10), sys.version'
+          printf 'REVIEWED_PYTHON=%s\n' "$PYTHON" >> "$GITHUB_ENV"
+      - name: Select pinned Rust binaries on Windows
+        if: runner.os == 'Windows'
+        working-directory: ${{ env.GLIMMER_NATIVE_CWD }}
+        shell: powershell
+        run: . ./scripts/ci/real-weights/model-proof-execute/windows-rust.ps1
+      - name: Select pinned Rust proxies on macOS
+        if: runner.os == 'macOS'
+        working-directory: ${{ env.GLIMMER_NATIVE_CWD }}
+        shell: bash
+        run: source scripts/ci/real-weights/model-proof-execute/posix-rust.sh
+      - name: Use the dev-host build slot on Windows
+        if: runner.os == 'Windows'
+        working-directory: ${{ env.GLIMMER_NATIVE_CWD }}
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1 -Worktree $PWD.Path -SlotOnly
+      - name: Use the dev-host build slot on macOS
+        if: runner.os == 'macOS'
+        working-directory: ${{ env.GLIMMER_NATIVE_CWD }}
+        shell: bash
+        run: |
+          test -n "$DEV_HOST_ROOT"
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$PWD" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
+      - name: Fetch the sealed BF16 reference and stage the pinned checkpoint
+        working-directory: ${{ env.GLIMMER_NATIVE_CWD }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODEL_PROOF_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          "$REVIEWED_PYTHON" -I scripts/ci/glimmer_reference_artifact.py
+          "$REVIEWED_PYTHON" -I scripts/ci/model_inference_proofs.py --plan --backend "$MODEL_PROOF_BACKEND" --request-env MODEL_PROOF_REQUEST --expected-sha "$GITHUB_SHA" > "$RUNNER_TEMP/model-proof-plan.json"
+          "$REVIEWED_PYTHON" -I scripts/ci/stage_pinned_hub_snapshots.py --plan "$RUNNER_TEMP/model-proof-plan.json"
+      - name: Run the unchanged proof and grade it with v2 limits on macOS
+        if: runner.os == 'macOS'
+        working-directory: ${{ env.GLIMMER_NATIVE_CWD }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODEL_PROOF_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          "$REVIEWED_PYTHON" -I scripts/ci/glimmer_bf16_native.py --execute --request-env GLIMMER_BF16_NATIVE_REQUEST --expected-sha "$GITHUB_SHA"
+      - name: Run the unchanged proof and grade it with v2 limits on Windows CUDA
+        if: runner.os == 'Windows'
+        working-directory: ${{ env.GLIMMER_NATIVE_CWD }}
+        shell: cmd
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODEL_PROOF_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          set "RUSTC_WRAPPER="
+          if not defined DEV_HOST_JOB_ROOT exit /b 1
+          set "TEMP=%DEV_HOST_JOB_ROOT%"
+          set "TMP=%DEV_HOST_JOB_ROOT%"
+          "%REVIEWED_PYTHON%" -I scripts\ci\glimmer_bf16_native.py --execute --request-env GLIMMER_BF16_NATIVE_REQUEST --expected-sha "%GITHUB_SHA%"
+      - name: Publish the sealed proof with its raw rows
+        id: proof_artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-bf16-native-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-bf16-native-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+      - name: Retain unaccepted rows, misses and runner logs
+        id: failed_artifact
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-bf16-native-diagnostic-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-bf16-native-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+      - name: Confirm evidence is published before disposable cleanup
+        if: >-
+          always() && runner.os == 'Windows' &&
+          (steps.proof_artifact.outcome == 'success' || steps.failed_artifact.outputs.artifact-id != '')
+        shell: powershell
+        run: '"DEV_HOST_WORK_UPLOADS_COMPLETE=true" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append'

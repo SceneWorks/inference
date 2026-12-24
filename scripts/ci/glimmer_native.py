@@ -60,7 +60,7 @@ SAMPLE_LIMITS = dict(js=.005, total_variation=.05, sampled_logprob_abs=.15, obse
 
 
 def selection(kind):
-    if kind not in KINDS:
+    if kind not in (*KINDS,'bf16'):  # glimmer_bf16_native.py shares this module's route checks
         raise ValueError('unknown native Glimmer qualification profile')
     return f'glimmer-{kind}-native'
 
