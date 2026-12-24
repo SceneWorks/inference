@@ -2123,7 +2123,8 @@ impl CausalLm {
                 })
                 .max()
                 .unwrap_or(0),
-            // Each INT4 output-row tile bounds each FP32 temporary to 16 MiB.
+            // A 64 MiB weight tile of a prompt's product, or the 16 MiB FP32 temporaries of a
+            // vision or embedding tile, with their casts and outputs.
             glimmer::source::Weights::Int4(_) => 12 * (16 << 20),
             glimmer::source::Weights::Q8(_) => {
                 // Vocabulary and the tiled gate/up GEMMs execute serially.

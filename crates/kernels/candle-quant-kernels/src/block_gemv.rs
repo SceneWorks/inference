@@ -45,6 +45,9 @@ const LORA_THREADS: usize = 256;
 /// Threads of a quantizer block (`BLOCK_QUANTIZE_THREADS`).
 #[cfg(any(feature = "cuda", test))]
 const QUANTIZE_THREADS: usize = 256;
+/// Threads per block of the INT4 decoder, each writing eight elements.
+#[cfg(any(feature = "cuda", test))]
+const DECODE_THREADS: usize = 256;
 /// Elements under one scale and offset of an [`Int4`] matrix (`Int4Groups::GROUP`).
 pub const INT4_GROUP: usize = 256;
 /// The smallest activation scale, the least positive F16 number.
@@ -174,6 +177,17 @@ pub struct Int4<'a> {
 }
 
 impl Int4<'_> {
+    /// `value(i)` of element `i`, row by row, on the host.
+    fn values(&self) -> Result<impl Fn(usize) -> f32> {
+        let codes = self.codes.flatten_all()?.to_vec1::<u8>()?;
+        let (scales, offsets) = (host(self.scales)?, host(self.offsets)?);
+        Ok(move |i: usize| {
+            let code = f32::from((codes[i / 2] >> (4 * (i % 2))) & 15);
+            let group = i / INT4_GROUP;
+            half::bf16::from_f32((code + offsets[group]) * scales[group]).to_f32()
+        })
+    }
+
     fn dims(&self) -> Result<(usize, usize)> {
         let (n, bytes) = self.codes.dims2()?;
         let params = [n, 2 * bytes / INT4_GROUP];
@@ -212,14 +226,8 @@ pub fn int4(weight: Int4<'_>, x: &Tensor, row_scales: Option<&Tensor>) -> Result
     }
     match x.device() {
         Device::Cpu => {
-            let codes = weight.codes.flatten_all()?.to_vec1::<u8>()?;
-            let (scales, offsets) = (host(weight.scales)?, host(weight.offsets)?);
-            let value = |i: usize| {
-                let code = f32::from((codes[i / 2] >> (4 * (i % 2))) & 15);
-                let group = i / INT4_GROUP;
-                half::bf16::from_f32((code + offsets[group]) * scales[group]).to_f32()
-            };
-            let sums = reference(Format::Int4, (n, k, rows), value, &x.to_dtype(DType::F32)?)?;
+            let x = x.to_dtype(DType::F32)?;
+            let sums = reference(Format::Int4, (n, k, rows), weight.values()?, &x)?;
             match row_scales {
                 Some(s) => sums.broadcast_mul(&s.reshape((rows, 1))?)?,
                 None => sums,
@@ -269,6 +277,38 @@ pub fn quantize_rows(x: &Tensor) -> Result<(Tensor, Tensor)> {
         #[cfg(feature = "cuda")]
         Device::Cuda(dev) => cuda_impl::quantize_rows(dev, x, (rows, k)),
         other => candle_core::bail!("activation codes: no kernel for {other:?}"),
+    }
+}
+
+/// The BF16 values that [`int4`] multiplies, as an `n x k` matrix of `dtype` BF16 or F32. It is
+/// the operand of a cuBLAS product over the many rows of a prompt.
+pub fn decode_int4(weight: Int4<'_>, dtype: DType) -> Result<Tensor> {
+    let (n, k) = weight.dims()?;
+    let parts = [weight.codes, weight.scales, weight.offsets];
+    let device = weight.codes.device();
+    if n == 0
+        || k == 0
+        || !matches!(dtype, DType::BF16 | DType::F32)
+        || !parts
+            .iter()
+            .all(|t| t.is_contiguous() && t.device().same_device(device))
+    {
+        candle_core::bail!("INT4 decode: no contiguous {n} x {k} matrix to decode to {dtype:?}")
+    }
+    match device {
+        Device::Cpu => {
+            let values = (0..n * k).map(weight.values()?).collect();
+            Tensor::from_vec::<_, f32>(values, (n, k), device)?.to_dtype(dtype)
+        }
+        #[cfg(feature = "cuda")]
+        Device::Cuda(dev) if dtype == DType::BF16 => {
+            cuda_impl::decode_int4::<half::bf16>(dev, parts, (n, k), "block_decode_int4_bf16")
+        }
+        #[cfg(feature = "cuda")]
+        Device::Cuda(dev) => {
+            cuda_impl::decode_int4::<f32>(dev, parts, (n, k), "block_decode_int4_f32")
+        }
+        other => candle_core::bail!("INT4 decode: no kernel for {other:?}"),
     }
 }
 
@@ -438,13 +478,14 @@ mod cuda_impl {
 
     /// The compiled function, looked up once per device and name.
     fn function(dev: &CudaDevice, name: &str, variant: usize) -> Result<CudaFunction> {
+        named(dev, format!("{name}_{variant}"))
+    }
+
+    fn named(dev: &CudaDevice, name: String) -> Result<CudaFunction> {
         type Table = Mutex<HashMap<(usize, String), CudaFunction>>;
         static FUNCTIONS: OnceLock<Table> = OnceLock::new();
         let table = FUNCTIONS.get_or_init(Default::default);
-        let key = (
-            dev.cuda_stream().context().ordinal(),
-            format!("{name}_{variant}"),
-        );
+        let key = (dev.cuda_stream().context().ordinal(), name);
         if let Some(found) = crate::lock_recover(table).get(&key) {
             return Ok(found.clone());
         }
@@ -609,6 +650,49 @@ mod cuda_impl {
         launch::<bf16>(dev, Format::Int4.entry(), &weights, dims, x, factors)
     }
 
+    pub(super) fn decode_int4<Out: CudaDType + DeviceRepr>(
+        dev: &CudaDevice,
+        [codes, scales, offsets]: [&Tensor; 3],
+        (n, k): (usize, usize),
+        entry: &str,
+    ) -> Result<Tensor> {
+        let ((cs, cl), (ss, sl)) = (codes.storage_and_layout(), scales.storage_and_layout());
+        let (os, ol) = offsets.storage_and_layout();
+        // The kernel reads four codes bytes at a time.
+        if !cl.start_offset().is_multiple_of(4) {
+            candle_core::bail!("INT4 decode: the codes are not four-byte aligned")
+        }
+        let codes = cuda(&cs)?.as_cuda_slice::<u8>()?.slice(cl.start_offset()..);
+        let scales = cuda(&ss)?
+            .as_cuda_slice::<f16>()?
+            .slice(sl.start_offset()..);
+        let offsets = cuda(&os)?
+            .as_cuda_slice::<f16>()?
+            .slice(ol.start_offset()..);
+        // SAFETY: the launch below writes every element.
+        let mut out = unsafe { dev.alloc::<Out>(n * k) }?;
+        let function = named(dev, entry.into())?;
+        let (n_i, k_i) = (n as i32, k as i32);
+        // SAFETY: the arguments match `block_decode_int4_*`, one thread per eight elements.
+        unsafe {
+            dev.cuda_stream()
+                .launch_builder(&function)
+                .arg(&codes)
+                .arg(&scales)
+                .arg(&offsets)
+                .arg(&mut out)
+                .arg(&n_i)
+                .arg(&k_i)
+                .launch(LaunchConfig {
+                    grid_dim: ((n * k / 8).div_ceil(DECODE_THREADS) as u32, 1, 1),
+                    block_dim: (DECODE_THREADS as u32, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+        }
+        .map_err(candle_core::Error::wrap)?;
+        Ok(wrap(out, dev, n, k))
+    }
+
     pub(super) fn quantize_rows(
         dev: &CudaDevice,
         x: &Tensor,
@@ -622,11 +706,7 @@ mod cuda_impl {
         // SAFETY: the launch below writes every code and every scale.
         let (mut codes, mut scales) =
             unsafe { (dev.alloc::<bf16>(rows * k)?, dev.alloc::<f32>(rows)?) };
-        let function = SOURCE
-            .compiled(dev)
-            .map_err(candle_core::Error::wrap)?
-            .function("block_quantize_rows")
-            .map_err(candle_core::Error::wrap)?;
+        let function = named(dev, "block_quantize_rows".into())?;
         let k_i = k as i32;
         // SAFETY: the arguments match `block_quantize_rows`, one block per row.
         unsafe {
@@ -830,6 +910,25 @@ mod tests {
         Ok(())
     }
 
+    /// The decoded matrix holds the elements that the product multiplies, in place.
+    #[test]
+    fn decoded_int4_elements_are_those_of_the_product() -> Result<()> {
+        let parts = int4_fixture(3, 2)?;
+        let wide = decode_int4(int4_of(&parts), DType::F32)?;
+        assert_eq!(wide.dims(), [3, 512]);
+        let one = Tensor::eye(512, DType::BF16, &Device::Cpu)?;
+        let columns = int4(int4_of(&parts), &one, None)?;
+        assert_eq!(bits(&wide)?, bits(&columns.t()?)?);
+        let narrow = decode_int4(int4_of(&parts), DType::BF16)?;
+        assert_eq!(narrow.dtype(), DType::BF16);
+        assert_eq!(bits(&narrow)?, bits(&wide)?);
+        assert!(decode_int4(int4_of(&parts), DType::F16).is_err());
+        let mut strided = parts.clone();
+        strided[0] = strided[0].t()?.contiguous()?.t()?;
+        assert!(decode_int4(int4_of(&strided), DType::F32).is_err());
+        Ok(())
+    }
+
     #[test]
     fn activation_codes_round_half_to_even_within_their_row() -> Result<()> {
         let dev = &Device::Cpu;
@@ -1027,6 +1126,7 @@ mod tests {
         );
         assert_eq!(constant("BLOCK_LORA_THREADS"), LORA_THREADS);
         assert_eq!(constant("BLOCK_QUANTIZE_THREADS"), QUANTIZE_THREADS);
+        assert_eq!(constant("BLOCK_DECODE_THREADS"), DECODE_THREADS);
         let group = format!("static const int GROUP = {INT4_GROUP};");
         assert!(SOURCE.src.contains(&group));
         for (name, format) in [
@@ -1074,6 +1174,15 @@ mod cuda_tests {
         let base = tensor(13, n, 11)?;
         let on = |t: &Tensor| t.to_device(&dev);
         let device_codes = [on(&codes[0])?, on(&codes[1])?, on(&codes[2])?];
+        for dtype in [DType::BF16, DType::F32] {
+            for (at, rows) in [(0, n), (7, 31)] {
+                let of = |parts: &[Tensor; 3]| -> Result<Vec<u32>> {
+                    let [c, s, o] = parts.each_ref().map(|t| t.narrow(0, at, rows));
+                    bits(&decode_int4(int4_of(&[c?, s?, o?]), dtype)?)
+                };
+                assert_eq!(of(&device_codes)?, of(&codes)?, "{dtype:?} from {at}");
+            }
+        }
         for rows in 1..=13 {
             let (x, base) = (x.narrow(0, 0, rows)?, base.narrow(0, 0, rows)?);
             let same = |kernel: &Tensor, reference: &Tensor, name: &str| -> Result<()> {

@@ -227,6 +227,33 @@ BLOCK_GEMV_INT4_ENTRY(2)
 BLOCK_GEMV_INT4_ENTRY(4)
 BLOCK_GEMV_INT4_ENTRY(8)
 
+// The BF16 values of an INT4 matrix, which the products above decode in registers, for a prompt's
+// cuBLAS product. One thread writes eight elements.  out: [n, k] BF16 or FP32
+#define BLOCK_DECODE_THREADS 256
+
+template <typename Out>
+static __device__ __forceinline__ void decode_int4(const Int4Groups weights, Out *__restrict__ out,
+                                                   int n, int k) {
+  const size_t eight = (size_t)blockIdx.x * BLOCK_DECODE_THREADS + threadIdx.x;
+  const size_t width = k / 8;
+  if (eight >= (size_t)n * width) return;
+  const int c = (int)(eight % width) * 8;
+  const Int4Groups::Eight w = Int4Groups::load(weights.row((int)(eight / width), k), c);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) store(out + eight * 8 + i, Int4Groups::value(w, i));
+}
+
+#define BLOCK_DECODE_ENTRY(NAME, OUT)                                                            \
+  extern "C" __global__ void __launch_bounds__(BLOCK_DECODE_THREADS) NAME(                      \
+      const unsigned char *codes, const u16 *scales, const u16 *offsets, OUT *out, int n,       \
+      int k) {                                                                                  \
+    const Int4Groups w = {codes, scales, offsets};                                              \
+    decode_int4(w, out, n, k);                                                                  \
+  }
+
+BLOCK_DECODE_ENTRY(block_decode_int4_bf16, u16)
+BLOCK_DECODE_ENTRY(block_decode_int4_f32, float)
+
 // ---------------------------------------------------------------------------------------------
 // Eight-bit activations, one block per row: scale = F16(max(max |x| / 127, 2^-24)) and
 // code = round-half-even(x / scale) within [-127, 127]. BF16 holds every code exactly, so the
