@@ -34,9 +34,12 @@ fn prefill(target: &TappedCausalLm<'_>, ids: &[i32]) -> (ContiguousKvCache, Arra
     let mut last = None;
     for piece in glimmer::prefill_pieces(true, 0, ids.len()) {
         let x = input_ids(&ids[piece.clone()]);
-        let y = target
-            .forward(&mut cache, &x, piece.start as i32, LogitsScope::Last, true)
-            .unwrap();
+        let y = {
+            let _piece = crate::models::llama::PrefillPiece::begin();
+            target
+                .forward(&mut cache, &x, piece.start as i32, LogitsScope::Last, true)
+                .unwrap()
+        };
         hidden.push(y.hidden.unwrap());
         materialize_all([&y.logits, hidden.last().unwrap()]).unwrap();
         last = Some(y.logits);

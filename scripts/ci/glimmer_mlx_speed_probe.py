@@ -10,10 +10,10 @@ GUARD = 'glimmer-quant-native-mlx-nax-cv-validation-q8-resident-v3'
 LABELS = ('nax',)
 SAMPLES, STEPS = 15, 12
 # A block holds the anchor and its drafts.
-ROWS = (1, 2, 3, 4, 5, 7)
-PROPOSALS = (1, 2, 3, 4, 6)
+ROWS = (1, 2, 3, 4, 5, 7, 9, 13)
+PROPOSALS = (1, 2, 3, 4, 6, 8, 12)
 CASES = ('image', 'long')
-DEPTHS = (0, 1, 2, 3, 4, 6)
+DEPTHS = (0, 1, 2, 3, 4, 6, 8, 12)
 # Plain decoding and the draft each fill their own stored prefix once.
 REQUESTS = tuple((case, kind, depth) for case in CASES for depth in DEPTHS
                  for kind in (('fill', 'first', 'whole') if depth <= 1 else ('first', 'whole')))

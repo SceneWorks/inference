@@ -55,11 +55,11 @@ pub(in crate::provider) mod speed {
     /// Measured forwards of one block size, after one that copies the shared KV snapshot.
     pub const STEPS: usize = 12;
     /// A block holds the anchor and its drafts.
-    pub const ROWS: [i32; 6] = [1, 2, 3, 4, 5, 7];
-    pub const PROPOSALS: [usize; 5] = [1, 2, 3, 4, 6];
+    pub const ROWS: [i32; 8] = [1, 2, 3, 4, 5, 7, 9, 13];
+    pub const PROPOSALS: [usize; 7] = [1, 2, 3, 4, 6, 8, 12];
     /// The frozen cases and draft depths of the served requests. Depth 0 is plain decoding.
     pub const CASES: [&str; 2] = ["image", "long"];
-    pub const DEPTHS: [u32; 6] = [0, 1, 2, 3, 4, 6];
+    pub const DEPTHS: [u32; 8] = [0, 1, 2, 3, 4, 6, 8, 12];
 
     pub fn measurement(name: &str, rows: i32, ns: &[u64]) -> Value {
         json!({"name":name,"rows":rows,"ns":ns})

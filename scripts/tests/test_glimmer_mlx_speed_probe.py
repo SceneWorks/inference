@@ -76,9 +76,9 @@ class SpeedProbe(unittest.TestCase):
     def test_summary_reduces_measured_times(self):
         result = probe.summarize(request(), generation())
         self.assertIs(result['accepted'], False)
-        self.assertEqual([(s['run'], s['rows']) for s in result['steps']][:7], [(0, 1), (0, 2), (0, 3), (0, 4), (0, 5), (0, 7), (1, 7)])
+        self.assertEqual([(s['run'], s['rows']) for s in result['steps']][:9], [*((0, n) for n in (1, 2, 3, 4, 5, 7, 9, 13)), (1, 13)])
         self.assertEqual((result['steps'][0]['ms'], result['steps'][0]['rows_equal']), (1, '12/13'))
-        self.assertEqual([(s['case'], s['depth']) for s in result['served']], [(c, d) for c in ('image', 'long') for d in (0, 1, 2, 3, 4, 6)])
+        self.assertEqual([(s['case'], s['depth']) for s in result['served']], [(c, d) for c in ('image', 'long') for d in (0, 1, 2, 3, 4, 6, 8, 12)])
         for row in result['served']:
             # The record makes 20 later tokens take 200 ms.
             self.assertEqual((row['decode_ms_per_token'], row['speed_against_plain'], row['same_tokens']), (10, 1, True))
