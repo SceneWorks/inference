@@ -725,10 +725,9 @@ mod cuda_tests {
     /// The kernels repeat the CPU reference bit for bit at every row count, also where a launch
     /// holds fewer rows than its compiled variant. The outputs span blocks with a partial warp.
     #[test]
+    #[ignore = "CUDA compute: run by the validation workflow, not CI"]
     fn kernels_repeat_the_reference_bits() -> Result<()> {
-        let Ok(dev) = Device::new_cuda(0) else {
-            return Ok(());
-        };
+        let dev = Device::new_cuda(0)?;
         let (n, k, rank) = (300, 2080, 11);
         let (w, x) = (tensor(n, k, 7)?, tensor(13, k, 8)?);
         let q = q8_fixture(n, k / 32)?;

@@ -144,6 +144,94 @@ __device__ __forceinline__ void load_pair(const bf16_t* row, int d, int n, bool 
     }
 }
 
+// How the cache stores K and V: one struct per format. `row` counts rows of the whole buffer.
+// `key` gives elements `d0 .. d0 + 8` (four for FP32) of a key row, zeros for `d0 >= dk`, and
+// `value` elements `d, d + 1` of a value row.
+template <typename T>
+struct DenseKv {
+    const T* k;
+    const T* v;
+    bool kvec, vvec;
+    __device__ __forceinline__ DenseKv(const T* k, const T* v, int dk, int dv)
+        : k(k), v(v), kvec((dk % VecWidth<T>::W) == 0 && (((size_t)k) & 15) == 0),
+          vvec((dv % 2) == 0 && (((size_t)v) & (2 * sizeof(T) - 1)) == 0) {}
+    __device__ __forceinline__ void key(size_t row, int d0, int dk, float* o) const {
+        load_key_vec(k + row * dk, d0, dk, kvec, o);
+    }
+    __device__ __forceinline__ void value(size_t row, int d, int dv, float* o) const {
+        load_pair(v + row * dv, d, dv, vvec, o);
+    }
+};
+
+// Four-bit K then V of one row in `dk` code bytes, the lower nibble first, and one group of
+// parameters per `GROUP` elements. Both widths are equal and a multiple of 32. The values are the
+// BF16 numbers of a dense cache holding the same decoded rows, so the arithmetic above them and
+// its determinism contract are unchanged. They are unpacked in registers: a block reads a packed
+// chunk where a dense one reads four times the bytes, and stores no copy.
+template <typename Format>
+struct PackedKv {
+    const unsigned char* codes;
+    const unsigned char* params;
+    __device__ __forceinline__ void key(size_t row, int d0, int dk, float* o) const {
+        if (d0 >= dk) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) o[e] = 0.0f;
+            return;
+        }
+        const unsigned int c = *(const unsigned int*)(codes + row * dk + d0 / 2);
+        const Format group(params, row, dk, d0);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) o[e] = group.value((c >> (4 * e)) & 15u);
+    }
+    __device__ __forceinline__ void value(size_t row, int d, int dv, float* o) const {
+        const unsigned int c = codes[row * dv + (dv + d) / 2];
+        const Format group(params, row, dv, dv + d);
+        o[0] = group.value(c & 15u);
+        o[1] = group.value(c >> 4);
+    }
+};
+
+__device__ __forceinline__ float f16_to_f32(unsigned int h) {
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"((unsigned short)h));
+    return f;
+}
+
+// (code + offset) * scale, rounded to BF16. F16 (scale, offset) per 32 elements.
+struct Int4Group {
+    static const int GROUP = 32;
+    float scale, offset;
+    __device__ __forceinline__ Int4Group(const unsigned char* params, size_t row, int dim, int d) {
+        const unsigned int p = ((const unsigned int*)params)[row * (2 * dim / GROUP) + d / GROUP];
+        scale = f16_to_f32(p & 0xffffu);
+        offset = f16_to_f32(p >> 16);
+    }
+    __device__ __forceinline__ float value(unsigned int code) const {
+        return bf16_to_f32(f32_to_bf16(__fmul_rn(__fadd_rn((float)code, offset), scale)));
+    }
+};
+
+// E2M1(code) * E4M3(scale), which BF16 holds exactly. One scale byte per 16 elements.
+struct Nvfp4Group {
+    static const int GROUP = 16;
+    float scale;
+    __device__ __forceinline__ Nvfp4Group(const unsigned char* params, size_t row, int dim,
+                                          int d) {
+        const unsigned int b = params[row * (2 * dim / GROUP) + d / GROUP];
+        const unsigned int e = (b >> 3) & 0xfu;
+        const unsigned int m = b & 7u;
+        scale = e ? __uint_as_float(((e + 120u) << 23) | (m << 20)) : (float)m * 0.001953125f;
+        if ((b & 0x7fu) == 0x7fu) scale = __uint_as_float(0x7fc00000u);
+        if (b & 0x80u) scale = -scale;
+    }
+    __device__ __forceinline__ float value(unsigned int code) const {
+        const unsigned int e = (code >> 1) & 3u;
+        const unsigned int m = code & 1u;
+        const float v = e ? __uint_as_float(((e + 126u) << 23) | (m << 22)) : (m ? 0.5f : 0.0f);
+        return __fmul_rn((code & 8u) ? -v : v, scale);
+    }
+};
+
 // The visible key columns [lo, hi) of query `i` of a step starting at column `start`: causal (keys
 // up to and including the query's own column), clipped to the `cap` columns held from `first` on,
 // not before the sequence's own first column `pad`, and — with `window > 0` — no further back than
@@ -209,13 +297,13 @@ __device__ __forceinline__ float block_tree(float* red, float v, bool is_max) {
 // determinism contract above), so the result is independent of the tile: bit-identical to a
 // launch with one query head per block.
 //
-// q:   [B, H, M, dk]        k: [B, Hkv, cap, dk]      v: [B, Hkv, cap, dv]   (all contiguous)
-// Row 0 of k and v holds column `first`; chunk 0 is the one with the sequence's first held key.
+// q:   [B, H, M, dk]        kv: rows [B, Hkv, cap] of dk key and dv value elements   (contiguous)
+// Row 0 of the cache holds column `first`; chunk 0 is the one with the sequence's first held key.
 // Dynamic shared memory: tile·(max(dk, S·dv) + DECODE_ATTN_CHUNK) floats — the query rows (the
 // value pass reuses that region for its per-slice sums) and the chunk's scores.
 // ---------------------------------------------------------------------------------------------
-template <typename T>
-__device__ void decode_attn_partial(const T* q, const T* k, const T* v,
+template <typename T, typename Kv>
+__device__ __forceinline__ void decode_attn_partial(const T* q, const Kv kv,
                                     const unsigned int* start, const unsigned int* pads,
                                     float* ws, int heads, int kv_heads, int queries, int first,
                                     int cap, int dk, int dv, float scale, float softcap,
@@ -259,15 +347,13 @@ __device__ void decode_attn_partial(const T* q, const T* k, const T* v,
     }
     __syncthreads();
 
-    const T* kbase = k + ((size_t)b * kv_heads + kvh) * (size_t)cap * dk;
-    const T* vbase = v + ((size_t)b * kv_heads + kvh) * (size_t)cap * dv;
+    const size_t held = ((size_t)b * kv_heads + kvh) * (size_t)cap;  // this head's first row
     const int r0 = k0 - first;  // the chunk's first buffer row (negative before the buffer)
 
     // Score pass: warp `w` scores the chunk offsets w, w + WARPS, ... — a round loads
     // DECODE_ATTN_KEY_UNROLL whole key rows (lane-owned 16-byte vectors) before any fma.
     const int W = VecWidth<T>::W;
     const int seg = 32 * W;  // key elements one warp-wide vector load covers
-    const bool kvec = (dk % W) == 0 && (((size_t)k) & 15) == 0;
     for (int t0 = a0 + warp; t0 < a1; t0 += DECODE_ATTN_WARPS * DECODE_ATTN_KEY_UNROLL) {
         float acc[DECODE_ATTN_KEY_UNROLL][DECODE_ATTN_MAX_GROUP_TILE];
 #pragma unroll
@@ -276,13 +362,13 @@ __device__ void decode_attn_partial(const T* q, const T* k, const T* v,
             for (int g = 0; g < DECODE_ATTN_MAX_GROUP_TILE; ++g) acc[u][g] = 0.0f;
         }
         for (int d0 = lane * W; d0 < dk; d0 += seg) {
-            float kv[DECODE_ATTN_KEY_UNROLL][VecWidth<T>::W];
+            float kx[DECODE_ATTN_KEY_UNROLL][VecWidth<T>::W];
 #pragma unroll
             for (int u = 0; u < DECODE_ATTN_KEY_UNROLL; ++u) {
                 const int t = t0 + u * DECODE_ATTN_WARPS;
                 // A key past the chunk's visible range loads as zeros and is never stored.
                 const int row = r0 + (t < a1 ? t : a0);
-                load_key_vec(kbase + (size_t)row * dk, t < a1 ? d0 : dk, dk, kvec, kv[u]);
+                kv.key(held + row, t < a1 ? d0 : dk, dk, kx[u]);
             }
 #pragma unroll
             for (int g = 0; g < DECODE_ATTN_MAX_GROUP_TILE; ++g) {
@@ -294,7 +380,7 @@ __device__ void decode_attn_partial(const T* q, const T* k, const T* v,
                     for (int u = 0; u < DECODE_ATTN_KEY_UNROLL; ++u) {
 #pragma unroll
                         for (int e = 0; e < W; ++e) {
-                            if (d0 + e < dk) acc[u][g] = fmaf(qv[e], kv[u][e], acc[u][g]);
+                            if (d0 + e < dk) acc[u][g] = fmaf(qv[e], kx[u][e], acc[u][g]);
                         }
                     }
                 }
@@ -356,7 +442,6 @@ __device__ void decode_attn_partial(const T* q, const T* k, const T* v,
     // DECODE_ATTN_VALUE_UNROLL loads in flight; one read of a value row serves every head.
     const int pairs = (dv + 1) / 2;
     const int sl = tid / pairs;
-    const bool vvec = (dv % 2) == 0 && (((size_t)v) & (2 * sizeof(T) - 1)) == 0;
     if (sl < slices) {
         int j0 = sl * DECODE_ATTN_CHUNK / slices;
         int j1 = (sl + 1) * DECODE_ATTN_CHUNK / slices;
@@ -375,7 +460,7 @@ __device__ void decode_attn_partial(const T* q, const T* k, const T* v,
 #pragma unroll
                 for (int u = 0; u < DECODE_ATTN_VALUE_UNROLL; ++u) {
                     const int t = t0 + u < j1 ? t0 + u : j0;  // past the slice: a harmless reload
-                    load_pair(vbase + (size_t)(r0 + t) * dv, d, dv, vvec, vv[u]);
+                    kv.value(held + (r0 + t), d, dv, vv[u]);
                 }
 #pragma unroll
                 for (int u = 0; u < DECODE_ATTN_VALUE_UNROLL; ++u) {
@@ -494,8 +579,8 @@ __device__ void decode_attn_combine(const float* ws, const unsigned int* start,
         const unsigned int* pads, float* ws, int heads, int kv_heads, int queries, int first,    \
         int cap, int dk, int dv, float scale, float softcap, int window, int n_chunks,           \
         int tile) {                                                                              \
-        decode_attn_partial<T>(q, k, v, start, pads, ws, heads, kv_heads, queries, first, cap,   \
-                               dk, dv, scale, softcap, window, n_chunks, tile);                   \
+        decode_attn_partial(q, DenseKv<T>(k, v, dk, dv), start, pads, ws, heads, kv_heads,       \
+                            queries, first, cap, dk, dv, scale, softcap, window, n_chunks, tile);\
     }                                                                                            \
     extern "C" __global__ void decode_attn_combine_##SUFFIX(                                     \
         const float* ws, const unsigned int* start, const unsigned int* pads, T* out,            \
@@ -506,6 +591,21 @@ __device__ void decode_attn_combine(const float* ws, const unsigned int* start,
 
 DECODE_ATTN_ENTRY(f32, float)
 DECODE_ATTN_ENTRY(bf16, bf16_t)
+
+// BF16 queries over a packed cache. Its partial states are combined by `decode_attn_combine_bf16`.
+#define DECODE_ATTN_PACKED_ENTRY(SUFFIX, FORMAT)                                                 \
+    extern "C" __global__ void decode_attn_partial_##SUFFIX(                                     \
+        const bf16_t* q, const unsigned char* k, const unsigned char* v,                         \
+        const unsigned int* start, const unsigned int* pads, float* ws, int heads, int kv_heads, \
+        int queries, int first, int cap, int dk, int dv, float scale, float softcap, int window, \
+        int n_chunks, int tile) {                                                                \
+        const PackedKv<FORMAT> kv = {k, v};                                                      \
+        decode_attn_partial(q, kv, start, pads, ws, heads, kv_heads, queries, first, cap, dk,    \
+                            dv, scale, softcap, window, n_chunks, tile);                         \
+    }
+
+DECODE_ATTN_PACKED_ENTRY(int4_kv, Int4Group)
+DECODE_ATTN_PACKED_ENTRY(nvfp4_kv, Nvfp4Group)
 
 // ---------------------------------------------------------------------------------------------
 // Device-indexed copies. `index[0]` is read on the device, so a recorded launch writes / reads

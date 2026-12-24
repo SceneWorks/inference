@@ -19,6 +19,7 @@ use std::ops::Range;
 
 // Growing caches have no preallocated buffers to check against. Keep
 // their intended devices too, so a prefix cannot silently change them.
+#[derive(Clone)]
 pub(super) struct Format {
     config: Config,
     devices: Vec<candle_core::Device>,
@@ -425,6 +426,11 @@ pub struct GlimmerPackedKv<'a> {
 impl GlimmerPackedKv<'_> {
     pub fn positions(&self) -> usize {
         self.codes.dims()[2]
+    }
+
+    /// The four-bit codes and their scales, `[batch, heads, positions, bytes or parameters]`.
+    pub(crate) fn packed(&self) -> (&Tensor, &Tensor) {
+        (&self.codes, &self.metadata)
     }
 
     /// Absolute token range. Narrow before flattening any strided buffer.

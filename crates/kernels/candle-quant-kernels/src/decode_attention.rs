@@ -25,6 +25,9 @@
 //! [`decode_attention_from`] serves buffers whose first row is a later position (a local layer's
 //! retained window) and left-padded batches with the same chunks, so with the same bits.
 //!
+//! [`decode_attention_packed`] runs the same arithmetic over a four-bit cache, whose rows it unpacks
+//! in registers to the BF16 values of a dense cache.
+//!
 //! **CPU reference.** [`decode_attention_reference`] is the same chunked arithmetic in f32 on the
 //! host (per-chunk max / exp / sum / value accumulation, then the ascending-chunk combine), so a
 //! CPU build exercises the algorithm and a GPU test compares the kernel against it. On a CPU
@@ -37,7 +40,7 @@ use crate::nvrtc::KernelSource;
 
 /// The decode-attention kernel source; compiled once per device on first use.
 pub const DECODE_ATTENTION_SRC: KernelSource = KernelSource {
-    name: "candle_quant_kernels_decode_attention_v4",
+    name: "candle_quant_kernels_decode_attention_v5",
     src: include_str!("decode_attention.cu"),
     // Builtins, warp shuffles and software bf16 conversions only.
     cc_floor: (7, 0),
@@ -156,7 +159,7 @@ pub fn check_decode_attention(
     first: usize,
     pads: Option<&Tensor>,
 ) -> candle_core::Result<DecodeAttnPlan> {
-    let (batch, heads, queries, key_dim) = q.dims4()?;
+    let (batch, _, _, key_dim) = q.dims4()?;
     let (kb, kv_heads, capacity, kd) = k.dims4()?;
     let (vb, vh, vcap, value_dim) = v.dims4()?;
     if kb != batch || vb != batch || vh != kv_heads || vcap != capacity || kd != key_dim {
@@ -168,6 +171,35 @@ pub fn check_decode_attention(
             v.dims()
         )));
     }
+    let dtype = q.dtype();
+    if k.dtype() != dtype || v.dtype() != dtype || !served_dtype(dtype) {
+        return Err(msg(format!(
+            "decode_attention: operands must share one F32/BF16 dtype, got {:?}/{:?}/{:?}",
+            dtype,
+            k.dtype(),
+            v.dtype()
+        )));
+    }
+    plan(
+        q,
+        [k, v],
+        (kv_heads, capacity, value_dim),
+        start,
+        first,
+        pads,
+    )
+}
+
+/// The geometry of queries `q` over `(KV heads, columns, value width)` stored in `cache`.
+fn plan(
+    q: &Tensor,
+    cache: [&Tensor; 2],
+    (kv_heads, capacity, value_dim): (usize, usize, usize),
+    start: &Tensor,
+    first: usize,
+    pads: Option<&Tensor>,
+) -> candle_core::Result<DecodeAttnPlan> {
+    let (batch, heads, queries, key_dim) = q.dims4()?;
     if kv_heads == 0 || heads % kv_heads != 0 || batch == 0 || queries == 0 || capacity == 0 {
         return Err(msg(format!(
             "decode_attention: {heads} query heads do not group over {kv_heads} KV heads (or an \
@@ -182,15 +214,6 @@ pub fn check_decode_attention(
             "decode_attention: head width {key_dim}/{value_dim} exceeds {DECODE_ATTN_MAX_HEAD_DIM}"
         )));
     }
-    let dtype = q.dtype();
-    if k.dtype() != dtype || v.dtype() != dtype || !served_dtype(dtype) {
-        return Err(msg(format!(
-            "decode_attention: operands must share one F32/BF16 dtype, got {:?}/{:?}/{:?}",
-            dtype,
-            k.dtype(),
-            v.dtype()
-        )));
-    }
     if start.dtype() != DType::U32 || start.elem_count() == 0 {
         return Err(msg(
             "decode_attention: the step start must be a non-empty U32 tensor".into(),
@@ -202,7 +225,7 @@ pub fn check_decode_attention(
         )));
     }
     let same = |t: &Tensor| t.device().same_device(q.device());
-    if !(same(k) && same(v) && same(start) && pads.is_none_or(same)) {
+    if !(cache.into_iter().all(same) && same(start) && pads.is_none_or(same)) {
         return Err(msg("decode_attention: operands on different devices".into()));
     }
     // Padding shifts each sequence's chunks by its own amount: allow for the largest shift.
@@ -227,10 +250,78 @@ pub fn check_decode_attention(
         capacity,
         key_dim,
         value_dim,
-        dtype,
+        dtype: q.dtype(),
         first,
         chunks,
     })
+}
+
+/// The groups of a packed cache: 32 elements under an F16 scale and offset, or 16 under an E4M3
+/// scale.
+fn packed_group(metadata: DType) -> Option<usize> {
+    match metadata {
+        DType::F16 => Some(32),
+        DType::U8 => Some(16),
+        _ => None,
+    }
+}
+
+fn check_packed(
+    q: &Tensor,
+    codes: &Tensor,
+    metadata: &Tensor,
+    start: &Tensor,
+    pads: Option<&Tensor>,
+) -> candle_core::Result<DecodeAttnPlan> {
+    let (batch, _, _, dim) = q.dims4()?;
+    let (cb, kv_heads, columns, width) = codes.dims4()?;
+    // Either format keeps two bytes of metadata per 16 elements of K and V together.
+    if q.dtype() != DType::BF16
+        || codes.dtype() != DType::U8
+        || packed_group(metadata.dtype()).is_none()
+        || (cb, width) != (batch, dim)
+        || !dim.is_multiple_of(32)
+        || metadata.dims() != [batch, kv_heads, columns, dim / 8]
+    {
+        return Err(msg(format!(
+            "decode_attention_packed: q {:?}, codes {:?} and {:?} metadata {:?} are not a BF16 \
+             query over a four-bit cache",
+            q.dims(),
+            codes.dims(),
+            metadata.dtype(),
+            metadata.dims()
+        )));
+    }
+    let geometry = (kv_heads, columns, dim);
+    plan(q, [codes, metadata], geometry, start, 0, pads)
+}
+
+/// The BF16 keys and values that the packed kernels unpack, on the host.
+fn unpack_reference(codes: &Tensor, metadata: &Tensor) -> candle_core::Result<(Tensor, Tensor)> {
+    let (batch, heads, columns, dim) = codes.dims4()?;
+    let bytes = codes.flatten_all()?.to_vec1::<u8>()?;
+    let values: Vec<f32> = match metadata.dtype() {
+        DType::F16 => {
+            let params = metadata.flatten_all()?.to_vec1::<half::f16>()?;
+            let code = |i: usize| (bytes[i / 2] >> (4 * (i % 2))) & 15;
+            (0..2 * bytes.len())
+                .map(|i| {
+                    let (scale, offset) = (params[i / 32 * 2], params[i / 32 * 2 + 1]);
+                    (f32::from(code(i)) + offset.to_f32()) * scale.to_f32()
+                })
+                .collect()
+        }
+        _ => {
+            let scales = metadata.flatten_all()?.to_vec1::<u8>()?;
+            let code = |i: usize| usize::from((bytes[i / 2] >> (4 * (i % 2))) & 15);
+            (0..2 * bytes.len())
+                .map(|i| crate::E2M1_LUT[code(i)] * crate::e4m3_to_f32(scales[i / 16]))
+                .collect()
+        }
+    };
+    let kv = Tensor::from_vec(values, (batch, heads, columns, 2 * dim), codes.device())?
+        .to_dtype(DType::BF16)?;
+    Ok((kv.narrow(3, 0, dim)?, kv.narrow(3, dim, dim)?))
 }
 
 /// Device bytes one [`decode_attention`] call holds for its partial-softmax workspace (freed when
@@ -434,6 +525,34 @@ pub fn decode_attention_from(
     }
 }
 
+/// [`decode_attention_from`] of BF16 queries `[B, H, M, D]` over a packed cache that starts at
+/// column 0. `codes: [B, Hkv, columns, D]` (U8) holds each row's `D` keys, then its `D` values,
+/// four bits each. `metadata: [B, Hkv, columns, D / 8]` holds an F16 (scale, offset) pair per 32
+/// elements or a U8 E4M3 scale per 16. A query's bits are those of the same call over the decoded
+/// BF16 rows.
+pub fn decode_attention_packed(
+    q: &Tensor,
+    codes: &Tensor,
+    metadata: &Tensor,
+    start: &Tensor,
+    pads: Option<&Tensor>,
+    spec: DecodeAttnSpec,
+) -> candle_core::Result<Tensor> {
+    let plan = check_packed(q, codes, metadata, start, pads)?;
+    match q.device() {
+        Device::Cpu => {
+            let (k, v) = unpack_reference(codes, metadata)?;
+            decode_attention_from(q, &k, &v, start, 0, pads, spec)
+        }
+        #[cfg(feature = "cuda")]
+        Device::Cuda(_) => cuda_impl::packed(q, codes, metadata, (start, pads), spec, plan),
+        other => {
+            let _ = plan;
+            Err(msg(format!("decode_attention: no kernel for {other:?}")))
+        }
+    }
+}
+
 /// The axis split of a `write_rows_at`: `dst` `[outer, cap, inner]` and `src` `[outer, rows,
 /// inner]` around `dim`.
 fn row_split(
@@ -594,10 +713,13 @@ pub fn require(dev: &candle_core::CudaDevice) -> candle_core::Result<()> {
 mod cuda_impl {
     use super::*;
     use candle_core::backend::BackendStorage;
-    use candle_core::cuda_backend::cudarc::driver::{DevicePtr, LaunchConfig, PushKernelArg};
+    use candle_core::cuda_backend::cudarc::driver::{
+        DevicePtr, DeviceRepr, LaunchConfig, PushKernelArg,
+    };
     use candle_core::cuda_backend::CudaDType;
     use candle_core::op::BackpropOp;
     use candle_core::{CudaStorage, InplaceOp3, Layout, Shape, Storage};
+    use half::{bf16, f16};
 
     fn drv(e: impl std::fmt::Debug) -> candle_core::Error {
         candle_core::Error::Cuda(format!("decode_attention kernel: {e:?}").into())
@@ -620,14 +742,16 @@ mod cuda_impl {
         }
     }
 
-    fn launch_typed<T: CudaDType + candle_core::cuda_backend::cudarc::driver::DeviceRepr>(
+    /// Run `decode_attn_partial_{partial}` over a cache stored in elements `K` and `V`, then
+    /// `decode_attn_combine_{combine}`.
+    fn launch_typed<T: CudaDType + DeviceRepr, K: CudaDType, V: CudaDType>(
         q: &Tensor,
         k: &Tensor,
         v: &Tensor,
         (start, pads): (&Tensor, Option<&Tensor>),
         spec: DecodeAttnSpec,
         plan: DecodeAttnPlan,
-        suffix: &str,
+        (partial, combine): (&str, &str),
     ) -> candle_core::Result<Tensor> {
         let q = q.contiguous()?;
         let (qs, ql) = q.storage_and_layout();
@@ -642,8 +766,8 @@ mod cuda_impl {
         );
         let dev = qc.device.clone();
         let q_slice = qc.as_cuda_slice::<T>()?.slice(ql.start_offset()..);
-        let k_slice = kc.as_cuda_slice::<T>()?.slice(kl.start_offset()..);
-        let v_slice = vc.as_cuda_slice::<T>()?.slice(vl.start_offset()..);
+        let k_slice = kc.as_cuda_slice::<K>()?.slice(kl.start_offset()..);
+        let v_slice = vc.as_cuda_slice::<V>()?.slice(vl.start_offset()..);
         let s_slice = sc.as_cuda_slice::<u32>()?.slice(sl.start_offset()..);
         let stream = dev.cuda_stream();
         let pads = pads.map(Tensor::contiguous).transpose()?;
@@ -683,7 +807,7 @@ mod cuda_impl {
             .window
             .map(|w| i32::try_from(w).unwrap_or(i32::MAX))
             .unwrap_or(0);
-        let partial = function(&dev, &format!("decode_attn_partial_{suffix}"))?;
+        let partial = function(&dev, &format!("decode_attn_partial_{partial}"))?;
         // One block per (chunk, KV head × tile of the query heads sharing it, batch·query).
         let groups = plan.heads / plan.kv_heads;
         let tile = group_tile(groups, plan.key_dim, plan.value_dim);
@@ -720,7 +844,7 @@ mod cuda_impl {
             .arg(&tile);
         // SAFETY: argument list matches `decode_attn_partial_*` in `decode_attention.cu`.
         unsafe { b.launch(cfg) }.map_err(drv)?;
-        let combine = function(&dev, &format!("decode_attn_combine_{suffix}"))?;
+        let combine = function(&dev, &format!("decode_attn_combine_{combine}"))?;
         let cfg = LaunchConfig {
             grid_dim: (plan.heads as u32, bm as u32, 1),
             block_dim: (DECODE_ATTN_THREADS, 1, 1),
@@ -762,9 +886,44 @@ mod cuda_impl {
                 "decode_attention: the K/V buffers must be contiguous".into()
             ));
         }
+        let at = (start, pads);
         match plan.dtype {
-            DType::F32 => launch_typed::<f32>(q, k, v, (start, pads), spec, plan, "f32"),
-            _ => launch_typed::<half::bf16>(q, k, v, (start, pads), spec, plan, "bf16"),
+            DType::F32 => launch_typed::<f32, f32, f32>(q, k, v, at, spec, plan, ("f32", "f32")),
+            _ => launch_typed::<bf16, bf16, bf16>(q, k, v, at, spec, plan, ("bf16", "bf16")),
+        }
+    }
+
+    pub(super) fn packed(
+        q: &Tensor,
+        codes: &Tensor,
+        metadata: &Tensor,
+        at: (&Tensor, Option<&Tensor>),
+        spec: DecodeAttnSpec,
+        plan: DecodeAttnPlan,
+    ) -> candle_core::Result<Tensor> {
+        // The kernel reads codes and F16 pairs 32 bits at a time. Rows of either are whole words,
+        // and every allocation starts at one.
+        let words = |t: &Tensor, elements: usize| {
+            t.is_contiguous() && t.layout().start_offset().is_multiple_of(elements)
+        };
+        let metadata_word = match metadata.dtype() {
+            DType::F16 => 2,
+            _ => 1,
+        };
+        if !words(codes, 4) || !words(metadata, metadata_word) {
+            return Err(msg(
+                "decode_attention: the packed K/V buffers must be contiguous and aligned".into(),
+            ));
+        }
+        match metadata.dtype() {
+            DType::F16 => {
+                let names = ("int4_kv", "bf16");
+                launch_typed::<bf16, u8, f16>(q, codes, metadata, at, spec, plan, names)
+            }
+            _ => {
+                let names = ("nvfp4_kv", "bf16");
+                launch_typed::<bf16, u8, u8>(q, codes, metadata, at, spec, plan, names)
+            }
         }
     }
 
@@ -1274,6 +1433,95 @@ mod tests {
         }
     }
 
+    /// Codes and metadata of `rows` positions in three sequences of two KV heads, 32 wide.
+    pub(super) fn packed_cache(rows: usize, metadata: DType) -> (Tensor, Tensor) {
+        let cells = 3 * 2 * rows;
+        let codes: Vec<_> = (0..cells * 32).map(|i| (i * 73 + i / 7) as u8).collect();
+        let codes = Tensor::from_vec(codes, (3, 2, rows, 32), &Device::Cpu).unwrap();
+        let shape = (3, 2, rows, 4);
+        let metadata = if metadata == DType::F16 {
+            let pairs = (0..cells * 4).map(|i| match i % 2 {
+                0 => half::f16::from_f32(0.013 + (i % 11) as f32 / 90.),
+                _ => half::f16::from_f32(-7.3 - (i % 5) as f32 / 3.),
+            });
+            Tensor::from_iter(pairs, &Device::Cpu)
+        } else {
+            Tensor::from_iter((0..cells * 4).map(|i| 0x28 + (i % 17) as u8), &Device::Cpu)
+        };
+        (codes, metadata.unwrap().reshape(shape).unwrap())
+    }
+
+    /// The lower nibble comes first, K before V, and each group has its own parameters.
+    #[test]
+    fn packed_rows_unpack_to_their_formats_values() {
+        let values = |t: Tensor| {
+            let t = t.to_dtype(DType::F32).unwrap().flatten_all().unwrap();
+            t.to_vec1::<f32>().unwrap()
+        };
+        let bf = |x: f32| half::bf16::from_f32(x).to_f32();
+        let mut bytes = [0x21u8; 32];
+        bytes[16..].fill(0xf3);
+        let codes = Tensor::from_slice(&bytes, (1, 1, 1, 32), &Device::Cpu).unwrap();
+        let half = |x| half::f16::from_f32(x);
+        // (scale, offset) of K, then of V.
+        let int4 = [half(0.1), half(-0.3), half(3.), half(0.5)];
+        let int4 = Tensor::from_slice(&int4, (1, 1, 1, 4), &Device::Cpu).unwrap();
+        let (k, v) = unpack_reference(&codes, &int4).unwrap();
+        let (scale, offset) = (half(0.1).to_f32(), half(-0.3).to_f32());
+        let pair = [bf((1. + offset) * scale), bf((2. + offset) * scale)];
+        assert_eq!(values(k), pair.repeat(16));
+        assert_eq!(values(v), [10.5, 46.5].repeat(16));
+        // One scale per 16 elements: 1 and 2 for K, 0.5 and 4 for V.
+        let scales = Tensor::from_slice(&[0x38u8, 0x40, 0x30, 0x48], (1, 1, 1, 4), &Device::Cpu);
+        let (k, v) = unpack_reference(&codes, &scales.unwrap()).unwrap();
+        assert_eq!(
+            values(k),
+            [[0.5, 1.].repeat(8), [1., 2.].repeat(8)].concat()
+        );
+        let v_expected = [[0.75, -3.].repeat(8), [6., -24.].repeat(8)].concat();
+        assert_eq!(values(v), v_expected);
+    }
+
+    #[test]
+    fn packed_caches_refuse_other_layouts() {
+        let q = ramp(&[3, 4, 2, 32], 3, 1.0).to_dtype(DType::BF16).unwrap();
+        for dtype in [DType::F16, DType::U8] {
+            let (codes, metadata) = packed_cache(70, dtype);
+            let check = |q: &Tensor, codes: &Tensor, metadata: &Tensor| {
+                check_packed(q, codes, metadata, &start(68), None)
+            };
+            let plan = check(&q, &codes, &metadata).unwrap();
+            assert_eq!(
+                (plan.batch, plan.kv_heads, plan.queries, plan.capacity),
+                (3, 2, 2, 70)
+            );
+            assert_eq!((plan.key_dim, plan.value_dim, plan.first), (32, 32, 0));
+            assert!(check(&q.to_dtype(DType::F32).unwrap(), &codes, &metadata).is_err());
+            assert!(check(&q, &metadata, &metadata).is_err());
+            assert!(check(&q, &codes, &codes).is_err());
+            let fewer = |t: &Tensor| t.narrow(2, 0, 69).unwrap();
+            assert!(check(&q, &fewer(&codes), &metadata).is_err());
+            let sequences = |t: &Tensor| t.narrow(0, 0, 2).unwrap();
+            assert!(check(&q, &sequences(&codes), &sequences(&metadata)).is_err());
+            assert!(check(&q, &sequences(&codes), &metadata).is_err());
+            let bf16 = metadata.to_dtype(DType::BF16).unwrap();
+            assert!(check(&q, &codes, &bf16).is_err());
+        }
+    }
+
+    /// The kernel finds each group's parameters by the widths that the host checks.
+    #[test]
+    fn packed_groups_agree_with_the_source() {
+        for (name, dtype) in [("Int4Group", DType::F16), ("Nvfp4Group", DType::U8)] {
+            let body = DECODE_ATTENTION_SRC
+                .src
+                .split_once(&format!("struct {name} {{"));
+            let group = packed_group(dtype).unwrap();
+            let line = format!("static const int GROUP = {group};");
+            assert!(body.unwrap().1.trim_start().starts_with(&line), "{name}");
+        }
+    }
+
     /// Sequences of a left-padded batch get the bits of their own unpadded steps, whatever the
     /// padding holds, over whole buffers and over a retained window.
     #[test]
@@ -1624,8 +1872,9 @@ mod cuda_tests {
     /// Buffers that start at a later column, with and without left padding, agree with the CPU
     /// reference, and every sequence keeps the bits of its own one-query steps.
     #[test]
+    #[ignore = "CUDA compute: run by the validation workflow, not CI"]
     fn retained_and_padded_buffers_match_the_reference_and_single_steps() {
-        let Some(dev) = device() else { return };
+        let dev = Device::new_cuda(0).unwrap();
         for dtype in [DType::F32, DType::BF16] {
             super::tests::padded_batches_match_single_steps(&dev, dtype);
             for (q, k, v, at, first, pads, spec) in super::tests::padded_cases(&dev, dtype) {
@@ -1652,6 +1901,38 @@ mod cuda_tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// A packed cache gives the bits of the BF16 cache that holds its unpacked rows.
+    #[test]
+    #[ignore = "CUDA compute: run by the validation workflow, not CI"]
+    fn packed_caches_match_their_unpacked_rows() {
+        let dev = Device::new_cuda(0).unwrap();
+        let on = |t: &Tensor| t.to_device(&dev).unwrap();
+        let spec = DecodeAttnSpec {
+            scale: 0.17,
+            softcap: None,
+            window: None,
+        };
+        let pads = Tensor::new(&[0u32, 5, 70], &dev).unwrap();
+        for dtype in [DType::F16, DType::U8] {
+            let (codes, metadata) = super::tests::packed_cache(200, dtype);
+            let (k, v) = unpack_reference(&codes, &metadata).unwrap();
+            let whole = |t: Tensor| on(&t.contiguous().unwrap());
+            for queries in [1, 2, 8] {
+                let q = ramp(&[3, 32, queries, 32], 5, &dev, DType::BF16);
+                let start = Tensor::new(&[(200 - queries) as u32], &dev).unwrap();
+                let (codes, metadata) = (on(&codes), on(&metadata));
+                let got = decode_attention_packed(&q, &codes, &metadata, &start, Some(&pads), spec);
+                let (k, v) = (whole(k.clone()), whole(v.clone()));
+                let want = decode_attention_from(&q, &k, &v, &start, 0, Some(&pads), spec);
+                assert_eq!(
+                    host(&got.unwrap()),
+                    host(&want.unwrap()),
+                    "{dtype:?} {queries}"
+                );
             }
         }
     }

@@ -380,10 +380,10 @@ fn row_bytes(model: &CausalLm, route: DecodeRoute, prompt: usize, max_new: u32) 
         .checked_add(max_new as usize)?
         .checked_add(step - 1)?;
     let rows = prompt.min(GLIMMER_BLOCK).max(step);
-    let keys = if model.packed_glimmer_cache().is_some() {
-        total.min(g::SLIDING_WINDOW - 1 + GLIMMER_BLOCK)
+    let attention = if model.packed_glimmer_cache().is_some() {
+        packed_attention_bytes(rows, step, total)?
     } else {
-        total
+        attention_bytes(rows, total, total)?
     };
     let scratch = rows
         * (12 * g::HIDDEN_SIZE + 5 * g::INTERMEDIATE_SIZE + 6 * g::NUM_HEADS * g::HEAD_DIM)
@@ -399,7 +399,7 @@ fn row_bytes(model: &CausalLm, route: DecodeRoute, prompt: usize, max_new: u32) 
     let bytes = model
         .static_kv_bytes(total)
         .checked_add(scratch.checked_mul(4)?)?
-        .checked_add(attention_bytes(rows, keys, total)?)?
+        .checked_add(attention)?
         .checked_add(wrapped)?
         .checked_add(tapped)?;
     // Factors stay resident even as base layers stream. Only the largest
@@ -423,6 +423,30 @@ fn attention_bytes(rows: usize, keys: usize, total: usize) -> Option<usize> {
     keys.checked_mul(4 * g::KV_HEADS * g::HEAD_DIM)?
         .checked_add(scores * 4)?
         .checked_mul(4)
+}
+
+/// The larger of a prompt tile's attention, whose local layers see a window and whose global
+/// layers decode one tile at a time, and [`packed_step_bytes`].
+fn packed_attention_bytes(rows: usize, step: usize, total: usize) -> Option<usize> {
+    let keys = total.min(g::SLIDING_WINDOW - 1 + GLIMMER_BLOCK);
+    Some(attention_bytes(rows, keys, total)?.max(packed_step_bytes(step, total)?))
+}
+
+/// A continuation of `step` rows over a packed global cache of `total` positions: contiguous
+/// copies of the wider format's codes and parameters, and the partial states of one launch.
+fn packed_step_bytes(step: usize, total: usize) -> Option<usize> {
+    let row = g::KV_HEADS * (g::HEAD_DIM + g::int4::KV_METADATA * 2);
+    // Left padding moves a sequence's chunks by at most one.
+    let keys = total.checked_add(candle_quant_kernels::decode_attention::DECODE_ATTN_CHUNK - 1)?;
+    let rows = step.min(candle_quant_kernels::block_gemv::MAX_ROWS);
+    let partials = candle_quant_kernels::decode_attention_workspace_bytes(
+        1,
+        g::NUM_HEADS,
+        rows,
+        keys,
+        g::HEAD_DIM,
+    );
+    total.checked_mul(row)?.checked_add(partials)
 }
 
 impl LlamaProvider {

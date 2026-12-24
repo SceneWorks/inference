@@ -4062,6 +4062,18 @@ impl AttentionOp {
     ) -> candle_core::Result<Tensor> {
         candle_quant_kernels::decode_attention_from(q, k, v, start, first, pads, spec)
     }
+
+    /// [`Self::attend_decode_from`] over a four-bit cache held from column 0, `(codes, metadata)`.
+    /// A query gets the bits of the same step over the decoded BF16 rows.
+    pub fn attend_decode_packed(
+        q: &Tensor,
+        (codes, metadata): (&Tensor, &Tensor),
+        start: &Tensor,
+        pads: Option<&Tensor>,
+        spec: DecodeAttnSpec,
+    ) -> candle_core::Result<Tensor> {
+        candle_quant_kernels::decode_attention_packed(q, codes, metadata, start, pads, spec)
+    }
 }
 
 /// Whether a call whose budget asks for head chunks runs as one launch anyway. Those chunks bound a

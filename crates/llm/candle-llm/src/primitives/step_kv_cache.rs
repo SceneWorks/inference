@@ -226,11 +226,9 @@ impl StepKvCache {
     /// place, `pad` positions in. It is the cache of a request decoding alone: its positions
     /// count from the first token, and it returns no padding.
     pub(crate) fn lane(&self, row: usize, pad: usize) -> Result<Self> {
-        let (Backing::Static(layers), None, None) =
-            (&self.backing, &self.positions, &self.glimmer_packed)
-        else {
+        let (Backing::Static(layers), None) = (&self.backing, &self.positions) else {
             return Err(Error::Msg(
-                "a sequence's own view needs an unpacked static cache with host positions".into(),
+                "a sequence's own view needs a static cache with host positions".into(),
             ));
         };
         let delta = i32::try_from(pad).map_err(|_| Error::Msg("KV padding overflow".into()))?;
@@ -241,7 +239,7 @@ impl StepKvCache {
                     .map(|l| l.as_ref().map(|l| l.lane(row, pad)).transpose())
                     .collect::<Result<_>>()?,
             ),
-            glimmer_packed: None,
+            glimmer_packed: self.glimmer_packed.clone(),
             rope_delta: -delta,
             bytes_per_position: self.bytes_per_position,
             positions: None,

@@ -1766,6 +1766,30 @@ fn glimmer_byte_plan_covers_the_fixed_order_attention() {
     }
 }
 
+/// A packed step holds 288 (NVFP4) or 320 (INT4) cache bytes a position, and 130 floats for
+/// every query, head and chunk of 64 keys, of at most eight queries at once.
+#[test]
+fn glimmer_byte_plan_covers_packed_attention() {
+    for total in [1, 64, 17_161, 131_072] {
+        for (step, launched) in [(1, 1), (4, 4), (8, 8), (13, 8)] {
+            let chunks = (total + 63_usize).div_ceil(64);
+            let partials = launched * g::NUM_HEADS * chunks * (g::HEAD_DIM + 2) * 4;
+            assert_eq!(
+                packed_step_bytes(step, total),
+                Some(320 * total + partials),
+                "{step} rows, {total} positions"
+            );
+            // A short prompt with a long budget needs more for its steps than for its prompt.
+            for rows in [step, GLIMMER_BLOCK] {
+                let tile = attention_bytes(rows, total.min(2303), total).unwrap();
+                let planned = packed_attention_bytes(rows, step, total);
+                assert_eq!(planned, Some(tile.max(320 * total + partials)));
+            }
+        }
+    }
+    assert_eq!(packed_step_bytes(1, usize::MAX), None);
+}
+
 #[test]
 fn glimmer_w8a16_prices_resident_blocks_and_bounds_one_staged_layer() {
     let projections = 2 * g::NUM_LAYERS;
