@@ -324575,5 +324575,40 @@
       "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests.rs::provider::glimmer::tests::glimmer_tiles_do_not_depend_on_the_prefix_cache",
       "requirements": []
     }
+  },
+  {
+    "package": "candle-quant-kernels",
+    "target": "candle_quant_kernels",
+    "target_kind": "lib",
+    "fqn": "block_gemv::cuda_tests::kernels_repeat_the_reference_bits",
+    "source": "crates/kernels/candle-quant-kernels/src/block_gemv.rs",
+    "cargo_target_metadata": {
+      "name": "candle_quant_kernels",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/kernels/candle-quant-kernels/src/block_gemv.rs::block_gemv::cuda_tests::kernels_repeat_the_reference_bits; source setup helpers=int4_fixture,q8_fixture,tensor; generated matrices of 300 rows and 2304 columns, 1 to 13 input rows, rank 11 adapter",
+    "configuration_source": "crates/kernels/candle-quant-kernels/src/block_gemv.rs::block_gemv::cuda_tests::kernels_repeat_the_reference_bits",
+    "required_environment": [],
+    "device_witness": "Successful INT4 weight product on the CUDA device before its bits are compared with the CPU reference",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/kernels/candle-quant-kernels/src/block_gemv.rs::block_gemv::cuda_tests::kernels_repeat_the_reference_bits",
+      "requirements": []
+    }
   }
 ]

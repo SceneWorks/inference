@@ -1206,7 +1206,8 @@ mod cuda_tests {
                 };
                 int4(int4_of(codes), x, factors)
             };
-            same(&int4(&on(&x)?, None)?, &int4(&x, None)?, "INT4")?;
+            let kernel = __model_proof_output!(int4(&on(&x)?, None))?;
+            same(&kernel, &int4(&x, None)?, "INT4")?;
             let (kernel, reference) = (quantize_rows(&on(&x)?)?, quantize_rows(&x)?);
             same(&kernel.0, &reference.0, "activation codes")?;
             same(&kernel.1, &reference.1, "activation scales")?;
@@ -1217,6 +1218,9 @@ mod cuda_tests {
             same(&kernel.0, &reference.0, "LoRA sum")?;
             same(&kernel.1, &reference.1, "LoRA residual")?;
         }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED block_gemv::cuda_tests::kernels_repeat_the_reference_bits");
         Ok(())
     }
 }
