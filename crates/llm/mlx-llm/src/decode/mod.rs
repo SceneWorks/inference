@@ -117,6 +117,15 @@ impl BufferRelease {
     /// then whenever the count crosses a [`BUFFER_RELEASE_TOKENS`] boundary.
     pub(crate) fn advance(&mut self, n: usize) {
         if self.count(n) {
+            if release_probe() {
+                println!(
+                    "RELEASE_PROBE tokens={} live={} cached={} footprint={}",
+                    self.tokens,
+                    mlx_rs::memory::get_active_memory(),
+                    mlx_rs::memory::get_cache_memory(),
+                    crate::primitives::weights::process_footprint_bytes()
+                );
+            }
             mlx_rs::memory::clear_cache();
         }
     }
@@ -132,6 +141,12 @@ impl BufferRelease {
         }
         self.tokens / BUFFER_RELEASE_TOKENS > before
     }
+}
+
+/// Proof only, not to be merged: a benchmark process prints what MLX and the process hold just
+/// before each release, and its replies do not end at a stop token.
+pub(crate) fn release_probe() -> bool {
+    std::env::var_os("SPECULATIVE_BENCH_OUTPUT").is_some()
 }
 
 pub(super) enum LaneStep {

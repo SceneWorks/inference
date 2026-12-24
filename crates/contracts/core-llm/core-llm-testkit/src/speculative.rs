@@ -2610,7 +2610,11 @@ pub fn run_speculative_bench_from_env(
     }
     let spec = bench_load_spec(&snapshot, &bench_env)?;
     let config = bench_config(&snapshot, default_backend, &bench_env)?;
-    let prompts = config.prompt_set.prompts();
+    let prompts = [BenchPrompt::user(
+        "short",
+        PromptClass::OpenEnded,
+        "Write a very long story about a lighthouse.",
+    )];
     BenchProvenance::collect(Vec::new(), &bench_env)?;
     let provider = load(&spec).map_err(|e| format!("load {snapshot}: {e}"))?;
     let mut doc = run_speculative_bench_with(provider.as_ref(), &prompts, &config, memory)?;
