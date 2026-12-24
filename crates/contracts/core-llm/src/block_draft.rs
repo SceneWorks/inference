@@ -1540,9 +1540,7 @@ pub fn measured_block_draft_depth(
             Some(3)
         }
         // INT4 keeps one draft until its depths are timed.
-        (Backend::Mlx, BlockDraftFamily::Glimmer, Format::DFlash2, R::Bits(4)) => {
-            Some(1)
-        }
+        (Backend::Mlx, BlockDraftFamily::Glimmer, Format::DFlash2, R::Bits(4)) => Some(1),
         _ => None,
     }
 }
