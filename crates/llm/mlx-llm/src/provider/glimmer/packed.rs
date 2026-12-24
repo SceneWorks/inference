@@ -148,9 +148,13 @@ const GLOBAL_EVERY: u64 = 4;
 /// What the MLX Q8 products and attentions of a decode step of `rows` rows hold.
 ///
 /// A step only submits them. MLX waits once more than ten unfinished command buffers have reached
-/// its size limit, and the buffer that ends a submission does not count. `down` alone reaches the
-/// limit in every layer, so the layers of a whole window can be alive. Keep the BF16 inputs and
-/// outputs of their packed projections, twice for the layouts, and their attentions.
+/// its size limit, and the buffer that ends a submission does not count. The size is the number of
+/// elements that the kernels bind (`needs_commit`): more than 50 Mi, or 40 Mi on a base chip. The
+/// fixed-order kernel binds the arrays of MLX's own product: 39.6 Mi for the largest packed matrix
+/// of a layer, which ends its own submission, and 126.8 Mi for `down`. Only `down` is sure to reach
+/// the limit in every layer, so the layers of a whole window can be alive. Keep the BF16 inputs and
+/// outputs of their packed projections, twice for the layouts, and their attentions. The kernel has
+/// no other scratch.
 pub(in crate::provider) fn step_workspace(rows: u64, keys: u64) -> Option<u64> {
     let layers = MLX_EVAL_BUFFER_WINDOW;
     let [h, n] = [g::HIDDEN_SIZE, g::INTERMEDIATE_SIZE].map(|n| n as u64);

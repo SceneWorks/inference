@@ -3966,7 +3966,7 @@ impl CausalLm {
     /// [`Self::project_hidden_and_logits`] with one head product per row of a
     /// [`MaskNarrowing::CausalByRow`] block.
     fn project_rows(&self, h: &Array, narrowing: MaskNarrowing) -> Result<(Array, Array)> {
-        let block = fixed_order(self.glimmer_kernels()) && !self.upcast_projections;
+        let block = glimmer_decodes_by_row(self.glimmer_kernels()) && !self.upcast_projections;
         self.project_rows_by(h, narrowing, block)
     }
 
@@ -4977,7 +4977,8 @@ fn strict_glimmer_q8(mode: Option<glimmer::source::Mode>) -> bool {
     strict
 }
 
-/// Whether decode steps run the fixed-order products of [`mlx_layers::block_gemv`].
+/// Whether the build's one-row passes take the fixed-order products of [`mlx_layers::block_gemv`]
+/// by their shape alone. MLX Q8 takes them for every pass that is not a [`PrefillPiece`].
 fn fixed_order(mode: Option<glimmer::source::Mode>) -> bool {
     mode == Some(glimmer::source::Mode::Bf16)
 }
@@ -5023,7 +5024,7 @@ fn project(
                 ))
             }
             (true, false) => mlx_layers::glimmer_q8::prefill_projection(p, x)?,
-            (false, by_row) => mlx_layers::glimmer_q8::decoder_projection(p, x, by_row)?,
+            (false, _) => mlx_layers::glimmer_q8::decoder_projection(p, x)?,
         });
     }
     if upcast {

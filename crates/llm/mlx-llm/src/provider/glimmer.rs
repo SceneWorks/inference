@@ -795,7 +795,11 @@ fn phase_bytes(
     ])?;
     let gate = checked_product([active as u64, geometry.query_heads, geometry.head_dim, 4, 3])?;
     let adapter = match glimmer.and_then(|r| r.adapter_memory) {
-        Some(m) => m.workspace_bytes(active).ok()?,
+        // A decode step only submits its work, so a window of its layers can be alive.
+        Some(m) => {
+            let step = (width as usize + 1).checked_mul(MLX_EVAL_BUFFER_WINDOW as usize)?;
+            m.workspace_bytes(active.max(step)).ok()?
+        }
         None => 0,
     };
     checked_sum([
