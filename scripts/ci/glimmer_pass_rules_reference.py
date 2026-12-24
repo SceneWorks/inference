@@ -347,7 +347,7 @@ def run(plan_document):
             return
         if request.get("rehearsal"):
             # Only a rehearsal that passes puts it back.
-            custody.rehearsed(folder, request).unlink(missing_ok=True)
+            custody.rehearsed(folder, request, plan_document["files"]).unlink(missing_ok=True)
         else:
             custody.refuse(folder, request, request.get("report_only"))
             if "report_only" not in request:

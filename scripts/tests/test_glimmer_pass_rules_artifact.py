@@ -315,7 +315,7 @@ class Campaign(unittest.TestCase):
         # A crash can leave a folder of links behind.
         (self.store / "raw/links-x").mkdir()
         # Its rehearsal passed before the child started, so a newer one does not matter.
-        custody.rehearsed(self.folder, self.request).unlink()
+        custody.rehearsed(self.folder, self.request, self.document["files"]).unlink()
         self.document = dict(self.document, request=dict(self.request, report_only=scores["raw_rows"]))
         with patch.object(ctrl, "guarded", side_effect=AssertionError("the child ran again")):
             self.run_campaign()
@@ -513,7 +513,7 @@ class Campaign(unittest.TestCase):
         self.document["files"] = dict(code="2")
         with patch.object(ctrl, "guarded", side_effect=AssertionError("the child ran")), \
                 patch.object(ctrl, "fetch_references", side_effect=AssertionError("inputs were read")):
-            with self.assertRaisesRegex(ValueError, "passed rehearsal.*used other files"):
+            with self.assertRaisesRegex(ValueError, "passed rehearsal.*none on this host"):
                 self.run_campaign()
             self.assertTrue(self.scores()["may_repeat_seeds"])
             self.clear()
@@ -522,7 +522,7 @@ class Campaign(unittest.TestCase):
                     custody.require_rehearsal(self.folder, dict(self.request, **change), self.document["files"])
         self.rehearse()
         # The uploads belong to the rehearsal, so it has not passed before them.
-        self.assertFalse(custody.rehearsed(self.folder, trial).exists())
+        self.assertFalse(custody.rehearsed(self.folder, trial, self.document["files"]).exists())
         self.released()
         self.clear()
         shutil.rmtree(self.store)
@@ -530,9 +530,28 @@ class Campaign(unittest.TestCase):
         self.run_campaign()
         self.released()
         custody.require_rehearsal(self.folder, dict(plain, input="second"), self.document["files"])
-        custody.rehearsed(self.folder, plain).write_text("", encoding="utf-8")
+        custody.rehearsed(self.folder, plain, self.document["files"]).write_text("", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "none on this host"):
             custody.require_rehearsal(self.folder, plain, self.document["files"])
+
+    def test_a_late_rehearsal_of_other_code_replaces_no_pass(self):
+        older, files = dict(code="0"), self.document["files"]
+        custody.passed(self.folder, self.request, older, {})
+        for known in (older, files):
+            custody.require_rehearsal(self.folder, self.request, known)
+            for change in (dict(build="bf16"), dict(mode="x"), dict(kind="adapter")):
+                with self.assertRaisesRegex(ValueError, "none on this host"):
+                    custody.require_rehearsal(self.folder, dict(self.request, **change), known)
+        self.document["files"] = older
+        with patch.object(rehearsal, "project", return_value=14401), self.assertRaisesRegex(ValueError, "more than its deadline"):
+            self.rehearse()
+        custody.require_rehearsal(self.folder, self.request, files)
+        with self.assertRaisesRegex(ValueError, "none on this host"):
+            custody.require_rehearsal(self.folder, self.request, older)
+        # The name alone proves nothing.
+        custody.rehearsed(self.folder, self.request, files).rename(custody.rehearsed(self.folder, self.request, older))
+        with self.assertRaisesRegex(ValueError, "none on this host"):
+            custody.require_rehearsal(self.folder, self.request, older)
 
     def test_a_failed_rehearsal_stays_failed_when_its_upload_is_repeated(self):
         for name, change, reason in (("equal", None, "required controls that equal"), ("slow", 14401, "more than its deadline")):
@@ -552,7 +571,7 @@ class Campaign(unittest.TestCase):
                 self.assertIn("complete=true", (self.temp / "output").read_text(encoding="utf-8"))
                 with self.assertRaisesRegex(ValueError, reason):
                     self.released(2)
-                self.assertFalse(custody.rehearsed(self.folder, self.request).exists())
+                self.assertFalse(custody.rehearsed(self.folder, self.request, self.document["files"]).exists())
             shutil.rmtree(self.store)
             self.clear()
 

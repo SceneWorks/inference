@@ -13,8 +13,6 @@ import hashlib
 import math
 import struct
 
-from scripts.ci.glimmer_training_fp32 import LIMIT as FP32_LIMIT
-
 METHOD = "crates/llm/testdata/glimmer/pass_rules_v3.md"
 SCHEMA = "glimmer-pass-rules-v3"
 METRICS = ("max", "rmse", "dir")
@@ -37,7 +35,9 @@ CEILINGS = {"training": dict(rows=10., factors=10., scalars=30., level=1.5),
 # Scores that take the maximum over their units, and the units of a level.
 TRAINING_FLOOR = 32 / 2**23
 FORWARD_FLOOR = 1 / 2**9
-# Section 4.3 prints the constant 2^-16 * sqrt(19968/2) * 10 in six digits. The exact value decides.
+# Section 4.3 prints the constant 2^-16 * sqrt(19968/2) * 10 in six digits. The exact value decides. Its derivation is in
+# glimmer_training_fp32.py, which takes the number from here, because this file belongs to artifact.CLOSURE.
+FP32_LIMIT = math.sqrt(19968 / 2) * 10 / 2**16
 FP32_LIMIT_PRINTED = 0.015245
 MAX_REFUSED, MIN_OLD_ACCEPTED, VALIDATION_SIZE = 3, 46, 48
 PUBLISHED_PER_SET = 8

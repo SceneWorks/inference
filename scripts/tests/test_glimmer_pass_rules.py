@@ -15,7 +15,7 @@ from scripts.ci import glimmer_second_inputs as inputs, glimmer_training_contrac
 # Amendment 1 changed the build condition of section 10.2, and added the control flag, what follows a false one, and the rehearsal that a
 # campaign needs. The disclosure in section 1 says who decided that. The first locked version was
 # 0ab83bc3b51f43731158e1e678ce11d5dc24082a2b99220d86def50db7f333da.
-DOCUMENT_SHA256 = "79c621ec3c48b25479011efb918aae47530fc8a153d39c4f905799c0ff2e56b7"
+DOCUMENT_SHA256 = "1cb79cca16b7dd3b41fc7d8ee24623a9e25b97a284f7c1cc8c8253bb892c5c6e"
 INF = math.inf
 
 
@@ -415,6 +415,7 @@ class Portable(unittest.TestCase):
     def test_the_constants_kept_their_values(self):
         self.assertEqual((rules.TRAINING_FLOOR, rules.FORWARD_FLOOR), (32 * 2.**-23, 2.**-9))
         self.assertEqual(rules.FP32_LIMIT, 2.**-16 * math.sqrt(19968 / 2) * 10)
+        self.assertEqual(rules.FP32_LIMIT.hex(), "0x1.f3998f1b1886cp-7")
 
 
 class Rehearsal(unittest.TestCase):
@@ -459,6 +460,13 @@ class Rehearsal(unittest.TestCase):
 class Locked(unittest.TestCase):
     def test_the_document_is_unchanged(self):
         self.assertEqual(hashlib.sha256((ROOT / rules.METHOD).read_bytes()).hexdigest(), DOCUMENT_SHA256)
+
+    def test_every_number_of_the_rules_is_in_their_own_file(self):
+        """That file belongs to the closure that a rehearsal and the limits bind."""
+        text = (ROOT / "scripts/ci/glimmer_pass_rules.py").read_text(encoding="utf-8")
+        self.assertNotRegex(text, r"(?m)^\s*(from|import) scripts")
+        from scripts.ci import glimmer_training_fp32
+        self.assertEqual(glimmer_training_fp32.LIMIT, rules.FP32_LIMIT)
 
 
 if __name__ == "__main__":

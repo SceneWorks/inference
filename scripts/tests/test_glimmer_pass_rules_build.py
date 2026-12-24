@@ -121,8 +121,66 @@ class BuildInputs(unittest.TestCase):
         self.assertEqual(self.against(revision="11d0ff7c", cargo={f"{MLX}/.git/index": "other"}), [])
 
     def test_a_missing_package_folder_is_not_recorded(self):
-        with self.assertRaisesRegex(ValueError, "package folder is empty"):
-            build.dependencies(set(), {self.parent / "gone"}, self.parent, {})
+        with self.assertRaises(FileNotFoundError):
+            build.contents(self.parent / "gone")
+        (self.parent / "empty/.git").mkdir(parents=True)
+        (self.parent / "empty/.git/index").touch()
+        with self.assertRaisesRegex(ValueError, "source folder is empty"):
+            build.contents(self.parent / "empty")
+
+    def test_a_file_that_cannot_be_read_is_never_left_out(self):
+        folder = self.parent / "package"
+        (folder / "src").mkdir(parents=True)
+        (folder / "src/a.h").write_text("a", encoding="utf-8")
+        long = folder / "src/long.h"
+        long.write_text("b", encoding="utf-8")
+        # A git submodule has a .git file instead of a folder.
+        (folder / ".git").write_text("gitdir: elsewhere", encoding="utf-8")
+        self.assertEqual({path.name for path in build.contents(folder)}, {"a.h", "long.h"})
+        # Windows says this of a path over 260 characters.
+        plain = {name: getattr(Path, name) for name in ("is_file", "is_dir")}
+        for name in plain:
+            self.enterContext(patch.object(Path, name, lambda path, name=name: path != long and plain[name](path)))
+        with self.assertRaisesRegex(ValueError, "neither a readable file nor a folder"):
+            build.contents(folder)
+
+    def test_links_count_only_when_their_target_is_hashed(self):
+        folder = self.parent / "package"
+        (folder / "src").mkdir(parents=True)
+        (folder / "src/a.h").write_text("a", encoding="utf-8")
+        (folder / "same").symlink_to(folder / "src", target_is_directory=True)
+        self.assertEqual(len(build.contents(folder)), 1)
+        (self.parent / "outside").mkdir()
+        (folder / "other").symlink_to(self.parent / "outside", target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "neither a readable file nor a folder"):
+            build.contents(folder)
+
+    def test_a_folder_that_cannot_be_listed_is_never_left_out(self):
+        walk = build.os.walk
+
+        def broken(folder, onerror):
+            onerror(PermissionError("denied"))
+            yield from walk(folder)
+
+        with patch.object(build.os, "walk", broken), self.assertRaises(PermissionError):
+            build.contents(self.parent)
+
+    def test_downloaded_sources_count(self):
+        def job(name, unit, text="fmt", extra=()):
+            made = Job(self.parent, name)
+            place = Path(made.env["CARGO_TARGET_DIR"]) / f"release/build/mlx-sys-{unit}/out/build/_deps"
+            for file, content in (("fmt-src/fmt.h", text), ("pmetal-1/mlx-src/ops.metal", "mlx"), ("fmt-build/log", name), ("fmt-src/.git/index", name), *extra):
+                (place / file).parent.mkdir(parents=True, exist_ok=True)
+                (place / file).write_text(content, encoding="utf-8")
+            return made.record()
+
+        first = job("one", "a1")
+        self.assertEqual(build.differences(first, job("two", "b2")), [])
+        for name, changes in (("three", dict(text="other")), ("four", dict(extra=[("pmetal-1/mlx-src/ops.metal", "other")]))):
+            self.assertEqual(build.differences(first, job(name, "a1", **changes)), ["the build inputs changed: dependencies"])
+        empty = Job(self.parent, "five")
+        (Path(empty.env["CARGO_TARGET_DIR"]) / "release/build/mlx-sys-a1/out/build/_deps/fmt-build").mkdir(parents=True)
+        self.assertEqual(empty.record(), dict(error="ValueError"))
 
     def test_the_host_is_recorded_beside_the_inputs_and_never_compared(self):
         records = []

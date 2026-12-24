@@ -124,15 +124,46 @@ def packages(discovery, root, env):
     return result
 
 
+def contents(folder):
+    """{path: hash} of every file below a folder, without git data. An entry that cannot be read raises and is never left out.
+
+    Windows calls a path of more than 260 characters neither a file nor a folder.
+    """
+    def fail(error):
+        raise error
+
+    result = {}
+    for place, folders, files in os.walk(folder, onerror=fail):
+        for name in {*folders, *files} - {".git"}:
+            path = Path(place, name)
+            if path.is_file():
+                result[path] = sha(path.read_bytes())
+            elif not path.is_dir() or path.is_symlink() and not path.resolve().is_relative_to(folder.resolve()):
+                raise ValueError("an entry is neither a readable file nor a folder")
+        folders[:] = [name for name in folders if name != ".git"]
+    if not result:
+        raise ValueError("a source folder is empty")
+    return result
+
+
+def downloads(env):
+    """[(path below _deps, hash)] of what CMake downloaded into the build folder. A source build of MLX fetches MLX and its libraries."""
+    result = set()
+    for place in Path(env["CARGO_TARGET_DIR"]).glob("*/build/*/out/**/_deps"):
+        folders = [path for pattern in ("*-src", "*/*-src") for path in place.glob(pattern) if path.is_dir()]
+        if not folders:
+            raise ValueError("a download folder has no sources")
+        for folder in folders:
+            result |= {(path.relative_to(place).as_posix(), found) for path, found in contents(folder).items()}
+    return sorted(result)
+
+
 def dependencies(compiled, folders, root, env):
     """The hash of every source byte outside the checkout. cargo does not list the C++, CUDA and Metal files of a package."""
-    files = set(compiled)
+    files = {path: sha(path.read_bytes()) for path in compiled}
     for folder in folders:
-        found = {path for path in folder.rglob("*") if path.is_file() and ".git" not in path.relative_to(folder).parts}
-        if not found:
-            raise ValueError("a package folder is empty")
-        files |= found
-    return sha(sorted((neutral(str(path), root, env), sha(path.read_bytes())) for path in files))
+        files.update(contents(folder))
+    return sha([sorted((neutral(str(path), root, env), found) for path, found in files.items()), downloads(env)])
 
 
 def version(argv, root, env, banner=None):
@@ -191,10 +222,8 @@ def prebuilt(env):
     for name in PREBUILT:
         if env.get(name):
             place = Path(env[name])
-            files = [place] if place.is_file() else sorted(path for path in place.rglob("*") if path.is_file())
-            if not files:
-                raise ValueError("a prebuilt library is missing")
-            result[name] = sha([(path.relative_to(place).as_posix(), sha(path.read_bytes())) for path in files])
+            files = {place: sha(place.read_bytes())} if place.is_file() else contents(place)
+            result[name] = sha(sorted((path.relative_to(place).as_posix(), found) for path, found in files.items()))
     return result
 
 

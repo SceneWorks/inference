@@ -57,7 +57,8 @@ maximum 0.20, cosine distance 0.005, KL, JS, NLL).
   A false flag of a required control is repaired in one way only: the code is made to match the table entry of that control, and a
   new review checks it before any campaign of that kind starts. The table entry, the seeds and the limits do not change.
   A campaign starts only after a rehearsal of the same kind, build and mode has passed with the same code and the same version of
-  this document. The code enforces that. The review is a duty of the coordinator.
+  this document. The code enforces that. A passed rehearsal on the first input also admits a campaign on the second input, and the time
+  it projects is for the first input only. The review is a duty of the coordinator.
   The coordinator decided this before any limit campaign had run and before any native result had been graded with these
   rules. Only rehearsals had been started, and they compute no score. No formula, unit, seed, control, limit or ceiling
   changed, and neither did the permission for the second training input. A file cannot contain its own hash, so the new
@@ -716,6 +717,7 @@ There are two ways to close a refusal:
   scripts, kernels and included data), `Cargo.lock`, the toolchain and compiler versions including CUDA or Metal, features, profile, target, and
   build-relevant environment variables. The binary hashes of both runs are still recorded and published. A run whose build inputs cannot be shown
   equal fails the confirmation. The binary must therefore accept the second input from the start.
+  The GPU driver and the CUDA run-time libraries are recorded beside the build inputs and are not compared.
 - The second input has its own S, V0, A, B, D and controls, with the same `n`, ceilings and conditions as section 9. Its limits are sealed before the
   native confirmation run starts. The inputs and seeds are committed before any grading, so running this reference campaign only when it is needed leaves nothing to choose.
 - **Every** score passes on the second input, not only the one that was exceeded. Training must pass both halves.

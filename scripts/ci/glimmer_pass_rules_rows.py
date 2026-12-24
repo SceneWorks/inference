@@ -93,14 +93,17 @@ def refuse(folder, request, execution=None):
                         "Only its report or its upload may be repeated")
 
 
-def rehearsed(folder, request):
-    """The rehearsal of one kind, build and mode. Its code is the same for both inputs."""
-    return folder / REHEARSED / ("-".join(request[key] for key in ("kind", "build", "mode")) + ".json")
+def rehearsed(folder, request, files):
+    """The rehearsal of one kind, build and mode with one version of the code, which is the same for both inputs.
+
+    The hash is part of the name, so a late rehearsal of other code cannot replace this one.
+    """
+    return folder / REHEARSED / ("-".join((request["kind"], request["build"], request["mode"], receipt_sha256(files))) + ".json")
 
 
 def passed(folder, request, files, execution):
     """Record a rehearsal that found nothing and whose uploads GitHub holds."""
-    path = rehearsed(folder, request)
+    path = rehearsed(folder, request, files)
     path.parent.mkdir(exist_ok=True)
     path.unlink(missing_ok=True)
     write(path, dict(schema=NAME + "-rehearsed-v1", files_sha256=receipt_sha256(files), execution=execution))
@@ -109,12 +112,12 @@ def passed(folder, request, files, execution):
 def require_rehearsal(folder, request, files):
     """Amendment 1: no campaign starts before a passed rehearsal of the same code. An unreadable entry does not count."""
     try:
-        found = json.loads(rehearsed(folder, request).read_bytes())["files_sha256"]
+        found = json.loads(rehearsed(folder, request, files).read_bytes())["files_sha256"]
     except (OSError, ValueError, KeyError, TypeError):
         found = None
     if found != receipt_sha256(files):
         raise ValueError("this campaign needs a passed rehearsal of the same kind, build and mode with the same code and method. "
-                         + ("There is none on this host" if found is None else "The last one used other files"))
+                         "There is none on this host")
 
 
 class Scored:
