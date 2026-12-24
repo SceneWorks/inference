@@ -448,6 +448,14 @@ impl<'d> BlockDraftProposer<'d> {
         Ok(())
     }
 
+    /// [`Self::begin_glimmer_prefill`] from an empty `context`: a draft outside
+    /// the official package gets no ring on the CPU.
+    #[cfg(test)]
+    pub(crate) fn begin_with_context_for_test(&mut self, context: BlockDraftContext) {
+        self.context = Some(context);
+        self.context_complete = true;
+    }
+
     pub(crate) fn tap_layers(&self) -> &[usize] {
         &self.draft.config().target_layer_ids
     }

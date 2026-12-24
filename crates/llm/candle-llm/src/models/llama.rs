@@ -7122,21 +7122,12 @@ impl LlamaAttention {
             outputs.push(attend(&query, keys)?);
         }
         if by_row {
-            return self.output_by_row(x, |row| Ok(outputs[row].clone()));
+            let [out] = each_row(rows, |row| {
+                Ok([self.output(&one_row(x, row)?, &outputs[row])?])
+            })?;
+            return Ok(out);
         }
         self.output(x, &Tensor::cat(&outputs, 2)?)
-    }
-
-    /// [`Self::output`] once per verified row, over that row's attention.
-    fn output_by_row(
-        &self,
-        x: &Tensor,
-        attended: impl Fn(usize) -> Result<Tensor>,
-    ) -> Result<Tensor> {
-        let [out] = each_row(x.dim(1)?, |row| {
-            Ok([self.output(&one_row(x, row)?, &attended(row)?)?])
-        })?;
-        Ok(out)
     }
 
     /// Project the attended output `[b, heads, s, head_dim]` back to `[b, s, hidden]` through `o`. The
@@ -7265,17 +7256,13 @@ impl LlamaAttention {
                                 },
                             )?)
                         };
-                        if let StepAttention::GlimmerVerify { base, by_row } = state.step {
+                        if let StepAttention::GlimmerVerify { base, .. } = state.step {
                             // Packed global caches always start at absolute position
                             // zero. Each query takes the one-row products of ordinary
-                            // decode, but the block decodes each KV tile once.
-                            let rows = q.dim(2)?;
-                            glimmer_verify_keys(base, rows, kv.positions(), 0, None)?;
-                            let out = attend(1)?;
-                            if by_row {
-                                return self.output_by_row(x, |row| Ok(out.narrow(2, row, 1)?));
-                            }
-                            return self.output(x, &out);
+                            // decode, but the block decodes each KV tile once. The
+                            // `by_row` modes keep BF16 global KV and never get here.
+                            glimmer_verify_keys(base, q.dim(2)?, kv.positions(), 0, None)?;
+                            return self.output(x, &attend(1)?);
                         }
                         return self.output(x, &attend(GLIMMER_BLOCK)?);
                     }
@@ -8044,6 +8031,22 @@ pub(crate) mod tests {
         })
     }
 
+    /// A `vocab`-id target of `layers` [`recorder_layer`]s. Their zero outputs leave
+    /// every tapped row the row's input embedding, `[.., 64]`.
+    pub(crate) fn recorder_target(vocab: usize, layers: usize) -> Result<CausalLm> {
+        let (weights, mut cfg) = tiny_qwen3(vocab, false, &Device::Cpu);
+        let mut model = CausalLm::from_weights(&weights, "", cfg.clone())?;
+        cfg.num_layers = layers;
+        model.stack = Stack::Resident(
+            (0..layers)
+                .map(|_| recorder_layer([4, 2, 16, 64, 96], &Calls::default()))
+                .collect::<Result<_>>()?,
+        );
+        model.layer_devices = vec![Device::Cpu; layers];
+        model.cfg = cfg;
+        Ok(model)
+    }
+
     #[test]
     fn glimmer_verification_gives_every_layer_product_its_ordinary_row_count() -> Result<()> {
         let (hidden, rows) = (8, 4);
@@ -8081,6 +8084,7 @@ pub(crate) mod tests {
 
     /// A packed global layer keeps the one-row attention products of ordinary
     /// decode, over exactly each row's keys, and decodes the KV tile once.
+    /// Prefill keeps its rows in one product over all the keys.
     #[cfg(feature = "model-inference-proof")]
     #[test]
     fn glimmer_packed_verification_decodes_each_tile_once() -> Result<()> {
@@ -8093,50 +8097,52 @@ pub(crate) mod tests {
         let layer = recorder_layer([32, 2, 128, hidden, 16], &Calls::default())?;
         let unit = Tensor::ones(hidden, DType::F32, &Device::Cpu)?;
         let (config, layout) = crate::primitives::step_kv_cache::glimmer_int4_fixture();
-        let mut cache = StepKvCache::glimmer_int4_growing(config, &layout)?;
         let prefix = Tensor::ones((1, 2, base, 128), DType::BF16, &Device::Cpu)?;
-        cache.append_glimmer_global(3, &prefix, &prefix)?;
         let x = Tensor::ones((1, rows, hidden), DType::BF16, &Device::Cpu)?;
-        let ((), clock) = phases::capture(&Device::Cpu, false, || {
-            phases::first_token();
-            phases::step_start();
-            glimmer_q4_proof::run(
-                false,
-                || true,
-                |tile| {
-                    let (_, _, heads, keys) = tile.scores.dims4().unwrap();
-                    SEEN.with_borrow_mut(|seen| seen.push([heads / 16, keys]));
-                },
-                || {
-                    let mut state = LayerState {
-                        glimmer_mode: GlimmerMode::Int4 {
-                            activation: glimmer::int4::Execution::W4A16,
-                            kv: GlimmerKv::Int4,
-                        },
-                        cache: Some(&mut cache),
-                        layer_idx: 3,
-                        shared_kv: &mut SharedKv::default(),
-                        formulation: AttnFormulation::Gqa,
-                        additive_gqa: false,
-                        step: StepAttention::GlimmerVerify {
-                            base,
-                            by_row: false,
-                        },
-                        narrowing: MaskNarrowing::Causal,
-                    };
-                    layer
-                        .forward(&x, &unit, &unit, AttnMask::Causal, &mut state)
-                        .unwrap();
-                },
-            );
-            phases::step_end(rows, 0);
-        });
-        assert_eq!(
-            SEEN.take(),
-            [[1, 101], [1, 102], [1, 103], [1, 104]],
-            "query rows and keys of each product"
-        );
-        assert_eq!(clock["steps"][0]["tiles"], 1);
+        let verify = StepAttention::GlimmerVerify {
+            base,
+            by_row: false,
+        };
+        for (step, products) in [
+            (verify, &[[1, 101], [1, 102], [1, 103], [1, 104]][..]),
+            (StepAttention::Reference, &[[rows, 104]]),
+        ] {
+            let mut cache = StepKvCache::glimmer_int4_growing(config, &layout)?;
+            cache.append_glimmer_global(3, &prefix, &prefix)?;
+            let ((), clock) = phases::capture(&Device::Cpu, false, || {
+                phases::first_token();
+                phases::step_start();
+                glimmer_q4_proof::run(
+                    false,
+                    || true,
+                    |tile| {
+                        let (_, _, heads, keys) = tile.scores.dims4().unwrap();
+                        SEEN.with_borrow_mut(|seen| seen.push([heads / 16, keys]));
+                    },
+                    || {
+                        let mut state = LayerState {
+                            glimmer_mode: GlimmerMode::Int4 {
+                                activation: glimmer::int4::Execution::W4A16,
+                                kv: GlimmerKv::Int4,
+                            },
+                            cache: Some(&mut cache),
+                            layer_idx: 3,
+                            shared_kv: &mut SharedKv::default(),
+                            formulation: AttnFormulation::Gqa,
+                            additive_gqa: false,
+                            step,
+                            narrowing: MaskNarrowing::Causal,
+                        };
+                        layer
+                            .forward(&x, &unit, &unit, AttnMask::Causal, &mut state)
+                            .unwrap();
+                    },
+                );
+                phases::step_end(rows, 0);
+            });
+            assert_eq!(SEEN.take(), products, "query rows and keys of each product");
+            assert_eq!(clock["steps"][0]["tiles"], 1);
+        }
         Ok(())
     }
 
