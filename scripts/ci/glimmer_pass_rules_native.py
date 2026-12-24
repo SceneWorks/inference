@@ -7,6 +7,9 @@ A native request opts in with `pass_rules`. Without that field nothing here runs
 - `limits: {component: coordinate}` lets sealed, valid v3 limits decide, with the old verdict beside them.
 - `input: second` always records. Its limits must already be sealed when the run starts (section 10.2).
 
+An earlier refusal of the same build stands: see glimmer_pass_rules_outcomes.py. When the campaign of one component
+failed its validation, that component is not graded and the run is never accepted. The other one still gets its verdict.
+
 Section numbers refer to crates/llm/testdata/glimmer/pass_rules_v3.md.
 """
 from __future__ import annotations
@@ -18,17 +21,21 @@ from pathlib import Path
 from scripts.ci import glimmer_adapter_reference_artifact as adapter, glimmer_adapter_reference_formats as adapter_fmt
 from scripts.ci import glimmer_draft_reference_artifact as draft, glimmer_draft_reference_formats as draft_fmt
 from scripts.ci import glimmer_native_misses as misses, glimmer_pass_rules as rules, glimmer_pass_rules_artifact as sealed
+from scripts.ci import glimmer_pass_rules_outcomes as outcomes
 from scripts.ci import glimmer_pass_rules_reference as controller, glimmer_pass_rules_units as units
 from scripts.ci import glimmer_quant_reference_artifact as quant, glimmer_second_inputs as inputs
 from scripts.ci import glimmer_training_artifact as training, glimmer_training_fp32 as fp32, glimmer_variants_artifact as variants
 from scripts.media_campaign_supervisor import canonical
 
 FIELD = "pass_rules"
-SOURCES = tuple(f"scripts/ci/{name}.py" for name in (*sealed.MODULES, "glimmer_pass_rules_native", "glimmer_native_misses",
+SOURCES = tuple(f"scripts/ci/{name}.py" for name in (*sealed.MODULES, "glimmer_pass_rules_native", "glimmer_pass_rules_outcomes",
+                                                     "glimmer_native_misses",
                                                      "glimmer_training_fp32", "glimmer_variants_artifact"))
 TRAINING = "glimmer-native-training"
 TRAINING_CHECKS = 7
 ONLY_NEW = "accepted under v3, refused under the old rule"
+CONFIRMED = "refused, then confirmed"
+NOT_GRADED = "not graded: the campaign failed its validation, so the old rule stays in force"
 # Raw files of one training result: the BF16 child, then the FP32 child of the same binary.
 RECORD = "pass-rules.json"
 ROPE = "rope.f32le"
@@ -114,6 +121,15 @@ def campaign(component, request, which=None):
     return dict(kind="adapter", build=request["build"], mode=request["mode"], input=which), "adapter"
 
 
+def groups(request):
+    """{component: its build and backend}. One refused run refuses the whole group."""
+    result = {}
+    for name in components(request):
+        fields, head = campaign(name, request, "first")
+        result[name] = f"{request['backend']} {sealed.label(fields, head)}"
+    return result
+
+
 def plan_sources(request, native_sha):
     value = requested(request)
     if value is None:
@@ -135,7 +151,34 @@ def fetch_limits(request, root, native_sha):
     if value is None or value["limits"] is None:
         return None
     root.mkdir()
-    return {name: bind(name, request, coordinate, root / name, native_sha) for name, coordinate in value["limits"].items()}
+    bound = {name: bind_or_name(name, request, coordinate, root / name, native_sha) for name, coordinate in value["limits"].items()}
+    if value["input"] == "second":
+        # A confirmation exists because of a refusal. It needs every rule valid (section 10.2).
+        for item in bound.values():
+            require_valid(item)
+        return bound
+    if all(invalid(item) for item in bound.values()):
+        raise sealed.InvalidRule("; ".join(item["invalid"] for item in bound.values()))
+    labels = groups(request)
+    closed = outcomes.require_open([labels[name] for name, item in bound.items() if not invalid(item)], native_sha)
+    return {name: item if invalid(item) else dict(item, confirmed=closed[labels[name]]) for name, item in bound.items()}
+
+
+def bind_or_name(component, request, coordinate, root, native_sha, which=None):
+    """The verified limits, or why the campaign's own validation leaves the old rule in force for this component."""
+    try:
+        return bind(component, request, coordinate, root, native_sha, which)
+    except sealed.InvalidRule as error:
+        return dict(invalid=str(error), coordinate=coordinate)
+
+
+def invalid(bound):
+    return "invalid" in bound
+
+
+def require_valid(bound):
+    if invalid(bound):
+        raise sealed.InvalidRule(bound["invalid"])
 
 
 def require_bound(request, bound):
@@ -153,7 +196,7 @@ def files(bound, role):
 
 def check_coverage(component, bound, reference):
     """The campaign's V0 has the bytes of the sealed reference that the native request names (section 5.3)."""
-    if bound["request"]["input"] != "first":
+    if invalid(bound) or bound["request"]["input"] != "first":
         return
     lookup = files(bound, "v0")
     for name in sealed.output_files(component):
@@ -187,11 +230,19 @@ def finish(component, bound, comparison, others, old, **details):
     """One published result. old: None, or dict(refused, reason, units) of the rule in force before v3."""
     refused = comparison["refused"] or any(others.values())
     status = "refused" if refused else ONLY_NEW if old is not None and old["refused"] else "accepted"
+    if not refused and bound.get("confirmed"):
+        status = CONFIRMED  # Never a plain pass (section 10.2).
     # A round trip keeps the job, its replay and the list grader on the same values.
     return json.loads(json.dumps(dict(
         kind=component, input=bound["request"]["input"], head=bound["head"], limits_receipt_sha256=bound["receipt_sha256"],
         limits_coordinate=bound["coordinate"], refused=refused, status=status, comparison=comparison, others=others, old_rule=old,
         **details), allow_nan=False))
+
+
+def not_graded(component, bound, old):
+    """The old verdict alone. refused is None, because v3 says nothing about this component."""
+    return json.loads(json.dumps(dict(kind=component, refused=None, status=NOT_GRADED, campaign_invalid=bound["invalid"],
+                                      limits_coordinate=bound["coordinate"], old_rule=old), allow_nan=False))
 
 
 def check_candidates(native, lookup, case):
@@ -217,8 +268,16 @@ def check_candidates(native, lookup, case):
     return ambiguous
 
 
+def old_draft(output, reference, books):
+    reasons = [attempted(draft.compare_native_case, reference, output, case["name"], books) for case in draft_fmt.CASES]
+    reason = next(filter(None, reasons), None)
+    return dict(refused=reason is not None, reason=reason, units=old_units(lambda: misses.draft_rows(reference, output), reason))
+
+
 def grade_draft(bound, output, reference, books):
     """Section 5.2. books: open selector codebooks of the original draft, bound to the sealed reference."""
+    if invalid(bound):
+        return not_graded("draft", bound, old_draft(output, reference, books))
     which, lookup = bound["request"]["input"], files(bound, "v0")
     native = lambda name: output / name
     errors, reasons = measure(bound, lookup, native)
@@ -228,16 +287,22 @@ def grade_draft(bound, output, reference, books):
         "candidate check": attempted(lambda: [check_candidates(native, lookup, case) for case in cases]),
         # The last case reads its rows even after a refusal, so the archived codebook packet stays complete.
         "selector check": next(filter(None, [attempted(draft.compare_actual_selector, reference, output, case, books) for case in cases]), None)}
-    old = None
-    if which == "first":
-        reason = next(filter(None, [attempted(draft.compare_native_case, reference, output, case["name"], books) for case in cases]), None)
-        old = dict(refused=reason is not None, reason=reason, units=old_units(lambda: misses.draft_rows(reference, output), reason))
-    return finish("draft", bound, comparison, others, old)
+    return finish("draft", bound, comparison, others, old_draft(output, reference, books) if which == "first" else None)
+
+
+def old_adapter(output, reference, witnesses):
+    reason = witnesses or attempted(lambda: [
+        draft.compare_native_matrix(reference / name, output / name, shape, "selector_hidden" if plane == "residual" else "layer0_residual")
+        for target, planes in adapter_fmt.witness_shapes().items() for plane, shape in planes.items()
+        for name in (adapter.witness_file(target, plane),)])
+    return dict(refused=reason is not None, reason=reason, units=old_units(lambda: witness_rows(reference, output), reason))
 
 
 def grade_adapter(bound, output, reference, factors):
     """Section 6.2. verify_witnesses alone decides the residual and adapted planes."""
-    names = sealed.output_files("adapter")
+    if invalid(bound):
+        witnesses = attempted(adapter.verify_witnesses, output, factors, adapter_fmt.DATA / "peft" / factors["origin"])
+        return not_graded("adapter", bound, old_adapter(output, reference, witnesses))
     native = lambda name: output / name
     errors, reasons = measure(bound, files(bound, "v0"), native)
     comparison = rules.grade("adapter", bound["frozen"], errors, reasons)
@@ -248,15 +313,7 @@ def grade_adapter(bound, output, reference, factors):
         for plane in ("residual", "adapted"):
             name = adapter.witness_file(target, plane)
             ungraded[f"{target}.{plane}"] = attempted_distances(native(name), shadow(name))
-    old = None
-    if bound["request"]["input"] == "first":
-        paths = {name: str(output / name) for name in names}
-        reason = witnesses or attempted(lambda: [
-            draft.compare_native_matrix(reference / name, Path(paths[name]), shape,
-                                        "selector_hidden" if plane == "residual" else "layer0_residual")
-            for target, planes in adapter_fmt.witness_shapes().items() for plane, shape in planes.items()
-            for name in (adapter.witness_file(target, plane),)])
-        old = dict(refused=reason is not None, reason=reason, units=old_units(lambda: witness_rows(reference, output), reason))
+    old = old_adapter(output, reference, witnesses) if bound["request"]["input"] == "first" else None
     return finish("adapter", bound, comparison, {"verify_witnesses": witnesses}, old, ungraded_planes=ungraded)
 
 
@@ -421,10 +478,16 @@ def native_environment(request, bound):
     return dict(GLIMMER_NATIVE_PASS_RULES=str(files(bound["draft"], "v0")(name).parent.resolve()))
 
 
-def report(graded):
-    """The log line of one job. Every score, limit and unit is in the receipt or the diagnostic."""
+def report(graded, document=None):
+    """The log line of one job. Every score, limit and unit is in the receipt or the diagnostic.
+
+    A proof job passes its document, so that a refusal is published for every later run of the same build.
+    """
+    if document is not None:
+        outcomes.record(document, groups(document["request"]), [name for name, result in graded.items() if result["refused"]])
     print(json.dumps(dict(pass_rules=rules.SCHEMA, components={
-        name: dict(status=result["status"], scores=result["comparison"]["scores"], limits=result["comparison"]["limits"],
+        name: result if result["status"] == NOT_GRADED else dict(
+                   status=result["status"], scores=result["comparison"]["scores"], limits=result["comparison"]["limits"],
                    over_limit=len(result["comparison"]["over_limit"]),
                    checks={key: value for key, value in result["others"].items() if value},
                    old_rule=None if result["old_rule"] is None else result["old_rule"]["reason"])
@@ -435,8 +498,12 @@ def require_accepted(graded):
     refused = [name for name, result in graded.items() if result["refused"]]
     if refused:
         raise ValueError(f"refused under the v3 pass rules: {', '.join(refused)}")
+    skipped = [name for name, result in graded.items() if result["status"] == NOT_GRADED]
+    if skipped:
+        raise ValueError(f"no valid v3 limits exist for {', '.join(skipped)}, so this run is not accepted")
 
 
 def recheck(bound):
     for item in (bound or {}).values():
-        sealed.recheck(item)
+        if not invalid(item):
+            sealed.recheck(item)

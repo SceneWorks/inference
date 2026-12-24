@@ -1157,7 +1157,7 @@ def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_sna
             graded=grade_pass_rules(document,output,roots,bindings,packet,draft_snapshot,v3)
             if diagnostics is not None:
                 diagnostics['pass_rules']=graded
-            pass_rules.report(graded)
+            pass_rules.report(graded,None if diagnostics is None else document)
         generation=verify_generation(document,output,value['generation'])
         try:
             target=target_comparison(document,output,roots,diagnostics=diagnostics,rows=value['rows'],bindings=bindings,limits=limits,graded=graded)

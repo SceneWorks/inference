@@ -114,6 +114,11 @@ class Results(unittest.TestCase):
         self.assertEqual(result["comparison"]["scores"]["worst"]["value"], 1.)
         self.assertEqual(result["comparison"]["limits"], dict(worst=5., level=5.))
 
+    def test_a_confirmed_refusal_is_never_a_plain_pass(self):
+        with patch.object(Results, "bound", dict(self.bound, confirmed=[dict(runs=[1])])):
+            self.assertEqual(self.finish(1.)["status"], native.CONFIRMED)
+            self.assertEqual(self.finish(6.)["status"], "refused")
+
     def test_a_check_without_a_limit_refuses_alone(self):
         result = self.finish(1., others={"selector check": "wrong table", "candidate check": None})
         self.assertTrue(result["refused"])
@@ -125,6 +130,56 @@ class Results(unittest.TestCase):
         error = native.Recorded()
         self.assertEqual((error.limit_misses, error.recorded_only), ([], True))
         self.assertFalse(hasattr(error, "pass_rules"))
+
+
+class PartlyValid(unittest.TestCase):
+    """The draft rule is valid and the adapter rule is not, or the reverse."""
+
+    def bound(self, which="first", broken=("adapter",)):
+        value = dict(native_request("draft", "candle-cuda", "int4", "w4a16-bf16kv"), pass_rules=field(which, draft=COORD, adapter=COORD))
+
+        def bind(name, *_):
+            if name in broken:
+                raise native.sealed.InvalidRule(f"RULE FAILED for {name}")
+            return dict(Results.bound, coordinate=COORD)
+
+        with tempfile.TemporaryDirectory() as temporary, patch.object(native, "bind", side_effect=bind), \
+                patch.object(native.outcomes, "require_open", side_effect=lambda groups, _: dict.fromkeys(groups, [])) as opened:
+            return native.fetch_limits(value, Path(temporary) / "limits", SHA), value, opened
+
+    def test_the_valid_part_is_reported_and_the_run_is_not_accepted(self):
+        bound, value, opened = self.bound()
+        native.require_bound(value, bound)
+        opened.assert_called_once_with(["candle-cuda draft int4 w4a16"], SHA)
+        native.check_coverage("adapter", bound["adapter"], None)
+        native.recheck(dict(adapter=bound["adapter"]))
+        old = dict(refused=False, reason=None, units=[])
+        with patch.object(native, "old_adapter", return_value=old), patch.object(native, "attempted", return_value=None):
+            adapter = native.grade_adapter(bound["adapter"], Path("x"), Path("x"), dict(origin="bf16"))
+        self.assertEqual((adapter["status"], adapter["refused"], adapter["old_rule"]), (native.NOT_GRADED, None, old))
+        self.assertIn("RULE FAILED for adapter", adapter["campaign_invalid"])
+        graded = dict(draft=Results().finish(1.), adapter=adapter)
+        with patch("builtins.print") as printed:
+            native.report(graded)
+        self.assertIn(native.NOT_GRADED, printed.call_args.args[0])
+        with self.assertRaisesRegex(ValueError, "no valid v3 limits exist for adapter, so this run is not accepted"):
+            native.require_accepted(graded)
+        with self.assertRaisesRegex(ValueError, "refused under the v3 pass rules: draft"):
+            native.require_accepted(dict(graded, draft=Results().finish(9.)))
+
+    def test_nothing_valid_or_a_second_input_stops_before_the_model(self):
+        for options in (dict(broken=("draft", "adapter")), dict(which="second")):
+            with self.assertRaises(native.sealed.InvalidRule):
+                self.bound(**options)
+
+    def test_a_refusal_is_published_by_the_proof_job_only(self):
+        document = dict(request=native_request("draft", "candle-cuda", "int4", "w4a16-bf16kv"))
+        graded = dict(draft=Results().finish(9.))
+        with patch("builtins.print"), patch.object(native.outcomes, "record") as record:
+            native.report(graded)
+            record.assert_not_called()
+            native.report(graded, document)
+        self.assertEqual((record.call_args.args[1]["draft"], record.call_args.args[2]), ("candle-cuda draft int4 w4a16", ["draft"]))
 
 
 class Coverage(unittest.TestCase):
@@ -346,6 +401,10 @@ class Release(unittest.TestCase):
                        dict(comparison=dict(comparison, scores=dict(comparison["scores"], rows=dict(value=5.1))))):
             with self.assertRaises(ValueError, msg=str(change)):
                 verify(dict(row, **change))
+        closed = dict(training=dict(bound["training"], confirmed=[dict(runs=[1])]))
+        verify(dict(row, status=native.CONFIRMED), bound=closed)
+        with self.assertRaises(ValueError):
+            verify(bound=closed)
         for request, limits in ((value, None), (training_request(pass_rules=field()), bound)):
             with self.assertRaises(ValueError):
                 verify(request=request, bound=limits)

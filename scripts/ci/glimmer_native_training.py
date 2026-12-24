@@ -560,7 +560,7 @@ def pass_rules_result(doc, work, children, manifest, reference, expected, bound,
         raise pass_rules.Recorded()
     graded = dict(training=pass_rules.grade_training(bound['training'], folder, request['backend'], reference, old))
     pass_rules.recheck(bound)
-    pass_rules.report(graded)
+    pass_rules.report(graded, doc)
     try:
         pass_rules.require_accepted(graded)
     except ValueError as error:

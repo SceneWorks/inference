@@ -87,8 +87,10 @@ def verify_pass_rules(result, request, bound):
     require(isinstance(graded, dict) and graded.keys() == {"training"} and bound is not None, "missing v3 training grade")
     row, limits = graded["training"], bound["training"]
     comparison = row["comparison"]
+    # A build with a confirmed refusal never shows a plain pass (section 10.2).
+    require((row["status"] == pass_rules.CONFIRMED) == bool(limits.get("confirmed")), "the status hides or invents a confirmation")
     require(pass_rules.mode(request) == "grade" and row["kind"] == "training" and row["input"] == "first"
-            and row["refused"] is False and row["status"] in ("accepted", pass_rules.ONLY_NEW)
+            and row["refused"] is False and row["status"] in ("accepted", pass_rules.ONLY_NEW, pass_rules.CONFIRMED)
             and comparison["refused"] is False and not comparison["reasons"] and not comparison["exceeded"]
             and row["fp32"]["refused"] is False and len(row["others"]) == pass_rules.TRAINING_CHECKS
             and not any(row["others"].values()) and row["old_rule"] is not None
