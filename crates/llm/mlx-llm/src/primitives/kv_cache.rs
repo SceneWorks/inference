@@ -1129,6 +1129,9 @@ pub(crate) mod testing {
     /// parallel (overlapping scopes restored out of order leave the CPU the default for whoever
     /// runs next — the sc-24439 greedy-parity flake), and a global CPU default under another
     /// thread's task-local GPU stream has livelocked MLX's stream threads.
+    ///
+    /// `try_index` is not covered: mlx-rs issues it on the default device whatever this stream is.
+    /// Set `SCENEWORKS_TEST_MLX_CPU=1` for a run that must not touch the GPU.
     pub(crate) fn on_cpu<R>(f: impl FnOnce() -> R) -> R {
         mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), f)
     }

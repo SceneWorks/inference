@@ -588,7 +588,7 @@ fn glimmer_block_products_against_current_routes() -> Result<()> {
         }
         check_rows("head", &head, &mut seed)?;
 
-        for rows in [1, 2, 4, 8] {
+        for rows in [1, 2, 3, 4, 8] {
             let x = noise(&mut seed, [rows, 19_968], 1.)?.reshape(&[1, rows, -1])?;
             // What a step runs today comes first.
             let mut routes = match packed {
