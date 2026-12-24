@@ -377,6 +377,16 @@ class Route(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "carrier differ"):
             ctrl.plan(request, SHA)
 
+    def test_an_mlx_proof_may_add_only_the_validation_runner_label(self):
+        plan = lambda backend, **changes: ctrl.plan_for_source(self.request(backend, **changes), SOURCE)
+        labels = native.NAX_ROUTES["nax"]["labels"]
+        self.assertEqual(plan("mlx")["runner"], labels)
+        document = plan("mlx", runner_label="cv-validation")
+        self.assertEqual((document["runner"], document["proof"]["runner"]), (labels + ["cv-validation"], "nax"))
+        for backend, label in (("mlx", "nax-macos-2"), ("candle-cuda", "cv-validation")):
+            with self.subTest(backend), self.assertRaisesRegex(ValueError, "runner label"):
+                plan(backend, runner_label=label)
+
     def test_the_route_is_manual(self):
         text = (ctrl.ROOT / ctrl.base.CALLER).read_text(encoding="utf-8")
         ctrl.base.caller_fragment("bf16", text)

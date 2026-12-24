@@ -32,16 +32,19 @@ SOURCES = ("scripts/ci/glimmer_bf16_native.py", base.workflow(KIND), "scripts/ci
            "scripts/ci/glimmer_native_misses.py", RUNNER, "scripts/ci/model-inference-proofs.json",
            "crates/llm/test-support/glimmer_reference.rs", "rust-toolchain.toml", "Cargo.lock")
 FIELDS = {"selection", "source_sha", "backend", "policy", "bf16_reference", variants.FIELD}
+CV_LABEL = native.NAX_ROUTES["nax-cv-validation"]["labels"][-1]
 READER = "llm::test-support::glimmer_reference::Reference::load/reference"
 
 
 def proof_request(request, source):
     """The request the unchanged runner receives. MLX uses its registered Mac route."""
-    if (not isinstance(request, dict) or set(request) - {"configuration"} != FIELDS or request["selection"] != SELECTION
+    if (not isinstance(request, dict) or set(request) - {"configuration", "runner_label"} != FIELDS or request["selection"] != SELECTION
             or request["source_sha"] != source or request["backend"] not in list(bf16.PROOFS)):
         raise ValueError("standalone BF16 grading requires an exact source, backend, policy, reference and v2 limits")
     variants.requested(request)
     backend = request["backend"]
+    if "runner_label" in request and (backend != "mlx" or request["runner_label"] != CV_LABEL):
+        raise ValueError("only an MLX proof may add the registered validation runner label")
     value = dict(selection=bf16.PROOFS[backend], policy=request["policy"], runner="nax" if backend == "mlx" else "hosted",
                  glimmer_reference=request["bf16_reference"])
     if "configuration" in request:
@@ -61,8 +64,9 @@ def plan_for_source(request, source):
     bf16.verify_ancestry(request["bf16_reference"]["source_sha"], revision)
     paths = (*SOURCES, *variants.plan_sources(request, revision))
     route = base.caller_fragment(KIND, (ROOT / base.CALLER).read_text(encoding="utf-8"))
+    labels = native.NAX_ROUTES["nax"]["labels"] if request["backend"] == "mlx" else native.RUNNERS["candle-cuda"]
     document = dict(schema=SELECTION + "-plan-v1", source=source, request=request, proof=proof,
-                    runner=native.NAX_ROUTES["nax"]["labels"] if request["backend"] == "mlx" else native.RUNNERS["candle-cuda"],
+                    runner=labels + [request["runner_label"]] if "runner_label" in request else labels,
                     files={name: digest(ROOT / name) for name in paths},
                     caller_route_sha256=hashlib.sha256(canonical(route)).hexdigest())
     row, = selected(document)
