@@ -1,9 +1,10 @@
 # Glimmer pass rules v3: training, draft model, adapter layer witnesses
 
-Status: proposed method. Nothing here is implemented or in force. An independent
-reviewer checks it, the owner locks it, and only then is it implemented. Until a
-rule below has passed its own validation, the current limits stay in force and a
-native result that fails them stays refused.
+Status: **locked on 2026-12-24**, before any reference run of section 7 and before
+any native result was graded with it. The owner approved writing these rules. An
+independent reviewer checked the first draft and this version applies the findings.
+Nothing here is in force yet. Until a rule below has passed its own validation, the
+current limits stay in force and a native result that fails them stays refused.
 
 This document replaces three rules only:
 
@@ -29,6 +30,9 @@ maximum 0.20, cosine distance 0.005, KL, JS, NLL).
   - `native_training.md` says one CUDA run had "all 25 matrix rejections".
   - The commit subjects of this branch mention draft and long-prompt fixes.
   None of these gave an error value.
+- The coordinator who locked this document had already seen native results and their
+  error values. The coordinator changed only the status paragraph, this statement and
+  the permission wording in section 10.2, and no formula, unit, seed, control or limit.
 - Because of the first statement, this method drops no training unit. Dropping
   the derived units (second moments, KL) has a good technical argument, but it would
   remove exactly the units known to fail. They stay graded.
@@ -710,8 +714,9 @@ The second inputs are fixed here. Hashes are SHA-256 of the token IDs written in
 - **Training.** Let `t` be `input_ids` followed by `forced_ids` of case `schema` in `reference_inputs.json`. The sequence is `[200000] + t[43:212]` (Python slice), 170 tokens, hash
   `e429c24d305a8a2518050989930a34851de4247b67c9a6254f8d8342c93442ab`. Loss mask (155 zeros, 15 ones), GRPO prefix of 159 tokens,
   rewards, ratios, initial factors, optimizer and seed 20260902 stay the same. The existing function `actions` picks the four sampled IDs from the V0 and S policies on this input. If it finds
-  fewer than four, (b) is not available for training. The input is synthetic. The existing grant covers only the first input, so **locking this document is also the owner's
-  permission for this one**.
+  fewer than four, (b) is not available for training. The input is synthetic. The existing grant covers only the first input. **Locking
+  this document does not extend it.** (b) is available for training only if the owner's permission for this input is
+  recorded before the first native result is graded. Without it a training refusal closes only by (a).
 - **Draft.** The three cases keep their context lengths, block rows and depths. The anchors become 1133 (`short`), 6304 (`budget`) and 200022 (`window`). The tap formula becomes
   `((19*p + 29*layer + 11*f + (p*f) mod 89) mod 257 - 128) / 128`.
 - **Adapter witnesses.** The case is `short` without its first two prompt tokens: `input_ids[2:]` (154 tokens) and the same `forced_ids`, hash of both together
