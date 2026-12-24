@@ -72,6 +72,8 @@ pub(crate) struct Capture {
     layer: Option<(usize, bool)>,
     pub draft: bool,
     pub draft_same_input: bool,
+    /// Every operand of all five layers and the full context window (SW-7679).
+    pub draft_sensitivity: bool,
     pub(crate) draft_arithmetic: DraftArithmetic,
     pub(crate) draft_arithmetic_count: usize,
     draft_phase: Option<&'static str>,
@@ -113,7 +115,12 @@ pub(crate) fn draft_phase(phase: &'static str) {
 pub(crate) fn draft_same_input_active() -> bool {
     ACTIVE.with_borrow(|slot| {
         slot.as_ref().is_some_and(|capture| {
-            capture.draft_same_input && matches!(capture.layer, Some((0 | 1, false)))
+            (capture.draft_same_input && matches!(capture.layer, Some((0 | 1, false))))
+                // The attention hook reads a fixed short ring. This capture takes the full
+                // context rows as they are appended, so it splits only the MLP.
+                || (capture.draft_sensitivity
+                    && matches!(capture.layer, Some((_, false)))
+                    && capture.draft_phase == Some("mlp"))
         })
     })
 }
@@ -123,6 +130,20 @@ pub(crate) fn draft_same_input_active() -> bool {
 /// in job-local scratch; no learned weights or arbitrary prompts are emitted.
 pub(crate) fn draft_operand(key: &str, tensor: &Tensor) {
     update(|capture| {
+        if capture.draft_sensitivity {
+            let (layer, context) = capture.layer.expect("draft diagnostic layer");
+            let phase = if context {
+                "context"
+            } else {
+                capture.draft_phase.expect("draft diagnostic sublayer")
+            };
+            assert_eq!(tensor.dtype(), candle_core::DType::BF16);
+            let rows = tensor.dim(1).unwrap();
+            let name = format!("same_layer{layer}_{phase}_{key}");
+            let tensor = tensor.reshape((rows, ())).unwrap();
+            assert!(capture.rows.insert(name, tensor).is_none());
+            return;
+        }
         let Some((layer, false)) = capture.layer else {
             return;
         };
@@ -154,6 +175,9 @@ pub(crate) fn record(key: &str, t: &Tensor) {
         }
         let n = t.dim(1).unwrap();
         let t = t.reshape((n, ())).unwrap();
+        if c.draft_sensitivity && c.layer.is_none() {
+            assert!(c.rows.insert(format!("same_{name}"), t.clone()).is_none());
+        }
         let sample = if context {
             let ids = Tensor::new(&[0u32, (n as u32 - 1) / 2, n as u32 - 1], t.device()).unwrap();
             t.index_select(&ids, 0).unwrap()
@@ -264,4 +288,53 @@ pub(crate) fn decisions(
         }
         c.decisions.extend(values);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::{DType, Device};
+
+    #[test]
+    fn draft_sensitivity_capture_keeps_full_context_rows_and_every_layer() {
+        let rows = |n: usize| {
+            Tensor::arange(0f32, (n * 4) as f32, &Device::Cpu)
+                .unwrap()
+                .reshape((1, n, 4))
+                .unwrap()
+                .to_dtype(DType::BF16)
+                .unwrap()
+        };
+        let ((), observed) = capture(|| {
+            update(|c| {
+                c.draft = true;
+                c.draft_sensitivity = true;
+            });
+            record("context_norm", &rows(20));
+            layer(4, true);
+            draft_operand("k_proj", &rows(20));
+            layer(4, false);
+            draft_phase("attn");
+            assert!(!draft_same_input_active());
+            draft_operand("k_proj", &rows(5));
+            draft_phase("mlp");
+            assert!(draft_same_input_active());
+            draft_operand("gate_proj", &rows(5));
+        });
+        let shapes = observed
+            .rows
+            .iter()
+            .map(|(name, t)| (name.as_str(), t.dims().to_vec()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shapes,
+            [
+                ("context_norm", vec![3, 4]),
+                ("same_context_norm", vec![20, 4]),
+                ("same_layer4_attn_k_proj", vec![5, 4]),
+                ("same_layer4_context_k_proj", vec![20, 4]),
+                ("same_layer4_mlp_gate_proj", vec![5, 4]),
+            ]
+        );
+    }
 }

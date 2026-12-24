@@ -62,7 +62,7 @@ pub(super) fn run(root: &Path, case: &Case, model: &CausalLm, forward: impl Fn()
 }
 
 #[cfg(not(feature = "cuda"))]
-fn experiment(_: &CausalLm, _: impl Fn(&'static str)) -> serde_json::Value {
+pub(crate) fn experiment(_: &CausalLm, _: impl Fn(&'static str)) -> serde_json::Value {
     panic!("CUDA required")
 }
 

@@ -486,6 +486,33 @@ impl NativeProof {
         self.finish_child(runtime, generation)
     }
 
+    /// The rounding-sensitivity diagnostic (SW-7679) keeps its native rows for
+    /// replay. Its controller refuses it as a qualification.
+    #[allow(dead_code)]
+    pub fn finish_draft_sensitivity(&self, runtime: Value, generation: Value) -> Result<()> {
+        require(
+            self.request["backend"] == "candle-cuda"
+                && self.request["selection"] == "glimmer-draft-native"
+                && self.plan["draft_sensitivity"].is_object()
+                && self.plan["draft_sensitivity"]["draft"] == self.request["draft_tier"]
+                && [
+                    "nvfp4_draft_parity",
+                    "w8a16_draft_parity",
+                    "nvfp4_draft_components",
+                    "nvfp4_draft_body_components",
+                    "nvfp4_draft_same_input",
+                    "nvfp4_draft_arithmetic",
+                ]
+                .iter()
+                .all(|key| self.plan.get(*key).is_none())
+                && generation["accepted"] == false
+                && self.inputs.borrow().is_empty()
+                && !self.rows.borrow().is_empty(),
+            "wrong nonqualifying draft sensitivity diagnostic",
+        )?;
+        self.finish_child(runtime, generation)
+    }
+
     fn finish_child(&self, runtime: Value, generation: Value) -> Result<()> {
         let receipt = json!({"schema":format!("{}-child-v1",self.request["selection"].as_str().ok_or("missing selection")?),
             "request":self.request,"source":self.plan["source"],"proof":self.plan["proof"],"model":self.plan["model"],

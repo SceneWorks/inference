@@ -61,20 +61,26 @@ fn write(proof: &NativeProof, name: &str, t: &Tensor) {
         .unwrap();
 }
 
+/// The operands a draft capture keeps beside the ordinary planes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DraftInputs {
+    Stock,
+    /// The first two layers of the short case.
+    Short,
+    /// All five layers and the full context of every case (SW-7679).
+    Full,
+}
+
 // The frozen independent tap fixture exercises a full block, a shortened
 // final block and a rolled window. No reference activations enter the body.
 fn draft_rows(
     proof: &NativeProof,
     draft: &crate::models::BlockDraft,
     target: &CausalLm,
-    same_input: bool,
+    inputs: DraftInputs,
+    prefix: &str,
     arm: DraftArithmetic,
 ) -> Vec<usize> {
-    let prefix = if arm == DraftArithmetic::Stock {
-        String::new()
-    } else {
-        format!("{}.", arm.name())
-    };
     let mut counts = Vec::new();
     let root = proof.draft_reference_path.as_ref().unwrap();
     let device = target.device();
@@ -83,7 +89,7 @@ fn draft_rows(
         ("budget", 37, 5, 51),
         ("window", 2060, 16, 200008),
     ] {
-        if same_input && name != "short" {
+        if inputs == DraftInputs::Short && name != "short" {
             continue;
         }
         let cfg = draft.config();
@@ -111,7 +117,8 @@ fn draft_rows(
         let (block, observed) = capture(|| {
             update(|c| {
                 c.draft = true;
-                c.draft_same_input = same_input;
+                c.draft_same_input = inputs == DraftInputs::Short;
+                c.draft_sensitivity = inputs == DraftInputs::Full;
                 c.draft_arithmetic = arm;
             });
             draft.append_context(&mut ctx, &taps).unwrap();
@@ -882,6 +889,7 @@ pub(super) fn run(selection: &str) {
         }
         let same_input_diagnostic = proof.plan.get("nvfp4_draft_same_input").is_some();
         let arithmetic_diagnostic = proof.plan.get("nvfp4_draft_arithmetic").is_some();
+        let sensitivity_diagnostic = proof.plan.get("draft_sensitivity").is_some();
         let body_diagnostic = proof.plan.get("nvfp4_draft_body_components").is_some();
         let components_diagnostic = proof.plan.get("nvfp4_draft_components").is_some();
         let parity_diagnostic = proof.plan.get("nvfp4_draft_parity").is_some()
@@ -895,7 +903,38 @@ pub(super) fn run(selection: &str) {
                 && !body_diagnostic
                 && !same_input_diagnostic
                 && !arithmetic_diagnostic
+                && !sensitivity_diagnostic
         );
+        if sensitivity_diagnostic {
+            assert!(
+                !parity_diagnostic
+                    && !body_diagnostic
+                    && !same_input_diagnostic
+                    && !arithmetic_diagnostic
+                    && !softmax_diagnostic(&proof)
+            );
+            let tier = req["draft_tier"].as_str().unwrap();
+            let mode = match tier {
+                "bf16" => "native-bf16kv",
+                "nvfp4" => "mixed-nvfp4kv",
+                _ => panic!("unexpected draft sensitivity tier"),
+            };
+            assert_eq!(selection, "glimmer-draft-native");
+            assert_eq!((&req["build"], &req["mode"]), (&json!(tier), &json!(mode)));
+            let policy = req["policy"].as_str().unwrap();
+            assert!([0, 1].iter().any(|card| {
+                policy == format!("glimmer-draft-native-{tier}-sensitivity-gpu{card}-v1")
+            }));
+            assert_eq!(req["layer_residency"], "resident");
+            assert_eq!(req["offload_policy"], "resident");
+            assert!(proof.draft_path.is_some() && proof.adapter_path.is_none());
+            assert_eq!(
+                proof.plan["draft_sensitivity"],
+                json!({"draft":tier,"mode":mode,"cases":["short","budget","window"],"layers":[0,1,2,3,4],
+                    "seeds":[1,2,3,4,5,6,7,8],"native_arms":["stock","workspace","restored"],
+                    "raw_bytes":640usize << 20,"extra_bytes":1usize << 30})
+            );
+        }
         if arithmetic_diagnostic {
             assert!(
                 !parity_diagnostic
@@ -1020,7 +1059,7 @@ pub(super) fn run(selection: &str) {
             crate::glimmer_parity::EXTRA_BYTES as u64
         } else if same_input_diagnostic {
             64u64 << 20
-        } else if arithmetic_diagnostic {
+        } else if arithmetic_diagnostic || sensitivity_diagnostic {
             1u64 << 30
         } else {
             0
@@ -1085,12 +1124,29 @@ pub(super) fn run(selection: &str) {
             provider.load_record.fallbacks
         );
         let base = provider.glimmer_base().unwrap();
-        let mut arithmetic_generation = None;
+        let mut arm_generation = None;
         let draft = provider.block_draft.as_ref().map(|b| {
             let id = b.model.glimmer_identity().unwrap();
             assert_eq!(id.target, base.variant());
-            if !parity_diagnostic {
-                let stock = draft_rows(&proof, &b.model, model, same_input_diagnostic, DraftArithmetic::Stock);
+            #[cfg(not(feature = "model-inference-proof"))]
+            assert!(!sensitivity_diagnostic, "requires model-inference-proof");
+            #[cfg(feature = "model-inference-proof")]
+            if sensitivity_diagnostic {
+                // The CUDA Q8 target binds a private 32 MiB cuBLAS workspace that its draft
+                // inherits. Repeat this draft with that workspace alone, then without it.
+                let handle = super::workspace::experiment(model, |arm| {
+                    let (inputs, prefix) = match arm {
+                        "stock" => (DraftInputs::Full, String::new()),
+                        _ => (DraftInputs::Stock, format!("{arm}.")),
+                    };
+                    draft_rows(&proof, &b.model, model, inputs, &prefix, DraftArithmetic::Stock);
+                });
+                arm_generation = Some(json!({"accepted":false,"cases":["short","budget","window"],
+                    "layers":[0,1,2,3,4],"native_arms":["stock","workspace","restored"],"handle":handle}));
+            }
+            if !parity_diagnostic && !sensitivity_diagnostic {
+                let inputs = if same_input_diagnostic { DraftInputs::Short } else { DraftInputs::Stock };
+                let stock = draft_rows(&proof, &b.model, model, inputs, "", DraftArithmetic::Stock);
                 if arithmetic_diagnostic {
                     assert_eq!(id.tier, DraftTier::Nvfp4);
                     let digest = proof.draft_stock_digest().unwrap();
@@ -1098,10 +1154,10 @@ pub(super) fn run(selection: &str) {
                         "unmodified stock draft matrix digest changed; refusing arithmetic alternatives");
                     let mut arms = vec![json!({"arm":"stock","operator_counts":stock})];
                     for arm in [DraftArithmetic::Dense, DraftArithmetic::Packed, DraftArithmetic::Attention] {
-                        let counts = draft_rows(&proof, &b.model, model, false, arm);
+                        let counts = draft_rows(&proof, &b.model, model, DraftInputs::Stock, &format!("{}.", arm.name()), arm);
                         arms.push(json!({"arm":arm.name(),"operator_counts":counts}));
                     }
-                    arithmetic_generation = Some(json!({"accepted":false,"cases":["short","budget","window"],
+                    arm_generation = Some(json!({"accepted":false,"cases":["short","budget","window"],
                         "stock_digest":digest,"arms":arms}));
                 }
             }
@@ -1112,8 +1168,10 @@ pub(super) fn run(selection: &str) {
             #[cfg(feature = "model-inference-proof")]
             w8_window(&proof, &provider, true);
             None
+        } else if sensitivity_diagnostic {
+            Some(arm_generation.expect("draft sensitivity executed all native arms"))
         } else if arithmetic_diagnostic {
-            Some(arithmetic_generation.expect("arithmetic diagnostic executed all arms"))
+            Some(arm_generation.expect("arithmetic diagnostic executed all arms"))
         } else if same_input_diagnostic {
             Some(json!({"accepted":false,"cases":["short"],"layers":[0,1]}))
         } else if body_diagnostic {
@@ -1174,7 +1232,12 @@ pub(super) fn run(selection: &str) {
             runtime["window_extra_bytes"] = json!(extra);
             runtime["workspace_bytes"] = json!(crate::device::W8A16_WORKSPACE_BYTES);
         }
-        if arithmetic_diagnostic {
+        if sensitivity_diagnostic {
+            runtime["sensitivity_extra_bytes"] = json!(extra);
+            proof
+                .finish_draft_sensitivity(runtime, generation.unwrap())
+                .unwrap();
+        } else if arithmetic_diagnostic {
             runtime["arithmetic_extra_bytes"] = json!(extra);
             proof
                 .finish_draft_arithmetic(runtime, generation.unwrap())

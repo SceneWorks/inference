@@ -31,6 +31,7 @@ from scripts.ci import glimmer_nvfp4_draft_body as draft_body
 from scripts.ci import glimmer_w8a16_adapter as w8_adapter
 from scripts.ci import glimmer_nvfp4_draft_same_input as draft_same
 from scripts.ci import glimmer_nvfp4_draft_arithmetic as draft_arithmetic
+from scripts.ci import glimmer_draft_sensitivity as draft_sensitivity
 from scripts.ci import glimmer_mlx_q8_parity as mlx_parity
 from scripts.ci import glimmer_nvfp4_draft_components as components
 from scripts.ci import glimmer_nvfp4_draft_parity as parity
@@ -128,6 +129,9 @@ def policy_for(kind, request):
     if (draft_body.route(kind,request) is not None or draft_same.route(kind,request) is not None
             or draft_arithmetic.route(kind,request) is not None):
         key='glimmer-quant-native-gpu1-v1'
+        return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
+    if draft_sensitivity.route(kind,request) is not None:
+        key=f'glimmer-quant-native-gpu{draft_sensitivity.card(request)}-v1'
         return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
     if mlx_parity.route(kind,request) is not None:
         key='glimmer-quant-native-mlx-nax-cv-validation-q8-resident-v3'
@@ -316,6 +320,10 @@ def plan(kind,request,source,*,replay=False):
     if arithmetic_case is not None:
         bound[draft_arithmetic.FIELD]=arithmetic_case
         common.extend(draft_arithmetic.SOURCES)
+    sensitivity_case=draft_sensitivity.route(kind,request)
+    if sensitivity_case is not None:
+        bound[draft_sensitivity.FIELD]=sensitivity_case
+        common.extend(draft_sensitivity.SOURCES)
     q8_case=mlx_parity.route(kind,request)
     if q8_case is not None:
         bound[mlx_parity.FIELD]=mlx_parity.bind(q8_case,bound)
@@ -1002,6 +1010,7 @@ def adapter_witness_failure(output,oracle,rows,receipt_sha,target,plane,error):
 
 
 def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_snapshot=None,diagnostics=None):
+    draft_sensitivity.refuse(document)
     if document['request']['policy']==softmax.ADAPTER:
         raise ValueError('softmax diagnostics cannot qualify an adapter')
     if document['request']['policy']==image.POLICY:
@@ -1159,7 +1168,8 @@ def execute(kind,document):
     same_only=draft_same.FIELD in document or window_only
     arithmetic_only=draft_arithmetic.FIELD in document
     q8_only=mlx_parity.FIELD in document
-    child=(work if image_only or body_only or same_only or arithmetic_only or q8_only else out)/'rows';child.mkdir()
+    sensitivity_only=draft_sensitivity.FIELD in document
+    child=(work if sensitivity_only or image_only or body_only or same_only or arithmetic_only or q8_only else out)/'rows';child.mkdir()
     diagnostic=root/f'{prefix}-diagnostic-{run}-{attempt}'/'unaccepted.json'
     diagnostics={'same_input_scratch_retained':True} if same_only else {}
     if arithmetic_only:
@@ -1235,6 +1245,12 @@ def execute(kind,document):
         verify_source_bytes(document,paths)
         if reference_binding(document,roots)!=bindings or plan(kind,request,source)!=document or digest(executable)!=executable_sha:
             raise ValueError('native source, compiled test or paired reference changed during execution')
+        if sensitivity_only:
+            draft_sensitivity.seal(out,work,child,document,roots,run,attempt,bindings=bindings,plan_sha=plan_sha,paths=paths,
+                                   diagnostics=diagnostics,compiled=compiled,executable_sha256=executable_sha,toolchain=toolchain,
+                                   build_preparation=preparation,discovery=discovery,discovery_argv=discovery_argv,
+                                   supervision=supervision,body_argv=argv,execution=execution,input_assessment=inputs)
+            return
         if prior is not None:
             parity.seal(out,document,roots,run,attempt,prior=prior,bindings=bindings,plan_sha=plan_sha,paths=paths,
                         compiled=compiled,executable_sha256=executable_sha,toolchain=toolchain,build_preparation=preparation,
@@ -1313,6 +1329,8 @@ def execute(kind,document):
         print(json.dumps(dict(accepted=True,source=source,profile=prefix,run_id=run,run_attempt=attempt,backend=backend,build=request['build'],mode=request['mode'])))
     except Exception as error:
         (out/'receipt.json').unlink(missing_ok=True)
+        if sensitivity_only:
+            draft_sensitivity.retain(work,out,child,diagnostic.parent,diagnostics,error)
         if same_only and not diagnostics['same_input_scratch_retained'] and child.exists():
             try:
                 shutil.rmtree(child)
@@ -1371,6 +1389,7 @@ def replay_execution(out,document,receipt):
 
 
 def verify_directory(kind,out,document,roots,run,attempt):
+    draft_sensitivity.refuse(document)
     if parity.active(document):
         raise ValueError('CUDA draft parity diagnostics cannot qualify a native proof')
     if components.FIELD in document:
@@ -1455,6 +1474,7 @@ def fetch_verified_receipt(kind,coordinate,out):
         sealed_plan=json.loads(archive.read('plan.json'))
         request=sealed_plan['request']
         document=plan(actual_kind,request,source,replay=True)
+        draft_sensitivity.refuse(document)
         if parity.active(document):
             raise ValueError('CUDA draft parity diagnostic cannot be replayed as a qualification')
         if components.FIELD in document:
