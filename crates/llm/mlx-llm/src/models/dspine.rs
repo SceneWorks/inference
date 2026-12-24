@@ -353,7 +353,7 @@ impl DSpineDraft {
         let last = self.layers.len() - 1;
         let mut stash = None;
         for (i, layer) in self.layers.iter().enumerate() {
-            let attn = layer.attend(&self.cfg, &x_in, ctx.layer(i), &cos, &sin, mask)?;
+            let attn = layer.attend(&self.cfg, &x_in, ctx.layer(i)?, &cos, &sin, mask)?;
             let h = add(&residual, &attn)?;
             let normed = rms_norm(&h, &layer.post_attention_layernorm, self.cfg.rms_norm_eps)?;
             let mlp = layer.mlp(&self.cfg, &normed)?;
