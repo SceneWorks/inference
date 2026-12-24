@@ -1,6 +1,7 @@
 //! Native operations on the publisher's Glimmer INT4 grid.
 use candle_core::{DType, Device, Result, Tensor, D};
 use candle_nn::linear::NativeLinearWeight;
+use candle_quant_kernels::block_gemv::{self, Int4};
 use core_llm::glimmer::int4::{Format, Matrix, Plan, KV_GROUP, MIN_SCALE};
 use std::ops::Range;
 
@@ -81,6 +82,29 @@ fn quantize_activation(x: &Tensor) -> Result<(Tensor, Tensor)> {
         .to_dtype(DType::F16)?;
     let ratio = x.broadcast_div(&scale.to_dtype(DType::F32)?)?;
     Ok((round_ties_even(&ratio)?.clamp(-127f32, 127f32)?, scale))
+}
+
+/// Whether a product runs in the fixed order, in which no row's bits depend on the others. Longer
+/// inputs are prefill tiles.
+fn takes_fixed_order(format: Format, rows: usize) -> bool {
+    format == Format::FractionalQ4 && rows <= block_gemv::MAX_ROWS
+}
+
+/// The fixed-order product of BF16 rows `x`, with `dynamic` eight-bit activations. Each weight is
+/// read once for all rows, and decodes to the BF16 values of the tiled product. `observe` sees the
+/// activation codes and the scale of each row.
+fn fixed_order(
+    weight: Int4<'_>,
+    x: &Tensor,
+    dynamic: bool,
+    observe: impl FnOnce(&Tensor, &Tensor) -> Result<()>,
+) -> Result<Tensor> {
+    if !dynamic {
+        return block_gemv::int4(weight, x, None);
+    }
+    let (codes, scales) = block_gemv::quantize_rows(x)?;
+    observe(&codes, &scales)?;
+    block_gemv::int4(weight, &codes, Some(&scales))
 }
 
 /// Observe the same activation quantizer on a captured diagnostic input.
@@ -252,6 +276,29 @@ impl NativeLinearWeight for Packed {
         let widen = control.is_some_and(|(arm, _)| arm != w4a16_proof::Arm::Stock);
         #[cfg(not(feature = "model-inference-proof"))]
         let widen = false;
+        #[cfg(feature = "model-inference-proof")]
+        let tiled = control.is_some();
+        #[cfg(not(feature = "model-inference-proof"))]
+        let tiled = false;
+        if let (Some(offsets), false) = (&self.shift, tiled) {
+            if takes_fixed_order(self.matrix.format(), x.dim(0)?) {
+                let weight = Int4 {
+                    codes: &self.codes,
+                    scales: &self.scales,
+                    offsets,
+                };
+                let dynamic = self.matrix.dynamic_input();
+                let y = fixed_order(weight, &x, dynamic, |_codes, _scales| {
+                    #[cfg(feature = "model-inference-proof")]
+                    if let Some(observe) = W4A8.with(std::cell::Cell::get) {
+                        let scales = _scales.to_dtype(DType::F16)?.reshape(((), 1))?;
+                        observe(&self.module, &_codes.to_dtype(DType::F32)?, &scales);
+                    }
+                    Ok(())
+                })?;
+                return y.reshape(output_shape);
+            }
+        }
         let (x, scale) = if self.matrix.dynamic_input() {
             let (codes, scale) = quantize_activation(&x)?;
             #[cfg(feature = "model-inference-proof")]
@@ -372,6 +419,77 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(bits, oracle::expected(format));
         }
+        Ok(())
+    }
+
+    /// Only continuations of the fractional format leave the tiled products.
+    #[test]
+    fn prompts_and_vision_keep_the_tiled_products() {
+        for (format, rows, fixed) in [
+            (Format::FractionalQ4, 1, true),
+            (Format::FractionalQ4, 8, true),
+            (Format::FractionalQ4, 9, false),
+            (Format::AffineQ4, 1, false),
+            (Format::SignedQ8, 1, false),
+        ] {
+            assert_eq!(takes_fixed_order(format, rows), fixed, "{format:?} {rows}");
+        }
+    }
+
+    /// The fixed-order product decodes the weights and activations of the tiled one. Here every
+    /// sum is exact, so the two orders agree to the last bit.
+    #[test]
+    fn fixed_order_products_use_the_tiled_operands() -> Result<()> {
+        let dev = &Device::Cpu;
+        let (n, k) = (3, 512);
+        let codes = (0..n * k / 2).map(|i| (i * 73 + i / 5) as u8);
+        let codes = Tensor::from_iter(codes, dev)?.reshape((n, k / 2))?;
+        let params = |v: [f32; 6]| Tensor::from_slice(&v.map(f16::from_f32), (n, 2), dev);
+        let scales = params([0.5, 1., 0.25, 2., 1., 0.5])?;
+        let offsets = params([-7., -8., 0., -4., -7.5, 1.])?;
+        let weight = Int4 {
+            codes: &codes,
+            scales: &scales,
+            offsets: &offsets,
+        };
+        let dense = decode(Format::FractionalQ4, 256, &codes, &scales, Some(&offsets))?;
+        let dense = dense.to_dtype(DType::F32)?.t()?;
+        // Integers with a largest magnitude of 127, 254 and 63.5: scales 1, 2 and 0.5.
+        let x = (0..3 * k).map(|i| match (i / k, i % k) {
+            (row, 0) => [127., -254., 63.5][row],
+            (_, i) => ((i * 37 + i / 3) % 41) as f32 - 20.,
+        });
+        let x = Tensor::from_iter(x, dev)?
+            .reshape((3, k))?
+            .to_dtype(DType::BF16)?;
+        let unseen = |_: &Tensor, _: &Tensor| candle_core::bail!("a BF16 input has no codes");
+        let plain = fixed_order(weight, &x, false, unseen)?;
+        let expected = x
+            .to_dtype(DType::F32)?
+            .matmul(&dense)?
+            .to_dtype(DType::BF16)?;
+        assert_eq!(plain.to_vec2::<bf16>()?, expected.to_vec2::<bf16>()?);
+        let (codes, scale) = quantize_activation(&x)?;
+        assert_eq!(
+            scale.flatten_all()?.to_vec1::<f16>()?,
+            [1., 2., 0.5].map(f16::from_f32)
+        );
+        let mut seen = false;
+        let dynamic = fixed_order(weight, &x, true, |c, s| {
+            seen = true;
+            assert_eq!(
+                c.to_dtype(DType::F32)?.to_vec2::<f32>()?,
+                codes.to_vec2::<f32>()?
+            );
+            assert_eq!(s.to_vec1::<f32>()?, [1., 2., 0.5]);
+            Ok(())
+        })?;
+        assert!(seen);
+        let expected = codes
+            .matmul(&dense)?
+            .broadcast_mul(&scale.to_dtype(DType::F32)?)?;
+        let expected = expected.to_dtype(DType::BF16)?;
+        assert_eq!(dynamic.to_vec2::<bf16>()?, expected.to_vec2::<bf16>()?);
         Ok(())
     }
 
