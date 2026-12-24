@@ -721,6 +721,11 @@ class NativeQuantTests(unittest.TestCase):
         self.assertEqual(doc['policy'], ctrl.POLICIES['glimmer-quant-native-gpu1-v1'])
         self.assertNotIn(comp.POLICY, ctrl.POLICIES)
         self.assertIn(comp.blas.SCRIPT, comp.SOURCES)
+        # The kernels of a W8A16 decode step bind this proof. The one they replaced does not.
+        kernels = 'crates/kernels/candle-quant-kernels/src/'
+        for name in ('block_gemv.cu', 'block_gemv.rs', 'decode_attention.cu', 'decode_attention.rs'):
+            self.assertIn(kernels + name, comp.SOURCES)
+        self.assertNotIn(kernels + 'moe_gemv.cu', comp.SOURCES)
         for patch in (dict(policy=comp.POLICY.replace('gpu1', 'gpu0')), dict(mode='native-bf16kv'),
                       dict(policy='glimmer-w8a16-components-gpu1-v1'),
                       dict(policy='glimmer-w8a16-components-gpu1-v2'),

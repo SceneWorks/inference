@@ -1149,27 +1149,30 @@ impl LlamaProvider {
         } else {
             prompt_ids.len()
         };
+        let fixed_order =
+            matches!(&self.model, Decoder::Causal(m) if m.decodes_waves_in_fixed_order());
         let boundary_candidates = if prefix_store {
-            let (cands, doc_unaligned) = self.prefix_candidates(
-                messages,
-                req,
-                &prompt_ids,
-                checkpoint_policy,
-                mm_prefix_candidate.then_some(raw_pre_vision_len),
-            );
+            let (mut cands, mut doc_unaligned) =
+                self.resolve_boundary_candidates(messages, req, &prompt_ids, checkpoint_policy);
+            if mm_prefix_candidate {
+                cands.document = cands.document.filter(|&p| p <= raw_pre_vision_len);
+                if checkpoint_policy.document.is_some() && cands.document.is_none() {
+                    doc_unaligned = true;
+                }
+                cands.shared_root = cands.shared_root.filter(|&p| p < raw_pre_vision_len);
+                cands.prev_message = cands.prev_message.filter(|&p| p <= raw_pre_vision_len);
+                cands.conversation_end = Some(raw_pre_vision_len);
+            }
             if doc_unaligned {
                 checkpoint_fallbacks.push(PREFIX_DOCUMENT_UNALIGNED.to_string());
             }
-            cands
+            if fixed_order {
+                glimmer::tile_boundaries(cands)
+            } else {
+                cands
+            }
         } else {
             BoundaryCandidates::default()
-        };
-        let fixed_order =
-            matches!(&self.model, Decoder::Causal(m) if m.decodes_waves_in_fixed_order());
-        let glimmer_splits = if fixed_order && prefix_store {
-            glimmer::cold_splits(effective_prompt_len, checkpoint_policy, boundary_candidates)
-        } else {
-            Vec::new()
         };
         let adapter_key_owned =
             core_llm::prefix::prefix_adapter_key(self.adapter_identity.as_ref());
@@ -1187,6 +1190,11 @@ impl LlamaProvider {
             Decoder::Causal(_) => PrefixReuse::AnyPrefix,
             Decoder::Qwen35(_) => PrefixReuse::WholeEntry,
         };
+        let near_tail = if fixed_order {
+            glimmer::TILE_NEAR_TAIL
+        } else {
+            NearTailConfig::default()
+        };
         let build_plan = |prefix: &PrefixCache, reused: usize, include_draft: bool| {
             let plan = core_llm::plan_prefix_boundaries_with_exact(
                 effective_prompt_len,
@@ -1194,7 +1202,7 @@ impl LlamaProvider {
                 reuse_mode,
                 checkpoint_policy,
                 boundary_candidates,
-                NearTailConfig::default(),
+                near_tail,
                 |pos| {
                     pos <= prefix_key.len()
                         && prefix.contains_exact_for_adapter(adapter_key, &prefix_key[..pos])
@@ -2568,13 +2576,13 @@ impl LlamaProvider {
                                 .as_deref()
                                 .is_some_and(Proposer::wants_hidden);
                         let prefilled = if let Some(p) = &glimmer {
-                            self.glimmer_prefill_split(
+                            self.glimmer_prefill(
                                 model,
                                 &mut cache,
                                 restore_outcome,
                                 &prompt_ids,
                                 p,
-                                (&kept_boundaries, &glimmer_splits),
+                                &kept_boundaries,
                                 want_prefill_hidden,
                                 block_proposer.as_mut(),
                             )?
@@ -3805,30 +3813,6 @@ impl LlamaProvider {
     }
 
     /// Whether `req` is eligible for continuous batched execution on the active decoder.
-    /// The prefix boundaries of a request. A multimodal prompt caches only its first
-    /// `pre_vision` tokens, the text before any image or video, and has none past them.
-    pub(super) fn prefix_candidates(
-        &self,
-        messages: &[Message],
-        req: &TextLlmRequest,
-        prompt_ids: &[i32],
-        policy: PrefixCheckpointPolicy,
-        pre_vision: Option<usize>,
-    ) -> (BoundaryCandidates, bool) {
-        let (mut cands, mut doc_unaligned) =
-            self.resolve_boundary_candidates(messages, req, prompt_ids, policy);
-        if let Some(end) = pre_vision {
-            cands.document = cands.document.filter(|&p| p <= end);
-            if policy.document.is_some() && cands.document.is_none() {
-                doc_unaligned = true;
-            }
-            cands.shared_root = cands.shared_root.filter(|&p| p < end);
-            cands.prev_message = cands.prev_message.filter(|&p| p <= end);
-            cands.conversation_end = Some(end);
-        }
-        (cands, doc_unaligned)
-    }
-
     pub(super) fn batchable(&self, req: &TextLlmRequest) -> bool {
         if req.capture_policy_trace
             || !collect_audio(&req.messages).is_empty()
@@ -4747,28 +4731,25 @@ impl LlamaProvider {
                     }
                 };
                 if fixed_order {
-                    crate::decode::batch::generate_batch_prefilled_alone(
+                    let prompts: Vec<_> = admitted
+                        .iter()
+                        .map(|slot| match &slot.input {
+                            SlotInput::Alone(prompt) => &**prompt,
+                            SlotInput::Padded { .. } => {
+                                unreachable!("a fixed-order wave holds prompts")
+                            }
+                        })
+                        .collect();
+                    self.glimmer_wave_prefill(
                         model,
                         &lanes,
-                        &mut |i, cache| {
-                            let slot = &admitted[i];
-                            let SlotInput::Alone(prompt) = &slot.input else {
-                                unreachable!("a fixed-order wave holds prompts")
-                            };
-                            let logits = self.glimmer_lane_prefill(
-                                model,
-                                cache,
-                                &slot.expanded_ids,
-                                prompt,
-                                &reqs[slot.orig_index],
-                            );
-                            Ok(logits.map_err(|e| failed[i] = Some(e)).ok())
-                        },
-                        &cancels,
-                        &cancel,
-                        &mut events,
-                        &mut controls,
+                        &prompts,
+                        &mut failed,
+                        (&cancels, &cancel),
                     )
+                    .and_then(|wave| {
+                        wave.decode(model, &cancels, &cancel, &mut events, &mut controls)
+                    })
                 } else {
                     crate::decode::batch::generate_controlled_batch(
                         model,

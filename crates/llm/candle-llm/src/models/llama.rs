@@ -140,7 +140,7 @@ fn glimmer_verify_keys(
 // W8A16 therefore run every continuation, one token, a block or one token of each
 // sequence of a wave, through products and an attention whose rows cannot affect each
 // other's bits. Prompts keep cuBLAS, so each sequence of a wave prefills alone, with the
-// row counts of its single request (`decode::batch::generate_batch_prefilled_alone`).
+// row counts of its single request (`decode::batch::PrefilledWave`).
 //
 // The other modes keep the products they were accepted with and are not proven
 // row-invariant. INT4 multiplies all rows by each decoded weight tile in one GEMM
@@ -3514,6 +3514,75 @@ impl CausalLm {
         Ok((logits, taps))
     }
 
+    /// One tile of a prompt's prefill: its hidden states before the final norm.
+    pub(crate) fn prefill_tile(&self, embeds: &Tensor, cache: &mut StepKvCache) -> Result<Tensor> {
+        let _prefill = crate::primitives::prefill_scope(true);
+        self.step_hidden(embeds, cache)
+    }
+
+    /// [`Self::prefill_tile`] of several Glimmer prompts in one pass over the layers, so that
+    /// [`LayerResidency::Sequential`](core_llm::LayerResidency) reads each layer once for all.
+    /// Every prompt has its own cache and its own call of each layer, with the operands of a pass
+    /// of its own, so the others do not change its bits. A prompt that fails or is canceled ends
+    /// there alone.
+    pub(crate) fn prefill_tiles(
+        &self,
+        tiles: Vec<(Tensor, &mut StepKvCache, &CancelFlag)>,
+    ) -> Result<Vec<Result<Tensor>>> {
+        self.require_causal_capable("prefill_tiles")?;
+        let _prefill = crate::primitives::prefill_scope(true);
+        let mut prompts = Vec::with_capacity(tiles.len());
+        for (embeds, cache, cancel) in tiles {
+            let offset = DecodeCache::len(cache) + cache.rope_delta();
+            let tables = self.rope_tables_seq(embeds.dim(1)? as i32, offset)?;
+            let formulation = self.cache_formulation(cache);
+            prompts.push((Ok(embeds), cache, cancel, tables, formulation));
+        }
+        let pass = self.stack.run_range(
+            self.loaded_layers(),
+            &self.cfg,
+            &self.device,
+            &self.layer_devices,
+            None,
+            |i, layer| {
+                for (hidden, cache, cancel, tables, formulation) in &mut prompts {
+                    let Ok(h) = &*hidden else { continue };
+                    let _scope = crate::decode::cancel::cancel_scope(cancel);
+                    let h = h.to_device(&self.layer_devices[i])?;
+                    let tables = tables.to_device(&self.layer_devices[i])?;
+                    let (cos, sin) = tables.for_type(self.cfg.layer_type(i));
+                    let mut state = LayerState {
+                        glimmer_mode: self.glimmer_mode(),
+                        cache: Some(&mut **cache),
+                        layer_idx: i,
+                        shared_kv: &mut SharedKv::default(),
+                        formulation: *formulation,
+                        additive_gqa: false,
+                        step: StepAttention::Reference,
+                        narrowing: MaskNarrowing::Causal,
+                    };
+                    *hidden = crate::decode::cancel::check_canceled()
+                        .and_then(|()| layer.forward(&h, cos, sin, AttnMask::Causal, &mut state));
+                }
+                // No prompt needs the layers that are left.
+                if prompts.iter().all(|(hidden, ..)| hidden.is_err()) {
+                    return Err(Error::Canceled);
+                }
+                Ok(())
+            },
+        );
+        let ended = prompts.iter().all(|(hidden, ..)| hidden.is_err());
+        if !ended {
+            pass?;
+        }
+        Ok(prompts.into_iter().map(|(hidden, ..)| hidden).collect())
+    }
+
+    /// Hidden states of a prefill tile after the final norm.
+    pub(crate) fn normed_hidden(&self, h: &Tensor) -> Result<Tensor> {
+        self.final_norm(h, self.require_norm()?)
+    }
+
     /// Tiled causal prompt prefill. Each text or projected-media tile feeds
     /// the draft immediately. Only the last tile predicts a generated token.
     pub(crate) fn prefill_tapped_tile(
@@ -4513,7 +4582,7 @@ impl CausalLm {
 
     /// Logits `[b, vocab]` of the last position of final hidden states `h` `[b, s, hidden]`
     /// (pre-norm).
-    fn last_position_logits(&self, h: &Tensor) -> Result<Tensor> {
+    pub(crate) fn last_position_logits(&self, h: &Tensor) -> Result<Tensor> {
         let (b, s, _) = h.dims3()?;
         let last_h = h.narrow(1, s - 1, 1)?.contiguous()?;
         let logits = self.project_logits(&last_h)?;
@@ -8241,7 +8310,7 @@ pub(crate) mod tests {
     #[test]
     fn glimmer_continuations_multiply_every_matrix_once_per_eight_rows() -> Result<()> {
         let calls = Calls::default();
-        let mut model = glimmer_recorder(&calls)?;
+        let mut model = glimmer_recorder(&calls, 1)?;
         let nvfp4 = GlimmerMode::Nvfp4 {
             kv: GlimmerKv::Bf16,
         };
@@ -8275,11 +8344,12 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A Glimmer model of one [`recorder_layer`] and a recorded head.
-    pub(crate) fn glimmer_recorder(calls: &Calls) -> Result<CausalLm> {
-        let mut model = recorder_target(32, 1)?;
+    /// A Glimmer model of `layers` [`recorder_layer`]s and a recorded head.
+    pub(crate) fn glimmer_recorder(calls: &Calls, layers: usize) -> Result<CausalLm> {
+        let mut model = recorder_target(32, layers)?;
         model.cfg.architecture = Architecture::Glimmer;
-        model.stack = Stack::Resident(vec![recorder_layer([4, 2, 16, 64, 96], calls)?]);
+        let layer = |_| recorder_layer([4, 2, 16, 64, 96], calls);
+        model.stack = Stack::Resident((0..layers).map(layer).collect::<Result<_>>()?);
         model.lm_head = Some(Box::new(LmHead {
             projection: recorder("head", 32, 64, calls)?,
             device: Device::Cpu,
@@ -8295,7 +8365,10 @@ pub(crate) mod tests {
     /// modes keep one product over the whole wave.
     #[test]
     fn glimmer_waves_run_each_sequence_like_its_own_request() -> Result<()> {
-        use crate::decode::batch::{generate_embeds_batch, BatchRequest, EmbedsBatchRequest};
+        use crate::decode::batch::{
+            generate_batch, generate_embeds_batch, BatchRequest, EmbedsBatchRequest, LanePrompts,
+            PrefilledWave,
+        };
         type Seen = std::sync::Arc<std::sync::Mutex<Vec<Vec<Vec<f32>>>>>;
         /// `q`, `k` and `v` copy their input, so that they differ by token. `o` notes what the
         /// layer attended to and returns zeros.
@@ -8332,7 +8405,7 @@ pub(crate) mod tests {
             ))
         };
         let (calls, seen) = (Calls::default(), Seen::default());
-        let mut model = glimmer_recorder(&calls)?;
+        let mut model = glimmer_recorder(&calls, 1)?;
         // A local layer and a global one, as in the shipped model.
         let schedule = serde_json::json!({
             "sliding_window": 40,
@@ -8397,14 +8470,43 @@ pub(crate) mod tests {
                 prefill(model, request)?;
             }
             let alone = recorded_rows(&calls);
-            let attended = std::mem::take(&mut *seen.lock().unwrap());
+            // A wave runs these tiles in as many passes as the longest prompt has, and each
+            // pass takes a layer for every sequence before the next layer.
+            let mut tiles = std::mem::take(&mut *seen.lock().unwrap()).into_iter();
+            let mut passes = std::collections::BTreeMap::new();
+            for (i, request) in requests.iter().enumerate() {
+                for pass in 0..request.block_ids.len().div_ceil(GLIMMER_BLOCK) {
+                    for layer in 0..2 {
+                        passes.insert((pass, layer, i), tiles.next().unwrap());
+                    }
+                }
+            }
+            assert!(tiles.next().is_none());
+            let attended: Vec<_> = passes.into_values().collect();
 
             let cancel = crate::decode::CancelFlag::new();
+            let ids: Vec<_> = requests.iter().map(|r| r.request.clone()).collect();
+            let from_ids = generate_batch(model, &ids, &cancel, &mut |_, _| {})?;
+            let by_ids = (
+                recorded_rows(&calls),
+                std::mem::take(&mut *seen.lock().unwrap()),
+            );
             let outputs = generate_embeds_batch(model, &requests, &cancel, &mut |_, _| {})?;
-            let mut products = recorded_rows(&calls);
+            // The same wave from token ids: every product and all that a layer attends to.
+            assert!(from_ids
+                .iter()
+                .zip(&outputs)
+                .all(|(a, b)| a.tokens == b.tokens));
+            let by_embeds = recorded_rows(&calls);
+            assert_eq!(by_ids.0, by_embeds);
+            assert!(by_ids.1 == *seen.lock().unwrap());
+            let mut products = by_embeds;
             for ((name, rows), (_, alone)) in products.iter_mut().zip(&alone) {
-                assert!(rows.starts_with(alone), "{name}: {rows:?} after {alone:?}");
-                rows.drain(..alone.len());
+                let mut prefill: Vec<_> = rows.drain(..alone.len()).collect();
+                let mut alone = alone.clone();
+                prefill.sort();
+                alone.sort();
+                assert_eq!(prefill, alone, "{name}");
             }
             let head = products.pop().unwrap().1;
             for (name, mut rows) in products.into_iter().filter(|(_, rows)| !rows.is_empty()) {
@@ -8463,21 +8565,25 @@ pub(crate) mod tests {
         let pair: Vec<_> = [9, 4].map(|i| requests[i].request.clone()).into();
         let flags = [(); 2].map(|()| crate::decode::CancelFlag::new());
         let cancel = crate::decode::CancelFlag::new();
-        let canceled = crate::decode::batch::generate_batch_prefilled_alone(
-            &model,
-            &pair,
-            &mut |i, cache| {
-                if i == 0 {
-                    flags[0].cancel();
-                }
-                let prompt = StepRequest::last(&pair[i].prompt_ids).as_prefill();
-                Ok(Some(model.forward_step(cache, prompt)?.logits))
-            },
-            &flags,
-            &cancel,
-            &mut |_, _| {},
-            &mut [],
-        )?;
+        let wave = |lanes: &mut dyn LanePrompts| {
+            PrefilledWave::new(&model, &pair, lanes, &flags, &cancel)?.decode(
+                &model,
+                &flags,
+                &cancel,
+                &mut |_, _| {},
+                &mut [],
+            )
+        };
+        let embed = |i: usize| -> Result<Option<Tensor>> {
+            let ids = crate::primitives::input_ids(&pair[i].prompt_ids, &Device::Cpu)?;
+            Ok(Some(model.embed(&ids)?))
+        };
+        let canceled = wave(&mut |i: usize, _: usize| {
+            if i == 0 {
+                flags[0].cancel();
+            }
+            embed(i)
+        })?;
         let [first, second] = &canceled.outputs[..] else {
             unreachable!("two sequences")
         };
@@ -8488,6 +8594,43 @@ pub(crate) mod tests {
         // then takes two steps.
         let (name, rows) = recorded_rows(&calls).remove(5);
         assert_eq!((name, &rows[..]), ("mlp_gate", &[51, 51, 1, 1, 1, 1][..]));
+        // Once canceled, it is not asked for another tile.
+        let later = wave(&mut |i: usize, _: usize| {
+            assert_eq!(i, 1);
+            embed(i)
+        })?;
+        assert_eq!(later.outputs[1].tokens, second.tokens);
+        calls.lock().unwrap().clear();
+        // So does one that fails in a layer. Its error reaches its own request.
+        struct Failing<'a>(&'a dyn Fn(usize) -> Result<Option<Tensor>>, Vec<usize>);
+        impl LanePrompts for Failing<'_> {
+            fn next_tile(&mut self, i: usize, _: usize) -> Result<Option<Tensor>> {
+                let tile = (self.0)(i)?;
+                let cut = |t: Tensor| t.narrow(2, 0, if i == 0 { 32 } else { 64 });
+                Ok(tile.map(cut).transpose()?)
+            }
+            fn end(&mut self, i: usize, error: Error) -> Result<()> {
+                assert!(!matches!(error, Error::Canceled), "{error}");
+                self.1.push(i);
+                Ok(())
+            }
+        }
+        let flags = [(); 2].map(|()| crate::decode::CancelFlag::new());
+        let mut failing = Failing(&embed, Vec::new());
+        let failed = PrefilledWave::new(&model, &pair, &mut failing, &flags, &cancel)?.decode(
+            &model,
+            &flags,
+            &cancel,
+            &mut |_, _| {},
+            &mut [],
+        )?;
+        assert_eq!(failing.1, [0]);
+        assert!(failed.outputs[0].tokens.is_empty());
+        assert_eq!(failed.outputs[1].tokens, canceled.outputs[1].tokens);
+        // Without a handler of its own, the error ends the wave.
+        let narrow = |i: usize, _: usize| Ok(embed(i)?.map(|t| t.narrow(2, 0, 32)).transpose()?);
+        assert!(PrefilledWave::new(&model, &pair, &mut { narrow }, &flags, &cancel).is_err());
+        calls.lock().unwrap().clear();
         seen.lock().unwrap().clear();
 
         model.glimmer.as_mut().unwrap().1 = GlimmerMode::Nvfp4 {
@@ -8533,7 +8676,7 @@ pub(crate) mod tests {
     fn a_canceled_glimmer_block_stops_in_its_layer_and_restores_the_cache() -> Result<()> {
         use crate::decode::cancel::{cancel_scope, CancelFlag};
         let calls = Calls::default();
-        let model = glimmer_recorder(&calls)?;
+        let model = glimmer_recorder(&calls, 1)?;
         let mut cache = model.new_static_cache_batched(1, 32)?;
         let prompt = StepRequest {
             prefill: true,

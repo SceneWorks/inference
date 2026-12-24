@@ -21,9 +21,9 @@
 //! GPU results differ at sub-ULP — enough to occasionally flip a greedy near-tie; that is numerical,
 //! not a logic error.)
 //!
-//! Glimmer BF16 and W8A16 do not have that difference. Each sequence prefills alone, through the
-//! single-request path and straight into its row of the wave cache
-//! (`generate_batch_prefilled_alone`). The decode steps then give it the bits of batch-1 decoding
+//! Glimmer BF16 and W8A16 do not have that difference. Each sequence prefills in the tiles of its
+//! single request, multiplied apart from the other sequences and straight into its row of the
+//! wave cache (`PrefilledWave`). The decode steps then give it the bits of batch-1 decoding
 //! whichever sequences join or retire (`CausalLm::decode_logits_left_padded`).
 //!
 //! ## Scope
@@ -133,6 +133,20 @@ pub fn generate_batch(
     if cancel.is_cancelled() {
         return Err(Error::Canceled); // typed pre-inference cancel
     }
+    if model.decodes_waves_in_fixed_order() {
+        // The tiles of a single text request.
+        let mut tiles = |i: usize, start: usize| {
+            let ids = &requests[i].prompt_ids[start..];
+            let tile = &ids[..ids.len().min(crate::models::llama::GLIMMER_BLOCK)];
+            let ids = crate::primitives::input_ids(tile, model.device())?;
+            Ok(Some(model.embed(&ids)?))
+        };
+        return Ok(
+            PrefilledWave::new(model, requests, &mut tiles, &[], cancel)?
+                .decode(model, &[], cancel, on_event, &mut [])?
+                .outputs,
+        );
+    }
 
     let n = requests.len();
     let device = model.device().clone();
@@ -216,64 +230,134 @@ fn admit_lanes(requests: &[&BatchRequest], max_prompt: usize) -> (Scheduler, Vec
     (sched, lanes)
 }
 
-/// Decode a wave whose sequences each prefill alone, for the modes in
-/// [`CausalLm::decodes_waves_in_fixed_order`].
-///
-/// `prefill` runs request `i`'s single-request prefill on an empty one-sequence cache and
-/// returns its last logits `[1, vocab]`, or `None` if only that sequence ends there. The cache
-/// is the sequence's own part of the wave cache, so nothing is copied and no second cache
-/// exists. A canceled request skips its prefill, and `cancels[i]` can stop it between layers.
-pub(crate) fn generate_batch_prefilled_alone(
-    model: &CausalLm,
-    requests: &[BatchRequest],
-    prefill: &mut dyn FnMut(usize, &mut StepKvCache) -> Result<Option<Tensor>>,
-    cancels: &[CancelFlag],
-    cancel: &CancelFlag,
-    on_event: &mut dyn FnMut(usize, StreamEvent),
-    controls: &mut [LaneControl<'_>],
-) -> Result<BatchedEmbedsOutcome> {
-    let refs: Vec<_> = requests.iter().collect();
-    let width = refs.iter().map(|r| r.prompt_ids.len()).max().unwrap_or(0);
-    let budget = refs.iter().map(|r| r.max_new_tokens).max().unwrap_or(0);
-    let (mut sched, lanes) = admit_lanes(&refs, width);
-    let mut cache = model.new_static_cache_batched(requests.len(), width + budget)?;
-    let mut logits = Vec::with_capacity(lanes.len());
-    for (i, lane) in lanes.iter().enumerate() {
-        if cancel.is_cancelled() {
-            return Err(Error::Canceled);
-        }
-        let flag = cancels.get(i).unwrap_or(cancel);
-        if flag.is_cancelled() {
-            logits.push(None);
-            continue;
-        }
-        let _scope = crate::decode::cancel::cancel_scope(flag);
-        let mut own = cache.lane(i, lane.pad_len as usize)?;
-        let last = match prefill(i, &mut own) {
-            // Its own cancellation ends only this sequence.
-            Err(Error::Canceled) if flag.is_cancelled() && !cancel.is_cancelled() => None,
-            last => last?,
-        };
-        if last.is_some() && own.offset() as usize != width {
-            return Err(Error::Msg(format!(
-                "sequence {i} of a wave prefilled to column {} of {width}",
-                own.offset()
-            )));
-        }
-        logits.push(last);
+/// The prompts of a [`PrefilledWave`].
+pub(crate) trait LanePrompts {
+    /// Embeddings `[1, rows, hidden]` of the tile that starts at position `start` of request
+    /// `i`, or `None` if that sequence ends there without its last logits.
+    fn next_tile(&mut self, i: usize, start: usize) -> Result<Option<Tensor>>;
+
+    /// Request `i` failed in its layers. An error returned here fails the whole wave.
+    fn end(&mut self, _i: usize, error: Error) -> Result<()> {
+        Err(error)
     }
-    cache.lanes_written(width)?;
-    finish_batch_from_prefill(
-        model,
-        &mut sched,
-        lanes,
-        Box::new(cache),
-        &logits,
-        cancels,
-        cancel,
-        on_event,
-        controls,
-    )
+}
+
+impl<F: FnMut(usize, usize) -> Result<Option<Tensor>>> LanePrompts for F {
+    fn next_tile(&mut self, i: usize, start: usize) -> Result<Option<Tensor>> {
+        self(i, start)
+    }
+}
+
+/// A wave whose sequences each prefilled in the tiles of their single request, for the modes in
+/// [`CausalLm::decodes_waves_in_fixed_order`].
+pub(crate) struct PrefilledWave {
+    sched: Scheduler,
+    lanes: Vec<Lane>,
+    cache: StepKvCache,
+    logits: Vec<Option<Tensor>>,
+}
+
+impl PrefilledWave {
+    /// Each pass over the layers takes one tile of every prompt that still has one, so streamed
+    /// layers load once per pass and not once per prompt. No product spans two prompts. Each
+    /// writes its own part of the wave cache, so nothing is copied and no second cache exists.
+    /// `cancels[i]` stops prompt `i` alone, also between layers.
+    pub(crate) fn new(
+        model: &CausalLm,
+        requests: &[BatchRequest],
+        prompts: &mut dyn LanePrompts,
+        cancels: &[CancelFlag],
+        cancel: &CancelFlag,
+    ) -> Result<Self> {
+        let refs: Vec<_> = requests.iter().collect();
+        let width = refs.iter().map(|r| r.prompt_ids.len()).max().unwrap_or(0);
+        let budget = refs.iter().map(|r| r.max_new_tokens).max().unwrap_or(0);
+        let (sched, lanes) = admit_lanes(&refs, width);
+        let mut cache = model.new_static_cache_batched(requests.len(), width + budget)?;
+        let mut logits: Vec<Option<Tensor>> = vec![None; lanes.len()];
+        // Each prompt still reading, how far it has read, and its part of the cache.
+        let mut reading = lanes
+            .iter()
+            .enumerate()
+            .map(|(i, lane)| Ok((i, 0, cache.lane(i, lane.pad_len as usize)?)))
+            .collect::<Result<Vec<_>>>()?;
+        while !reading.is_empty() {
+            let mut tiles = Vec::with_capacity(reading.len());
+            let mut at = Vec::with_capacity(reading.len());
+            for (i, start, own) in &mut reading {
+                if cancel.is_cancelled() {
+                    return Err(Error::Canceled);
+                }
+                let flag = cancels.get(*i).unwrap_or(cancel);
+                if flag.is_cancelled() {
+                    continue;
+                }
+                let _scope = crate::decode::cancel::cancel_scope(flag);
+                let Some(tile) = prompts.next_tile(*i, *start)? else {
+                    continue;
+                };
+                *start += tile.dim(1)?;
+                at.push((*i, *start));
+                tiles.push((tile, own, flag));
+            }
+            if tiles.is_empty() {
+                break;
+            }
+            let mut hidden = model.prefill_tiles(tiles)?.into_iter().zip(at).peekable();
+            let mut kept = Vec::with_capacity(reading.len());
+            for lane in reading {
+                let Some((h, (i, end))) = hidden.next_if(|(_, (i, _))| *i == lane.0) else {
+                    continue;
+                };
+                match h {
+                    Ok(h) if end == requests[i].prompt_ids.len() => {
+                        logits[i] = Some(model.last_position_logits(&h)?);
+                    }
+                    Ok(_) => kept.push(lane),
+                    // Its own cancellation ends only this sequence.
+                    Err(Error::Canceled) if !cancel.is_cancelled() => {}
+                    Err(error) => prompts.end(i, error)?,
+                }
+            }
+            reading = kept;
+        }
+        cache.lanes_written(width)?;
+        Ok(Self {
+            sched,
+            lanes,
+            cache,
+            logits,
+        })
+    }
+
+    /// The last logits of request `i` and its row of the cache.
+    #[cfg(test)]
+    pub(crate) fn lane_for_test(&self, i: usize) -> (&Tensor, StepKvCache) {
+        let mut own = self.cache.lane(i, 0).unwrap();
+        own.lanes_written(self.cache.offset() as usize).unwrap();
+        (self.logits[i].as_ref().unwrap(), own)
+    }
+
+    pub(crate) fn decode(
+        mut self,
+        model: &CausalLm,
+        cancels: &[CancelFlag],
+        cancel: &CancelFlag,
+        on_event: &mut dyn FnMut(usize, StreamEvent),
+        controls: &mut [LaneControl<'_>],
+    ) -> Result<BatchedEmbedsOutcome> {
+        finish_batch_from_prefill(
+            model,
+            &mut self.sched,
+            self.lanes,
+            Box::new(self.cache),
+            &self.logits,
+            cancels,
+            cancel,
+            on_event,
+            controls,
+        )
+    }
 }
 
 /// One last-logits row `[1, vocab]` per sequence of a batched prefill.
@@ -337,19 +421,14 @@ pub(crate) fn generate_controlled_batch(
     let hidden = requests[0].embeds.dim(1)?;
     let batch_refs: Vec<BatchRequest> = requests.iter().map(|r| r.request.clone()).collect();
     if model.decodes_waves_in_fixed_order() {
-        // The prefill of a single request that brings its own embeddings.
-        return generate_batch_prefilled_alone(
-            model,
-            &batch_refs,
-            &mut |i, cache| {
-                let embeds = requests[i].embeds.unsqueeze(0)?;
-                Ok(Some(model.step_prefill_from_embeds(&embeds, cache)?))
-            },
-            cancels,
-            cancel,
-            on_event,
-            controls,
-        );
+        // The tiles of a single request that brings its own embeddings.
+        let mut tiles = |i: usize, start: usize| {
+            let embeds = &requests[i].embeds;
+            let len = (embeds.dim(0)? - start).min(crate::models::llama::GLIMMER_BLOCK);
+            Ok(Some(embeds.narrow(0, start, len)?.unsqueeze(0)?))
+        };
+        return PrefilledWave::new(model, &batch_refs, &mut tiles, cancels, cancel)?
+            .decode(model, cancels, cancel, on_event, controls);
     }
     let (mut sched, lanes) = admit_lanes(&batch_refs.iter().collect::<Vec<_>>(), mp);
 

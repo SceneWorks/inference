@@ -1,4 +1,5 @@
 use super::*;
+use crate::decode::StepRequest;
 
 #[cfg(unix)]
 #[path = "../../../../test-support/glimmer_draft_source.rs"]
@@ -227,7 +228,7 @@ fn glimmer_prefill_leaves_the_draft_context_of_a_prefill_without_skips() {
             &ids,
             media,
             Some(&tower),
-            (&planned, &[]),
+            &planned,
             false,
             Some(&mut features),
             Some(&mut live),
@@ -296,64 +297,172 @@ fn glimmer_prefill_leaves_the_draft_context_of_a_prefill_without_skips() {
     }
 }
 
-/// A wave, a drafted request and one whose snapshots do not fit all split their tiles where a
-/// cold request captures its prefix.
+/// Snapshots stay between whole tiles, and none that a multi-turn chat relies on is lost.
 #[test]
-fn glimmer_cold_splits_cover_every_boundary_a_request_captures() {
-    use crate::models::llama::tests as llama;
+fn glimmer_snapshots_stay_on_the_tile_grid() {
     let candidates = BoundaryCandidates {
         document: Some(700),
         shared_root: Some(300),
-        prev_message: Some(900),
+        prev_message: Some(255),
         conversation_end: Some(1190),
-        ..Default::default()
+        conversation_lasts: true,
     };
-    let auto = PrefixCheckpointPolicy::auto();
-    let off = PrefixCheckpointPolicy::off();
-    assert_eq!(cold_splits(1200, off, candidates), [1190]);
-    let cold = cold_splits(1200, auto, candidates);
-    assert_eq!(cold.last(), Some(&1190));
-    assert!(cold.contains(&700) && cold.contains(&300));
-    assert!(cold_splits(1200, off, BoundaryCandidates::default()).is_empty());
+    let on_grid = tile_boundaries(candidates);
+    assert_eq!(on_grid.document, Some(512));
+    assert_eq!(on_grid.shared_root, Some(256));
+    assert_eq!(on_grid.prev_message, None);
+    assert_eq!(on_grid.conversation_end, Some(1024));
+    assert!(on_grid.conversation_lasts);
 
-    let [image, video] = [g::IMAGE_START, g::VIDEO_START].map(|id| id as i32);
-    assert_eq!(pre_vision_len(&[1, 2, 3, image, 4, video]), 3);
-    assert_eq!(pre_vision_len(&[1, video]), 1);
-    assert_eq!(pre_vision_len(&[1, 2]), 0);
+    let plan = |prompt: usize, policy, root: Option<usize>, end: usize| {
+        let candidates = tile_boundaries(BoundaryCandidates {
+            shared_root: root,
+            conversation_end: Some(end),
+            ..Default::default()
+        });
+        let plan = core_llm::plan_prefix_boundaries_with_exact(
+            prompt,
+            0,
+            PrefixReuse::WholeEntry,
+            policy,
+            candidates,
+            TILE_NEAR_TAIL,
+            |_| false,
+        );
+        let captures = plan.captures.iter();
+        captures
+            .map(|b| (b.position, b.kind, b.protected))
+            .collect::<Vec<_>>()
+    };
+    use core_llm::PrefixKind::{Conversation, NearTail, SharedRoot};
+    let (auto, off) = (
+        PrefixCheckpointPolicy::auto(),
+        PrefixCheckpointPolicy::off(),
+    );
+    assert_eq!(plan(1200, off, None, 1190), [(1024, Conversation, false)]);
+    assert_eq!(plan(200, auto, Some(100), 190), []);
+    // A system prompt in the tile where the conversation ends keeps its protection.
+    assert_eq!(
+        plan(1200, auto, Some(1100), 1190),
+        [(1024, SharedRoot, true)]
+    );
+    // The only message of a request is no shared root.
+    assert_eq!(
+        plan(1200, auto, Some(1190), 1190),
+        [(1024, Conversation, false)]
+    );
+    // The snapshot near the end of a long new message.
+    assert_eq!(
+        plan(3000, auto, Some(300), 700),
+        [
+            (256, SharedRoot, true),
+            (512, Conversation, false),
+            (2816, NearTail, false)
+        ]
+    );
+}
 
-    // A split ends a tile as a captured boundary does, but takes no snapshot.
-    let calls = Default::default();
-    let model = llama::glimmer_recorder(&calls).unwrap();
-    let ids = (0..700).map(|i| i % 31).collect::<Vec<_>>();
-    let tiles = |planned: &[usize], splits: &[usize]| {
-        let planned = planned
-            .iter()
-            .map(|&position| PlannedBoundary {
+/// Restore `snapshot` of the prompt `ids` through a prefix cache, and return the tokens reused.
+fn restore(ids: &[i32], snapshot: Boundary, cache: &mut StepKvCache) -> usize {
+    let mut prefix = PrefixCache::with_budget(1 << 30);
+    let stop = crate::decode::FinishReason::MaxTokens;
+    let kept = vec![snapshot];
+    prefix.store_boundary_snapshots_for_adapter_with_draft(None, ids, stop, kept, &[], &[], None);
+    let restored = prefix.restore_into(cache, ids, false).unwrap();
+    restored.map_or(0, |r| r.reused)
+}
+
+/// A prompt ends its tiles at the same positions whether its prefill starts empty, takes
+/// snapshots, continues any of them or feeds a draft. That holds for every tile after an
+/// image too.
+#[test]
+fn glimmer_tiles_do_not_depend_on_the_prefix_cache() {
+    use crate::models::block_draft::{tests as fixture, BlockDraftContext};
+    use crate::models::llama::tests as llama;
+    let calls = llama::Calls::default();
+    let model = llama::glimmer_recorder(&calls, 3).unwrap();
+    let tower = crate::models::glimmer_vision::tests::position_tower();
+    let draft = fixture::context_recorder_draft(300, &Default::default());
+    let image = core_llm::ImageRef::new(1, 1, vec![9, 80, 200]).unwrap();
+    let media = [g::Media {
+        grid: g::Grid::new(48 * 14, 48 * 14, false).unwrap(),
+        frames: [&image, &image],
+        tokens: 700..1276,
+    }];
+    for (prompt, media, sizes) in [
+        (512, &[][..], &[256, 256][..]),
+        (700, &[], &[256, 256, 188]),
+        (1600, &media, &[256, 256, 188, 256, 256, 64, 256, 68]),
+    ] {
+        let ids = (0..prompt).map(|i| i % 31).collect::<Vec<i32>>();
+        let on_grid = tile_boundaries(BoundaryCandidates {
+            shared_root: Some(300),
+            conversation_end: Some(ids.len().min(700) - 1),
+            ..Default::default()
+        });
+        let planned = [on_grid.shared_root, on_grid.conversation_end]
+            .into_iter()
+            .flatten()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|position| PlannedBoundary {
                 position,
                 kind: core_llm::PrefixKind::Conversation,
                 protected: false,
             })
             .collect::<Vec<_>>();
-        let cache = &mut model.new_step_cache();
-        let at = (&planned[..], splits);
-        let (_, hidden, kept, _) =
-            prefill(&model, cache, 0, &ids, &[], None, at, true, None, None).unwrap();
-        assert_eq!(hidden.unwrap().dim(1).unwrap(), 700);
-        (llama::recorded_rows(&calls).remove(0).1, kept.len())
-    };
-    assert_eq!(tiles(&[600], &[]), (vec![256, 256, 88, 100], 1));
-    assert_eq!(tiles(&[], &[600]), (vec![256, 256, 88, 100], 0));
-    assert_eq!(tiles(&[], &[]), (vec![256, 256, 188], 0));
+        let run = |cache: &mut StepKvCache, at, planned: &[PlannedBoundary], drafted: bool| {
+            let context = BlockDraftContext::new_ring(
+                draft.config(),
+                &candle_core::Device::Cpu,
+                DType::F32,
+                0,
+            );
+            let mut proposer = BlockDraftProposer::for_causal(&draft, &model);
+            proposer.begin_with_context_for_test(context.unwrap());
+            let (_, _, kept, _) = prefill(
+                &model,
+                cache,
+                at,
+                &ids,
+                media,
+                Some(&tower),
+                planned,
+                false,
+                None,
+                drafted.then_some(&mut proposer),
+            )
+            .unwrap();
+            assert_eq!(cache.offset(), prompt);
+            assert_eq!(kept.len(), planned.len());
+            let rows = llama::recorded_rows(&calls);
+            assert_eq!(rows[8], ("head", vec![1]));
+            // Each tile passes three layers.
+            let tiles: Vec<_> = rows[0].1.chunks(3).map(|t| t[0]).collect();
+            (tiles, kept)
+        };
+        let new = || model.new_step_cache();
+        assert_eq!(run(&mut new(), 0, &[], false).0, sizes, "{prompt} cold");
+        assert_eq!(run(&mut new(), 0, &[], true).0, sizes, "{prompt} drafted");
+        let (tiles, kept) = run(&mut new(), 0, &planned, false);
+        assert_eq!(tiles, sizes, "{prompt} with snapshots");
+        for snapshot in kept {
+            let (at, mut warm) = (snapshot.len(), new());
+            assert_eq!(restore(&ids, snapshot, &mut warm), at);
+            let (tiles, _) = run(&mut warm, at, &[], false);
+            assert_eq!(tiles, sizes[at / GLIMMER_BLOCK..], "{prompt} from {at}");
+        }
+    }
 }
 
 /// On a small model of random weights in the BF16 mode, computed in FP32 because the CPU has
 /// no BF16 product, a sequence of a wave gets the cached keys and values, the first logits
 /// and the sampled tokens of its single request, whichever sequences join it, retire before
-/// it or fail to prefill.
+/// it or fail to prefill. So does a request that continues a cached prefix.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn glimmer_synthetic_waves_match_single_requests() {
-    use crate::decode::{batch::generate_batch_prefilled_alone, BatchRequest, CancelFlag};
+    use crate::decode::{batch::PrefilledWave, BatchRequest, CancelFlag};
     use crate::primitives::sampler::{sample, SplitMix64, TokenRng};
     let cpu = &candle_core::Device::Cpu;
     let mut cfg = config();
@@ -417,16 +526,16 @@ fn glimmer_synthetic_waves_match_single_requests() {
     let tower = crate::models::glimmer_vision::tests::position_tower();
 
     let image = core_llm::ImageRef::new(1, 1, vec![9, 80, 200]).unwrap();
-    let media = [g::Media {
+    let late = [g::Media {
         grid: g::Grid::new(24 * 14, 24 * 14, false).unwrap(),
         frames: [&image, &image],
-        tokens: 30..174,
+        tokens: 300..444,
     }];
-    // (prompt tokens, media, splits, budget)
+    // (prompt tokens, media, cached prefixes, budget)
     let cases = [
-        (620, &[][..], &[600][..], 9),
-        (90, &[], &[88], 12),
-        (260, &media, &[20], 5),
+        (620, &[][..], &[256, 512][..], 9),
+        (90, &[], &[], 12),
+        (690, &late, &[256], 5),
     ];
     let requests = cases.map(|(tokens, _, _, budget)| BatchRequest {
         prompt_ids: (0..tokens)
@@ -444,35 +553,55 @@ fn glimmer_synthetic_waves_match_single_requests() {
         let t = t.to_dtype(DType::F32).unwrap().flatten_all().unwrap();
         t.to_vec1::<f32>().unwrap()
     };
-    // The prefill of one request and all that it leaves behind.
-    let run = |case: usize, cache: &mut StepKvCache| {
-        let (_, media, splits, _) = cases[case];
-        let ids = &requests[case].prompt_ids;
-        let at = (&[][..], splits);
-        let (logits, ..) = prefill(
+    // All that a prefill leaves behind.
+    let left = |logits: &Tensor, cache: &StepKvCache, prompt: usize| {
+        let mut left = vec![values(logits)];
+        for layer in 0..4 {
+            let (k, v) = cache.layer_kv(layer).unwrap().unwrap();
+            // A sequence of a wave may hold padding before its own keys.
+            let n = k.dim(2).unwrap();
+            let own = n.min(prompt);
+            let [k, v] = [k, v].map(|t| t.narrow(2, n - own, own).unwrap());
+            left.extend([values(&k), values(&v)]);
+        }
+        left
+    };
+    // The prefill of one request from position `at` on, with a snapshot at each of `planned`.
+    let run = |case: usize, cache: &mut StepKvCache, at, planned: &[usize]| {
+        let planned = planned.iter().map(|&position| PlannedBoundary {
+            position,
+            kind: core_llm::PrefixKind::Conversation,
+            protected: false,
+        });
+        let (logits, _, snapshots, _) = prefill(
             &model,
             cache,
-            0,
-            ids,
-            media,
-            Some(&tower),
             at,
+            &requests[case].prompt_ids,
+            cases[case].1,
+            Some(&tower),
+            &planned.collect::<Vec<_>>(),
             false,
             None,
             None,
         )
         .unwrap();
-        let mut left = vec![values(&logits)];
-        for layer in 0..4 {
-            let (k, v) = cache.layer_kv(layer).unwrap().unwrap();
-            left.extend([values(&k), values(&v)]);
-        }
-        (logits, left)
+        let left = left(&logits, cache, requests[case].prompt_ids.len());
+        (logits, left, snapshots)
     };
     let single = [0, 1, 2].map(|case| {
         let request = &requests[case];
-        let mut cache = model.new_static_cache(640).unwrap();
-        let (mut logits, left) = run(case, &mut cache);
+        let mut cache = model.new_static_cache(700).unwrap();
+        let (mut logits, left, _) = run(case, &mut cache, 0, &[]);
+        let mut storing = model.new_static_cache(700).unwrap();
+        let (_, stored, snapshots) = run(case, &mut storing, 0, cases[case].2);
+        assert!(stored == left, "{case} with snapshots");
+        assert_eq!(snapshots.len(), cases[case].2.len());
+        for snapshot in snapshots {
+            let (at, mut warm) = (snapshot.len(), model.new_static_cache(700).unwrap());
+            assert_eq!(restore(&request.prompt_ids, snapshot, &mut warm), at);
+            assert!(run(case, &mut warm, at, &[]).1 == left, "{case} from {at}");
+        }
         let mut history = request.prompt_ids.clone();
         let params = request.sampling.for_prompt(history.len());
         let mut rng = SplitMix64::new(request.seed.unwrap());
@@ -492,24 +621,29 @@ fn glimmer_synthetic_waves_match_single_requests() {
         (&[0, 1, 2][..], None),
         (&[2, 1], None),
         (&[1], None),
-        (&[1, 0, 2, 1], Some(1)),
+        (&[1, 0, 2, 1], Some(2)),
     ] {
         let lanes: Vec<_> = wave.iter().map(|&case| requests[case].clone()).collect();
         let cancel = CancelFlag::new();
-        let outcome = generate_batch_prefilled_alone(
-            &model,
-            &lanes,
-            &mut |i, cache| {
-                let (logits, left) = run(wave[i], cache);
-                assert!(left == single[wave[i]].0, "prefill {i} of {wave:?}");
-                Ok((fails != Some(i)).then_some(logits))
-            },
-            &[],
-            &cancel,
-            &mut |_, _| {},
-            &mut [],
-        )
-        .unwrap();
+        let mut tiles = wave
+            .iter()
+            .map(|&case| Tiles::new(&requests[case].prompt_ids, cases[case].1, 0).unwrap())
+            .collect::<Vec<_>>();
+        let mut next = |i: usize, start: usize| {
+            if fails == Some(i) && start > 0 {
+                return Ok(None);
+            }
+            Ok(tiles[i].next(&model, Some(&tower), &[], None).unwrap())
+        };
+        let prefilled = PrefilledWave::new(&model, &lanes, &mut next, &[], &cancel).unwrap();
+        for (i, &case) in wave.iter().enumerate().filter(|(i, _)| fails != Some(*i)) {
+            let (logits, own) = prefilled.lane_for_test(i);
+            let own = left(logits, &own, requests[case].prompt_ids.len());
+            assert!(own == single[case].0, "prefill {i} of {wave:?}");
+        }
+        let outcome = prefilled
+            .decode(&model, &[], &cancel, &mut |_, _| {}, &mut [])
+            .unwrap();
         for (i, (&case, out)) in wave.iter().zip(&outcome.outputs).enumerate() {
             let tokens = if fails == Some(i) {
                 &[][..]
@@ -755,7 +889,7 @@ fn verify_rows(
             &ids[..split],
             &p.media,
             Some(vision),
-            (&[], &[]),
+            &[],
             false,
             Some(&mut features),
             None,
