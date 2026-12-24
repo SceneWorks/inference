@@ -237059,6 +237059,40 @@
     ]
   },
   {
+    "package": "mlx-layers",
+    "target": "mlx_layers",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_layers",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "block_gemv::tests::probe::glimmer_block_products_against_current_routes",
+    "source": "crates/layers/mlx-layers/src/block_gemv/tests/probe.rs",
+    "fixture_identity": "seeded synthetic BF16 and affine Q8 matrices at Glimmer 1.5 30B product shapes, no files; fixed-order kernel rows vs one-row bits, times vs current routes; crates/layers/mlx-layers/src/block_gemv/tests/probe.rs::block_gemv::tests::probe::glimmer_block_products_against_current_routes",
+    "configuration_source": "crates/layers/mlx-layers/src/block_gemv/tests/probe.rs::block_gemv::tests::probe::glimmer_block_products_against_current_routes",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/layers/mlx-layers/src/block_gemv/tests/probe.rs::block_gemv::tests::probe::glimmer_block_products_against_current_routes",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_profile": "release"
+  },
+  {
     "package": "mlx-gen-pid",
     "target": "integration",
     "target_kind": "test",
