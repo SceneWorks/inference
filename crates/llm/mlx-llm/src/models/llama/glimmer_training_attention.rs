@@ -132,6 +132,12 @@ pub(super) fn grouped(
         )?
         .reshape(&[kv, rows * groups, width])?;
         let probs = softmax_axis(&scores, -1, true)?;
+        #[cfg(feature = "model-inference-proof")]
+        {
+            use core_llm::math_record::{note, PROBABILITIES, SCORES};
+            note(SCORES, None, scores.dtype());
+            note(PROBABILITIES, Some("mlx::softmax"), probs.dtype());
+        }
         let result = product(&probs, &value)?
             .reshape(&[kv, rows, groups, dim])?
             .transpose_axes(&[0, 2, 1, 3])?

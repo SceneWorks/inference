@@ -758,6 +758,16 @@ mod qualification {
             let n = ids.len() as i32;
             let (cos, sin) = self.decoder.rope_tables_seq(n, 0)?;
             let rope = RopeTables::uniform(cos.clone(), sin.clone());
+            #[cfg(feature = "model-inference-proof")]
+            {
+                use crate::primitives::nn::to_f32_host;
+                use core_llm::math_record::{self as math, ROPE_COS, ROPE_SIN};
+                math::note(ROPE_COS, None, cos.dtype());
+                math::note(ROPE_SIN, None, sin.dtype());
+                math::rope(|| -> Result<_, Error> {
+                    Ok([to_f32_host(&cos)?, to_f32_host(&sin)?])
+                })?;
+            }
             // Match the differentiable block path, including the frozen
             // reference pass. Serving uses a distinct full-row Metal kernel.
             let raw = self.decoder.embed_raw(&Array::from_slice(ids, &[1, n]))?;

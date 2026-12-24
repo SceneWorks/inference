@@ -2,7 +2,7 @@
 //! the observed matrices independently and owns the device and memory guards.
 use super::*;
 use crate::glimmer_witness::{capture, update, Capture};
-use glimmer_native::{plain_reason, NativeProof};
+use glimmer_native::{plain_reason, second_witness_prompt, DraftInput, NativeProof};
 use serde_json::json;
 
 #[cfg(feature = "model-inference-proof")]
@@ -71,13 +71,10 @@ fn draft_rows(
     target: &CausalLm,
     same_input: bool,
 ) {
-    let root = proof.draft_reference_path.as_ref().unwrap();
+    let root = proof.candidates_path.as_ref().unwrap();
     let device = target.device();
-    for (name, end, t, anchor) in [
-        ("short", 11usize, 16usize, 2391i32),
-        ("budget", 37, 5, 51),
-        ("window", 2060, 16, 200008),
-    ] {
+    let input = DraftInput::new(proof.second_input);
+    for (name, end, t, anchor) in input.cases {
         if same_input && name != "short" {
             continue;
         }
@@ -88,8 +85,7 @@ fn draft_rows(
         for p in start..end {
             for l in [1, 13, 25, 37, 49] {
                 for f in 0..g::HIDDEN_SIZE {
-                    let code = (17 * p + 31 * l + 13 * f + (p * f) % 97) % 257;
-                    taps.push((code as f32 - 128.) / 128.);
+                    taps.push(input.tap(p, l, f));
                 }
             }
         }
@@ -213,6 +209,25 @@ fn w8_window(proof: &NativeProof, provider: &LlamaProvider, adapted: bool) {
     }
 }
 
+/// The adapter witnesses on the second pass rule input. Row 0 sees only
+/// itself, so the prompt's one tapped prefill step is the whole measurement.
+fn second_witness(proof: &NativeProof, model: &CausalLm, prompt: &[u32]) {
+    assert!(prompt.len() <= GLIMMER_BLOCK);
+    let ids: Vec<_> = prompt.iter().map(|&id| id as i32).collect();
+    let (_, observed) = capture(|| {
+        update(|c| c.peft = true);
+        let mut cache = model.new_static_cache(ids.len()).unwrap();
+        let request = StepRequest::last(&ids).as_prefill().with_hidden(true);
+        model
+            .forward_step_tapped(&mut cache, request, Some((&[1, 13, 25, 37, 49], Some(1))))
+            .unwrap();
+    });
+    assert_eq!(observed.rows.len(), 8 * 4);
+    for (name, tensor) in observed.rows {
+        write(proof, &name, &tensor);
+    }
+}
+
 fn target_rows(proof: &NativeProof, provider: &LlamaProvider, model: &CausalLm) {
     let tower = provider.glimmer_vision.as_ref().unwrap();
     for case in &proof.reference.cases {
@@ -237,12 +252,20 @@ fn target_rows(proof: &NativeProof, provider: &LlamaProvider, model: &CausalLm) 
             });
             continue;
         }
+        let witness = proof.adapter_path.is_some() && case.name == "short";
         let (_, observed) = capture(|| {
-            update(|c| c.peft = proof.adapter_path.is_some() && case.name == "short");
+            update(|c| c.peft = witness && !proof.second_input);
             verify_rows(case, model, &encoder, &prompt, Some(Rows::Component(proof)));
         });
         for (name, tensor) in observed.rows {
             write(proof, &name, &tensor);
+        }
+        if witness && proof.second_input {
+            second_witness(
+                proof,
+                model,
+                &second_witness_prompt(&prompt.ids, &case.forced_ids).unwrap(),
+            );
         }
     }
 }
