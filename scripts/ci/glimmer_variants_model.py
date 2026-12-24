@@ -350,21 +350,21 @@ def training_role(role, config, weights, job, actions):
     def group(net):
         return training.group(net, job, prompt, base, actions)
 
-    values, reasons = {}, []
+    values, reasons = {}, {}
     net = decoder(False)
     with torch.no_grad(), patched(net):
         base = net.logits(prompt, 1)
-    for run in (supervised, group):
+    for objective, run in zip(spec.OBJECTIVES, (supervised, group), strict=True):
         net = decoder()
         try:
             with patched(net):
                 values.update(run(net))
         except ValueError as error:
             # A valid variant must finish. A wrong control may leave the sampled
-            # support or the clipping regime, which rejects it.
+            # support or the clipping regime. That objective is recorded as missing.
             if role not in artifact.CONTROLS:
                 raise ValueError(f"{role} left the sampled support or the training contract: {error}") from error
-            reasons.append(str(error))
+            reasons[objective] = str(error)
     parts = []
     for key, item in spec.layout().items():
         array = values.pop(key, None)

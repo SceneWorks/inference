@@ -215,6 +215,17 @@ def checkout(env, root, cwd):
     return int(run), int(attempt)
 
 
+def summary(report):
+    """Job summary. A failed method is its first words."""
+    lines = [f"## {report['outcome']}", "", "| Control | Verdict | Judged | Over v1 | Over v2 | Structural failures (not counted) |",
+             "|---|---|---|---|---|---|"]
+    for name, control in report["controls"].items():
+        verdict = control["verdict"] + (" (v1 does not reject it either)" if control["gap"] else "")
+        lines.append(f"| {name} | {verdict} | {control['judged']} | {control['over_limit']['v1']} | "
+                     f"{control['over_limit']['v2']} | {len(control['structural'])} |")
+    return "\n".join(lines) + "\n\n"
+
+
 def run(plan_document):
     request, source = plan_document["request"], plan_document["source"]["revision"]
     require_caller(os.environ, request, source)
@@ -246,18 +257,20 @@ def run(plan_document):
         if plan(request, source) != plan_document:
             raise ValueError("reference variant source changed during execution")
         # The card is free from here on. The report needs only the raw rows.
-        report = artifact.compute_report(request, sealed, out)
+        report = artifact.compute_report(request, sealed, out, quant_artifact.read_json(out / "child.json")["incomplete"])
         write(out / "report.json", report)
         files = {name: digest(out / name) for name in sorted({*artifact.inventory(request), *artifact.METADATA} - {"receipt.json"})}
         write(out / "receipt.json", dict(schema=artifact.SCHEMA, plan=plan_document, plan_sha256=quant.plan_sha256(plan_document),
-              run_id=run_id, run_attempt=attempt, accepted=report["accepted"],
+              run_id=run_id, run_attempt=attempt, **{key: report[key] for key in artifact.VERDICT},
               references={name: item[2] for name, item in references.items()}, device=device, argv=argv,
               supervision=supervision, files=files))
         coordinate = dict(source_sha=source, run_id=run_id, run_attempt=attempt)
         artifact.verify_directory(out, coordinate, references, accepted=False)
-        print(json.dumps(dict(accepted=report["accepted"], controls=report["controls"], device=device)))
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
+            stream.write(summary(report))
+        print(json.dumps(dict(accepted=report["accepted"], outcome=report["outcome"], controls=report["controls"], device=device)))
         if report["accepted"] is not True:
-            raise ValueError("v2 accepted a required must-reject control; the limits are not published as accepted")
+            raise ValueError(report["outcome"])
     except Exception as error:
         failure.parent.mkdir(parents=True, exist_ok=True)
         coordinate = f"{source}/{run_id}/{attempt}"

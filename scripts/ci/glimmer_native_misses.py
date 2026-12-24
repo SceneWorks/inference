@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """List every limit miss of a rejected native proof, keep its raw rows, and regrade them later (SW-7687).
 
-Nothing here accepts a run. The frozen verifiers reject first; this module only explains that rejection.
+Regrading also reads the raw rows of an accepted proof. Nothing here accepts or rejects a run.
+The frozen verifiers decide first; this module only explains or reports.
 """
 from __future__ import annotations
 
@@ -33,6 +34,10 @@ MIB = 1024**2
 MAX_BYTES = {"glimmer-quant-native": 64 * MIB, "glimmer-draft-native": 384 * MIB,
              "glimmer-adapter-native": 384 * MIB, "glimmer-native-training": 32 * MIB}
 MAX_METADATA = 32 * MIB
+# Artifact names of accepted proofs that contain their raw rows. Accepted numerical
+# training publishes digests only, so it needs a new run.
+ACCEPTED = {"glimmer-quant-native": "glimmer-quant-native", "glimmer-draft-native": "glimmer-draft",
+            "glimmer-adapter-native": "glimmer-adapter"}
 
 
 def miss(case, matrix, row, metric, value, limits, **details):
@@ -225,14 +230,27 @@ def check_rows(kind, root):
             raise ValueError("retained native row hash or shape differs: " + name)
 
 
+def accepted_record(root):
+    """An accepted proof as a retained record. Its receipt seals the same plan and rows."""
+    receipt = quant.read_json(root / "receipt.json")
+    kind = receipt["request"]["selection"]
+    if receipt["accepted"] is not True or kind not in ACCEPTED:
+        raise ValueError("this receipt is not an accepted native proof with raw rows")
+    files = {name: sha for name, sha in receipt["files"].items() if name == "plan.json" or name.startswith("rows/")}
+    return dict(schema=SCHEMA, accepted=True, kind=kind, source_sha=receipt["source"]["revision"], run_id=receipt["run_id"],
+                run_attempt=receipt["run_attempt"], failure=None, misses=None, rows=dict(retained=True), files=files,
+                generation=quant.read_json(root / "rows/native.json")["generation"])
+
+
 def verify_retained(root, coordinate):
-    """Bind a retained rejection to its source, run and row hashes."""
-    record = quant.read_json(root / "misses.json")
+    """Bind retained rows to their source, run and row hashes."""
+    accepted = not (root / "misses.json").exists()
+    record = accepted_record(root) if accepted else quant.read_json(root / "misses.json")
     document = quant.read_json(root / "plan.json")
     kind = record["kind"]
-    expected = dict(schema=SCHEMA, accepted=False, source_sha=coordinate["source_sha"], run_id=coordinate["run_id"],
+    expected = dict(schema=SCHEMA, accepted=accepted, source_sha=coordinate["source_sha"], run_id=coordinate["run_id"],
                     run_attempt=coordinate["run_attempt"])
-    if (any(record[key] != value for key, value in expected.items()) or record["accepted"] is not False or kind not in MAX_BYTES
+    if (any(record[key] != value for key, value in expected.items()) or record["accepted"] is not accepted or kind not in MAX_BYTES
             or document["request"]["selection"] != kind or document["request"]["source_sha"] != coordinate["source_sha"]
             or document["source"]["revision"] != coordinate["source_sha"]):
         raise ValueError("retained rows belong to another source, run or proof")
@@ -265,38 +283,44 @@ def missed(table, version):
 
 
 def regrade(root, coordinate, collect, bound):
-    """Report a rejected run under v2 limits. The run stays rejected whatever this finds."""
-    record, _, _ = verify_retained(root, coordinate)
+    """Report a run under v2 limits. Its own acceptance or rejection stays whatever this finds."""
+    record, document, _ = verify_retained(root, coordinate)
     table = collect()
-    if not quant.equivalent(rejections(record["misses"]), rejections(table)):
-        raise ValueError("the recorded misses do not follow from the retained rows")
-    return dict(schema="glimmer-native-regrade-v1", report_only=True, run_accepted=False, retained=coordinate,
+    if not record["accepted"]:
+        if not quant.equivalent(rejections(record["misses"]), rejections(table)):
+            raise ValueError("the recorded misses do not follow from the retained rows")
+    elif missed(table, "fixed") or variants.FIELD not in document["request"] and missed(table, "v1"):
+        # Only a proof that named v2 limits can be accepted with a v1 miss.
+        raise ValueError("the accepted proof does not follow from its retained rows")
+    return dict(schema="glimmer-native-regrade-v1", report_only=True, run_accepted=record["accepted"], retained=coordinate,
                 original_failure=record["failure"], limits_receipt_sha256=bound["receipt_sha256"],
                 missed=dict(v1=missed(table, "v1"), v2=missed(table, "v2")), misses=table)
 
 
 def download(coordinate, root):
-    """Fetch the diagnostic artifact of the exact failed manual run."""
+    """Fetch the diagnostic artifact of an exact failed manual run, or the proof of an accepted one."""
     variants.validate_coordinate(coordinate)
     source, run, attempt, aid = (coordinate[key] for key in ("source_sha", "run_id", "run_attempt", "artifact_id"))
     actual, meta = bf16.api(f"runs/{run}/attempts/{attempt}"), bf16.api(f"artifacts/{aid}")
-    names = {kind: f"{kind}-diagnostic-{source}-{run}-{attempt}" for kind in MAX_BYTES}
-    kind = next((kind for kind, name in names.items() if name == meta["name"]), None)
+    names = {f"{kind}-diagnostic-{source}-{run}-{attempt}": (kind, "failure") for kind in MAX_BYTES}
+    names |= {f"{prefix}-{source}-{run}-{attempt}": (kind, "success") for kind, prefix in ACCEPTED.items()}
+    kind, conclusion = names.get(meta["name"], (None, None))
     if (kind is None or (actual["id"], actual["run_attempt"], actual["head_sha"], actual["event"], actual["path"], actual["status"],
                          actual["conclusion"]) != (run, attempt, source, "workflow_dispatch", variants_controller().CALLER,
-                                                   "completed", "failure")
+                                                   "completed", conclusion)
             or actual["head_repository"]["full_name"].lower() != "sceneworks/inference" or meta["id"] != aid
             or meta["expired"] is not False or meta["workflow_run"]["id"] != run or meta["workflow_run"]["head_sha"] != source
             or meta["digest"] != "sha256:" + coordinate["artifact_sha256"]):
-        raise ValueError("retained rows do not come from the exact failed manual run")
+        raise ValueError("retained rows do not come from the exact manual run")
     path, cap = root.with_name(root.name + ".zip"), MAX_BYTES[kind] + MAX_METADATA
     if variants.download(aid, path, cap) != coordinate["artifact_sha256"]:
         raise ValueError("retained archive digest mismatch")
     root.mkdir()
     (root / "rows").mkdir()
+    record = r"receipt\.json" if conclusion == "success" else r"misses\.json"
     with zipfile.ZipFile(path) as archive:
         entries = [entry for entry in archive.infolist()
-                   if re.fullmatch(r"misses\.json|plan\.json|rows/[A-Za-z0-9_][A-Za-z0-9_.-]*", entry.filename)]
+                   if re.fullmatch(record + r"|plan\.json|rows/[A-Za-z0-9_][A-Za-z0-9_.-]*", entry.filename)]
         if len(entries) != len({entry.filename for entry in entries}) or sum(entry.file_size for entry in entries) > cap:
             raise ValueError("unexpected retained archive contents")
         for entry in entries:
@@ -344,13 +368,13 @@ def regrade_artifact(coordinate, limits, work):
         bound = controller.fetch_limits(current, work, roots, found, head)
         collect = lambda: controller.limit_misses(document, rows, roots, bound)
     if found != sealed:
-        raise ValueError("the rejected run used other reference receipts")
+        raise ValueError("the run used other reference receipts")
     return regrade(root, coordinate, collect, bound)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Regrade a retained rejected native run with v2 limits. Report only.")
-    parser.add_argument("--retained", required=True, type=json.loads, help="diagnostic artifact coordinate (JSON)")
+    parser = argparse.ArgumentParser(description="Regrade the retained rows of a native run with v2 limits. Report only.")
+    parser.add_argument("--retained", required=True, type=json.loads, help="diagnostic or accepted proof artifact coordinate (JSON)")
     parser.add_argument("--limits", required=True, type=json.loads, help="v2 limits artifact coordinate (JSON)")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temporary:

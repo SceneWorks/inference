@@ -2,6 +2,7 @@
 import json
 import math
 from pathlib import Path
+import shutil
 import struct
 import tempfile
 import unittest
@@ -146,6 +147,43 @@ class Forward(unittest.TestCase):
             self.assertEqual(report["missed"], dict(v1=len(record["misses"]), v2=remaining))
             self.assertEqual((report["report_only"], report["run_accepted"]), (True, False))
 
+    def accepted(self, limits=None, **changed):
+        """The published folder of an accepted proof, which has a receipt and no miss table."""
+        self.run_native(limits, **changed)
+        folder = self.root / "accepted"
+        shutil.copytree(self.output, folder / "rows")
+        (folder / "plan.json").write_bytes(misses.canonical(self.document))
+        (folder / "body.stdout.log").write_text("log")
+        files = {path.relative_to(folder).as_posix(): misses.quant.file_digest(path) for path in folder.rglob("*") if path.is_file()}
+        (folder / "receipt.json").write_text(json.dumps(dict(accepted=True, source=self.document["source"], run_id=7, run_attempt=1,
+                                                             request=self.document["request"], files=files)))
+        return folder
+
+    def test_accepted_rows_can_be_regraded(self):
+        folder = self.accepted(tap37=[4., 1.75, 0., 4., 1., 0.])
+        for scale, count in ((1., 0), (.5, 1)):
+            report = self.regrade(folder, scale)
+            self.assertEqual((report["missed"]["v1"], bool(report["missed"]["v2"]), report["run_accepted"]), (0, bool(count), True))
+        record = folder / "receipt.json"
+        original = record.read_text()
+        for change in (dict(accepted=False), dict(run_id=8), dict(files={})):
+            record.write_text(json.dumps(json.loads(original) | change))
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                misses.verify_retained(folder, COORDINATE)
+        record.write_text(original)
+        (folder / "rows/short.tap37.native.f32le").write_bytes(pack([4., 3., 0., 4., 1., 0.]))
+        with self.assertRaisesRegex(ValueError, "bytes changed"):
+            misses.verify_retained(folder, COORDINATE)
+
+    def test_an_accepted_proof_with_a_v1_miss_must_have_named_v2_limits(self):
+        with patch.object(art, "native_rows", return_value=dict(versions=dict(v1=dict(accepted=False), v2=dict(accepted=True)))), \
+                patch.object(art, "require_native", return_value={}):
+            folder = self.accepted(self.limits(2.), tap37=[4., 2.5, 0., 4., 1., 0.])
+        with self.assertRaisesRegex(ValueError, "does not follow"):
+            self.regrade(folder, 2.)
+        with patch.object(art, "FIELD", "build"):  # Any field the request has.
+            self.assertGreater(self.regrade(folder, 2.)["missed"]["v1"], 0)
+
     def test_tampered_or_foreign_retained_rows_are_refused(self):
         folder = self.retained()
         for change in (dict(source_sha="e" * 40), dict(run_id=8), dict(run_attempt=2)):
@@ -178,12 +216,14 @@ class Forward(unittest.TestCase):
             misses.verify_retained(folder, COORDINATE)
 
     def test_the_artifact_is_fetched_only_from_its_exact_failed_run(self):
-        folder, head = self.retained(), self.document["source"]["revision"]
-        (folder / "body.stderr.log").write_text("log")
+        retained, accepted, head = self.retained(), self.accepted(), self.document["source"]["revision"]
+        (retained / "body.stderr.log").write_text("log")
         run = dict(id=7, run_attempt=1, head_sha=head, event="workflow_dispatch", path=misses.variants_controller().CALLER,
                    status="completed", conclusion="failure", head_repository=dict(full_name="SceneWorks/inference"))
         meta = dict(id=9, expired=False, workflow_run=dict(id=7, head_sha=head), digest="sha256:" + "b" * 64,
                     name=f"glimmer-quant-native-diagnostic-{head}-7-1")
+
+        folder = retained
 
         def transfer(_aid, path, _cap):
             with misses.zipfile.ZipFile(path, "w") as archive:
@@ -193,6 +233,8 @@ class Forward(unittest.TestCase):
             return "b" * 64
 
         def fetch(name, **changes):
+            nonlocal folder
+            folder = accepted if meta["name"] == f"glimmer-quant-native-{head}-7-1" else retained
             with patch.object(misses.bf16, "api", side_effect=[run | changes, meta]), \
                     patch.object(art, "download", side_effect=transfer):
                 misses.download(COORDINATE, self.root / name)
@@ -200,8 +242,18 @@ class Forward(unittest.TestCase):
         self.assertEqual({path.name for path in (self.root / "good").iterdir()}, {"misses.json", "plan.json", "rows"})
         misses.verify_retained(self.root / "good", COORDINATE)
         for index, change in enumerate((dict(conclusion="success"), dict(head_sha="f" * 40), dict(run_attempt=2))):
-            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "exact failed manual run"):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "exact manual run"):
                 fetch(f"bad{index}", **change)
+        meta["name"] = f"glimmer-quant-native-{head}-7-1"
+        fetch("passed", conclusion="success")
+        self.assertEqual({path.name for path in (self.root / "passed").iterdir()}, {"receipt.json", "plan.json", "rows"})
+        misses.verify_retained(self.root / "passed", COORDINATE)
+        with self.assertRaisesRegex(ValueError, "exact manual run"):
+            fetch("mixed")
+        # Accepted training publishes no rows, so its artifact is never read as rows.
+        meta["name"] = f"glimmer-native-training-{head}-7-1"
+        with self.assertRaisesRegex(ValueError, "exact manual run"):
+            fetch("training", conclusion="success")
 
     def test_oversized_rows_keep_the_table_and_say_so(self):
         with patch.dict(misses.MAX_BYTES, {"glimmer-quant-native": 8}):

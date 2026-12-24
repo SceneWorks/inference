@@ -86,8 +86,12 @@ class Limits(unittest.TestCase):
         result = lambda v1, v2: dict(v1=dict(accepted=v1), v2=dict(accepted=v2))
         self.assertEqual(art.judge("rope-bf16", dict(a=result(False, False), b=result(True, True)))["verdict"], "rejected")
         lost = art.judge("rope-bf16", dict(a=result(False, True), b=result(True, True)))
-        self.assertEqual((lost["verdict"], lost["newly_accepted"]), ("method-rejected", ["a"]))
-        self.assertEqual(art.judge("kv-unquantized", dict(a=result(True, True)))["verdict"], "gap")
+        self.assertEqual((lost["verdict"], lost["newly_accepted"], lost["gap"]), ("method-rejected", ["a"], False))
+        # A control that no limit rejects fails the method too. The gap stays visible.
+        both = art.judge("kv-unquantized", dict(a=result(True, True)))
+        self.assertEqual((both["verdict"], both["gap"]), ("method-rejected", True))
+        nothing = art.judge("gate-detached", {}, dict(a="zero-norm row"))
+        self.assertEqual((nothing["verdict"], nothing["judged"], nothing["structural"]), ("method-rejected", 0, dict(a="zero-norm row")))
         self.assertEqual(art.judge("vision-ln-bf16", dict(a=result(False, True)))["verdict"], "report-only")
 
     def test_training_units_reproduce_v1(self):
@@ -112,6 +116,66 @@ class Limits(unittest.TestCase):
             self.assertFalse(graded[key]["v1"]["accepted"])
             zero = dict(primary, **{"sft.logits": [0.] * 4})
             self.assertFalse(art.grade_training(primary, zero, limits)["sft.logits[0]"]["v2"]["accepted"])
+
+    def test_a_training_control_is_judged_only_by_limits(self):
+        limits = {key: dict(limits=dict(v1=[1., 1., .5], v2=[2., 2., .5])) for key in "ab"}
+        unit = lambda errors, *accepted: dict(errors=errors, **{v: dict(accepted=ok) for v, ok in zip(("v1", "v2"), accepted)})
+        fine = unit([.5, .5, .1], True, True)
+        # Only a structural unit rejects.
+        found = art.judge_training("gate-detached", dict(a=unit(None, False, False), b=fine), limits, dict(arithmetic="norm"))
+        self.assertEqual((found["verdict"], found["judged"], set(found["structural"])), ("method-rejected", 1, {"a", "arithmetic"}))
+        # Very wide variants: the same finite miss no longer meets a v2 limit.
+        miss = dict(a=unit([1.5, .5, .1], False, True), b=fine)
+        found = art.judge_training("gate-detached", miss, limits, {})
+        self.assertEqual((found["verdict"], found["newly_accepted"]), ("method-rejected", ["a"]))
+        found = art.judge_training("gate-detached", dict(miss, a=unit([3., .5, .1], False, False)), limits, {})
+        self.assertEqual((found["verdict"], found["over_limit"]), ("rejected", dict(v1=1, v2=1)))
+        # An opposite direction is a v1 rule without a limit, so it is structural.
+        limits["a"]["limits"] = dict(v1=[9., 9., 1.5], v2=[9., 9., 1.5])
+        found = art.judge_training("gate-detached", dict(a=unit([1., 1., 1.2], False, False)), limits, {})
+        self.assertEqual((found["verdict"], set(found["structural"])), ("method-rejected", {"a"}))
+
+    def test_missing_objectives_and_arithmetic_are_reported_but_not_judged(self):
+        spec = art.training.spec
+        layout = {key: dict(offset=index, shape=[1]) for index, key in enumerate(("sft.loss", "sft.norm", "grpo.loss", "grpo.norm"))}
+        sealed = self.root / "sealed"
+        sealed.mkdir()
+        save(sealed / "bf16.f32le", [1., 2., 3., 4.])
+        save(sealed / "fp32.f32le", [1.5, 2.5, 3.5, 4.5])
+        (sealed / "manifest.json").touch()
+        for role in art.VARIANTS:
+            save(self.root / f"{role}.f32le", [1.25, 2., 3., 4.])
+        for name, values in (("rope-bf16", [9., 2., 3., 4.]), ("lora-scale", [1., 2., 0., 0.]), ("gate-detached", [1., 2., 9., 4.])):
+            save(self.root / f"{name}.f32le", values)
+
+        def check(data, _job, _actions):
+            if data["grpo.loss"][0] != 3:
+                raise ValueError("wrong loss")
+
+        reasons = {"lora-scale": dict(grpo="7 is not in list")}
+        with patch.object(spec, "layout", return_value=layout), patch.object(spec, "initial_values", return_value={}), \
+                patch.object(art.training, "WIDTH", 16), patch.object(art.training, "check_math", side_effect=check), \
+                patch.object(art.training, "document", return_value=dict(contract={}, actions={})):
+            report = art.compute_report(request("training"), sealed, self.root, reasons)
+            with self.assertRaisesRegex(ValueError, "missing objectives"):
+                art.compute_report(request("training"), sealed, self.root, {})
+        verdicts = {name: control["verdict"] for name, control in report["controls"].items()}
+        self.assertEqual(verdicts, {"rope-bf16": "rejected", "lora-scale": "method-rejected", "gate-detached": "rejected"})
+        lost = report["controls"]["lora-scale"]
+        # Zero-filled GRPO values are far from the reference, and still count for nothing.
+        self.assertEqual((lost["judged"], set(lost["structural"])), (2, {"grpo", "arithmetic"}))
+        self.assertIsNone(report["changed"]["lora-scale"]["grpo.loss"])
+        self.assertEqual((report["accepted"], report["failed_controls"]), (False, ["lora-scale"]))
+        self.assertEqual(set(report["notes"]), {"loss_reductions", "lora_scale"})
+
+    def test_notes_match_the_sources(self):
+        alone = [name for name, (_, _, rank, _) in art.training.spec.TARGETS.items() if rank != 1]
+        self.assertEqual(alone, ["0.self_attn.gate_proj"])
+        config = json.loads((ctrl.ROOT / "crates/contracts/core-llm/src/glimmer/config.json").read_text())["text_config"]
+        tokens = max(len(case["input_ids"]) for case in art.quant.cases())
+        matrix = config["num_attention_heads"] * tokens * 4 / 2**30
+        self.assertEqual((config["num_attention_heads"], tokens), (32, 17161))
+        self.assertEqual([round(x, 2) for x in (matrix * tokens, 2 * matrix * tokens, matrix * art.ATTENTION_TILE)], [35.11, 70.21, .26])
 
     def test_floors_are_kept(self):
         floor = art.training.spec.CALIBRATION["fp32_floor"]
@@ -228,11 +292,11 @@ class Artifact(unittest.TestCase):
         write = lambda name, value: (self.root / name).write_text(json.dumps(value), encoding="utf-8")
         write("child.json", dict(schema=art.SCHEMA, request=self.request, v0=art.sealed_digests(self.request, self.sealed), incomplete={}))
         write("device.json", {})
-        report = art.compute_report(self.request, self.sealed, self.root)
+        report = art.compute_report(self.request, self.sealed, self.root, {})
         write("report.json", report)
         files = {path.name: art.quant.file_digest(path) for path in self.root.iterdir() if path.name != "receipt.json"}
         write("receipt.json", dict(schema=art.SCHEMA, plan=plan, plan_sha256=ctrl.quant.plan_sha256(plan), run_id=1, run_attempt=1,
-                                   accepted=report["accepted"], references=dict(bf16="e" * 64), device={}, argv=[], supervision={},
+                                   **{key: report[key] for key in art.VERDICT}, references=dict(bf16="e" * 64), device={}, argv=[], supervision={},
                                    files=files))
         return report
 
@@ -264,8 +328,45 @@ class Artifact(unittest.TestCase):
         report = self.publish(variant=(4., 3.5, 0.), control=(4., 2.25, 0.))
         self.assertEqual(report["controls"]["rope-bf16"]["verdict"], "method-rejected")
         self.assertFalse(self.verify(accepted=False)["report"]["accepted"])
-        with self.assertRaisesRegex(ValueError, "must-reject"):
+        with self.assertRaisesRegex(ValueError, "must-reject control. METHOD FAILED"):
             self.verify()
+        receipt = json.loads((self.root / "receipt.json").read_text())
+        self.assertEqual((receipt["accepted"], receipt["failed_controls"]), (False, ["rope-bf16"]))
+        self.assertTrue(receipt["outcome"].startswith("METHOD FAILED for bf16 bf16 native-bf16kv"))
+        self.assertTrue(ctrl.summary(report).startswith("## METHOD FAILED for bf16"))
+        # The receipt cannot soften it, and every native consumer goes through fetch.
+        self.rewrite("receipt.json", lambda v: v.update(accepted=True, failed_controls=[], outcome="fine"))
+        with self.assertRaisesRegex(ValueError, "receipt identity"):
+            self.verify()
+
+    def test_fetch_refuses_a_failed_method(self):
+        self.publish(variant=(4., 3.5, 0.), control=(4., 2.25, 0.))
+        coordinate = dict(COORDINATE, source_sha=SHA)
+        run = dict(id=1, run_attempt=1, head_sha=SHA, event="workflow_dispatch", path=ctrl.CALLER, status="completed",
+                   conclusion="success", head_repository=dict(full_name="SceneWorks/inference"))
+        meta = dict(id=2, expired=False, workflow_run=dict(id=1, head_sha=SHA), digest="sha256:" + "b" * 64,
+                    name=f"{ctrl.SELECTION}-{SHA}-1-1")
+
+        def transfer(_aid, path, _cap):
+            with art.zipfile.ZipFile(path, "w") as archive:
+                for file in self.root.iterdir():
+                    archive.write(file, file.name)
+            return "b" * 64
+
+        def fetch(folder, **changes):
+            with patch.object(art.bf16, "api", side_effect=[run | changes, meta]), patch.object(art, "download", side_effect=transfer):
+                art.fetch(coordinate, self.sealed.parent / folder, "bf16", "bf16", "native-bf16kv", self.references, SHA)
+
+        with self.assertRaisesRegex(ValueError, "METHOD FAILED"):
+            fetch("a")
+        with self.assertRaisesRegex(ValueError, "successful manual run"):
+            fetch("b", conclusion="failure")
+        self.publish()
+        fetch("c")
+
+    def test_a_variant_that_changes_nothing_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "no effect in v1, v2"):
+            self.publish(variant=(4., 1., 0.))
 
     def test_tampered_or_mismatched_artifacts_are_refused(self):
         def limit(value):
@@ -325,6 +426,48 @@ class Permutations(unittest.TestCase):
                 expected = (a.unsqueeze(-1) * b.unsqueeze(1)).sum(2)
                 self.assertTrue(torch.equal(torch.bmm(a, b), expected))
                 self.assertTrue(torch.equal(a @ b, expected))
+
+    def test_every_permuted_operation_changes_bits_and_restores_order(self):
+        torch, F = self.torch, self.torch.nn.functional
+        generator = torch.Generator().manual_seed(7)
+        x, w = (torch.randn(96, 1024, generator=generator) for _ in range(2))
+        scores, scale = torch.randn(4, 64, 1024, generator=generator), torch.rand(1024, generator=generator)
+        operations = dict(linear=lambda: F.linear(x, w), matmul=lambda: x @ w.T, bmm=lambda: torch.bmm(scores, scores.transpose(1, 2)),
+                          softmax=lambda: scores.softmax(-1), layer_norm=lambda: F.layer_norm(x, (1024,), scale, scale, 1e-6))
+        for name, operation in operations.items():
+            with self.subTest(name):
+                plain = operation()
+                for backward in (False, True):
+                    with self.model.Order(1, backward).scope("layer"):
+                        ordered = operation()
+                    self.assertFalse(torch.equal(ordered, plain))
+                    self.assertTrue(torch.allclose(ordered, plain, rtol=1e-4, atol=1e-3))
+        config = dict(text_config={}, vision_config={})
+        net, bf16 = self.model.build("bf16", "v1", (config, {}, torch.float32)), self.model.bf16
+        plain = bf16.rms(x, 1e-6, scale, 1)
+        with self.model.patched(net), net.order.scope("layer"):
+            ordered = bf16.rms(x, 1e-6, scale, 1)
+        self.assertFalse(torch.equal(ordered, plain))
+        self.assertTrue(torch.allclose(ordered, plain, rtol=1e-4))
+
+    def test_backward_reductions_change_order(self):
+        torch, F = self.torch, self.torch.nn.functional
+        generator = torch.Generator().manual_seed(7)
+        x, w, seed = (torch.randn(*shape, generator=generator) for shape in ((512, 64), (512, 64), (512, 512)))
+        operations = dict(linear=lambda a, b: F.linear(a, b), matmul=lambda a, b: a @ b.T)
+        for name, operation in operations.items():
+            def gradients(backward):
+                a, b = x.clone().requires_grad_(), w.clone().requires_grad_()
+                with self.model.Order(1, backward).scope("layer"):
+                    (operation(a, b) * seed).sum().backward()
+                return a.grad, b.grad
+
+            # The same forward order. Only the two backward sums differ:
+            # output features for the input, token rows for the weight.
+            for reduction, first, second in zip(("output features", "token rows"), gradients(False), gradients(True), strict=True):
+                with self.subTest(name=name, reduction=reduction):
+                    self.assertFalse(torch.equal(first, second))
+                    self.assertTrue(torch.allclose(first, second, rtol=1e-3, atol=1e-3))
 
     def test_attention_uses_one_key_order_and_restores_it(self):
         torch = self.torch
@@ -443,7 +586,101 @@ class Permutations(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "v3 left the sampled support"):
                 model.training_role("v3", {}, {}, job, {})
             data, reasons = model.training_role("lora-scale", {}, {}, job, {})
-        self.assertEqual((data, reasons), (pack([2., 0.]), ["7 is not in list"]))
+        self.assertEqual((data, reasons), (pack([2., 0.]), dict(grpo="7 is not in list")))
+
+    def test_the_producer_runs_end_to_end_on_a_toy_checkpoint(self):
+        """run(), the BF16 forward variants, the report, receipt and readback, on CPU.
+
+        Replaced: Actions identity, the network fetch, the pinned 30B model, and the GPU supervisor, whose
+        record is synthetic. verify_execution and every numerical step are the real ones. main() is not covered.
+        """
+        import contextlib
+        from types import SimpleNamespace
+        torch, model, bf16 = self.torch, self.model, self.model.bf16
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        temp = Path(temporary.name).resolve()
+        cases = json.loads((bf16.FIXTURES / "reference_tiny_inputs.json").read_bytes())
+        config = json.loads((bf16.FIXTURES / "geometry.json").read_bytes())["publisher"]["bf16"]["config"]
+
+        def shapes(case):
+            rows = {"logits": [1 + len(case["forced_ids"]), 256]}
+            if case["media"]:
+                rows["projection"] = [sum(b - a for item in case["media"] for a, b in item["token_ranges"]), 96]
+            return rows
+
+        sealed = temp / "sealed"
+        sealed.mkdir()
+        with contextlib.ExitStack() as active:
+            for change in (patch.object(bf16, "DEVICE", torch.device("cpu")), patch.object(art.quant, "cases", return_value=cases),
+                           patch.object(art.quant, "matrix_shapes", side_effect=shapes)):
+                active.enter_context(change)
+            toy = bf16.tiny_checkpoint(sealed / "tiny", config)
+            bf16.write(sealed / "tiny/manifest.json", dict(model=toy))
+            loaded = bf16.checkpoint(sealed / "tiny", toy)
+            with torch.inference_mode():
+                for role, dtype in (("bf16", torch.bfloat16), ("fp32", torch.float32)):
+                    for case in cases:
+                        for key, rows in bf16.Reference(*loaded, dtype).forward(case).items():
+                            for folder in (sealed, sealed / "tiny"):
+                                (folder / f"{case['name']}.{key}.{role}.f32le").write_bytes(rows.tobytes())
+            size = sum(weight.numel() * weight.element_size() for weight in loaded[1].values())
+            pinned = dict(toy, tensor_count=len(loaded[1]), live_tensor_bytes=size)
+            value = request()
+            references = dict(bf16=(value["references"]["bf16"], sealed, "e" * 64))
+            tree = subprocess.check_output(["git", "rev-parse", SHA + "^{tree}"], cwd=ctrl.ROOT, text=True).strip()
+            for change in (patch.object(ctrl.adapter_formats, "model_for", return_value=pinned),
+                           patch.object(model.adapter, "checkpoint", side_effect=lambda snapshot, *_: (*bf16.checkpoint(snapshot, toy), {}, None, None)),
+                           patch.object(torch.cuda, "memory_allocated", return_value=size), patch.object(torch.cuda, "empty_cache"),
+                           patch.object(ctrl, "require_caller"), patch.object(ctrl, "checkout", return_value=(1, 1)),
+                           patch.object(ctrl, "fetch_references", return_value=references),
+                           patch.object(ctrl.quant, "stage", return_value=sealed / "tiny"), patch.object(ctrl.quant, "verify_source_bytes"),
+                           patch.object(ctrl, "plan", side_effect=lambda *_: document)):
+                active.enter_context(change)
+            document = ctrl.document(value, dict(revision=SHA, tree=tree))
+
+            def guarded(argv, backend, policy, work, env, label):
+                paths = [Path(value) for value in argv[-3:]]
+                plan = json.loads(Path(argv[-4]).read_bytes())
+                self.assertEqual((backend, plan), ("candle-cuda", document))
+                result = model.generate(plan, *paths)
+                bf16.write(paths[1] / "device.json", dict(uuid=plan["policy"]["cudaDeviceUuid"], ordinal=0, visible=1, name="toy", cuda="13.0",
+                           torch="2.11.0+cu130", total_bytes=96 << 30, peak_allocated_bytes=size, peak_reserved_bytes=size, **result))
+                return self.supervision(plan["policy"], work)
+
+            summary = temp / "summary.md"
+            environment = dict(RUNNER_TEMP=str(temp), GITHUB_STEP_SUMMARY=str(summary),
+                               GLIMMER_VARIANTS_PLAN_SHA256=ctrl.quant.plan_sha256(document))
+            # The controller only reads os.name and os.environ.
+            active.enter_context(patch.object(ctrl, "os", SimpleNamespace(name="nt", environ=environment)))
+            active.enter_context(patch.object(ctrl, "guarded", side_effect=guarded))
+            ctrl.run(document)
+            out = temp / f"{ctrl.SELECTION}-1-1"
+            bound = art.verify_directory(out, dict(source_sha=SHA, run_id=1, run_attempt=1), references)
+        report = bound["report"]
+        self.assertTrue(summary.read_text().startswith("## The v2 limits for bf16 bf16 native-bf16kv reject"), summary.read_text())
+        self.assertEqual(report["controls"]["rope-bf16"]["verdict"], "rejected")
+        self.assertTrue(all(report["total_changed"].values()))
+        self.assertGreater(sum(record["controls"].get("vision-ln-bf16", {}).get("changed", 0) for record in report["matrices"].values()), 0)
+        self.assertEqual(set(report["notes"]), {"attention_tiles", "vision"})
+
+    def supervision(self, policy, work):
+        """A synthetic record in the exact form the real supervisor check accepts."""
+        from scripts.media_campaign_supervisor import load_policy, runtime_guarded_admission
+        host, gpu = policy["childFootprintCapBytes"], policy["childGpuCapBytes"]
+        admission = runtime_guarded_admission(load_policy(work / "policy.json"))
+        admission.update(hostAvailableBytes=host + policy["hostFreeReserveBytes"], gpuAvailableBytes=gpu + policy["gpuFreeReserveBytes"],
+                         originalClaimDeadlineMonotonic=42.)
+        owned = dict(scope="supervisor-owned-windows-job", root_pid=12, root_returncode=0, waited_returncode=0, job_member_pids=[], owned_pids=[])
+        uuid = policy["cudaDeviceUuid"]
+        samples = [dict(phase="process-sample", peak_bytes=1), dict(phase="cuda-global-used-upper-bound-sample", cudaDeviceUuid=uuid,
+                                                                    gpuFreeBytes=gpu, childGlobalUsedGrowthBytes=1)]
+        return dict(process=dict(pid=12, returncode=0, peak_host_bytes=1, peak_gpu_bytes=None, admission=admission, samples=samples,
+                                 host_free_at_launch=admission["hostAvailableBytes"], gpu_free_at_launch=admission["gpuAvailableBytes"],
+                                 elapsed_seconds=1., owned_completion=owned),
+                    device_claim=dict(activity_profile="non-isolated-correctness-headroom", device_uuid=uuid, physical_index=0,
+                                      lease_released=True, post_execution_verified=True, owned_execution_completion=owned,
+                                      claim_deadline_monotonic=42.))
 
     def test_controls_change_one_operation_and_restore_the_modules(self):
         torch, bf16 = self.torch, self.model.bf16

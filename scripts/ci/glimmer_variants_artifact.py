@@ -18,23 +18,51 @@ from scripts.media_campaign_supervisor import canonical
 SCHEMA = "glimmer-reference-variants-v2"
 FIELD = "limits_reference"
 SOURCES = ("scripts/ci/glimmer_variants.py", "scripts/ci/glimmer_variants_artifact.py")
-# Everything that can change a variant's bytes. Limits are recomputed by each
-# consumer, so the stdlib verifier is not part of this seal.
-CLOSURE = (".github/workflows/glimmer-reference-variants.yml", "scripts/ci/glimmer_variants.py",
-           "scripts/ci/glimmer_variants_model.py", "scripts/ci/glimmer_nvfp4_schedule.py",
-           "scripts/ci/glimmer_reference_model.py", "scripts/ci/glimmer_quant_reference_model.py",
-           "scripts/ci/glimmer_adapter_reference_model.py", "scripts/ci/glimmer_training_model.py")
+DATA = "crates/llm/testdata/glimmer/"
+# Repository files that can change a variant's bytes: the runtime, the child and
+# what it imports for equations, schedules and inputs, and the input files. This
+# module is one of them, because it holds the prefill schedule, the attention
+# tiles and the list of controls. Changing any of these files retires the
+# artifacts made before the change. Checkpoints are pinned by the plan's model.
+CLOSURE = (".github/workflows/glimmer-reference-variants.yml",
+           ".github/requirements/real-weights-sensenova-loop-reference-windows-x64-py312.txt",
+           "scripts/ci/real-weights/candle-llm/install-reviewed-cpython-3-12.cmd",
+           *("scripts/ci/glimmer_" + name + ".py" for name in (
+               "variants", "variants_artifact", "variants_model", "nvfp4_schedule", "reference_model",
+               "quant_reference_model", "quant_reference_formats", "quant_reference_artifact",
+               "adapter_reference_model", "adapter_reference_formats", "adapter_reference_artifact",
+               "training_model", "training_contract")),
+           *(DATA + name for name in (
+               "geometry.json", "reference_inputs.json", "reference_tiny_inputs.json", "geometry_image_patches.bin",
+               "geometry_video_patches.bin", *(f"peft/{origin}/{name}" for origin in ("bf16", "int4", "nvfp4")
+                                               for name in ("adapter_config.json", "adapter_model.safetensors")),
+               "training/supervised_job.json", "training/supervised.json", "training/grpo_job.json")),
+           *("crates/contracts/core-llm/src/glimmer/" + name for name in ("bf16.json", "int4.json", "nvfp4.json")))
 VARIANTS = tuple(f"v{seed}" for seed in range(1, 9))
-# True: a control v1 rejects and v2 accepts rejects the whole method.
+# True: the method fails for a reference whose v2 limits do not reject this control.
 CONTROLS = {"rope-bf16": True, "kv-unquantized": True, "lora-scale": True, "gate-detached": True,
             "vision-ln-bf16": False}
 MIB = 1024**2
 # All raw rows of one reference. The sealed references keep their smaller caps.
 MAX_BYTES = {"bf16": 416 * MIB, "quant": 512 * MIB, "adapter": 512 * MIB, "training": 224 * MIB}
 MAX_METADATA = 32 * MIB
+# Report fields the receipt repeats, so that neither can hide a failed method.
+VERDICT = ("accepted", "failed_controls", "outcome")
 METADATA = {"child.json", "device.json", "report.json", "receipt.json"}
 CHUNKED = (2, 6)
 ATTENTION_TILE = 128
+NOTES = {
+    "attention_tiles": "Seeds 4 and 8 feed the whole prompt at once but keep the reference's 128-row query tile. One score "
+                       "matrix for the 17,161-token prompt is 32 heads x 17,161 x 17,161 x 4 bytes = 35.1 GiB, and its "
+                       "softmax needs a second one (70.2 GiB). A 128-row tile needs 0.26 GiB.",
+    "loss_reductions": "Not permuted in training: the softmax normalizer, the mean over supervised tokens, the GRPO reward "
+                       "mean and deviation, the mean over the group, and the global gradient norm.",
+    "lora_scale": "alpha/r differs from alpha/sqrt(r) only for layers.0.self_attn.gate_proj (rank 2). The other seven "
+                  "targets have rank 1, so this control leaves their scale unchanged.",
+    "nvfp4_kv": "mixed-nvfp4kv has no KV control. The method names one only for the q4kv modes.",
+    "vision": "Not permuted in the vision tower: the 2x2 mean that pools video patches, and the bilinear sum that samples "
+              "the position table.",
+}
 
 
 def prompt_steps(seed, prompt, forced):
@@ -47,7 +75,7 @@ def prompt_steps(seed, prompt, forced):
 
 def attention_tiles(seed, steps):
     # A 256-row chunk is one query tile. A whole prompt keeps the reference's
-    # own 128-row query tile: one score matrix for the long prompt needs 57 GiB.
+    # own 128-row query tile, for the memory reason in NOTES.
     tile = 256 if seed in CHUNKED else ATTENTION_TILE
     return [min(tile, rows - start) for rows in steps for start in range(0, rows, tile)]
 
@@ -173,14 +201,27 @@ def difference(a, b):
         return count
 
 
-def judge(name, results):
-    """Pass, fail or gap for one control, from the matrices or units that saw it."""
-    v1, v2 = (all(result[version]["accepted"] for result in results.values()) for version in ("v1", "v2"))
+def notes(request):
+    names = (("loss_reductions", "lora_scale") if request["kind"] == "training" else
+             ("attention_tiles", "vision", *(("nvfp4_kv",) if request["mode"] == "mixed-nvfp4kv" else ())))
+    return {name: NOTES[name] for name in names}
+
+
+def judge(name, results, structural=()):
+    """Verdict of one control, only from matrices or units whose finite errors met a limit.
+
+    Structural failures are listed beside the verdict and never support it: they
+    would reject this control however wide the limits are.
+    """
+    over = {version: [key for key, result in results.items() if not result[version]["accepted"]] for version in ("v1", "v2")}
     required = CONTROLS[name]
-    verdict = "rejected" if not v1 and not v2 else "gap" if v1 else "method-rejected"
-    return dict(required=required, v1_accepted=v1, v2_accepted=v2, verdict=verdict if required else "report-only",
-                newly_accepted=[key for key, result in results.items()
-                                if result["v2"]["accepted"] and not result["v1"]["accepted"]])
+    verdict = "rejected" if over["v1"] and over["v2"] else "method-rejected"
+    return dict(required=required, verdict=verdict if required else "report-only", judged=len(results),
+                over_limit={version: len(keys) for version, keys in over.items()},
+                v1_accepted=not over["v1"], v2_accepted=not over["v2"],
+                # v1 has the same gap, so the wider limits did not cause it.
+                gap=required and not over["v1"],
+                newly_accepted=[key for key in over["v1"] if key not in over["v2"]], structural=dict(structural))
 
 
 def forward_report(request, sealed, root):
@@ -258,7 +299,22 @@ def grade_training(primary, actual, limits):
     return result
 
 
-def training_report(sealed, root):
+def judge_training(name, graded, limits, structural):
+    """Split one training control into units judged by a limit and structural failures."""
+    judged, structural = {}, dict(structural)
+    for key, record in graded.items():
+        errors = record["errors"]
+        if errors is None:
+            structural[key] = "zero-norm row: cosine distance is undefined"
+            continue
+        judged[key] = {version: dict(accepted=all(x <= bound for x, bound in zip(errors, limit, strict=True)))
+                       for version, limit in limits[key]["limits"].items()}
+        if judged[key]["v2"]["accepted"] and not record["v2"]["accepted"]:
+            structural[key] = "cosine distance of one or more, which no limit can accept"
+    return judge(name, judged, structural)
+
+
+def training_report(sealed, root, incomplete):
     primary, shadow = (training.decode((sealed / f"{role}.f32le").read_bytes()) for role in training.spec.ROLES)
     manifest = training.document((sealed / "manifest.json").read_bytes())
     job, actions = manifest["contract"], manifest["actions"]
@@ -276,25 +332,39 @@ def training_report(sealed, root):
     result = dict(units=limits, changed={role: changed(data) for role, data in variants.items()},
                   control_units={}, controls={})
     for name in controls(dict(kind="training")):
-        data = read(name)
-        graded = grade_training(primary, data, limits)
+        data, reasons = read(name), incomplete.get(name, {})
+        # The child zero-fills an objective that stopped. Those bytes are not measurements.
+        blank = {key.split(".")[0] for key in data} - {key.split(".")[0] for key, values in data.items() if any(values)}
+        if blank != set(reasons):
+            raise ValueError(f"{name} does not declare exactly its missing objectives")
+        structural = {objective: "missing: " + reason for objective, reason in reasons.items()}
+        graded = {key: record for key, record in grade_training(primary, data, limits).items() if key.split(".")[0] not in blank}
         try:
             training.check_math(data, job, actions)
-            arithmetic = None
         except ValueError as error:
-            # The unchanged scalar recomputation rejects this output in both versions.
-            arithmetic = str(error)
-            graded["arithmetic"] = dict(errors=None, v1=dict(accepted=False), v2=dict(accepted=False))
+            structural["arithmetic"] = "the unchanged scalar recomputation rejects this output: " + str(error)
         result["control_units"][name] = graded
-        result["changed"][name] = changed(data)
-        result["controls"][name] = dict(judge(name, graded), arithmetic=arithmetic)
+        result["changed"][name] = {key: None if key.split(".")[0] in blank else count for key, count in changed(data).items()}
+        result["controls"][name] = judge_training(name, graded, limits, structural)
     return result
 
 
-def compute_report(request, sealed, root):
-    value = training_report(sealed, root) if request["kind"] == "training" else forward_report(request, sealed, root)
-    return dict(schema=SCHEMA, **value,
-                accepted=all(control["verdict"] != "method-rejected" for control in value["controls"].values()))
+def compute_report(request, sealed, root, incomplete):
+    if request["kind"] == "training":
+        value = training_report(sealed, root, incomplete)
+        changed = {role: sum(value["changed"][role].values()) for role in VARIANTS}
+    else:
+        value = forward_report(request, sealed, root)
+        changed = {role: sum(record["changed"][role] for record in value["matrices"].values()) for role in VARIANTS}
+    idle = [role for role, count in changed.items() if not count]
+    if idle:
+        raise ValueError(f"accumulation order had no effect in {', '.join(idle)}; these variants measure nothing")
+    failed = [name for name, control in value["controls"].items() if control["verdict"] == "method-rejected"]
+    reference = " ".join(request[key] for key in ("kind", "build", "mode"))
+    outcome = (f"METHOD FAILED for {reference}: the v2 limits do not reject {', '.join(failed)}. Do not use these limits."
+               if failed else f"The v2 limits for {reference} reject every required control.")
+    return dict(schema=SCHEMA, **value, total_changed=changed, notes=notes(request),
+                accepted=not failed, failed_controls=failed, outcome=outcome)
 
 
 def check_tree(root, request):
@@ -342,9 +412,10 @@ def verify_directory(root, coordinate, references, *, accepted=True):
         raise ValueError("variant run did not reproduce the sealed BF16 primary")
     if (request["kind"] != "training" and child["incomplete"] != {}) or not set(child["incomplete"]) <= set(controls(request)):
         raise ValueError("incomplete reference variant")
-    report = compute_report(request, sealed, root)
+    report = compute_report(request, sealed, root, child["incomplete"])
     expected = dict(schema=SCHEMA, plan=receipt["plan"], plan_sha256=hashlib.sha256(canonical(receipt["plan"])).hexdigest(),
-                    run_id=coordinate["run_id"], run_attempt=coordinate["run_attempt"], accepted=report["accepted"],
+                    run_id=coordinate["run_id"], run_attempt=coordinate["run_attempt"],
+                    **{key: report[key] for key in VERDICT},
                     references={name: item[2] for name, item in references.items()}, device=device,
                     argv=receipt["argv"], supervision=receipt["supervision"],
                     files={name: quant.file_digest(root / name) for name in sorted({*rows, *METADATA} - {"receipt.json"})})
@@ -354,7 +425,7 @@ def verify_directory(root, coordinate, references, *, accepted=True):
     if not quant.equivalent(quant.read_json(root / "report.json"), report):
         raise ValueError("published limits differ from the raw variant rows")
     if accepted and report["accepted"] is not True:
-        raise ValueError("v2 accepted a required must-reject control")
+        raise ValueError("v2 accepted a required must-reject control. " + report["outcome"])
     return dict(request=request, report=report, root=root, coordinate=coordinate, receipt_sha256=quant.file_digest(root / "receipt.json"),
                 files=receipt["files"])
 
