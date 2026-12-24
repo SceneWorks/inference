@@ -694,7 +694,7 @@ impl DFlash2Draft {
             crate::provider::glimmer_draft_proof::attention(i, &h);
             let attn = layer
                 .body
-                .attend(&self.cfg, &h, ctx.layer(i), &cos, &sin, mask)?;
+                .attend(&self.cfg, &h, ctx.layer(i)?, &cos, &sin, mask)?;
             let attn = layer.attention_conv.finish(&attn, &second, groups)?;
             x = add(&x, &attn)?;
             #[cfg(all(test, feature = "model-inference-proof"))]

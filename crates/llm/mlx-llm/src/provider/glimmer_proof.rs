@@ -19,7 +19,7 @@ mod memory;
 
 // The header-only regression below derives this boundary from the 85 GiB
 // policy minus every allocation still required after loading both decoders.
-pub(super) const BF16_DRAFT_SETTLED_MAX: u64 = 63_252_522_176;
+pub(super) const BF16_DRAFT_SETTLED_MAX: u64 = 63_252_194_496;
 
 fn compare(
     model: &CausalLm,
