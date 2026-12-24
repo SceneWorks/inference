@@ -742,6 +742,17 @@ pub(super) fn step_bytes(
     phase_bytes(cfg, total, rows, geometry, 0, width, glimmer, packed)
 }
 
+/// The rows whose adapter work one forward of `active` rows can keep alive. A decode step of the BF16
+/// and MLX Q8 builds only submits its work, so a window of its layers can be alive. An INT4 step waits
+/// for every weight tile it decodes, so it holds one layer.
+fn adapter_rows(mode: g::source::Mode, active: usize, width: u32) -> Option<usize> {
+    if matches!(mode, g::source::Mode::Int4 { .. }) {
+        return Some(active);
+    }
+    let step = (width as usize + 1).checked_mul(MLX_EVAL_BUFFER_WINDOW as usize)?;
+    Some(active.max(step))
+}
+
 /// A request of `total` positions while one forward holds `active` rows and
 /// `packed` bytes of scratch for packed projections.
 #[allow(clippy::too_many_arguments)]
@@ -795,11 +806,7 @@ fn phase_bytes(
     ])?;
     let gate = checked_product([active as u64, geometry.query_heads, geometry.head_dim, 4, 3])?;
     let adapter = match glimmer.and_then(|r| r.adapter_memory) {
-        // A decode step only submits its work, so a window of its layers can be alive.
-        Some(m) => {
-            let step = (width as usize + 1).checked_mul(MLX_EVAL_BUFFER_WINDOW as usize)?;
-            m.workspace_bytes(active.max(step)).ok()?
-        }
+        Some(m) => m.workspace_bytes(adapter_rows(mode, active, width)?).ok()?,
         None => 0,
     };
     checked_sum([
@@ -1207,6 +1214,32 @@ mod tests {
         for depth in 1..most {
             assert!(bytes(5, depth) < bytes(5, depth + 1));
         }
+    }
+
+    /// A short prompt has fewer rows than the layers of a step keep alive.
+    #[test]
+    fn glimmer_prices_the_adapter_work_of_every_live_layer() {
+        let raw = serde_json::from_str(include_str!(
+            "../../../../contracts/core-llm/src/glimmer/config.json"
+        ))
+        .unwrap();
+        let cfg = ModelConfig::from_json(&raw).unwrap();
+        let mut runtime = Runtime::tiny_staged();
+        for (prompt, width, rows) in [(5, 0, 11), (5, 3, 44), (300, 3, 300)] {
+            let mut bytes = |adapter| {
+                runtime.adapter_memory = adapter;
+                request_bytes(&cfg, prompt, 9, proof_geometry(), 0, width, Some(&runtime)).unwrap()
+            };
+            let adapted = bytes(Some(Memory::of_row(1000)));
+            assert_eq!(adapted - bytes(None), 1000 * rows);
+        }
+        for activation in [g::int4::Execution::W4A8, g::int4::Execution::W4A16] {
+            for kv in [g::source::Kv::Int4, g::source::Kv::Bf16] {
+                let int4 = g::source::Mode::Int4 { activation, kv };
+                assert_eq!(adapter_rows(int4, 5, 3), Some(5));
+            }
+        }
+        assert_eq!(adapter_rows(g::source::Mode::MlxQ8, 5, 3), Some(44));
     }
 
     #[test]

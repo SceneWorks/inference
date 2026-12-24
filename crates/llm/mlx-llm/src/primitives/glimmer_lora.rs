@@ -27,6 +27,15 @@ fn overflow() -> CoreError {
 }
 
 impl Memory {
+    #[cfg(test)]
+    pub(crate) fn of_row(per_row: u64) -> Self {
+        Self {
+            resident: 0,
+            source: 0,
+            per_row,
+        }
+    }
+
     pub(crate) fn checked(items: &[Item], payload: u64, tensors: usize) -> CoreResult<Self> {
         let mut seen = HashSet::new();
         let mut rows = [0_u64; NUM_LAYERS];
