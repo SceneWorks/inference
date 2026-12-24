@@ -244,28 +244,49 @@ fn grouped_query_rows(heads: u64, width: u64) -> u64 {
     (GROUPED_SCORE_PLANE / row.max(1)).clamp(1, 128)
 }
 
-/// Query tiles `[start, end)`. `by_row` makes each row its own tile, whose key
-/// slice is then exactly the one an ordinary one-token step reads.
-fn grouped_tiles(
-    rows: i32,
-    heads: u64,
-    width: u64,
-    by_row: bool,
-) -> impl Iterator<Item = (i32, i32)> {
-    let tile = if by_row {
-        1
-    } else {
-        grouped_query_rows(heads, width) as i32
-    };
+/// Query tiles `[start, end)`, in the groups that are evaluated together.
+/// `by_row` makes each row its own tile, whose key slice is then exactly the
+/// one an ordinary one-token step reads.
+fn grouped_tiles(rows: i32, heads: u64, width: u64, by_row: bool) -> Vec<Vec<(i32, i32)>> {
+    let group = grouped_query_rows(heads, width) as usize;
     (0..rows)
-        .step_by(tile as usize)
-        .map(move |start| (start, start.saturating_add(tile).min(rows)))
+        .step_by(group)
+        .map(|start| {
+            let end = start.saturating_add(group as i32).min(rows);
+            if by_row {
+                (start..end).map(|row| (row, row + 1)).collect()
+            } else {
+                vec![(start, end)]
+            }
+        })
+        .collect()
 }
 
 /// Per sequence. Include mask, raw/scaled/masked scores, softmax and a
 /// contiguous layout copy, plus K/V and query/result casts and layouts.
 /// Round the plane budget up to a whole row for very long contexts.
 pub fn grouped_fp32_workspace(rows: u64, width: u64, heads: u64, kv: u64, dim: u64) -> Option<u64> {
+    let (cache, tile) = grouped_fp32_parts(rows, width, heads, kv, dim)?;
+    cache.checked_add(tile)
+}
+
+/// [`grouped_fp32_workspace`] of a step, which submits its attention without a
+/// wait. MLX lets at most ten submissions wait, and a layer makes at least
+/// seven, so the attentions of two layers can be alive. Two pairs of widened
+/// K/V are what the cache part already holds.
+pub fn grouped_fp32_step_workspace(
+    rows: u64,
+    width: u64,
+    heads: u64,
+    kv: u64,
+    dim: u64,
+) -> Option<u64> {
+    let (cache, tile) = grouped_fp32_parts(rows, width, heads, kv, dim)?;
+    cache.checked_add(tile.checked_mul(2)?)
+}
+
+/// The part that K/V take, and the part of the rows evaluated together.
+fn grouped_fp32_parts(rows: u64, width: u64, heads: u64, kv: u64, dim: u64) -> Option<(u64, u64)> {
     let tile = rows.min(128);
     let plane = width.checked_mul(heads)?.checked_mul(4)?;
     let scores = plane.checked_mul(tile)?.min(GROUPED_SCORE_PLANE.max(plane));
@@ -277,10 +298,7 @@ pub fn grouped_fp32_workspace(rows: u64, width: u64, heads: u64, kv: u64, dim: u
         .checked_mul(heads)?
         .checked_mul(dim)?
         .checked_mul(4 * 4)?;
-    scores
-        .checked_mul(6)?
-        .checked_add(cache)?
-        .checked_add(queries)
+    Some((cache, scores.checked_mul(6)?.checked_add(queries)?))
 }
 
 /// Rows per unfused tile under [`SDPA_UNFUSED_TILE_BUDGET_BYTES`], floored at [`SDPA_MAX_FUSED_QLEN`].
@@ -1675,12 +1693,15 @@ impl AttentionOp {
     /// Metal GEMV path. Scaling follows the QK dot. The probability matrix
     /// stays in FP32 through the V product. Never expand KV across groups.
     /// Reuse the fused route's aligned prefix, sliding and explicit mask
-    /// slices. Materialize before the next tile to bound widened scratch.
+    /// slices. K/V are widened once for all rows. A prefill materializes each
+    /// tile before the next one to bound the scratch. A step's rows are only
+    /// submitted: on an M5 Max a wait took a third of a one-row attention.
     ///
     /// The V dot sums over the key slice in blocks of 32, softmax changes kernel
     /// above 4096 keys, and the QK GEMV changes its threadgroup layout at 4096
     /// keys, so a row's rounding can depend on which slice its tile shares.
-    /// `by_row` gives each query the slice of a one-token step.
+    /// `by_row` gives each query the slice of a one-token step. The rows of one
+    /// group of tiles share a submission, so the GPU can run them side by side.
     #[allow(clippy::too_many_arguments)]
     pub fn attend_grouped_fp32(
         queries: &Array,
@@ -1713,10 +1734,12 @@ impl AttentionOp {
             return Err(Error::Msg("invalid grouped FP32 attention operands".into()));
         }
         let groups = h / kv;
-        let mut pieces = Vec::new();
-        for (start, end) in grouped_tiles(rows, batch as u64 * h as u64, width as u64, by_row) {
-            check()?;
-            let out = with_llm_tile(queries, keys, values, mask, start, end, |q, k, v, m| {
+        let (keys, values) = (
+            &keys.as_dtype(Dtype::Float32)?,
+            &values.as_dtype(Dtype::Float32)?,
+        );
+        let attend = |(start, end): (i32, i32)| -> Result<Array> {
+            with_llm_tile(queries, keys, values, mask, start, end, |q, k, v, m| {
                 let r = end - start;
                 let n = k.shape()[2];
                 let grouped = |a: &Array, d| -> Result<Array> {
@@ -1738,14 +1761,28 @@ impl AttentionOp {
                 Ok(y.reshape(&[batch, kv, r, groups, dim])?
                     .transpose_axes(&[0, 1, 3, 2, 4])?
                     .reshape(&[batch, h, r, dim])?)
-            })?;
-            crate::exec_policy::materialize(&out)?;
+            })
+        };
+        let join = |mut rows: Vec<Array>| -> Result<Array> {
+            if rows.len() == 1 {
+                return Ok(rows.pop().unwrap());
+            }
+            Ok(concatenate_axis(&rows.iter().collect::<Vec<_>>(), 2)?)
+        };
+        let tiles = grouped_tiles(rows, batch as u64 * h as u64, width as u64, by_row);
+        let step = (by_row || rows == 1) && tiles.len() == 1;
+        let mut pieces = Vec::new();
+        for group in tiles {
+            check()?;
+            let out = join(group.into_iter().map(attend).collect::<Result<_>>()?)?;
+            if step {
+                crate::exec_policy::async_eval([&out])?;
+            } else {
+                crate::exec_policy::materialize(&out)?;
+            }
             pieces.push(out);
         }
-        if pieces.len() == 1 {
-            return Ok(pieces.pop().unwrap());
-        }
-        Ok(concatenate_axis(&pieces.iter().collect::<Vec<_>>(), 2)?)
+        join(pieces)
     }
 
     /// Kernel-aware LLM attention over `[B, H, Sq, D]` with native GQA and prefill tiling
@@ -2369,7 +2406,10 @@ mod tests {
         for base in [1, 336, 2046, 2047, 4095, 17_161] {
             for rows in [2, 4] {
                 let width = (retained(base) + rows) as u64;
-                let tiles: Vec<_> = grouped_tiles(rows, 32, width, true).collect();
+                let groups = grouped_tiles(rows, 32, width, true);
+                let most = grouped_query_rows(32, width) as usize;
+                assert!(groups.iter().all(|g| (1..=most).contains(&g.len())));
+                let tiles = groups.concat();
                 assert_eq!(tiles, (0..rows).map(|i| (i, i + 1)).collect::<Vec<_>>());
                 for (c0, c1) in tiles {
                     let origin = base - retained(base);
@@ -2384,8 +2424,7 @@ mod tests {
                     );
                 }
                 // Sharing one tile would show earlier rows later keys.
-                let shared: Vec<_> = grouped_tiles(rows, 32, width, false).collect();
-                assert_eq!(shared, [(0, rows)]);
+                assert_eq!(grouped_tiles(rows, 32, width, false), [[(0, rows)]]);
             }
         }
     }

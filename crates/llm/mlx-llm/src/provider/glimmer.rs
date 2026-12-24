@@ -365,6 +365,31 @@ impl Runtime {
         }
     }
 
+    /// A runtime for prompts without media, whose tower is never read.
+    #[cfg(test)]
+    fn tiny_staged() -> Self {
+        let config = serde_json::from_str(include_str!(
+            "../../../../contracts/core-llm/src/glimmer/config.json"
+        ))
+        .unwrap();
+        Self {
+            encoder: Encoder::Staged {
+                config: g::Config::parse(&config).unwrap(),
+                shards: Vec::new(),
+                bytes: 0,
+            },
+            layer_bytes: 0,
+            plan: None,
+            draft: None,
+            adapter_memory: None,
+            #[cfg(feature = "model-inference-proof")]
+            admission: None,
+            staged_loads: Default::default(),
+            source: None,
+            visual_ids: [254, 255],
+        }
+    }
+
     pub(super) fn mode(&self) -> g::source::Mode {
         self.plan
             .as_ref()
@@ -459,7 +484,10 @@ impl Runtime {
 
     /// Serving and sequence scoring use the same ordered embedding slices.
     /// Consume a tile before another encoder pair can displace its buffers.
-    /// `pieces` covers `start..ids.len()` ([`prefill_pieces`]).
+    /// `pieces` covers `start..ids.len()` ([`prefill_pieces`]). Every prefill
+    /// passes here, so this is where a target pass becomes a [`PrefillPiece`].
+    ///
+    /// [`PrefillPiece`]: crate::models::llama::PrefillPiece
     #[allow(clippy::too_many_arguments)]
     pub(super) fn for_each_tile(
         &self,
@@ -528,7 +556,10 @@ impl Runtime {
                 let rows = concatenate_axis(&refs, 0)?;
                 x = model.splice_vision_features(&x, tokens, &rows, &self.visual_ids)?;
             }
-            consume(&x, left)?;
+            {
+                let _piece = crate::models::llama::PrefillPiece::begin();
+                consume(&x, left)?;
+            }
             if right < ids.len() {
                 qwen4::between_pieces()?;
             }
@@ -749,6 +780,65 @@ mod tests {
             prefill_pieces(false, 10, 5010),
             [10..2058, 2058..4106, 4106..5010]
         );
+    }
+
+    /// Every product is a recorder. A piece takes the prefill route from its place in the prompt,
+    /// even with one row, plain or drafted, cold or after a restored prefix. The steps after it
+    /// never do. A group prefills each sequence alone through the same call.
+    #[test]
+    fn glimmer_q8_pieces_take_the_prefill_route_whatever_their_length() {
+        use crate::models::llama::glimmer_row_choice::{lazy_model, record_pieces};
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let model = crate::provider::tests::synthetic_causal_model(8, 1, 2, 1, 4);
+            let model = lazy_model(model).unwrap();
+            let runtime = Runtime::tiny_staged();
+            let run = |drafted: bool, start: usize, end: usize| {
+                let ids = vec![1; end];
+                let mut cache = model.new_cache();
+                if start > 0 {
+                    let prefix = Array::zeros::<half::bf16>(&[1, 1, start as i32, 4]).unwrap();
+                    cache.update(0, &prefix, &prefix).unwrap();
+                }
+                let mut rows = Vec::new();
+                let ((), seen) = record_pieces(|| {
+                    let pieces = prefill_pieces(true, start, end);
+                    let consume = |x: &Array, left: usize| {
+                        rows.push(x.shape()[1]);
+                        let left = left as i32;
+                        if drafted {
+                            model.forward_tapped_embeds(x, &mut cache, left, &[0], None, false)?;
+                        } else {
+                            model.decode_logits_from_embeds(x, &mut cache, left)?;
+                        }
+                        Ok(())
+                    };
+                    runtime
+                        .for_each_tile(&model, &ids, &[], start, pieces, |_, _| Ok(()), consume)
+                        .unwrap();
+                });
+                // Eight projections and one attention in each piece.
+                assert_eq!(seen, vec![(false, true); 9 * rows.len()]);
+                let next = input_ids(&[1]);
+                let (step, seen) = record_pieces(|| {
+                    if drafted {
+                        model.forward_tapped(&next, &mut cache, end as i32, &[0], None, true)?;
+                    } else {
+                        model.decode_logits(&next, &mut cache, end as i32)?;
+                    }
+                    crate::Result::Ok(())
+                });
+                step.unwrap();
+                assert_eq!(seen, [(false, false); 9]);
+                rows
+            };
+            for drafted in [false, true] {
+                assert_eq!(run(drafted, 0, 1), [1]);
+                assert_eq!(run(drafted, 0, 129), [128, 1]);
+                assert_eq!(run(drafted, 128, 129), [1]);
+                assert_eq!(run(drafted, 0, 140), [128, 12]);
+                assert_eq!(run(drafted, 128, 140), [12]);
+            }
+        });
     }
 
     #[test]

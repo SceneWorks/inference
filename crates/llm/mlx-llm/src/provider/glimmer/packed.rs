@@ -148,9 +148,10 @@ pub(in crate::provider) fn workspace(mode: Mode, active: usize, keys: u64) -> Op
     if mode == Mode::MlxQ8 {
         let h = g::HIDDEN_SIZE as u64;
         let n = g::INTERMEDIATE_SIZE as u64;
-        // The MLP expansion has the largest output and group table. Each
-        // projection materializes its narrowed output before the next call.
-        // The existing decoder estimate owns the BF16 activations and KV.
+        // The MLP expansion has the largest output and group table. In a
+        // prefill each projection materializes its narrowed output before the
+        // next call. The existing decoder estimate owns the BF16 activations
+        // and KV.
         let table = checked_product([h / g::q8::MLX_GROUP_SIZE as u64, n, 2, 4])?;
         let rows = active as u64;
         let limit = mlx_layers::glimmer_q8::VECTOR_ROWS as u64;
@@ -158,14 +159,24 @@ pub(in crate::provider) fn workspace(mode: Mode, active: usize, keys: u64) -> Op
         // Allow for flattening non-contiguous BF16 inputs and reassembling
         // the narrowed outputs if a batch spans several vector windows.
         let reshape = checked_product([rows, if rows > limit { h + n } else { h }, 2])?;
-        let attention = mlx_layers::attention::grouped_fp32_workspace(
-            rows,
-            keys,
-            g::NUM_HEADS as u64,
-            g::KV_HEADS as u64,
-            g::HEAD_DIM as u64,
-        )?;
-        return checked_sum([table, activations, reshape, attention]);
+        let prefill = checked_sum([table, activations, reshape])?;
+        // A step only submits its products and attention. MLX lets at most ten
+        // submissions wait, which two layers exceed: keep the BF16 inputs and
+        // outputs of the packed projections of both, twice for the layouts.
+        let q = (g::NUM_HEADS * g::HEAD_DIM) as u64;
+        let kv = (g::KV_HEADS * g::HEAD_DIM) as u64;
+        let outputs = checked_sum([2 * n, 2 * q, 2 * kv])?;
+        let step_rows = rows.min(mlx_layers::glimmer_q8::STEP_ROWS);
+        let step = checked_product([step_rows, checked_sum([6 * h, outputs])?, 2, 2, 2])?;
+        let [heads, kv_heads, dim] = [g::NUM_HEADS, g::KV_HEADS, g::HEAD_DIM].map(|n| n as u64);
+        use mlx_layers::attention::{grouped_fp32_step_workspace, grouped_fp32_workspace};
+        return Some(
+            prefill
+                .checked_add(grouped_fp32_workspace(rows, keys, heads, kv_heads, dim)?)?
+                .max(step.checked_add(grouped_fp32_step_workspace(
+                    step_rows, keys, heads, kv_heads, dim,
+                )?)?),
+        );
     }
     let Mode::Int4 { activation, kv } = mode else {
         return Some(0);
@@ -307,7 +318,10 @@ mod tests {
         let cost = |activation, kv| workspace(Mode::Int4 { activation, kv }, 256, 2048).unwrap();
         let base = cost(W4A16, Kv::Bf16);
         assert_eq!(workspace(Mode::Bf16, 256, 2048), Some(0));
-        assert_eq!(workspace(Mode::MlxQ8, 256, 2048), Some(131_006_464));
+        let q8 = |rows| workspace(Mode::MlxQ8, rows, 2048);
+        assert_eq!(q8(1), Some(43_373_568));
+        assert_eq!(q8(256), Some(131_006_464));
+        assert_eq!(q8(512), Some(161_677_312));
         assert!(workspace(Mode::MlxQ8, usize::MAX, 1).is_none());
         assert!(workspace(Mode::MlxQ8, 1, u64::MAX).is_none());
         assert_eq!(

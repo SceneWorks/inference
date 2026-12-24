@@ -412,6 +412,35 @@ pub(crate) enum MaskNarrowing {
     CausalByRow,
 }
 
+thread_local! {
+    static PREFILL_PIECE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, the target passes of this thread are one piece of a prompt that Glimmer's
+/// runtime cut by position. On MLX Q8 their packed products take MLX's kernel for several rows.
+/// Only the runtime can say so: a piece of one token has the shape of a decode step.
+pub(crate) struct PrefillPiece {
+    before: bool,
+}
+
+impl PrefillPiece {
+    pub(crate) fn begin() -> Self {
+        Self {
+            before: PREFILL_PIECE.replace(true),
+        }
+    }
+
+    fn active() -> bool {
+        PREFILL_PIECE.get()
+    }
+}
+
+impl Drop for PrefillPiece {
+    fn drop(&mut self) {
+        PREFILL_PIECE.set(self.before);
+    }
+}
+
 /// How a pass over `[batch, rows, ..]` treats its rows after `cached` positions.
 ///
 /// Several rows after cached history are a verified draft, and one row of each of several sequences
@@ -4941,7 +4970,16 @@ fn project(
         return Ok(y);
     }
     if strict_glimmer_q8(mode) {
-        return Ok(mlx_layers::glimmer_q8::decoder_projection(p, x, by_row)?);
+        // A verified block or a group's step inside a prompt's piece would leave its one-row bits.
+        return Ok(match (PrefillPiece::active(), by_row) {
+            (true, true) => {
+                return Err(Error::Msg(
+                    "a Glimmer block or group ran inside a prefill piece".into(),
+                ))
+            }
+            (true, false) => mlx_layers::glimmer_q8::prefill_projection(p, x)?,
+            (false, by_row) => mlx_layers::glimmer_q8::decoder_projection(p, x, by_row)?,
+        });
     }
     if upcast {
         p.forward_upcast(x)
@@ -6489,6 +6527,39 @@ mod tests {
                 assert_eq!(out?.shape(), [b, s, 8]);
                 assert_eq!(seen, [expected], "[{b}, {s}] by_row={by_row}");
             }
+            Ok(())
+        })
+    }
+
+    /// Nothing is computed: the prefill product refuses more rows than a piece can have, which a
+    /// step's product would take.
+    #[test]
+    fn glimmer_q8_packed_products_follow_the_prefill_scope() -> Result<()> {
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let bf = |shape: &[i32]| Array::zeros::<half::bf16>(shape);
+            let packed = Projection::Quantized(mlx_layers::QuantizedLinear::from_stored(
+                Array::zeros::<u32>(&[8, 128])?,
+                bf(&[8, 16])?,
+                bf(&[8, 16])?,
+                32,
+                8,
+                None,
+                Dtype::Bfloat16,
+            )?);
+            let q8 = Some(glimmer::source::Mode::MlxQ8);
+            let run = |rows: i32, by_row: bool| {
+                project(q8, false, &packed, &bf(&[1, rows, 512])?, by_row)
+            };
+            assert_eq!(run(2, false)?.shape(), [1, 2, 8]);
+            assert_eq!(run(2, true)?.shape(), [1, 2, 8]);
+            {
+                let _piece = PrefillPiece::begin();
+                let long = run(mlx_layers::glimmer_q8::VECTOR_ROWS + 1, false);
+                assert!(long.unwrap_err().to_string().contains("too long"));
+                let block = run(2, true);
+                assert!(block.unwrap_err().to_string().contains("inside a prefill"));
+            }
+            assert!(!PrefillPiece::active());
             Ok(())
         })
     }

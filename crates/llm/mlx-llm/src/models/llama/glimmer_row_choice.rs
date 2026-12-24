@@ -5,11 +5,16 @@ use super::*;
 use std::cell::RefCell;
 
 thread_local! {
-    static SEEN: RefCell<Option<Vec<bool>>> = const { RefCell::new(None) };
+    /// `(by_row, inside a prefill piece)` of each product and attention.
+    static SEEN: RefCell<Option<Vec<(bool, bool)>>> = const { RefCell::new(None) };
 }
 
 pub(super) fn note(by_row: bool) -> bool {
-    SEEN.with_borrow_mut(|seen| seen.as_mut().map(|s| s.push(by_row)).is_some())
+    SEEN.with_borrow_mut(|seen| {
+        seen.as_mut()
+            .map(|s| s.push((by_row, PrefillPiece::active())))
+            .is_some()
+    })
 }
 
 pub(super) fn zeros(p: &Projection, x: &Array) -> Result<Array> {
@@ -22,6 +27,11 @@ pub(super) fn zeros(p: &Projection, x: &Array) -> Result<Array> {
 }
 
 pub(super) fn record<T>(f: impl FnOnce() -> T) -> (T, Vec<bool>) {
+    let (out, seen) = record_pieces(f);
+    (out, seen.into_iter().map(|(by_row, _)| by_row).collect())
+}
+
+pub(crate) fn record_pieces<T>(f: impl FnOnce() -> T) -> (T, Vec<(bool, bool)>) {
     struct Clear;
     impl Drop for Clear {
         fn drop(&mut self) {
@@ -106,6 +116,12 @@ pub(super) fn lazy_layer() -> Result<LlamaLayer> {
         op(8, 16)?,
     ];
     layer(projections, [2, 1, 4, 8], None)
+}
+
+/// `model` with [`lazy_layer`] as its only layer.
+pub(crate) fn lazy_model(mut model: CausalLm) -> Result<CausalLm> {
+    model.stack = Stack::Resident(vec![lazy_layer()?]);
+    Ok(model)
 }
 
 /// Every product is a recorder and nothing is evaluated: this follows the

@@ -580,7 +580,7 @@ fn verify_q8_rows() -> crate::Result<()> {
     use crate::models::llama::{glimmer_row_choice, head_logits, MaskNarrowing};
     use mlx_layers::{
         attention::{AttentionOp, AttnMask},
-        glimmer_q8::{decoder_projection, one_row},
+        glimmer_q8::{decoder_projection, one_row, prefill_projection},
         AdaptableLinear, Projection, QuantizedLinear,
     };
     use mlx_rs::ops::{concatenate_axis, indexing::TryIndexOp};
@@ -604,7 +604,7 @@ fn verify_q8_rows() -> crate::Result<()> {
         assert!(steps.iter().all(|x| f32::from_bits(*x).is_finite()));
         assert_eq!(differ(&block), 0, "{name}: a verified row left its step");
         println!(
-            "Glimmer Q8 {name}: verified rows exact; batched differs in {} of {}",
+            "Glimmer Q8 {name}: exact; the other route differs in {} of {}",
             differ(&batched),
             steps.len()
         );
@@ -691,6 +691,46 @@ fn verify_q8_rows() -> crate::Result<()> {
     let head = Projection::Quantized(QuantizedLinear::from_stored(
         words, scales, biases, 32, 8, None, BF16,
     )?);
+    // The one-row kernel keeps FP32 sums for BF16 operands: widened operands,
+    // rounded afterwards, give the same bits at every packed shape of a layer.
+    for n in [(g::KV_HEADS * g::HEAD_DIM) as i32, heads, inter] {
+        let stored = affine(n)?;
+        let x = noise(&[2, 1, hidden], BF16)?;
+        let wide = |a: &Array| a.as_dtype(Dtype::Float32);
+        let widened = mlx_rs::ops::quantized_matmul(
+            wide(&x)?,
+            stored[0].expand_dims(0)?,
+            wide(&stored[1])?.expand_dims(0)?,
+            Some(&wide(&stored[2])?.expand_dims(0)?),
+            true,
+            32,
+            8,
+        )?
+        .as_dtype(BF16)?;
+        let [w, s, b] = stored;
+        let p = Projection::Quantized(QuantizedLinear::from_stored(w, s, b, 32, 8, None, BF16)?);
+        check(
+            &format!("packed {n}, stored against widened"),
+            &decoder_projection(&p, &x, false)?,
+            &[widened],
+            &prefill_projection(&p, &x)?,
+            0,
+        )?;
+    }
+    // The first piece of a prompt, and short last ones. A piece repeats its bits
+    // wherever its rows lie in a buffer.
+    for rows in [1, 57, 128] {
+        let x = noise(&[1, rows + 3, hidden], BF16)?;
+        let inside = x.try_index((.., 3.., ..))?;
+        let alone = Array::from_slice(&to_f32_host(&inside)?, &[1, rows, hidden]).as_dtype(BF16)?;
+        check(
+            &format!("packed prefill piece of {rows}"),
+            &prefill_projection(&head, &inside)?,
+            &[prefill_projection(&head, &alone)?],
+            &decoder_projection(&head, &alone, false)?,
+            1,
+        )?;
+    }
     let x = noise(&[1, 2, hidden], BF16)?;
     check(
         "head",
@@ -821,7 +861,7 @@ pub(in crate::provider) fn verify_q8_rounding() -> crate::Result<()> {
     )?;
     let mut x = [0.; 512];
     x[..2].copy_from_slice(&[1., -1.]);
-    for rows in [1, 2, 128, mlx_layers::glimmer_q8::VECTOR_ROWS as usize + 1] {
+    for rows in [1, 2, 128, 2049] {
         let input = bf(&x.repeat(rows), &[1, rows as i32, 512])?;
         let y = mlx_layers::glimmer_q8::decoder_affine(&matrix, &input)?;
         assert_eq!(to_f32_host(&y)?, vec![-1. / 4096.; rows * 256]);

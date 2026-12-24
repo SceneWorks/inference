@@ -193,6 +193,7 @@ pub(super) fn check_profiles(
                     (long_target + extra(active, long)).max(batch + extra(media_rows, media_rows));
                 // The block lane runs alone, after the batch. A block is proposed and verified
                 // only after that lane's prefill, which holds none of the block's FP32 scratch.
+                assert!(plan.config().block_size as u64 <= mlx_layers::glimmer_q8::STEP_ROWS);
                 let block = long_target + extra(plan.config().block_size, long) + draft_block;
                 let peak = prefill.max(block);
                 println!("Glimmer mlx_q8 prefill {prefill} block {block}");
