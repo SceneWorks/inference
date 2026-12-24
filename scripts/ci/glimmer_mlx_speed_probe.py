@@ -1,0 +1,126 @@
+"""Nonqualifying timing of the MLX Q8 Glimmer target and draft, sealed by glimmer_kernel_probe.
+
+It has no limits, always records accepted=false, and cannot be read as a proof.
+"""
+import statistics
+
+POLICY = 'glimmer-draft-native-mlx-q8-speed-cv-v1'
+GUARD = 'glimmer-quant-native-mlx-nax-cv-validation-q8-resident-v3'
+# The guard's own labels also match a second Mac. Times are only comparable on the Mac of the earlier runs.
+LABELS = ('nax',)
+SAMPLES, STEPS = 15, 12
+# A block holds the anchor and its drafts.
+ROWS = (1, 2, 3, 4, 5, 7)
+PROPOSALS = (1, 2, 3, 4, 6)
+CASES = ('image', 'long')
+DEPTHS = (0, 1, 2, 3, 4, 6)
+# Plain decoding and the draft each fill their own stored prefix once.
+REQUESTS = tuple((case, kind, depth) for case in CASES for depth in DEPTHS
+                 for kind in (('fill', 'first', 'whole') if depth <= 1 else ('first', 'whole')))
+SOURCES = ('scripts/ci/glimmer_kernel_probe.py', 'scripts/ci/glimmer_mlx_speed_probe.py',
+           'crates/layers/mlx-layers/src/block_gemv.rs', 'crates/layers/mlx-layers/src/glimmer_q8.rs',
+           'crates/layers/mlx-layers/src/attention.rs',
+           'crates/llm/mlx-llm/src/provider/glimmer_proof/record.rs',
+           'crates/llm/mlx-llm/src/provider/glimmer_draft_proof/serving.rs',
+           'crates/llm/mlx-llm/src/provider/glimmer_draft_proof/serving/speed.rs')
+# The runtime fields that glimmer_proof/record.rs writes. speed_probe_record.json holds one such record.
+STRINGS = {'build', 'mode', 'repo', 'revision', 'config_sha256', 'device', 'local_kv', 'global_kv', 'activation', 'layer_residency',
+           'offload_policy', 'draft_precision', 'draft_sha256', 'draft_revision'}
+INTEGERS = {'load_required_bytes', 'working_room_bytes', 'peak_allocated_bytes'}
+# This route loads no adapter and measures no settled BF16 footprint.
+NULLS = {'settled_load_footprint_bytes', 'bf16_transfer', 'adapter_transfer_refusal', 'adapter_digest', 'adapter_origin',
+         'adapter_base_revision'}
+NOTES = ('Decoding time is the whole request less the one that stops after its first token, with the same stored prefix.',
+         'rows_equal compares each row of a block with the lone step at the same position.')
+
+
+def route(kind, request):
+    if (kind != 'draft' or request['backend'] != 'mlx'
+            or (request['build'], request['mode'], request['draft_tier']) != ('mlx_q8', 'native-bf16kv', 'bf16')
+            or (request['layer_residency'], request['offload_policy']) != ('resident', 'resident')
+            or any(request[k] is not None for k in ('adapter_origin', 'adapter_digest', 'adapter_reference', 'adapted_bf16_reference'))):
+        raise ValueError('the Glimmer kernel probe requires its exact resident draft build without an adapter')
+    return dict(samples=SAMPLES, steps=STEPS, rows=list(ROWS), cases=list(CASES), depths=list(DEPTHS))
+
+
+def verify_runtime(runtime):
+    from scripts.ci.glimmer_kernel_probe import exact
+    exact(runtime, STRINGS | INTEGERS | NULLS | {'supports_lora_adapter'}, 'MLX runtime')
+    if (any(type(runtime[key]) is not str for key in STRINGS) or any(type(runtime[key]) is not int for key in INTEGERS)
+            or any(runtime[key] is not None for key in NULLS) or runtime['supports_lora_adapter'] is not False):
+        raise ValueError('wrong speed probe runtime value')
+
+
+def times(values, n):
+    from scripts.ci.glimmer_kernel_probe import count
+    if not isinstance(values, list) or len(values) != n:
+        raise ValueError('wrong speed probe samples')
+    return statistics.median(count(v, 1) for v in values)/1e6
+
+
+def read_steps(steps):
+    from scripts.ci.glimmer_kernel_probe import count, exact
+    if [(s['pass'], s['rows']) for s in steps] != [(n, rows) for n, order in enumerate((ROWS, ROWS[::-1])) for rows in order]:
+        raise ValueError('wrong speed probe steps')
+    result = []
+    for part in steps:
+        exact(part, ('pass', 'rows', 'ns', 'compared', 'equal'), 'step')
+        compared = (STEPS+1)*part['rows']
+        if part['compared'] != compared:
+            raise ValueError('wrong speed probe comparison')
+        result.append(dict(run=part['pass'], rows=part['rows'], ms=round(times(part['ns'], STEPS), 3),
+                           rows_equal=f"{count(part['equal'], 0, compared)}/{compared}"))
+    return result
+
+
+def read_served(served):
+    """Each case and depth with its decoding time and its speed against plain decoding."""
+    from scripts.ci.glimmer_kernel_probe import count, exact
+    fields = ('case', 'kind', 'requested_depth', 'effective_depth', 'prompt_tokens', 'prefix_hit_tokens', 'generated_tokens',
+              'elapsed_ns', 'target_forwards', 'verify_steps', 'proposed_tokens', 'accepted_tokens', 'same_tokens')
+    for part in served:
+        exact(part, fields, 'request')
+        if type(part['same_tokens']) is not bool or part['effective_depth'] is not None and type(part['effective_depth']) is not int:
+            raise ValueError('wrong speed probe request')
+        for key in fields[4:-1]:
+            count(part[key])
+        if part['generated_tokens'] < 1 or part['kind'] != 'whole' and part['generated_tokens'] != 1:
+            raise ValueError('wrong speed probe request')
+    if tuple((s['case'], s['kind'], s['requested_depth']) for s in served) != REQUESTS:
+        raise ValueError('wrong speed probe requests')
+    rows = {(s['case'], s['kind'], s['requested_depth']): s for s in served}
+    result = []
+    for case in CASES:
+        plain = None
+        for depth in DEPTHS:
+            first, whole = rows[case, 'first', depth], rows[case, 'whole', depth]
+            later = whole['generated_tokens']-1
+            # A prefix that only one of the two reused would count its prefill as decoding.
+            comparable = first['prefix_hit_tokens'] == whole['prefix_hit_tokens'] and later > 0
+            ms = (whole['elapsed_ns']-first['elapsed_ns'])/1e6/later if comparable else None
+            plain = ms if depth == 0 else plain
+            result.append(dict(case=case, depth=depth, effective_depth=whole['effective_depth'], tokens=whole['generated_tokens'],
+                               decode_ms_per_token=None if ms is None else round(ms, 3),
+                               speed_against_plain=round(plain/ms, 3) if ms and plain and ms > 0 else None,
+                               verify_steps=whole['verify_steps'], proposed=whole['proposed_tokens'], accepted=whole['accepted_tokens'],
+                               first_token_ms=round(first['elapsed_ns']/1e6, 1), prefix_hit_tokens=whole['prefix_hit_tokens'],
+                               same_tokens=whole['same_tokens']))
+    return result
+
+
+def summarize(request, generation):
+    """Check every measured value and reduce it. This never decides anything."""
+    from scripts.ci.glimmer_kernel_probe import count, exact
+    route('draft', request)
+    exact(generation, ('accepted', 'steps', 'draft', 'served'), 'generation')
+    if generation['accepted'] is not False:
+        raise ValueError('wrong speed probe result')
+    drafted = [*(('committed_context', n) for n in ROWS), *(('proposal', n) for n in PROPOSALS)]
+    for part in generation['draft']:
+        exact(part, ('name', 'rows', 'ns'), 'measurement')
+    first, *rest = generation['draft']
+    if first['name'] != 'prompt_context' or [(d['name'], d['rows']) for d in rest] != drafted:
+        raise ValueError('wrong speed probe measurements')
+    draft = [dict(name=first['name'], rows=count(first['rows'], 1), ms=round(times(first['ns'], 1), 3)),
+             *(dict(name=d['name'], rows=d['rows'], ms=round(times(d['ns'], SAMPLES), 3)) for d in rest)]
+    return dict(accepted=False, steps=read_steps(generation['steps']), draft=draft, served=read_served(generation['served']), notes=NOTES)

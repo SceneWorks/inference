@@ -6,8 +6,10 @@ no limits, always records accepted=false, and cannot be read as a proof.
 """
 import json
 import math
+import shutil
 import statistics
 
+from scripts.ci import glimmer_mlx_speed_probe as mlx_speed
 from scripts.ci import glimmer_nvfp4_draft_parity as parity
 from scripts.ci import glimmer_quant_reference_artifact as raw
 from scripts.ci import model_inference_proofs as native
@@ -70,6 +72,8 @@ SOURCES = ('scripts/ci/glimmer_kernel_probe.py', 'scripts/ci/glimmer_nvfp4_draft
 
 
 def route(kind, request):
+    if request['policy'] == mlx_speed.POLICY:
+        return mlx_speed.route(kind, request)
     if request['policy'] not in POLICIES:
         return None
     _, build, mode, tier, matrices = POLICIES[request['policy']]
@@ -81,8 +85,20 @@ def route(kind, request):
     return dict(matrices=matrices, cases=CASES, samples=SAMPLES, inputs=INPUTS)
 
 
+def guard_policy(policy):
+    return mlx_speed.GUARD if policy == mlx_speed.POLICY else f'glimmer-quant-native-gpu{POLICIES[policy][0]}-v1'
+
+
+def extra_labels(policy):
+    return mlx_speed.LABELS if policy == mlx_speed.POLICY else ()
+
+
+def sources(policy):
+    return mlx_speed.SOURCES if policy == mlx_speed.POLICY else SOURCES
+
+
 def active(document):
-    return FIELD in document or document.get('request', {}).get('policy') in POLICIES
+    return FIELD in document or document.get('request', {}).get('policy') in (*POLICIES, mlx_speed.POLICY)
 
 
 def refuse(document):
@@ -210,6 +226,8 @@ def read_case(result, case):
 
 def summarize(request, generation):
     """Check every measured value and reduce it. This never decides anything."""
+    if request['policy'] == mlx_speed.POLICY:
+        return mlx_speed.summarize(request, generation)
     plan = route('draft', request)
     exact(generation, ('accepted', 'one_matrix', 'requests'), 'generation')
     one = generation['one_matrix']
@@ -240,10 +258,26 @@ def verify_child(document, child, bindings, plan_sha):
     if any(child[k] != value for k, value in expected.items()):
         raise ValueError('kernel probe child source, reference or scope changed')
     runtime = child['runtime']
-    parity.exact_keys(runtime, parity.RUNTIME_STRINGS | parity.RUNTIME_INTEGERS-{'parity_extra_bytes'} | parity.RUNTIME_NULLS, 'kernel probe runtime')
+    if request['policy'] == mlx_speed.POLICY:
+        mlx_speed.verify_runtime(runtime)
+    else:
+        parity.exact_keys(runtime, parity.RUNTIME_STRINGS | parity.RUNTIME_INTEGERS-{'parity_extra_bytes'} | parity.RUNTIME_NULLS, 'kernel probe runtime')
     g.quant_native.verify_identity(document, runtime)
     g.verify_pair(document, runtime)
     return summarize(request, child['generation'])
+
+
+def retain(out, folder, error):
+    """Keep the measurements of a refused run beside its logs. Never masks the refusal."""
+    path = out/'rows/native.json'
+    try:
+        if not path.exists():
+            return
+        if native.linked(path) or not path.is_file() or path.stat().st_size > REPORT_BYTES:
+            raise ValueError('unsafe or oversized measurements')
+        shutil.copyfile(path, folder/'native.json')
+    except (OSError, ValueError) as problem:
+        error.add_note(f'Kernel probe measurements not retained: {type(problem).__name__}: {problem}')
 
 
 def seal(out, document, run, attempt, *, bindings, plan_sha, **execution):
