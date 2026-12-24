@@ -2,6 +2,10 @@
 
 The method is crates/llm/testdata/glimmer/pass_rules_v3.md. This module holds numbers and decisions only. It
 reads no file and needs no numpy, because the native proof jobs have none. Section numbers refer to that document.
+
+Another host must recompute every sealed number to the last bit. So this module uses only + - * /, comparisons,
+math.sqrt and math.fsum, which IEEE 754 or their definition rounds correctly everywhere. `x ** 2` calls the C pow of the
+host, whose last bit differs between hosts: write x * x.
 """
 from __future__ import annotations
 
@@ -16,18 +20,24 @@ SCHEMA = "glimmer-pass-rules-v3"
 METRICS = ("max", "rmse", "dir")
 KINDS = ("training", "draft", "adapter")
 INPUTS = ("first", "second")
+REHEARSAL = "rehearsal"
 # Section 3.3 and the second campaign of section 10.2. Last seeds are included.
 SEEDS = {
     "first": dict(a=(1001, 1032), b=(2001, 2199), d1=(3001, 3016), d2=(3101, 3132), f=(4001, 4032)),
     "second": dict(a=(5001, 5032), b=(5101, 5299), d1=(5301, 5316), d2=(5401, 5432), f=(5501, 5532)),
+    # Not in the document. A rehearsal uses these numbers so that it never sees an output of a campaign.
+    REHEARSAL: dict(a=(9101, 9102), b=(9103, 9104), d1=(9105, 9105), d2=(9001, 9004), f=(9106, 9106)),
 }
+# The v2 limits of the second training input come from V1..V8 on that input. They belong to no set of this document.
+LIMIT_SEEDS = tuple(range(1, 9))
 ADAPTER_B = {"first": (2001, 2099), "second": (5101, 5199)}
 CEILINGS = {"training": dict(rows=10., factors=10., scalars=30., level=1.5),
             "draft": dict(worst=8., level=1.5), "adapter": dict(worst=8.)}
 # Scores that take the maximum over their units, and the units of a level.
-TRAINING_FLOOR = 32 * 2**-23
-FORWARD_FLOOR = 2**-9
-CONFIRM_FACTOR = 1.5
+TRAINING_FLOOR = 32 / 2**23
+FORWARD_FLOOR = 1 / 2**9
+# Section 4.3 prints the constant 2^-16 * sqrt(19968/2) * 10 in six digits. The exact value decides.
+FP32_LIMIT_PRINTED = 0.015245
 MAX_REFUSED, MIN_OLD_ACCEPTED, VALIDATION_SIZE = 3, 46, 48
 PUBLISHED_PER_SET = 8
 STRUCTURAL_QUERY_TILE = 32
@@ -57,7 +67,8 @@ class CampaignInvalid(ValueError):
 
 
 def seeds(kind, name, which="first"):
-    first, last = ADAPTER_B[which] if kind == "adapter" and name == "b" else SEEDS[which][name]
+    short = kind == "adapter" and name == "b" and which in ADAPTER_B
+    first, last = ADAPTER_B[which] if short else SEEDS[which][name]
     return tuple(range(first, last + 1))
 
 
@@ -82,12 +93,42 @@ def roles(kind, mode="", which="first"):
     return tuple(result)
 
 
+def limit_roles(kind, which):
+    """V1..V8 of the second training input. Only the old rule reads them."""
+    return tuple(f"v-{seed}" for seed in LIMIT_SEEDS) if kind == "training" and which == "second" else ()
+
+
+def rehearsal_roles(kind, mode="", which="first"):
+    """What the child runs in a rehearsal: one output of every kind of role, every tile count and every control."""
+    d2 = [f"d2-{seed}" for seed in seeds(kind, "d2", REHEARSAL)]
+    names = [f"control-{name}{half}" for name in controls(kind, mode)
+             for half in (("", "-fp32") if kind == "training" and name not in BF16_ONLY else ("",))]
+    return ("s", "v0", *limit_roles(kind, which)[:1], f"a-{seeds(kind, 'a', REHEARSAL)[0]}", *d2, d2[0] + "-fp32", *names)
+
+
+def series(request):
+    """The seed table of one campaign request."""
+    return REHEARSAL if request.get("rehearsal") else request["input"]
+
+
+def report_roles(request):
+    """Every output the report of one campaign reads, V1..V8 last. A rehearsal reads synthetic copies."""
+    return roles(request["kind"], request["mode"], series(request)) + limit_roles(request["kind"], request["input"])
+
+
+def child_roles(kind, mode, which, rehearsal=False):
+    """Every output the child of one campaign runs."""
+    return rehearsal_roles(kind, mode, which) if rehearsal else roles(kind, mode, which) + limit_roles(kind, which)
+
+
 def role_set(role):
     return role.split("-", 1)[0]
 
 
 def published(kind, mode="", which="first"):
     """Outputs whose raw rows are published (section 7). Only hashes and errors exist for the others."""
+    if which == REHEARSAL:
+        return "s", "v0", f"a-{seeds(kind, 'a', which)[0]}"
     first = {f"{name}-{seed}" for name in sets(kind) for seed in seeds(kind, name, which)[:PUBLISHED_PER_SET]}
     return tuple(role for role in roles(kind, mode, which)
                  if role_set(role) in ("s", "v0", "control") or role.removesuffix("-fp32") in first)
@@ -123,7 +164,7 @@ def distances(x, s):
     scale = math.fsum(a * b for a, b in zip(x, s, strict=True)) / power if power else 0.
     count = len(s)
     return [max(map(abs, errors)), math.sqrt(math.fsum(e * e for e in errors) / count),
-            math.sqrt(math.fsum((a - scale * b) ** 2 for a, b in zip(x, s, strict=True)) / count)]
+            math.sqrt(math.fsum(rest * rest for rest in (a - scale * b for a, b in zip(x, s, strict=True))) / count)]
 
 
 def floors(score, peak, rms, field=None):
@@ -157,7 +198,7 @@ def derive_scales(units, errors):
         rows = [entry[name] for entry in errors.values()]
         exact = unit["v0_same"] and all(row[1] for row in rows)
         floor = floors(unit["score"], unit["peak"], unit["rms"], unit["field"])
-        squares = [[row[0][m] ** 2 for row in rows] for m in range(len(floor))]
+        squares = [[row[0][m] * row[0][m] for row in rows] for m in range(len(floor))]
         raw = [math.sqrt(math.fsum(values) / len(values)) for values in squares]
         result[name] = dict(score=unit["score"], level=unit["level"], exact=exact, floor=floor,
                             scale=[max(a, b) for a, b in zip(floor, raw, strict=True)],
@@ -244,7 +285,7 @@ def grade(kind, frozen, errors, refusals=()):
 
 def grade_fp32(frozen, errors, refusals=()):
     """The FP32 half of the training rule (section 4.3). No T is involved."""
-    reasons, over, worst = list(refusals), [], 0.
+    reasons, over, between, worst = list(refusals), [], [], 0.
     if errors is not None:
         reasons += [f"all-zero unit: {name}" for name in zero_units(errors, frozen["units"])]
         if set(errors) != set(frozen["scales"]):
@@ -262,9 +303,12 @@ def grade_fp32(frozen, errors, refusals=()):
                 worst = max(worst, ratio(distance, limit))
                 if distance > limit:
                     over.append(dict(unit=name, metric=metric, distance=distance, limit=limit, exact=False))
+                elif distance > max(floor, FP32_LIMIT_PRINTED * scale):
+                    between.append(dict(unit=name, metric=metric, distance=distance, limit=limit))
     elif not reasons:
         raise ValueError("a missing output needs a reason")
-    return dict(refused=bool(reasons or over), reasons=reasons, over_limit=over, worst_fraction=finite(worst))
+    return dict(refused=bool(reasons or over), reasons=reasons, over_limit=over, between_constants=between,
+                worst_fraction=finite(worst))
 
 
 # --- Section 9: order of computation and validity -----------------------------------------------------------------
@@ -367,7 +411,7 @@ def validate(kind, *, which="first", failures=(), limits=None, v0_refused, d, co
     """
     expected = controls(kind, mode)
     wanted = {f"{name}-{seed}" for name in ("d1", "d2") for seed in seeds(kind, name, which)}
-    if set(d) != wanted or set(old_d) != wanted or len(wanted) != VALIDATION_SIZE:
+    if set(d) != wanted or set(old_d) != wanted or which != REHEARSAL and len(wanted) != VALIDATION_SIZE:
         raise CampaignInvalid("validation needs exactly the 48 variants of D1 and D2")
     if set(controls_refused) != set(expected) or set(old_controls) != set(expected):
         raise CampaignInvalid("validation needs exactly the declared controls")
@@ -409,50 +453,6 @@ def first_line(label, verdict):
         return f"The v3 pass rule for {label} is valid."
     return (f"RULE FAILED for {label}: {', '.join(verdict['failed_conditions'])}. The old rule stays in force. "
             "Do not use these limits.")
-
-
-# --- Section 10.2: one confirmation on the second input -----------------------------------------------------------
-
-
-def may_confirm(first):
-    """Reasons why a refusal cannot go to the second input. An empty list allows one confirmation.
-
-    first: dict(comparison=grade(...), others={check: refused}) where others are the checks without a T.
-    """
-    comparison = first["comparison"]
-    if not comparison["refused"] and not any(first["others"].values()):
-        return ["the first result was not refused"]
-    blocked = [f"{name} has no T, so sampling cannot explain it" for name, refused in first["others"].items() if refused]
-    blocked += [f"refused outright: {reason}" for reason in comparison["reasons"]]
-    blocked += [f"exact unit changed: {name}" for name in comparison["exact_units_changed"]]
-    for name in comparison["exceeded"]:
-        value, limit = comparison["scores"][name]["value"], comparison["limits"][name]
-        if value == "infinite" or value > CONFIRM_FACTOR * limit:
-            blocked.append(f"{name} is above {CONFIRM_FACTOR} times its limit")
-    return blocked
-
-
-def confirm(first, second=None, *, first_binary, second_binary=None, campaign_valid=None, sealed_before_run=None,
-            attempts=1, permission=True):
-    """The published status of a refused build after section 10.2. A refusal stands unless every condition holds."""
-    blocked = may_confirm(first)
-    if not blocked and not permission:
-        blocked = ["the owner's permission for the second training input is not recorded"]
-    if blocked:
-        return dict(status="refused", reasons=blocked)
-    if second is None:
-        return dict(status="refused, may be confirmed once", reasons=[])
-    if attempts != 1:
-        blocked.append("a build and backend has one confirmation")
-    if first_binary != second_binary or not first_binary:
-        blocked.append("the binary changed")
-    if campaign_valid is not True:
-        blocked.append("the second campaign failed its own validation")
-    if sealed_before_run is not True:
-        blocked.append("the second limits were not sealed before the native run")
-    if second["comparison"]["refused"] or any(second["others"].values()):
-        blocked.append("the second result is refused, which is final")
-    return dict(status="refused" if blocked else "refused, then confirmed", reasons=blocked)
 
 
 def token_digest(ids):

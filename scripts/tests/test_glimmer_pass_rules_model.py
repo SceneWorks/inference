@@ -30,6 +30,14 @@ class Child(unittest.TestCase):
         return self.torch.randint(-8, 8, shape, generator=self.torch.Generator().manual_seed(seed)).float()
 
 
+class Orders(Child):
+    def test_the_eight_limit_runs_are_the_orders_of_v2(self):
+        order, sealed = self.model.make_order("v-3", True), self.model.variants.Order(3, True)
+        self.assertIs(type(order), type(sealed))
+        self.assertEqual(vars(order).get("seed"), vars(sealed).get("seed"))
+        self.assertFalse(self.model.parse("v-3")[2])
+
+
 class Structural(Child):
     def test_tiles_are_added_one_after_another_in_fp32(self):
         torch = self.torch
@@ -172,6 +180,50 @@ class ToyDraft(Child):
                 self.assertTrue(self.torch.equal(got[name], matrix), name)
             self.assertTrue(self.torch.equal(own, expected["selector_scores"]))
             self.assertEqual(net.used, set(self.weights))
+
+    def campaign(self, heads, roles, **patches):
+        """The whole draft campaign of the child on the toy draft. Returns (child record, device record)."""
+        m, torch = self.model, self.torch
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root, shapes = Path(temporary.name), {}
+        for case in self.cases:
+            got, _ = self.output("v0", case, None)
+            got.pop("actual_selector_scores")
+            shapes[case["name"]] = {name: list(value.shape) for name, value in got.items()}
+            for head in heads:
+                (root / head).mkdir(exist_ok=True)
+                for name, value in got.items():
+                    data = value.cpu().numpy().astype("<i4").tobytes() if name == "candidate_ids" else m.floats(value)
+                    (root / head / m.draft_artifact.matrix_file(case, name)).write_bytes(data)
+        (root / "out").mkdir()
+        plan = dict(request=dict(input="first", build="toy"), model={}, bf16_model={}, source=dict(revision=""), draft=dict(tier="bf16"))
+        paths = dict(snapshot=".", draft=".", sealed={head: str(root / head) for head in heads})
+        with patch.object(fmt, "matrix_shapes", side_effect=lambda case: shapes[case["name"]]), \
+                patch.dict(m.controller.BODIES, toy={head: ("candle-cuda", "bf16", "mode") for head in heads}), \
+                patch.object(m.draft, "target_checkpoint", return_value=(dict(text_config={}, vision_config={}), self.target, {}, None)), \
+                patch.object(m.draft, "draft_checkpoint", return_value=self.weights), \
+                patch.object(torch.cuda, "memory_allocated", return_value=1), patch.object(rules, "roles", return_value=roles):
+            return m.draft_campaign(plan, paths, root / "out")
+
+    def test_two_heads_share_one_embedding(self):
+        roles = ("s", "v0", "a-1001", "d2-3101", "control-window")
+        for heads in (("one",), ("one", "two")):
+            child, device = self.campaign(heads, roles)
+            self.assertTrue(child["reproduced"])
+            self.assertEqual(list(device["seconds"]), list(roles))
+
+    def test_an_unused_target_tensor_stops_the_campaign_after_two_outputs(self):
+        for name, value in (("model.language_model.embed_tokens.extra", 1), ("lm_head.extra", 2)):
+            self.target[name] = self.target["lm_head.weight"]
+            with patch.object(self.model, "write_draft", wraps=self.model.write_draft) as written, self.assertRaisesRegex(ValueError, "every paired target tensor"):
+                self.campaign(("one", "two"), ("s", "v0", "a-1001"))
+            self.assertEqual({call.args[0].name for call in written.call_args_list} - {"check"}, {"s", "v0"})
+            del self.target[name]
+        # A head that skips its own tensor is found although the other head read it.
+        nets = {"bf16": {head: type("Net", (), dict(used=used)) for head, used in (("one", {"embed", "lm_head.weight"}), ("two", {"embed"}))}}
+        with self.assertRaises(ValueError):
+            self.model.check_used(nets, {"embed": 0, "lm_head.weight": 0})
 
     def test_every_variant_and_control_changes_the_output_it_names(self):
         case = self.cases[1]

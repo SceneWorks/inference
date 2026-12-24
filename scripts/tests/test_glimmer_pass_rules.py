@@ -61,9 +61,9 @@ class Statistic(unittest.TestCase):
         s, x = ([rng.gauss(0, 1) for _ in range(5000)] for _ in range(2))
         raw = [rules.pack(values) for values in (s, x)]
         a = rules.distances(units.plain(raw[1]), units.plain(raw[0]))
-        if units.np is None:
+        if units.numpy() is None:
             self.skipTest("numpy is absent")
-        rows = [units.np.frombuffer(data, "<f4").astype("f8") for data in raw]
+        rows = [units.numpy().frombuffer(data, "<f4").astype("f8") for data in raw]
         for left, right in zip(a, units.distances(rows[1], rows[0]), strict=True):
             self.assertAlmostEqual(left, right, delta=1e-12 * left)
 
@@ -357,39 +357,6 @@ class Validation(unittest.TestCase):
         self.assertTrue(rules.first_line("draft bf16", rules.validate(kind, **value)).startswith("RULE FAILED for draft bf16: false_refusals."))
 
 
-class Confirmation(unittest.TestCase):
-    def result(self, value=6., others=None, **changes):
-        comparison = rules.grade("draft", frozen(), dict(a=measured(1.), b=measured(value)), **changes)
-        return dict(comparison=comparison, others=others or dict(candidates=False))
-
-    def confirm(self, first=None, second=None, **changes):
-        value = dict(first_binary="x", second_binary="x", campaign_valid=True, sealed_before_run=True)
-        return rules.confirm(first or self.result(), second or self.result(1.), **{**value, **changes})["status"]
-
-    def test_one_clean_confirmation(self):
-        self.assertEqual(self.confirm(), "refused, then confirmed")
-        self.assertEqual(rules.confirm(self.result(), first_binary="x")["status"], "refused, may be confirmed once")
-
-    def test_the_factor_is_inclusive(self):
-        self.assertEqual(rules.may_confirm(self.result(7.5)), [])
-        self.assertTrue(rules.may_confirm(self.result(math.nextafter(7.5, 8.))))
-
-    def test_only_scores_with_a_limit_can_be_confirmed(self):
-        self.assertTrue(rules.may_confirm(self.result(others=dict(verify_witnesses=True))))
-        self.assertTrue(rules.may_confirm(self.result(refusals=["missing file"])))
-        self.assertTrue(rules.may_confirm(self.result(1.)))
-        value = frozen(table=dict(a=info(), b=info()))
-        value["scales"]["a"]["exact"] = True
-        changed = rules.grade("draft", value, dict(a=measured(0., False), b=measured(1.)))
-        self.assertTrue(any("exact unit" in reason for reason in rules.may_confirm(dict(comparison=changed, others={}))))
-
-    def test_every_other_condition_is_needed(self):
-        for changes in (dict(second_binary="y"), dict(second_binary=None), dict(campaign_valid=False), dict(sealed_before_run=False),
-                        dict(attempts=2), dict(permission=False), dict(second=self.result(5.1)),
-                        dict(second=self.result(1., dict(candidates=True)))):
-            self.assertEqual(self.confirm(**changes), "refused", changes)
-
-
 class SecondInputs(unittest.TestCase):
     def test_no_permission_is_recorded(self):
         # Only the owner may add this file. Adding it needs a change of this test in the same reviewed commit.
@@ -404,14 +371,19 @@ class SecondInputs(unittest.TestCase):
             path = root / inputs.PERMISSION
             path.parent.mkdir(parents=True)
             good = dict(schema=inputs.PERMISSION_SCHEMA, granted_by="synthetic test owner", granted_on="2000-01-01",
-                        token_ids_sha256=inputs.TRAINING_SHA256, purpose=inputs.PURPOSE, statement="synthetic")
+                        token_ids_sha256=inputs.TRAINING_SHA256, limit_seeds=list(range(1, 9)), purpose=inputs.PURPOSE, statement="synthetic")
             path.write_text(json.dumps(good), encoding="utf-8")
             job = inputs.training_contract("second", root)
             self.assertEqual({key for key in job if job[key] != contract.contract()[key]}, {"token_ids"})
-            for key, value in (("token_ids_sha256", "0" * 64), ("granted_by", " "), ("granted_on", "today"), ("purpose", "any")):
+            for key, value in (("token_ids_sha256", "0" * 64), ("granted_by", " "), ("granted_on", "today"), ("purpose", "any"),
+                               ("limit_seeds", list(range(1, 8))), ("limit_seeds", "1-8")):
                 path.write_text(json.dumps(dict(good, **{key: value})), encoding="utf-8")
                 with self.assertRaises(inputs.PermissionMissing):
                     inputs.permission(root)
+            del good["limit_seeds"]
+            path.write_text(json.dumps(good), encoding="utf-8")
+            with self.assertRaises(inputs.PermissionMissing):
+                inputs.permission(root)
 
     def test_fixed_hashes(self):
         tokens = inputs.training_tokens()
@@ -422,6 +394,58 @@ class SecondInputs(unittest.TestCase):
         self.assertEqual([item["anchor"] for item in inputs.draft_cases("second")], [1133, 6304, 200022])
         self.assertEqual([{**item, "anchor": 0} for item in inputs.draft_cases("second")],
                          [{**item, "anchor": 0} for item in inputs.draft_cases("first")])
+
+
+class Portable(unittest.TestCase):
+    def test_sealed_numbers_use_no_function_that_differs_between_hosts(self):
+        """`**` calls the C pow. Only + - * /, sqrt and fsum are rounded correctly on every host."""
+        import ast
+        tree = ast.parse((ROOT / "scripts/ci/glimmer_pass_rules.py").read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
+                # Whole powers of two are exact integers, without libm.
+                self.assertTrue(isinstance(node.left, ast.Constant) and type(node.left.value) is int, node.lineno)
+                self.assertFalse(isinstance(node.right, ast.UnaryOp), node.lineno)
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "math":
+                self.assertIn(node.attr, ("sqrt", "fsum", "isfinite", "isinf", "inf"), node.lineno)
+
+    def test_the_constants_kept_their_values(self):
+        self.assertEqual((rules.TRAINING_FLOOR, rules.FORWARD_FLOOR), (32 * 2.**-23, 2.**-9))
+        self.assertEqual(rules.FP32_LIMIT, 2.**-16 * math.sqrt(19968 / 2) * 10)
+
+
+class Rehearsal(unittest.TestCase):
+    def test_its_seeds_are_in_no_table_of_the_document(self):
+        document = set(range(1, 9))
+        for which in rules.INPUTS:
+            for kind in rules.KINDS:
+                for name in ("a", "b", "d1", "d2", "f"):
+                    document |= set(rules.seeds(kind, name, which))
+        for kind in rules.KINDS:
+            used = {seed for name in ("a", "b", "d1", "d2", "f") for seed in rules.seeds(kind, name, rules.REHEARSAL)}
+            self.assertFalse(used & document)
+
+    def test_it_covers_every_tile_count_and_control(self):
+        found = {}
+        for kind, mode in (("training", ""), ("draft", ""), ("adapter", "native-bf16kv"), ("adapter", "w4a8-q4kv")):
+            names = rules.child_roles(kind, mode, "first", True)
+            self.assertEqual(len(names), len(set(names)))
+            d2 = [int(name[3:]) for name in names if name.startswith("d2-") and not name.endswith("-fp32")]
+            self.assertEqual([rules.tile_count(seed) for seed in d2], [4, 8, 16, 32])
+            self.assertEqual({name for name in names if name.startswith("control-")},
+                             {name for name in rules.roles(kind, mode) if name.startswith("control-")})
+            self.assertEqual(sum(name.endswith("-fp32") and name.startswith("d2-") for name in names), 1)
+            found[kind, mode] = len(names)
+        self.assertTrue(all(10 <= count <= 30 for count in found.values()), found)
+
+    def test_the_eight_limit_runs_belong_to_the_second_training_input_only(self):
+        eight = tuple(f"v-{seed}" for seed in range(1, 9))
+        request = dict(kind="training", mode="native-bf16kv", input="second")
+        self.assertEqual(rules.report_roles(request)[-8:], eight)
+        self.assertEqual(rules.child_roles("training", "", "second")[-8:], eight)
+        for kind, which in (("training", "first"), ("draft", "second"), ("adapter", "second")):
+            self.assertEqual(rules.limit_roles(kind, which), ())
+        self.assertFalse(set(eight) & set(rules.roles("training", "", "second")))
 
 
 class Locked(unittest.TestCase):

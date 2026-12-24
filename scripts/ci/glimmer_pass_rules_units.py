@@ -7,16 +7,12 @@ version of scripts/ci/glimmer_pass_rules.py. Both follow section 3 of the docume
 from __future__ import annotations
 
 from array import array
+from functools import lru_cache
 import hashlib
 import math
 from pathlib import Path
 import sys
 from typing import NamedTuple
-
-try:
-    import numpy as np
-except ImportError:  # Native proof jobs.
-    np = None
 
 from scripts.ci import glimmer_adapter_reference_artifact as adapter, glimmer_adapter_reference_formats as adapter_fmt
 from scripts.ci import glimmer_draft_reference_artifact as draft, glimmer_draft_reference_formats as draft_fmt
@@ -24,6 +20,16 @@ from scripts.ci import glimmer_pass_rules as rules, glimmer_training_contract as
 
 TRAINING_FILE = "training.f32le"
 GRADED_PLANES = ("input", "base")
+
+
+@lru_cache(maxsize=1)
+def numpy():
+    """numpy, or None in the native proof jobs. Loaded on first use, because planning must not load it."""
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    return np
 
 
 class Unit(NamedTuple):
@@ -107,6 +113,7 @@ def load(kind, files):
 
 
 def _values(unit, data, initial):
+    np = numpy()
     raw = data[unit.file][4 * unit.offset:4 * (unit.offset + unit.count)]
     if np is not None:
         values = np.frombuffer(raw, "<f4").astype(np.float64)
@@ -129,8 +136,9 @@ def plain(raw, initial=None):
 
 
 def distances(x, s):
-    if np is None or isinstance(x, array):
+    if isinstance(x, array):
         return rules.distances(x, s)
+    np = numpy()
     if not np.isfinite(x).all():
         raise rules.Refused("nonfinite value")
     errors = x - s
@@ -166,7 +174,7 @@ class Shadow:
 
     def describe(self, name, unit, v0):
         raw, values = self.rows[name]
-        peak = max(map(abs, values)) if isinstance(values, array) else float(np.abs(values).max())
+        peak = max(map(abs, values)) if isinstance(values, array) else float(abs(values).max())
         power = math.fsum(x * x for x in values) if isinstance(values, array) else float((values * values).sum())
         return dict(score=unit.score, field=unit.field, level=unit.level, peak=float(peak),
                     rms=math.sqrt(power / unit.count), v0_same=raw == _values(unit, v0, self.initial)[0])

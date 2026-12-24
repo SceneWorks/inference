@@ -1,4 +1,8 @@
-"""Plan and supervise one reference campaign of the locked v3 pass rules (SW-7687)."""
+"""Plan and supervise one reference campaign of the locked v3 pass rules (SW-7687).
+
+A request may add `rehearsal: true`, which computes no score, or `report_only`, which repeats the report on raw rows that
+an earlier run of the same source left on the runner.
+"""
 from __future__ import annotations
 
 import argparse
@@ -15,6 +19,7 @@ sys.path.insert(0, str(ROOT))
 from scripts.ci import glimmer_adapter_reference_formats as adapter_formats, glimmer_draft_reference as draft
 from scripts.ci import glimmer_draft_reference_artifact as draft_artifact, glimmer_draft_reference_formats as draft_formats
 from scripts.ci import glimmer_pass_rules as rules, glimmer_pass_rules_artifact as artifact
+from scripts.ci import glimmer_pass_rules_rehearsal as rehearsal, glimmer_pass_rules_rows as custody
 from scripts.ci import glimmer_quant_native as guard, glimmer_quant_reference as quant
 from scripts.ci import glimmer_quant_reference_artifact as quant_artifact, glimmer_reference as bf16
 from scripts.ci import glimmer_reference_history as history, glimmer_second_inputs as inputs
@@ -32,6 +37,7 @@ FIELD = "glimmer_qualification_request"
 WORKFLOW = artifact.WORKFLOW
 CHILD = "scripts/ci/glimmer_pass_rules_model.py"
 FIELDS = {"selection", "source_sha", "gpu", "download_missing", "kind", "build", "mode", "input", "references"}
+OPTIONAL = {"rehearsal", "report_only"}
 # Draft bodies of section 5.3. Each head names the sealed reference that V0 must reproduce.
 BODIES = {
     "bf16": {"bf16": ("candle-cuda", "bf16", "native-bf16kv")},
@@ -59,12 +65,13 @@ def modes(kind):
 
 def reference_names(kind, build, which="first"):
     if kind == "training":
-        return ("training", "limits_v2")
+        # Section 9 applies the old rule with its own limits. On the second input, V1..V8 of the campaign itself give them.
+        return ("training", "limits_v2") if which == "first" else ("training",)
     return tuple(BODIES[build]) if kind == "draft" else variants.reference_names("adapter", build)
 
 
 def exact_request(request, source):
-    if (not isinstance(request, dict) or set(request) != FIELDS or request["selection"] != SELECTION
+    if (not isinstance(request, dict) or set(request) - OPTIONAL != FIELDS or request["selection"] != SELECTION
             or not isinstance(source, str) or not re.fullmatch("[0-9a-f]{40}", source) or request["source_sha"] != source
             or type(request["gpu"]) is not int or request["gpu"] not in (0, 1) or request["download_missing"] is not True
             or any(not isinstance(request[key], str) for key in ("kind", "build", "mode", "input"))
@@ -75,9 +82,15 @@ def exact_request(request, source):
         raise ValueError("a pass rule campaign requires one registered build and mode")
     if request["kind"] == "training" and request["input"] == "second":
         inputs.permission(ROOT)
-        # Section 9 applies the old rule with its own limits. The v2 limits come from V1..V8 on the first input only.
-        raise ValueError("no v2 limits exist for the second training input, so condition 3 of section 9 cannot be computed")
-    names = reference_names(request["kind"], request["build"])
+    if request.get("rehearsal", True) is not True:
+        raise ValueError("a rehearsal says exactly rehearsal: true")
+    resume = request.get("report_only")
+    if resume is not None or "report_only" in request:
+        if (not isinstance(resume, dict) or set(resume) != {"run_id", "run_attempt", "manifest_sha256"}
+                or any(type(resume[key]) is not int or resume[key] < 1 for key in ("run_id", "run_attempt"))
+                or not isinstance(resume["manifest_sha256"], str) or not re.fullmatch("[0-9a-f]{64}", resume["manifest_sha256"])):
+            raise ValueError("a report_only request names one run, its attempt and the manifest of its raw rows")
+    names = reference_names(request["kind"], request["build"], request["input"])
     if not isinstance(request["references"], dict) or set(request["references"]) != set(names):
         raise ValueError(f"this pass rule campaign binds exactly {', '.join(names)}")
     for name, coordinate in request["references"].items():
@@ -88,6 +101,11 @@ def exact_request(request, source):
         v2.validate_coordinate(coordinate)
     uuid, = [card for card, index in REGISTERED_CUDA_CARDS.items() if index == request["gpu"]]
     return dict(bf16.POLICY, cudaDeviceUuid=uuid, deadlineSeconds=14400)
+
+
+def executed_request(request):
+    """The request of the child. A report_only request repeats only what follows it."""
+    return {key: value for key, value in request.items() if key != "report_only"}
 
 
 def caller_route(text):
@@ -128,7 +146,7 @@ def document(request, source):
         factors = adapter_formats.binding(build, target["adapter_origin"], target["adapter_digest"], manifest)
     return dict(schema=SELECTION + "-plan-v1", source=source, request=request, policy=policy, runner=RUNNERS["candle-cuda"],
                 files=closure(), model=model, bf16_model=bf16.pinned_build(manifest), adapter=factors, draft=original,
-                outputs=len(rules.roles(kind, request["mode"], request["input"])))
+                outputs=len(rules.child_roles(kind, request["mode"], request["input"], "rehearsal" in request)))
 
 
 def verify_references_ancestry(request, source):
@@ -140,7 +158,7 @@ def verify_references_ancestry(request, source):
         return
     selected = {name: value for name, value in refs.items() if name != "limits_v2"}
     variants.verify_references_ancestry(dict(request, references=selected), source)
-    if kind == "training":
+    if "limits_v2" in refs:
         v2.verify_ancestry(refs["limits_v2"]["source_sha"], source)
 
 
@@ -154,7 +172,7 @@ def plan(request, source):
 def passes(request):
     """Decoder or draft passes of the child, including its reproduction of the sealed bytes."""
     kind, second = request["kind"], request["input"] == "second"
-    count = len(rules.roles(kind, request["mode"], request["input"]))
+    count = len(rules.child_roles(kind, request["mode"], request["input"], "rehearsal" in request))
     if kind == "training":
         return 3 * count + (3 * 2 + 4 if second else 0)
     if kind == "draft":
@@ -174,7 +192,7 @@ def fetch_references(request, root, source):
     selected = {name: value for name, value in refs.items() if name != "limits_v2"}
     fetched = variants.fetch_references(dict(request, references=selected), root, source)
     result = {name: item[1:] for name, item in fetched.items()}
-    if kind == "training":
+    if "limits_v2" in refs:
         bound = v2.fetch(refs["limits_v2"], root / "limits-v2", "training", "bf16", "native-bf16kv", fetched, source)
         result["limits_v2"], limits = (bound["root"], bound["receipt_sha256"]), bound["report"]["units"]
     return result, limits
@@ -223,6 +241,36 @@ def checkout(env, root, cwd):
     return int(run), int(attempt)
 
 
+def execute(plan_document, store, work, snapshot, assistant, references):
+    """Run the guarded child and check it. Returns its device record and supervision."""
+    request, source = plan_document["request"], plan_document["source"]["revision"]
+    model, original = plan_document["model"], plan_document["draft"]
+    sealed = {name: str(item[0]) for name, item in references.items()}
+    write(work / "paths.json", dict(snapshot=str(snapshot), draft=assistant and str(assistant), sealed=sealed))
+    env = offline_environment()
+    for key in ("HF_TOKEN_PATH", "HF_HOME", "HF_MODULES_CACHE", "HF_HUB_CACHE", "PYTORCH_NO_CUDA_MEMORY_CACHING",
+                "PYTORCH_CUDA_ALLOC_CONF", "TORCH_ALLOW_TF32_CUBLAS_OVERRIDE"):
+        env.pop(key, None)
+    env.update(PYTORCH_ALLOC_CONF="backend:native", CUBLAS_WORKSPACE_CONFIG=":4096:8", NVIDIA_TF32_OVERRIDE="0")
+    argv = [sys.executable, "-I", str(ROOT / CHILD), str(work / "plan.json"), str(work / "paths.json"), str(store)]
+    supervision = guarded(argv, "candle-cuda", load_policy(work / "policy.json"), work, env, label="pass-rules")
+    device = quant_artifact.read_json(store / "device.json")
+    verify_execution(plan_document, device, supervision, argv)
+    for path, item in ((snapshot, model), (assistant, original)):
+        if path is not None:
+            quant.verify_source_bytes(path, item, runner_hub_cache({}).resolve())
+    if plan(request, source) != plan_document:
+        raise ValueError("pass rule source changed during execution")
+    if (store / "check").exists():
+        shutil.rmtree(store / "check")
+    return dict(device=device, supervision=supervision, argv=argv)
+
+
+def repeat_request(plan_document, execution):
+    """The request that repeats only the report."""
+    return json.dumps(dict(executed_request(plan_document["request"]), report_only=execution), separators=(",", ":"))
+
+
 def run(plan_document):
     request, source = plan_document["request"], plan_document["source"]["revision"]
     require_caller(os.environ, request, source)
@@ -234,50 +282,60 @@ def run(plan_document):
     out = owned_output(temp / f"{SELECTION}-{run_id}-{attempt}", temp)
     rows = owned_output(temp / f"{SELECTION}-rows-{run_id}-{attempt}", temp)
     failure = temp / f"glimmer-pass-rules-diagnostic-{run_id}-{attempt}" / "unaccepted.json"
-    # Section 9 lets a crashed run repeat its seeds only when no score was computed yet.
-    scored = False
+    # The raw rows live outside RUNNER_TEMP until both uploads are verified.
+    folder, store, execution, complete = custody.parent(os.environ), None, None, False
     try:
         write(work / "plan.json", plan_document)
         write(work / "policy.json", plan_document["policy"])
         references, limits = fetch_references(request, work, source)
-        model, original = plan_document["model"], plan_document["draft"]
-        snapshot = quant.stage(model)
+        original = plan_document["draft"]
         assistant = None if original is None else quant.stage(original)
         if assistant is not None:
             draft_formats.check_draft_headers(assistant, original)
-        sealed = {name: str(item[0]) for name, item in references.items()}
-        write(work / "paths.json", dict(snapshot=str(snapshot), draft=assistant and str(assistant), sealed=sealed))
-        env = offline_environment()
-        for key in ("HF_TOKEN_PATH", "HF_HOME", "HF_MODULES_CACHE", "HF_HUB_CACHE", "PYTORCH_NO_CUDA_MEMORY_CACHING",
-                    "PYTORCH_CUDA_ALLOC_CONF", "TORCH_ALLOW_TF32_CUBLAS_OVERRIDE"):
-            env.pop(key, None)
-        env.update(PYTORCH_ALLOC_CONF="backend:native", CUBLAS_WORKSPACE_CONFIG=":4096:8", NVIDIA_TF32_OVERRIDE="0")
-        argv = [sys.executable, "-I", str(ROOT / CHILD), str(work / "plan.json"), str(work / "paths.json"), str(out)]
-        supervision = guarded(argv, "candle-cuda", load_policy(work / "policy.json"), work, env, label="pass-rules")
-        device = quant_artifact.read_json(out / "device.json")
-        verify_execution(plan_document, device, supervision, argv)
-        for path, item in ((snapshot, model), (assistant, original)):
-            if path is not None:
-                quant.verify_source_bytes(path, item, runner_hub_cache({}).resolve())
-        if plan(request, source) != plan_document:
-            raise ValueError("pass rule source changed during execution")
-        # The card is free from here on.
-        child = quant_artifact.read_json(out / "child.json")
+        if "report_only" in request:
+            execution = request["report_only"]
+            store, manifest = custody.reopen(folder, execution, json.loads(json.dumps(document(executed_request(request), plan_document["source"]))))
+            evidence = {key: manifest[key] for key in ("device", "supervision", "argv")}
+        else:
+            print(json.dumps(dict(removed_old_rows=custody.prune(folder))), flush=True)
+            snapshot = quant.stage(plan_document["model"])
+            store = custody.create(folder, run_id, attempt)
+            evidence = execute(plan_document, store, work, snapshot, assistant, references)
+            # The card is free from here on, and no later failure loses a row.
+            execution = custody.seal(store, plan_document, run_id, attempt, **evidence)
+        print("The raw rows are sealed. Repeat only the report from the same commit with: " + repeat_request(plan_document, execution), flush=True)
+        device, supervision = evidence["device"], evidence["supervision"]
+        for name in ("child.json", "device.json"):
+            shutil.copyfile(store / name, out / name)
+        raw, child, predicted = store / "raw", quant_artifact.read_json(out / "child.json"), None
         context = dict(v2=limits, adapter=plan_document["adapter"], draft_snapshot=assistant,
+                       # The numbers of a rehearsal are synthetic, so they are no score.
+                       scored=store / ("rehearsed" if request.get("rehearsal") else custody.SCORED),
                        receipts={name: item[0] / "receipt.json" for name, item in references.items()})
-        scored = True
-        report = artifact.compute_report(request, out, child, context)
-        published = artifact.publish(request, out, rows)
+        if request.get("rehearsal"):
+            raw, child, predicted = rehearsal.run(request, store, out, child, device, supervision, plan_document["policy"])
+            (out / "child.json").unlink()
+            write(out / "child.json", child)
+        report = artifact.compute_report(request, raw, out, child, context)
+        published = artifact.publish(request, raw, out, rows)
         write(out / "receipt.json", dict(
             schema=SCHEMA, plan=plan_document, plan_sha256=quant.plan_sha256(plan_document), run_id=run_id,
-            run_attempt=attempt, valid=report["valid"], outcome=report["outcome"],
-            references={name: item[1] for name, item in references.items()}, device=device, argv=argv, supervision=supervision,
-            rows=published, files={name: digest(out / name) for name in sorted(artifact.main_names(request))}))
-        artifact.verify_directory(out, dict(source_sha=source, run_id=run_id, run_attempt=attempt))
+            run_attempt=attempt, valid=report["valid"], outcome=report["outcome"], execution=execution,
+            references={name: item[1] for name, item in references.items()}, rows=published,
+            files={name: digest(out / name) for name in sorted(artifact.main_names(request))}, **evidence))
+        bound = artifact.verify_directory(out, dict(source_sha=source, run_id=run_id, run_attempt=attempt))
+        if request.get("rehearsal"):
+            print(json.dumps(dict(recomputed_from_rows=artifact.verify_rows(bound, rows, context))), flush=True)
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
-            stream.write(artifact.summary(report))
+            stream.write(rehearsal.summary(out) if request.get("rehearsal") else artifact.summary(report))
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
             print("complete=true", file=stream)
+        complete = True
+        if request.get("rehearsal"):
+            print((out / artifact.REHEARSED).read_text(encoding="utf-8"))
+            if predicted > plan_document["policy"]["deadlineSeconds"]:
+                raise ValueError(f"the campaign needs about {predicted} s, more than its deadline")
+            return
         print(json.dumps(dict(valid=report["valid"], outcome=report["outcome"], device=device)))
         if report["valid"] is not True:
             raise ValueError(report["outcome"])
@@ -289,16 +347,37 @@ def run(plan_document):
         else:
             write(failure, dict(accepted=False, kind=SELECTION, coordinate=coordinate, failure=type(error).__name__,
                                 message=str(error)[:2000]))
-        write(failure.with_name("scores.json"), dict(scores_may_exist=scored, note="Section 9: the same seeds may be repeated "
-                                                     "only when scores_may_exist is false."))
-        for path in sorted(out.iterdir()):
-            # Every number computed before a crash stays public. Raw outputs do not.
-            if path.is_file():
-                shutil.copyfile(path, failure.with_name(path.name))
+        scored = store is not None and (store / custody.SCORED).exists()
+        write(failure.with_name("scores.json"), dict(
+            scores_exist=scored, report_complete=complete, raw_rows=execution, may_repeat_seeds=not scored and not complete,
+            note="Section 9: the same seeds may be repeated only while no score exists. With raw_rows set, repeat only the report."))
+        for source_folder in (out, *(() if store is None else (store,))):
+            for path in sorted(source_folder.iterdir()):
+                # Every number computed before a crash stays public. Raw outputs do not.
+                target = failure.with_name(path.name)
+                if path.is_file() and not target.exists():
+                    shutil.copyfile(path, target)
+        if execution is not None and not complete:
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
+                stream.write("## The report crashed, and the raw rows are safe on the runner\n\nDo not repeat the campaign. Dispatch this "
+                             f"request on the same commit:\n\n```json\n{repeat_request(plan_document, execution)}\n```\n")
+        if execution is None and store is not None:
+            shutil.rmtree(store)  # The child did not finish, so its rows are incomplete.
         raise
     finally:
         for path in work.glob("pass-rules.*.log"):
             print(path.read_text(encoding="utf-8", errors="replace")[-8000:])
+
+
+def release(request, source):
+    """After the uploads: remove the raw rows once GitHub's digests equal the uploaded ones."""
+    run_id, attempt = checkout(os.environ, ROOT, Path.cwd())
+    receipt = quant_artifact.read_json(Path(os.environ["RUNNER_TEMP"]) / f"{SELECTION}-{run_id}-{attempt}" / "receipt.json")
+    if receipt["plan"]["request"] != request:
+        raise ValueError("the uploaded campaign belongs to another request")
+    custody.release(custody.parent(os.environ), receipt["execution"], source, run_id, attempt, {
+        SELECTION: (os.environ["MAIN_ID"], os.environ["MAIN_SHA256"]),
+        SELECTION + "-rows": (os.environ["ROWS_ID"], os.environ["ROWS_SHA256"])})
 
 
 if __name__ == "__main__":
@@ -308,11 +387,13 @@ if __name__ == "__main__":
     phase = parser.add_mutually_exclusive_group(required=True)
     phase.add_argument("--plan", action="store_true")
     phase.add_argument("--execute", action="store_true")
+    phase.add_argument("--release-rows", action="store_true", help="remove the raw rows after verified uploads")
     args = parser.parse_args()
     requested = json.loads(os.environ[args.request_env])
     require_caller(os.environ, requested, args.expected_sha)
-    planned = plan(requested, args.expected_sha)
-    if args.plan:
-        print(json.dumps(planned, allow_nan=False))
+    if args.release_rows:
+        release(requested, args.expected_sha)
+    elif args.plan:
+        print(json.dumps(plan(requested, args.expected_sha), allow_nan=False))
     else:
-        run(planned)
+        run(plan(requested, args.expected_sha))

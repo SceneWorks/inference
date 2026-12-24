@@ -67,7 +67,7 @@ SOURCES = {
 }
 
 HIDDEN, INNER, LAYERS, VOCAB = 6656, 19968, 52, 202048
-LIMIT = 2**-16 * math.sqrt(INNER / 2) * 10
+LIMIT = math.sqrt(INNER / 2) * 10 / 2**16
 DEFECT = math.sqrt(LIMIT)
 FACTOR = 'base_model.model.model.language_model.layers.51.self_attn.v_proj.lora_A.weight'
 # The two checks that native BF16 training failed, and the gradient behind the second.

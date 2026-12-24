@@ -14,6 +14,7 @@ import math
 import os
 from pathlib import Path
 import sys
+import time
 from uuid import UUID
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -272,7 +273,7 @@ def parse(role):
     name, _, rest = role.partition("-")
     fp32 = role == "s" or name == "f" or rest.endswith("-fp32")
     rest = rest.removesuffix("-fp32")
-    return name, int(rest) if name in ("a", "b", "d1", "d2", "f") else rest or None, fp32
+    return name, int(rest) if name in ("a", "b", "d1", "d2", "f", "v") else rest or None, fp32
 
 
 def make_order(role, backward):
@@ -574,6 +575,18 @@ def floats(tensor):
     return tensor.float().cpu().numpy().astype("<f4", copy=False).tobytes()
 
 
+class Seconds(dict):
+    """Wall time of every role. A rehearsal uses it to predict a campaign."""
+
+    def __init__(self):
+        super().__init__()
+        self.last = time.monotonic()
+
+    def lap(self, role):
+        now = time.monotonic()
+        self[role], self.last = round(self.get(role, 0.) + now - self.last, 3), now
+
+
 def same(sealed, data, label):
     """The child must reproduce sealed bytes before any other output counts."""
     sha = hashlib.sha256(data).hexdigest()
@@ -648,7 +661,8 @@ def training_campaign(plan, paths, out):
         job = inputs.training_contract("second")
         actions = spec.actions(policies(config, weights, job))  # Raises when fewer than four IDs exist.
         passes += 4
-    for role in rules.roles("training", which=which):
+    seconds = Seconds()
+    for role in rules.child_roles("training", "", which, "rehearsal" in request):
         print(f"{role} supervised and GRPO updates", flush=True)
         if which == "first" and role in first:
             data, reasons = first[role], {}
@@ -658,11 +672,12 @@ def training_campaign(plan, paths, out):
         store(out / "raw" / role / "training.f32le", data)
         if reasons:
             incomplete[role] = reasons
+        seconds.lap(role)
     if any(weight.requires_grad or weight.grad is not None or weight._version != frozen[name]
            for name, weight in weights.items()):
         raise ValueError("a training output modified the frozen base")
     return dict(reproduced=reproduced, incomplete=incomplete, contract=job, actions=actions), dict(
-        passes=passes, tensor_count=len(weights), live_tensor_bytes=draft.live_bytes(weights), allocated_after_load_bytes=loaded)
+        seconds=seconds, passes=passes, tensor_count=len(weights), live_tensor_bytes=draft.live_bytes(weights), allocated_after_load_bytes=loaded)
 
 
 HEAD_FILES = ("raw_logits", "candidate_ids", "selector_scores")
@@ -688,6 +703,17 @@ def write_draft(root, case, body, heads):
         own = outputs["candidate_ids"].cpu().tolist()
         senders = [[case["anchor"]] * draft_fmt.TOPK, *own[:-1]]
         store(root / head / axes, json.dumps(dict(senders=senders, receivers=own), separators=(",", ":")).encode() + b"\n")
+
+
+def check_used(nets, targets):
+    """All heads share the embedding of the first one, so only their own tensors are checked for each head.
+
+    nets: {dtype: {head: network}}. Every stored target tensor must be used once per dtype.
+    """
+    own = {name for name in targets if name.startswith("lm_head.")}
+    for group in nets.values():
+        if not own or any(not own <= net.used for net in group.values()) or set().union(*(net.used for net in group.values())) != set(targets):
+            raise ValueError("a draft campaign did not use every paired target tensor")
 
 
 @torch.inference_mode()
@@ -732,15 +758,19 @@ def draft_campaign(plan, paths, out):
         for case, _, heads in run("v0", cases, unset, which):
             pinned[case["name"]] = {head: outputs["candidate_ids"] for head, outputs in heads.items()}
             passes += 1
-    for role in rules.roles("draft", which=which):
+    seconds = Seconds()
+    for role in rules.child_roles("draft", "", which, "rehearsal" in request):
         print(f"{role} {request['build']}", flush=True)
         for case, body, heads in run(role, cases, pinned, which):
             write_draft(out / "raw" / role, case, body, heads)
             passes += 1
-    if any(net.used != set(targets) for group in nets.values() for net in group.values()):
-        raise ValueError("a draft campaign did not use every paired target tensor")
+        seconds.lap(role)
+        if role == "v0":
+            # S and V0 have used both dtypes. A missing tensor must not wait for the last role.
+            check_used(nets, targets)
+    check_used(nets, targets)
     return dict(reproduced=reproduced, incomplete={}), dict(
-        passes=passes, tensor_count=len(weights) + len(targets), allocated_after_load_bytes=loaded,
+        seconds=seconds, passes=passes, tensor_count=len(weights) + len(targets), allocated_after_load_bytes=loaded,
         live_tensor_bytes=draft.live_bytes(weights) + draft.live_bytes(targets))
 
 
@@ -774,8 +804,8 @@ def adapter_campaign(plan, paths, out):
             reproduced[name] = same(sealed / name, matrix.tobytes(), name)
     for name, data in first["v0"].items():
         reproduced[name] = same(sealed / name, data, name)
-    case = inputs.adapter_case(which)
-    for role in rules.roles("adapter", request["mode"], which):
+    case, seconds = inputs.adapter_case(which), Seconds()
+    for role in rules.child_roles("adapter", request["mode"], which, "rehearsal" in request):
         print(f"{role} {request['build']}/{request['mode']}", flush=True)
         if which == "first" and role in first:
             witnesses = first[role]
@@ -787,8 +817,9 @@ def adapter_campaign(plan, paths, out):
             channel = int(plane.abs().argmax())
         for name, data in witnesses.items():
             store(out / "raw" / role / name, data)
+        seconds.lap(role)
     return dict(reproduced=reproduced, incomplete={}, channel=channel), dict(
-        passes=passes, tensor_count=len(weights), live_tensor_bytes=draft.live_bytes(weights), allocated_after_load_bytes=loaded)
+        seconds=seconds, passes=passes, tensor_count=len(weights), live_tensor_bytes=draft.live_bytes(weights), allocated_after_load_bytes=loaded)
 
 
 CAMPAIGNS = dict(training=training_campaign, draft=draft_campaign, adapter=adapter_campaign)

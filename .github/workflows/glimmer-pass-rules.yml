@@ -108,18 +108,76 @@ jobs:
           name: glimmer-pass-rules-diagnostic-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/glimmer-pass-rules-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: warn
-      # A campaign that fails its validation fails this job and still publishes every number.
+      # A campaign that fails its validation fails this job and still publishes every number. The raw rows stay on the
+      # runner until both uploads are verified, and a `report_only` request can repeat everything after the child.
       - name: Publish the sealed limits, every score and the S and V0 rows
+        id: main1
         if: (success() || failure()) && steps.campaign.outputs.complete == 'true'
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: glimmer-pass-rules-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/glimmer-pass-rules-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
+      - name: Publish the sealed limits, every score and the S and V0 rows (try 2)
+        id: main2
+        if: (success() || failure()) && steps.campaign.outputs.complete == 'true' && steps.main1.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-pass-rules-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-pass-rules-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          overwrite: true
+      - name: Publish the sealed limits, every score and the S and V0 rows (try 3)
+        id: main3
+        if: (success() || failure()) && steps.campaign.outputs.complete == 'true' && steps.main2.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-pass-rules-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-pass-rules-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          overwrite: true
       - name: Publish the raw rows of the controls and the first eight seeds of each set
+        id: rows1
         if: (success() || failure()) && steps.campaign.outputs.complete == 'true'
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: glimmer-pass-rules-rows-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/glimmer-pass-rules-rows-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
+      - name: Publish the raw rows of the controls and the first eight seeds of each set (try 2)
+        id: rows2
+        if: (success() || failure()) && steps.campaign.outputs.complete == 'true' && steps.rows1.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-pass-rules-rows-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-pass-rules-rows-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          overwrite: true
+      - name: Publish the raw rows of the controls and the first eight seeds of each set (try 3)
+        id: rows3
+        if: (success() || failure()) && steps.campaign.outputs.complete == 'true' && steps.rows2.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-pass-rules-rows-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-pass-rules-rows-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          overwrite: true
+      - name: Remove the raw rows from the runner after both uploads are verified
+        if: (success() || failure()) && steps.campaign.outputs.complete == 'true'
+        shell: cmd
+        working-directory: ${{ env.GLIMMER_PASS_RULES_CWD }}
+        env:
+          MODEL_PROOF_REQUEST: ${{ inputs.request }}
+          MODEL_PROOF_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          GH_TOKEN: ${{ github.token }}
+          MAIN_ID: ${{ steps.main1.outputs.artifact-id || steps.main2.outputs.artifact-id || steps.main3.outputs.artifact-id }}
+          MAIN_SHA256: ${{ steps.main1.outputs.artifact-digest || steps.main2.outputs.artifact-digest || steps.main3.outputs.artifact-digest }}
+          ROWS_ID: ${{ steps.rows1.outputs.artifact-id || steps.rows2.outputs.artifact-id || steps.rows3.outputs.artifact-id }}
+          ROWS_SHA256: ${{ steps.rows1.outputs.artifact-digest || steps.rows2.outputs.artifact-digest || steps.rows3.outputs.artifact-digest }}
+        run: >-
+          "%RUNNER_TEMP%\glimmer-pass-rules-venv-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%\Scripts\python.exe" -I
+          scripts\ci\glimmer_pass_rules_reference.py --release-rows --request-env MODEL_PROOF_REQUEST --expected-sha "%GITHUB_SHA%"

@@ -1,9 +1,13 @@
 """The v3 campaign controller, report, sealed limits and readback, on synthetic toy outputs. No model runs."""
 import contextlib
 import copy
+import inspect
 import json
+import math
+import os
 from pathlib import Path
 import random
+import shutil
 import struct
 import subprocess
 import sys
@@ -17,7 +21,8 @@ sys.path.insert(0, str(ROOT))
 from scripts.ci import glimmer_adapter_reference_formats as adapter_fmt, glimmer_pass_rules as rules
 from scripts.ci import glimmer_draft_reference_formats as draft_fmt
 from scripts.ci import glimmer_pass_rules_artifact as art, glimmer_pass_rules_reference as ctrl, glimmer_pass_rules_units as units
-from scripts.ci import glimmer_second_inputs as inputs
+from scripts.ci import glimmer_pass_rules_rehearsal as rehearsal, glimmer_pass_rules_rows as custody
+from scripts.ci import glimmer_pass_rules_verify as verifier, glimmer_second_inputs as inputs
 
 SHA = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, encoding="utf-8").strip()
 COORDINATE = dict(source_sha="b" * 40, run_id=5, run_attempt=1, artifact_id=6, artifact_sha256="c" * 64)
@@ -30,7 +35,7 @@ FILES = {"body.f32le": 8 * WIDTH, "short.raw_logits.f32le": 4 * WIDTH, "short.ac
 
 
 def request(kind="draft", build="int4", mode="all", which="first"):
-    names = ctrl.reference_names(kind, build)
+    names = ctrl.reference_names(kind, build, which)
     references = {name: dict(COORDINATE, **(dict(gpu=1) if name == "training" else {})) for name in names}
     return dict(selection=ctrl.SELECTION, source_sha=SHA, gpu=1, download_missing=True, kind=kind, build=build, mode=mode,
                 input=which, references=references)
@@ -58,8 +63,26 @@ class Requests(unittest.TestCase):
     def test_a_second_training_campaign_needs_the_recorded_permission(self):
         with self.assertRaises(inputs.PermissionMissing):
             ctrl.exact_request(request("training", "bf16", "native-bf16kv", "second"), SHA)
-        with patch.object(inputs, "permission"), self.assertRaisesRegex(ValueError, "no v2 limits exist"):
+        with patch.object(inputs, "permission"):
             ctrl.exact_request(request("training", "bf16", "native-bf16kv", "second"), SHA)
+        with self.assertRaises(inputs.PermissionMissing):
+            ctrl.exact_request(dict(request("training", "bf16", "native-bf16kv", "second"), rehearsal=True), SHA)
+
+    def test_the_second_training_input_makes_its_own_old_limits(self):
+        self.assertEqual(set(ctrl.reference_names("training", "bf16")), {"training", "limits_v2"})
+        self.assertEqual(set(ctrl.reference_names("training", "bf16", "second")), {"training"})
+        first, second = (request("training", "bf16", "native-bf16kv", which) for which in rules.INPUTS)
+        # Eight more outputs with three passes each, then the reproduction of the first input and the four sampled IDs.
+        self.assertEqual(ctrl.passes(second) - ctrl.passes(first), 3 * 8 + 10)
+
+    def test_optional_fields_are_exact(self):
+        resume = dict(run_id=4, run_attempt=1, manifest_sha256="a" * 64)
+        for extra in (dict(rehearsal=True), dict(report_only=resume), dict(rehearsal=True, report_only=resume)):
+            self.assertEqual(ctrl.exact_request(dict(request(), **extra), SHA)["deadlineSeconds"], 14400)
+        for extra in (dict(rehearsal=False), dict(rehearsal=1), dict(report_only=None), dict(report_only=dict(resume, run_id=True)),
+                      dict(report_only=dict(resume, manifest_sha256="A" * 64)), dict(report_only=dict(resume, extra=1))):
+            with self.assertRaises(ValueError, msg=str(extra)):
+                ctrl.exact_request(dict(request(), **extra), SHA)
 
     def test_every_draft_build_maps_to_one_head(self):
         self.assertEqual({mode: ctrl.draft_head("int4", mode) for mode in ("w4a16-q4kv", "w4a8-bf16kv")},
@@ -115,10 +138,12 @@ class Campaign(unittest.TestCase):
         self.temp = Path(temporary.name).resolve()
         self.request = request()
         self.stack = self.enterContext(contextlib.ExitStack())
-        self.wild = {}
+        self.wild, self.device = {}, dict(passes=1, tensor_count=2, peak_allocated_bytes=3, peak_reserved_bytes=4)
         self.old = lambda head, roles: dict.fromkeys(roles)
         tree = subprocess.check_output(["git", "rev-parse", SHA + "^{tree}"], cwd=ROOT, text=True, encoding="utf-8").strip()
         self.document = dict(request=self.request, source=dict(revision=SHA, tree=tree), policy={}, model={}, draft=None, adapter=None)
+        self.host = self.temp / "dev-host"
+        self.host.mkdir()
         sealed = self.temp / "sealed"
         sealed.mkdir()
         (sealed / "receipt.json").write_text("{}", encoding="utf-8")
@@ -138,7 +163,7 @@ class Campaign(unittest.TestCase):
     def child(self, argv, *_, **__):
         out = Path(argv[-1])
         names = tuple(ctrl.BODIES["int4"])
-        for role in rules.roles("draft"):
+        for role in rules.child_roles("draft", "all", "first", "rehearsal" in self.request):
             rng = random.Random(role)
             size = 0. if role == "s" else self.wild.get(role, 0 if role == "missing" else 40. if role.startswith("control-") else 1.)
             for name in FILES:
@@ -151,11 +176,12 @@ class Campaign(unittest.TestCase):
                     shadow = random.Random(name + (head if art.belongs_to_head(name) else ""))
                     path.write_bytes(rules.pack([shadow.uniform(-4, 4) + size * rng.gauss(0, .05) for _ in range(FILES[name] // 4)]))
         ctrl.write(out / "child.json", dict(schema=ctrl.SCHEMA, request=self.request, incomplete={}))
-        ctrl.write(out / "device.json", {})
-        return {}
+        ctrl.write(out / "device.json", dict(self.device, seconds=dict.fromkeys(self.request.get("rehearsal") and rules.child_roles(
+            "draft", "all", "first", True) or (), 2.)))
+        return dict(process=dict(peak_host_bytes=1))
 
     def run_campaign(self):
-        env = dict(RUNNER_TEMP=str(self.temp), GITHUB_STEP_SUMMARY=str(self.temp / "summary.md"), GITHUB_OUTPUT=str(self.temp / "output"),
+        env = dict(DEV_HOST_ROOT=str(self.host), RUNNER_TEMP=str(self.temp), GITHUB_STEP_SUMMARY=str(self.temp / "summary.md"), GITHUB_OUTPUT=str(self.temp / "output"),
                    GLIMMER_PASS_RULES_PLAN_SHA256=ctrl.quant.plan_sha256(self.document))
         with patch.object(ctrl, "os", SimpleNamespace(name="nt", environ=env)):
             ctrl.run(self.document)
@@ -227,7 +253,7 @@ class Campaign(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "old rule stays in force"):
             self.verify(require_valid="w4a16")
         diagnostic = self.temp / "glimmer-pass-rules-diagnostic-1-1"
-        self.assertTrue(json.loads((diagnostic / "scores.json").read_text(encoding="utf-8"))["scores_may_exist"])
+        self.assertTrue(json.loads((diagnostic / "scores.json").read_text(encoding="utf-8"))["scores_exist"])
 
     def test_an_unusable_variant_in_a_fails_the_rule_with_a_report(self):
         self.wild = {"a-1005": float("nan")}
@@ -247,10 +273,262 @@ class Campaign(unittest.TestCase):
             self.run_campaign()
         self.assertFalse((self.temp / "output").exists())
         diagnostic = self.temp / "glimmer-pass-rules-diagnostic-1-1"
-        self.assertFalse(json.loads((diagnostic / "scores.json").read_text(encoding="utf-8"))["scores_may_exist"])
+        self.assertFalse(json.loads((diagnostic / "scores.json").read_text(encoding="utf-8"))["scores_exist"])
+
+
+    @property
+    def store(self):
+        return self.host / "campaigns/inference/sw-f411/glimmer-pass-rules-1-1"
+
+    def scores(self):
+        return json.loads((self.temp / "glimmer-pass-rules-diagnostic-1-1/scores.json").read_text(encoding="utf-8"))
+
+    def clear(self):
+        """The next run gets another runner temp folder."""
+        for path in self.temp.iterdir():
+            if path != self.host and path.name != "sealed":
+                shutil.rmtree(path) if path.is_dir() else path.unlink()
+
+    def test_a_crash_in_the_report_keeps_the_rows_and_only_the_report_runs_again(self):
+        with patch.object(art.Head, "grade", side_effect=OSError("disk")), self.assertRaises(OSError):
+            self.run_campaign()
+        scores = self.scores()
+        self.assertEqual((scores["scores_exist"], scores["may_repeat_seeds"], scores["report_complete"]), (True, False, False))
+        self.assertEqual(scores["raw_rows"], dict(run_id=1, run_attempt=1, manifest_sha256=art.quant.file_digest(self.store / "manifest.json")))
+        repeat = json.loads((self.temp / "summary.md").read_text(encoding="utf-8").split("```")[1].removeprefix("json"))
+        self.assertEqual(repeat, dict(self.request, report_only=scores["raw_rows"]))
+        self.clear()
+        plain = self.document
+        # A crash can leave a folder of links behind.
+        (self.store / "raw/links-x").mkdir()
+        self.document = dict(plain, request=dict(self.request, report_only=scores["raw_rows"]))
+        with patch.object(ctrl, "document", side_effect=lambda value, _: dict(plain, request=value)), \
+                patch.object(ctrl, "guarded", side_effect=AssertionError("the child ran again")):
+            self.run_campaign()
+            self.verify(require_valid="w4a16")
+            self.assertEqual(json.loads((self.out / "receipt.json").read_bytes())["execution"], scores["raw_rows"])
+
+    def test_only_the_named_rows_of_the_same_source_are_reported(self):
+        self.run_campaign()
+        folder, plan = self.store.parent, json.loads((self.store / "plan.json").read_bytes()) if (self.store / "plan.json").exists() else self.document
+        coordinate = dict(run_id=1, run_attempt=1, manifest_sha256=art.quant.file_digest(self.store / "manifest.json"))
+        custody.reopen(folder, coordinate, plan)
+        for wrong, other in ((dict(coordinate, run_id=2), plan), (dict(coordinate, manifest_sha256="0" * 64), plan),
+                             (coordinate, dict(plan, source=dict(revision="0" * 40)))):
+            with self.assertRaises(ValueError):
+                custody.reopen(folder, wrong, other)
+        path = self.store / "raw/b-2001/body.f32le"
+        data = path.read_bytes()
+        path.write_bytes(data[4:] + data[:4])
+        with self.assertRaisesRegex(ValueError, "changed after the child"):
+            custody.reopen(folder, coordinate, plan)
+
+    def test_a_crash_before_the_first_score_may_repeat_the_seeds(self):
+        with patch.object(rules.Campaign, "limit", side_effect=OSError("disk")), self.assertRaises(OSError):
+            self.run_campaign()
+        scores = self.scores()
+        self.assertEqual((scores["scores_exist"], scores["may_repeat_seeds"]), (False, True))
+        self.assertTrue(self.store.exists())
+
+    def test_the_rows_leave_the_runner_only_after_both_verified_uploads(self):
+        self.run_campaign()
+        env = dict(DEV_HOST_ROOT=str(self.host), RUNNER_TEMP=str(self.temp), MAIN_ID="11", MAIN_SHA256="a" * 64, ROWS_ID="12", ROWS_SHA256="b" * 64)
+        items = {id: dict(name=f"glimmer-pass-rules{suffix}-{SHA}-1-1", expired=False, digest="sha256:" + sha * 64, workflow_run=dict(id=1))
+                 for id, suffix, sha in ((11, "", "a"), (12, "-rows", "b"))}
+        with patch.object(ctrl, "os", SimpleNamespace(name="nt", environ=env)), \
+                patch.object(custody.bf16, "api", side_effect=lambda path: items[int(path.split("/")[1])]):
+            for id, change in ((11, dict(digest="sha256:" + "c" * 64)), (12, dict(expired=True)), (12, dict(name="other"))):
+                good = items[id]
+                items[id] = dict(good, **change)
+                with self.assertRaisesRegex(ValueError, "stay on the runner"):
+                    ctrl.release(self.request, SHA)
+                self.assertTrue(self.store.exists())
+                items[id] = good
+            ctrl.release(self.request, SHA)
+        self.assertFalse(self.store.exists())
+
+    def test_a_failed_child_leaves_no_rows(self):
+        with patch.object(ctrl, "verify_execution", side_effect=ValueError("passes")), self.assertRaises(ValueError):
+            self.run_campaign()
+        self.assertFalse(self.store.exists())
+        self.assertIsNone(self.scores()["raw_rows"])
+
+    def test_old_rows_are_removed_but_never_reserved(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder, now = Path(temporary), 100 * custody.DAY
+            for run, days in ((1, 20), (2, 9), (3, 5), (4, 4), (5, 3), (6, 2), (7, .5)):
+                (folder / f"glimmer-pass-rules-{run}-1").mkdir()
+                os.utime(folder / f"glimmer-pass-rules-{run}-1", (now - days * custody.DAY,) * 2)
+            (folder / "glimmer-native-training-1-1").mkdir()
+            os.utime(folder / "glimmer-native-training-1-1", (0, 0))
+            self.assertEqual(sorted(custody.prune(folder, now)), [f"glimmer-pass-rules-{run}-1" for run in (1, 2, 3)])
+            self.assertEqual(len(list(folder.iterdir())), 5)
+
+    def test_another_host_recomputes_every_bit(self):
+        """A host whose pow rounds the other way must not get into any sealed number."""
+        source = inspect.getsource(rules.derive_scales)
+        self.assertIn("row[0][m] * row[0][m]", source)
+        self.assertNotIn("**", source + inspect.getsource(rules.distances) + inspect.getsource(rules.scores))
+        namespace = dict(vars(rules), other_pow=lambda x: math.nextafter(x * x, math.inf))
+        exec(source.replace("row[0][m] * row[0][m]", "other_pow(row[0][m])"), namespace)
+        with patch.object(rules, "derive_scales", namespace["derive_scales"]), contextlib.suppress(ValueError):
+            self.run_campaign()
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def rows(self):
+        return self.temp / f"{ctrl.SELECTION}-rows-1-1"
+
+    def test_published_rows_are_recomputed(self):
+        self.old = lambda head, roles: {role: "over" if role.startswith("control-") else None for role in roles}
+        self.run_campaign()
+        bound, context = self.verify(), dict(v2=None, adapter=None, draft_snapshot=None, receipts={})
+        counts = art.verify_rows(bound, self.rows(), context)["w4a16"]
+        published = len(rules.published("draft")) - 1
+        self.assertEqual((counts["recomputed"], counts["only_in_report"]), (published, 288 - published))
+        self.assertGreater(counts["old_rule_recomputed"], 0)
+        # The published rows contradict an old verdict that only the report states.
+        self.old = lambda head, roles: dict.fromkeys(roles)
+        with self.assertRaisesRegex(ValueError, "the old rule decides otherwise"):
+            art.verify_rows(bound, self.rows(), context)
+
+    def test_a_forged_error_log_is_found_in_the_rows(self):
+        self.run_campaign()
+        bound = self.verify()
+        path = self.out / "errors.w4a16.jsonl"
+        text = path.read_text(encoding="utf-8")
+        for change in (lambda record: record["errors"]["short.raw_logits[0]"][0].__setitem__(0, 9.), lambda record: record.update(refused="bad"),
+                       lambda record: record["sha256"].update({"body.f32le": "0" * 64})):
+            lines = text.splitlines()
+            index = next(i for i, line in enumerate(lines) if json.loads(line)["role"] == "d1-3001")
+            record = json.loads(lines[index])
+            change(record)
+            lines[index] = json.dumps(record)
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "d1-3001"):
+                art.verify_rows(bound, self.rows(), dict(v2=None, adapter=None, draft_snapshot=None, receipts={}))
+        path.write_text(text, encoding="utf-8")
+        target = self.rows() / "d1-3001/body.f32le"
+        target.write_bytes(target.read_bytes()[::-1])
+        with self.assertRaisesRegex(ValueError, "campaign receipt"):
+            art.verify_rows(bound, self.rows(), dict(v2=None, adapter=None, draft_snapshot=None, receipts={}))
+
+    def test_the_command_line_verifies_a_download(self):
+        self.run_campaign()
+        for path in (self.out / "receipt.json",):
+            self.assertIsNone(json.loads(path.read_bytes())["plan"]["draft"])
+        with patch.object(ctrl, "fetch_references", return_value=({}, None)):
+            value = verifier.verify(self.out, dict(source_sha=SHA, run_id=1, run_attempt=1), self.rows())
+        self.assertEqual((value["verified"], value["rehearsal"], sorted(value["valid_heads"])), (True, False, ["w4a16", "w4a8"]))
+        self.assertTrue(value["recomputed_from_rows"]["w4a8"]["recomputed"])
+
+    def rehearse(self):
+        self.request = dict(self.request, rehearsal=True)
+        self.document = dict(self.document, request=self.request, policy=dict(childGpuCapBytes=9, deadlineSeconds=14400))
+        self.run_campaign()
+
+    def test_a_rehearsal_checks_outputs_and_computes_no_score_of_them(self):
+        seen, measure = set(), units.load
+
+        def load(kind, lookup):
+            seen.add(lookup("body.f32le").parts[-3 if lookup("body.f32le").parent.name in ("w4a16", "w4a8") else -2])
+            # Neither the report nor the verification reads an output of the child.
+            self.assertTrue(lookup("body.f32le").is_relative_to(self.store / "toy") or not lookup("body.f32le").is_relative_to(self.store))
+            return measure(kind, lookup)
+
+        with patch.object(units, "load", side_effect=load):
+            self.rehearse()
+        self.assertTrue(seen)
+        value = json.loads((self.out / "rehearsal.json").read_text(encoding="utf-8"))
+        self.assertEqual(value["roles"], list(rules.child_roles("draft", "all", "first", True)))
+        self.assertEqual((value["campaign_outputs"], value["projected_campaign_seconds"]), (289, 578))
+        self.assertEqual({path.name for path in self.rows().iterdir()}, {"a-9101"})
+        report = self.verify()["report"]
+        self.assertIs(report["rehearsal"], True)
+        self.assertTrue(report["outcome"].startswith("RULE FAILED"))
+        self.assertFalse((self.store / custody.SCORED).exists())
+        summary = (self.temp / "summary.md").read_text(encoding="utf-8")
+        self.assertIn("No score was computed", summary)
+        self.assertNotIn("worst", summary)
+        with self.assertRaisesRegex(ValueError, "never limits"):
+            self.verify(require_valid="w4a16")
+
+    def test_a_rehearsal_finds_bad_outputs(self):
+        self.wild = {"control-window": float("nan")}
+        with self.assertRaisesRegex(ValueError, "nonfinite output control-window"):
+            self.rehearse()
+
+    def test_a_rehearsal_predicts_a_campaign_beyond_its_deadline(self):
+        self.document["policy"] = {}
+        with patch.object(rehearsal, "project", return_value=14401), self.assertRaisesRegex(ValueError, "more than its deadline"):
+            self.rehearse()
+        # The small artifacts are still complete, so their upload is rehearsed too.
+        self.assertIn("complete=true", (self.temp / "output").read_text(encoding="utf-8"))
+
+
+class SecondLimits(unittest.TestCase):
+    """V1..V8 of the second training input, with the real layout and synthetic numbers."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.request = dict(kind="training", build="bf16", mode="native-bf16kv", input="second")
+        self.roles = rules.limit_roles("training", "second")
+        rng, count = random.Random(1), art.training.WIDTH // 4
+        base = [rng.uniform(-1, 1) for _ in range(4096)] * (count // 4096 + 1)
+        for index, role in enumerate(("s", "v0", *self.roles)):
+            path = self.root / "raw" / role / units.TRAINING_FILE
+            path.parent.mkdir(parents=True)
+            path.write_bytes(rules.pack([value * (1 + index * 1e-3) for value in base[:count]]))
+
+    def head(self, child=None, reasons=None):
+        head = object.__new__(art.Head)
+        head.kind, head.request, head.raw, head.head = "training", self.request, self.root / "raw", "training"
+        head.child, head.failures = child or dict(incomplete={}, contract={}, actions=[]), []
+        head.context = dict(out=self.root, v2=None)
+        head.pool = SimpleNamespace(submit=lambda *_: SimpleNamespace(result=lambda: reasons))
+        head.second_limits()
+        return head
+
+    def digests(self):
+        return {f"{role}/{units.TRAINING_FILE}": art.quant.file_digest(self.root / "raw" / role / units.TRAINING_FILE) for role in self.roles}
+
+    def test_the_unchanged_v2_code_makes_them(self):
+        head = self.head()
+        primary, shadow, *rows = (art.training.decode((self.root / "raw" / role / units.TRAINING_FILE).read_bytes()) for role in ("v0", "s", *self.roles))
+        self.assertEqual(head.context["v2"], art.variants.measure_training(primary, shadow, dict(zip(self.roles, rows))))
+        art.verify_second_limits(self.root, self.digests())
+        document = json.loads((self.root / art.SECOND_LIMITS).read_text(encoding="utf-8"))
+        name = next(iter(document["units"]))
+        document["units"][name]["limits"]["v2"][0] *= 2
+        (self.root / art.SECOND_LIMITS).write_text(json.dumps(document), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "do not follow from their errors"):
+            art.verify_second_limits(self.root, self.digests())
+        with self.assertRaisesRegex(ValueError, "bind other rows"):
+            art.verify_second_limits(self.root, dict(self.digests(), **{f"v-1/{units.TRAINING_FILE}": "0" * 64}))
+
+    def test_a_refused_limit_run_fails_the_rule_with_its_reason(self):
+        head = self.head(reasons="wrong update")
+        self.assertEqual(len(head.failures), 8)
+        self.assertIsNone(head.context["v2"])
+        self.assertIn("wrong update", art.Head.old_rule(head, ["d1-5301"])["d1-5301"])
+        art.verify_second_limits(self.root, self.digests())
+        (self.root / art.SECOND_LIMITS).unlink()
+        stopped = self.head(dict(incomplete={"v-3": dict(grpo="left support")}, contract={}, actions=[]))
+        self.assertEqual(stopped.failures, ["v-3 of the v2 limits is refused outright (left support)"])
 
 
 class StoppedControl(unittest.TestCase):
+    def test_a_control_that_stops_both_objectives_is_refused_with_its_reason(self):
+        frozen = dict(units={}, scales={}, limits=dict(rows=5., factors=5., scalars=5., level=5.))
+        for role in ("control-gate-detached", "control-gate-detached-fp32", "d1-3001"):
+            record = dict(role=role, refused="objective missing: sft; grpo", missing=["sft", "grpo"], errors={})
+            graded = art.grade_record("training", frozen, record)
+            half = graded["fp32" if role.endswith("-fp32") else "bf16"]
+            self.assertTrue(half["refused"], role)
+            self.assertEqual(half["reasons"], ["objective missing: sft; grpo"], role)
+
     def test_a_stopped_objective_is_judged_on_the_other_one(self):
         info = dict(score="rows", field=None, level=True, peak=1., rms=1., v0_same=False)
         entry = dict(score="rows", level=True, exact=False, floor=[.001] * 3, scale=[1.] * 3)

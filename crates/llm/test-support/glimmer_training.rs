@@ -113,7 +113,7 @@ fn second_tokens() -> Vec<u32> {
     tokens
 }
 
-/// The digest of the owner's recorded permission for the second input.
+/// The digest of the owner's recorded permission for the second input and its eight limit runs.
 /// The existing grant covers only the first input, and nothing here extends it.
 fn second_permission(data: &Path) -> Result<String, String> {
     let path = data.join("second_training_input_permission.json");
@@ -122,7 +122,8 @@ fn second_permission(data: &Path) -> Result<String, String> {
     let covers = record["schema"] == "glimmer-second-training-input-permission-v1"
         && record["token_ids_sha256"] == SECOND_TOKENS
         && record["purpose"] == SECOND_PURPOSE
-        && record.as_object().is_some_and(|fields| fields.len() == 6)
+        && record["limit_seeds"] == json!([1, 2, 3, 4, 5, 6, 7, 8])
+        && record.as_object().is_some_and(|fields| fields.len() == 7)
         && ["granted_by", "granted_on", "statement"].iter().all(|key| {
             record[key]
                 .as_str()
@@ -948,13 +949,19 @@ fn glimmer_second_training_input_needs_a_recorded_permission() {
     let path = folder.path().join("second_training_input_permission.json");
     let record = json!({"schema":"glimmer-second-training-input-permission-v1","granted_by":"test",
         "granted_on":"2000-01-01","token_ids_sha256":SECOND_TOKENS,"purpose":SECOND_PURPOSE,
-        "statement":"synthetic"});
-    let mut other = record.clone();
-    other["token_ids_sha256"] = json!("0".repeat(64));
-    fs::write(&path, other.to_string()).unwrap();
-    assert!(second_permission(folder.path())
-        .unwrap_err()
-        .contains("does not cover"));
+        "limit_seeds":[1,2,3,4,5,6,7,8],"statement":"synthetic"});
+    for (key, value) in [
+        ("token_ids_sha256", json!("0".repeat(64))),
+        ("limit_seeds", json!([1, 2, 3, 4, 5, 6, 7])),
+        ("limit_seeds", Value::Null),
+    ] {
+        let mut other = record.clone();
+        other[key] = value;
+        fs::write(&path, other.to_string()).unwrap();
+        assert!(second_permission(folder.path())
+            .unwrap_err()
+            .contains("does not cover"));
+    }
     fs::write(&path, record.to_string()).unwrap();
     let (job, data, grant) = second_supervised(second_permission(folder.path()).unwrap());
     let (first, original, first_grant) = supervised();

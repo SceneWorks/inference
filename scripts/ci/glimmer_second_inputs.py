@@ -3,6 +3,9 @@
 The sealed contract modules accept only the first inputs, so the second ones live here. Their hashes are fixed by
 crates/llm/testdata/glimmer/pass_rules_v3.md. The training input has no recorded permission yet, and this module
 refuses it until the owner's record exists. Nothing here may create that record.
+
+The record must also name eight more reference runs on that input, V1..V8. Section 9 applies the old rule with its own
+limits, and those limits come from these runs. The seed tables of the document do not contain them.
 """
 from __future__ import annotations
 
@@ -12,7 +15,7 @@ import re
 
 from scripts.ci import glimmer_draft_reference_formats as draft, glimmer_quant_reference_artifact as quant
 from scripts.ci import glimmer_training_contract as training
-from scripts.ci.glimmer_pass_rules import INPUTS, token_digest
+from scripts.ci.glimmer_pass_rules import INPUTS, LIMIT_SEEDS, token_digest
 
 ROOT = training.ROOT
 TRAINING_SHA256 = "e429c24d305a8a2518050989930a34851de4247b67c9a6254f8d8342c93442ab"
@@ -23,7 +26,8 @@ TAPS = {"first": (17, 31, 13, 97), "second": (19, 29, 11, 89)}
 TAP_FORMULA = "((19*p + 29*layer + 11*f + (p*f)%89)%257 - 128)/128"
 PERMISSION = training.DATA + "second_training_input_permission.json"
 PERMISSION_SCHEMA = "glimmer-second-training-input-permission-v1"
-PERMISSION_FIELDS = {"schema", "granted_by", "granted_on", "token_ids_sha256", "purpose", "statement"}
+PERMISSION_FIELDS = {"schema", "granted_by", "granted_on", "token_ids_sha256", "limit_seeds", "purpose", "statement"}
+TEXTS = PERMISSION_FIELDS - {"limit_seeds"}
 PURPOSE = "sw-7687-second-synthetic-numerical-training-input-only"
 
 
@@ -54,9 +58,10 @@ def permission(root=ROOT):
     record = json.loads(data)
     if (not isinstance(record, dict) or set(record) != PERMISSION_FIELDS or record["schema"] != PERMISSION_SCHEMA
             or record["token_ids_sha256"] != TRAINING_SHA256 or record["purpose"] != PURPOSE
-            or any(not isinstance(record[key], str) or not record[key].strip() for key in PERMISSION_FIELDS)
+            or record["limit_seeds"] != list(LIMIT_SEEDS)
+            or any(not isinstance(record[key], str) or not record[key].strip() for key in TEXTS)
             or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", record["granted_on"])):
-        raise PermissionMissing("the recorded permission does not cover exactly the second training input")
+        raise PermissionMissing("the recorded permission does not cover exactly the second training input and its eight limit runs")
     return record
 
 

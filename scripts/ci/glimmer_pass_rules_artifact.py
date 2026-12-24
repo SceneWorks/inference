@@ -28,7 +28,7 @@ from scripts.media_campaign_supervisor import canonical
 
 SCHEMA = rules.SCHEMA
 MODULES = ("glimmer_pass_rules", "glimmer_pass_rules_units", "glimmer_pass_rules_model", "glimmer_pass_rules_artifact",
-           "glimmer_pass_rules_reference", "glimmer_second_inputs")
+           "glimmer_pass_rules_reference", "glimmer_pass_rules_rows", "glimmer_pass_rules_rehearsal", "glimmer_second_inputs")
 WORKFLOW = ".github/workflows/glimmer-pass-rules.yml"
 # Files that can change a campaign's bytes or its limits. Changing one retires the limits made before.
 CLOSURE = tuple(dict.fromkeys((
@@ -39,6 +39,8 @@ HEAD_KEYS = ("raw_logits", "candidate_ids", "selector_scores")
 WORKERS = 6
 MIB = 1024**2
 MAX_MAIN = 512 * MIB
+SECOND_LIMITS = "limits-v2.json"
+REHEARSED = "rehearsal.json"
 
 
 class InvalidRule(ValueError):
@@ -55,7 +57,8 @@ def heads(request):
 def label(request, head):
     name = " ".join((request["kind"], request["build"], *((request["mode"],) if request["kind"] == "adapter" else ()),
                      *((head,) if request["kind"] == "draft" else ())))
-    return name + (" on the second input" if request["input"] == "second" else "")
+    name += " on the second input" if request["input"] == "second" else ""
+    return f"REHEARSAL with synthetic numbers, {name}" if request.get("rehearsal") else name
 
 
 def output_files(kind):
@@ -177,8 +180,8 @@ class Head:
 
     def __init__(self, request, head, raw, child, context, seal, pool):
         self.request, self.head, self.raw, self.child, self.context = request, head, raw, child, context
-        self.kind, self.which, self.seal, self.pool = request["kind"], request["input"], seal, pool
-        self.records = {}
+        self.kind, self.which, self.seal, self.pool = request["kind"], rules.series(request), seal, pool
+        self.records, self.failures = {}, []
         self.shadow = units.Shadow(self.kind, self.files("s"), v0=self.files("v0"))
         self.campaign = rules.Campaign(self.kind, self.shadow.units, self.which)
 
@@ -229,12 +232,14 @@ class Head:
     def old_rule(self, roles):
         """The rule in force today, on the raw BF16 outputs with its own reference and limits."""
         context, reference = self.context, self.paths("v0")
+        if self.kind == "training" and context["v2"] is None:
+            return dict.fromkeys(roles, "the second input has no v2 limits: " + "; ".join(self.failures))
         if self.kind == "training":
             pending = {role: self.pool.submit(old_training, self.paths(role)[units.TRAINING_FILE], reference[units.TRAINING_FILE],
                                               context["v2"], self.child["contract"], self.child["actions"]) for role in roles}
         elif self.kind == "draft":
             pending = {role: self.pool.submit(old_draft, self.paths(role), reference, str(context["receipts"][self.head]),
-                                              str(context["draft_snapshot"]), self.which) for role in roles}
+                                              str(context["draft_snapshot"]), self.request["input"]) for role in roles}
         else:
             pending = {role: self.pool.submit(old_adapter, self.paths(role), reference, context["adapter"]) for role in roles}
         return {role: item.result() for role, item in pending.items()}
@@ -243,8 +248,13 @@ class Head:
         """s from A, T from B, seal, then everything else."""
         kind, which, campaign = self.kind, self.which, self.campaign
         if campaign.scale(self.step("a")) is not None:
-            campaign.limit(self.step("b"))
+            errors = self.step("b")
+            campaign.limit(errors)
+            # From here on a score exists, so nobody may repeat these seeds (section 9).
+            self.context["scored"].touch()
         sealed = campaign.seal(self.seal)
+        if rules.limit_roles(kind, self.request["input"]):
+            self.second_limits()
         rest = [role for role in rules.roles(kind, self.request["mode"], which) if role != "s" and role not in self.records]
         self.read(rest)
         plain = [role for role in rest if not role.endswith("-fp32") and rules.role_set(role) in ("d1", "d2", "control")]
@@ -257,9 +267,33 @@ class Head:
         if campaign.limits is not None:
             result["grades"] = {role: self.grade(role) for role in rest}
             result["limit_ratios"] = self.limit_ratios()
-        result["verdict"] = verdict(self.request, campaign, result["grades"], old)
+        result["verdict"] = verdict(self.request, campaign, result["grades"], old, self.failures)
         result["outcome"] = rules.first_line(result["label"], result["verdict"])
         return result
+
+    def second_limits(self):
+        """The v2 limits of the second training input, from V1..V8 on that input and the unchanged v2 code.
+
+        They serve only the old rule in condition 3 of section 9. No set and no other limit reads these outputs.
+        """
+        roles = rules.limit_roles(self.kind, self.request["input"])
+        path = {role: self.paths(role)[units.TRAINING_FILE] for role in ("v0", "s", *roles)}
+        missing = self.child["incomplete"]
+        checks = {role: self.pool.submit(check_training, path[role], self.child["contract"], self.child["actions"])
+                  for role in roles if role not in missing}
+        self.failures += [f"{role} of the v2 limits is refused outright ({reason})" for role in roles
+                          for reason in ("; ".join(missing[role].values()) if role in missing else checks[role].result(),) if reason]
+        measured = None
+        if not self.failures:
+            primary, shadow, *rows = (training.decode(Path(path[role]).read_bytes()) for role in ("v0", "s", *roles))
+            try:
+                measured = variants.measure_training(primary, shadow, dict(zip(roles, rows, strict=True)))
+            except ValueError as error:
+                self.failures.append(f"the v2 limits cannot be computed ({error})")
+        self.context = dict(self.context, v2=measured)
+        write_json(self.context["out"] / SECOND_LIMITS, dict(
+            schema=SCHEMA + "-second-v2", failures=self.failures, units=measured,
+            sha256={role: quant.file_digest(Path(path[role])) for role in roles}))
 
     def ungraded_planes(self):
         """Distances of residual and adapted to S. They are published and decide nothing (section 6.2)."""
@@ -270,7 +304,7 @@ class Head:
                 s = units.plain(Path(shadow[name]).read_bytes())
                 result[f"{target}.{plane}"] = {
                     role: attempt_distances(units.plain(Path(self.paths(role)[name]).read_bytes()), s)
-                    for role in rules.roles("adapter", self.request["mode"], self.which) if role != "s"}
+                    for role in self.records}
         return result
 
     def limit_ratios(self):
@@ -303,6 +337,9 @@ def attempt_distances(x, s):
 def grade_record(kind, frozen, record):
     """Grade one measured reference output like a native one."""
     errors, reasons = record["errors"], [record["refused"]] if record["refused"] else []
+    if errors == {}:
+        # Both objectives stopped, so no unit is left. The native proof refuses that, and so does every check here.
+        errors = None
     if errors is not None and record["missing"]:
         # A stopped control is judged on the units of its other objective only (section 4.4).
         frozen = dict(frozen, scales={name: frozen["scales"][name] for name in errors},
@@ -323,12 +360,13 @@ def refusals(graded):
     return {name: bool(value) if name == "verify_witnesses" else value["refused"] for name, value in graded.items()}
 
 
-def verdict(request, campaign, grades, old):
-    kind, which, mode = request["kind"], request["input"], request["mode"]
+def verdict(request, campaign, grades, old, extra=()):
+    """extra: reasons beside the sets that make the campaign fail, such as missing v2 limits of the second input."""
+    kind, which, mode = request["kind"], rules.series(request), request["mode"]
     if campaign.limits is None:
         return dict(valid=False, failed_conditions=["limits"],
-                    conditions=dict(limits=dict(passed=False, failures=campaign.failures)))
-    failures = [f"set B variant {role} is refused outright ({row['refused']}), so T is infinite"
+                    conditions=dict(limits=dict(passed=False, failures=[*campaign.failures, *extra])))
+    failures = [*extra] + [f"set B variant {role} is refused outright ({row['refused']}), so T is infinite"
                 for role, row in campaign.b.items() if row["refused"]]
 
     def refused(role):
@@ -354,12 +392,30 @@ def write_json(path, value):
     return hashlib.sha256(data).hexdigest()
 
 
-def compute_report(request, out, child, context):
-    """Write limits.<head>.json, errors.<head>.jsonl and report.json. Returns the report."""
-    results = {}
+def notes(request, heads):
+    """What a reader of the report must know beside the verdicts."""
+    result = ["Structural variants do not permute or tile the reductions of the training losses. Section 3.3 names contracted "
+              "dimensions, softmax, sigmoid, SiLU, RMS norms and attention tiles only."] if request["kind"] == "training" else []
+    if request["kind"] == "draft":
+        result.append("Candidate check: the condition `within twice the largest logit error of that row from the reference cutoff` "
+                      "can never refuse a result whose IDs are the top 16 of its own logits. It follows by arithmetic (section 5.2).")
+    if request["kind"] == "training":
+        found = [f"{role}: {row['unit']} {row['metric']}" for head in heads.values() for role, graded in head["grades"].items()
+                 if "fp32" in graded for row in graded["fp32"]["between_constants"]]
+        result.append(f"FP32 half: the exact constant {rules.FP32_LIMIT!r} decides. Section 4.3 prints {rules.FP32_LIMIT_PRINTED}. "
+                      + (f"Accepted between the two: {', '.join(found)}." if found else "No distance lies between the two limits."))
+    return result
+
+
+def compute_report(request, raw, out, child, context):
+    """Write limits.<head>.json, errors.<head>.jsonl and report.json. Returns the report.
+
+    raw: every output of the child. context["scored"] is created as soon as the first score exists.
+    """
+    results, context = {}, dict(context, out=out)
     with ProcessPoolExecutor(max_workers=WORKERS) as pool:
         for head in heads(request):
-            step = Head(request, head, out / "raw", child, context,
+            step = Head(request, head, raw, child, context,
                         lambda document, head=head: write_json(out / f"limits.{head}.json", document), pool)
             results[head] = step.compute()
             with (out / f"errors.{head}.jsonl").open("x", encoding="utf-8", newline="\n") as stream:
@@ -370,7 +426,8 @@ def compute_report(request, out, child, context):
     valid = {head: result["verdict"]["valid"] for head, result in results.items()}
     report = dict(schema=SCHEMA, valid=all(valid.values()), valid_heads=valid,
                   outcome=" ".join(result["outcome"] for result in sorted(results.values(), key=lambda r: r["verdict"]["valid"])),
-                  coverage=rules.TRAINING_SUMMARY if request["kind"] == "training" else None, heads=results)
+                  coverage=rules.TRAINING_SUMMARY if request["kind"] == "training" else None, notes=notes(request, results),
+                  rehearsal=bool(request.get("rehearsal")), heads=results)
     write_json(out / "report.json", report)
     return report
 
@@ -380,6 +437,7 @@ def summary(report):
     lines = [f"## {report['outcome']}", ""]
     if report["coverage"]:
         lines += [report["coverage"], ""]
+    lines += [line for note in report["notes"] for line in ("- " + note, "")]
     for result in report["heads"].values():
         lines += [f"### {result['label']}", "", "| Score | Limit T | Ceiling |", "|---|---|---|"]
         lines += [f"| {name} | {(result['limits'] or {}).get(name, 'undefined')} | {ceiling} |"
@@ -395,30 +453,27 @@ def summary(report):
 # --- Publication (section 7) ---------------------------------------------------------------------------------------
 
 
-def publish(request, out, rows):
-    """Keep S and V0 beside the limits, move the other published outputs to `rows`, and delete the rest.
+def publish(request, raw, out, rows):
+    """Copy S and V0 beside the limits and the other published outputs to `rows`. The raw folder stays complete.
 
-    Every deleted output keeps its errors and SHA-256 in errors.<head>.jsonl.
+    Every other output keeps its errors and SHA-256 in errors.<head>.jsonl.
     """
-    keep = set(rules.published(request["kind"], request["mode"], request["input"]))
     files = {}
-    for folder in sorted((out / "raw").iterdir()):
-        if folder.name in ("s", "v0"):
-            continue
-        if folder.name in keep:
-            target = rows / folder.name
-            shutil.move(folder, target)
+    for role in (*rules.published(request["kind"], request["mode"], rules.series(request)),
+                 *rules.limit_roles(request["kind"], request["input"])):
+        beside = role in ("s", "v0")
+        target = (out / "raw" if beside else rows) / role
+        shutil.copytree(raw / role, target)
+        if not beside:
             files.update({path.relative_to(rows).as_posix(): quant.file_digest(path) for path in sorted(target.rglob("*")) if path.is_file()})
-        else:
-            shutil.rmtree(folder)
-    if (out / "check").exists():
-        shutil.rmtree(out / "check")
     return files
 
 
 def main_names(request):
     """Every file of the main artifact except the receipt."""
     names = {"report.json", "child.json", "device.json"}
+    names |= {REHEARSED} if request.get("rehearsal") else set()
+    names |= {SECOND_LIMITS} if rules.limit_roles(request["kind"], request["input"]) else set()
     for head in heads(request):
         names |= {f"limits.{head}.json", f"errors.{head}.jsonl"}
         for role in ("s", "v0"):
@@ -434,9 +489,48 @@ def close(a, b):
     return a == b or type(a) in (int, float) and type(b) in (int, float) and math.isclose(a, b, rel_tol=1e-9)
 
 
-def verify_head(request, root, head, result, receipt_rows):
-    """Recompute s, T and the verdict from the published errors, and the units from the raw S and V0 rows."""
-    kind, which = request["kind"], request["input"]
+def read_records(root, head):
+    """errors.<head>.jsonl as {role: record}."""
+    records = {}
+    with (root / f"errors.{head}.jsonl").open(encoding="utf-8") as stream:
+        for line in stream:
+            record = json.loads(line)
+            if record["role"] in records:
+                raise ValueError("duplicate output in the error log")
+            records[record["role"]] = record
+    return records
+
+
+def verify_second_limits(root, receipt_rows):
+    """Recompute the v2 limits of the second training input from S, V0 and the published errors of V1..V8."""
+    document, roles = quant.read_json(root / SECOND_LIMITS), rules.limit_roles("training", "second")
+    if document["schema"] != SCHEMA + "-second-v2" or document["sha256"] != {
+            role: receipt_rows[f"{role}/{units.TRAINING_FILE}"] for role in roles}:
+        raise ValueError("the v2 limits of the second input bind other rows")
+    if (document["units"] is None) != bool(document["failures"]):
+        raise ValueError("the v2 limits of the second input hide a failure")
+    if document["units"] is not None:
+        primary, shadow = (training.decode((root / "raw" / role / units.TRAINING_FILE).read_bytes()) for role in ("v0", "s"))
+        found = set()
+        for key, scalar, (a, b) in variants.units([primary, shadow]):
+            entry = document["units"][key]
+            errors = [entry["errors"][role] for role in ("v0", *roles)]
+            expected = dict(v1=variants.training_bounds(a, scalar, errors[:1]), v2=variants.training_bounds(a, scalar, errors))
+            pairs = [(errors[0], variants.unit_errors(a, b, scalar)), *((entry["limits"][name], expected[name]) for name in expected)]
+            if any(len(x) != len(y) or not all(map(close, x, y)) for x, y in pairs):
+                raise ValueError(f"the v2 limits of the second input do not follow from their errors: {key}")
+            found.add(key)
+        if found != set(document["units"]):
+            raise ValueError("the v2 limits of the second input name other units")
+    return document
+
+
+def verify_head(request, root, head, result, receipt_rows, child, factors):
+    """Recompute s, T and the verdict from the published errors, and the units from the raw S and V0 rows.
+
+    The old rule's results and the arithmetic refusals of other outputs need their raw rows. verify_rows recomputes them.
+    """
+    kind, which = request["kind"], rules.series(request)
     path = root / f"limits.{head}.json"
     if quant.file_digest(path) != result["limits_sha256"]:
         raise ValueError("the report names other limits")
@@ -447,18 +541,15 @@ def verify_head(request, root, head, result, receipt_rows):
             set(info) != set(sealed[name]) or not all(close(info[key], sealed[name][key]) for key in info)
             for name, info in shadow.units.items()):
         raise ValueError("the sealed units do not follow from the published S and V0 rows")
-    records = {}
-    with (root / f"errors.{head}.jsonl").open(encoding="utf-8") as stream:
-        for line in stream:
-            record = json.loads(line)
-            if record["role"] in records:
-                raise ValueError("duplicate output in the error log")
-            records[record["role"]] = record
+    records = read_records(root, head)
     if set(records) != set(rules.roles(kind, request["mode"], which)) - {"s"}:
         raise ValueError("the error log does not cover every output")
     lookup = locate(root / "raw", kind, "v0", head)
     if records["v0"]["sha256"] != {name: quant.file_digest(lookup(name)) for name in output_files(kind)}:
         raise ValueError("the error log binds other V0 rows")
+    if bool(arithmetic(kind, {name: str(lookup(name)) for name in output_files(kind)}, child, factors)) != bool(records["v0"]["refused"]):
+        raise ValueError("the arithmetic verdict of V0 does not follow from its rows")
+    extra = verify_second_limits(root, receipt_rows)["failures"] if rules.limit_roles(kind, request["input"]) else ()
     for role, record in records.items():
         for name, sha in record["sha256"].items():
             published = receipt_rows.get(locate(Path(), kind, role, head)(name).as_posix())
@@ -479,12 +570,79 @@ def verify_head(request, root, head, result, receipt_rows):
     if campaign.limits is not None:
         grades = {role: grade_record(kind, campaign.frozen(), record) for role, record in records.items()
                   if rules.role_set(role) not in ("a", "b")}
-    if json.loads(json.dumps(grades)) != result["grades"] or verdict(request, campaign, grades, result["old_rule"]) != result["verdict"]:
+    if json.loads(json.dumps(grades)) != result["grades"] or verdict(request, campaign, grades, result["old_rule"], extra) != result["verdict"]:
         raise ValueError("the published verdict does not follow from the published errors")
     if (result["fp32_limit"] != (rules.FP32_LIMIT if kind == "training" else None)
             or result["outcome"] != rules.first_line(result["label"], result["verdict"])):
         raise ValueError("the published outcome does not follow from its verdict")
     return dict(units=sealed, scales=document["scales"], limits=document["limits"])
+
+
+def arithmetic(kind, paths, child, factors):
+    """None, or why the exact arithmetic of one output refuses it."""
+    if kind == "training":
+        return check_training(paths[units.TRAINING_FILE], child["contract"], child["actions"])
+    return check_witnesses(paths, factors) if kind == "adapter" else None
+
+
+class Published:
+    """The raw folder of a campaign, as its two artifacts split it."""
+
+    def __init__(self, main, rows):
+        self.main, self.rows = main / "raw", rows
+
+    def __truediv__(self, role):
+        return (self.main if role in ("s", "v0") else self.rows) / role
+
+
+def near(a, b, peak):
+    """Two hosts sum in another order. A distance near zero is only as exact as the values it comes from."""
+    return a == b or abs(a - b) <= 1e-9 * max(abs(a), abs(b)) + 1e-12 * peak
+
+
+def verify_rows(bound, rows, context):
+    """Recompute errors, arithmetic refusals and the old rule of every output with published rows.
+
+    bound: the result of verify_directory. context: v2 limits, adapter, draft snapshot and reference receipts, as the
+    campaign had them. Section 7 publishes no rows for the other outputs, so their entries stay those of the report.
+    """
+    request, root, receipt = bound["request"], bound["root"], quant.read_json(bound["root"] / "receipt.json")
+    found = {path.relative_to(rows).as_posix(): quant.file_digest(path) for path in rows.rglob("*") if path.is_file()}
+    if found != receipt["rows"]:
+        raise ValueError("the raw rows differ from the campaign receipt")
+    kind, series = request["kind"], rules.series(request)
+    if rules.limit_roles(kind, request["input"]):
+        context = dict(context, v2=quant.read_json(root / SECOND_LIMITS)["units"])
+    roles = [role for role in rules.published(kind, request["mode"], series) if role != "s"]
+    counts = {}
+    with ProcessPoolExecutor(max_workers=WORKERS) as pool:
+        for head in heads(request):
+            step = Head(request, head, Published(root, rows), bound["child"], context, None, pool)
+            records, result, checks = read_records(root, head), bound["report"]["heads"][head], step.outright(roles)
+            for role in roles:
+                record, lookup, reason, errors = records[role], step.files(role), checks[role], None
+                if record["sha256"] != {name: quant.file_digest(lookup(name)) for name in output_files(kind)}:
+                    raise ValueError(f"{role}: the error log binds other rows")
+                try:
+                    errors = step.shadow.measure_data(units.load(kind, lookup), tuple(record["missing"]))
+                except rules.Refused as error:
+                    reason = str(error)
+                if bool(reason) != bool(record["refused"]):
+                    raise ValueError(f"{role}: the report hides or invents an arithmetic refusal")
+                logged = record["errors"]
+                if (errors is None) != (logged is None) or errors is not None and (set(errors) != set(logged) or any(
+                        entry[1:] != logged[name][1:] or len(entry[0]) != len(logged[name][0])
+                        or not all(near(a, b, step.shadow.units[name]["peak"]) for a, b in zip(entry[0], logged[name][0]))
+                        for name, entry in errors.items())):
+                    raise ValueError(f"{role}: the logged errors do not follow from the rows")
+            plain = [role for role in roles if role in result["old_rule"]]
+            step.failures = ["see " + SECOND_LIMITS]
+            for role, reason in step.old_rule(plain).items():
+                if bool(reason) != bool(result["old_rule"][role]):
+                    raise ValueError(f"{role}: the old rule decides otherwise on the published rows")
+            counts[head] = dict(recomputed=len(roles), only_in_report=len(records) - len(roles), old_rule_recomputed=len(plain),
+                                old_rule_only_in_report=len(result["old_rule"]) - len(plain))
+    return counts
 
 
 def verify_directory(root, coordinate, *, require_valid=None):
@@ -509,17 +667,25 @@ def verify_directory(root, coordinate, *, require_valid=None):
     expected = dict(schema=SCHEMA, plan=receipt["plan"], plan_sha256=hashlib.sha256(canonical(receipt["plan"])).hexdigest(),
                     run_id=coordinate["run_id"], run_attempt=coordinate["run_attempt"], valid=report["valid"],
                     outcome=report["outcome"], references=receipt["references"], device=device, argv=receipt["argv"],
-                    supervision=receipt["supervision"], rows=receipt["rows"],
+                    supervision=receipt["supervision"], rows=receipt["rows"], execution=receipt["execution"],
                     files={name: quant.file_digest(root / name) for name in sorted(names)})
-    if receipt != expected or child["request"] != request or child["schema"] != SCHEMA:
+    if receipt != expected or child["request"] != controller.executed_request(request) or child["schema"] != SCHEMA:
         raise ValueError("pass rule receipt identity or files differ")
+    execution = receipt["execution"]
+    if request.get("report_only", dict(execution, run_id=coordinate["run_id"], run_attempt=coordinate["run_attempt"])) != execution:
+        raise ValueError("the receipt names another execution of the child")
     controller.verify_execution(receipt["plan"], device, receipt["supervision"], receipt["argv"])
     if set(report["heads"]) != set(heads(request)):
         raise ValueError("the report does not cover every head")
-    bound = {head: verify_head(request, root, head, report["heads"][head], receipt["rows"]) for head in heads(request)}
+    bound = {head: verify_head(request, root, head, report["heads"][head], receipt["rows"], child, receipt["plan"]["adapter"])
+             for head in heads(request)}
+    if report["notes"] != notes(request, report["heads"]) or report["rehearsal"] is not bool(request.get("rehearsal")):
+        raise ValueError("the report lacks its notes")
     valid = {head: result["verdict"]["valid"] for head, result in report["heads"].items()}
     if report["valid_heads"] != valid or report["valid"] is not all(valid.values()):
         raise ValueError("the report hides a failed rule")
+    if require_valid is not None and report["rehearsal"]:
+        raise ValueError("a rehearsal holds synthetic numbers and never limits")
     if require_valid is not None and valid[require_valid] is not True:
         raise InvalidRule("these limits failed their validation, so the old rule stays in force. " + report["outcome"])
     return dict(request=request, report=report, heads=bound, child=child, root=root, coordinate=coordinate,
