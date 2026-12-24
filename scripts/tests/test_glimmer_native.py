@@ -609,7 +609,7 @@ class NativeGlimmerMetadata(unittest.TestCase):
             self.assertEqual((out/'receipt.json').read_bytes(),contents['receipt.json'].encode())
             plan.assert_called_once_with('draft',document['request'],SOURCE,replay=True)
             refs.assert_called_once()
-            replay.assert_called_once_with('draft',out,document,{},1,1,None)
+            replay.assert_called_once_with('draft',out,document,{},1,1,None,None)
         with tempfile.TemporaryDirectory() as temporary, mock.patch.object(controller,'git',return_value=SOURCE), \
                 mock.patch.object(controller.native,'repository_identity'), mock.patch.object(controller.adapter_ctrl,'verify_ancestor'), \
                 mock.patch.object(controller.bf16_art,'api',side_effect=(run,meta)), mock.patch.object(controller,'archive_bytes',return_value=data), \

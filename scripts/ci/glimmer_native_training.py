@@ -21,6 +21,7 @@ from scripts.ci import glimmer_reference_history as history, glimmer_training_rm
 from scripts.ci import glimmer_training_forward as forward, glimmer_training_fp32 as fp32
 from scripts.ci import glimmer_training_reference as oracle, model_inference_proofs as native
 from scripts.ci import glimmer_native_misses as misses, glimmer_variants_artifact as variants
+from scripts.ci import glimmer_pass_rules_native as pass_rules
 from scripts.ci.glimmer_quant_reference import mapping_block
 from scripts.ci.model_proof_inputs import assess_inputs, validate_contract
 from scripts.ci.model_proof_resources import metadata_policy_payload
@@ -92,12 +93,13 @@ def exact_request(request, source):
     if (not isinstance(request, dict) or request.get('selection') != NAME or request.get('download_missing') is not True
             or request.get('source_sha') != bridge.exact_sha(source)
             or request.get('mode') not in ('numerical', 'supervised', 'grpo', rms.MODE, forward.MODE, fp32.MODE)
-            or set(request) - {variants.FIELD} != (keys | {'devworks_sha', 'runtime_sha'} if request['mode'] == 'grpo' else keys)):
+            or set(request) - {variants.FIELD, pass_rules.FIELD} != (keys | {'devworks_sha', 'runtime_sha'} if request['mode'] == 'grpo' else keys)):
         raise ValueError('expected a single exact native training selection and source')
     variants.requested(request, None if request['mode'] == 'numerical' else request['mode'])
     policy = request['policy']
     if policy not in POLICIES or request['backend'] != ('mlx' if policy.startswith('mlx-') else 'candle-cuda'):
         raise ValueError('wrong native device policy')
+    pass_rules.requested(request, None if request['mode'] == 'numerical' else request['mode'])
     if policy in BOUNDED_MLX and request['mode'] not in ('numerical', 'supervised', rms.MODE, fp32.MODE):
         raise ValueError('bounded MLX training requires the fixed numerical or supervised case')
     if policy in STAGED_GRPO and request['mode'] != 'grpo':
@@ -243,12 +245,14 @@ def plan_for_source(request, identity, *, replay_consumer=None):
              snapshots.SUPPLEMENT, 'scripts/ci/glimmer_model_snapshot.py', 'scripts/ci/glimmer_adapter_reference_formats.py',
              'scripts/ci/model-input-readers.json', 'scripts/ci/model_proof_inputs.py',
              'crates/llm/test-support/glimmer_training.rs', 'Cargo.lock', 'rust-toolchain.toml',
-             *variants.plan_sources(request, source)]
+             *variants.plan_sources(request, source), *pass_rules.plan_sources(request, source)]
     if request['mode'] == rms.MODE:
         paths.extend(rms.SOURCES[request['backend']])
     if request['mode'] == forward.MODE:
         paths.extend(forward.SOURCES)
-    if request['mode'] == fp32.MODE:
+    # The v3 pass rules run the same binary with BF16 and then with FP32 activations.
+    both = pass_rules.requested(request) is not None
+    if request['mode'] == fp32.MODE or both:
         paths.extend(fp32.SOURCES[request['backend']])
     runner = guard.RUNNERS[request['backend']]
     if (BOUNDED_MLX | STAGED_GRPO).get(request['policy'], request['policy']) == 'mlx-nax-cv-validation':
@@ -264,7 +268,7 @@ def plan_for_source(request, identity, *, replay_consumer=None):
         extra['mlx_512_estimate'] = mlx_512_estimate(staged, policy)
         if request['mode'] == rms.MODE:
             extra['mlx_rms_estimate'] = rms.mlx_estimate(extra['mlx_512_estimate'], policy)
-    if request['mode'] == fp32.MODE:
+    if request['mode'] == fp32.MODE or both:
         extra['fp32_estimate'] = fp32.estimate(request['backend'], staged, policy, extra.get('mlx_512_estimate'))
     if request['policy'] in BOUNDED_MLX or request['policy'] in STAGED_GRPO:
         paths.extend('crates/llm/mlx-llm/src/' + name for name in (
@@ -543,6 +547,32 @@ def child_result(doc, out, context, reference, expected, limits=None):
     return dict(status, comparison_sha256=bridge.sha(report), child_sha256=bridge.sha(child))
 
 
+def pass_rules_result(doc, work, children, manifest, reference, expected, bound, old):
+    """Record or grade the two halves of one binary under the v3 pass rules (sections 4 and 10.1)."""
+    request = doc['request']
+    folder = pass_rules.assemble_training(work / 'pass-rules-rows', *children)
+    child = pass_rules.check_training_rows(folder, request['source_sha'])
+    coordinate = request['training_reference']
+    report = artifact.checked_result(reference, *(coordinate[k] for k in ('source_sha', 'run_id', 'run_attempt', 'gpu')))
+    if (child['manifest'] != manifest or report['receipt_sha256'] != expected or digest(reference/'manifest.json') != manifest):
+        raise ValueError('reference changed during native execution')
+    if pass_rules.mode(request) == 'record':
+        raise pass_rules.Recorded()
+    graded = dict(training=pass_rules.grade_training(bound['training'], folder, request['backend'], reference, old))
+    pass_rules.recheck(bound)
+    pass_rules.report(graded)
+    try:
+        pass_rules.require_accepted(graded)
+    except ValueError as error:
+        error.pass_rules = graded
+        misses.explain(error, lambda: misses.training_rows(reference, (folder / 'native.f32le').read_bytes(), old))
+        raise
+    write(work / 'comparison.json', graded)
+    return dict(comparison=pass_rules.rules.SCHEMA, comparison_sha256=bridge.sha(graded), pass_rules=graded,
+                native_sha256=digest(folder / 'native.f32le'), fp32_native_sha256=digest(folder / 'fp32.native.f32le'),
+                child_sha256=digest(folder / 'receipt.json'), fp32_child_sha256=digest(folder / 'fp32.receipt.json'))
+
+
 def verify_served_adapter(out, mode, expected, row):
     # Resume reads the first checkpoint directly. Only the final serving
     # reload goes through Weights::from_file in this proof process.
@@ -715,6 +745,12 @@ def execute(doc):
     if variants.requested(request) is not None:
         limits = variants.fetch(request[variants.FIELD], work / 'limits', 'training', 'bf16', 'native-bf16kv',
                                 dict(training=(request['training_reference'], reference, expected)), source)
+    v3 = pass_rules.fetch_limits(request, work / 'pass-rules', source)
+    old = None
+    if v3 is not None:
+        pass_rules.check_coverage('training', v3['training'], reference)
+        old = pass_rules.old_training_limits(v3['training'], work / 'old-limits', request['training_reference'], reference,
+                                             expected, source)
     phase('snapshot')
     snapshot = snapshots.stage_bf16(doc, work / 'disk.json')
     context = dict(source=source, manifest=digest(reference/'manifest.json'), job_id=f'train-{run}-{attempt}',
@@ -727,6 +763,8 @@ def execute(doc):
         context['fp32_diagnostic'] = True
     elif diagnostic:
         context['rms_diagnostic'] = True
+    elif pass_rules.requested(request) is not None:
+        context['pass_rules'] = pass_rules.training_context(request, v3)
     phase('build')
     if doc['draw']:
         with stage('draw-build'):
@@ -769,6 +807,25 @@ def execute(doc):
         executed = native.verify_execution(proof, output)
         phase('inputs')
         inputs = assess_inputs(proof, output)
+        if 'pass_rules' in context:
+            # The FP32 half of section 4.3: the same binary, model and inputs, with FP32 activations only.
+            phase('guarded-execution')
+            # Each claim and its logs keep their own directory.
+            shadow = native.owned_output(work / 'training-fp32', work)
+            audit = native.owned_output(work / 'fp32-audit', work)
+            shadow_env = dict(env, **fp32.ENVIRONMENT[backend], GLIMMER_TRAINING_OUTPUT_DIR=str(shadow),
+                              GLIMMER_TRAINING_CONTEXT=json.dumps(dict(context, fp32_diagnostic=True)))
+            shadow_env.pop('SCENEWORKS_METAL_EXECUTION_LOCK_FD', None)
+            with stage('guarded-execution', work=work):
+                fp32_supervision = run_child(argv, backend, load_policy(work/'policy.json'), audit, shadow_env, label='training')
+            phase('supervision')
+            guard.verify_supervision(doc, fp32_supervision, argv)
+            phase('execution')
+            fp32_output = '\n'.join((audit / ('training.' + file)).read_text(encoding='utf-8') for file in ('stdout.log','stderr.log'))
+            if native.verify_execution(proof, fp32_output) != executed:
+                raise ValueError('the FP32 half ran on another device')
+            phase('inputs')
+            fp32_inputs = assess_inputs(proof, fp32_output)
         phase('source-replay')
         snapshots.verify_bf16_bytes(doc, snapshot)
         if (digest(binary) != binary_sha or plan(request, source) != doc or
@@ -776,15 +833,24 @@ def execute(doc):
             raise ValueError('source, native executable or draw producer changed')
         phase('result-replay')
         try:
-            result = child_result(doc, child, context, reference, expected, limits)
+            if 'pass_rules' in context:
+                rows = work / 'pass-rules-rows'
+                result = pass_rules_result(doc, work, (child, shadow), context['manifest'], reference, expected, v3, old)
+            else:
+                rows = child
+                result = child_result(doc, child, context, reference, expected, limits)
         except ValueError as error:
             # Only the numerical case has a miss table. Its tensors come from the published
             # synthetic job, never from prompts, draws or served adapters.
             temp = Path(os.environ['RUNNER_TEMP'])
-            misses.retain(error, temp / f'{NAME}-diagnostic-{run}-{attempt}', child, doc, run, attempt)
+            misses.retain(error, temp / f'{NAME}-diagnostic-{run}-{attempt}', rows, doc, run, attempt, executable_sha256=binary_sha)
             raise
         phase('reader-binding')
         verify_readers(doc, inputs, snapshot, reference, context['manifest'], child, result)
+        if 'pass_rules' in context:
+            verify_readers(doc, fp32_inputs, snapshot, reference, context['manifest'], shadow, result)
+            write(work / 'evidence-fp32.json', dict(supervision=fp32_supervision, inputs=fp32_inputs))
+            result.update(fp32_supervision_sha256=bridge.sha(fp32_supervision), fp32_inputs_sha256=bridge.sha(fp32_inputs))
         if request['mode'] == forward.MODE:
             phase('teacher')
             with stage('teacher'):
