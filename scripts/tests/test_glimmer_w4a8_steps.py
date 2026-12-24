@@ -1,10 +1,17 @@
 """Own-input W4A8 step check: request, capture, report and offline synthetic separation."""
+import base64
+from contextlib import redirect_stdout
 from copy import deepcopy
 import importlib.util
+import io
 import json
+import math
+import os
 from pathlib import Path
 import re
 import struct
+import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -15,6 +22,7 @@ from scripts.ci import glimmer_quant_reference_formats as formats
 from scripts.ci import glimmer_w4a8_steps as steps
 
 SOURCE = 'a' * 40
+SYNTHETIC = 'GLIMMER_W4A8_STEPS_SYNTHETIC'  # Set only in the child process that may import PyTorch.
 CAPTURE = 'crates/llm/candle-llm/src/models/llama/glimmer_components/steps.rs'
 
 
@@ -32,6 +40,10 @@ def passing(q4):
         for layer in layers.values():
             for groups in layer['spans'].values():
                 for group, rows in groups.items():
+                    if group == 'rounding':
+                        groups[group] = {step: dict(values=count, permitted=count//50, expected=count/250, native=9, reference=8,
+                                                    controls=dict.fromkeys(steps.ROUNDING_CONTROLS, count//9)) for step, count in rows.items()}
+                        continue
                     groups[group] = {step: [int(group == 'controls'), count] for step, count in rows.items()}
             if 'pack' in layer:
                 layer['pack'] = {step: [0, count] for step, count in layer['pack'].items()}
@@ -111,7 +123,10 @@ class Protocol(unittest.TestCase):
             _, policy = ctrl.exact_request(request(mode), SOURCE)
             plan = dict(request=request(mode), policy=policy)
             report = dict(schema=steps.SCHEMA, accepted=True, plan_sha256='d'*64, torch='2.11.0+cu130', mode=mode,
-                          device_uuid=policy['cudaDeviceUuid'], peak_allocated_bytes=1, peak_reserved_bytes=2, cases=passing(q4))
+                          device_uuid=policy['cudaDeviceUuid'], peak_allocated_bytes=1, peak_reserved_bytes=2, cases=passing(q4),
+                          failures=dict(count=0, first=[]), files=dict.fromkeys(steps.sizes(q4), 'e'*64),
+                          samples={f'long.{layer}.{key}': base64.b64encode(bytes(size)).decode()
+                                   for layer in steps.LAYERS for key, size in steps.sample_sizes().items()})
             ctrl.components.verify_report(plan, report, 'd'*64, None)
             span = report['cases']['long']['0']['spans']['17135-17167']
             self.assertEqual({key.split('.')[0] for key in span['controls']}, {'rope-bf16', 'codes-truncated', 'scale-128'})
@@ -128,6 +143,14 @@ class Protocol(unittest.TestCase):
                     ('reference .* attention', lambda r, s: s['reference']['attention'].__setitem__(0, 1)),
                     ('controls .* rope-bf16.k_rope', lambda r, s: s['controls']['rope-bf16.k_rope'].__setitem__(0, 0)),
                     ('controls .* scale-128.down', lambda r, s: s['controls']['scale-128.down'].__setitem__(0, 0)),
+                    ('rounding .* native down', lambda r, s: s['rounding']['down'].update(native=s['rounding']['down']['permitted']+1)),
+                    ('rounding .* reference o:', lambda r, s: s['rounding']['o'].update(reference=s['rounding']['o']['permitted']+1)),
+                    ('rounding .* weight-fp32 down', lambda r, s: s['rounding']['down']['controls'].update(
+                        {'weight-fp32': s['rounding']['down']['permitted']})),
+                    ('wrong count: rounding', lambda r, s: s['rounding']['k'].update(expected=s['rounding']['k']['permitted']*.99)),
+                    ('evidence', lambda r, s: r['files'].popitem()),
+                    ('evidence', lambda r, s: r['samples'].update({'long.0.k_rope': ''})),
+                    ('evidence', lambda r, s: r['failures'].update(count=1)),
                     ('incomplete', lambda r, s: s['native'].pop('tap')),
                     ('wrong count', lambda r, s: s['native']['tap'].__setitem__(1, 7)),
                     ('lacks a span', lambda r, s: r['cases']['long']['0']['spans'].pop('8192-8224')),
@@ -137,13 +160,53 @@ class Protocol(unittest.TestCase):
                     ('identity', lambda r, s: r.update(mode='w4a8-bf16kv' if q4 else 'w4a8-q4kv'))):
                 with self.subTest(message), self.assertRaisesRegex(ValueError, message):
                     ctrl.components.verify_report(plan, edit(change), 'd'*64, None)
+            # A failed run prints this report to a log with a fixed cap.
+            self.assertLess(len(ctrl.canonical(report)) + (1 << 16), policy['stdoutCapBytes'])
             if q4:
                 bad = edit(lambda r, s: r['cases']['long']['3']['pack']['kv_offset'].__setitem__(0, 1))
                 with self.assertRaisesRegex(ValueError, 'pack kv_offset'):
                     ctrl.components.verify_report(plan, bad, 'd'*64, None)
 
 
-@unittest.skipUnless(all(importlib.util.find_spec(name) for name in ("torch", "numpy", "safetensors")), "needs PyTorch")
+    def test_failed_check_prints_its_whole_report_and_stays_red(self):
+        fake = SimpleNamespace(torch=SimpleNamespace(
+            bfloat16=None, __version__='2.11.0+cu130', inference_mode=lambda: redirect_stdout(sys.stdout),
+            cuda=SimpleNamespace(max_memory_allocated=lambda: 1, max_memory_reserved=lambda: 2)), QuantReference=lambda *a: None)
+        text = json.loads((formats.DATA / 'geometry.json').read_bytes())['publisher']['int4']['config']
+        for bad in (False, True):
+            cases = passing(True)
+            if bad:
+                for layers in cases.values():
+                    for groups in layers['0']['spans'].values():
+                        for row in groups['native'].values():
+                            row[0] = 1
+            log = io.StringIO()
+            with (tempfile.TemporaryDirectory() as tmp, redirect_stdout(log), mock.patch.object(steps, 'verify_binding'),
+                  mock.patch.object(steps, 'load'), mock.patch.object(steps, 'evidence', return_value=dict(files={}, samples={})),
+                  mock.patch.object(steps, 'check_layer', side_effect=[layer for case in cases.values() for layer in case.values()])):
+                path = Path(tmp) / 'comparison.json'
+                args = (dict(request=request()), 'd'*64, fake, 'GPU', (text, {}, {}, None, None), Path(tmp), path)
+                if bad:
+                    with self.assertRaisesRegex(ValueError, 'failed 407 times'):
+                        steps.main(*args)
+                    self.assertFalse(path.exists())
+                    report = json.loads(log.getvalue())
+                    self.assertEqual((report['accepted'], report['failures']['count'], len(report['failures']['first'])), (False, 407, 100))
+                    self.assertEqual(report['cases'], json.loads(json.dumps(cases)))
+                else:
+                    steps.main(*args)
+                    self.assertTrue(json.loads(path.read_bytes())['accepted'])
+
+    @unittest.skipUnless(all(importlib.util.find_spec(name) for name in ("torch", "numpy", "safetensors")), "needs PyTorch")
+    def test_synthetic_arithmetic_in_its_own_process(self):
+        # Other modules check that their imports do not load PyTorch into this process.
+        result = subprocess.run([sys.executable, '-m', 'unittest', __name__ + '.Synthetic'], cwd=ctrl.ROOT,
+                                env=os.environ | {SYNTHETIC: '1'}, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('skipped', result.stderr)
+
+
+@unittest.skipUnless(SYNTHETIC in os.environ, 'runs in the child process of Protocol')
 class Synthetic(unittest.TestCase):
     """Random operands at the covered positions. Heads and keys have the real size, hidden rows are 512 wide."""
 
@@ -252,6 +315,9 @@ class Synthetic(unittest.TestCase):
                 span, pack = self.check(ref, x, layer, start)
                 self.assertEqual(self.wrong(span['native'] | span['reference'] | pack), set())
                 self.assertEqual(self.wrong(span['controls']), set(span['controls']))
+                for name, row in span['rounding'].items():
+                    self.assertLessEqual(max(row['native'], row['reference']), row['permitted'], name)
+                    self.assertGreater(min(row['controls'].values()), row['permitted'], name)
                 self.assertEqual({name.split('.')[0] for name in span['controls']}, {
                     'codes-truncated', 'scale-128', *(['rope-bf16'] if layer in (0, 49) else []),
                     *(['kv-unquantized'] if q4 and layer in (3, 51) else [])})
@@ -283,7 +349,7 @@ class Synthetic(unittest.TestCase):
                 bad = {**x, key + '.codes': codes.bfloat16(), key + '.scale': scale}
                 self.assertIn(key + ('.codes' if name == 'codes-truncated' else '.scale'),
                               self.wrong(self.check(ref, bad, 49, start)[0]['native']))
-        # One BF16 step beyond the interval in one value of each floating-point output.
+        # The largest value of one row of each floating-point output, 25 percent too large.
         for step in set(steps.WIDTHS) - {'input'}:
             value = x[step].clone()
             row = start if step in steps.HISTORY else 0
@@ -308,15 +374,54 @@ class Synthetic(unittest.TestCase):
         self.assertTrue(torch.equal(steps.bf16(torch, value.double()), value.bfloat16().double()))
         ties = torch.tensor([1 + 2**-8, 1 + 3*2**-8, 1 + 2**-8 + 2**-50], dtype=torch.float64)
         self.assertEqual(steps.bf16(torch, ties).tolist(), [1, 1 + 2**-6, 1 + 2**-7])
-        codes = torch.randint(-127, 128, (4, 6656), generator=self.random).float()
-        weight, scale = self.normal(16, 6656), torch.full((4, 1), .01).half()
-        ref = SimpleNamespace(dense={'p.weight': ('BF16', (16, 6656))}, matrix=lambda name, rows: weight[rows].float())
-        limit = steps.projection_limit(torch, ref, 'p', codes, scale)
-        products = codes[:, None] * weight.float()
-        for order in (products, products.flip(-1), products.sort(-1).values):
-            total = order.cumsum(-1)[..., -1] * scale.float()
-            self.assertFalse(steps.refused(torch, total.bfloat16(), limit).any())
-        self.assertTrue(steps.refused(torch, (total*1.05).bfloat16(), limit).any())
+        for value in (math.inf, math.nan):
+            with self.assertRaisesRegex(ValueError, 'not finite'):
+                steps.finite(torch.tensor([value]))
+        with mock.patch.object(steps, 'bf16', lambda torch, value: value*(1+2**-52)), self.assertRaisesRegex(ValueError, 'not exact on this device'):
+            ref = self.reference(3)
+            self.check(ref, self.capture(ref, 3, 0), 3, 0)
+
+    def test_projection_rounding_separates_defects_at_every_width(self):
+        import numpy as np
+        torch, q = self.torch, self.q
+        for k, cancel in ((4096, False), (6656, False), (19968, False), (19968, True)):
+            n, name = 256, 'p'
+            packed = torch.randint(0, 256, (n, k//2), generator=self.random).byte()
+            scale = (torch.rand(n, k//256, generator=self.random)*.004 + .001).half()
+            offset = (torch.rand(n, k//256, generator=self.random) - 8).half()
+            ref = self.q.QuantReference(dict(text_config={}, vision_config={}), {
+                'p.weight_packed': packed, 'p.weight_scale': scale, 'p.weight_offset': offset}, torch.bfloat16, 'int4', 'w4a8-bf16kv', {})
+            ref.dense = {'p.weight': ('BF16', (n, k))}
+            x = self.normal(32, k)
+            weight = ref.matrix(name, slice(0, n))
+            if cancel:
+                # Remove most of each row's result, so that it is far smaller than its products.
+                basis = torch.linalg.qr(weight.double().T).Q
+                x = (x.double() - .97*(x.double() @ basis) @ basis.T).bfloat16()
+            codes, factor = q.per_token_int8(x)
+            (exact, bound), norm, wrong = steps.projection(torch, q, ref, name, codes, factor)
+            permitted, expected = steps.rounding_limit(torch, exact, norm, k)
+            rounded = steps.bf16(torch, exact)
+            products = (codes.float()[:, None] * weight).numpy()
+            self.assertTrue((products == codes.double()[:, None].numpy() * weight.double().numpy()).all())
+            # FP32 running sums in column order, reversed, and in 64 lanes that are then added.
+            total = np.add.accumulate
+            lanes = total(products.reshape(32, n, -1, 64), 2)[:, :, -1]
+            correct = {'gemm': codes.float() @ weight.T} | {order: torch.from_numpy(value[..., -1].copy()) for order, value in dict(
+                forward=total(products, -1), backward=total(products[..., ::-1], -1), lanes=total(lanes, -1)).items()}
+            share = {}
+            for order, total in correct.items():
+                value = (total*factor.float()).bfloat16()
+                share[order] = int(steps.differs(torch, value, rounded).sum())
+                with self.subTest(k=k, cancel=cancel, order=order):
+                    self.assertLessEqual(share[order], permitted)
+                    self.assertFalse(steps.refused(torch, value, (exact, bound)).any())
+            for control, value in wrong.items():
+                share[control] = int(steps.differs(torch, value, rounded).sum())
+                with self.subTest(k=k, cancel=cancel, control=control):
+                    # Known limit: this defect is not separated when nearly every result cancels.
+                    if not cancel or control != 'accumulator-bf16':
+                        self.assertGreater(share[control], permitted)
 
 
 if __name__ == '__main__':

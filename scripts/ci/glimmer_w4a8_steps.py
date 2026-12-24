@@ -4,8 +4,10 @@ The method, its coverage and its limits are in crates/llm/testdata/glimmer/quant
 """
 from __future__ import annotations
 
-import json
+import base64
+import hashlib
 import math
+import re
 import sys
 
 from scripts.ci import glimmer_quant_reference_artifact as artifact
@@ -24,12 +26,18 @@ HISTORY = ('k_rope', 'v')
 PACK = {'kv_codes': 256, 'kv_meta': 64}  # Bytes per token.
 INPUT = {key: before for key, (_, before) in components.PROJECTIONS.items()}
 KV_TILE = 256
+# Raw rows kept in the report: the last position of the long case, for each layer.
+SAMPLES = ('norm', 'k.codes', 'k.scale', 'k', 'k_norm', 'k_rope', 'v', 'q_norm', 'q_rope', 'attention')
+ROUNDING_CONTROLS = ('activation-bf16', 'accumulator-bf16', 'weight-fp32')
 
 U = 2.**-24
 TINY = 2.**-126
 # Documented maximum errors of CUDA expf, sinf, cosf and rsqrtf (2 ULP) and powf
 # (4 ULP). One ULP is at most 2U relative.
 MATH, POW = 4*U, 8*U
+# Projection rounding check: rounding errors up to LAMBDA standard deviations, and the
+# largest probability with which one correct projection may be refused.
+LAMBDA, REFUSAL = 4, 1e-12
 
 
 def gamma(n):
@@ -101,11 +109,15 @@ def verify_binding(plan, plan_sha, root):
             raise ValueError('captured steps are not from the whole-model output: ' + name)
 
 
+def power(torch, exponent):
+    """Exact FP64 powers of two. ldexp multiplies by a computed power, which a device may round."""
+    return ((exponent.long() + 1023) << 52).view(torch.float64)
+
+
 def bf16(torch, value):
     """Round FP64 once to BF16, ties to even. The result stays FP64."""
-    _, exponent = torch.frexp(value)
-    exponent = (exponent - 8).clamp_min(-133)
-    return torch.ldexp(torch.ldexp(value, -exponent).round(), exponent)
+    exponent = (torch.frexp(value)[1] - 8).clamp(-133, 1015)
+    return (value * power(torch, -exponent)).round() * power(torch, exponent)
 
 
 def refused(torch, actual, limit):
@@ -113,6 +125,13 @@ def refused(torch, actual, limit):
     exact, bound = limit
     actual = actual.double().reshape(exact.shape)
     return ~((actual >= bf16(torch, exact-bound)) & (actual <= bf16(torch, exact+bound)))
+
+
+def finite(value):
+    """A control must be refused for its defect, not for an invalid number."""
+    if not bool(value.isfinite().all()):
+        raise ValueError('W4A8 step control is not finite')
+    return value
 
 
 def differs(torch, actual, target):
@@ -130,16 +149,59 @@ def rms_limit(torch, x, eps, weight=None):
     return exact, exact.abs()*relative
 
 
-def projection_limit(torch, ref, name, codes, scale):
-    """The accumulated codes times stored weights, then one scale product."""
-    codes, scale = codes.double(), scale.double()
+def stored_weight(q, ref, name, rows):
+    """The INT4 weights before their rounding to BF16."""
+    codes = q.unpack4(ref.weight(name + '.weight_packed')[rows]).float()
+    scale, offset = (ref.weight(f'{name}.{part}')[rows].float().unsqueeze(-1) for part in ('weight_scale', 'weight_offset'))
+    return ((codes.reshape(len(codes), -1, 256) + offset) * scale).flatten(1)
+
+
+def projection(torch, q, ref, name, codes, scale):
+    """The exact result, its worst-case bound, the norm of its products and the rounding controls."""
+    wide, factor = codes.double(), scale.double()
+    codes, scale = codes.float(), scale.float()
     n, k = ref.dense[name + '.weight'][1]
-    exact, bound = [], []
+    parts = []
     for first in range(0, n, 1024):
-        weight = ref.matrix(name, slice(first, min(n, first+1024))).double().T
-        exact.append(codes @ weight * scale)
-        bound.append((codes.abs() @ weight.abs() * gamma(k+2) + k*TINY) * scale)
-    return torch.cat(exact, 1), torch.cat(bound, 1)
+        rows = slice(first, min(n, first+1024))
+        single = ref.matrix(name, rows).float().T
+        weight, total = single.double(), codes @ single
+        parts.append((
+            wide @ weight * factor,
+            (wide.abs() @ weight.abs() * gamma(k+2) + k*TINY) * factor,
+            (wide.square() @ weight.square()).sqrt() * factor,
+            ((codes*scale).bfloat16().float() @ single).bfloat16(),
+            (total.bfloat16().float() * scale).bfloat16(),
+            (codes @ stored_weight(q, ref, name, rows).T * scale).bfloat16()))
+    exact, bound, norm, *wrong = (torch.cat(part, 1) for part in zip(*parts))
+    return (exact, bound), norm, dict(zip(ROUNDING_CONTROLS, wrong))
+
+
+def refusal(count, expected):
+    """Natural log of the Chernoff bound on count or more events when expected occur on average."""
+    if count <= expected:
+        return 0.
+    return count - expected - (count*math.log(count/expected) if expected else math.inf)
+
+
+def rounding_limit(torch, exact, norm, k):
+    """How many values of a correct projection may differ from the once-rounded exact result.
+
+    Each code times BF16 weight is exact in FP32, so only k-1 additions and the scale product round.
+    """
+    size = exact.abs()
+    reach = U*(LAMBDA*math.sqrt(k-1)*(size + norm) + size) + k*TINY
+    near = int((bf16(torch, exact-reach) != bf16(torch, exact+reach)).sum())
+    # Distance to the closest rounding midpoint. The spacing halves below a power of two.
+    exponent = torch.frexp(size)[1]
+    step = power(torch, (exponent-8).clamp_min(-133))
+    distance = torch.minimum(((size/step) % 1 - .5).abs()*step, size - power(torch, (exponent-1).clamp_min(-1022)) + step/4)
+    distance = (distance - U*size - k*TINY).clamp_min(0)
+    variance = U*U*((k-1)*size.square() + k*norm.square()/4)
+    expected = float((variance/distance.square()).nan_to_num(1., 1.).clamp_max(1).sum())
+    while refusal(near+1, expected) > math.log(REFUSAL):
+        near += 1
+    return near, expected
 
 
 def rope_limit(torch, x, rows, theta):
@@ -168,7 +230,7 @@ def attention_limit(torch, q, k, v, start, window, tiled):
     blocked = (delta < 0) | (delta >= window if window else False)
     blocked = blocked[:, None].expand(-1, heads//kv, -1).reshape(1, -1, stop-first)
     scores = (q @ k.transpose(1, 2) * dim**-.5).masked_fill(blocked, -math.inf)
-    error = q.abs() @ k.abs().transpose(1, 2) * dim**-.5 * gamma(dim+2)
+    error = q.abs() @ k.abs().transpose(1, 2) * dim**-.5 * gamma(dim+3)
     error = error.masked_fill(blocked, 0).amax(-1, keepdim=True)
     below = scores.amax(-1, keepdim=True) - scores
     weights = (-below).exp()
@@ -214,7 +276,7 @@ def unpack(q, x):
 
 
 def limits(q, ref, x, layer, start, key, value):
-    """The exact value and error bound of every floating-point step, on the captured inputs."""
+    """The exact value and error bound of every other floating-point step, on the captured inputs."""
     torch, cfg = q.torch, ref.text
     prefix = f'model.language_model.layers.{layer}.'
     rows = torch.arange(start, start+len(x['input']), device=x['input'].device)
@@ -227,8 +289,6 @@ def limits(q, ref, x, layer, start, key, value):
         eps = cfg['post_norm_eps' if after.startswith('post_') else 'rms_norm_eps']
         weight = ref.weight(prefix + name + '.weight') if name else None
         result[after] = rms_limit(torch, x[before] if name else heads(x[before]), eps, weight)
-    for name, (module, _) in components.PROJECTIONS.items():
-        result[name] = projection_limit(torch, ref, prefix + module, x[name + '.codes'], x[name + '.scale'])
     # The query scale has its own BF16 rounding and is not captured. Its FP32 product has two roundings.
     scaled = x['q_norm'].double() * cfg['qk_scale_factor']
     theta = cfg['layer_rope_theta'][layer]
@@ -292,9 +352,16 @@ def tally(bad):
 def check_span(q, ref, x, layer, start, history):
     """x holds the captured span rows; history holds every K and V row up to its end."""
     torch = q.torch
+    for step in WIDTHS:
+        captured = x[step].double()
+        if bool((captured.isfinite() & (bf16(torch, captured) != captured)).any()):
+            raise ValueError('FP64 to BF16 rounding is not exact on this device: ' + step)
     packed = 'kv_codes' in x
     key, value = unpack(q, x) if packed else history
-    bounds = limits(q, ref, x, layer, start, key, value)
+    bounds, projections = limits(q, ref, x, layer, start, key, value), {}
+    for name, (module, _) in components.PROJECTIONS.items():
+        bounds[name], *projections[name] = projection(
+            torch, q, ref, f'model.language_model.layers.{layer}.{module}', x[name + '.codes'], x[name + '.scale'])
     rows = list(range(start, start+len(x['input'])))
     # Every floating-point step of the unmodified sealed equations must also pass.
     sealed = components.replay(q, ref, x, dict(position_ids=rows), layer, w4a8=False)
@@ -309,21 +376,39 @@ def check_span(q, ref, x, layer, start, history):
         for part, target in (('codes', codes), ('scale', scale)):
             native[f'{name}.{part}'] = tally(differs(torch, x[f'{name}.{part}'], target))
         for control, (wrong, other) in wrong_activations(torch, x[before]).items():
-            controls[f'{control}.{name}'] = tally(differs(torch, wrong, codes) | differs(torch, other, scale))
+            controls[f'{control}.{name}'] = tally(differs(torch, finite(wrong), codes) | differs(torch, finite(other), scale))
     if ref.text['layer_rope_theta'][layer]:
         for step, wrong in rounded_rope(q, ref, x, layer, start).items():
-            controls[f'rope-bf16.{step}'] = tally(refused(torch, wrong, bounds[step]))
+            controls[f'rope-bf16.{step}'] = tally(refused(torch, finite(wrong), bounds[step]))
     if packed:
         wrong = sealed_attention(q, ref, x, layer, start, *history)
-        controls['kv-unquantized.attention'] = tally(refused(torch, wrong, bounds['attention']))
-    return dict(native=native, reference=reference, controls=controls)
+        controls['kv-unquantized.attention'] = tally(refused(torch, finite(wrong), bounds['attention']))
+    rounding = {}
+    for name, (norm, wrong) in projections.items():
+        exact = bounds[name][0]
+        rounded = bf16(torch, exact)
+        permitted, expected = rounding_limit(torch, exact, norm, WIDTHS[INPUT[name]])
+        # Values that differ from the once-rounded exact result.
+        rounding[name] = dict(values=exact.numel(), permitted=permitted, expected=expected,
+                              native=tally(differs(torch, x[name], rounded))[0],
+                              reference=tally(differs(torch, sealed[name], rounded))[0],
+                              controls={control: tally(differs(torch, finite(value), rounded))[0] for control, value in wrong.items()})
+    return dict(native=native, reference=reference, controls=controls, rounding=rounding)
 
 
 def check_pack(q, x, key, value):
     """Q4 codes, scales and offsets of every global K and V row."""
     torch = q.torch
     joined = torch.cat((key, value), -1)
-    codes, scale, offset = q.fractional_quant(joined, 32)
+    rows = joined.float().reshape(-1, 32)
+    low, high = rows.amin(-1, keepdim=True), rows.amax(-1, keepdim=True)
+    span = torch.where(high > low, high-low, high.abs())
+    # The sealed equation with a tensor divisor. PyTorch CUDA turns division by a Python
+    # number into multiplication by its rounded reciprocal, which can move an FP16 scale.
+    # The native cache divides.
+    scale = (span / torch.tensor(15., device=span.device)).clamp_min(2.**-24).half()
+    offset = (low / scale.float()).half()
+    codes = torch.round(rows / scale.float() - offset.float()).clamp(0, 15)
     meta = x['kv_meta'].reshape(-1, 2)
     return dict(kv_codes=tally(differs(torch, q.unpack4(x['kv_codes']).reshape(-1, 32), codes)),
                 kv_scale=tally(differs(torch, meta[:, :1], scale)), kv_offset=tally(differs(torch, meta[:, 1:], offset)))
@@ -377,7 +462,8 @@ def expected_counts(q4):
                     controls.update({f'rope-bf16.{key}': steps[key] for key in ('q_rope', 'k_rope')})
                 if packed:
                     controls['kv-unquantized.attention'] = steps['attention']
-                blocks[f'{start}-{stop}'] = dict(native=steps | exact, reference=steps, controls=controls)
+                blocks[f'{start}-{stop}'] = dict(native=steps | exact, reference=steps, controls=controls,
+                                                 rounding={key: steps[key] for key in INPUT})
             result[name][str(layer)] = dict(spans=blocks)
             if packed:
                 total = spans[-1][1]
@@ -399,6 +485,21 @@ def failures(cases, q4):
             if (row[0] == 0) if control else (row[0] != 0):
                 found.append(f'{label} {step}: {row[0]} of {row[1]} values refused')
 
+    def rounding(label, rows, counts):
+        if set(rows) != set(counts):
+            raise ValueError('W4A8 step report is incomplete: ' + label)
+        for step, row in rows.items():
+            numbers = [row.get(key) for key in ('native', 'reference', 'permitted')]
+            if (set(row) != {'values', 'permitted', 'expected', 'native', 'reference', 'controls'}
+                    or row['values'] != counts[step] or set(row['controls']) != set(ROUNDING_CONTROLS)
+                    or any(type(value) is not int or not 0 <= value <= counts[step] for value in (*numbers, *row['controls'].values()))
+                    or not isinstance(row['expected'], (int, float)) or not 0 <= row['expected'] < row['permitted']+1
+                    or refusal(row['permitted']+1, row['expected']) > math.log(REFUSAL)):
+                raise ValueError(f'W4A8 step report has a wrong count: {label} {step}')
+            for name, count in dict(native=row['native'], reference=row['reference'], **row['controls']).items():
+                if (count <= row['permitted']) if name in ROUNDING_CONTROLS else (count > row['permitted']):
+                    found.append(f"{label} {name} {step}: {count} of {row['values']} values differ, {row['permitted']} permitted")
+
     expected = expected_counts(q4)
     if set(cases) != set(expected):
         raise ValueError('W4A8 step report lacks a case')
@@ -413,10 +514,31 @@ def failures(cases, q4):
                 if set(actual['spans'][span]) != set(groups):
                     raise ValueError('W4A8 step report lacks a group')
                 for group, steps in groups.items():
+                    if group == 'rounding':
+                        rounding(f'rounding {name} layer {layer} rows {span}', actual['spans'][span][group], steps)
+                        continue
                     table(f'{group} {name} layer {layer} rows {span}', actual['spans'][span][group], steps, group == 'controls')
             if 'pack' in counts:
                 table(f'native {name} layer {layer} pack', actual['pack'], counts['pack'])
     return found
+
+
+def sample_sizes():
+    return {key: 2*(1 if key.endswith('.scale') else WIDTHS[INPUT[key[:-6]] if key.endswith('.codes') else key]) for key in SAMPLES}
+
+
+def evidence(folder, q4):
+    """The digest of every captured file and the raw last row of the long case."""
+    files = {}
+    for name in sizes(q4):
+        with (folder / name).open('rb') as stream:
+            files[name] = hashlib.file_digest(stream, 'sha256').hexdigest()
+    samples = {}
+    for layer in LAYERS:
+        for key, size in sample_sizes().items():
+            data = (folder / f'long.{layer}.{key}').read_bytes()[-size:]
+            samples[f'long.{layer}.{key}'] = base64.b64encode(data).decode('ascii')
+    return dict(files=files, samples=samples)
 
 
 def verify_report(plan, report, plan_sha):
@@ -424,12 +546,18 @@ def verify_report(plan, report, plan_sha):
     fields = dict(schema=SCHEMA, accepted=True, plan_sha256=plan_sha, torch='2.11.0+cu130',
                   device_uuid=plan['policy']['cudaDeviceUuid'], mode=plan['request']['mode'])
     memory = ('peak_allocated_bytes', 'peak_reserved_bytes')
-    if (set(report) != {*fields, *memory, 'cases'} or report['accepted'] is not True
+    q4 = plan['request']['mode'].endswith('-q4kv')
+    if (set(report) != {*fields, *memory, 'cases', 'failures', 'files', 'samples'} or report['accepted'] is not True
             or any(report[key] != value for key, value in fields.items())
             or any(type(report[key]) is not int for key in memory)
             or not 0 < report[memory[0]] <= report[memory[1]] <= plan['policy']['childGpuCapBytes']):
         raise ValueError('wrong W4A8 step report identity')
-    found = failures(report['cases'], report['mode'].endswith('-q4kv'))
+    samples = {f'long.{layer}.{key}': size for layer in LAYERS for key, size in sample_sizes().items()}
+    if (set(report['files']) != set(sizes(q4)) or any(not re.fullmatch('[0-9a-f]{64}', value) for value in report['files'].values())
+            or {name: len(base64.b64decode(value, validate=True)) for name, value in report['samples'].items()} != samples
+            or report['failures'] != dict(count=0, first=[])):
+        raise ValueError('wrong W4A8 step report evidence')
+    found = failures(report['cases'], q4)
     if found:
         raise ValueError('W4A8 step check failed: ' + found[0])
 
@@ -449,9 +577,13 @@ def main(plan, plan_sha, q, uuid, checkpoint, scratch, report_path):
             cases[name] = {str(layer): check_layer(q, ref, load(q, scratch / 'steps', name, layer, q4), layer, spans)
                            for layer in LAYERS}
     found = failures(cases, q4)
+    report = canonical(dict(
+        schema=SCHEMA, accepted=not found, plan_sha256=plan_sha, device_uuid=uuid, mode=mode, torch=str(torch.__version__),
+        peak_allocated_bytes=torch.cuda.max_memory_allocated(), peak_reserved_bytes=torch.cuda.max_memory_reserved(),
+        failures=dict(count=len(found), first=found[:100]), cases=cases, **evidence(scratch / 'steps', q4)))
     if found:
-        print(json.dumps(dict(accepted=False, schema=SCHEMA, failures=len(found), first=found[:100])), file=sys.stderr, flush=True)
-        raise ValueError('W4A8 step check failed: ' + found[0])
-    report_path.write_bytes(canonical(dict(
-        schema=SCHEMA, accepted=True, plan_sha256=plan_sha, device_uuid=uuid, mode=mode, torch=str(torch.__version__),
-        peak_allocated_bytes=torch.cuda.max_memory_allocated(), peak_reserved_bytes=torch.cuda.max_memory_reserved(), cases=cases)))
+        # A failed run keeps this log as an artifact, but no comparison file.
+        sys.stdout.write(report.decode('ascii'))
+        sys.stdout.flush()
+        raise ValueError(f'W4A8 step check failed {len(found)} times: ' + found[0])
+    report_path.write_bytes(report)
