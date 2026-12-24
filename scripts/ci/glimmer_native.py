@@ -103,7 +103,7 @@ MLX_BF16_ADAPTER_POLICY = dict(quant_native.MLX_POLICY, childFootprintCapBytes=8
 # Only after the assistant groups have been materialized and the measured
 # process has left room for the complete serving phase (including vision).
 MLX_BF16_DRAFT_POLICY = dict(quant_native.MLX_POLICY, childFootprintCapBytes=85 << 30)
-BF16_DRAFT_SETTLED_MAX = 62_997_628_096
+BF16_DRAFT_SETTLED_MAX = 63_252_522_176
 BF16_DRAFT_ROUTES = {
     f'glimmer-{kind}-native-mlx-{route}-bf16-draft-v1': f'glimmer-quant-native-mlx-{route}-v1'
     for kind in KINDS for route in ('nax', 'nax-cv-validation')

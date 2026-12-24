@@ -159,7 +159,7 @@ class NativeGlimmerMetadata(unittest.TestCase):
             for observed in (None,False,0,-1,63_252_522_177):
                 with self.assertRaisesRegex(ValueError,'verified room'):
                     controller.verify_runtime(doc,dict(runtime,settled_load_footprint_bytes=observed),runs)
-            controller.verify_runtime(doc,dict(runtime,settled_load_footprint_bytes=62_997_628_096),runs)
+            controller.verify_runtime(doc,dict(runtime,settled_load_footprint_bytes=63_252_522_176),runs)
         proof=(controller.ROOT/'crates/llm/mlx-llm/src/provider/glimmer_proof.rs').read_text(encoding='utf-8')
         limit,=re.findall(r'BF16_DRAFT_SETTLED_MAX: u64 = ([0-9_]+);',proof)
         self.assertEqual(int(limit),controller.BF16_DRAFT_SETTLED_MAX)

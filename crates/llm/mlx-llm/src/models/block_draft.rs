@@ -48,8 +48,8 @@ pub(crate) fn rows_from(a: &Array, start: i32, axis: i32) -> Result<Array> {
 }
 
 /// Whether `cfg` is the official Glimmer draft's. Only that draft rotates in FP32 and rounds each
-/// norm, SiLU, kernel projection and attention once, as its reference does (SW-7690). The norm's
-/// FP32 sum also has its reference's order, except for fewer than 16 rows of the hidden width.
+/// norm, SiLU and kernel projection once, as its reference does (SW-7690). The norm's FP32 sum
+/// also has its reference's order, except for fewer than 16 rows of the hidden width.
 pub(crate) fn glimmer_arithmetic(cfg: &BlockDraftConfig) -> bool {
     cfg.verifier_family == Some(core_llm::BlockDraftFamily::Glimmer)
         && cfg.head_dim == core_llm::glimmer::HEAD_DIM
@@ -63,25 +63,6 @@ pub(crate) fn draft_norm(cfg: &BlockDraftConfig, x: &Array, weight: &Array) -> R
     }
     rms_norm(x, weight, cfg.rms_norm_eps)
 }
-
-/// A draft's attention. From 1,024 keys on, MLX's BF16 kernel on Max and Ultra chips sums the keys
-/// in blocks and rounds each block's part of the output to BF16. FP32 operands keep the parts wide.
-pub(crate) fn draft_attention(
-    cfg: &BlockDraftConfig,
-    q: &Array,
-    k: &Array,
-    v: &Array,
-    mask: AttnMask<'_>,
-) -> Result<Array> {
-    let scale = (cfg.head_dim as f32).powf(-0.5);
-    if glimmer_arithmetic(cfg) {
-        return bf16(&sdpa(&f32(q)?, &f32(k)?, &f32(v)?, scale, mask)?);
-    }
-    sdpa(q, k, v, scale, mask)
-}
-
-/// The most blocks that MLX's two-pass attention kernel splits up to 8,192 keys into.
-const ATTENTION_BLOCKS: u64 = 128;
 
 /// The pinned Glimmer draft reference rotates Q/K in FP32 before narrowing.
 /// Generic draft formats retain their existing BF16 tables and rotation.
@@ -248,7 +229,8 @@ impl DraftLayer {
             ),
             None => (k, v),
         };
-        let attn = draft_attention(cfg, &q, &k, &v, mask)?
+        let scale = (cfg.head_dim as f32).powf(-0.5);
+        let attn = sdpa(&q, &k, &v, scale, mask)?
             .transpose_axes(&[0, 2, 1, 3])?
             .reshape(&[1, t, -1])?;
         self.o_proj.forward(&attn)
@@ -802,12 +784,11 @@ impl BlockDraft {
             .checked_add(Self::glimmer_block_bytes(plan, max_new_tokens)?)
     }
 
-    /// The FP32 attention and kernel projections of one proposed block. No prefill holds them, and
-    /// they are gone before the target verifies the block. The attention holds wide queries, keys,
-    /// values, output and block parts for every layer of the lazily built block. The projection
-    /// kernels read the BF16 weight and hold only the copies of split rows, for the whole block.
-    /// With them switched off, MLX widens the weight, and each norm evaluates the block so far
-    /// (`rms_norm_vector`), so one widened projection is live at a time.
+    /// The FP32 kernel projections of one proposed block. No prefill holds them, and they are gone
+    /// before the target verifies the block. The kernels read the BF16 weight and hold only the
+    /// copies of split rows, for the whole lazily built block. With them switched off, MLX widens
+    /// the weight, and each norm evaluates the block so far (`rms_norm_vector`), so one widened
+    /// projection is live at a time.
     pub(crate) fn glimmer_block_bytes(
         plan: &core_llm::glimmer::draft::DraftPlan,
         max_new_tokens: u32,
@@ -818,26 +799,17 @@ impl BlockDraft {
             .iter()
             .filter(|(name, _)| name.ends_with(".kernel_projection.weight"))
             .map(|(_, (_, shape))| (shape[0] as u64, shape[1] as u64));
-        let projections = if crate::switches::GDN_KERNEL.enabled() {
-            shapes
-                .map(|(out, input)| rows * (2 * input + 4 * out))
-                .sum()
+        if crate::switches::GDN_KERNEL.enabled() {
+            Some(
+                shapes
+                    .map(|(out, input)| rows * (2 * input + 4 * out))
+                    .sum(),
+            )
         } else {
             shapes
                 .map(|(out, input)| 4 * (out * input + rows * (input + out)))
-                .max()?
-        };
-        let cfg = plan.config();
-        let width = |heads: usize| (heads * cfg.head_dim) as u64;
-        let (q, kv) = (
-            width(cfg.num_attention_heads),
-            width(cfg.num_key_value_heads),
-        );
-        let keys = cfg.context_rows()? as u64 + rows;
-        let attention = cfg.num_hidden_layers as u64
-            * 4
-            * (2 * keys * kv + 2 * rows * q + ATTENTION_BLOCKS * rows * q);
-        projections.checked_add(attention)
+                .max()
+        }
     }
 
     /// The parsed config.

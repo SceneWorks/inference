@@ -5,9 +5,7 @@
 use std::collections::HashMap;
 
 use super::*;
-use crate::models::block_draft::draft_attention;
 use crate::models::dspine::tests::TINY_VOCAB;
-use crate::primitives::attention::sdpa;
 use crate::primitives::sampler::{SplitMix64, TokenRng};
 
 /// A DFlash2 config shaped like `Qwen3.8-27B-DFlash2` at toy size over the tiny target: two
@@ -529,12 +527,11 @@ fn glimmer_official_metadata_refuses_generic_conversion() {
     );
 }
 
-/// The norm, `silu(gate) * up`, kernel projection and unmasked attention of a draft, written out.
+/// The norm, `silu(gate) * up` and kernel projection of a draft, written out.
 struct Arithmetic {
     norm: fn(&Array, &Array) -> Array,
     gated: fn(&Array, &Array) -> Array,
     kernel: fn(&Array, &Array) -> Array,
-    attention: fn(&Array, &Array, &Array, f32) -> Array,
 }
 
 const EPS: f32 = 1e-6;
@@ -544,10 +541,9 @@ const STOCK: Arithmetic = Arithmetic {
     norm: |x, w| mlx_rs::fast::rms_norm(x, w, EPS).unwrap(),
     gated: |gate, up| multiply(mlx_rs::nn::silu(gate).unwrap(), up).unwrap(),
     kernel: |x, w| matmul(x, w.swap_axes(0, 1).unwrap()).unwrap(),
-    attention: |q, k, v, scale| sdpa(q, k, v, scale, AttnMask::None).unwrap(),
 };
 
-/// The same four in FP32 with one rounding each. The norm sums 32 lanes, as PyTorch does for
+/// The same three in FP32 with one rounding each. The norm sums 32 lanes, as PyTorch does for
 /// rows of 128 values and for 16 or more rows of 6,656. It gives fewer such rows 64 to 512 lanes.
 const ROUNDS_ONCE: Arithmetic = Arithmetic {
     norm: |x, w| crate::primitives::nn::rms_norm_vector(x, Some(&f32(w).unwrap()), EPS).unwrap(),
@@ -558,10 +554,6 @@ const ROUNDS_ONCE: Arithmetic = Arithmetic {
     kernel: |x, w| {
         let w = f32(w).unwrap().swap_axes(0, 1).unwrap();
         bf16(&matmul(f32(x).unwrap(), &w).unwrap()).unwrap()
-    },
-    attention: |q, k, v, scale| {
-        let [q, k, v] = [q, k, v].map(|a| f32(a).unwrap());
-        bf16(&sdpa(&q, &k, &v, scale, AttnMask::None).unwrap()).unwrap()
     },
 };
 
@@ -607,7 +599,8 @@ impl Arithmetic {
         let v = v.transpose_axes(&[0, 2, 1, 3]).unwrap();
         let k = concatenate_axis(&[ctx.0, &k], 2).unwrap();
         let v = concatenate_axis(&[ctx.1, &v], 2).unwrap();
-        let y = (self.attention)(&q, &k, &v, (cfg.head_dim as f32).powf(-0.5));
+        let scale = (cfg.head_dim as f32).powf(-0.5);
+        let y = crate::primitives::attention::sdpa(&q, &k, &v, scale, AttnMask::None).unwrap();
         let y = y.transpose_axes(&[0, 2, 1, 3]).unwrap();
         let y = y.reshape(&[1, x.shape()[1], -1]).unwrap();
         layer.o_proj.forward(&y).unwrap()
@@ -661,19 +654,15 @@ impl Arithmetic {
 
 /// A tiny DFlash2 draft with learned-looking norms: unit norms would hide the second rounding.
 fn arithmetic_draft(family: Option<core_llm::BlockDraftFamily>) -> DFlash2Draft {
-    let mut cfg = arithmetic_config();
-    cfg.verifier_family = family;
-    let w = Weights::from_map(uneven_norms(tiny_tensors(&cfg)));
-    let groups = cfg.load_groups();
-    DFlash2Draft::build(&w, cfg, None, &groups).unwrap()
-}
-
-fn arithmetic_config() -> BlockDraftConfig {
     let mut v = tiny_config_json();
     v["head_dim"] = core_llm::glimmer::HEAD_DIM.into();
     v["hidden_size"] = 128.into();
     v["rope_parameters"]["rope_theta"] = core_llm::glimmer::ROPE_THETA.into();
-    BlockDraftConfig::from_json(&v).unwrap()
+    let mut cfg = BlockDraftConfig::from_json(&v).unwrap();
+    cfg.verifier_family = family;
+    let w = Weights::from_map(uneven_norms(tiny_tensors(&cfg)));
+    let groups = cfg.load_groups();
+    DFlash2Draft::build(&w, cfg, None, &groups).unwrap()
 }
 
 fn uneven_norms(mut tensors: HashMap<String, Array>) -> HashMap<String, Array> {
@@ -687,7 +676,7 @@ fn uneven_norms(mut tensors: HashMap<String, Array>) -> HashMap<String, Array> {
     tensors
 }
 
-/// SW-7690: only the Glimmer draft rounds its norms, SiLU, kernel projections and attention once. A DFlash2
+/// SW-7690: only the Glimmer draft rounds its norms, SiLU and kernel projections once. A DFlash2
 /// draft of any other family keeps MLX's own BF16 operations, bit for bit, through a whole block.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
@@ -720,7 +709,7 @@ fn only_a_glimmer_dflash2_draft_rounds_its_arithmetic_once() {
             let embeds = rows_of(2, 5, cfg.hidden_size);
             let got = bits(&draft.block(&ctx, &embeds).unwrap());
             assert!(got == bits(&own.block(&draft, &ctx, &embeds)), "{family:?}");
-            // The norm, the SiLU and the attention each change the block alone. MLX's CPU product already rounds
+            // The norm and the SiLU each change the block alone. MLX's CPU product already rounds
             // once, so the kernel projection is told apart by the kernel it asks for.
             let norm = Arithmetic {
                 norm: other.norm,
@@ -730,11 +719,7 @@ fn only_a_glimmer_dflash2_draft_rounds_its_arithmetic_once() {
                 gated: other.gated,
                 ..*own
             };
-            let attention = Arithmetic {
-                attention: other.attention,
-                ..*own
-            };
-            for mixed in [norm, gated, attention] {
+            for mixed in [norm, gated] {
                 assert!(
                     got != bits(&mixed.block(&draft, &ctx, &embeds)),
                     "{family:?}"
@@ -810,10 +795,10 @@ fn a_dspine_draft_keeps_the_stock_layer_arithmetic() {
     println!("MODEL_INFERENCE_BODY_COMPLETED models::dflash2::tests::a_dspine_draft_keeps_the_stock_layer_arithmetic");
 }
 
-/// SW-7690: the request of a Glimmer draft covers its FP32 attention and kernel projections: split
+/// SW-7690: the request of a Glimmer draft covers the kernel projections' FP32 products: split
 /// rows beside the BF16 weight, or one widened weight when the fused kernels are off.
 #[test]
-fn a_glimmer_draft_request_prices_its_fp32_attention_and_projections() {
+fn a_glimmer_draft_request_prices_its_fp32_kernel_projections() {
     use core_llm::adapter::glimmer::Variant;
     use core_llm::glimmer::draft::{DraftPlan, DraftTier};
     for (target, tier, raw) in [
@@ -837,17 +822,8 @@ fn a_glimmer_draft_request_prices_its_fp32_attention_and_projections() {
                 crate::switches::GDN_KERNEL.scoped(fused, request).unwrap()
                     - plan.request_bytes(new).unwrap()
             };
-            // Five layers of FP32 keys and values of the context and the block, and of 128 output
-            // parts, queries and outputs for each block row.
-            let attention = 5 * 4 * (2 * (2047 + rows) * 1024 + 130 * rows * 4096);
-            assert_eq!(
-                added(true) - attention,
-                10 * rows * (2 * 6656 + 2 * 2 * 1664)
-            );
-            assert_eq!(
-                added(false) - attention,
-                4 * (1664 * 6656 + rows * (6656 + 1664))
-            );
+            assert_eq!(added(true), 10 * rows * (2 * 6656 + 2 * 2 * 1664));
+            assert_eq!(added(false), 4 * (1664 * 6656 + rows * (6656 + 1664)));
         }
     }
 }
@@ -861,31 +837,6 @@ fn a_draft_block_splits_into_two_to_eight_rows() {
         assert!(tiles.windows(2).all(|t| t[0].end == t[1].start));
         assert!(tiles.iter().all(|t| (2..=8).contains(&t.len())), "{rows}");
     }
-}
-
-/// SW-7690: the draft's attention over a long context rounds once. Equal scores make the output the
-/// mean of 2,048 integers, which is exact in FP32. A part of that sum is too wide for BF16.
-#[test]
-fn long_draft_attention_on_metal_rounds_once() {
-    mlx_rs::with_new_default_stream(Stream::gpu(), || {
-        let mut cfg = arithmetic_config();
-        cfg.verifier_family = Some(core_llm::BlockDraftFamily::Glimmer);
-        assert!(glimmer_arithmetic(&cfg));
-        let (keys, dim) = (2048, 128);
-        let mut rng = SplitMix64::new(1);
-        let values: Vec<f32> = (0..keys * dim)
-            .map(|_| (rng.next_f32() * 255.0).floor())
-            .collect();
-        let mean: Vec<f32> = (0..dim)
-            .map(|c| (0..keys).map(|r| values[r * dim + c]).sum::<f32>() / keys as f32)
-            .collect();
-        let zeros = |s: &[i32]| bf16(&Array::zeros::<f32>(s).unwrap()).unwrap();
-        let v = bf16(&Array::from_slice(&values, &[1, 1, 2048, 128])).unwrap();
-        let (q, k) = (zeros(&[1, 4, 8, 128]), zeros(&[1, 1, 2048, 128]));
-        let got = draft_attention(&cfg, &q, &k, &v, AttnMask::None).unwrap();
-        let want = bits(&bf16(&Array::from_slice(&mean, &[128])).unwrap());
-        assert!(bits(&got).chunks(dim).all(|row| row == want));
-    });
 }
 
 /// SW-7690: the split kernel equals one FP32 product with one rounding. Every sum is exact in
