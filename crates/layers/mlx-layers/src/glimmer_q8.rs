@@ -267,6 +267,21 @@ mod tests {
                     assert!(refusal.contains("fixed-order"), "{name}: {refusal}");
                 }
             }
+            // They refuse FP16 factors as well, so an adapter's own products take them too.
+            let mut narrow = AdaptableLinear::dense(bf(&[n, k])?, None);
+            narrow.push_peft_lora_fp32(
+                Array::zeros::<half::f16>(&[k, 4])?,
+                Array::zeros::<half::f16>(&[4, n])?,
+                1.,
+            );
+            for rows in [1, 3] {
+                let refusal = decoder_projection(
+                    &Projection::Adapted(Box::new(narrow.clone())),
+                    &bf(&[1, rows, k])?,
+                );
+                let refusal = refusal.unwrap_err().to_string();
+                assert!(refusal.contains("fixed-order"), "LoRA: {refusal}");
+            }
             Ok(())
         })
     }
