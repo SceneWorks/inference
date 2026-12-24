@@ -1533,11 +1533,14 @@ pub fn measured_block_draft_depth(
         // default (clamped to 7); MTP 83.6 / 82.8, plain 93.7 / 94.2. Depth 6 has the best mean
         // (137.8) and the best slower case (135.1).
         (Backend::CandleCuda, BlockDraftFamily::Qwen4, Format::DFlash2, R::Dense) => Some(6),
-        // Muse Glimmer 1.5 30B Q8 on the M5 Max, run 51641135050: a block of two rows took 170 ms
-        // and one of four 380 ms, against 96 ms for a plain step. Since then the rows of a block
-        // share each read of a packed weight, so a deeper block may be faster. One draft stays the
-        // default until the depths are timed again. The INT4 build is not timed yet either.
-        (Backend::Mlx, BlockDraftFamily::Glimmer, Format::DFlash2, R::Bits(4 | 8) | R::Unknown) => {
+        // Muse Glimmer 1.5 30B Q8 on the M5 Max, run 51677003237, decode ms per token image / long:
+        // plain 90.6 / 98.5, depth 1 78.6 / 77.4, 2 67.9 / 61.3, 3 65.4 / 59.9, 4 66.7 / 61.0,
+        // 6 74.1 / 62.6, 8 83.9 / 68.3, 12 106.2 / 76.4. Depth 3 is fastest on both prompts.
+        (Backend::Mlx, BlockDraftFamily::Glimmer, Format::DFlash2, R::Bits(8) | R::Unknown) => {
+            Some(3)
+        }
+        // INT4 keeps one draft until its depths are timed.
+        (Backend::Mlx, BlockDraftFamily::Glimmer, Format::DFlash2, R::Bits(4)) => {
             Some(1)
         }
         _ => None,
