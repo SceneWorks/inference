@@ -522,6 +522,18 @@ impl LlamaProvider {
     }
 }
 
+/// The first position at or after `end` where the draft context is read: the
+/// next boundary [`prefill`] captures (none past `first`, the first media
+/// token), else the end of the prompt.
+fn draft_read_at(planned: &[PlannedBoundary], first: usize, end: usize, prompt: usize) -> usize {
+    planned
+        .iter()
+        .map(|p| p.position)
+        .filter(|p| (end..=first).contains(p))
+        .min()
+        .unwrap_or(prompt)
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn prefill(
     model: &CausalLm,
@@ -581,7 +593,9 @@ pub(crate) fn prefill(
                             cursor + len == ids.len(),
                         )
                         .map_err(to_core)?;
-                    bd.append_glimmer_tile(cursor, &taps).map_err(to_core)?;
+                    let read_at = draft_read_at(planned, first, cursor + len, ids.len());
+                    bd.append_glimmer_tile(cursor, &taps, read_at)
+                        .map_err(to_core)?;
                     cursor += len;
                     logits = next_logits;
                 }
@@ -614,7 +628,9 @@ pub(crate) fn prefill(
                 let (logits, taps) = model
                     .prefill_tapped_tile(&tile, cache, bd.tap_layers(), end == ids.len())
                     .map_err(to_core)?;
-                bd.append_glimmer_tile(cursor, &taps).map_err(to_core)?;
+                let read_at = draft_read_at(planned, first, end, ids.len());
+                bd.append_glimmer_tile(cursor, &taps, read_at)
+                    .map_err(to_core)?;
                 cursor = end;
                 (logits, None)
             } else {

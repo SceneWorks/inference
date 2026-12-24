@@ -41,6 +41,102 @@ fn glimmer_streamed_window_is_admitted_once_per_wave() {
     }
 }
 
+/// Every state read from the draft context is the one a full prefill leaves.
+/// Its rows are synthetic ring writes here: no draft layer runs.
+#[test]
+fn glimmer_prefill_skips_only_the_draft_rows_nothing_reads() {
+    use crate::models::{block_draft::tests::tiny_config, BlockDraftContext};
+    let cpu = &candle_core::Device::Cpu;
+    let mut cfg = tiny_config(core_llm::BlockDraftFormat::DFlash2);
+    cfg.sliding_window = Some(g::SLIDING_WINDOW);
+    let keep = cfg.context_rows().unwrap();
+    assert_eq!(keep, 2047);
+    let append = |ctx: &mut BlockDraftContext, n: usize| {
+        let first = ctx.next_position() as usize;
+        let shape = (cfg.num_key_value_heads, cfg.head_dim);
+        let side = |sign: f32| {
+            let rows = (first..first + n)
+                .map(|p| sign * (p + 1) as f32)
+                .collect::<Vec<_>>();
+            let rows = Tensor::from_vec(rows, (1, 1, n, 1), cpu).unwrap();
+            vec![rows.broadcast_as((1, shape.0, n, shape.1)).unwrap(); cfg.num_hidden_layers]
+        };
+        ctx.seed_ring_rows_for_test(&side(1.), &side(-1.)).unwrap();
+    };
+    let state = |ctx: &BlockDraftContext| {
+        let rows = ctx
+            .tensors()
+            .map(|t| t.flatten_all().unwrap().to_vec1::<f32>().unwrap())
+            .collect::<Vec<_>>();
+        (ctx.next_position(), ctx.ring_cursor_for_test(), rows)
+    };
+    // (captures, first media token, prompt, restored prefix, computed rows)
+    for (captures, first, prompt, restored, computed) in [
+        // Tiles end at multiples of 256; the first that reaches past
+        // 17161 - 2047 starts at 59 * 256.
+        (&[][..], 17161, 17161, 0, 17161 - 59 * 256),
+        (&[], 2303, 2303, 0, 2303 - 256),
+        (&[], 2302, 2302, 0, 2302),
+        (&[], 2047, 2047, 0, 2047),
+        // Each capture reads its own window, and later tiles start from it.
+        (
+            &[6000],
+            9000,
+            9000,
+            0,
+            6000 - 15 * 256 + 9000 - 6000 - 3 * 256,
+        ),
+        // A boundary past the first media token is not captured.
+        (&[6000], 5000, 9000, 0, 9000 - 27 * 256),
+        (&[], 9000, 9000, 6500, 9000 - 6500 - 256),
+    ] {
+        let planned = captures
+            .iter()
+            .map(|&position| PlannedBoundary {
+                position,
+                kind: core_llm::PrefixKind::NearTail,
+                protected: false,
+            })
+            .collect::<Vec<_>>();
+        let [mut full, mut live] =
+            [0; 2].map(|_| BlockDraftContext::new_ring(&cfg, cpu, DType::F32, 0).unwrap());
+        for ctx in [&mut full, &mut live] {
+            for start in (0..restored).step_by(GLIMMER_BLOCK) {
+                append(ctx, GLIMMER_BLOCK.min(restored - start));
+            }
+        }
+        let (mut cursor, mut seen) = (restored, 0);
+        while cursor < prompt {
+            let end = captures
+                .iter()
+                .copied()
+                .filter(|&p| p > cursor && p <= first)
+                .chain([prompt, cursor + GLIMMER_BLOCK])
+                .min()
+                .unwrap();
+            append(&mut full, end - cursor);
+            let read_at = draft_read_at(&planned, first, end, prompt);
+            if !live.skip_unread(end - cursor, Some(keep), read_at) {
+                append(&mut live, end - cursor);
+                seen += end - cursor;
+            }
+            cursor = end;
+            assert_eq!(live.next_position(), full.next_position());
+            if cursor == prompt || (cursor <= first && captures.contains(&cursor)) {
+                assert_eq!(state(&live), state(&full), "prompt {prompt} at {cursor}");
+            }
+        }
+        assert_eq!(seen, computed, "prompt {prompt}, captures {captures:?}");
+        // Committed blocks continue from the same ring cursor.
+        for ctx in [&mut full, &mut live] {
+            append(ctx, 5);
+        }
+        assert_eq!(state(&live), state(&full), "prompt {prompt} after a commit");
+        // Without a window every row stays readable.
+        assert!(!live.skip_unread(1, None, usize::MAX));
+    }
+}
+
 #[test]
 fn glimmer_keeps_drafts_within_context_and_local_block() {
     let lookup = |drafts| DecodeRoute::Engine {

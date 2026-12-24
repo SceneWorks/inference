@@ -794,6 +794,22 @@ impl BlockDraftContext {
         self.next
     }
 
+    /// Advance past the next `n` rows without computing them when the state
+    /// read at position `read_at` retains none of them. At most `keep` rows
+    /// before `read_at` are retained; later appends then replace every slot.
+    pub(crate) fn skip_unread(&mut self, n: usize, keep: Option<usize>, read_at: usize) -> bool {
+        let end = self.next as usize + n;
+        if keep.is_none_or(|keep| end + keep > read_at) {
+            return false;
+        }
+        if let Some(ring) = self.ring.as_mut() {
+            ring.appended += n;
+            ring.invalidate_snapshot();
+        }
+        self.next += n as i32;
+        true
+    }
+
     /// Context rows held (bounded by the window).
     pub fn rows(&self) -> usize {
         if let Some(ring) = &self.ring {
@@ -866,6 +882,12 @@ impl BlockDraftContext {
         ring.invalidate_snapshot();
         self.next += n as i32;
         Ok(())
+    }
+
+    /// Rows ever appended to the ring, which place the next row's slot.
+    #[cfg(test)]
+    pub(crate) fn ring_cursor_for_test(&self) -> Option<usize> {
+        self.ring.as_ref().map(|ring| ring.appended)
     }
 
     fn layer(&self, i: usize) -> Option<(&Tensor, &Tensor)> {
