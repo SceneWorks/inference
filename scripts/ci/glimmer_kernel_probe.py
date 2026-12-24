@@ -3,6 +3,9 @@
 It reports how many output values change with the row count, the row position
 and the neighbouring rows, and where the time of a verified block goes. It has
 no limits, always records accepted=false, and cannot be read as a proof.
+
+The step probe times one-token steps on several routes in one process, and refuses
+an attention tile whose bits differ.
 """
 import json
 import math
@@ -14,7 +17,7 @@ from scripts.ci import model_inference_proofs as native
 from scripts.ci.sensenova_loop_assets import digest, write
 from scripts.media_campaign_supervisor import canonical
 
-SCHEMA = 'glimmer-kernel-probe-diagnostic-v2'
+SCHEMA = 'glimmer-kernel-probe-diagnostic-v3'
 FIELD = 'kernel_probe'
 SAMPLES = 41
 INPUTS = 16
@@ -27,7 +30,7 @@ ADAPTER_RANK = 16
 NEIGHBOURS = ('zeros', 'other', 'large')
 # Generated attention caches, with their positions before the step.
 CACHES = dict(global_short=600, local_wrapped=2295, global_long=17161)
-HEADS, HEAD_DIM = 32, 128
+HEADS, HEAD_DIM, LAYERS = 32, 128, 52
 LAYER = 'model.language_model.layers.0.'
 MLP, ATTENTION = LAYER+'mlp.', LAYER+'self_attn.'
 WIDTHS = {ATTENTION+'q_proj.weight': (4096, 6656), ATTENTION+'k_proj.weight': (256, 6656), ATTENTION+'o_proj.weight': (6656, 4096),
@@ -62,6 +65,24 @@ POLICIES = {
         (1, 'candle_q8', 'w8a16-bf16kv', 'bf16', [*DENSE, *Q8, MLP+'down_proj.weight', 'lm_head.weight']),
     'glimmer-draft-native-kernel-probe-nvfp4kv-gpu1-v1': (1, 'nvfp4', 'mixed-nvfp4kv', 'nvfp4', []),
 }
+# The step probe. Routes: the arithmetic before SW-7689, that attention between the present
+# products, and the present step with at most 8 (its own tile), 4, 2 or 1 heads per block.
+STEP_POLICIES = {
+    'glimmer-draft-native-step-probe-bf16-gpu1-v1': (1, 'bf16', 'native-bf16kv', 'bf16'),
+    'glimmer-draft-native-step-probe-w8a16-gpu1-v1': (1, 'candle_q8', 'w8a16-bf16kv', 'bf16'),
+}
+ROUTES = ['earlier', 'earlier_attention', 'tile_8', 'tile_4', 'tile_2', 'tile_1']
+PRESENT = 'tile_8'
+TILES = [8, 4, 2, 1]
+TILE_ROWS = [1, 4]
+VISIT, ROUNDS = 3, 12
+STEP_CASES = ['short', 'long']
+# The guard stops the whole test process, model load included, after this time.
+STEP_DEADLINE = 900
+STEP_NOTES = ('Whole-step times come from the runs without a split, phases from the split ones. The first step of every visit is dropped.',
+              'against_tile_8_ns compares the medians of a route and tile_8 within each round, so a slow period affects both.',
+              'readback_wait_ns is how long the host waited for the queued work of an unsplit step. Near zero, the host was the slower side.',
+              'The test build does not optimize the workspace crates that prepare the launches, so host time is larger than in a release.')
 FIXED = ('fixed_order_1_row', 'fixed_order_1_row_4_calls', 'fixed_order_4_rows')
 SHARED_COMPARISONS = {'shared_read_1_row_repeated'} | {f'shared_read_{rows}_rows' for rows in SHARED_ROWS[1:]} | {
     f'shared_read_{rows}_rows_{neighbours}_{position}' for rows in SHARED_ROWS[1:] for neighbours in NEIGHBOURS
@@ -84,16 +105,29 @@ SOURCES = ('scripts/ci/glimmer_kernel_probe.py', 'scripts/ci/glimmer_nvfp4_draft
              for kind in ('cu', 'rs')))
 
 
+def placement(policy):
+    """The card, build, mode and draft tier of a probe policy, or None."""
+    return POLICIES[policy][:4] if policy in POLICIES else STEP_POLICIES.get(policy)
+
+
+def guard(policy, limits):
+    """The step probe gets a shorter deadline than the native proofs."""
+    return dict(limits, deadlineSeconds=STEP_DEADLINE) if policy in STEP_POLICIES else limits
+
+
 def route(kind, request):
-    if request['policy'] not in POLICIES:
+    expected = placement(request['policy'])
+    if expected is None:
         return None
-    _, build, mode, tier, matrices = POLICIES[request['policy']]
+    _, build, mode, tier = expected
     if (kind != 'draft' or request['backend'] != 'candle-cuda'
             or (request['build'], request['mode'], request['draft_tier']) != (build, mode, tier)
             or (request['layer_residency'], request['offload_policy']) != ('resident', 'resident')
             or any(request[k] is not None for k in ('adapter_origin', 'adapter_digest', 'adapter_reference', 'adapted_bf16_reference'))):
         raise ValueError('the Glimmer kernel probe requires its exact resident draft build without an adapter')
-    return dict(matrices=matrices, cases=CASES, samples=SAMPLES, inputs=INPUTS, shared_rows=SHARED_ROWS, adapter_rank=ADAPTER_RANK,
+    if request['policy'] in STEP_POLICIES:
+        return dict(routes=ROUTES, visit=VISIT, rounds=ROUNDS, cases=STEP_CASES, tiles=TILES, tile_rows=TILE_ROWS, attention=list(CACHES))
+    return dict(matrices=POLICIES[request['policy']][4], cases=CASES, samples=SAMPLES, inputs=INPUTS, shared_rows=SHARED_ROWS, adapter_rank=ADAPTER_RANK,
                 attention=caches(build))
 
 
@@ -103,7 +137,7 @@ def caches(build):
 
 
 def active(document):
-    return FIELD in document or document.get('request', {}).get('policy') in POLICIES
+    return FIELD in document or placement(document.get('request', {}).get('policy')) is not None
 
 
 def refuse(document):
@@ -245,6 +279,12 @@ def read_clock(value, split, extra=()):
         raise ValueError('kernel probe phases exceed their step')
 
 
+def read_step(step, split):
+    read_clock(step, split, ('rows', 'accepted', 'draft_rows', 'readback_wait_ns', 'tile_limits'))
+    count(step['tile_limits'])
+    count(step['readback_wait_ns'], 0, step['total_ns'])
+
+
 def median_steps(steps):
     """The median of each time over equal steps, or None when the run had no such step."""
     if not steps:
@@ -273,7 +313,7 @@ def read_case(result, case):
         count(run['elapsed_ns'], 1)
         read_clock(clock['prefill'], split)
         for step in clock['steps']:
-            read_clock(step, split, ('rows', 'accepted', 'draft_rows'))
+            read_step(step, split)
             count(step['accepted'], 0, count(step['rows'], 1, BLOCK if draft else 1)-1)
             count(step['draft_rows'], step['rows'] if step['rows'] > 1 else 0, DRAFT_ROWS if draft else 0)
         name = ('draft' if draft else 'plain')+('_split' if split else '')
@@ -284,12 +324,78 @@ def read_case(result, case):
     return dict(case=case['case'], same_tokens=result['same_tokens'], block_in_plain_tokens=ratio, **summary)
 
 
+def spread(values):
+    """The median, quartiles and extremes of at least two values."""
+    low, middle, high = statistics.quantiles(values, n=4, method='inclusive')
+    return dict(samples=len(values), median=middle, quartiles=[low, high], range=[min(values), max(values)])
+
+
+def read_tiles(result, name):
+    exact(result, ('cache', 'held', 'tiles'), 'tile cache')
+    if [result['cache'], result['held']] != [name, CACHES[name]]:
+        raise ValueError('wrong kernel probe cache')
+    for (rows, tile), value in zip([(rows, tile) for rows in TILE_ROWS for tile in TILES], result['tiles'], strict=True):
+        exact(value, ('rows', 'tile', 'comparison'), 'tile')
+        if [value['rows'], value['tile']] != [rows, tile]:
+            raise ValueError('wrong kernel probe tile')
+        if read_comparison(value['comparison'], rows*HEADS*HEAD_DIM):
+            raise ValueError('an attention tile changed the bits of the decode attention')
+    return name
+
+
+def read_steps(result, case):
+    """The step times and phases of each route over all rounds of one request."""
+    exact(result, ('case', 'prompt_tokens', 'same_tokens', 'runs'), 'step case')
+    if result['case'] != case or type(result['same_tokens']) is not bool:
+        raise ValueError('wrong kernel probe step case')
+    count(result['prompt_tokens'], 1)
+    measured = {name: [] for name in ROUTES}
+    order = [(number, split) for number in range(ROUNDS) for split in (False, True)]
+    for (number, split), run in zip(order, result['runs'], strict=True):
+        exact(run, ('round', 'reused', 'clock'), 'step run')
+        exact(run['clock'], ('split', 'prefill', 'steps'), 'run clock')
+        # A stop token may end a request early.
+        steps = run['clock']['steps']
+        if run['round'] != number or run['clock']['split'] is not split or len(steps) > len(ROUTES)*VISIT:
+            raise ValueError('wrong kernel probe step run')
+        count(run['reused'], 0, result['prompt_tokens']-1)
+        read_clock(run['clock']['prefill'], split)
+        for index, step in enumerate(steps):
+            read_step(step, split)
+            if [step['rows'], step['accepted'], step['draft_rows']] != [1, 0, 0]:
+                raise ValueError('a timed step must decode one token')
+            name = ROUTES[(number+index//VISIT) % len(ROUTES)]
+            if step['tile_limits'] != (LAYERS if name.startswith('tile_') else 0):
+                raise ValueError('a timed step did not run its route in every layer')
+            if index % VISIT:
+                measured[name].append((number, split, step))
+    def medians(name):
+        by_round = {}
+        for number, split, step in measured[name]:
+            if not split:
+                by_round.setdefault(number, []).append(step['total_ns'])
+        return {number: statistics.median(times) for number, times in by_round.items()}
+    present = medians(PRESENT)
+    routes = {}
+    for name, taken in measured.items():
+        whole = [step for _, split, step in taken if not split]
+        parts = [step for _, split, step in taken if split]
+        paired = [time-present[number] for number, time in medians(name).items() if number in present]
+        routes[name] = dict(step_ns=spread([step['total_ns'] for step in whole]),
+                            readback_wait_ns=spread([step['readback_wait_ns'] for step in whole]),
+                            against_tile_8_ns=spread(paired), split_step_ns=spread([step['total_ns'] for step in parts]),
+                            phases_ns={phase: spread([step['phases'][phase] for step in parts]) for phase in sorted(PHASES)})
+    return dict(case=case, prompt_tokens=result['prompt_tokens'], same_tokens=result['same_tokens'],
+                reused=[run['reused'] for run in result['runs']], routes=routes)
+
+
 def summarize(request, generation):
     """Check every measured value and reduce it. This never decides anything."""
     plan = route('draft', request)
+    steps = request['policy'] in STEP_POLICIES
     exact(generation, ('accepted', 'one_matrix', 'requests'), 'generation')
     one = generation['one_matrix']
-    exact(one, ('environment', 'matrices', 'attention'), 'one matrix')
+    exact(one, ('environment', 'attention') if steps else ('environment', 'matrices', 'attention'), 'one matrix')
     environment = one['environment']
     exact(environment, ('cublas_version', 'gpu', 'compute_capability'), 'environment')
     count(environment['cublas_version'], 1)
@@ -298,6 +404,11 @@ def summarize(request, generation):
         raise ValueError('wrong kernel probe result')
     for part in environment['compute_capability']:
         count(part)
+    if steps:
+        return dict(accepted=False, environment=environment,
+                    same_bits=[read_tiles(result, name) for name, result in zip(CACHES, one['attention'], strict=True)],
+                    requests=[read_steps(result, case) for case, result in zip(STEP_CASES, generation['requests'], strict=True)],
+                    phase_notes=PHASE_NOTES, notes=STEP_NOTES)
     matrices = [read_matrix(result, key, request['build']) for key, result in zip(plan['matrices'], one['matrices'], strict=True)]
     attention = [read_attention(result, name) for name, result in zip(plan['attention'], one['attention'], strict=True)]
     cases = [read_case(result, case) for case, result in zip(CASES, generation['requests'], strict=True)]

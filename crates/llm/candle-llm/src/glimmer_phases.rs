@@ -6,6 +6,7 @@
 //! the device only around the prefill and each decode step, so it shows what
 //! the extra synchronization costs.
 use candle_core::Device;
+use candle_quant_kernels::decode_attention::{self, GroupTileLimit};
 use serde_json::{json, Value};
 use std::{
     cell::RefCell,
@@ -24,6 +25,17 @@ pub(crate) enum Phase {
     Readback,
 }
 
+/// The arithmetic of one timed decode step, for the comparison of routes in one process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Route {
+    /// The cuBLAS products and one-row attention of one-token steps before SW-7689.
+    Earlier,
+    /// That attention between the present products.
+    EarlierAttention,
+    /// The present step, whose attention blocks serve at most this many query heads.
+    Tile(usize),
+}
+
 const NAMES: [&str; 8] = [
     "remaining",
     "base_projections",
@@ -38,11 +50,18 @@ const NAMES: [&str; 8] = [
 struct Clock {
     device: Device,
     split: bool,
+    /// The route of each decode step, or none for the present one.
+    routes: Vec<Route>,
     open: bool,
     started: Instant,
     last: Instant,
     stack: Vec<Phase>,
     spent: [Duration; NAMES.len()],
+    /// Time inside [`Phase::Readback`]. Without a split, the first readback waits for all
+    /// the work the step has queued, so a short wait means the host was the slower side.
+    waited: Duration,
+    /// Attentions whose tile the step's route bounded.
+    tile_limits: usize,
     tiles: usize,
     draft_rows: usize,
     prefill: Option<Value>,
@@ -58,6 +77,8 @@ impl Clock {
         assert!(!self.open && self.stack.is_empty());
         self.device.synchronize().unwrap();
         self.spent = Default::default();
+        self.waited = Duration::ZERO;
+        self.tile_limits = 0;
         self.tiles = 0;
         self.draft_rows = 0;
         self.open = true;
@@ -102,6 +123,16 @@ fn with(f: impl FnOnce(&mut Clock)) {
 
 /// Time one request: from here to its first token, then every decode step.
 pub(crate) fn capture<T>(device: &Device, split: bool, run: impl FnOnce() -> T) -> (T, Value) {
+    capture_routes(device, split, &[], run)
+}
+
+/// [`capture`] with the decode steps on `routes`, in order.
+pub(crate) fn capture_routes<T>(
+    device: &Device,
+    split: bool,
+    routes: &[Route],
+    run: impl FnOnce() -> T,
+) -> (T, Value) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -113,11 +144,14 @@ pub(crate) fn capture<T>(device: &Device, split: bool, run: impl FnOnce() -> T) 
     let mut clock = Clock {
         device: device.clone(),
         split,
+        routes: routes.to_vec(),
         open: false,
         started: now,
         last: now,
         stack: Vec::new(),
         spent: Default::default(),
+        waited: Duration::ZERO,
+        tile_limits: 0,
         tiles: 0,
         draft_rows: 0,
         prefill: None,
@@ -142,16 +176,41 @@ pub(crate) fn first_token() {
     });
 }
 
+/// The route of the open decode step. The prefill and all untimed work keep the present one.
+pub(crate) fn route() -> Option<Route> {
+    ACTIVE.with_borrow(|active| {
+        let clock = active.as_ref()?;
+        if !clock.open || clock.prefill.is_none() {
+            return None;
+        }
+        clock.routes.get(clock.steps.len()).copied()
+    })
+}
+
+/// Bound the attention tile of the open step's route until the returned value drops.
+pub(crate) fn limit_group_tile() -> Option<GroupTileLimit> {
+    match route() {
+        Some(Route::Tile(heads)) => {
+            with(|clock| clock.tile_limits += 1);
+            Some(decode_attention::limit_group_tile(heads))
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn step_start() {
     with(Clock::begin);
 }
 
 pub(crate) fn step_end(rows: usize, accepted: usize) {
     with(|clock| {
+        let waited = clock.waited.as_nanos() as u64;
         let mut step = clock.end();
+        step["readback_wait_ns"] = json!(waited);
         step["rows"] = json!(rows);
         step["accepted"] = json!(accepted);
         step["draft_rows"] = json!(clock.draft_rows);
+        step["tile_limits"] = json!(clock.tile_limits);
         clock.steps.push(step);
     });
 }
@@ -161,7 +220,7 @@ pub(crate) fn draft_block(rows: usize) {
     with(|clock| clock.draft_rows = rows);
 }
 
-pub(crate) struct Scope(bool);
+pub(crate) struct Scope(bool, Option<Instant>);
 
 /// Open `phase` until the returned value drops. The draft forward and context
 /// update stay whole: a target head or projection inside them is draft work.
@@ -183,7 +242,10 @@ pub(crate) fn scope(phase: Phase) -> Scope {
         clock.stack.push(phase);
         opened = true;
     });
-    Scope(opened)
+    Scope(
+        opened,
+        (opened && phase == Phase::Readback).then(Instant::now),
+    )
 }
 
 impl Drop for Scope {
@@ -191,6 +253,9 @@ impl Drop for Scope {
         // The capture itself is discarded while a failed proof unwinds.
         if self.0 && !std::thread::panicking() {
             with(|clock| {
+                if let Some(started) = self.1 {
+                    clock.waited += started.elapsed();
+                }
                 clock.charge();
                 clock.stack.pop().unwrap();
             });
@@ -219,6 +284,10 @@ fn glimmer_phase_clock_charges_the_innermost_phase_and_keeps_draft_work_whole() 
                 let _head = scope(Phase::Head);
                 pause();
             }
+            {
+                let _wait = scope(Phase::Readback);
+                pause();
+            }
             step_end(4, 2);
             step_start();
             step_end(1, 0);
@@ -231,6 +300,8 @@ fn glimmer_phase_clock_charges_the_innermost_phase_and_keeps_draft_work_whole() 
         );
         assert_eq!(step["draft_rows"], 16);
         assert_eq!(clock["steps"][1]["draft_rows"], 0);
+        assert!(step["readback_wait_ns"].as_u64() >= Some(2_000_000));
+        assert_eq!(clock["steps"][1]["readback_wait_ns"], 0);
         assert_eq!(step["phases"].is_object(), split);
         if split {
             assert!(clock["prefill"]["phases"]["kv_tiles"].as_u64() > Some(0));
@@ -239,4 +310,31 @@ fn glimmer_phase_clock_charges_the_innermost_phase_and_keeps_draft_work_whole() 
         }
     }
     assert!(ACTIVE.with_borrow(Option::is_none));
+}
+
+#[test]
+fn glimmer_routes_apply_to_their_own_decode_step() {
+    let tile = || {
+        let _limit = limit_group_tile();
+        decode_attention::group_tile(16, 128, 128)
+    };
+    let routes = [Route::Tile(2), Route::Earlier, Route::Tile(4)];
+    assert_eq!(route(), None);
+    let ((), clock) = capture_routes(&Device::Cpu, false, &routes, || {
+        assert_eq!((route(), tile()), (None, 8), "prefill");
+        first_token();
+        for (expected, heads) in routes.iter().zip([2, 8, 4]) {
+            assert_eq!(route(), None, "between steps");
+            step_start();
+            assert_eq!((route(), tile()), (Some(*expected), heads));
+            step_end(1, 0);
+        }
+        step_start();
+        assert_eq!((route(), tile()), (None, 8), "past the routes");
+        step_end(1, 0);
+    });
+    assert_eq!((route(), tile()), (None, 8));
+    let steps = clock["steps"].as_array().unwrap();
+    let limits: Vec<_> = steps.iter().map(|s| &s["tile_limits"]).collect();
+    assert_eq!(limits, [1, 0, 1, 0]);
 }

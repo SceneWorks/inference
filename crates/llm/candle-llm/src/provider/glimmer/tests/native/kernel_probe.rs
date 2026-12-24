@@ -1,12 +1,15 @@
 //! Nonqualifying kernel probe (SW-7682). It asks which way of verifying a
 //! four-row block keeps the exact bits of one-row decoding, and where the time
 //! of a block goes. It reports counts and times and never judges them.
+//!
+//! The step probe (SW-7689) times one-token steps on several routes in one process,
+//! and requires every attention tile to give the same bits.
 use super::*;
-use crate::glimmer_phases;
+use crate::glimmer_phases::{self, Route};
 use candle_core::Module;
 use candle_layers::attention::{AttentionOp, AttnMask, DecodeAttnSpec};
-use candle_quant_kernels::block_gemv;
 use candle_quant_kernels::moe_gemv::{IndexedExperts, MoeRows};
+use candle_quant_kernels::{block_gemv, decode_attention};
 use half::bf16;
 use std::{
     fs::File,
@@ -36,6 +39,37 @@ const CACHES: [(&str, usize, usize, Option<usize>); 3] = [
     ("local_wrapped", 17_161, 14_866, Some(g::SLIDING_WINDOW)),
     ("global_long", 17_161, 0, None),
 ];
+
+/// The routes of the step probe: the arithmetic before SW-7689, that attention between the
+/// present products, and the present step with at most 8 (its own tile), 4, 2 or 1 query
+/// heads in an attention block.
+const ROUTES: [(&str, Route); 6] = [
+    ("earlier", Route::Earlier),
+    ("earlier_attention", Route::EarlierAttention),
+    ("tile_8", Route::Tile(8)),
+    ("tile_4", Route::Tile(4)),
+    ("tile_2", Route::Tile(2)),
+    ("tile_1", Route::Tile(1)),
+];
+const TILES: [usize; 4] = [8, 4, 2, 1];
+/// Steps in a row on one route. The reader drops the first, which follows another route.
+const VISIT: usize = 3;
+/// Each round visits every route once. Every route comes first in two rounds.
+const ROUNDS: usize = 12;
+const STEP_CASES: [&str; 2] = ["short", "long"];
+/// Row counts whose bits every tile must repeat.
+const TILE_ROWS: [usize; 2] = [1, BLOCK];
+
+fn times_steps(proof: &NativeProof) -> bool {
+    proof.plan["kernel_probe"].get("routes").is_some()
+}
+
+/// The route of every step of a round.
+fn round_routes(round: usize) -> Vec<Route> {
+    (0..ROUTES.len())
+        .flat_map(|visit| [ROUTES[(round + visit) % ROUTES.len()].1; VISIT])
+        .collect()
+}
 
 /// One matrix per shape that a decoder step multiplies, because cuBLAS picks its
 /// kernel by shape. W8A16 packs only the MLP gate and up products; its
@@ -79,6 +113,15 @@ pub(super) fn validate(proof: &NativeProof) {
     assert!(proof.draft_path.is_some() && proof.adapter_path.is_none());
     assert_eq!(proof.request["layer_residency"], "resident");
     assert_eq!(proof.request["offload_policy"], "resident");
+    if times_steps(proof) {
+        assert_eq!(
+            proof.plan["kernel_probe"],
+            json!({"routes":ROUTES.map(|(name, _)| name),"visit":VISIT,"rounds":ROUNDS,
+                "cases":STEP_CASES,"tiles":TILES,"tile_rows":TILE_ROWS,
+                "attention":CACHES.map(|(name, ..)| name)})
+        );
+        return;
+    }
     let cases = CASES.map(|(name, tokens)| json!({"case":name,"max_new_tokens":tokens}));
     let caches = caches(build).iter().map(|(name, ..)| name);
     assert_eq!(
@@ -533,6 +576,63 @@ fn adapter(device: &Device, n: usize, k: usize) -> Value {
     json!({"comparisons":compared,"timings":timed})
 }
 
+/// Generated queries, keys and values: `rows` queries from position `base` on, and the
+/// cache columns from `first` to the last of them.
+fn generated_attention(
+    device: &Device,
+    base: usize,
+    first: usize,
+    rows: usize,
+) -> (Tensor, Tensor, Tensor) {
+    let mut normal = Normal(7690);
+    let mut generated = |heads: usize, positions: usize| {
+        let values: Vec<_> = (0..heads * positions * g::HEAD_DIM)
+            .map(|_| bf16::from_f32(normal.sample()))
+            .collect();
+        Tensor::from_vec(values, (1, heads, positions, g::HEAD_DIM), device).unwrap()
+    };
+    let q = generated(g::NUM_HEADS, rows);
+    let k = generated(g::KV_HEADS, base - first + rows);
+    let v = generated(g::KV_HEADS, base - first + rows);
+    (q, k, v)
+}
+
+/// The decode attention's bits with every tile, against its own tile, for one row and a block.
+fn tile_bits(
+    device: &Device,
+    (name, base, first, window): (&str, usize, usize, Option<usize>),
+) -> Value {
+    let (q, k, v) = generated_attention(device, base, first, BLOCK);
+    let spec = DecodeAttnSpec {
+        scale: (g::HEAD_DIM as f32).sqrt().recip(),
+        softcap: None,
+        window,
+    };
+    let start = Tensor::new(&[base as u32], device).unwrap();
+    let mut results = Vec::new();
+    for rows in TILE_ROWS {
+        let part = |t: &Tensor, count| t.narrow(2, 0, count).unwrap().contiguous().unwrap();
+        let held = base - first + rows;
+        let (q, k, v) = (part(&q, rows), part(&k, held), part(&v, held));
+        let attend = || {
+            host(&AttentionOp::attend_decode_from(&q, &k, &v, &start, first, None, spec).unwrap())
+        };
+        let own = attend();
+        for tile in TILES {
+            let _limit = decode_attention::limit_group_tile(tile);
+            let groups = g::NUM_HEADS / g::KV_HEADS;
+            assert_eq!(
+                decode_attention::group_tile(groups, g::HEAD_DIM, g::HEAD_DIM),
+                tile
+            );
+            let mut difference = Difference::default();
+            difference.add(&attend(), &own);
+            results.push(json!({"rows":rows,"tile":tile,"comparison":difference.json()}));
+        }
+    }
+    json!({"cache":name,"held":base - first,"tiles":results})
+}
+
 /// Decode attention on generated queries and caches. A query of a block, whose
 /// cache already holds the block's later keys, is compared with its own step,
 /// whose cache starts at its own window. The one-query result is also compared
@@ -543,18 +643,7 @@ fn attention(
     (name, base, first, window): (&str, usize, usize, Option<usize>),
 ) -> Value {
     const MOST: usize = SHARED_ROWS[SHARED_ROWS.len() - 1];
-    let mut normal = Normal(7690);
-    let mut generated = |heads: usize, positions: usize| {
-        let values: Vec<_> = (0..heads * positions * g::HEAD_DIM)
-            .map(|_| bf16::from_f32(normal.sample()))
-            .collect();
-        Tensor::from_vec(values, (1, heads, positions, g::HEAD_DIM), device).unwrap()
-    };
-    let q = generated(g::NUM_HEADS, MOST);
-    let (k, v) = (
-        generated(g::KV_HEADS, base - first + MOST),
-        generated(g::KV_HEADS, base - first + MOST),
-    );
+    let (q, k, v) = generated_attention(device, base, first, MOST);
     let scale = (g::HEAD_DIM as f32).sqrt().recip();
     let spec = DecodeAttnSpec {
         scale,
@@ -664,8 +753,22 @@ fn q8(device: &Device, blocks: &Tensor, bytes: usize) -> (Value, Value) {
     (Value::Object(compared), Value::Object(timed))
 }
 
-/// Runs before the model loads and holds one matrix at a time.
+/// Runs before the model loads and holds one matrix, or one attention cache, at a time.
 pub(super) fn one_matrix(proof: &NativeProof) -> Value {
+    if times_steps(proof) {
+        let device = crate::device::select_glimmer_device().unwrap();
+        assert!(device.is_cuda());
+        let caches = CACHES.map(|cache| {
+            let result = tile_bits(&device, cache);
+            println!("GLIMMER_KERNEL_PROBE {result}");
+            result
+        });
+        let same = |tile: &Value| tile["comparison"]["differing"] == 0;
+        assert!(caches
+            .iter()
+            .all(|cache| cache["tiles"].as_array().unwrap().iter().all(same)));
+        return json!({"environment":environment(&device),"attention":caches});
+    }
     let build = proof.request["build"].as_str().unwrap();
     let mut device = crate::device::select_glimmer_device().unwrap();
     assert!(device.is_cuda());
@@ -725,9 +828,44 @@ pub(super) fn one_matrix(proof: &NativeProof) -> Value {
     json!({"environment":environment,"matrices":results,"attention":attentions})
 }
 
+/// The same greedy request in every round, its decode steps on that round's routes.
+/// The long prompt continues its own snapshot after the first run.
+fn steps(proof: &NativeProof, provider: &LlamaProvider, device: &Device) -> Value {
+    json!(STEP_CASES.map(|name| {
+        let mut req = request(proof.reference.case(name).unwrap());
+        req.max_new_tokens = 1 + (ROUTES.len() * VISIT) as u32;
+        let run = |round: usize, split: bool| {
+            glimmer_phases::capture_routes(device, split, &round_routes(round), || {
+                generate(provider, &req, false).0
+            })
+        };
+        provider.clear_prefix_cache();
+        // Compiles and warms every route.
+        let (first, _) = run(0, false);
+        let mut same = true;
+        let mut runs = Vec::new();
+        for round in 0..ROUNDS {
+            for split in [false, true] {
+                let (report, clock) = run(round, split);
+                let reused = &report["prefix_hit_tokens"];
+                assert!(name != "long" || reused.as_u64() > Some(0));
+                same &= report["token_ids"] == first["token_ids"];
+                runs.push(json!({"round":round,"reused":reused,"clock":clock}));
+            }
+        }
+        let result = json!({"case":name,"prompt_tokens":first["prompt_tokens"],
+            "same_tokens":same,"runs":runs});
+        println!("GLIMMER_KERNEL_PROBE {result}");
+        result
+    }))
+}
+
 /// The same cold greedy requests with and without the draft, each once with a
 /// device wait at every phase change and once without.
 pub(super) fn requests(proof: &NativeProof, provider: &LlamaProvider, device: &Device) -> Value {
+    if times_steps(proof) {
+        return steps(proof, provider, device);
+    }
     let cold = |req: &TextLlmRequest, draft: bool, split: bool| {
         provider.clear_prefix_cache();
         let ((report, _), clock) =
@@ -768,4 +906,20 @@ pub(super) fn requests(proof: &NativeProof, provider: &LlamaProvider, device: &D
         cases.push(result);
     }
     json!(cases)
+}
+
+#[test]
+fn glimmer_step_probe_visits_every_route_from_every_place() {
+    let rounds: Vec<_> = (0..ROUTES.len()).map(round_routes).collect();
+    for routes in &rounds {
+        assert_eq!(routes.len(), ROUTES.len() * VISIT);
+        assert!(routes.chunks(VISIT).all(|v| v.iter().all(|r| *r == v[0])));
+    }
+    for place in 0..ROUTES.len() {
+        for (name, route) in ROUTES {
+            let here = rounds.iter().filter(|r| r[place * VISIT] == route).count();
+            assert_eq!(here, 1, "{name} at {place}");
+        }
+    }
+    assert_eq!(ROUNDS % ROUTES.len(), 0);
 }

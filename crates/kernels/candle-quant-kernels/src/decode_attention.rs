@@ -92,10 +92,36 @@ fn partial_shared_bytes(tile: usize, key_dim: usize, value_dim: usize) -> usize 
 /// chunk is read does. At least `1`.
 pub fn group_tile(groups: usize, key_dim: usize, value_dim: usize) -> usize {
     let mut tile = groups.clamp(1, DECODE_ATTN_MAX_GROUP_TILE);
+    #[cfg(feature = "model-inference-proof")]
+    if let Some(limit) = GROUP_TILE_LIMIT.get() {
+        tile = tile.min(limit);
+    }
     while tile > 1 && partial_shared_bytes(tile, key_dim, value_dim) > DECODE_ATTN_SHARED_LIMIT {
         tile -= 1;
     }
     tile
+}
+
+#[cfg(feature = "model-inference-proof")]
+thread_local! {
+    static GROUP_TILE_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Keeps [`group_tile`] at or below a limit on this thread until it drops.
+#[cfg(feature = "model-inference-proof")]
+pub struct GroupTileLimit(Option<usize>);
+
+/// Lower [`group_tile`] to at most `tile` heads, so that a proof can time other tiles.
+#[cfg(feature = "model-inference-proof")]
+pub fn limit_group_tile(tile: usize) -> GroupTileLimit {
+    GroupTileLimit(GROUP_TILE_LIMIT.replace(Some(tile.max(1))))
+}
+
+#[cfg(feature = "model-inference-proof")]
+impl Drop for GroupTileLimit {
+    fn drop(&mut self) {
+        GROUP_TILE_LIMIT.set(self.0);
+    }
 }
 
 /// The attention policy of one call: the score scale, Gemma-2's optional score soft-cap
@@ -1337,6 +1363,23 @@ mod tests {
             }
         )
         .is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "model-inference-proof")]
+    fn a_group_tile_limit_ends_with_its_scope() {
+        for limit in [1, 2, 4] {
+            let _limit = limit_group_tile(limit);
+            assert_eq!(group_tile(16, 128, 128), limit);
+            // Glimmer's block then takes 2304 bytes a head.
+            assert_eq!(partial_shared_bytes(limit, 128, 128), 2304 * limit);
+            {
+                let _inner = limit_group_tile(8);
+                assert_eq!(group_tile(16, 128, 128), 8);
+            }
+            assert_eq!(group_tile(16, 128, 128), limit);
+        }
+        assert_eq!(group_tile(16, 128, 128), 8);
     }
 
     /// The partial pass's head tile: the whole group up to the register bound of 8 heads, and —

@@ -149,6 +149,11 @@ fn glimmer_verify_keys(
 fn glimmer_products(mode: GlimmerMode) -> Products {
     match mode {
         GlimmerMode::Bf16 | GlimmerMode::CandleQ8W8A16 => {
+            // A kernel probe step may time the earlier route.
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            if crate::glimmer_phases::route() == Some(crate::glimmer_phases::Route::Earlier) {
+                return Products::Ordinary;
+            }
             // The manual softmax diagnostics read the scores of ordinary attention.
             #[cfg(feature = "model-inference-proof")]
             if candle_layers::attention::gqa_diagnostic::active() {
@@ -7331,7 +7336,10 @@ impl LlamaAttention {
         pads: Option<&Tensor>,
     ) -> Result<Tensor> {
         #[cfg(all(test, feature = "model-inference-proof"))]
-        let _phase = crate::glimmer_phases::scope(crate::glimmer_phases::Phase::Attention);
+        let (_phase, _tile) = (
+            crate::glimmer_phases::scope(crate::glimmer_phases::Phase::Attention),
+            crate::glimmer_phases::limit_group_tile(),
+        );
         let (sequences, rows, retained) = (q.dim(0)?, q.dim(2)?, k.dim(2)?);
         if rows > 1 {
             // A verified block can stop between its layers. The caller takes back its rows.
@@ -7554,6 +7562,18 @@ impl LlamaAttention {
             return Err(Error::Config(
                 "continuation layer is not Glimmer attention".into(),
             ));
+        }
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        if crate::glimmer_phases::route() == Some(crate::glimmer_phases::Route::EarlierAttention) {
+            let out = self.attend_glimmer_dense(
+                &q,
+                &k_all,
+                &v_all,
+                mask,
+                state.narrowing,
+                state.glimmer_mode,
+            )?;
+            return self.output_with(x, &out, state.step.products());
         }
         if let StepAttention::GlimmerFixed { base, starts, pads } = state.step {
             let out = self.attend_glimmer_fixed(&q, (&k_all, &v_all), base, starts, pads)?;
@@ -8310,7 +8330,7 @@ pub(crate) mod tests {
     #[test]
     fn glimmer_continuations_multiply_every_matrix_once_per_eight_rows() -> Result<()> {
         let calls = Calls::default();
-        let mut model = glimmer_recorder(&calls, 1)?;
+        let mut model = glimmer_recorder(&calls, 32, 1)?;
         let nvfp4 = GlimmerMode::Nvfp4 {
             kv: GlimmerKv::Bf16,
         };
@@ -8344,18 +8364,26 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A Glimmer model of `layers` [`recorder_layer`]s and a recorded head.
-    pub(crate) fn glimmer_recorder(calls: &Calls, layers: usize) -> Result<CausalLm> {
-        let mut model = recorder_target(32, layers)?;
+    /// A `vocab`-id Glimmer model of `layers` [`recorder_layer`]s and a recorded head.
+    pub(crate) fn glimmer_recorder(calls: &Calls, vocab: usize, layers: usize) -> Result<CausalLm> {
+        let mut model = recorder_target(vocab, layers)?;
         model.cfg.architecture = Architecture::Glimmer;
         let layer = |_| recorder_layer([4, 2, 16, 64, 96], calls);
         model.stack = Stack::Resident((0..layers).map(layer).collect::<Result<_>>()?);
         model.lm_head = Some(Box::new(LmHead {
-            projection: recorder("head", 32, 64, calls)?,
+            projection: recorder("head", vocab, 64, calls)?,
             device: Device::Cpu,
         }));
         let (config, _) = crate::primitives::step_kv_cache::glimmer_int4_fixture();
         model.glimmer = Some((config, GlimmerMode::Bf16));
+        Ok(model)
+    }
+
+    /// The one-layer [`glimmer_recorder`] in `mode`, for a provider with Glimmer's tokenizer.
+    pub(crate) fn glimmer_provider_recorder(calls: &Calls, mode: GlimmerMode) -> Result<CausalLm> {
+        let mut model = glimmer_recorder(calls, glimmer::VOCAB_SIZE, 1)?;
+        model.cfg.max_position_embeddings = 4096;
+        model.glimmer.as_mut().unwrap().1 = mode;
         Ok(model)
     }
 
@@ -8405,7 +8433,7 @@ pub(crate) mod tests {
             ))
         };
         let (calls, seen) = (Calls::default(), Seen::default());
-        let mut model = glimmer_recorder(&calls, 1)?;
+        let mut model = glimmer_recorder(&calls, 32, 1)?;
         // A local layer and a global one, as in the shipped model.
         let schedule = serde_json::json!({
             "sliding_window": 40,
@@ -8676,7 +8704,7 @@ pub(crate) mod tests {
     fn a_canceled_glimmer_block_stops_in_its_layer_and_restores_the_cache() -> Result<()> {
         use crate::decode::cancel::{cancel_scope, CancelFlag};
         let calls = Calls::default();
-        let model = glimmer_recorder(&calls, 1)?;
+        let model = glimmer_recorder(&calls, 32, 1)?;
         let mut cache = model.new_static_cache_batched(1, 32)?;
         let prompt = StepRequest {
             prefill: true,
@@ -8812,6 +8840,51 @@ pub(crate) mod tests {
             });
             assert_eq!(SEEN.take(), products, "query rows and keys of each product");
             assert_eq!(clock["steps"][0]["tiles"], 1);
+        }
+        Ok(())
+    }
+
+    /// A kernel probe step runs the products and the attention of its route.
+    #[cfg(feature = "model-inference-proof")]
+    #[test]
+    fn glimmer_probe_routes_select_their_products_and_attention() -> Result<()> {
+        use crate::glimmer_phases::{self as phases, Route};
+        // The fixed-order attention refuses a cache that misses earlier keys, which the
+        // earlier attention does not look at.
+        let (base, starts) = (500, Tensor::new(&[500u32], &Device::Cpu)?);
+        let layer = recorder_layer([4, 2, 16, 64, 96], &Calls::default())?;
+        let unit = Tensor::ones(64, DType::F32, &Device::Cpu)?;
+        let x = Tensor::ones((1, 1, 64), DType::F32, &Device::Cpu)?;
+        for (route, products, fixed) in [
+            (Route::Earlier, Products::Ordinary, true),
+            (Route::EarlierAttention, Products::FixedOrder, false),
+            (Route::Tile(2), Products::FixedOrder, true),
+        ] {
+            let ((), clock) = phases::capture_routes(&Device::Cpu, false, &[route], || {
+                assert_eq!(glimmer_products(GlimmerMode::Bf16), Products::FixedOrder);
+                phases::first_token();
+                phases::step_start();
+                assert_eq!(glimmer_products(GlimmerMode::Bf16), products, "{route:?}");
+                let mut state = LayerState {
+                    glimmer_mode: GlimmerMode::Bf16,
+                    cache: None,
+                    layer_idx: 0,
+                    shared_kv: &mut SharedKv::default(),
+                    formulation: AttnFormulation::Gqa,
+                    additive_gqa: false,
+                    step: StepAttention::GlimmerFixed {
+                        base,
+                        starts: &starts,
+                        pads: None,
+                    },
+                    narrowing: MaskNarrowing::Causal,
+                };
+                let out = layer.forward(&x, &unit, &unit, AttnMask::Causal, &mut state);
+                assert_eq!(out.is_err(), fixed, "{route:?}");
+                phases::step_end(1, 0);
+            });
+            let limits = usize::from(matches!(route, Route::Tile(_)));
+            assert_eq!(clock["steps"][0]["tile_limits"], limits, "{route:?}");
         }
         Ok(())
     }

@@ -12,10 +12,11 @@ from scripts.media_campaign_supervisor import canonical
 from scripts.tests import test_glimmer_nvfp4_draft_parity as fixtures
 
 BF16, W8A16, NVFP4 = probe.POLICIES
+STEPS = 'glimmer-draft-native-step-probe-bf16-gpu1-v1'
 
 
 def request(policy=BF16):
-    _, build, mode, tier, _ = probe.POLICIES[policy]
+    _, build, mode, tier = probe.placement(policy)
     return dict(fixtures.request(), policy=policy, build=build, mode=mode, draft_tier=tier,
                 base_reference=fixtures.p.BF16 if build == 'bf16' else dict(fixtures.p.BF16, artifact_id=2))
 
@@ -55,6 +56,10 @@ def matrix(key, build):
                 timings={name: timed(100*n, n*size) for name, n in reads.items()}, adapter=adapter(rows, columns))
 
 
+def step(total, split, rows, accepted, draft_rows, tile_limits=0):
+    return clock(total, split, rows=rows, accepted=accepted, draft_rows=draft_rows, readback_wait_ns=total//4, tile_limits=tile_limits)
+
+
 def clock(total, split, **extra):
     phases = {name: total//8 for name in probe.PHASES} if split else None
     return dict(total_ns=total, tiles=0, phases=phases, **extra)
@@ -68,8 +73,8 @@ def generation(policy=BF16):
         for draft in (False, True):
             for split in (False, True):
                 # The middle block has the median time. The short last block must not count.
-                steps = ([clock(t, split, rows=4, accepted=3, draft_rows=16) for t in (900, 400, 300)]+[clock(8, split, rows=2, accepted=0, draft_rows=2)]
-                         if draft else [clock(t, split, rows=1, accepted=0, draft_rows=0) for t in (100, 80, 160)])
+                steps = ([step(t, split, 4, 3, 16) for t in (900, 400, 300)]+[step(8, split, 2, 0, 2)]
+                         if draft else [step(t, split, 1, 0, 0) for t in (100, 80, 160)])
                 runs.append(dict(draft=draft, clock=dict(split=split, prefill=clock(800, split), steps=steps), prompt_tokens=9,
                                  generated_tokens=5, proposed_tokens=4, accepted_tokens=3, elapsed_ns=5000))
         requests.append(dict(case=case['case'], same_tokens=True, runs=runs))
@@ -79,11 +84,38 @@ def generation(policy=BF16):
         environment=environment, matrices=[matrix(key, build) for key in keys], attention=[attention(*cache) for cache in caches.items()]))
 
 
+# The nanoseconds each route takes in step_generation, beyond a drift of 1000 per round. A split
+# doubles both.
+COSTS = dict(earlier=7000, earlier_attention=6400, tile_8=8000, tile_4=7600, tile_2=7200, tile_1=7300)
+
+
+def step_generation():
+    routes = list(COSTS)
+    same = dict(values=4096, differing=0, max_abs=0., max_ulps=0, expected_rms=1.)
+    caches = [dict(cache=name, held=held, tiles=[dict(rows=rows, tile=tile, comparison=dict(same, values=rows*4096))
+                                                 for rows in (1, 4) for tile in (8, 4, 2, 1)])
+              for name, held in dict(global_short=600, local_wrapped=2295, global_long=17161).items()]
+    requests = []
+    for case, prompt, reused in (('short', 156, 0), ('long', 17161, 16896)):
+        runs = []
+        for number in range(12):
+            for split in (False, True):
+                # The first of three steps on a route is slow, and must not count.
+                steps = [step((1000*number+COSTS[name]+(90000 if first else 0))*(1+split), split, 1, 0, 0, 52 if 'tile' in name else 0)
+                         for visit in range(6) for name in [routes[(number+visit) % 6]] for first in (True, False, False)]
+                runs.append(dict(round=number, reused=reused, clock=dict(split=split, prefill=clock(800, split), steps=steps)))
+        requests.append(dict(case=case, prompt_tokens=prompt, same_tokens=True, runs=runs))
+    environment = dict(cublas_version=120900, gpu='test', compute_capability=[12, 0])
+    return dict(accepted=False, requests=requests, one_matrix=dict(environment=environment, attention=caches))
+
+
 class KernelProbe(unittest.TestCase):
     def test_exact_routes_use_one_guarded_card_and_refuse_other_requests(self):
-        for policy in probe.POLICIES:
+        for policy in (*probe.POLICIES, *probe.STEP_POLICIES):
             req = request(policy)
             _, guard, runner = g.exact_request('draft', req, fixtures.SOURCE)
+            # Fifteen minutes for the step probe, which must not hold the card for long.
+            self.assertEqual(guard['deadlineSeconds'], 900 if 'step-probe' in policy else 7200)
             self.assertEqual(g.quant_native.REGISTERED_CUDA_CARDS[guard['cudaDeviceUuid']], 1)
             self.assertEqual(set(runner), {'self-hosted', 'windows', 'cuda', 'real-weights'})
             for change in (dict(mode='other'), dict(build='int4'), dict(draft_tier='int4'), dict(backend='mlx'),
@@ -97,6 +129,7 @@ class KernelProbe(unittest.TestCase):
         self.assertIsNone(probe.route('draft', dict(request(), policy='glimmer-draft-native-gpu1-v1')))
 
     def test_every_qualification_reader_refuses_the_probe(self):
+        self.assertTrue(probe.active(dict(request=request(STEPS))))
         req = request()
         for document in ({probe.FIELD: probe.route('draft', req), 'request': dict(req, policy='other')}, dict(request=req)):
             with self.assertRaisesRegex(ValueError, 'kernel probe cannot qualify'):
@@ -161,6 +194,63 @@ class KernelProbe(unittest.TestCase):
                          [(name, 36, 700, {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 8: 8}) for name in ('global_short', 'local_wrapped', 'global_long')])
         self.assertEqual([a['against_ordinary']['differing'] for a in result['attention']], [90]*3)
         self.assertEqual(probe.summarize(request(NVFP4), generation(NVFP4))['attention'], [])
+
+    def test_step_routes_are_compared_within_their_round(self):
+        result = probe.summarize(request(STEPS), step_generation())
+        self.assertIs(result['accepted'], False)
+        self.assertEqual(result['same_bits'], ['global_short', 'local_wrapped', 'global_long'])
+        for case, prompt, reused in zip(result['requests'], (156, 17161), (0, 16896), strict=True):
+            self.assertEqual((case['prompt_tokens'], case['reused'], case['same_tokens']), (prompt, [reused]*24, True))
+            self.assertEqual(list(case['routes']), list(COSTS))
+            for name, cost in COSTS.items():
+                route = case['routes'][name]
+                # Two steps in each of twelve rounds, whose drift averages 5500.
+                self.assertEqual(route['step_ns'], dict(samples=24, median=cost+5500, quartiles=[cost+2750, cost+8250], range=[cost, cost+11000]))
+                self.assertEqual(route['against_tile_8_ns'], dict(samples=12, median=cost-8000, quartiles=[cost-8000]*2, range=[cost-8000]*2))
+                self.assertEqual(route['split_step_ns'], dict(samples=24, median=2*cost+11000, quartiles=[2*cost+5500, 2*cost+16500], range=[2*cost, 2*cost+22000]))
+                self.assertEqual(route['readback_wait_ns']['range'], [cost//4, (cost+11000)//4])
+                self.assertEqual(route['phases_ns']['attention']['range'], [cost//4, (cost+11000)//4])
+
+    def test_a_step_request_that_stops_early_keeps_its_finished_steps(self):
+        value = step_generation()
+        for run in value['requests'][0]['runs']:
+            run['clock']['steps'] = run['clock']['steps'][:17]
+        routes = probe.summarize(request(STEPS), value)['requests'][0]['routes']
+        # Every route is last in two rounds, and loses one step there.
+        self.assertEqual({route['step_ns']['samples'] for route in routes.values()}, {22})
+
+    def test_wrong_step_measurements_refuse(self):
+        def tiles(v): return v['one_matrix']['attention'][1]['tiles']
+        def run(v): return v['requests'][1]['runs'][3]
+        def first(v): return run(v)['clock']['steps'][0]
+        changes = dict(
+            accepted=lambda v: v.update(accepted=True),
+            matrices=lambda v: v['one_matrix'].update(matrices=[]),
+            bits=lambda v: tiles(v)[6]['comparison'].update(differing=1),
+            tile=lambda v: tiles(v)[1].update(tile=8),
+            tile_rows=lambda v: tiles(v)[4].update(rows=1),
+            tile_values=lambda v: tiles(v)[4]['comparison'].update(values=4096),
+            tile_absent=lambda v: tiles(v).pop(),
+            cache=lambda v: v['one_matrix']['attention'].reverse(),
+            case=lambda v: v['requests'].reverse(),
+            round=lambda v: run(v).update(round=2),
+            split=lambda v: v['requests'][1]['runs'].insert(2, v['requests'][1]['runs'].pop(3)),
+            split_flag=lambda v: run(v)['clock'].update(split=False),
+            absent=lambda v: v['requests'][1]['runs'].pop(),
+            reused=lambda v: run(v).update(reused=17161),
+            extra_step=lambda v: run(v)['clock']['steps'].append(first(v)),
+            block=lambda v: first(v).update(rows=2),
+            drafted=lambda v: first(v).update(draft_rows=1),
+            wait=lambda v: first(v).update(readback_wait_ns=first(v)['total_ns']+1),
+            phases=lambda v: first(v).update(phases=None),
+            route=lambda v: run(v)['clock']['steps'].insert(0, run(v)['clock']['steps'].pop()),
+            limits=lambda v: run(v)['clock']['steps'][5].update(tile_limits=51),
+        )
+        for name, change in changes.items():
+            value = step_generation()
+            change(value)
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                probe.summarize(request(STEPS), value)
 
     def test_every_decoder_product_has_a_tested_shape_and_gaps_are_named(self):
         # The products of a decoder step in models/llama.rs, written out independently.
@@ -251,6 +341,7 @@ class KernelProbe(unittest.TestCase):
             tokens=lambda v: runs(v)[0].update(generated_tokens=49),
             accepted_tokens=lambda v: runs(v)[2].update(accepted_tokens=5),
             plain_block=lambda v: runs(v)[0]['clock']['steps'][0].update(rows=2),
+            wait=lambda v: runs(v)[0]['clock']['steps'][0].update(readback_wait_ns=101),
             draft_rows=lambda v: runs(v)[2]['clock']['steps'][0].update(draft_rows=3),
             draft_rows_high=lambda v: runs(v)[2]['clock']['steps'][0].update(draft_rows=17),
             plain_draft_rows=lambda v: runs(v)[0]['clock']['steps'][0].update(draft_rows=1),
@@ -325,6 +416,15 @@ class KernelProbe(unittest.TestCase):
         for name in ('shared_read_{count}_rows', 'shared_read_{count}_rows_{neighbours}_{position}', '{count}_rows_{neighbours}'):
             self.assertIn(f'format!("{name}")', text)
         self.assertEqual(text.count('"1_row_against_ordinary".into()'), 2)
+        routes = text.split('const ROUTES', 1)[1].split('];\n', 1)[0]
+        self.assertEqual([line.split('"')[1] for line in routes.splitlines() if line.startswith('    (')], probe.ROUTES)
+        for tile in probe.TILES:
+            self.assertIn(f'("tile_{tile}", Route::Tile({tile}))', routes)
+        for line in (f'const TILES: [usize; 4] = {probe.TILES};', f'const VISIT: usize = {probe.VISIT};',
+                     f'const ROUNDS: usize = {probe.ROUNDS};', 'const STEP_CASES: [&str; 2] = ["short", "long"];',
+                     'const TILE_ROWS: [usize; 2] = [1, BLOCK];'):
+            self.assertIn(line, text)
+        self.assertEqual((probe.STEP_CASES, probe.TILE_ROWS), (['short', 'long'], [1, probe.BLOCK]))
         clock_text = (g.ROOT/'crates/llm/candle-llm/src/glimmer_phases.rs').read_text(encoding='utf-8')
         for name in probe.PHASES:
             self.assertIn(f'    "{name}",\n', clock_text)

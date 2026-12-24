@@ -424,7 +424,7 @@ fn glimmer_tiles_do_not_depend_on_the_prefix_cache() {
     use crate::models::block_draft::{tests as fixture, BlockDraftContext};
     use crate::models::llama::tests as llama;
     let calls = llama::Calls::default();
-    let model = llama::glimmer_recorder(&calls, 3).unwrap();
+    let model = llama::glimmer_recorder(&calls, 32, 3).unwrap();
     let tower = crate::models::glimmer_vision::tests::position_tower();
     let draft = fixture::context_recorder_draft(300, &Default::default());
     let image = core_llm::ImageRef::new(1, 1, vec![9, 80, 200]).unwrap();
@@ -495,6 +495,71 @@ fn glimmer_tiles_do_not_depend_on_the_prefix_cache() {
             assert_eq!(restore(&ids, snapshot, &mut warm), at);
             let (tiles, _) = run(&mut warm, at, &[], false);
             assert_eq!(tiles, sizes[at / GLIMMER_BLOCK..], "{prompt} from {at}");
+        }
+    }
+}
+
+/// A provider request keeps its snapshots on the tile grid in the fixed-order modes, so its
+/// prompt runs in the same tiles whatever it stores or continues. The other modes end a tile
+/// at each snapshot. The recorded model computes nothing: its products
+/// return zeros.
+#[test]
+fn glimmer_requests_apply_the_tile_grid_to_their_snapshots() {
+    use crate::models::llama::tests as llama;
+    let tokenizer = include_str!("../../../../testdata/glimmer/tokenizer_subset.json");
+    let words = |n| "HelloWorld ".repeat(n);
+    // The message boundaries of both requests lie off the grid. So would the snapshot near
+    // the end of the second, whose last message ends just before the end of a tile.
+    let first = [words(150), words(1)];
+    let second = [words(150), words(140)];
+    for (mode, fixed) in [
+        (GlimmerMode::Bf16, true),
+        (GlimmerMode::CandleQ8W8A16, true),
+        (GlimmerMode::MlxQ8, false),
+    ] {
+        let calls = llama::Calls::default();
+        let provider = LlamaProvider {
+            template: Box::new(g::Chat::new()),
+            ..LlamaProvider::from_parts(
+                llama::glimmer_provider_recorder(&calls, mode).unwrap(),
+                Tokenizer::from_json(tokenizer).unwrap(),
+                vec![],
+            )
+        };
+        for [system, user] in [&first, &second] {
+            let run = || {
+                let request = TextLlmRequest {
+                    messages: vec![Message::system(system.clone()), Message::user(user.clone())],
+                    sampling: Sampling::greedy(),
+                    max_new_tokens: 1,
+                    speculative: Some(core_llm::Speculative::Off),
+                    ..Default::default()
+                };
+                provider.generate(&request, &mut |_| {}).unwrap();
+                llama::recorded_rows(&calls)[0].1.clone()
+            };
+            provider.clear_prefix_cache();
+            let (cold, warm) = (run(), run());
+            let prompt = cold.iter().sum::<usize>();
+            assert!(warm.len() < cold.len(), "{mode:?} continues no snapshot");
+            assert!(cold.ends_with(&warm), "{mode:?} {cold:?} {warm:?}");
+            let grid: Vec<_> = (0..prompt)
+                .step_by(GLIMMER_BLOCK)
+                .map(|at| GLIMMER_BLOCK.min(prompt - at))
+                .collect();
+            assert_eq!(cold == grid, fixed, "{mode:?} {cold:?}");
+        }
+        if fixed {
+            // The check of the BF16 proof, with prompts below and above one tile.
+            for (n, reuse) in [(1, 0), (150, 2 * GLIMMER_BLOCK)] {
+                let request = TextLlmRequest {
+                    messages: vec![Message::user(words(n))],
+                    sampling: Sampling::greedy(),
+                    speculative: Some(core_llm::Speculative::Off),
+                    ..Default::default()
+                };
+                check_repeat(&provider, request, reuse);
+            }
         }
     }
 }
