@@ -237093,6 +237093,40 @@
     "cargo_profile": "release"
   },
   {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "models::block_draft::attention_probe::glimmer_draft_attention_against_fp64",
+    "source": "crates/llm/mlx-llm/src/models/block_draft/attention_probe.rs",
+    "fixture_identity": "seeded synthetic BF16 operands at the Glimmer 1.5 30B draft attention shapes, no files; MLX V, attention and o products vs FP64 and the FP32 reference arithmetic, and the time of a prefill release; crates/llm/mlx-llm/src/models/block_draft/attention_probe.rs::models::block_draft::attention_probe::glimmer_draft_attention_against_fp64",
+    "configuration_source": "crates/llm/mlx-llm/src/models/block_draft/attention_probe.rs::models::block_draft::attention_probe::glimmer_draft_attention_against_fp64",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/models/block_draft/attention_probe.rs::models::block_draft::attention_probe::glimmer_draft_attention_against_fp64",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_profile": "release"
+  },
+  {
     "package": "mlx-gen-pid",
     "target": "integration",
     "target_kind": "test",

@@ -1172,6 +1172,9 @@ pub(crate) fn build_draft_shadow_lm_head(
     Ok(Some(proj))
 }
 
+#[cfg(all(test, feature = "model-inference-proof"))]
+mod attention_probe;
+
 #[cfg(test)]
 mod proposal_geometry_tests {
     use super::proposal_rows;
