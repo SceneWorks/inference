@@ -1399,8 +1399,6 @@ fn forward_quantized_embedding(
         selected.extend_from_slice(bytes);
     }
     let selected = QTensor::new(
-        // `QStorage::from_data`'s typed view borrows from its Cow while cloning the blocks. Keep
-        // this row-only byte buffer alive across that call; an owned Cow would drop it too early.
         QStorage::from_data(Cow::Borrowed(&selected), indexes.device(), quant_dtype)?,
         (
             inverse.iter().copied().max().unwrap_or_default() as usize + 1,
