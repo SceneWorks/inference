@@ -1305,6 +1305,7 @@ def execute(kind,document):
                 env.pop(key)
         if backend=='candle-cuda':
             env['RUSTC_WRAPPER']='';env['CANDLE_LLM_CUDA_STREAM']='own';env.pop('CANDLE_LLM_DEVICE',None)
+        env.update(kernel_probe.build_environment(request['policy']))
         metadata_policy=metadata_policy_payload(policy)
         write(work/'metadata-policy.json',metadata_policy)
         quant_native.prepare_event_streams(work)

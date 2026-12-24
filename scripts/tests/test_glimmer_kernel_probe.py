@@ -114,8 +114,8 @@ class KernelProbe(unittest.TestCase):
         for policy in (*probe.POLICIES, *probe.STEP_POLICIES):
             req = request(policy)
             _, guard, runner = g.exact_request('draft', req, fixtures.SOURCE)
-            # Fifteen minutes for the step probe, which must not hold the card for long.
-            self.assertEqual(guard['deadlineSeconds'], 900 if 'step-probe' in policy else 7200)
+            # Fifteen minutes for the step probe, which must not hold the card for long. The optimised one first rebuilds every crate.
+            self.assertEqual(guard['deadlineSeconds'], 900 if 'native-step-probe' in policy else 7200)
             self.assertEqual(g.quant_native.REGISTERED_CUDA_CARDS[guard['cudaDeviceUuid']], 1)
             self.assertEqual(set(runner), {'self-hosted', 'windows', 'cuda', 'real-weights'})
             for change in (dict(mode='other'), dict(build='int4'), dict(draft_tier='int4'), dict(backend='mlx'),
@@ -273,6 +273,22 @@ class KernelProbe(unittest.TestCase):
             bounds = matrix_result['one_weight_read_per_block']
             self.assertEqual((bounds['derived'], bounds['best_ns'], bounds['worst_ns']), (True, 100, 400))
             self.assertIn('four times', matrix_result['timings']['fixed_order_4_rows']['note'])
+
+    def test_only_the_optimised_probe_changes_the_build(self):
+        optimised = 'glimmer-draft-native-optimised-step-probe-bf16-gpu1-v1'
+        self.assertEqual(probe.build_environment(optimised), {
+            'CARGO_PROFILE_DEV_OPT_LEVEL': '3', 'CARGO_PROFILE_TEST_OPT_LEVEL': '3', 'CARGO_PROFILE_DEV_DEBUG_ASSERTIONS': 'false',
+            'CARGO_PROFILE_TEST_DEBUG_ASSERTIONS': 'false', 'CARGO_PROFILE_DEV_OVERFLOW_CHECKS': 'false',
+            'CARGO_PROFILE_TEST_OVERFLOW_CHECKS': 'false'})
+        self.assertEqual(probe.route('draft', request(optimised)), probe.route('draft', request(STEPS)))
+        for policy in (*probe.POLICIES, *probe.STEP_POLICIES, 'glimmer-draft-native-gpu1-v1'):
+            if policy != optimised:
+                self.assertEqual(probe.build_environment(policy), {})
+        for policy, note in ((STEPS, probe.DEBUG_NOTE), (optimised, probe.OPTIMISED_NOTE)):
+            self.assertEqual(probe.summarize(request(policy), step_generation())['notes'], (*probe.STEP_NOTES, note))
+        text = (g.ROOT/'scripts/ci/glimmer_native.py').read_text(encoding='utf-8')
+        build = text.index("env.update(kernel_probe.build_environment(request['policy']))")
+        self.assertLess(build, text.index('discovery_argv=native.command(proof,True)'))
 
     def test_requests_are_long_enough_for_full_draft_blocks(self):
         self.assertEqual({case['case']: case['max_new_tokens'] for case in probe.CASES}, dict(short=48, long=32))

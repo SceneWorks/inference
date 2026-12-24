@@ -70,7 +70,10 @@ POLICIES = {
 STEP_POLICIES = {
     'glimmer-draft-native-step-probe-bf16-gpu1-v1': (1, 'bf16', 'native-bf16kv', 'bf16'),
     'glimmer-draft-native-step-probe-w8a16-gpu1-v1': (1, 'candle_q8', 'w8a16-bf16kv', 'bf16'),
+    'glimmer-draft-native-optimised-step-probe-bf16-gpu1-v1': (1, 'bf16', 'native-bf16kv', 'bf16'),
 }
+# These policies build the workspace crates as a release does. Dependencies are optimised in every build.
+OPTIMISED = {'glimmer-draft-native-optimised-step-probe-bf16-gpu1-v1'}
 ROUTES = ['earlier', 'earlier_attention', 'tile_8', 'tile_4', 'tile_2', 'tile_1']
 PRESENT = 'tile_8'
 TILES = [8, 4, 2, 1]
@@ -82,7 +85,10 @@ STEP_DEADLINE = 900
 STEP_NOTES = ('Whole-step times come from the runs without a split, phases from the split ones. The first step of every visit is dropped.',
               'against_tile_8_ns compares the medians of a route and tile_8 within each round, so a slow period affects both.',
               'readback_wait_ns is how long the host waited for the queued work of an unsplit step. Near zero, the host was the slower side.',
-              'The test build does not optimize the workspace crates that prepare the launches, so host time is larger than in a release.')
+              'same_tokens compares rounds that take the routes in the same order. Other rounds use the earlier arithmetic at other '
+              'positions, so their tokens may differ.')
+DEBUG_NOTE = 'The test build does not optimize the workspace crates that prepare the launches, so host time is larger than in a release.'
+OPTIMISED_NOTE = 'The workspace crates are optimised, without debug assertions and overflow checks, as in a release.'
 FIXED = ('fixed_order_1_row', 'fixed_order_1_row_4_calls', 'fixed_order_4_rows')
 SHARED_COMPARISONS = {'shared_read_1_row_repeated'} | {f'shared_read_{rows}_rows' for rows in SHARED_ROWS[1:]} | {
     f'shared_read_{rows}_rows_{neighbours}_{position}' for rows in SHARED_ROWS[1:] for neighbours in NEIGHBOURS
@@ -111,8 +117,16 @@ def placement(policy):
 
 
 def guard(policy, limits):
-    """The step probe gets a shorter deadline than the native proofs."""
-    return dict(limits, deadlineSeconds=STEP_DEADLINE) if policy in STEP_POLICIES else limits
+    """The step probe gets a shorter deadline than the native proofs, unless it first rebuilds every crate."""
+    return dict(limits, deadlineSeconds=STEP_DEADLINE) if policy in STEP_POLICIES and policy not in OPTIMISED else limits
+
+
+def build_environment(policy):
+    """The Cargo settings that an optimised probe adds to the test build. None changes a numeric flag."""
+    if policy not in OPTIMISED:
+        return {}
+    return {f'CARGO_PROFILE_{profile}_{key}': value for profile in ('DEV', 'TEST')
+            for key, value in (('OPT_LEVEL', '3'), ('DEBUG_ASSERTIONS', 'false'), ('OVERFLOW_CHECKS', 'false'))}
 
 
 def route(kind, request):
@@ -408,7 +422,8 @@ def summarize(request, generation):
         return dict(accepted=False, environment=environment,
                     same_bits=[read_tiles(result, name) for name, result in zip(CACHES, one['attention'], strict=True)],
                     requests=[read_steps(result, case) for case, result in zip(STEP_CASES, generation['requests'], strict=True)],
-                    phase_notes=PHASE_NOTES, notes=STEP_NOTES)
+                    phase_notes=PHASE_NOTES,
+                    notes=(*STEP_NOTES, OPTIMISED_NOTE if request['policy'] in OPTIMISED else DEBUG_NOTE))
     matrices = [read_matrix(result, key, request['build']) for key, result in zip(plan['matrices'], one['matrices'], strict=True)]
     attention = [read_attention(result, name) for name, result in zip(plan['attention'], one['attention'], strict=True)]
     cases = [read_case(result, case) for case, result in zip(CASES, generation['requests'], strict=True)]

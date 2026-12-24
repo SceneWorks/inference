@@ -842,6 +842,9 @@ fn steps(proof: &NativeProof, provider: &LlamaProvider, device: &Device) -> Valu
         provider.clear_prefix_cache();
         // Compiles and warms every route.
         let (first, _) = run(0, false);
+        // Rounds in one order of routes repeat their tokens. Another order puts the earlier
+        // arithmetic at other positions, which may change them.
+        let mut tokens = vec![None; ROUTES.len()];
         let mut same = true;
         let mut runs = Vec::new();
         for round in 0..ROUNDS {
@@ -849,7 +852,8 @@ fn steps(proof: &NativeProof, provider: &LlamaProvider, device: &Device) -> Valu
                 let (report, clock) = run(round, split);
                 let reused = &report["prefix_hit_tokens"];
                 assert!(name != "long" || reused.as_u64() > Some(0));
-                same &= report["token_ids"] == first["token_ids"];
+                let ids = &report["token_ids"];
+                same &= tokens[round % ROUTES.len()].get_or_insert_with(|| ids.clone()) == ids;
                 runs.push(json!({"round":round,"reused":reused,"clock":clock}));
             }
         }
