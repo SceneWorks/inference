@@ -306,19 +306,20 @@ fn dense(device: &Device, w: &Tensor) -> (Value, Value) {
         }),
     );
 
-    // The fixed-order kernel, one task per row.
-    let experts = IndexedExperts::dense(&w.unsqueeze(0).unwrap()).unwrap();
-    let ids = Tensor::zeros((BLOCK, 1), DType::U32, device).unwrap();
-    let fixed_order = |x: &Tensor| {
-        let ids = rows(&ids, 0, x.dim(0).unwrap());
-        experts.forward(x, &ids, MoeRows::PerToken).unwrap()
-    };
-    fixed_order_cases(device, bytes, &x, fixed_order, &mut compared, &mut timed);
-    compared.insert(
-        "fixed_order_1_row_against_cublas_1_row".into(),
-        compare(&one, |row| fixed_order(&rows(&x, row, 1)), 1),
-    );
-    drop(experts);
+    // The fixed-order kernel, one task per row. Its tables are freed before the copies below.
+    {
+        let experts = IndexedExperts::dense(&w.unsqueeze(0).unwrap()).unwrap();
+        let ids = Tensor::zeros((BLOCK, 1), DType::U32, device).unwrap();
+        let fixed_order = |x: &Tensor| {
+            let ids = rows(&ids, 0, x.dim(0).unwrap());
+            experts.forward(x, &ids, MoeRows::PerToken).unwrap()
+        };
+        fixed_order_cases(device, bytes, &x, fixed_order, &mut compared, &mut timed);
+        compared.insert(
+            "fixed_order_1_row_against_cublas_1_row".into(),
+            compare(&one, |row| fixed_order(&rows(&x, row, 1)), 1),
+        );
+    }
 
     // NVIDIA documents that a batch stride must not be zero, so each batch
     // entry gets its own copy of the matrix.
