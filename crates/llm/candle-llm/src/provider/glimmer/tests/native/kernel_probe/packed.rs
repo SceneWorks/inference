@@ -3,7 +3,8 @@
 //! times and never judges them.
 use super::*;
 use candle_layers::attention::{causal_mask_chunk, sliding_causal_mask_chunk};
-use candle_layers::llm_projection::Projection;
+use candle_layers::glimmer_int4::fp64_proof;
+use candle_layers::llm_projection::{Projection, ProjectionKind};
 
 /// A tile of every W4A4 product and more rows than a fixed-order launch takes.
 const TILE: usize = 16;
@@ -102,7 +103,8 @@ fn mask(device: &Device, (name, keys, window): (&str, usize, Option<usize>)) -> 
     assert_eq!(built.len(), expected.len());
     let differing = built.iter().zip(&expected).filter(|(a, b)| a != b).count();
     json!({"mask":name,"keys":keys,"values":built.len(),"differing":differing,
-        "timing":time(device, 0, || vec![build(device)])})
+        "timing":time(device, 0, || vec![build(device)]),
+        "timing_kept":time_kept(device, 0, || vec![build(device)])})
 }
 
 /// One product of the loaded model. A decode step takes it through `forward_fixed_order`. A
@@ -152,10 +154,25 @@ fn product(device: &Device, name: &str, projection: &Projection, tiles: bool) ->
         "prompt_piece".into(),
         compare(&one, |_| rows(&prompt(&piece), 0, INPUTS), INPUTS),
     );
+    // How far each route is from the FP64 sum of the same operands. NVFP4 has no such reference.
+    let errors = (projection.kind() == ProjectionKind::GlimmerInt4).then(|| {
+        let exact = fp64_proof::run(|| prompt(&x)).flatten_all().unwrap();
+        let exact = exact.to_vec1::<f64>().unwrap();
+        let of = |actual: &[bf16]| rounding(actual, &exact);
+        json!({"blocks":of(&one.concat()),"piece":of(&host(&rows(&prompt(&piece), 0, INPUTS)))})
+    });
     // The piece also takes the route of a decode step, eight rows at a time, to compare times.
     for (name, seconds) in [
         ("draft_tile", time(device, bytes, || vec![prompt(&x)])),
         ("prompt_piece", time(device, bytes, || vec![prompt(&piece)])),
+        (
+            "prompt_piece_kept",
+            time_kept(device, bytes, || vec![prompt(&piece)]),
+        ),
+        (
+            "prompt_piece_in_blocks_kept",
+            time_kept(device, bytes, || vec![run(&piece)]),
+        ),
         (
             "prompt_piece_in_blocks",
             time(device, bytes, || vec![run(&piece)]),
@@ -178,7 +195,34 @@ fn product(device: &Device, name: &str, projection: &Projection, tiles: bool) ->
         }
     }
     json!({"product":name,"rows":n,"columns":k,"weight_bytes":bytes,
-        "comparisons":compared,"timings":timed})
+        "comparisons":compared,"timings":timed,"errors":errors})
+}
+
+/// The distance of BF16 values from their FP64 references, and how many are not the nearest one.
+fn rounding(actual: &[bf16], exact: &[f64]) -> Value {
+    assert_eq!(actual.len(), exact.len());
+    let (mut wrong, mut squares, mut largest) = (0usize, 0f64, 0f64);
+    for (&value, &exact) in actual.iter().zip(exact) {
+        let error = (value.to_f64() - exact).abs();
+        wrong += usize::from(value != bf16::from_f64(exact));
+        squares += error * error;
+        largest = largest.max(error);
+    }
+    json!({"values":exact.len(),"not_nearest":wrong,"max_abs":largest,
+        "rms":(squares / exact.len() as f64).sqrt()})
+}
+
+#[test]
+fn glimmer_rounding_counts_values_that_are_not_the_nearest() {
+    // BF16 has steps of 1/128 above one.
+    let actual = [1., 1. + 1. / 128., -2.].map(bf16::from_f64);
+    let report = rounding(&actual, &[1. + 1. / 512., 1. + 1. / 512., -2.]);
+    let largest = 3. / 512.;
+    let rms = ((1f64 / 512.).powi(2) + largest * largest) / 3.;
+    assert_eq!(
+        report,
+        json!({"values":3,"not_nearest":1,"max_abs":largest,"rms":rms.sqrt()})
+    );
 }
 
 /// The packed attention on generated rows that a cache of the model packs. A query of a
@@ -272,12 +316,16 @@ fn attention(device: &Device, model: &CausalLm, (name, base): (&str, usize)) -> 
         }
     }
     timed.insert("ordinary_1_row".into(), time(device, 0, || vec![tiled(0)]));
-    let sweeps = SWEEPS.map(|order| {
-        order.map(|count| {
-            let block = part(&q, 0, count);
-            let step = || attend(&block, base, base + count);
-            json!({"rows":count,"alone":time(device, 0, || vec![step()]),
-                "burst":time(device, 0, || (0..BURST).map(|_| step()).collect())})
+    // Without and with the memory that the pool keeps during a request.
+    let [sweeps, sweeps_kept] = [false, true].map(|kept| {
+        let _pool = kept.then(|| glimmer::keep_pool(device));
+        SWEEPS.map(|order| {
+            order.map(|count| {
+                let block = part(&q, 0, count);
+                let step = || attend(&block, base, base + count);
+                json!({"rows":count,"alone":time(device, 0, || vec![step()]),
+                    "burst":time(device, 0, || (0..BURST).map(|_| step()).collect())})
+            })
         })
     });
     // A prompt's last piece over the whole cache.
@@ -306,6 +354,11 @@ fn attention(device: &Device, model: &CausalLm, (name, base): (&str, usize)) -> 
             format!("prompt_piece_{width}_keys"),
             time(device, 0, || vec![read(width)]),
         );
+        timed.insert(
+            format!("prompt_piece_{width}_keys_kept"),
+            time_kept(device, 0, || vec![read(width)]),
+        );
     }
-    json!({"cache":name,"held":base,"comparisons":compared,"timings":timed,"sweeps":sweeps})
+    json!({"cache":name,"held":base,"comparisons":compared,"timings":timed,"sweeps":sweeps,
+        "sweeps_kept":sweeps_kept})
 }

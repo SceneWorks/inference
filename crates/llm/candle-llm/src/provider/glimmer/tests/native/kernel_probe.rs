@@ -250,6 +250,62 @@ fn time(device: &Device, bytes_read: usize, mut run: impl FnMut() -> Vec<Tensor>
         "max_ns":samples[SAMPLES - 1],"weight_bytes_read":bytes_read})
 }
 
+/// [`time`] while the device's pool keeps freed memory, as it does during a request.
+fn time_kept(device: &Device, bytes_read: usize, run: impl FnMut() -> Vec<Tensor>) -> Value {
+    let _pool = glimmer::keep_pool(device);
+    time(device, bytes_read, run)
+}
+
+/// The device's pool after a wait: the bytes it holds from the driver, those in use, the most it
+/// has held since the last call, and whether it keeps freed memory.
+fn pool_state(device: &Device) -> (u64, u64, u64, bool) {
+    device.synchronize().unwrap();
+    #[cfg(feature = "cuda")]
+    if let Device::Cuda(cuda) = device {
+        let ordinal = cuda.cuda_stream().context().ordinal() as i32;
+        let pool = candle_quant_kernels::cuda_mempool::MemPool::device_current(ordinal).unwrap();
+        let state = (
+            pool.reserved().unwrap(),
+            pool.used().unwrap(),
+            pool.reserved_high().unwrap(),
+            pool.release_threshold().unwrap() > 0,
+        );
+        assert!(pool.reset_high_water());
+        return state;
+    }
+    panic!("the pool of {device:?} has no counters")
+}
+
+/// What `run` added to the memory that the pool holds, beside the bytes that `price` admits it
+/// with and those that the prefix cache still holds afterwards.
+fn pool_growth<T>(
+    provider: &LlamaProvider,
+    device: &Device,
+    price: u64,
+    run: impl FnOnce() -> T,
+) -> (T, Value) {
+    let (held, used, ..) = pool_state(device);
+    let output = run();
+    let (_, _, peak, kept) = pool_state(device);
+    let state = json!({"held_bytes":held,"idle_bytes":held - used,"peak_bytes":peak,
+        "price_bytes":price,"prefix_bytes":provider.prefix_cache_resident_bytes(),
+        "kept_after":kept});
+    (output, state)
+}
+
+/// The price of a text request, drafted at the depth of [`selected`].
+fn price(provider: &LlamaProvider, prompt: usize, max_new: u32, draft: bool) -> u64 {
+    let route = DecodeRoute::Engine {
+        proposer: if draft {
+            ProposerKind::BlockDraft
+        } else {
+            ProposerKind::None
+        },
+        drafts: if draft { BLOCK as u32 - 1 } else { 0 },
+    };
+    provider.request_bytes(route, prompt, max_new, 0).unwrap()
+}
+
 fn rows(x: &Tensor, first: usize, count: usize) -> Tensor {
     x.narrow(0, first, count).unwrap()
 }
@@ -736,40 +792,65 @@ pub(super) fn one_matrix(proof: &NativeProof) -> Value {
 
 pub(super) fn requests(proof: &NativeProof, provider: &LlamaProvider, device: &Device) -> Value {
     if !packed::selected(proof) {
-        return cold_requests(proof, provider, device);
+        let cases = cold_requests(proof, provider, device);
+        return json!({"cases":cases,"exits":exits(proof, provider, device)});
     }
     let Decoder::Causal(model) = &provider.model else {
         panic!("expected causal decoder")
     };
     let [products, attention, masks] = packed::measure(proof, model, device);
     let cases = cold_requests(proof, provider, device);
-    json!({"products":products,"attention":attention,"masks":masks,"cases":cases})
+    json!({"products":products,"attention":attention,"masks":masks,"cases":cases,
+        "exits":exits(proof, provider, device)})
 }
 
-/// The same cold greedy requests with and without the draft, each once with a
-/// device wait at every phase change and once without.
+/// How the pool of a cold request starts: empty and keeping what is freed, empty and handing freed
+/// memory back at every wait, or keeping as much idle memory as the request is priced at.
+const POOLS: [&str; 3] = ["kept", "released", "full"];
+
+/// The same cold greedy requests with and without the draft, once with a device wait at every
+/// phase change, and once without for each of [`POOLS`].
 fn cold_requests(proof: &NativeProof, provider: &LlamaProvider, device: &Device) -> Value {
-    let cold = |req: &TextLlmRequest, draft: bool, split: bool| {
+    let cold = |req: &TextLlmRequest, draft: bool, split: bool, pool: &str, price: u64| {
         provider.clear_prefix_cache();
-        let ((report, _), clock) =
-            glimmer_phases::capture(device, split, || generate(provider, req, draft));
+        // An empty pool also at the start of a run after a full one.
+        pool_state(device);
+        let _full = (pool == "full").then(|| {
+            let kept = glimmer::keep_pool(device);
+            Tensor::zeros(price as usize, DType::U8, device).unwrap();
+            kept
+        });
+        let run = || glimmer_phases::capture(device, split, || generate(provider, req, draft));
+        let (((report, _), clock), mut state) = pool_growth(provider, device, price, || {
+            if pool == "released" {
+                glimmer_phases::release_pool(run)
+            } else {
+                run()
+            }
+        });
         assert_eq!(report["prefix_hit_tokens"], 0);
-        (report, clock)
+        state["start"] = json!(pool);
+        (report, clock, state)
     };
     let mut cases = Vec::new();
     for (name, tokens) in CASES {
         let mut req = request(proof.reference.case(name).unwrap());
         req.max_new_tokens = tokens;
         // Compile and warm both paths first.
-        for draft in [false, true] {
-            cold(&req, draft, false);
-        }
+        let prompts = [false, true].map(|draft| {
+            let (report, ..) = cold(&req, draft, false, "kept", 0);
+            report["prompt_tokens"].as_u64().unwrap() as usize
+        });
         let mut runs = Vec::new();
         let mut texts = Vec::new();
         for draft in [false, true] {
-            for split in [false, true] {
-                let (report, clock) = cold(&req, draft, split);
-                let mut run = json!({"draft":draft,"clock":clock});
+            let price = price(provider, prompts[0], tokens, draft);
+            for (split, pool) in [(true, "kept")]
+                .into_iter()
+                .chain(POOLS.map(|pool| (false, pool)))
+            {
+                let (report, clock, state) = cold(&req, draft, split, pool, price);
+                let mut run = json!({"draft":draft,"pool":state,"clock":clock});
                 for key in [
                     "prompt_tokens",
                     "generated_tokens",
@@ -789,4 +870,80 @@ fn cold_requests(proof: &NativeProof, provider: &LlamaProvider, device: &Device)
         cases.push(result);
     }
     json!(cases)
+}
+
+/// The ends of a request after which its memory must be back with the driver.
+const EXITS: [&str; 4] = ["finished", "cancelled", "panicked", "group"];
+
+/// Whether the pool keeps freed memory while a request runs and hands it back after each end. The
+/// group holds two requests, of which one ends early.
+fn exits(proof: &NativeProof, provider: &LlamaProvider, device: &Device) -> Value {
+    let mut req = request(proof.reference.case("short").unwrap());
+    req.max_new_tokens = 16;
+    req.speculative = Some(selected(false));
+    let prompt = generate(provider, &req, false).1.prompt.len();
+    let results = EXITS.map(|exit| {
+        provider.clear_prefix_cache();
+        // The flag of the first request must not reach the later ones.
+        let mut req = req.clone();
+        req.cancel = Default::default();
+        let mut early = req.clone();
+        early.cancel = Default::default();
+        early.max_new_tokens = 4;
+        let price = if exit == "group" {
+            let Decoder::Causal(model) = &provider.model else {
+                panic!("expected causal decoder")
+            };
+            glimmer::batch_bytes(model, prompt, 16, 2, 0).unwrap()
+        } else {
+            price(provider, prompt, 16, false)
+        };
+        let mut kept = Vec::new();
+        let ((), mut state) = pool_growth(provider, device, price, || match exit {
+            "group" => {
+                let replies = provider.generate_batch(&[req, early], &mut |_, event| {
+                    if matches!(event, CoreEvent::Token { .. }) {
+                        kept.push(keeps(device));
+                    }
+                });
+                assert!(replies.iter().all(Result::is_ok));
+            }
+            _ => {
+                let cancel = req.cancel.clone();
+                let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    provider.generate(&req, &mut |event| {
+                        if matches!(event, CoreEvent::Token { .. }) {
+                            kept.push(keeps(device));
+                            match exit {
+                                "cancelled" => cancel.cancel(),
+                                "panicked" => panic!("a reader that fails"),
+                                _ => {}
+                            }
+                        }
+                    })
+                }));
+                assert_eq!(reply.is_err(), exit == "panicked");
+            }
+        });
+        state["exit"] = json!(exit);
+        state["kept_during"] = json!(!kept.is_empty() && kept.iter().all(|&k| k));
+        // Memory that is still held after the end, beside the prefix cache's.
+        let (held, used, ..) = pool_state(device);
+        state["idle_after_bytes"] = json!(held - used);
+        println!("GLIMMER_KERNEL_PROBE {state}");
+        state
+    });
+    provider.clear_prefix_cache();
+    json!(results)
+}
+
+/// Whether the pool keeps freed memory now, without a wait and with its counters left alone.
+fn keeps(device: &Device) -> bool {
+    #[cfg(feature = "cuda")]
+    if let Device::Cuda(cuda) = device {
+        let ordinal = cuda.cuda_stream().context().ordinal() as i32;
+        let pool = candle_quant_kernels::cuda_mempool::MemPool::device_current(ordinal).unwrap();
+        return pool.release_threshold().unwrap() > 0;
+    }
+    panic!("the pool of {device:?} has no counters")
 }

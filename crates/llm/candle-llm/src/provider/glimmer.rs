@@ -8,6 +8,24 @@ use crate::models::llama::GLIMMER_BLOCK;
 use core_llm::glimmer as g;
 use g::draft::{DraftPlan, DraftTier};
 
+/// Keep the memory that a request frees in the pool of a CUDA device until the returned value
+/// drops. The pool otherwise hands it back at every device wait, so that each decode step maps its
+/// buffers again. Kept memory is part of the request's admitted peak.
+#[cfg(feature = "cuda")]
+pub(super) fn keep_pool(
+    device: &Device,
+) -> Option<candle_quant_kernels::cuda_mempool::PoolRetention> {
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    if crate::glimmer_phases::pool_released() {
+        return None;
+    }
+    candle_quant_kernels::cuda_mempool::retain(device)
+}
+#[cfg(not(feature = "cuda"))]
+pub(super) fn keep_pool(_: &Device) -> Option<()> {
+    None
+}
+
 /// Check release admission and draft geometry using only metadata, before
 /// validating adapter weights, opening a device or pricing a checkpoint.
 pub(super) fn preflight(

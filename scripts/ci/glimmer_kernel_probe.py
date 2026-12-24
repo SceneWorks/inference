@@ -14,11 +14,14 @@ from scripts.ci import model_inference_proofs as native
 from scripts.ci.sensenova_loop_assets import digest, write
 from scripts.media_campaign_supervisor import canonical
 
-SCHEMA = 'glimmer-kernel-probe-diagnostic-v5'
+SCHEMA = 'glimmer-kernel-probe-diagnostic-v7'
 FIELD = 'kernel_probe'
 SAMPLES = 41
 INPUTS = 16
 BLOCK = 4
+# How the memory pool of a cold request starts, and the ends of a request.
+POOLS = ('kept', 'released', 'full')
+EXITS = ('finished', 'cancelled', 'panicked', 'group')
 CASES = [dict(case='short', max_new_tokens=48), dict(case='long', max_new_tokens=32)]
 DRAFT_ROWS = 16
 # Row counts of the kernels that BF16 and W8A16 decode with, and the rank of the generated adapter.
@@ -53,7 +56,12 @@ ORDINARY_NOTE = ('The distance of the one-row result from the arithmetic that de
                  'not part of rows_differing.')
 PHASE_NOTES = ('Split runs add two device waits per decoded KV tile, so kv_tiles and attention shares are not absolute times.',
                'KV packing is counted under remaining.', 'The lm_head phase includes the final norm.',
-               'Prefill also includes tokenizing and request setup.')
+               'Prefill also includes tokenizing and request setup.',
+               'A request keeps the memory that it frees until it ends. The released runs hand it back to the driver at every device wait, '
+               'as before. The full runs start with as much idle memory in the pool as the request is priced at. The others start with an empty pool.',
+               'request_bytes is the most that the pool held for the request, unused parts included. price_covers_pool compares it with the '
+               'price that admits the request and with the prefix cache. exits shows whether the pool kept memory during a request and '
+               'handed it back after each way to end.')
 # Policy: physical card, build, mode, draft tier and the matrices of the one-matrix test.
 POLICIES = {
     'glimmer-draft-native-kernel-probe-bf16-gpu1-v1':
@@ -85,8 +93,10 @@ PACKED_NOTES = ('Products are those of the loaded model in layer 0, on the route
                 'position and set of neighbours against its own one-row result.',
                 'draft_tile holds the product of a drafter block of 16 rows, and prompt_piece that of 256 prompt rows. A prompt may round '
                 'differently from a decode step. in_blocks_ns is the time of the same 256 rows on the route of a decode step.',
-                'attention sweeps time each row count three times, in three orders. A slow level that moves with the order comes from the '
-                'device, not from the kernel. burst_ns is the time of one call when eight run between two device waits.',
+                'attention sweeps time each row count three times, in three orders. burst_ns is the time of one call when eight run between two device waits.',
+                'Times named kept are taken while the pool keeps freed memory, as during a request. The others include mapping it again.',
+                'errors is the distance of 16 rows from the FP64 sums of the same operands, on the route of a decode step and as a prompt '
+                'piece. not_nearest counts values that are not the BF16 value nearest to that sum.',
                 'masks compares the causal masks that the GPU builds with those of the host.',
                 'tile_positions counts the values of a row that change with its place among 16 rows, for each place. All zero means '
                 'that a W4A4 row does not depend on its place or its neighbours.',
@@ -116,6 +126,8 @@ SOURCES = ('scripts/ci/glimmer_kernel_probe.py', 'scripts/ci/glimmer_nvfp4_draft
            'crates/llm/candle-llm/src/provider/glimmer/tests/native/kernel_probe/packed.rs',
            'crates/llm/candle-llm/src/modelopt/glimmer.rs', 'crates/layers/candle-layers/src/glimmer_int4.rs',
            'crates/layers/candle-layers/src/attention.rs',
+           'crates/kernels/candle-quant-kernels/src/cuda_mempool.rs', 'crates/kernels/candle-quant-kernels/src/pool_retention.rs',
+           'crates/llm/candle-llm/src/provider/glimmer.rs',
            'crates/kernels/candle-quant-kernels/src/nvfp4_gemv.cu', 'crates/kernels/candle-quant-kernels/src/nvfp4_weight.rs',
            *(f'crates/kernels/candle-quant-kernels/src/{name}.{kind}' for name in ('moe_gemv', 'block_gemv', 'decode_attention')
              for kind in ('cu', 'rs')))
@@ -302,17 +314,45 @@ def median_steps(steps):
                 tiles=statistics.median(step['tiles'] for step in steps), draft_rows=[step['draft_rows'] for step in steps], phases=phases)
 
 
+def read_pool(value, extra):
+    """What a request added to the pool. A price that does not cover it is reported, not refused."""
+    sizes = ('held_bytes', 'idle_bytes', 'peak_bytes', 'price_bytes', 'prefix_bytes')
+    exact(value, (*sizes, 'kept_after', *extra), 'pool')
+    for name in sizes:
+        count(value[name])
+    if value['idle_bytes'] > value['held_bytes'] or value['peak_bytes'] < value['held_bytes'] or type(value['kept_after']) is not bool:
+        raise ValueError('wrong kernel probe pool')
+    # Idle memory at the start serves the request before the pool grows.
+    used = value['peak_bytes']-value['held_bytes']+value['idle_bytes']
+    # A full pool holds the priced bytes from the start, whatever the request uses.
+    covers = None if value.get('start') == 'full' else used <= value['price_bytes']+value['prefix_bytes']
+    return dict(value, request_bytes=used, price_covers_pool=covers)
+
+
+def read_exit(value, name):
+    exact(value, ('exit', 'kept_during', 'idle_after_bytes', 'held_bytes', 'idle_bytes', 'peak_bytes', 'price_bytes', 'prefix_bytes', 'kept_after'), 'exit')
+    if value['exit'] != name or type(value['kept_during']) is not bool:
+        raise ValueError('wrong kernel probe exit')
+    count(value['idle_after_bytes'])
+    return read_pool(value, ('exit', 'kept_during', 'idle_after_bytes'))
+
+
+def read_exits(values):
+    return [read_exit(value, name) for name, value in zip(EXITS, values, strict=True)]
+
+
 def read_case(result, case):
     exact(result, ('case', 'same_tokens', 'runs'), 'case')
     if result['case'] != case['case'] or type(result['same_tokens']) is not bool or not isinstance(result['runs'], list):
         raise ValueError('wrong kernel probe case')
-    arms = [(draft, split) for draft in (False, True) for split in (False, True)]
+    arms = [(draft, *arm) for draft in (False, True) for arm in ((True, 'kept'), *((False, pool) for pool in POOLS))]
     summary = {}
-    for (draft, split), run in zip(arms, result['runs'], strict=True):
-        exact(run, ('draft', 'clock', 'prompt_tokens', 'generated_tokens', 'proposed_tokens', 'accepted_tokens', 'elapsed_ns'), 'run')
+    for (draft, split, pool), run in zip(arms, result['runs'], strict=True):
+        exact(run, ('draft', 'pool', 'clock', 'prompt_tokens', 'generated_tokens', 'proposed_tokens', 'accepted_tokens',
+                    'elapsed_ns'), 'run')
         clock = run['clock']
         exact(clock, ('split', 'prefill', 'steps'), 'run clock')
-        if run['draft'] is not draft or clock['split'] is not split or not isinstance(clock['steps'], list):
+        if run['draft'] is not draft or run['pool'].get('start') != pool or clock['split'] is not split or not isinstance(clock['steps'], list):
             raise ValueError('wrong kernel probe run order')
         count(run['prompt_tokens'], 1)
         count(run['generated_tokens'], 1, case['max_new_tokens'])
@@ -323,19 +363,38 @@ def read_case(result, case):
             read_clock(step, split, ('rows', 'accepted', 'draft_rows'))
             count(step['accepted'], 0, count(step['rows'], 1, BLOCK if draft else 1)-1)
             count(step['draft_rows'], step['rows'] if step['rows'] > 1 else 0, DRAFT_ROWS if draft else 0)
-        name = ('draft' if draft else 'plain')+('_split' if split else '')
+        name = ('draft' if draft else 'plain')+('_split' if split else '' if pool == 'kept' else '_'+pool)
         rows = BLOCK if draft else 1
-        summary[name] = dict(prefill=clock['prefill'], step=median_steps([s for s in clock['steps'] if s['rows'] == rows]))
-    block, token = summary['draft']['step'], summary['plain']['step']
-    ratio = block['total_ns']/token['total_ns'] if block and token else None
-    return dict(case=case['case'], same_tokens=result['same_tokens'], block_in_plain_tokens=ratio, **summary)
+        summary[name] = dict(pool=read_pool(run['pool'], ('start',)), prefill=clock['prefill'],
+                             step=median_steps([s for s in clock['steps'] if s['rows'] == rows]))
+    ratios = {}
+    for name, suffix in (('block_in_plain_tokens', ''), ('block_in_plain_tokens_released', '_released'), ('block_in_plain_tokens_full', '_full')):
+        block, token = (summary[kind+suffix]['step'] for kind in ('draft', 'plain'))
+        ratios[name] = block['total_ns']/token['total_ns'] if block and token else None
+    return dict(case=case['case'], same_tokens=result['same_tokens'], **ratios, **summary)
+
+
+def read_errors(value, values):
+    """How far one route's BF16 results are from the FP64 sums."""
+    exact(value, ('values', 'not_nearest', 'max_abs', 'rms'), 'errors')
+    count(value['not_nearest'], 0, values)
+    if value['values'] != values or any(type(value[k]) is not float or not math.isfinite(value[k]) for k in ('max_abs', 'rms')) or (
+            not 0 <= value['rms'] <= value['max_abs']):
+        raise ValueError('wrong kernel probe errors')
+    return value
 
 
 def read_product(result, name, build):
     """One product of the loaded model: decode launches, a drafter block, a prompt piece and the places in a W4A4 tile."""
-    exact(result, ('product', 'rows', 'columns', 'weight_bytes', 'comparisons', 'timings'), 'product')
+    exact(result, ('product', 'rows', 'columns', 'weight_bytes', 'comparisons', 'timings', 'errors'), 'product')
     if (result['product'], result['rows'], result['columns']) != (name, *PACKED_PRODUCTS[name]):
         raise ValueError('wrong kernel probe product')
+    errors = result['errors']
+    if build == 'int4':
+        exact(errors, ('blocks', 'piece'), 'product errors')
+        errors = {route: read_errors(value, INPUTS*result['rows']) for route, value in errors.items()}
+    elif errors is not None:
+        raise ValueError('only INT4 products have an FP64 reference')
     size = count(result['weight_bytes'], 1)
     blocks = {f'{n}_rows': whole_blocks(n) for n in SHARED_ROWS}
     decode = blocks | {f'{n}_rows_{neighbours}_{position}': INPUTS
@@ -343,14 +402,16 @@ def read_product(result, name, build):
     places = range(TILE) if name in TILE_PRODUCTS[build] else ()
     tiles = {f'tile_{neighbours}_{position}' for neighbours in NEIGHBOURS for position in places}
     exact(result['comparisons'], {*decode, *tiles, 'draft_tile', 'prompt_piece'}, 'product comparisons')
-    exact(result['timings'], {*blocks, 'draft_tile', 'prompt_piece', 'prompt_piece_in_blocks'}, 'product timings')
+    exact(result['timings'], {*blocks, 'draft_tile', 'prompt_piece', 'prompt_piece_in_blocks', 'prompt_piece_kept', 'prompt_piece_in_blocks_kept'},
+          'product timings')
     differing = {key: read_comparison(value, decode.get(key, INPUTS)*result['rows']) for key, value in result['comparisons'].items()}
     medians = {key: read_timing(value, size)['median_ns'] for key, value in result['timings'].items()}
-    return dict(product=name, shape=[result['rows'], result['columns']], weight_bytes=size,
+    return dict(product=name, shape=[result['rows'], result['columns']], weight_bytes=size, errors=errors,
                 decode=block_kernel([differing[key] for key in decode], {n: medians[f'{n}_rows'] for n in SHARED_ROWS}),
                 draft_tile=dict(result['comparisons']['draft_tile'], median_ns=medians['draft_tile']),
                 prompt_piece=dict(result['comparisons']['prompt_piece'], median_ns=medians['prompt_piece'],
-                                  in_blocks_ns=medians['prompt_piece_in_blocks']),
+                                  in_blocks_ns=medians['prompt_piece_in_blocks'], kept_ns=medians['prompt_piece_kept'],
+                                  in_blocks_kept_ns=medians['prompt_piece_in_blocks_kept']),
                 tile_positions=[sum(differing[f'tile_{neighbours}_{position}'] for neighbours in NEIGHBOURS) for position in places])
 
 
@@ -368,22 +429,23 @@ def read_sweeps(result):
 
 
 def read_mask(result, name):
-    exact(result, ('mask', 'keys', 'values', 'differing', 'timing'), 'mask')
+    exact(result, ('mask', 'keys', 'values', 'differing', 'timing', 'timing_kept'), 'mask')
     if [result['mask'], result['keys'], result['values']] != [name, MASKS[name], PIECE*MASKS[name]]:
         raise ValueError('wrong kernel probe mask')
     return dict(mask=name, differing=count(result['differing'], 0, result['values']),
-                median_ns=read_timing(result['timing'], 0)['median_ns'])
+                median_ns=read_timing(result['timing'], 0)['median_ns'], kept_ns=read_timing(result['timing_kept'], 0)['median_ns'])
 
 
 def read_packed_attention(result, name):
-    exact(result, ('cache', 'held', 'comparisons', 'timings', 'sweeps'), 'attention')
+    exact(result, ('cache', 'held', 'comparisons', 'timings', 'sweeps', 'sweeps_kept'), 'attention')
     if [result['cache'], result['held']] != [name, PACKED_CACHES[name]]:
         raise ValueError('wrong kernel probe cache')
     blocks = {f'{n}_rows_{neighbours}': n for n in SHARED_ROWS for neighbours in NEIGHBOURS[1:]}
     rows = blocks | dict.fromkeys(('1_row_against_decoded_rows', '1_row_against_ordinary'), max(SHARED_ROWS)) | {
         'prompt_piece_against_narrow_tiles': PIECE}
     exact(result['comparisons'], rows, 'attention comparisons')
-    exact(result['timings'], {'ordinary_1_row', *(f'prompt_piece_{keys}_keys' for keys in KEY_TILES), *(f'{kind}_{n}_rows' for kind in ('packed', 'decoded') for n in SHARED_ROWS)},
+    exact(result['timings'], {'ordinary_1_row', *(f'prompt_piece_{keys}_keys{pool}' for keys in KEY_TILES for pool in ('', '_kept')),
+                               *(f'{kind}_{n}_rows' for kind in ('packed', 'decoded') for n in SHARED_ROWS)},
           'attention timings')
     differing = {key: read_comparison(value, rows[key]*HEADS*HEAD_DIM) for key, value in result['comparisons'].items()}
     medians = {key: read_timing(value, 0)['median_ns'] for key, value in result['timings'].items()}
@@ -391,8 +453,9 @@ def read_packed_attention(result, name):
                 decoded_ns={n: medians[f'decoded_{n}_rows'] for n in SHARED_ROWS}, ordinary_1_row_ns=medians['ordinary_1_row'],
                 against_ordinary=dict(result['comparisons']['1_row_against_ordinary'], note=ORDINARY_NOTE),
                 prompt_piece=dict(result['comparisons']['prompt_piece_against_narrow_tiles'],
-                                  median_ns={keys: medians[f'prompt_piece_{keys}_keys'] for keys in KEY_TILES}),
-                sweeps=read_sweeps(result['sweeps']),
+                                  median_ns={keys: medians[f'prompt_piece_{keys}_keys'] for keys in KEY_TILES},
+                                  kept_ns={keys: medians[f'prompt_piece_{keys}_keys_kept'] for keys in KEY_TILES}),
+                sweeps=read_sweeps(result['sweeps']), sweeps_kept=read_sweeps(result['sweeps_kept']),
                 **block_kernel([differing[key] for key in blocks], {n: medians[f'packed_{n}_rows'] for n in SHARED_ROWS}))
 
 
@@ -413,18 +476,20 @@ def summarize(request, generation):
         count(part)
     if packed_probe:
         loaded = generation['requests']
-        exact(loaded, ('products', 'attention', 'masks', 'cases'), 'packed probe')
+        exact(loaded, ('products', 'attention', 'masks', 'cases', 'exits'), 'packed probe')
         return dict(accepted=False, environment=environment, notes=PACKED_NOTES, phase_notes=PHASE_NOTES,
                     products=[read_product(result, name, request['build'])
                               for name, result in zip(PACKED_PRODUCTS, loaded['products'], strict=True)],
                     attention=[read_packed_attention(result, name) for name, result in zip(PACKED_CACHES, loaded['attention'], strict=True)],
                     masks=[read_mask(result, name) for name, result in zip(MASKS, loaded['masks'], strict=True)],
-                    requests=[read_case(result, case) for case, result in zip(CASES, loaded['cases'], strict=True)])
+                    requests=[read_case(result, case) for case, result in zip(CASES, loaded['cases'], strict=True)],
+                    exits=read_exits(loaded['exits']))
     matrices = [read_matrix(result, key, request['build']) for key, result in zip(plan['matrices'], one['matrices'], strict=True)]
     attention = [read_attention(result, name) for name, result in zip(plan['attention'], one['attention'], strict=True)]
-    cases = [read_case(result, case) for case, result in zip(CASES, generation['requests'], strict=True)]
+    exact(generation['requests'], ('cases', 'exits'), 'requests')
+    cases = [read_case(result, case) for case, result in zip(CASES, generation['requests']['cases'], strict=True)]
     return dict(accepted=False, environment=environment, coverage=coverage(plan['matrices'], request['build']), matrices=matrices,
-                attention=attention, requests=cases, phase_notes=PHASE_NOTES)
+                attention=attention, requests=cases, exits=read_exits(generation['requests']['exits']), phase_notes=PHASE_NOTES)
 
 
 def verify_child(document, child, bindings, plan_sha):

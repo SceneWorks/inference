@@ -8,7 +8,7 @@
 use candle_core::Device;
 use serde_json::{json, Value};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     time::{Duration, Instant},
 };
 
@@ -50,6 +50,7 @@ struct Clock {
 }
 
 thread_local! {
+    static POOL_RELEASED: Cell<bool> = const { Cell::new(false) };
     static ACTIVE: RefCell<Option<Clock>> = const { RefCell::new(None) };
 }
 
@@ -90,6 +91,24 @@ impl Clock {
         });
         json!({"total_ns":total,"tiles":self.tiles,"phases":phases})
     }
+}
+
+/// Run a request whose freed memory goes back to the driver at every wait, as it did before.
+pub(crate) fn release_pool<T>(run: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            POOL_RELEASED.set(false);
+        }
+    }
+    let _reset = Reset;
+    POOL_RELEASED.set(true);
+    run()
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn pool_released() -> bool {
+    POOL_RELEASED.get()
 }
 
 fn with(f: impl FnOnce(&mut Clock)) {

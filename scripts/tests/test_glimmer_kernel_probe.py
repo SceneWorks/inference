@@ -61,22 +61,30 @@ def clock(total, split, **extra):
     return dict(total_ns=total, tiles=0, phases=phases, **extra)
 
 
+def memory():
+    """A pool with 10 idle bytes, which grows by 20 for a request that is priced at 25."""
+    return dict(held_bytes=50, idle_bytes=10, peak_bytes=70, price_bytes=25, prefix_bytes=5, kept_after=False)
+
+
 def generation(policy=BF16):
     _, build, *_, keys = probe.POLICIES[policy]
     requests = []
     for case in probe.CASES:
         runs = []
         for draft in (False, True):
-            for split in (False, True):
+            for split, pool in ((True, 'kept'), *((False, pool) for pool in probe.POOLS)):
                 # The middle block has the median time. The short last block must not count.
                 steps = ([clock(t, split, rows=4, accepted=3, draft_rows=16) for t in (900, 400, 300)]+[clock(8, split, rows=2, accepted=0, draft_rows=2)]
                          if draft else [clock(t, split, rows=1, accepted=0, draft_rows=0) for t in (100, 80, 160)])
-                runs.append(dict(draft=draft, clock=dict(split=split, prefill=clock(800, split), steps=steps), prompt_tokens=9,
+                if pool == 'released':  # Twice the time of a block, and the same of a token.
+                    steps = [dict(step, total_ns=step['total_ns']*(1+draft)) for step in steps]
+                runs.append(dict(draft=draft, pool=dict(memory(), start=pool), clock=dict(split=split, prefill=clock(800, split), steps=steps), prompt_tokens=9,
                                  generated_tokens=5, proposed_tokens=4, accepted_tokens=3, elapsed_ns=5000))
         requests.append(dict(case=case['case'], same_tokens=True, runs=runs))
     environment = dict(cublas_version=120900, gpu='test', compute_capability=[12, 0])
     caches = {} if policy == NVFP4 else dict(global_short=600, local_wrapped=2295, global_long=17161)
-    return dict(accepted=False, requests=requests, one_matrix=dict(
+    exits = [dict(memory(), exit=name, kept_during=True, idle_after_bytes=0) for name in probe.EXITS]
+    return dict(accepted=False, requests=dict(cases=requests, exits=exits), one_matrix=dict(
         environment=environment, matrices=[matrix(key, build) for key in keys], attention=[attention(*cache) for cache in caches.items()]))
 
 
@@ -99,19 +107,24 @@ def packed_generation(policy):
                        **{f'tile_{kind}_{at}': same(16*rows) for kind in probe.NEIGHBOURS for at in range(16) if tiled},
                        'draft_tile': same(16*rows), 'prompt_piece': compared(16*rows)}
         products.append(dict(product=name, rows=rows, columns=columns, weight_bytes=77, comparisons=comparisons,
+                             errors=None if policy == PACKED[2] else {
+                                 route: dict(values=16*rows, not_nearest=wrong, max_abs=.5, rms=.25) for route, wrong in (('blocks', 1), ('piece', 9))},
                              timings={**{f'{n}_rows': timed(100+n, 77) for n in BLOCKS}, 'draft_tile': timed(400, 77),
-                                      'prompt_piece': timed(500, 77), 'prompt_piece_in_blocks': timed(600, 77)}))
+                                      'prompt_piece': timed(500, 77), 'prompt_piece_in_blocks': timed(600, 77),
+                                      'prompt_piece_kept': timed(150, 77), 'prompt_piece_in_blocks_kept': timed(250, 77)}))
     caches = [dict(cache=name, held=held, comparisons={**{f'{n}_rows_{kind}': same(n*4096) for n in BLOCKS for kind in ('other', 'large')},
                                                        '1_row_against_decoded_rows': same(8*4096), '1_row_against_ordinary': compared(8*4096),
                                                        'prompt_piece_against_narrow_tiles': compared(256*4096)},
                    timings={**{f'{kind}_{n}_rows': timed(base*n, 0) for kind, base in (('packed', 100), ('decoded', 90)) for n in BLOCKS},
-                            'ordinary_1_row': timed(700, 0), 'prompt_piece_256_keys': timed(800, 0), 'prompt_piece_2048_keys': timed(200, 0)},
-                   sweeps=[[dict(rows=n, alone=timed(90+n, 0), burst=timed(8*(100+n), 0)) for n in order] for order in probe.SWEEPS])
+                            'ordinary_1_row': timed(700, 0), 'prompt_piece_256_keys': timed(800, 0), 'prompt_piece_2048_keys': timed(200, 0),
+                            'prompt_piece_256_keys_kept': timed(750, 0), 'prompt_piece_2048_keys_kept': timed(180, 0)},
+                   sweeps=[[dict(rows=n, alone=timed(90+n, 0), burst=timed(8*(100+n), 0)) for n in order] for order in probe.SWEEPS],
+                   sweeps_kept=[[dict(rows=n, alone=timed(91+n, 0), burst=timed(8*(90+n), 0)) for n in order] for order in probe.SWEEPS])
               for name, held in (('global_short', 600), ('global_long', 17161))]
-    masks = [dict(mask=name, keys=keys, values=256*keys, differing=0, timing=timed(100, 0)) for name, keys in (('global', 17161), ('local', 2303))]
+    masks = [dict(mask=name, keys=keys, values=256*keys, differing=0, timing=timed(100, 0), timing_kept=timed(95, 0)) for name, keys in (('global', 17161), ('local', 2303))]
     value = generation(NVFP4)
     return dict(value, one_matrix=dict(environment=value['one_matrix']['environment']),
-                requests=dict(products=products, attention=caches, masks=masks, cases=value['requests']))
+                requests=dict(products=products, attention=caches, masks=masks, **value['requests']))
 
 
 class KernelProbe(unittest.TestCase):
@@ -167,7 +180,9 @@ class KernelProbe(unittest.TestCase):
             self.assertIs(result['accepted'], False)
             self.assertEqual([m['tensor'] for m in result['matrices']], probe.POLICIES[policy][4])
             for case in result['requests']:
-                self.assertEqual(case['block_in_plain_tokens'], 4)
+                self.assertEqual((case['block_in_plain_tokens'], case['block_in_plain_tokens_released']), (4, 8))
+                self.assertEqual(case['block_in_plain_tokens_full'], 4)
+                self.assertEqual([case[name]['pool']['price_covers_pool'] for name in ('plain', 'draft_released', 'plain_full')], [True, True, None])
                 self.assertEqual((case['draft']['step']['steps'], case['plain']['step']['steps']), (3, 3))
                 self.assertEqual((case['draft']['step']['draft_rows'], case['plain']['step']['draft_rows']), ([16]*3, [0]*3))
                 self.assertIsNone(case['draft']['step']['phases'])
@@ -216,13 +231,17 @@ class KernelProbe(unittest.TestCase):
             self.assertEqual(result['products'][0]['decode']['median_ns'], {n: 100+n for n in BLOCKS})
             first = result['products'][0]
             self.assertEqual((first['draft_tile']['median_ns'], first['draft_tile']['differing']), (400, 0))
-            self.assertEqual([first['prompt_piece'][key] for key in ('median_ns', 'in_blocks_ns', 'differing')], [500, 600, 3])
+            self.assertEqual([first['prompt_piece'][key] for key in ('median_ns', 'in_blocks_ns', 'kept_ns', 'in_blocks_kept_ns', 'differing')], [500, 600, 150, 250, 3])
+            self.assertEqual(first['errors'] and {route: e['not_nearest'] for route, e in first['errors'].items()},
+                             None if policy == PACKED[2] else dict(blocks=1, piece=9))
             piece = result['attention'][1]['prompt_piece']
-            self.assertEqual((piece['median_ns'], piece['differing']), ({256: 800, 2048: 200}, 3))
+            self.assertEqual((piece['median_ns'], piece['kept_ns'], piece['differing']), ({256: 800, 2048: 200}, {256: 750, 2048: 180}, 3))
             # Every row count once in each order, and the time of one call of a burst.
             self.assertEqual([sorted(s['rows'] for s in sweep) for sweep in result['attention'][0]['sweeps']], [list(range(1, 9))]*3)
             self.assertEqual(result['attention'][0]['sweeps'][1][0], dict(rows=2, alone_ns=92, burst_ns=102))
-            self.assertEqual(result['masks'], [dict(mask='global', differing=7, median_ns=100), dict(mask='local', differing=0, median_ns=100)])
+            self.assertEqual(result['attention'][0]['sweeps_kept'][1][0], dict(rows=2, alone_ns=93, burst_ns=92))
+            self.assertEqual(result['masks'], [dict(mask='global', differing=7, median_ns=100, kept_ns=95),
+                                               dict(mask='local', differing=0, median_ns=100, kept_ns=95)])
             self.assertEqual([(a['cache'], a['rows_differing'], a['packed_against_decoded'], a['ordinary_1_row_ns']) for a in result['attention']],
                              [('global_short', 0, 0, 700), ('global_long', 3, 4, 700)])
             self.assertEqual((result['attention'][0]['median_ns'][4], result['attention'][0]['decoded_ns'][4]), (400, 360))
@@ -250,6 +269,10 @@ class KernelProbe(unittest.TestCase):
             cache_decoded=lambda v: cache(v)['comparisons'].pop('1_row_against_decoded_rows'),
             cache_timing=lambda v: cache(v)['timings'].pop('decoded_4_rows'),
             sweep_order=lambda v: cache(v)['sweeps'].reverse(),
+            sweep_kept=lambda v: cache(v)['sweeps_kept'].reverse(),
+            piece_kept=lambda v: product(v)['timings'].pop('prompt_piece_kept'),
+            keys_kept=lambda v: cache(v)['timings'].pop('prompt_piece_256_keys_kept'),
+            mask_kept=lambda v: v['requests']['masks'][0].pop('timing_kept'),
             sweep_absent=lambda v: cache(v)['sweeps'][2].pop(),
             mask_values=lambda v: v['requests']['masks'][1].update(values=17161),
             mask_absent=lambda v: v['requests']['masks'].pop(),
@@ -260,6 +283,16 @@ class KernelProbe(unittest.TestCase):
             change(value)
             with self.subTest(name=name), self.assertRaises(ValueError):
                 probe.summarize(packed_request(PACKED[2]), value)
+        for change in (dict(values=7), dict(not_nearest=16*4096+1), dict(rms=.6), dict(max_abs=float('inf')), dict(rms=1)):
+            value = packed_generation(PACKED[0])
+            value['requests']['products'][0]['errors']['piece'].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                probe.summarize(packed_request(PACKED[0]), value)
+        for policy, errors in ((PACKED[0], None), (PACKED[2], {})):
+            value = packed_generation(policy)
+            value['requests']['products'][0]['errors'] = errors
+            with self.subTest(policy=policy), self.assertRaises(ValueError):
+                probe.summarize(packed_request(policy), value)
         # Only the W4A4 products have places in a tile, and the policies do not share results.
         with self.assertRaises(ValueError):
             probe.summarize(packed_request(PACKED[0]), packed_generation(PACKED[2]))
@@ -282,9 +315,9 @@ class KernelProbe(unittest.TestCase):
         for name, held in probe.PACKED_CACHES.items():
             self.assertRegex(text.replace('_', ''), rf'\("{name}", {held}\)'.replace('_', ''))
         for name in ('{count}_rows_{neighbours}_{position}', 'tile_{neighbours}_{position}', 'packed_{count}_rows', 'decoded_{count}_rows', '{count}_rows_{neighbours}',
-                     'prompt_piece_{width}_keys'):
+                     'prompt_piece_{width}_keys', 'prompt_piece_{width}_keys_kept'):
             self.assertIn(f'format!("{name}")', text)
-        for name in ('draft_tile', 'prompt_piece', 'prompt_piece_in_blocks', 'prompt_piece_against_narrow_tiles', '1_row_against_decoded_rows', '1_row_against_ordinary', 'ordinary_1_row'):
+        for name in ('draft_tile', 'prompt_piece', 'prompt_piece_in_blocks', 'prompt_piece_kept', 'prompt_piece_in_blocks_kept', 'prompt_piece_against_narrow_tiles', '1_row_against_decoded_rows', '1_row_against_ordinary', 'ordinary_1_row'):
             self.assertIn(f'"{name}"', text)
 
     def test_every_decoder_product_has_a_tested_shape_and_gaps_are_named(self):
@@ -324,16 +357,24 @@ class KernelProbe(unittest.TestCase):
 
     def test_a_run_without_a_whole_block_has_no_ratio(self):
         value = generation()
-        for run in value['requests'][1]['runs'][2:]:
+        for run in value['requests']['cases'][1]['runs'][4:]:
             run['clock']['steps'] = run['clock']['steps'][3:]
         case = probe.summarize(request(), value)['requests'][1]
         self.assertIsNone(case['draft']['step'])
         self.assertIsNone(case['block_in_plain_tokens'])
 
+    def test_exits_and_a_price_that_is_too_low_are_reported(self):
+        result = probe.summarize(request(), generation())
+        self.assertEqual([(e['exit'], e['request_bytes'], e['price_covers_pool']) for e in result['exits']],
+                         [(name, 30, True) for name in probe.EXITS])
+        value = generation()
+        value['requests']['exits'][3].update(prefix_bytes=4)
+        self.assertIs(probe.summarize(request(), value)['exits'][3]['price_covers_pool'], False)
+
     def test_wrong_measurements_refuse(self):
         def matrices(v): return v['one_matrix']['matrices']
         def first(v): return matrices(v)[0]
-        def runs(v): return v['requests'][0]['runs']
+        def runs(v): return v['requests']['cases'][0]['runs']
         changes = dict(
             accepted=lambda v: v.update(accepted=True),
             extra=lambda v: v.update(text='private'),
@@ -369,20 +410,29 @@ class KernelProbe(unittest.TestCase):
             cache_ordinary=lambda v: v['one_matrix']['attention'][0]['comparisons'].pop('1_row_against_ordinary'),
             cache_ordinary_values=lambda v: v['one_matrix']['attention'][0]['comparisons']['1_row_against_ordinary'].update(values=4096),
             cache_timing=lambda v: v['one_matrix']['attention'][0]['timings'].pop('ordinary_1_row'),
-            case=lambda v: v['requests'].reverse(),
+            case=lambda v: v['requests']['cases'].reverse(),
             run_order=lambda v: runs(v).reverse(),
             run_draft=lambda v: runs(v)[0].update(draft=True),
+            pool_start=lambda v: runs(v)[2]['pool'].update(start='kept'),
+            pool_peak=lambda v: runs(v)[0]['pool'].update(peak_bytes=49),
+            pool_idle=lambda v: runs(v)[0]['pool'].update(idle_bytes=51),
+            pool_price=lambda v: runs(v)[0]['pool'].update(price_bytes=-1),
+            pool_kept_after=lambda v: runs(v)[0]['pool'].update(kept_after=0),
+            exit_order=lambda v: v['requests']['exits'].reverse(),
+            exit_absent=lambda v: v['requests']['exits'].pop(),
+            exit_kept=lambda v: v['requests']['exits'][0].update(kept_during=1),
+            exit_idle=lambda v: v['requests']['exits'][0].update(idle_after_bytes=-1),
             run_absent=lambda v: runs(v).pop(),
             tokens=lambda v: runs(v)[0].update(generated_tokens=49),
-            accepted_tokens=lambda v: runs(v)[2].update(accepted_tokens=5),
+            accepted_tokens=lambda v: runs(v)[4].update(accepted_tokens=5),
             plain_block=lambda v: runs(v)[0]['clock']['steps'][0].update(rows=2),
-            draft_rows=lambda v: runs(v)[2]['clock']['steps'][0].update(draft_rows=3),
-            draft_rows_high=lambda v: runs(v)[2]['clock']['steps'][0].update(draft_rows=17),
+            draft_rows=lambda v: runs(v)[4]['clock']['steps'][0].update(draft_rows=3),
+            draft_rows_high=lambda v: runs(v)[4]['clock']['steps'][0].update(draft_rows=17),
             plain_draft_rows=lambda v: runs(v)[0]['clock']['steps'][0].update(draft_rows=1),
-            step_accepted=lambda v: runs(v)[2]['clock']['steps'][0].update(accepted=4),
-            phases_absent=lambda v: runs(v)[1]['clock']['steps'][0].update(phases=None),
-            phases_foreign=lambda v: runs(v)[0]['clock']['steps'][0].update(phases={}),
-            phase_sum=lambda v: runs(v)[1]['clock']['prefill']['phases'].update(attention=801),
+            step_accepted=lambda v: runs(v)[4]['clock']['steps'][0].update(accepted=4),
+            phases_absent=lambda v: runs(v)[0]['clock']['steps'][0].update(phases=None),
+            phases_foreign=lambda v: runs(v)[1]['clock']['steps'][0].update(phases={}),
+            phase_sum=lambda v: runs(v)[0]['clock']['prefill']['phases'].update(attention=801),
         )
         for name, change in changes.items():
             value = generation()
@@ -429,6 +479,9 @@ class KernelProbe(unittest.TestCase):
 
     def test_the_native_body_uses_the_same_plan_and_measurement_names(self):
         text = (g.ROOT/'crates/llm/candle-llm/src/provider/glimmer/tests/native/kernel_probe.rs').read_text(encoding='utf-8')
+        for name in ('POOLS', 'EXITS'):
+            source = text.split(f'const {name}: ', 1)[1].split('= ', 1)[1].split(';', 1)[0]
+            self.assertEqual(tuple(ast.literal_eval(source)), getattr(probe, name))
         self.assertIn(f'const SAMPLES: usize = {probe.SAMPLES};', text)
         self.assertIn(f'const BLOCK: usize = {probe.BLOCK};', text)
         for case in probe.CASES:

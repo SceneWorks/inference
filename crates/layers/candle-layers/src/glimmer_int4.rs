@@ -93,6 +93,10 @@ fn prompt_tiles(
 /// The product of BF16 rows `x`, or of eight-bit codes and the scale of each row. A continuation
 /// reads each weight once for all its rows, in the fixed order.
 fn text_product(weight: Int4<'_>, x: &Tensor, scales: Option<&Tensor>) -> Result<Tensor> {
+    #[cfg(feature = "model-inference-proof")]
+    if fp64_proof::active() {
+        return fp64_proof::product(weight, x, scales);
+    }
     if takes_fixed_order(Format::FractionalQ4, x.dim(0)?) {
         block_gemv::int4(weight, x, scales)
     } else {
@@ -135,6 +139,57 @@ fn prompt_product(
         })
         .collect::<Result<Vec<_>>>()?;
     Tensor::cat(&parts, 1)
+}
+
+/// The kernel probe's reference for the rounding of both routes.
+#[cfg(feature = "model-inference-proof")]
+pub mod fp64_proof {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Run `f`, whose INT4 text products add up in FP64 and stay in FP64.
+    pub fn run<T>(f: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                ACTIVE.set(false);
+            }
+        }
+        assert!(!ACTIVE.replace(true));
+        let _reset = Reset;
+        f()
+    }
+
+    pub(super) fn active() -> bool {
+        ACTIVE.get()
+    }
+
+    pub(super) fn product(weight: Int4<'_>, x: &Tensor, scales: Option<&Tensor>) -> Result<Tensor> {
+        let x = x.to_dtype(DType::F64)?;
+        let (rows, width) = weight.codes.dims2()?;
+        let parts = prompt_tiles((rows, 2 * width), DType::F64, PROMPT_TILE_BYTES)
+            .map(|tile| {
+                let part = |t: &Tensor| t.narrow(0, tile.start, tile.len());
+                let (codes, factors) = (part(weight.codes)?, part(weight.scales)?);
+                let tile = Int4 {
+                    codes: &codes,
+                    scales: &factors,
+                    offsets: &part(weight.offsets)?,
+                };
+                let w = block_gemv::decode_int4(tile, DType::F32)?.to_dtype(DType::F64)?;
+                x.matmul(&w.t()?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let y = Tensor::cat(&parts, 1)?;
+        match scales {
+            Some(s) => y.broadcast_mul(&s.to_dtype(DType::F64)?.reshape(((), 1))?),
+            None => Ok(y),
+        }
+    }
 }
 
 /// The I8-valued codes, carried in F32, and the rounded F16 scale of each token, from Candle
@@ -546,6 +601,17 @@ mod tests {
                 .to_dtype(DType::BF16)?
                 .to_vec2::<bf16>()?;
             assert_eq!(bits(text_product(weight, &c, Some(&scales))?)?, expected);
+            #[cfg(feature = "model-inference-proof")]
+            {
+                let exact = fp64_proof::run(|| text_product(weight, &c, Some(&scales)))?;
+                let sums = codes.matmul(&dense)?.to_dtype(DType::F64)?;
+                let scales = scales.reshape((3, 1))?.to_dtype(DType::F64)?;
+                assert_eq!(
+                    exact.to_vec2::<f64>()?,
+                    sums.broadcast_mul(&scales)?.to_vec2::<f64>()?
+                );
+                assert!(!fp64_proof::active());
+            }
             // One, two and all three output rows in a tile. The CPU multiplies no BF16
             // matrices, so only the GPU probe covers a prompt without codes.
             for tile in [4 * k, 8 * k, PROMPT_TILE_BYTES] {

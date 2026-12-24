@@ -1526,6 +1526,9 @@ impl LlamaProvider {
         };
 
         sync_device(self.model.device()).map_err(|e| to_core(e.into()))?;
+        let _pool = glimmer
+            .is_some()
+            .then(|| glimmer::keep_pool(self.model.device()));
         let generation_started = std::time::Instant::now();
         let request_span = RequestSpan::begin();
         // The reference loop's forwards are measured, not inferred (sc-24129).
@@ -4609,6 +4612,7 @@ impl LlamaProvider {
                 })
                 .collect();
             let is_glimmer = self.architecture == Architecture::Glimmer;
+            let _pool = is_glimmer.then(|| glimmer::keep_pool(self.model.device()));
             let mut masks = Vec::new();
             if is_glimmer {
                 let initialized = admitted.iter().zip(&mut pipelines).try_for_each(
