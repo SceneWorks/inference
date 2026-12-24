@@ -674,11 +674,50 @@ pub(super) fn request_bytes(
     width: u32,
     glimmer: Option<&Runtime>,
 ) -> Option<u64> {
+    let mode = glimmer.map_or(g::source::Mode::Bf16, Runtime::mode);
     let total = (prompt as u64).checked_add(new as u64)?;
+    let keys = total.checked_add(width as u64)?;
     // A verified block can hold more rows than a short prompt.
     let active = prompt
         .min(qwen4::prefill_tokens() as usize)
         .max(width as usize + 1);
+    let packed = packed::workspace(mode, active, keys)?;
+    let prefill = phase_bytes(cfg, total, active, geometry, vision, width, glimmer, packed)?;
+    if mode != g::source::Mode::MlxQ8 {
+        return Some(prefill);
+    }
+    // Its steps only submit their work, so they hold several layers' scratch,
+    // but none of the prefill's.
+    let step = step_bytes(cfg, total, geometry, width, glimmer)?;
+    Some(prefill.max(step))
+}
+
+/// The MLX Q8 request while it decodes steps of `width + 1` rows.
+pub(super) fn step_bytes(
+    cfg: &ModelConfig,
+    total: u64,
+    geometry: LlmMemoryGeometry,
+    width: u32,
+    glimmer: Option<&Runtime>,
+) -> Option<u64> {
+    let rows = width as usize + 1;
+    let packed = packed::step_workspace(rows as u64, total.checked_add(width as u64)?)?;
+    phase_bytes(cfg, total, rows, geometry, 0, width, glimmer, packed)
+}
+
+/// A request of `total` positions while one forward holds `active` rows and
+/// `packed` bytes of scratch for packed projections.
+#[allow(clippy::too_many_arguments)]
+fn phase_bytes(
+    cfg: &ModelConfig,
+    total: u64,
+    active: usize,
+    geometry: LlmMemoryGeometry,
+    vision: u64,
+    width: u32,
+    glimmer: Option<&Runtime>,
+    packed: u64,
+) -> Option<u64> {
     let kv = kv_bytes(cfg, total, geometry.element_bytes, glimmer)?;
     let attention = prefill_attention_tile_bytes(
         total,
@@ -722,7 +761,6 @@ pub(super) fn request_bytes(
         Some(m) => m.workspace_bytes(active).ok()?,
         None => 0,
     };
-    let packed = packed::workspace(mode, active, total.checked_add(width as u64)?)?;
     checked_sum([
         base,
         runtime,

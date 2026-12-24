@@ -7768,8 +7768,6 @@ fn a_target_that_verifies_by_row_takes_the_dense_draft_range() {
     let mut caps = other.clone();
     raise_verify_bound(&mut caps, true);
     assert_eq!(core_llm::verify_depth_bound(&caps), most);
-    // The step scratch is priced for the longest block, which holds the anchor too.
-    assert!(u64::from(most) < mlx_layers::glimmer_q8::STEP_ROWS);
     for (depth, runs) in [(1, 1), (2, 2), (6, 6), (most, most), (most + 1, most)] {
         let ask = Speculative::proposer(SpeculativeProposer::PromptLookup, depth);
         let out = core_llm::resolve_speculative(ask, &caps);

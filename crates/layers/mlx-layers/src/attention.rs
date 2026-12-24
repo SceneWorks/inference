@@ -266,27 +266,6 @@ fn grouped_tiles(rows: i32, heads: u64, width: u64, by_row: bool) -> Vec<Vec<(i3
 /// contiguous layout copy, plus K/V and query/result casts and layouts.
 /// Round the plane budget up to a whole row for very long contexts.
 pub fn grouped_fp32_workspace(rows: u64, width: u64, heads: u64, kv: u64, dim: u64) -> Option<u64> {
-    let (cache, tile) = grouped_fp32_parts(rows, width, heads, kv, dim)?;
-    cache.checked_add(tile)
-}
-
-/// [`grouped_fp32_workspace`] of a step, which submits its attention without a
-/// wait. MLX lets at most ten submissions wait, and a layer makes at least
-/// seven, so the attentions of two layers can be alive. Two pairs of widened
-/// K/V are what the cache part already holds.
-pub fn grouped_fp32_step_workspace(
-    rows: u64,
-    width: u64,
-    heads: u64,
-    kv: u64,
-    dim: u64,
-) -> Option<u64> {
-    let (cache, tile) = grouped_fp32_parts(rows, width, heads, kv, dim)?;
-    cache.checked_add(tile.checked_mul(2)?)
-}
-
-/// The part that K/V take, and the part of the rows evaluated together.
-fn grouped_fp32_parts(rows: u64, width: u64, heads: u64, kv: u64, dim: u64) -> Option<(u64, u64)> {
     let tile = rows.min(128);
     let plane = width.checked_mul(heads)?.checked_mul(4)?;
     let scores = plane.checked_mul(tile)?.min(GROUPED_SCORE_PLANE.max(plane));
@@ -298,7 +277,10 @@ fn grouped_fp32_parts(rows: u64, width: u64, heads: u64, kv: u64, dim: u64) -> O
         .checked_mul(heads)?
         .checked_mul(dim)?
         .checked_mul(4 * 4)?;
-    Some((cache, scores.checked_mul(6)?.checked_add(queries)?))
+    scores
+        .checked_mul(6)?
+        .checked_add(cache)?
+        .checked_add(queries)
 }
 
 /// Rows per unfused tile under [`SDPA_UNFUSED_TILE_BUDGET_BYTES`], floored at [`SDPA_MAX_FUSED_QLEN`].

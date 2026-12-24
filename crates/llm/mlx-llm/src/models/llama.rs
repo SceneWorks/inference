@@ -6607,8 +6607,9 @@ mod tests {
         })
     }
 
-    /// Nothing is computed: the prefill product refuses more rows than a piece can have, which a
-    /// step's product would take.
+    /// The CPU computes two small products of zeros, a step's and a block's. Inside a piece nothing
+    /// is computed: the prefill product refuses more rows than a piece can have, which a step's
+    /// product would take.
     #[test]
     fn glimmer_q8_packed_products_follow_the_prefill_scope() -> Result<()> {
         mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {

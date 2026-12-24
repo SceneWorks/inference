@@ -258,6 +258,14 @@ fn glimmer_sequential_proof_memory() {
         + media("image")
         + request(prompt("video"), GENERATION)
         + media("video");
+    // The MLX Q8 build's steps, one row of each of the three requests.
+    let batch_step = ["schema", "image", "video"]
+        .map(|name| {
+            let total = prompt(name) as u64 + u64::from(GENERATION);
+            glimmer::step_bytes(&cfg, total, glimmer::proof_geometry(), 0, None).unwrap()
+        })
+        .iter()
+        .sum::<u64>();
     let layer = crate::load_memory::glimmer_decoder_layer_bytes(g::Config::parse(&raw).unwrap());
     assert!(streamed > layer && streamed + tower < resident);
     // A split physical layer can have two source views live at once. Even
@@ -304,7 +312,7 @@ fn glimmer_sequential_proof_memory() {
         &manifest,
         &cfg,
         prompt("long"),
-        batch,
+        [batch, batch_step],
         media_rows,
         workspace,
     );

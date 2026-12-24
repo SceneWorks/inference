@@ -142,10 +142,6 @@ pub fn decoder_affine(q: &QuantizedLinear, x: &Array) -> Result<Array> {
     Ok(out)
 }
 
-/// The rows a step is priced for: the longest verified block. Each sequence of
-/// a group is priced by its own request.
-pub const STEP_ROWS: u64 = 16;
-
 /// The product of one piece of a prompt, in MLX's kernel for that many rows.
 /// For BF16 operands that kernel would round every decoded weight to BF16, so
 /// the scales, biases and activations are widened. The packed words are decoded

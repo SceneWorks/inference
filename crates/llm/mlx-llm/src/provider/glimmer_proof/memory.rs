@@ -46,7 +46,7 @@ pub(super) fn check_profiles(
     manifest: &Value,
     cfg: &ModelConfig,
     long: usize,
-    batch: u64,
+    [batch, batch_step]: [u64; 2],
     media_rows: usize,
     workspace: u64,
 ) {
@@ -181,8 +181,9 @@ pub(super) fn check_profiles(
                 // Price widened operations on the long request and on the
                 // three-lane continuous batch separately. Prefill is serial,
                 // decode projects one row per lane and attends per cache.
-                // Summed prompts bound both the widest simultaneous QMM
-                // input and every individual KV prefix, including overshoot.
+                // Summed prompts bound every individual KV prefix, including
+                // overshoot. The steps only submit their work: price each
+                // lane's window of layers without the prefill's scratch.
                 let extra = |rows: usize, prompt: usize| {
                     glimmer::packed::workspace(
                         Mode::MlxQ8,
@@ -195,10 +196,13 @@ pub(super) fn check_profiles(
                     (long_target + extra(active, long)).max(batch + extra(media_rows, media_rows));
                 // The block lane runs alone, after the batch. A block is proposed and verified
                 // only after that lane's prefill, which holds none of the block's FP32 scratch.
-                assert!(plan.config().block_size as u64 <= mlx_layers::glimmer_q8::STEP_ROWS);
-                let block = long_target + extra(plan.config().block_size, long) + draft_block;
-                let peak = prefill.max(block);
-                println!("Glimmer mlx_q8 prefill {prefill} block {block}");
+                let rows = plan.config().block_size as u64;
+                let keys = long as u64 + u64::from(GENERATION) + rows;
+                let block = long_target
+                    + glimmer::packed::step_workspace(rows, keys).unwrap()
+                    + draft_block;
+                let peak = prefill.max(block).max(batch_step);
+                println!("Glimmer mlx_q8 prefill {prefill} block {block} step {batch_step}");
                 2 * glimmer::affine_vision_bytes() + (peak - batch)
             }
             _ => 0,
