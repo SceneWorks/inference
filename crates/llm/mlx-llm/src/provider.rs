@@ -3356,7 +3356,11 @@ impl LlamaProvider {
                 vis.vision_start_token_id = resolve_vision_start_token_id(None, &tokenizer);
             }
         }
-        let stop_tokens = eos_token_ids(dir);
+        let stop_tokens = if crate::decode::release_probe() {
+            Vec::new()
+        } else {
+            eos_token_ids(dir)
+        };
         let glimmer = glimmer_base
             .map(|base| glimmer::Runtime::load(base, &cfg_value, &weights, stage_glimmer, packed))
             .transpose()?;
