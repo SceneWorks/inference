@@ -195,9 +195,9 @@ class Requests(unittest.TestCase):
             native_training.child_result(document, None, None, None, None)
 
     def test_v2_limits_from_changed_equations_are_refused(self):
-        ctrl.verify_ancestry(SHA, SHA)
+        art.verify_ancestry(SHA, SHA)
         with self.assertRaises(subprocess.CalledProcessError):
-            ctrl.verify_ancestry("a" * 40, SHA)
+            art.verify_ancestry("a" * 40, SHA)
 
 
 class Artifact(unittest.TestCase):

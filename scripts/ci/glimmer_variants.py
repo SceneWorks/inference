@@ -31,11 +31,6 @@ CALLER = quant.CALLER_WORKFLOW
 FIELD = "glimmer_qualification_request"
 WORKFLOW = f".github/workflows/{SELECTION}.yml"
 CHILD = "scripts/ci/glimmer_variants_model.py"
-# Everything that can change a variant's bytes. Limits are recomputed by each
-# consumer, so the stdlib verifier is not part of this seal.
-CLOSURE = (WORKFLOW, CHILD, "scripts/ci/glimmer_variants.py", "scripts/ci/glimmer_nvfp4_schedule.py",
-           "scripts/ci/glimmer_reference_model.py", "scripts/ci/glimmer_quant_reference_model.py",
-           "scripts/ci/glimmer_adapter_reference_model.py", "scripts/ci/glimmer_training_model.py")
 FIELDS = {"selection", "source_sha", "gpu", "download_missing", "kind", "build", "mode", "references"}
 KINDS = ("bf16", "quant", "adapter", "training")
 
@@ -98,18 +93,10 @@ def caller_route(text):
 
 
 def closure():
-    files = {name: digest(ROOT / name) for name in CLOSURE}
+    files = {name: digest(ROOT / name) for name in artifact.CLOSURE}
     route = caller_route((ROOT / CALLER).read_text(encoding="utf-8"))
     files[f"{CALLER}#{SELECTION}"] = quant.plan_sha256(route)
     return files
-
-
-def verify_ancestry(source, native):
-    """A consumer accepts a producer commit whose equations and route it still contains."""
-    if not all(isinstance(sha, str) and re.fullmatch("[0-9a-f]{40}", sha) for sha in (source, native)):
-        raise ValueError("reference variants require exact source revisions")
-    subprocess.run(["git", "merge-base", "--is-ancestor", source, native], cwd=ROOT, check=True)
-    subprocess.run(["git", "diff", "--exit-code", "--quiet", source, native, "--", *CLOSURE], cwd=ROOT, check=True)
 
 
 def verify_references_ancestry(request, source):

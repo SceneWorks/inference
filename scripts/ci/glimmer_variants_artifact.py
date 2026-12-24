@@ -18,6 +18,12 @@ from scripts.media_campaign_supervisor import canonical
 SCHEMA = "glimmer-reference-variants-v2"
 FIELD = "limits_reference"
 SOURCES = ("scripts/ci/glimmer_variants.py", "scripts/ci/glimmer_variants_artifact.py")
+# Everything that can change a variant's bytes. Limits are recomputed by each
+# consumer, so the stdlib verifier is not part of this seal.
+CLOSURE = (".github/workflows/glimmer-reference-variants.yml", "scripts/ci/glimmer_variants.py",
+           "scripts/ci/glimmer_variants_model.py", "scripts/ci/glimmer_nvfp4_schedule.py",
+           "scripts/ci/glimmer_reference_model.py", "scripts/ci/glimmer_quant_reference_model.py",
+           "scripts/ci/glimmer_adapter_reference_model.py", "scripts/ci/glimmer_training_model.py")
 VARIANTS = tuple(f"v{seed}" for seed in range(1, 9))
 # True: a control v1 rejects and v2 accepts rejects the whole method.
 CONTROLS = {"rope-bf16": True, "kv-unquantized": True, "lora-scale": True, "gate-detached": True,
@@ -370,14 +376,20 @@ def requested(request, component=None):
     return request[FIELD]
 
 
+def verify_ancestry(source, native):
+    """A consumer accepts a producer commit whose equations and route it still contains."""
+    if not all(isinstance(sha, str) and re.fullmatch("[0-9a-f]{40}", sha) for sha in (source, native)):
+        raise ValueError("reference variants require exact source revisions")
+    subprocess.run(["git", "merge-base", "--is-ancestor", source, native], cwd=bf16.ROOT, check=True)
+    subprocess.run(["git", "diff", "--exit-code", "--quiet", source, native, "--", *CLOSURE], cwd=bf16.ROOT, check=True)
+
+
 def plan_sources(request, native_sha):
     """Extra native plan sources. Refuses v2 limits from an unrelated producer commit."""
-    from scripts.ci import glimmer_variants as controller
-
     coordinate = requested(request)
     if coordinate is None:
         return ()
-    controller.verify_ancestry(coordinate["source_sha"], native_sha)
+    verify_ancestry(coordinate["source_sha"], native_sha)
     return SOURCES
 
 
@@ -415,7 +427,7 @@ def fetch(coordinate, root, kind, build, mode, references, native_sha):
     from scripts.ci import glimmer_variants as controller
 
     validate_coordinate(coordinate)
-    controller.verify_ancestry(coordinate["source_sha"], native_sha)
+    verify_ancestry(coordinate["source_sha"], native_sha)
     source, run, attempt, aid = (coordinate[k] for k in ("source_sha", "run_id", "run_attempt", "artifact_id"))
     actual, meta = bf16.api(f"runs/{run}/attempts/{attempt}"), bf16.api(f"artifacts/{aid}")
     if ((actual["id"], actual["run_attempt"], actual["head_sha"], actual["event"], actual["path"], actual["status"],
