@@ -8,6 +8,7 @@ import json
 import math
 import statistics
 
+from scripts.ci import glimmer_mlx_speed_probe as mlx_speed
 from scripts.ci import glimmer_nvfp4_draft_parity as parity
 from scripts.ci import glimmer_quant_reference_artifact as raw
 from scripts.ci import model_inference_proofs as native
@@ -70,6 +71,8 @@ SOURCES = ('scripts/ci/glimmer_kernel_probe.py', 'scripts/ci/glimmer_nvfp4_draft
 
 
 def route(kind, request):
+    if request['policy'] == mlx_speed.POLICY:
+        return mlx_speed.route(kind, request)
     if request['policy'] not in POLICIES:
         return None
     _, build, mode, tier, matrices = POLICIES[request['policy']]
@@ -81,8 +84,16 @@ def route(kind, request):
     return dict(matrices=matrices, cases=CASES, samples=SAMPLES, inputs=INPUTS)
 
 
+def guard_policy(policy):
+    return mlx_speed.GUARD if policy == mlx_speed.POLICY else f'glimmer-quant-native-gpu{POLICIES[policy][0]}-v1'
+
+
+def sources(policy):
+    return mlx_speed.SOURCES if policy == mlx_speed.POLICY else SOURCES
+
+
 def active(document):
-    return FIELD in document or document.get('request', {}).get('policy') in POLICIES
+    return FIELD in document or document.get('request', {}).get('policy') in (*POLICIES, mlx_speed.POLICY)
 
 
 def refuse(document):
@@ -210,6 +221,8 @@ def read_case(result, case):
 
 def summarize(request, generation):
     """Check every measured value and reduce it. This never decides anything."""
+    if request['policy'] == mlx_speed.POLICY:
+        return mlx_speed.summarize(request, generation)
     plan = route('draft', request)
     exact(generation, ('accepted', 'one_matrix', 'requests'), 'generation')
     one = generation['one_matrix']

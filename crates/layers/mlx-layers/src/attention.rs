@@ -1739,6 +1739,9 @@ impl AttentionOp {
                     .transpose_axes(&[0, 1, 3, 2, 4])?
                     .reshape(&[batch, h, r, dim])?)
             })?;
+            #[cfg(feature = "model-inference-proof")]
+            crate::proof_timing::finish(&out)?;
+            #[cfg(not(feature = "model-inference-proof"))]
             crate::exec_policy::materialize(&out)?;
             pieces.push(out);
         }

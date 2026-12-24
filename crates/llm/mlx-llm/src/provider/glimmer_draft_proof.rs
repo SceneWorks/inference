@@ -149,6 +149,8 @@ fn run(selection: &str) {
         draft.is_some()
     );
     let parity = proof.plan.get("mlx_q8_parity").is_some();
+    let probe = proof.plan.get("kernel_probe").is_some();
+    assert_eq!(probe, req["policy"] == serving::speed::POLICY);
     let mut estimate = runtime.admission.unwrap().required_bytes;
     let mut settled = None;
     if let Some(verified) = draft {
@@ -177,7 +179,7 @@ fn run(selection: &str) {
             assert!((1..=BF16_DRAFT_SETTLED_MAX).contains(&bytes));
             settled = Some(bytes);
         }
-        if !parity {
+        if !parity && !probe {
             body::draft(&proof, model, block);
             mlx_rs::memory::clear_cache();
         }
@@ -222,6 +224,10 @@ fn run(selection: &str) {
         );
         q8_parity::diagnostic(&provider, &proof);
         None
+    } else if probe {
+        assert!(draft.is_some() && adapter.is_none() && mode == Mode::MlxQ8);
+        assert!(!layers.is_sequential() && !vision.is_sequential());
+        Some(serving::speed::diagnostic(&provider, &proof))
     } else if diagnostic {
         assert!(adapter.is_some() && draft.is_none() && mode == Mode::Bf16);
         assert!(!layers.is_sequential() && vision.is_sequential());
@@ -298,7 +304,9 @@ fn run(selection: &str) {
         "draft_precision":precision,"draft_sha256":weights,"draft_revision":draft.map(|d|&d.plan().tier().artifact().revision),
         "supports_lora_adapter":provider.descriptor().capabilities.supports_lora_adapter,
         "bf16_transfer":transfer,"adapter_transfer_refusal":refusal,"adapter_digest":adapter.map(|a|&a.adapter_digest),"adapter_origin":origin,"adapter_base_revision":adapter.map(|_|base.origin().revision())});
-    if let Some(generation) = generation {
+    if let (true, Some(generation)) = (probe, &generation) {
+        proof.finish_speed(observation, generation.clone()).unwrap();
+    } else if let Some(generation) = generation {
         proof.finish(observation, generation).unwrap();
     } else {
         image::finish(&proof, &observation);

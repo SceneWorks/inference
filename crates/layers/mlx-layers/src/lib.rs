@@ -32,6 +32,8 @@ pub mod norm;
 pub mod op_mode;
 pub mod patchify;
 pub mod prism;
+#[cfg(feature = "model-inference-proof")]
+pub mod proof_timing;
 pub mod qkv;
 pub mod quant;
 pub mod rope;

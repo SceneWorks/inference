@@ -384,6 +384,22 @@ impl NativeProof {
         self.finish_child(runtime, generation)
     }
 
+    /// The MLX Q8 speed diagnosis publishes only wall times and counts.
+    #[allow(dead_code)]
+    pub fn finish_speed(&self, runtime: Value, generation: Value) -> Result<()> {
+        require(
+            self.request["backend"] == "mlx"
+                && self.request["selection"] == "glimmer-draft-native"
+                && self.request["build"] == "mlx_q8"
+                && self.plan["kernel_probe"].is_object()
+                && generation["accepted"] == false
+                && self.inputs.borrow().is_empty()
+                && self.rows.borrow().is_empty(),
+            "wrong nonqualifying MLX Q8 speed diagnostic",
+        )?;
+        self.finish_child(runtime, generation)
+    }
+
     /// The first-block NVFP4 attention diagnosis publishes only bounded
     /// digests and scalar comparisons. Its raw rows must stay in the child.
     #[allow(dead_code)]

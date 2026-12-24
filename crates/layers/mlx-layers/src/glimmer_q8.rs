@@ -118,10 +118,15 @@ pub fn decoder_affine(q: &QuantizedLinear, x: &Array) -> Result<Array> {
     let widen = |a: &Array| -> Result<Array> {
         Ok(crate::contiguous_weight(&a.as_dtype(Dtype::Float32)?)?.expand_dims(0)?)
     };
+    let tables = || -> Result<(Array, Array)> { Ok((widen(&q.scales)?, widen(&q.biases)?)) };
+    #[cfg(feature = "model-inference-proof")]
+    let (scales, biases) = crate::proof_timing::tables(q, tables)?;
+    #[cfg(not(feature = "model-inference-proof"))]
+    let (scales, biases) = tables()?;
     let matrix = QuantizedLinear {
         weight: crate::contiguous_weight(&q.weight)?.expand_dims(0)?,
-        scales: widen(&q.scales)?,
-        biases: widen(&q.biases)?,
+        scales,
+        biases,
         group_size: q.group_size,
         bits: q.bits,
         bias: None,
@@ -135,6 +140,9 @@ pub fn decoder_affine(q: &QuantizedLinear, x: &Array) -> Result<Array> {
             return Err("wrong Glimmer Q8 product precision or shape".into());
         }
         let out = y.as_dtype(Dtype::Bfloat16)?;
+        #[cfg(feature = "model-inference-proof")]
+        crate::proof_timing::finish(&out)?;
+        #[cfg(not(feature = "model-inference-proof"))]
         crate::exec_policy::materialize(&out)?;
         if count <= VECTOR_ROWS {
             return Ok(out.reshape(&shape)?);
@@ -179,7 +187,23 @@ enum Product<'a> {
 }
 
 impl Product<'_> {
+    #[cfg(feature = "model-inference-proof")]
     fn run(self, x: &Array) -> Result<Array> {
+        let name = match self {
+            Self::Packed(_) => "packed",
+            Self::Residual(..) => "residual",
+            Self::Dense(_) => "dense",
+        };
+        let rows = x.shape().iter().rev().skip(1).product();
+        crate::proof_timing::phase(name, rows, &[x], || self.product(x))
+    }
+
+    #[cfg(not(feature = "model-inference-proof"))]
+    fn run(self, x: &Array) -> Result<Array> {
+        self.product(x)
+    }
+
+    fn product(self, x: &Array) -> Result<Array> {
         match self {
             Self::Packed(q) => decoder_affine(q, x),
             Self::Residual(a, base) => a.apply_adapters_with_scales(x, base, None),

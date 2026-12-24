@@ -4964,15 +4964,26 @@ impl LlamaAttention {
             return Ok(q.clone());
         }
         if strict_glimmer_q8(self.glimmer_mode) {
-            return Ok(mlx_layers::attention::AttentionOp::attend_grouped_fp32(
-                q,
-                k,
-                v,
-                self.scale,
-                mask.to_layers(),
-                by_row,
-                || crate::decode::cancel::check_prefill().map_err(Into::into),
+            let attend = || {
+                mlx_layers::attention::AttentionOp::attend_grouped_fp32(
+                    q,
+                    k,
+                    v,
+                    self.scale,
+                    mask.to_layers(),
+                    by_row,
+                    || crate::decode::cancel::check_prefill().map_err(Into::into),
+                )
+            };
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            return Ok(mlx_layers::proof_timing::phase(
+                "attention",
+                q.shape()[2],
+                &[q, k, v],
+                attend,
             )?);
+            #[cfg(not(all(test, feature = "model-inference-proof")))]
+            return Ok(attend()?);
         }
         sdpa_capped(q, k, v, self.scale, self.softcap, mask)
     }
