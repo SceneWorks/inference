@@ -1,7 +1,7 @@
 //! Ignored, controller-selected native proof bodies. The controller compares
 //! the observed matrices independently and owns the device and memory guards.
 use super::*;
-use crate::glimmer_witness::{capture, update, Capture, DraftArithmetic};
+use crate::glimmer_witness::{capture, update, Capture};
 use glimmer_native::{plain_reason, NativeProof};
 use serde_json::json;
 
@@ -68,14 +68,7 @@ fn draft_rows(
     draft: &crate::models::BlockDraft,
     target: &CausalLm,
     same_input: bool,
-    arm: DraftArithmetic,
-) -> Vec<usize> {
-    let prefix = if arm == DraftArithmetic::Stock {
-        String::new()
-    } else {
-        format!("{}.", arm.name())
-    };
-    let mut counts = Vec::new();
+) {
     let root = proof.draft_reference_path.as_ref().unwrap();
     let device = target.device();
     for (name, end, t, anchor) in [
@@ -112,16 +105,19 @@ fn draft_rows(
             update(|c| {
                 c.draft = true;
                 c.draft_same_input = same_input;
-                c.draft_arithmetic = arm;
             });
             draft.append_context(&mut ctx, &taps).unwrap();
             assert_eq!(ctx.next_position(), end as i32);
             draft.test_dflash2_block_rows(&ctx, &embeddings).unwrap()
         });
-        assert_eq!(observed.draft_arithmetic_count, arm.count());
-        counts.push(observed.draft_arithmetic_count);
+        // Both kernel projections of all five layers, except in the INT4 draft.
+        let widened = match draft.glimmer_identity().unwrap().tier {
+            DraftTier::Bf16 | DraftTier::Nvfp4 => 10,
+            DraftTier::Int4 => 0,
+        };
+        assert_eq!(observed.widened_kernels, widened, "{name}");
         for (key, value) in observed.rows {
-            write(proof, &format!("{prefix}{name}.{key}.f32le"), &value);
+            write(proof, &format!("{name}.{key}.f32le"), &value);
         }
         let raw = target.lm_head_raw(&block).unwrap();
         // Forced axes use only the pinned oracle IDs. The actual path
@@ -152,14 +148,12 @@ fn draft_rows(
         let ids = host_ids(&ids);
         proof
             .write_axes(
-                &format!("{prefix}{name}.actual_selector_axes.json"),
+                &format!("{name}.actual_selector_axes.json"),
                 &host_ids(&senders),
                 &ids,
             )
             .unwrap();
-        proof
-            .write_i32(&format!("{prefix}{filename}"), [n, 16], &ids.concat())
-            .unwrap();
+        proof.write_i32(&filename, [n, 16], &ids.concat()).unwrap();
         for (key, value) in [
             ("raw_embeddings", embeddings.squeeze(0).unwrap()),
             ("block_hidden", block),
@@ -168,10 +162,9 @@ fn draft_rows(
             ("selector_scores", scores),
             ("actual_selector_scores", actual),
         ] {
-            write(proof, &format!("{prefix}{name}.{key}.f32le"), &value);
+            write(proof, &format!("{name}.{key}.f32le"), &value);
         }
     }
-    counts
 }
 
 fn softmax_diagnostic(proof: &NativeProof) -> bool {
@@ -881,7 +874,6 @@ pub(super) fn run(selection: &str) {
             assert_eq!(req["offload_policy"], "resident");
         }
         let same_input_diagnostic = proof.plan.get("nvfp4_draft_same_input").is_some();
-        let arithmetic_diagnostic = proof.plan.get("nvfp4_draft_arithmetic").is_some();
         let body_diagnostic = proof.plan.get("nvfp4_draft_body_components").is_some();
         let components_diagnostic = proof.plan.get("nvfp4_draft_components").is_some();
         let parity_diagnostic = proof.plan.get("nvfp4_draft_parity").is_some()
@@ -890,38 +882,7 @@ pub(super) fn run(selection: &str) {
         assert!(!parity_diagnostic || !softmax_diagnostic(&proof));
         assert!(!body_diagnostic || (!parity_diagnostic && !softmax_diagnostic(&proof)));
         #[cfg(not(feature = "model-inference-proof"))]
-        assert!(
-            !parity_diagnostic
-                && !body_diagnostic
-                && !same_input_diagnostic
-                && !arithmetic_diagnostic
-        );
-        if arithmetic_diagnostic {
-            assert!(
-                !parity_diagnostic
-                    && !body_diagnostic
-                    && !same_input_diagnostic
-                    && !softmax_diagnostic(&proof)
-            );
-            assert_eq!(selection, "glimmer-draft-native");
-            assert_eq!(req["build"], "nvfp4");
-            assert_eq!(req["mode"], "mixed-nvfp4kv");
-            assert_eq!(
-                req["policy"],
-                "glimmer-draft-native-nvfp4-arithmetic-gpu1-v1"
-            );
-            assert_eq!(req["draft_tier"], "nvfp4");
-            assert_eq!(req["layer_residency"], "resident");
-            assert_eq!(req["offload_policy"], "resident");
-            assert!(proof.draft_path.is_some() && proof.adapter_path.is_none());
-            assert_eq!(
-                proof.plan["nvfp4_draft_arithmetic"],
-                json!({"mode":"mixed-nvfp4kv","cases":["short","budget","window"],
-                    "arms":["stock","dense","packed","attention"],"raw_bytes":256usize << 20,
-                    "extra_bytes":1usize << 30,
-                    "stock_digest":"4b3c6d44b402b473d35249f658d5db227689cf04b8975507fda2f9e4412ec7cf"})
-            );
-        }
+        assert!(!parity_diagnostic && !body_diagnostic && !same_input_diagnostic);
         if body_diagnostic {
             assert_eq!(selection, "glimmer-draft-native");
             assert_eq!(req["build"], "nvfp4");
@@ -985,7 +946,6 @@ pub(super) fn run(selection: &str) {
                 !softmax_diagnostic(&proof)
                     && !parity_diagnostic
                     && !same_input_diagnostic
-                    && !arithmetic_diagnostic
                     && !body_diagnostic
             );
             assert!(
@@ -1020,8 +980,6 @@ pub(super) fn run(selection: &str) {
             crate::glimmer_parity::EXTRA_BYTES as u64
         } else if same_input_diagnostic {
             64u64 << 20
-        } else if arithmetic_diagnostic {
-            1u64 << 30
         } else {
             0
         };
@@ -1085,25 +1043,31 @@ pub(super) fn run(selection: &str) {
             provider.load_record.fallbacks
         );
         let base = provider.glimmer_base().unwrap();
-        let mut arithmetic_generation = None;
         let draft = provider.block_draft.as_ref().map(|b| {
             let id = b.model.glimmer_identity().unwrap();
             assert_eq!(id.target, base.variant());
+            // One FP32 kernel projection, its 16 input rows and their product are live at once.
+            let widened = if id.tier == DraftTier::Int4 {
+                0
+            } else {
+                4 * (1664 * 6656 + 16 * (1664 + 6656))
+            };
+            let route = DecodeRoute::Engine {
+                proposer: ProposerKind::BlockDraft,
+                drafts: 15,
+            };
+            assert_eq!(
+                provider.draft_bytes(route, 11, 16).unwrap(),
+                b.glimmer
+                    .as_ref()
+                    .unwrap()
+                    .plan()
+                    .request_bytes(16)
+                    .unwrap()
+                    + widened
+            );
             if !parity_diagnostic {
-                let stock = draft_rows(&proof, &b.model, model, same_input_diagnostic, DraftArithmetic::Stock);
-                if arithmetic_diagnostic {
-                    assert_eq!(id.tier, DraftTier::Nvfp4);
-                    let digest = proof.draft_stock_digest().unwrap();
-                    assert_eq!(digest, proof.plan["nvfp4_draft_arithmetic"]["stock_digest"].as_str().unwrap(),
-                        "unmodified stock draft matrix digest changed; refusing arithmetic alternatives");
-                    let mut arms = vec![json!({"arm":"stock","operator_counts":stock})];
-                    for arm in [DraftArithmetic::Dense, DraftArithmetic::Packed, DraftArithmetic::Attention] {
-                        let counts = draft_rows(&proof, &b.model, model, false, arm);
-                        arms.push(json!({"arm":arm.name(),"operator_counts":counts}));
-                    }
-                    arithmetic_generation = Some(json!({"accepted":false,"cases":["short","budget","window"],
-                        "stock_digest":digest,"arms":arms}));
-                }
+                draft_rows(&proof, &b.model, model, same_input_diagnostic);
             }
             b.glimmer.as_ref().unwrap().ensure_unchanged().unwrap();
             id
@@ -1112,8 +1076,6 @@ pub(super) fn run(selection: &str) {
             #[cfg(feature = "model-inference-proof")]
             w8_window(&proof, &provider, true);
             None
-        } else if arithmetic_diagnostic {
-            Some(arithmetic_generation.expect("arithmetic diagnostic executed all arms"))
         } else if same_input_diagnostic {
             Some(json!({"accepted":false,"cases":["short"],"layers":[0,1]}))
         } else if body_diagnostic {
@@ -1174,12 +1136,7 @@ pub(super) fn run(selection: &str) {
             runtime["window_extra_bytes"] = json!(extra);
             runtime["workspace_bytes"] = json!(crate::device::W8A16_WORKSPACE_BYTES);
         }
-        if arithmetic_diagnostic {
-            runtime["arithmetic_extra_bytes"] = json!(extra);
-            proof
-                .finish_draft_arithmetic(runtime, generation.unwrap())
-                .unwrap();
-        } else if same_input_diagnostic {
+        if same_input_diagnostic {
             provider
                 .block_draft
                 .as_ref()

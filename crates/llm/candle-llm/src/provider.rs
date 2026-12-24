@@ -3394,39 +3394,39 @@ impl LlamaProvider {
                 _,
             ) => {
                 let block = self.block_draft.as_ref()?;
-                if let Some(verified) = &block.glimmer {
-                    return crate::models::BlockDraft::glimmer_request_bytes(
-                        verified.plan(),
-                        max_new_tokens,
-                    );
-                }
                 let draft = &block.model;
-                let (head, act) = match &self.model {
-                    Decoder::Qwen35(target) => {
-                        // Built at the DSpine attach; a DFlash2 draft never reads it.
-                        let head = if draft.config().format == core_llm::BlockDraftFormat::DSpine {
-                            block
-                                .shadow_head
-                                .as_ref()
-                                .map(|s| s.head_rows())
-                                .or_else(|| target.head_rows().ok())
-                        } else {
-                            None
-                        };
-                        (head, target.compute_dtype().size_in_bytes() as u64)
-                    }
-                    Decoder::Causal(target) if target.config().is_gemma4() => {
-                        (None, target.compute_dtype().size_in_bytes() as u64)
-                    }
-                    Decoder::Causal(_) => return None,
+                let bytes = if let Some(verified) = &block.glimmer {
+                    verified.plan().request_bytes(max_new_tokens)?
+                } else {
+                    let (head, act) = match &self.model {
+                        Decoder::Qwen35(target) => {
+                            // Built at the DSpine attach; a DFlash2 draft never reads it.
+                            let head =
+                                if draft.config().format == core_llm::BlockDraftFormat::DSpine {
+                                    block
+                                        .shadow_head
+                                        .as_ref()
+                                        .map(|s| s.head_rows())
+                                        .or_else(|| target.head_rows().ok())
+                                } else {
+                                    None
+                                };
+                            (head, target.compute_dtype().size_in_bytes() as u64)
+                        }
+                        Decoder::Causal(target) if target.config().is_gemma4() => {
+                            (None, target.compute_dtype().size_in_bytes() as u64)
+                        }
+                        Decoder::Causal(_) => return None,
+                    };
+                    // Qwen4 joins the rows of a long prompt's pieces, which copies them.
+                    let joined = match self.model.qwen4() {
+                        Some(_) => draft.config().prompt_rows_bytes(prompt, act)?,
+                        None => 0,
+                    };
+                    block_draft_request_bytes(draft, head, act, prompt, max_new_tokens, drafts)?
+                        .checked_add(joined)?
                 };
-                // Qwen4 joins the rows of a long prompt's pieces, which copies them.
-                let joined = match self.model.qwen4() {
-                    Some(_) => draft.config().prompt_rows_bytes(prompt, act)?,
-                    None => 0,
-                };
-                block_draft_request_bytes(draft, head, act, prompt, max_new_tokens, drafts)?
-                    .checked_add(joined)
+                bytes.checked_add(draft.widened_kernel_bytes(max_new_tokens)?)
             }
             _ => Some(0),
         }
