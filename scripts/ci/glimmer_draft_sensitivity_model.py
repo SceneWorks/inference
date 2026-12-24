@@ -7,12 +7,10 @@ rounding and must equal the primary bitwise, which proves the copy before it is 
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import os
 from pathlib import Path
 import sys
-import time
 from uuid import UUID
 
 ROOT=Path(__file__).resolve().parents[2]
@@ -28,7 +26,6 @@ from scripts.ci import glimmer_draft_sensitivity_metrics as metrics
 from scripts.ci import glimmer_quant_reference_model as quant
 from scripts.ci import glimmer_reference_model as base
 from scripts.ci.sensenova_loop_assets import digest
-from scripts.media_campaign_supervisor import canonical
 
 fmt=diagnostic.body.fmt
 DEVICE=base.DEVICE
@@ -67,7 +64,7 @@ class Arm:
     def order_record(self):
         text=''.join(f'{name}|{size}|{hashlib.sha256(value.cpu().numpy().tobytes()).hexdigest()}\n'
                      for (name,size),value in sorted(self.orders.items()))
-        return dict(contractions=len(self.orders),sha256=hashlib.sha256(text.encode()).hexdigest())
+        return dict(contractions=[[name,size] for name,size in sorted(self.orders)],sha256=hashlib.sha256(text.encode()).hexdigest())
 
     @staticmethod
     def take(x,order,dim=-1):
@@ -344,44 +341,6 @@ def same_input(case,operands,arms,receivers,rows):
     return results
 
 
-def save(path,report):
-    data=canonical(report)
-    if len(data)>diagnostic.REPORT_BYTES:
-        raise ValueError('draft sensitivity report exceeds its cap')
-    temporary=path.with_suffix('.partial');temporary.write_bytes(data);os.replace(temporary,path)
-
-
-class Steps:
-    """Run named steps; keep the report after each one, whatever happened."""
-
-    def __init__(self,path,report):
-        self.path,self.report=path,report;self.stopped=False
-        report['steps']=[dict(name=name,status='not_run',error='not run',seconds=0.) for name in diagnostic.STEPS]
-        save(path,report)
-
-    def run(self,name,action,*,required=False):
-        entry,=[step for step in self.report['steps'] if step['name']==name]
-        if self.stopped:
-            return None
-        started=time.monotonic();value=None
-        try:
-            value=action();entry.update(status='ok',error=None)
-        except Exception as error:
-            entry.update(status='failed',error=f'{type(error).__name__}: {error}'[:300]);self.stopped=required
-        entry['seconds']=time.monotonic()-started
-        print(f"{name}: {entry['status']}",flush=True)
-        try:
-            save(self.path,self.report)
-        except ValueError as error:
-            # Drop only what this step added; the earlier evidence must survive.
-            for part in ('arms','orders','same_input'):
-                self.report[part].pop(name.removeprefix('same_input:'),None)
-            if name=='native':
-                self.report['native_signed']={}
-            entry.update(status='failed',error=f'{type(error).__name__}: {error}'[:300]);save(self.path,self.report)
-        return value
-
-
 def run_steps(steps,report,context,draft,target,reference,folder,child,recheck):
     """Every arm and replay. `context.release` returns cached device memory between steps."""
     primary,sealed={},{}
@@ -448,6 +407,13 @@ def run_steps(steps,report,context,draft,target,reference,folder,child,recheck):
     steps.run('recheck',recheck)
 
 
+def drive(steps,report,context,loaded,load,reference,folder,child,recheck):
+    steps.run('load',load,required=True)
+    if not steps.stopped:
+        run_steps(steps,report,context,loaded['draft'],loaded['target'],reference,folder,child,recheck)
+    steps.finish()
+
+
 class Cuda:
     @staticmethod
     def release():
@@ -464,7 +430,7 @@ def main(plan_file,target_snapshot,draft_snapshot,reference,folder,result_file):
     plan_sha,child_sha=digest(plan_file),digest(child_path)
     report=dict(schema=diagnostic.REPORT_SCHEMA,accepted=False,source=plan['source'],request=request,plan_sha256=plan_sha,draft=plan['draft'],
                 target=plan['model'],native_child_sha256=child_sha,device=None,primary={},arms={},native_signed={},orders={},same_input={})
-    steps=Steps(result_file,report);loaded={}
+    steps=diagnostic.Steps(result_file,report);loaded={}
 
     def load():
         g.require_caller('draft',os.environ,request,source);g.require_checkout('draft',plan,os.environ)
@@ -504,11 +470,7 @@ def main(plan_file,target_snapshot,draft_snapshot,reference,folder,result_file):
             target_loaded_bytes=loaded['bytes'][1],peak_allocated_bytes=torch.cuda.max_memory_allocated(DEVICE),
             peak_reserved_bytes=torch.cuda.max_memory_reserved(DEVICE))
 
-    steps.run('load',load,required=True)
-    if not steps.stopped:
-        run_steps(steps,report,Cuda,loaded['draft'],loaded['target'],reference,folder,child,recheck)
-    # A failed step is a finished report. The controller refuses it and names the step.
-    print(diagnostic.MARKER.decode(),flush=True)
+    drive(steps,report,Cuda,loaded,load,reference,folder,child,recheck)
 
 
 if __name__=='__main__':

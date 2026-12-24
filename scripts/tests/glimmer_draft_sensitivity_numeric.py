@@ -68,6 +68,23 @@ class MetricTests(unittest.TestCase):
         same=m.signed(a,a);self.assertEqual((same['changed'],same['rms_error_steps'],same['worst']['cosine_distance']),(0,0.,0.))
         self.assertEqual(len(m.signed(np.ones((40,3)),np.ones((40,3)))['row_band_relative_rmse']),16)
 
+    def test_rounding_among_repeated_rows_is_not_displacement(self):
+        rng=np.random.default_rng(5);row=rng.normal(size=256);a=np.tile(row,(16,1))+1e-6*rng.normal(size=(16,256))
+        a[0]=rng.normal(size=256)
+        value=m.signed(a,a+rng.normal(size=a.shape)*.002)
+        self.assertEqual(value['displaced_rows'],0);self.assertGreater(value['ambiguous_rows'],0)
+        # Below one BF16 rounding even an exact exchange stays ambiguous; a distinct row does not.
+        swapped=a.copy();swapped[[2,9]]=a[[9,2]];value=m.signed(a,swapped)
+        self.assertEqual((value['displaced_rows'],value['ambiguous_rows']),(0,2))
+        swapped=a.copy();swapped[[0,9]]=a[[9,0]];value=m.signed(a,swapped)
+        self.assertEqual((value['displaced_rows'],value['ambiguous_rows']),(2,0))
+
+    def test_sign_of_zero_is_counted_apart_from_changes(self):
+        a=np.array([[0.,1.,-0.,2.]],'<f4');b=np.array([[-0.,1.,0.,2.]],'<f4');value=m.signed(a,b)
+        self.assertEqual((value['changed'],value['sign_of_zero']),(0,2));s.verify_signed(value,[1,4],False)
+        with self.assertRaises(ValueError):s.verify_signed(value,[1,4],True)
+        b[0,1]=3;value=m.signed(a,b);self.assertEqual((value['changed'],value['sign_of_zero']),(1,2));s.verify_signed(value,[1,4],False)
+
     def test_wrong_attention_mask_is_nearer_to_that_mask(self):
         rng=np.random.default_rng(4);scores,values=rng.normal(size=(6,20)),rng.normal(size=(20,8))
         def attend(mask):
@@ -222,19 +239,133 @@ def scenario(folder,tier,**options):
     return draft,target,reference,rows,child,document,report
 
 
-def run(folder,parts,*,recheck=None):
-    draft,target,reference,rows,child,document,report=parts
+def run(folder,parts,uuid='GPU-0'):
+    draft,target,reference,rows,child,_,report=parts
     def device():
-        report['device']=dict(torch='2.11.0+cu130',cuda_uuid='GPU-0',cuda_ordinal=0,allocator='native',tf32=False,
+        report['device']=dict(torch='2.11.0+cu130',cuda_uuid=uuid,cuda_ordinal=0,allocator='native',tf32=False,
                               bf16_reduced_precision_reduction=False,deterministic=True,draft_loaded_bytes=64,target_loaded_bytes=64,
                               peak_allocated_bytes=256,peak_reserved_bytes=256)
-    steps=model.Steps(folder/'teacher.json',report);steps.run('load',lambda:None,required=True)
-    model.run_steps(steps,report,mock.Mock(),draft,target,reference,rows,child,recheck or device)
+    steps=diagnostic.Steps(folder/'teacher.json',report)
+    model.drive(steps,report,mock.Mock(),dict(draft=draft,target=target),lambda:None,reference,rows,child,device)
     return diagnostic.read_report(folder/'teacher.json')
+
+
+@contextlib.contextmanager
+def recorded():
+    """Capture the operands every contraction actually receives."""
+    calls=dict(linear=[],bmm=[],rsqrt=[])
+    linear,bmm,rsqrt=model.F.linear,torch.bmm,torch.rsqrt
+    def keep(name,function):
+        def call(*args):
+            calls[name].append([x.clone() for x in args]);return function(*args)
+        return call
+    with mock.patch.object(model.F,'linear',keep('linear',linear)),mock.patch.object(torch,'bmm',keep('bmm',bmm)), \
+            mock.patch.object(torch,'rsqrt',keep('rsqrt',rsqrt)):
+        yield calls
+
+
+@unittest.skipUnless(torch,'PyTorch is not installed')
+class OrderTests(unittest.TestCase):
+    """Each contraction receives permuted operands, not merely a recorded order."""
+
+    def run_both(self,tier,call):
+        draft,target=drafted(tier,torch.Generator().manual_seed(11));found=[]
+        for arm in (model.Arm(draft,target,'control'),model.Arm(draft,target,'order',2)):
+            with recorded() as calls:
+                call(arm)
+            found.append(calls)
+        return found
+
+    def same(self,left,right):
+        self.assertTrue(torch.equal(left,right))
+
+    def order(self,name,size):
+        order=torch.from_numpy(m.order(2,name,size));self.assertFalse(torch.equal(order,torch.arange(size)));return order
+
+    def test_every_projection_and_head_operand_is_permuted(self):
+        generator=torch.Generator().manual_seed(3)
+        with tiny():
+            for tier in ('bf16','nvfp4'):
+                for name,(_,width) in {**shapes(),'lm_head':(V,H)}.items():
+                    x=torch.randn((3,width),generator=generator).bfloat16()
+                    plain,moved=self.run_both(tier,lambda arm:arm.head(x) if name=='lm_head' else arm.linear(x,name))
+                    order=self.order(name,width);self.assertEqual(len(plain['linear']),len(moved['linear']))
+                    self.assertTrue(moved['linear'])
+                    for (a,w),(b,v) in zip(plain['linear'],moved['linear'],strict=True):
+                        with self.subTest(tier=tier,name=name):
+                            self.same(b,a[:,order]);self.same(v,w[:,order])
+
+    def test_norm_reduction_is_permuted(self):
+        x=(torch.randn((64,H),generator=torch.Generator().manual_seed(4))*10**torch.linspace(-3,3,H)).bfloat16()
+        with tiny():
+            plain,moved=self.run_both('bf16',lambda arm:arm.norm(x,'norm'))
+            expected=x.float()[:,self.order('norm',H)].square().mean(-1,keepdim=True)+model.original.EPS
+            self.same(moved['rsqrt'][0][0],expected);self.assertFalse(torch.equal(plain['rsqrt'][0][0],expected))
+
+    def test_attention_keys_values_mask_and_width_are_permuted(self):
+        g_=torch.Generator().manual_seed(5);make=lambda *shape:torch.randn(shape,generator=g_).bfloat16()
+        q,ck,cv,k,v=make(4,32,128),make(9,8,128),make(9,8,128),make(4,8,128),make(4,8,128)
+        visible=torch.ones((4,13),dtype=torch.bool);visible[1:,0]=False;visible[2:,5]=False
+        with tiny():
+            plain,moved=self.run_both('bf16',lambda arm:arm.attention(q,ck,cv,k,v,visible,'a'))
+            rows,width=self.order('a/keys',13),self.order('a/width',128)
+            (pq,pk),(pp,pv)=plain['bmm'];(mq,mk),(mp,mv)=moved['bmm']
+            self.same(mq,pq[:,:,width]);self.same(mk,pk[:,:,rows][:,width]);self.same(mv,pv[:,rows])
+            self.same(mp==0,pp[:,:,rows]==0);self.assertTrue(bool((pp==0).any()))
+
+    def test_selector_rank_is_permuted(self):
+        g_=torch.Generator().manual_seed(6);hidden,logits=torch.randn((3,fmt.RANK),generator=g_).bfloat16(),torch.randn((3,V),generator=g_)
+        ids=torch.arange(48).reshape(3,16)
+        with tiny():
+            plain,moved=self.run_both('bf16',lambda arm:arm.selector(hidden,logits,ids,ids+1));order=self.order('candidate_selector/rank',fmt.RANK)
+            self.same(moved['bmm'][0][0],plain['bmm'][0][0][:,:,order]);self.same(moved['bmm'][0][1],plain['bmm'][0][1][:,order])
 
 
 @unittest.skipUnless(torch,'PyTorch is not installed')
 class TeacherTests(unittest.TestCase):
+    def test_wrong_equation_names_match_the_controller(self):
+        self.assertEqual({k:list(v) for k,v in model.ALTERNATIVES.items()},diagnostic.WRONG_EQUATIONS)
+
+    def test_synthetic_run_reaches_a_sealed_replayable_result(self):
+        """Only the process guard, the source rechecks and the exact paths are replaced."""
+        from scripts.ci import glimmer_native as g
+        from scripts.tests import test_glimmer_draft_sensitivity as fixtures
+        for tier in ('bf16','nvfp4'):
+            with self.subTest(tier=tier),tempfile.TemporaryDirectory() as d,tiny():
+                root=Path(d);draft,target,reference,rows,made,_,_=scenario(root,tier)
+                (root/'fixture').mkdir();doc,bindings,child=fixtures.child_fixture(root/'fixture')
+                doc['staged_model']={};doc['draft']['live_tensor_bytes']=64
+                if tier=='bf16':
+                    doc['request']=fixtures.request('glimmer-draft-native-bf16-sensitivity-gpu1-v1');doc[s.FIELD]=s.route('draft',doc['request'])
+                    child['request']=doc['request']
+                child['rows']=made['rows']
+                out,work=root/'out',root/'glimmer-draft-native-work-1-1';out.mkdir();work.mkdir();rows=rows.rename(work/'rows')
+                for name in g.BASE_OUTPUTS-{'rows/native.json'}:(out/name).write_text('')
+                (out/'plan.json').write_bytes(s.canonical(doc));child['plan_sha256']=s.digest(out/'plan.json')
+                (rows/'native.json').unlink();s.write(rows/'native.json',child)
+                python=root/'glimmer-draft-teacher-1-1/Scripts/python.exe';python.parent.mkdir(parents=True);python.write_text('')
+                def guarded(argv,backend,policy,folder,env,*,label):
+                    plan=s.raw.read_json(out/'plan.json');report=dict(schema=s.REPORT_SCHEMA,accepted=False,source=plan['source'],request=plan['request'],
+                        plan_sha256=child['plan_sha256'],draft=plan['draft'],target=plan['model'],native_child_sha256=s.digest(rows/'native.json'),
+                        device=None,primary={},arms={},native_signed={},orders={},same_input={})
+                    with (work/'teacher.stdout.log').open('w') as stream,contextlib.redirect_stdout(stream):
+                        run(work,(draft,target,reference,rows,child,None,report),uuid=plan['policy']['cudaDeviceUuid'])
+                    return dict(process={},device_claim={})
+                rest=dict.fromkeys(('compiled','executable_sha256','toolchain','build_preparation','discovery','discovery_argv','supervision',
+                                    'body_argv','execution','input_assessment'),'x')
+                roots=dict(draft_reference=reference)
+                with mock.patch.multiple(s,guarded=guarded,validate_teacher_command=mock.DEFAULT), \
+                        mock.patch.multiple(g,reference_binding=mock.Mock(return_value=bindings),verify_source_bytes=mock.DEFAULT,verify_loaded=mock.DEFAULT,
+                                            replay_execution=mock.Mock(return_value=(None,)*4)), \
+                        mock.patch.multiple(g.quant_native,verify_supervision=mock.DEFAULT,verify_identity=mock.DEFAULT),mock.patch.object(g,'verify_pair'):
+                    s.seal(out,work,rows,doc,roots,1,1,bindings=bindings,plan_sha=child['plan_sha256'],paths=dict(model='m',draft='d'),diagnostics={},**rest)
+                    sealed=s.replay(out,doc,roots,1,1)
+                self.assertIs(sealed['accepted'],False)
+                self.assertEqual(sealed['result']['signed']['same_input']['nearer_to_a_wrong_equation'],[])
+                self.assertEqual(sealed['result']['signed']['same_input']['displaced_rows'],[])
+                self.assertEqual(sealed['result']['workspace']['explanation'],
+                                 'inconclusive_stock_not_reproduced' if tier=='bf16' else 'not_tested_for_this_draft')
+
     def test_full_report_for_both_drafts(self):
         for tier in ('bf16','nvfp4'):
             with self.subTest(tier=tier),tempfile.TemporaryDirectory() as d,tiny():

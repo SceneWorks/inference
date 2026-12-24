@@ -64,14 +64,23 @@ def steps(expected,actual):
 
 
 def displaced_rows(a,b):
-    """Rows whose nearest expected row is another, strictly nearer, row."""
+    """Rows nearer to another expected row, split into (displaced, ambiguous).
+
+    Repeated mask tokens give expected rows that differ by rounding alone, so the
+    nearest of them is arbitrary. A row is displaced only when the two expected rows
+    are further apart than one BF16 rounding and than twice the remaining distance.
+    """
     if len(a)==1:
-        return []
+        return [],[]
     gap=np.einsum('ij,ij->i',a,a)[None,:]+np.einsum('ij,ij->i',b,b)[:,None]-2*(b@a.T)
-    own=np.diagonal(gap);nearest=gap.argmin(1);index=np.arange(len(a))
-    # Identical expected rows (repeated mask tokens) tie and are not displaced.
-    moved=(nearest!=index)&(gap[index,nearest]<own*(1-1e-6)-1e-9*np.einsum('ij,ij->i',a,a))
-    return [[int(i),int(nearest[i])] for i in np.flatnonzero(moved)]
+    displaced,ambiguous=[],[]
+    for i,j in enumerate(gap.argmin(1).tolist()):
+        own,near=np.linalg.norm(b[i]-a[i]),np.linalg.norm(b[i]-a[j])
+        if i==j or not near<own:
+            continue
+        apart=np.linalg.norm(a[i]-a[j])
+        (displaced if apart>2*max(near,STEP*np.linalg.norm(a[i])) else ambiguous).append([i,j])
+    return displaced,ambiguous
 
 
 def signed(expected,actual):
@@ -82,8 +91,10 @@ def signed(expected,actual):
     mean=float(d.mean());aa=float(np.sum(a*a))
     rows=distances(a,b);worst=int(rows[:,0].argmax())
     channel=np.sqrt(np.mean(d*d,axis=0));c=int(channel.argmax())
-    moved=displaced_rows(a,b)
-    result=dict(rows=int(a.shape[0]),columns=int(a.shape[1]),changed=changed,
+    moved,unclear=displaced_rows(a,b)
+    # Equal values with different bytes: +0 against -0.
+    zeros=int(((d==0)&(np.signbit(a)!=np.signbit(b))).sum())
+    result=dict(rows=int(a.shape[0]),columns=int(a.shape[1]),changed=changed,sign_of_zero=zeros,
                 mean_error=mean,mean_error_over_rms=mean/scale,
                 mean_error_t=mean/(spread/math.sqrt(n)) if spread else 0. if not changed else math.copysign(math.sqrt(n),mean),
                 sign_balance=0. if not changed else (positive-negative)/changed,
@@ -92,7 +103,7 @@ def signed(expected,actual):
                 rms_error_steps=steps(a,b),worst=dict(zip(METRICS,rows.max(0).tolist(),strict=True)),
                 worst_row=dict(index=worst,relative_rmse=float(rows[worst,0]),mean_error_over_rms=float(d[worst].mean())/scale),
                 worst_channel=dict(index=c,rms_error_over_rms=float(channel[c])/scale,mean_error_over_rms=float(d[:,c].mean())/scale),
-                displaced_rows=len(moved),first_displaced_rows=moved[:ROW_LIMIT])
+                displaced_rows=len(moved),first_displaced_rows=moved[:ROW_LIMIT],ambiguous_rows=len(unclear))
     if len(a)<=ROW_LIMIT:
         result['row_relative_rmse']=rows[:,0].tolist()
     else:

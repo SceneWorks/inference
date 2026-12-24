@@ -1,4 +1,5 @@
 """Metadata, metric and refusal tests of the draft sensitivity diagnostic; no model."""
+import contextlib
 import copy
 import hashlib
 import importlib.util
@@ -39,12 +40,13 @@ def child_fixture(folder):
 
 
 def signed(shape):
+    """Equal values whose bytes differ only in the sign of one zero."""
     band='row_relative_rmse' if shape[0]<=16 else 'row_band_relative_rmse'
-    return dict(rows=shape[0],columns=shape[1],changed=1,mean_error=0.,mean_error_over_rms=0.,mean_error_t=0.,sign_balance=0.,
-                magnitude_balance=0.,magnitude_ratio=1.,gain=1.,rms_error_steps=.1,worst=dict.fromkeys(s.METRICS,0.),
+    return dict(rows=shape[0],columns=shape[1],changed=0,sign_of_zero=1,mean_error=0.,mean_error_over_rms=0.,mean_error_t=0.,sign_balance=0.,
+                magnitude_balance=0.,magnitude_ratio=1.,gain=1.,rms_error_steps=0.,worst=dict.fromkeys(s.METRICS,0.),
                 worst_row=dict(index=0,relative_rmse=0.,mean_error_over_rms=0.),
                 worst_channel=dict(index=0,rms_error_over_rms=0.,mean_error_over_rms=0.),
-                displaced_rows=0,first_displaced_rows=[],**{band:[0.]*min(16,shape[0])})
+                displaced_rows=0,first_displaced_rows=[],ambiguous_rows=0,**{band:[0.]*min(16,shape[0])})
 
 
 def report_fixture(doc,child,reference):
@@ -62,8 +64,8 @@ def report_fixture(doc,child,reference):
             value=dict(name=op['name'],inputs=[dict(file=n,sha256=child['rows'][n]['sha256']) for n in op['inputs']],
                        native_sha256=row['sha256'],teacher_sha256='b'*64,signed=signed(row['shape']),
                        steps=dict(native_to_teacher=0.,native_to_fp32=0.,teacher_to_fp32=0.,order_to_teacher=0.))
-            if op['operation'] in ('attention','rope','conv'):
-                value['nearest']=dict(rms_error=dict(teacher=0.),nearest='teacher')
+            if op['operation'] in s.WRONG_EQUATIONS:
+                value['nearest']=dict(rms_error=dict(teacher=0.,**dict.fromkeys(s.WRONG_EQUATIONS[op['operation']],1.)),nearest='teacher')
             same[name].append(value)
     device=dict(torch='2.11.0+cu130',cuda_uuid=doc['policy']['cudaDeviceUuid'],cuda_ordinal=0,allocator='native',tf32=False,
                 bf16_reduced_precision_reduction=False,deterministic=True,draft_loaded_bytes=1024,target_loaded_bytes=1024,
@@ -71,7 +73,7 @@ def report_fixture(doc,child,reference):
     return dict(schema=s.REPORT_SCHEMA,accepted=False,source=doc['source'],request=doc['request'],plan_sha256=child['plan_sha256'],
                 draft=doc['draft'],target=doc['model'],native_child_sha256='c'*64,device=device,
                 steps=[dict(name=name,status='ok',error=None,seconds=0.) for name in s.STEPS],primary=primary,arms=arms,native_signed=native,
-                orders={arm:dict(contractions=3,sha256=hashlib.sha256(arm.encode()).hexdigest()) for arm in s.ORDER_ARMS},same_input=same)
+                orders={arm:dict(contractions=s.contractions(),sha256=hashlib.sha256(arm.encode()).hexdigest()) for arm in s.ORDER_ARMS},same_input=same)
 
 
 class NumericTests(unittest.TestCase):
@@ -151,6 +153,7 @@ class EvidenceTests(unittest.TestCase):
             root=Path(d);doc,_,child=child_fixture(root);reference=root/'reference';reference.mkdir()
             report=report_fixture(doc,child,reference);verify=lambda value:s.verify_report(doc,child,value,reference,'c'*64);verify(report)
             def op(r):return r['same_input']['window'][3]
+            def near(r):return next(v for v in r['same_input']['window'] if 'nearest' in v)['nearest']
             changes=dict(accepted=lambda r:r.update(accepted=True),child=lambda r:r.update(native_child_sha256='d'*64),
                 extra=lambda r:r.update(note='x'),missing_arm=lambda r:r['arms'].pop('order_8'),missing_case=lambda r:r['same_input'].pop('budget'),
                 missing_plane=lambda r:r['arms']['order_1']['short']['planes'].pop('raw_logits'),
@@ -162,7 +165,16 @@ class EvidenceTests(unittest.TestCase):
                 native_disagrees=lambda r:r['arms']['native']['short']['planes']['raw_logits'][0].__setitem__(0,1.),
                 operand=lambda r:op(r)['inputs'][0].update(sha256='e'*64),output=lambda r:op(r).update(native_sha256='e'*64),
                 hidden_change=lambda r:op(r).update(teacher_sha256=op(r)['native_sha256']),
-                worst=lambda r:op(r)['signed']['worst'].update(relative_rmse=.5),order=lambda r:r['same_input']['short'].reverse(),
+                worst=lambda r:op(r)['signed']['worst'].update(relative_rmse=.5),
+                uncounted_change=lambda r:op(r)['signed'].update(sign_of_zero=0),same_bytes=lambda r:op(r).update(teacher_sha256='a'*64),
+                false_change=lambda r:op(r)['signed'].update(changed=1),zero_error=lambda r:op(r)['signed'].update(mean_error=.1),
+                too_many_zeros=lambda r:op(r)['signed'].update(sign_of_zero=10**9),ambiguous=lambda r:op(r)['signed'].update(ambiguous_rows=1),
+                step_disagrees=lambda r:op(r)['steps'].update(native_to_teacher=1.),
+                nearest_name=lambda r:near(r).update(nearest='other'),nearest_wrong=lambda r:near(r).update(nearest=list(near(r)['rms_error'])[1]),
+                nearest_hidden=lambda r:near(r)['rms_error'].update(teacher=2.),nearest_missing=lambda r:near(r)['rms_error'].popitem(),
+                nearest_negative=lambda r:near(r)['rms_error'].update(teacher=-1.),
+                fewer_contractions=lambda r:r['orders']['order_4']['contractions'].pop(),
+                other_contraction=lambda r:r['orders']['order_4']['contractions'][0].__setitem__(1,5),order=lambda r:r['same_input']['short'].reverse(),
                 repeated_order=lambda r:r['orders'].update(order_2=r['orders']['order_1']),device=lambda r:r['device'].update(cuda_uuid='GPU-x'),
                 memory=lambda r:r['device'].update(peak_reserved_bytes=33<<30),dropped_step=lambda r:r['steps'].pop())
             for name,change in changes.items():
@@ -185,11 +197,62 @@ class EvidenceTests(unittest.TestCase):
             def put(arm,name):
                 record=s.RECORDED[name];report['arms'][arm]['short']['planes'][record['key']][0]=[record['worst'][k] for k in s.METRICS]
             put('native','bf16_target_bf16_draft');self.assertEqual(s.workspace_result(doc,child,report)['explanation'],'refuted')
-            put('native_workspace','q8_target_bf16_draft');child['rows']['workspace.short.block_hidden.f32le']['sha256']='b'*64
+            child['rows']['workspace.short.block_hidden.f32le']['sha256']='b'*64
+            self.assertEqual(s.workspace_result(doc,child,report)['explanation'],'not_reproduced')
+            put('native_workspace','q8_target_bf16_draft')
             value=s.workspace_result(doc,child,report)
             self.assertEqual((value['explanation'],value['changed_by_workspace']),('confirmed',['short.block_hidden.f32le']))
             child['rows']['restored.short.block_hidden.f32le']['sha256']='b'*64
             self.assertEqual(s.workspace_result(doc,child,report)['explanation'],'inconclusive_stock_not_reproduced')
+
+    def test_signed_and_nearest_results_name_the_planes(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);doc,_,child=child_fixture(root);reference=root/'reference';reference.mkdir()
+            report=report_fixture(doc,child,reference);value=next(v for v in report['same_input']['window'] if v['name']=='layer2_attention')
+            value['signed'].update(changed=9,mean_error_over_rms=-.3,displaced_rows=1,first_displaced_rows=[[4,5]],ambiguous_rows=2)
+            value['nearest'].update(nearest='causal_block',rms_error=dict(value['nearest']['rms_error'],teacher=3.))
+            result=s.result(doc,child,report)['signed'];same=result['same_input'];place=dict(case='window',name='layer2_attention')
+            self.assertEqual(same['nearer_to_a_wrong_equation'],[dict(place,**value['nearest'])])
+            self.assertEqual(same['largest_bias']['mean_error_over_rms'],dict(place,value=-.3))
+            self.assertEqual((same['displaced_rows'],same['ambiguous_rows']),([dict(place,count=1)],[dict(place,count=2)]))
+            row,=[r for r in same['operations'] if (r['case'],r['name'])==('window','layer2_attention')]
+            self.assertEqual((row['first_displaced_rows'],row['nearest'],row['steps']),([[4,5]],value['nearest'],value['steps']))
+            self.assertEqual(len(same['operations']),sum(len(s.operations(c)) for c in s.CASES.values()))
+            self.assertEqual(len(result['end_to_end']['planes']),sum(len(v) for v in report['native_signed'].values()))
+
+    def test_real_step_output_passes_the_strict_marker_check(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);doc,_,child=child_fixture(root);reference=root/'reference';reference.mkdir()
+            work=root/'glimmer-draft-native-work-1-1';rows=work/'rows';rows.mkdir(parents=True);s.write(rows/'native.json',child)
+            python=root/'glimmer-draft-teacher-1-1/Scripts/python.exe';python.parent.mkdir(parents=True);python.write_text('')
+            filled=dict(report_fixture(doc,child,reference),native_child_sha256=digest(rows/'native.json'))
+            def teacher(noise,failing=None):
+                def run(argv,backend,policy,folder,env,*,label):
+                    (work/'teacher.json').unlink(missing_ok=True)
+                    with (work/f'{label}.stdout.log').open('w') as out,(work/f'{label}.stderr.log').open('w') as err, \
+                            contextlib.redirect_stdout(out),contextlib.redirect_stderr(err):
+                        steps=s.Steps(work/'teacher.json',copy.deepcopy(filled))
+                        for name in s.STEPS:
+                            def action():
+                                if name==failing:raise RuntimeError('out of memory')
+                            steps.run(name,action)
+                        if noise:print(noise)
+                        steps.finish()
+                    return dict(process={},device_claim={})
+                return run
+            def call(noise=None,failing=None):
+                for name in ('teacher.json','teacher-stage-policy.json'):(work/name).unlink(missing_ok=True)
+                diagnostics={}
+                with mock.patch.object(s,'guarded',teacher(noise,failing)),mock.patch.object(s,'validate_teacher_command'), \
+                        mock.patch.object(g.quant_native,'verify_supervision'):
+                    try:return s.run_teacher(root,work,rows,doc,child,dict(draft_reference=reference),1,1,dict(model='m',draft='d'),diagnostics)
+                    finally:self.step=diagnostics['sensitivity_step']
+            self.assertEqual(set(call()),{'argv','supervision'})
+            self.assertEqual((work/'teacher.stdout.log').read_bytes(),s.MARKER+b'\n')
+            self.assertEqual((work/'teacher.stderr.log').read_text().count(': ok'),len(s.STEPS))
+            with self.assertRaisesRegex(ValueError,'completion marker'):call('load: ok')
+            with self.assertRaisesRegex(s.FailedStep,'order_3'):call(failing='order_3')
+            self.assertEqual(self.step,'teacher:order_3')
 
     def test_raw_rows_are_retained_without_loss_within_the_cap(self):
         with tempfile.TemporaryDirectory() as d:

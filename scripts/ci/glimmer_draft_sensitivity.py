@@ -11,8 +11,11 @@ import hashlib
 import json
 import math
 from pathlib import Path, PureWindowsPath
+import os
 import shutil
 import statistics
+import sys
+import time
 
 from scripts.ci import glimmer_nvfp4_draft_arithmetic as arithmetic
 from scripts.ci import glimmer_nvfp4_draft_body as body, glimmer_nvfp4_draft_parity as parity
@@ -53,6 +56,9 @@ TEACHER_ARMS=['control','fp32_shadow','fp32_projection',*ORDER_ARMS]
 NATIVE_REPORTS={'stock':'native','workspace':'native_workspace','restored':'native_restored'}
 ARMS=[*TEACHER_ARMS,*NATIVE_REPORTS.values()]
 STEPS=['load','primary',*TEACHER_ARMS,*NATIVE_REPORTS.values(),*(f'same_input:{name}' for name in CASES),'recheck']
+# Deliberately wrong equations each native plane is also compared with.
+WRONG_EQUATIONS={'rope':['one_position_early','one_position_late'],'conv':['following_row','taps_swapped'],
+                 'attention':['window_one_shorter','window_one_longer','window_unmasked','causal_block','values_displaced']}
 DRAFTS={
     'bf16':dict(build='bf16',mode='native-bf16kv',base_reference=parity.BF16,
                 draft_reference=parity.coordinate(parity.DRAFT_SOURCE,51250630527,17628113045,
@@ -185,6 +191,20 @@ def operations(case):
     actual=body.draft.actual_selector_files(case)[1]
     add('actual_selector_scores','selector',actual,[S('selector_hidden'),S('raw_logits'),S('candidate_ids')],'candidate_selector',ids='native')
     return result
+
+
+def contractions():
+    """Every [name, size] that one order arm permutes over the three cases."""
+    H=body.fmt.HIDDEN
+    result=[['fc',H*len(body.fmt.TAPS)],['hidden_norm',H],['norm',H],['lm_head',H],['candidate_selector.hidden_projection',H],
+            ['candidate_selector/rank',body.fmt.RANK]]
+    for layer in LAYERS:
+        p=f'layers.{layer}.';a=p+'self_attn.'
+        result+=[[a+key+'_proj',H] for key in 'qkv']+[[a+'o_proj',4096],[a+'q_norm',128],[a+'k_norm',128]]
+        result+=[[p+'mlp.gate_proj',H],[p+'mlp.up_proj',H],[p+'mlp.down_proj',3*H]]
+        result+=[[p+key,H] for key in ('attention_conv.kernel_projection','mlp_conv.kernel_projection','input_layernorm','post_attention_layernorm')]
+        result+=[[a+'attention/width',128]]+[[a+'attention/keys',context_rows(case)+case['block_rows']] for case in CASES.values()]
+    return sorted(result)
 
 
 def verify_child(document,child,bindings,plan_sha):
@@ -329,25 +349,85 @@ def finite(value,label):
         raise ValueError('nonfinite value in '+label)
 
 
+def save(path,report):
+    data=canonical(report)
+    if len(data)>REPORT_BYTES:
+        raise ValueError('draft sensitivity report exceeds its cap')
+    temporary=path.with_suffix('.partial');temporary.write_bytes(data);os.replace(temporary,path)
+
+
+class Steps:
+    """Run named teacher steps; keep the report after each one, whatever happened."""
+
+    def __init__(self,path,report):
+        self.path,self.report=path,report;self.stopped=False
+        report['steps']=[dict(name=name,status='not_run',error='not run',seconds=0.) for name in STEPS]
+        save(path,report)
+
+    def run(self,name,action,*,required=False):
+        entry,=[step for step in self.report['steps'] if step['name']==name]
+        if self.stopped:
+            return
+        started=time.monotonic()
+        try:
+            action();entry.update(status='ok',error=None)
+        except Exception as error:
+            entry.update(status='failed',error=f'{type(error).__name__}: {error}'[:300]);self.stopped=required
+        entry['seconds']=time.monotonic()-started
+        # Stdout carries only the completion marker, which the controller compares exactly.
+        print(f"{name}: {entry['status']}",file=sys.stderr,flush=True)
+        try:
+            save(self.path,self.report)
+        except ValueError as error:
+            # Drop only what this step added; the earlier evidence must survive.
+            for part in ('arms','orders','same_input'):
+                self.report[part].pop(name.removeprefix('same_input:'),None)
+            if name=='native':
+                self.report['native_signed']={}
+            entry.update(status='failed',error=f'{type(error).__name__}: {error}'[:300]);save(self.path,self.report)
+
+    @staticmethod
+    def finish():
+        """A failed step is a finished report: the controller refuses it and names the step."""
+        print(MARKER.decode(),flush=True)
+
+
 def failed_step(report):
     return next((step['name'] for step in report['steps'] if step['status']!='ok'),None)
 
 
-SIGNED={'rows','columns','changed','mean_error','mean_error_over_rms','mean_error_t','sign_balance','magnitude_balance','magnitude_ratio',
-        'gain','rms_error_steps','worst','worst_row','worst_channel','displaced_rows','first_displaced_rows'}
+SIGNED={'rows','columns','changed','sign_of_zero','mean_error','mean_error_over_rms','mean_error_t','sign_balance','magnitude_balance','magnitude_ratio',
+        'gain','rms_error_steps','worst','worst_row','worst_channel','displaced_rows','first_displaced_rows',
+        'ambiguous_rows'}
 
 
 def verify_signed(value,shape,identical):
+    """`identical` compares bytes. Equal values may still differ in the sign of zero."""
     extra='row_relative_rmse' if shape[0]<=16 else 'row_band_relative_rmse'
     parity.exact_keys(value,SIGNED|{extra},'signed draft summary')
     parity.exact_keys(value['worst'],METRICS,'signed draft worst row')
     if ([value['rows'],value['columns']]!=shape or not parity.integer(value['changed'],0,math.prod(shape))
-            or (value['changed']==0)!=identical or not -1<=value['sign_balance']<=1 or not -1<=value['magnitude_balance']<=1
-            or not parity.integer(value['displaced_rows'],0,shape[0]) or not parity.integer(value['worst_row']['index'],0,shape[0]-1)
+            or not parity.integer(value['sign_of_zero'],0,math.prod(shape)-value['changed'])
+            or (value['changed']+value['sign_of_zero']==0)!=identical or not -1<=value['sign_balance']<=1 or not -1<=value['magnitude_balance']<=1
+            or not parity.integer(value['displaced_rows'],0,shape[0]) or not parity.integer(value['ambiguous_rows'],0,shape[0]-value['displaced_rows'])
+            or len(value['first_displaced_rows'])!=min(16,value['displaced_rows']) or not parity.integer(value['worst_row']['index'],0,shape[0]-1)
             or not parity.integer(value['worst_channel']['index'],0,shape[1]-1)
             or len(value[extra])!=min(16,shape[0]) or value['worst']['relative_rmse']!=max(value[extra])
-            or (identical and (value['mean_error']!=0 or any(value['worst'].values()) or value['displaced_rows']))):
+            or (value['changed']==0 and (value['mean_error']!=0 or value['rms_error_steps']!=0 or any(value['worst'].values())
+                                         or value['displaced_rows'] or value['ambiguous_rows']))
+            or (value['changed']!=0 and value['worst']['peak_relative_abs']==0)):
         raise ValueError('wrong signed draft summary')
+
+
+def verify_nearest(value,operation,changed):
+    parity.exact_keys(value,('rms_error','nearest'),'nearest draft equation')
+    errors=value['rms_error'];parity.exact_keys(errors,['teacher',*WRONG_EQUATIONS[operation]],'nearest draft equation errors')
+    if any(type(x) not in (int,float) or x<0 for x in errors.values()) or (errors['teacher']==0)!=(changed==0):
+        raise ValueError('wrong nearest draft equation errors')
+    best=min(errors.values())
+    # Ties go to the frozen equation; a tie between two wrong ones may name either.
+    if value['nearest'] not in errors or errors[value['nearest']]!=best or (best==errors['teacher'] and value['nearest']!='teacher'):
+        raise ValueError('nearest draft equation disagrees with its errors')
 
 
 def verify_device(document,device):
@@ -413,20 +493,23 @@ def verify_report(document,child,report,reference,child_sha):
             raise ValueError('incomplete same-input operation inventory')
         for op,value in zip(ops,results,strict=True):
             fields={'name','inputs','native_sha256','teacher_sha256','signed','steps'}
-            parity.exact_keys(value,fields|({'nearest'} if op['operation'] in ('attention','rope','conv') else set()),'same-input operation')
+            parity.exact_keys(value,fields|({'nearest'} if op['operation'] in WRONG_EQUATIONS else set()),'same-input operation')
             row=child['rows'][op['output']]
             if (value['name']!=op['name'] or value['inputs']!=[dict(file=n,sha256=child['rows'][n]['sha256']) for n in op['inputs']]
                     or value['native_sha256']!=row['sha256'] or not parity.sha(value['teacher_sha256'])):
                 raise ValueError('wrong same-input operand or output binding')
             verify_signed(value['signed'],row['shape'],value['teacher_sha256']==value['native_sha256'])
+            if op['operation'] in WRONG_EQUATIONS:
+                verify_nearest(value['nearest'],op['operation'],value['signed']['changed'])
             parity.exact_keys(value['steps'],('native_to_teacher','native_to_fp32','teacher_to_fp32','order_to_teacher'),'same-input error scale')
-            if any(x<0 for x in value['steps'].values()):
+            if any(x<0 for x in value['steps'].values()) or value['steps']['native_to_teacher']!=value['signed']['rms_error_steps']:
                 raise ValueError('wrong same-input error scale')
     parity.exact_keys(report['orders'],ORDER_ARMS,'summation orders')
+    expected=contractions()
     for value in report['orders'].values():
         parity.exact_keys(value,('contractions','sha256'),'summation order')
-        if not parity.integer(value['contractions'],1,4096) or not parity.sha(value['sha256']):
-            raise ValueError('wrong summation order record')
+        if value['contractions']!=expected or not parity.sha(value['sha256']):
+            raise ValueError('an order arm did not permute exactly every contraction')
     if len({value['sha256'] for value in report['orders'].values()})!=len(SEEDS):
         raise ValueError('repeated summation order')
 
@@ -470,14 +553,53 @@ def workspace_result(document,child,report):
         verdict='not_tested_for_this_draft'
     elif not restored or not found['bf16_target_bf16_draft']['stock']:
         verdict='inconclusive_stock_not_reproduced'
+    elif not changed:
+        verdict='refuted'
     else:
-        verdict='confirmed' if changed and found['q8_target_bf16_draft']['workspace'] else 'refuted'
+        # A real change that misses the recorded value does not exclude the explanation.
+        verdict='confirmed' if found['q8_target_bf16_draft']['workspace'] else 'not_reproduced'
     return dict(explanation=verdict,restored_equals_stock=restored,changed_by_workspace=changed,identity=identity,
                 recorded_values_reproduced_in=found)
 
 
+BIAS=('mean_error_over_rms','mean_error_t','sign_balance','magnitude_balance','magnitude_ratio')
+ROWS=('displaced_rows','first_displaced_rows','ambiguous_rows','sign_of_zero')
+
+
+def signed_result(report):
+    """Bias, displacement and nearest-equation summaries, without any threshold."""
+    def compact(case,name,value):
+        return dict(case=case,name=name,**{key:value[key] for key in (*BIAS,*ROWS)})
+    replayed=[];native_rows=[]
+    for case in CASES:
+        native_rows+=[compact(case,key,value) for key,value in sorted(report['native_signed'][case].items())]
+        for value in report['same_input'][case]:
+            row=dict(compact(case,value['name'],value['signed']),steps=value['steps'])
+            if 'nearest' in value:
+                row['nearest']=value['nearest']
+            replayed.append(row)
+    def size(row,key):
+        return abs(row[key]-1 if key=='magnitude_ratio' else row[key])
+    def largest(rows):
+        found={}
+        for key in BIAS:
+            best=rows[0]
+            for row in rows:
+                if size(row,key)>size(best,key):
+                    best=row
+            found[key]=dict(case=best['case'],name=best['name'],value=best[key])
+        return found
+    def named(rows,key):
+        return [dict(case=row['case'],name=row['name'],count=row[key]) for row in rows if row[key]]
+    def overview(rows):
+        return dict(largest_bias=largest(rows),**{key:named(rows,key) for key in ('displaced_rows','ambiguous_rows','sign_of_zero')})
+    wrong=[dict(case=row['case'],name=row['name'],**row['nearest']) for row in replayed if row.get('nearest',{}).get('nearest','teacher')!='teacher']
+    return dict(same_input=dict(overview(replayed),nearer_to_a_wrong_equation=wrong,operations=replayed),
+                end_to_end=dict(overview(native_rows),planes=native_rows))
+
+
 def result(document,child,report):
-    return dict(accepted=False,table=table(report),workspace=workspace_result(document,child,report))
+    return dict(accepted=False,table=table(report),signed=signed_result(report),workspace=workspace_result(document,child,report))
 
 
 # ---- Guarded teacher ----------------------------------------------------------------------
