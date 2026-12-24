@@ -1131,8 +1131,7 @@ pub(crate) mod testing {
     /// thread's task-local GPU stream has livelocked MLX's stream threads.
     ///
     /// `try_index` is not covered: mlx-rs issues it on the default device whatever this stream is.
-    /// A run that must not touch the GPU needs a process of its own that first makes the CPU the
-    /// default device.
+    /// Set `SCENEWORKS_TEST_MLX_CPU=1` for a run that must not touch the GPU.
     pub(crate) fn on_cpu<R>(f: impl FnOnce() -> R) -> R {
         mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), f)
     }

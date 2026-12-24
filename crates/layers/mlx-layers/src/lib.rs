@@ -37,6 +37,8 @@ pub mod qkv;
 pub mod quant;
 pub mod rope;
 pub mod strict_training;
+#[cfg(test)]
+mod test_device;
 pub mod timestep;
 pub mod w4a8_int8;
 pub mod weight_plan;

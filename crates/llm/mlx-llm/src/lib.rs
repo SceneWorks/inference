@@ -261,6 +261,9 @@ mod explicit_registry_tests {
 
 #[cfg(test)]
 pub(crate) mod model_inference_device;
+#[cfg(test)]
+#[path = "../../../layers/mlx-layers/src/test_device.rs"]
+mod test_device;
 
 mod ios_build_identity;
 #[doc(hidden)]
