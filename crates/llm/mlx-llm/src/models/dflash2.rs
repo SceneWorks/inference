@@ -38,12 +38,12 @@ use core_llm::{BlockDraftConfig, BlockDraftHead, BlockDraftPrecision, BlockDraft
 
 use crate::error::{Error, Result};
 use crate::models::block_draft::{
-    bf16, compute_block_draft_identity, draft_rope_dtype, f32, identity_from_config, rows_from,
-    uses_glimmer_rope, BlockDraftContext, BlockDraftIdentity, ContextWriter, DraftLayer,
-    GroupReader,
+    bf16, compute_block_draft_identity, draft_norm, draft_rope_dtype, f32, glimmer_arithmetic,
+    identity_from_config, rows_from, BlockDraftContext, BlockDraftIdentity, ContextWriter,
+    DraftLayer, GroupReader,
 };
 use crate::primitives::attention::AttnMask;
-use crate::primitives::nn::rms_norm;
+use crate::primitives::decode_kernels;
 use crate::primitives::projection::{Projection, QuantGrid, QuantSpec};
 use crate::primitives::rope::Rope;
 use crate::primitives::{contiguous, stream_is_gpu, Weights};
@@ -61,6 +61,8 @@ const ATTN_DTYPE: Dtype = Dtype::Bfloat16;
 struct DynamicConv {
     base_kernel: Array,
     kernel_projection: Projection,
+    /// Accumulate `kernel_projection` in FP32 and round once ([`glimmer_arithmetic`]).
+    fp32: bool,
 }
 
 /// One DFlash2 layer: the Qwen3 body and its two convolutions.
@@ -280,8 +282,14 @@ fn convolve_reference(
 }
 
 impl DynamicConv {
-    fn load(r: &GroupReader<'_>, prefix: &str, quant: Option<QuantSpec>) -> Result<Self> {
+    fn load(
+        r: &GroupReader<'_>,
+        prefix: &str,
+        quant: Option<QuantSpec>,
+        fp32: bool,
+    ) -> Result<Self> {
         Ok(Self {
+            fp32,
             base_kernel: bf16(r.require(&format!("{prefix}.base_kernel"))?)?,
             kernel_projection: Projection::load(
                 bf16(r.require(&format!("{prefix}.kernel_projection.weight"))?)?,
@@ -290,15 +298,27 @@ impl DynamicConv {
         })
     }
 
+    fn project(&self, hidden: &Array) -> Result<Array> {
+        if !self.fp32 {
+            return self.kernel_projection.forward(hidden);
+        }
+        if let Projection::Dense { weight, bias: None } = &self.kernel_projection {
+            if let Some(out) = decode_kernels::block_rows(hidden, weight)? {
+                return Ok(out);
+            }
+        }
+        let wide = self.kernel_projection.forward_upcast(&f32(hidden)?)?;
+        Ok(wide.as_dtype(hidden.dtype())?)
+    }
+
     /// `prepare`: the first-stage convolution of `hidden`, and both stages' taps
     /// `[1, T, 2, taps, G]` for [`Self::finish`].
     fn prepare(&self, hidden: &Array, taps: usize, group_size: usize) -> Result<(Array, Array)> {
         let s = hidden.shape();
         let groups = s[2] / group_size as i32;
-        let dynamic =
-            self.kernel_projection
-                .forward(hidden)?
-                .reshape(&[1, s[1], 2, taps as i32, groups])?;
+        let dynamic = self
+            .project(hidden)?
+            .reshape(&[1, s[1], 2, taps as i32, groups])?;
         if taps == 2 {
             if let Some(prepared) =
                 convolve_metal(hidden, &dynamic, &self.base_kernel, group_size, 2, 0)?
@@ -482,6 +502,7 @@ impl DFlash2Draft {
             bits: p.bits() as i32,
             grid: QuantGrid::Computed,
         });
+        let fp32 = glimmer_arithmetic(&cfg);
         let layers = groups[..layer_count]
             .iter()
             .enumerate()
@@ -496,8 +517,9 @@ impl DFlash2Draft {
                         &r,
                         &format!("layers.{i}.attention_conv"),
                         quant,
+                        fp32,
                     )?,
-                    mlp_conv: DynamicConv::load(&r, &format!("layers.{i}.mlp_conv"), quant)?,
+                    mlp_conv: DynamicConv::load(&r, &format!("layers.{i}.mlp_conv"), quant, fp32)?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -513,7 +535,7 @@ impl DFlash2Draft {
             selector: Projection::load(vec("candidate_selector.hidden_projection.weight")?, quant)?,
             predecessor: vec("candidate_selector.predecessor_codebook")?,
             successor: vec("candidate_selector.successor_codebook")?,
-            rope: if uses_glimmer_rope(&cfg) {
+            rope: if glimmer_arithmetic(&cfg) {
                 Rope::glimmer(cfg.head_dim as i32, cfg.rope_theta)?
             } else {
                 Rope::standard(cfg.head_dim as i32, cfg.rope_theta)
@@ -651,7 +673,6 @@ impl DFlash2Draft {
                 .map_err(|err| Error::Msg(err.to_string()))?;
         }
         let t = embeds.shape()[1];
-        let eps = self.cfg.rms_norm_eps;
         let (cos, sin) = self
             .rope
             .cos_sin(t, ctx.next, draft_rope_dtype(&self.cfg))?;
@@ -666,7 +687,7 @@ impl DFlash2Draft {
             x = bf16(&multiply(&x, Array::from_f32(self.embedding_scale))?)?;
         }
         for (i, layer) in self.layers.iter().enumerate() {
-            let normed = rms_norm(&x, &layer.body.input_layernorm, eps)?;
+            let normed = draft_norm(&self.cfg, &x, &layer.body.input_layernorm)?;
             let (h, second) = layer.attention_conv.prepare(&normed, taps, groups)?;
             #[cfg(all(test, feature = "model-inference-proof"))]
             crate::provider::glimmer_draft_proof::attention(i, &h);
@@ -678,11 +699,11 @@ impl DFlash2Draft {
             #[cfg(all(test, feature = "model-inference-proof"))]
             crate::provider::glimmer_draft_proof::layer_row("attn_post", &attn);
 
-            let normed = rms_norm(&x, &layer.body.post_attention_layernorm, eps)?;
+            let normed = draft_norm(&self.cfg, &x, &layer.body.post_attention_layernorm)?;
             let (h, second) = layer.mlp_conv.prepare(&normed, taps, groups)?;
             #[cfg(all(test, feature = "model-inference-proof"))]
             crate::provider::glimmer_draft_proof::layer_row("mlp_pre", &h);
-            let mlp = layer.body.mlp(&h)?;
+            let mlp = layer.body.mlp(&self.cfg, &h)?;
             let mlp = layer.mlp_conv.finish(&mlp, &second, groups)?;
             x = add(&x, &mlp)?;
             #[cfg(all(test, feature = "model-inference-proof"))]
@@ -691,7 +712,7 @@ impl DFlash2Draft {
             crate::provider::glimmer_draft_proof::layer_row("residual", &x);
         }
         let rows = rows_from(&x, 1, 1)?;
-        Ok(rms_norm(&rows, &self.norm, eps)?.reshape(&[t - 1, -1])?)
+        Ok(draft_norm(&self.cfg, &rows, &self.norm)?.reshape(&[t - 1, -1])?)
     }
 
     /// The candidate-path selector's table for the draft `rows` `[n, hidden]`: each row's top-`K`

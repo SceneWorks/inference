@@ -35,7 +35,8 @@ fn assistant(variant: Variant) -> (DraftPlan, u64, u64) {
     let raw_head = cfg.block_size * g::VOCAB_SIZE * 16;
     let taps = g::SLIDING_WINDOW * cfg.tap_width() * 2 * 2;
     let load = BlockDraft::glimmer_load_bytes(&plan).unwrap();
-    let request = plan.request_bytes(GENERATION).unwrap() + (raw_head + taps) as u64;
+    let request =
+        BlockDraft::glimmer_request_bytes(&plan, GENERATION).unwrap() + (raw_head + taps) as u64;
     (plan, load, request)
 }
 
@@ -81,10 +82,10 @@ pub(super) fn check_profiles(
             "mlx_q8",
             Variant::MlxQ8,
             dense.len() + affine,
-            70_847_131_512,
+            70_850_326_392,
             66,
         ),
-        ("int4", Variant::Int4, int4.len(), 45_778_080_840, 56),
+        ("int4", Variant::Int4, int4.len(), 45_781_275_720, 56),
     ] {
         let files = manifest["builds"]
             .as_array()
@@ -142,9 +143,9 @@ pub(super) fn check_profiles(
             let retained =
                 plan.payload_bytes() + crate::primitives::weights::MATERIALIZE_PACE_SLACK_BYTES;
             let serving = load + retained + views + workspace + capture + draft_request;
-            assert_eq!(draft_request, 758_374_144);
-            assert_eq!(serving, 88_883_122_120);
-            assert_eq!(serving + factors, 90_560_405_448);
+            assert_eq!(draft_request, 761_569_024);
+            assert_eq!(serving, 88_886_317_000);
+            assert_eq!(serving + factors, 90_563_600_328);
             let after_load = tower + views + workspace + capture + draft_request + factors;
             assert_eq!((85_u64 << 30) - after_load, BF16_DRAFT_SETTLED_MAX);
             assert!(loading.max(serving + factors) <= 85 << 30);
@@ -222,7 +223,7 @@ pub(super) fn check_profiles(
             )
             .unwrap();
             let staged_peak = peak - load + staged_load;
-            assert_eq!(staged_peak, 35_914_497_912);
+            assert_eq!(staged_peak, 35_917_692_792);
             assert!(staged_peak <= 34 << 30);
         }
     }

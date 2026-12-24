@@ -11044,7 +11044,7 @@ impl LlamaProvider {
                     ])?;
                     return checked_sum([
                         target,
-                        draft.request_bytes(max_new_tokens)?,
+                        crate::models::BlockDraft::glimmer_request_bytes(draft, max_new_tokens)?,
                         raw_head,
                         taps,
                     ]);

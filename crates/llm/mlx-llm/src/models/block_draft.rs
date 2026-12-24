@@ -27,7 +27,7 @@ use core_llm::{
 use crate::error::{Error, Result};
 use crate::models::{DFlash2Draft, DSpineDraft};
 use crate::primitives::attention::{sdpa, AttnMask};
-use crate::primitives::nn::{rms_norm, silu};
+use crate::primitives::nn::{rms_norm, rms_norm_vector, silu, silu_times_fp32};
 use crate::primitives::projection::{Projection, QuantSpec};
 use crate::primitives::rope::{apply_glimmer_rope, apply_rope, Rope};
 use crate::primitives::Weights;
@@ -47,24 +47,34 @@ pub(crate) fn rows_from(a: &Array, start: i32, axis: i32) -> Result<Array> {
     Ok(a.take_axis(&idx, axis)?)
 }
 
-pub(crate) fn uses_glimmer_rope(cfg: &BlockDraftConfig) -> bool {
+/// Whether `cfg` is the official Glimmer draft's. Only that draft rotates in FP32 and rounds each
+/// norm, SiLU and kernel projection once, as its reference does (SW-7690).
+pub(crate) fn glimmer_arithmetic(cfg: &BlockDraftConfig) -> bool {
     cfg.verifier_family == Some(core_llm::BlockDraftFamily::Glimmer)
         && cfg.head_dim == core_llm::glimmer::HEAD_DIM
         && cfg.rope_theta == core_llm::glimmer::ROPE_THETA as f32
 }
 
+/// A draft's RMS norm. MLX's BF16 kernel rounds twice, before and after the learned scale.
+pub(crate) fn draft_norm(cfg: &BlockDraftConfig, x: &Array, weight: &Array) -> Result<Array> {
+    if glimmer_arithmetic(cfg) {
+        return rms_norm_vector(x, Some(&f32(weight)?), cfg.rms_norm_eps);
+    }
+    rms_norm(x, weight, cfg.rms_norm_eps)
+}
+
 /// The pinned Glimmer draft reference rotates Q/K in FP32 before narrowing.
 /// Generic draft formats retain their existing BF16 tables and rotation.
 pub(crate) fn draft_rope_dtype(cfg: &BlockDraftConfig) -> Dtype {
-    if uses_glimmer_rope(cfg) {
+    if glimmer_arithmetic(cfg) {
         Dtype::Float32
     } else {
         Dtype::Bfloat16
     }
 }
 
-fn rotate(cfg: &BlockDraftConfig, x: &Array, cos: &Array, sin: &Array) -> Result<Array> {
-    if uses_glimmer_rope(cfg) {
+pub(crate) fn rotate(cfg: &BlockDraftConfig, x: &Array, cos: &Array, sin: &Array) -> Result<Array> {
+    if glimmer_arithmetic(cfg) {
         apply_glimmer_rope(x, cos, sin)
     } else {
         apply_rope(x, cos, sin, false)
@@ -191,16 +201,15 @@ impl DraftLayer {
         mask: AttnMask<'_>,
     ) -> Result<Array> {
         let t = x.shape()[1];
-        let eps = cfg.rms_norm_eps;
-        let q = rms_norm(
+        let q = draft_norm(
+            cfg,
             &heads(cfg, &self.q_proj.forward(x)?, cfg.num_attention_heads)?,
             &self.q_norm,
-            eps,
         )?;
-        let k = rms_norm(
+        let k = draft_norm(
+            cfg,
             &heads(cfg, &self.k_proj.forward(x)?, cfg.num_key_value_heads)?,
             &self.k_norm,
-            eps,
         )?;
         let v = heads(cfg, &self.v_proj.forward(x)?, cfg.num_key_value_heads)?;
         #[cfg(all(test, feature = "model-inference-proof"))]
@@ -227,11 +236,14 @@ impl DraftLayer {
     }
 
     /// The SwiGLU MLP over already-normalized rows.
-    pub(crate) fn mlp(&self, normed: &Array) -> Result<Array> {
-        self.down_proj.forward(&multiply(
-            &silu(&self.gate_proj.forward(normed)?)?,
-            &self.up_proj.forward(normed)?,
-        )?)
+    pub(crate) fn mlp(&self, cfg: &BlockDraftConfig, normed: &Array) -> Result<Array> {
+        let gate = self.gate_proj.forward(normed)?;
+        let up = self.up_proj.forward(normed)?;
+        self.down_proj.forward(&if glimmer_arithmetic(cfg) {
+            silu_times_fp32(&gate, &up)?
+        } else {
+            multiply(&silu(&gate)?, &up)?
+        })
     }
 }
 
@@ -658,7 +670,7 @@ impl ContextWriter<'_> {
         let fed = taps.shape()[1];
         let skipped = n - fed;
         let fc = self.fc.forward(&bf16(&taps)?)?;
-        let x = rms_norm(&fc, self.hidden_norm, cfg.rms_norm_eps)?;
+        let x = draft_norm(cfg, &fc, self.hidden_norm)?;
         #[cfg(all(test, feature = "model-inference-proof"))]
         crate::provider::glimmer_draft_proof::context(&fc, &x);
 
@@ -669,10 +681,10 @@ impl ContextWriter<'_> {
         let mut keys = Vec::with_capacity(self.layers.len());
         let mut values = Vec::with_capacity(self.layers.len());
         for (i, layer) in self.layers.iter().enumerate() {
-            let k = rms_norm(
+            let k = draft_norm(
+                cfg,
                 &heads(cfg, &layer.k_proj.forward(&x)?, kv)?,
                 &layer.k_norm,
-                cfg.rms_norm_eps,
             )?;
             let rotated = rotate(cfg, &k, &cos, &sin)?;
             let v = heads(cfg, &layer.v_proj.forward(&x)?, kv)?;
@@ -760,6 +772,31 @@ impl BlockDraft {
         }
         plan.load_bytes()
             .checked_add(crate::primitives::weights::MATERIALIZE_PACE_SLACK_BYTES)
+    }
+
+    /// The draft's own request plus its FP32 kernel projections. The kernels read the BF16 weight
+    /// and hold only the copies of split rows. With them switched off, MLX widens every weight of
+    /// the lazily built block at once.
+    pub fn glimmer_request_bytes(
+        plan: &core_llm::glimmer::draft::DraftPlan,
+        max_new_tokens: u32,
+    ) -> Option<u64> {
+        let rows = u64::from(max_new_tokens.min(plan.config().max_depth())) + 1;
+        let fused = crate::switches::GDN_KERNEL.enabled();
+        plan.tensors()
+            .iter()
+            .filter(|(name, _)| name.ends_with(".kernel_projection.weight"))
+            .try_fold(
+                plan.request_bytes(max_new_tokens)?,
+                |sum, (_, (_, shape))| {
+                    let (out, input) = (shape[0] as u64, shape[1] as u64);
+                    sum.checked_add(if fused {
+                        rows * (2 * input + 4 * out)
+                    } else {
+                        4 * (out * input + rows * (input + out))
+                    })
+                },
+            )
     }
 
     /// The parsed config.

@@ -158,7 +158,7 @@ class NativeGlimmerMetadata(unittest.TestCase):
             for observed in (None,False,0,-1,63_255_717_057):
                 with self.assertRaisesRegex(ValueError,'verified room'):
                     controller.verify_runtime(doc,dict(runtime,settled_load_footprint_bytes=observed),runs)
-            controller.verify_runtime(doc,dict(runtime,settled_load_footprint_bytes=63_255_717_056),runs)
+            controller.verify_runtime(doc,dict(runtime,settled_load_footprint_bytes=63_252_522_176),runs)
 
     def test_exact_compositions_all_backend_tiers_modes_and_policies(self):
         total=0
