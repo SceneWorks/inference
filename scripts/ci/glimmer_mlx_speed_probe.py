@@ -13,13 +13,14 @@ SAMPLES, STEPS = 15, 12
 ROWS = (1, 2, 3, 4, 5, 7, 9, 13)
 PROPOSALS = (1, 2, 3, 4, 6, 8, 12)
 CASES = ('image', 'long')
+HELD, HELD_TOKENS = ('plain', 'changing', 'changing_unchecked'), 256
 DEPTHS = (0, 1, 2, 3, 4, 6, 8, 12)
 # Plain decoding and the draft each fill their own stored prefix once.
 REQUESTS = tuple((case, kind, depth) for case in CASES for depth in DEPTHS
                  for kind in (('fill', 'first', 'whole') if depth <= 1 else ('first', 'whole')))
 SOURCES = ('scripts/ci/glimmer_kernel_probe.py', 'scripts/ci/glimmer_mlx_speed_probe.py',
            'crates/layers/mlx-layers/src/block_gemv.rs', 'crates/layers/mlx-layers/src/glimmer_q8.rs',
-           'crates/layers/mlx-layers/src/attention.rs',
+           'crates/layers/mlx-layers/src/attention.rs', 'crates/llm/mlx-llm/src/decode/step_memory.rs',
            'crates/llm/mlx-llm/src/provider/glimmer_proof/record.rs',
            'crates/llm/mlx-llm/src/provider/glimmer_draft_proof/serving.rs',
            'crates/llm/mlx-llm/src/provider/glimmer_draft_proof/serving/speed.rs')
@@ -31,6 +32,8 @@ INTEGERS = {'load_required_bytes', 'working_room_bytes', 'peak_allocated_bytes'}
 NULLS = {'settled_load_footprint_bytes', 'bf16_transfer', 'adapter_transfer_refusal', 'adapter_digest', 'adapter_origin',
          'adapter_base_revision'}
 NOTES = ('Decoding time is the whole request less the one that stops after its first token, with the same stored prefix.',
+         'held.grown_mb is the most that MLX held before a step beyond the start of the run; limit_mb is what the check allows.',
+         'held compares changing row counts with and without the check: the time between them is the whole cost of the releases.',
          'rows_equal compares each row of a block with the lone step at the same position.')
 
 
@@ -73,16 +76,37 @@ def read_steps(steps):
     return result
 
 
+def read_held(held):
+    """What stayed in MLX's cache between steps after the long prompt."""
+    from scripts.ci.glimmer_kernel_probe import count, exact
+    if [h.get('name') for h in held] != list(HELD):
+        raise ValueError('wrong speed probe memory runs')
+    result = []
+    for part in held:
+        exact(part, ('name', 'keys', 'steps', 'elapsed_ns', 'start_bytes', 'most_bytes', 'limit_bytes', 'releases', 'release_ns'), 'memory run')
+        for key in ('keys', 'steps', 'elapsed_ns', 'start_bytes'):
+            count(part[key], 1)
+        count(part['most_bytes'], part['start_bytes'])
+        for key in ('limit_bytes', 'releases', 'release_ns'):
+            count(part[key])
+        if (part['limit_bytes'] == 0) != (part['name'] == HELD[-1]):
+            raise ValueError('wrong speed probe memory check')
+        result.append(dict(name=part['name'], keys=part['keys'], steps=part['steps'], ms_per_token=round(part['elapsed_ns']/1e6/HELD_TOKENS, 3),
+                           grown_mb=round((part['most_bytes']-part['start_bytes'])/1e6), limit_mb=round(part['limit_bytes']/1e6),
+                           releases=part['releases'], release_ms=round(part['release_ns']/1e6, 3)))
+    return result
+
+
 def read_served(served):
     """Each case and depth with its decoding time and its speed against plain decoding."""
     from scripts.ci.glimmer_kernel_probe import count, exact
     fields = ('case', 'kind', 'requested_depth', 'effective_depth', 'prompt_tokens', 'prefix_hit_tokens', 'generated_tokens',
-              'elapsed_ns', 'target_forwards', 'verify_steps', 'proposed_tokens', 'accepted_tokens', 'same_tokens')
+              'elapsed_ns', 'target_forwards', 'verify_steps', 'proposed_tokens', 'accepted_tokens', 'same_tokens', 'releases')
     for part in served:
         exact(part, fields, 'request')
         if type(part['same_tokens']) is not bool or part['effective_depth'] is not None and type(part['effective_depth']) is not int:
             raise ValueError('wrong speed probe request')
-        for key in fields[4:-1]:
+        for key in (*fields[4:-2], 'releases'):
             count(part[key])
         if part['generated_tokens'] < 1 or part['kind'] != 'whole' and part['generated_tokens'] != 1:
             raise ValueError('wrong speed probe request')
@@ -104,7 +128,7 @@ def read_served(served):
                                speed_against_plain=round(plain/ms, 3) if ms and plain and ms > 0 else None,
                                verify_steps=whole['verify_steps'], proposed=whole['proposed_tokens'], accepted=whole['accepted_tokens'],
                                first_token_ms=round(first['elapsed_ns']/1e6, 1), prefix_hit_tokens=whole['prefix_hit_tokens'],
-                               same_tokens=whole['same_tokens']))
+                               same_tokens=whole['same_tokens'], releases=whole['releases']))
     return result
 
 
@@ -112,7 +136,7 @@ def summarize(request, generation):
     """Check every measured value and reduce it. This never decides anything."""
     from scripts.ci.glimmer_kernel_probe import count, exact
     route('draft', request)
-    exact(generation, ('accepted', 'steps', 'draft', 'served'), 'generation')
+    exact(generation, ('accepted', 'steps', 'draft', 'held', 'served'), 'generation')
     if generation['accepted'] is not False:
         raise ValueError('wrong speed probe result')
     drafted = [*(('committed_context', n) for n in ROWS), *(('proposal', n) for n in PROPOSALS)]
@@ -123,4 +147,4 @@ def summarize(request, generation):
         raise ValueError('wrong speed probe measurements')
     draft = [dict(name=first['name'], rows=count(first['rows'], 1), ms=round(times(first['ns'], 1), 3)),
              *(dict(name=d['name'], rows=d['rows'], ms=round(times(d['ns'], SAMPLES), 3)) for d in rest)]
-    return dict(accepted=False, steps=read_steps(generation['steps']), draft=draft, served=read_served(generation['served']), notes=NOTES)
+    return dict(accepted=False, steps=read_steps(generation['steps']), draft=draft, held=read_held(generation['held']), served=read_served(generation['served']), notes=NOTES)

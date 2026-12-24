@@ -184,6 +184,61 @@ fn draft_times(
     out
 }
 
+/// How much MLX holds between the steps after the long prompt, and what the releases cost.
+fn held(provider: &LlamaProvider, target: &TappedCausalLm<'_>, ids: &[i32]) -> Vec<Value> {
+    use crate::decode::step_memory::{released, StepMemory};
+    let (seed, hidden, _) = prefill(target, ids);
+    drop(hidden);
+    let total = (ids.len(), 2048);
+    record::HELD
+        .iter()
+        .map(|&(name, rows, checked)| {
+            let width = *rows.iter().max().unwrap() as usize - 1;
+            let route = match width {
+                0 => SpeculativeRoute::Plain,
+                width => SpeculativeRoute::BlockDraft { width },
+            };
+            let guard = checked.then(|| provider.step_memory([total], route).unwrap().unwrap());
+            let mut cache = seed.clone();
+            mlx_rs::memory::clear_cache();
+            let bytes = || mlx_rs::memory::get_active_memory() + mlx_rs::memory::get_cache_memory();
+            let (start_bytes, before) = (bytes(), released());
+            let mut run = record::Held {
+                keys: cache.offset(),
+                steps: 0,
+                elapsed_ns: 0,
+                start_bytes,
+                most_bytes: start_bytes,
+                limit_bytes: StepMemory::limit(),
+                released: (0, 0),
+            };
+            let (end, start) = (cache.offset() + record::HELD_TOKENS, Instant::now());
+            for &rows in rows.iter().cycle() {
+                let position = cache.offset();
+                if position + rows > end {
+                    break;
+                }
+                run.most_bytes = run.most_bytes.max(bytes());
+                let x = input_ids(&ids[..rows as usize]);
+                let y = target
+                    .forward(&mut cache, &x, position, LogitsScope::All, true)
+                    .unwrap();
+                materialize_all([&y.logits, y.hidden.as_ref().unwrap()]).unwrap();
+                run.steps += 1;
+            }
+            run.elapsed_ns = ns(start);
+            run.most_bytes = run.most_bytes.max(bytes());
+            let after = released();
+            run.released = (after.0 - before.0, after.1 - before.1);
+            drop((guard, cache));
+            mlx_rs::memory::clear_cache();
+            let row = record::held(name, &run);
+            record::publish("held", &row);
+            row
+        })
+        .collect()
+}
+
 /// Every depth on each case. A request limited to one token runs before the whole one, with the
 /// same stored prefix, so that their difference is the time of the later tokens.
 fn served(provider: &LlamaProvider, proof: &NativeProof) -> Vec<Value> {
@@ -208,13 +263,22 @@ fn served(provider: &LlamaProvider, proof: &NativeProof) -> Vec<Value> {
                     continue;
                 }
                 req.max_new_tokens = limit;
+                let before = crate::decode::step_memory::released().0;
                 let (text, events, _, elapsed) = observe(provider, &req, false);
+                let releases = crate::decode::step_memory::released().0 - before;
                 if limit == whole && plain.is_none() {
                     plain = Some(events.tokens.clone());
                 }
                 let same = limit != whole || plain.as_ref() == Some(&events.tokens);
                 let decode = text.decode.as_ref().unwrap();
-                let row = record::served((case, kind, depth), &text.usage, decode, elapsed, same);
+                let row = record::served(
+                    (case, kind, depth),
+                    &text.usage,
+                    decode,
+                    elapsed,
+                    same,
+                    releases,
+                );
                 // The long case takes minutes. A stopped run keeps what it has.
                 record::publish("request", &row);
                 out.push(row);
@@ -240,5 +304,8 @@ pub(in super::super) fn diagnostic(provider: &LlamaProvider, proof: &NativeProof
     record::publish("draft", &json!(drafted));
     drop((cache, hidden));
     mlx_rs::memory::clear_cache();
-    record::generation(steps, drafted, served(provider, proof))
+    let long = proof.reference.case("long").unwrap();
+    let ids: Vec<i32> = long.input_ids.iter().map(|&id| id as i32).collect();
+    let kept = held(provider, &target, &ids);
+    record::generation(steps, drafted, kept, served(provider, proof))
 }

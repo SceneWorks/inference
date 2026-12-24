@@ -61,6 +61,33 @@ pub(in crate::provider) mod speed {
     pub const CASES: [&str; 2] = ["image", "long"];
     pub const DEPTHS: [u32; 8] = [0, 1, 2, 3, 4, 6, 8, 12];
 
+    /// Decode steps after the long prompt: their name, their row counts in turn, and whether the
+    /// request's memory check runs.
+    pub const HELD: [(&str, &[i32], bool); 3] = [
+        ("plain", &[1], true),
+        ("changing", &ROWS, true),
+        ("changing_unchecked", &ROWS, false),
+    ];
+    /// The tokens of one such run: as many as pass between two periodic releases.
+    pub const HELD_TOKENS: i32 = 256;
+
+    /// What MLX held beside the start of the run (`start_bytes`), at most, before any step.
+    pub struct Held {
+        pub keys: i32,
+        pub steps: usize,
+        pub elapsed_ns: u64,
+        pub start_bytes: usize,
+        pub most_bytes: usize,
+        pub limit_bytes: u64,
+        pub released: (usize, u64),
+    }
+
+    pub fn held(name: &str, held: &Held) -> Value {
+        json!({"name":name,"keys":held.keys,"steps":held.steps,"elapsed_ns":held.elapsed_ns,
+            "start_bytes":held.start_bytes,"most_bytes":held.most_bytes,"limit_bytes":held.limit_bytes,
+            "releases":held.released.0,"release_ns":held.released.1})
+    }
+
     pub fn measurement(name: &str, rows: i32, ns: &[u64]) -> Value {
         json!({"name":name,"rows":rows,"ns":ns})
     }
@@ -75,6 +102,7 @@ pub(in crate::provider) mod speed {
         decode: &DecodeReport,
         elapsed_ns: u64,
         same_tokens: bool,
+        releases: usize,
     ) -> Value {
         json!({"case":case,"kind":kind,"requested_depth":depth,
             "effective_depth":decode.draft_tokens,"prompt_tokens":usage.prompt_tokens,
@@ -82,11 +110,16 @@ pub(in crate::provider) mod speed {
             "generated_tokens":usage.generated_tokens,"elapsed_ns":elapsed_ns,
             "target_forwards":decode.target_forwards,"verify_steps":decode.verify_steps,
             "proposed_tokens":decode.proposed_tokens,"accepted_tokens":decode.accepted_tokens,
-            "same_tokens":same_tokens})
+            "same_tokens":same_tokens,"releases":releases})
     }
 
-    pub fn generation(steps: Vec<Value>, draft: Vec<Value>, served: Vec<Value>) -> Value {
-        json!({"accepted":false,"steps":steps,"draft":draft,"served":served})
+    pub fn generation(
+        steps: Vec<Value>,
+        draft: Vec<Value>,
+        kept: Vec<Value>,
+        served: Vec<Value>,
+    ) -> Value {
+        json!({"accepted":false,"steps":steps,"draft":draft,"held":kept,"served":served})
     }
 
     /// Print one finished part. The test's stdout is uploaded even when the run or its report
@@ -142,11 +175,32 @@ fn the_speed_probe_record_matches_the_controller_fixture() {
                 };
                 // A whole request takes 200 ms longer than the one limited to its first token.
                 let elapsed = next() + if kind == "whole" { 200_000_000 } else { 0 };
-                requests.push(served((case, kind, depth), &usage, &decode, elapsed, true));
+                requests.push(served(
+                    (case, kind, depth),
+                    &usage,
+                    &decode,
+                    elapsed,
+                    true,
+                    2,
+                ));
             }
         }
     }
-    let generation = generation(steps, draft, requests);
+    let kept = HELD
+        .map(|(name, _, checked)| {
+            let run = Held {
+                keys: 17_161,
+                steps: HELD_TOKENS as usize,
+                elapsed_ns: next(),
+                start_bytes: 50 << 30,
+                most_bytes: 51 << 30,
+                limit_bytes: if checked { 2 << 30 } else { 0 },
+                released: if checked { (3, next()) } else { (0, 0) },
+            };
+            held(name, &run)
+        })
+        .to_vec();
+    let generation = generation(steps, draft, kept, requests);
     let manifest: Value = serde_json::from_str(include_str!(
         "../../../../../../release/glimmer-official-manifest.json"
     ))
