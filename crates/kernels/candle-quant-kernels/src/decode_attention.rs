@@ -21,6 +21,10 @@
 //! are therefore bit-identical by construction — which is why the static-KV decode path uses this
 //! kernel whether or not a graph is captured.
 //!
+//! A query's result also does not depend on the other queries of the step, and
+//! [`decode_attention_from`] serves buffers whose first row is a later position (a local layer's
+//! retained window) with the same chunks, so with the same bits.
+//!
 //! **CPU reference.** [`decode_attention_reference`] is the same chunked arithmetic in f32 on the
 //! host (per-chunk max / exp / sum / value accumulation, then the ascending-chunk combine), so a
 //! CPU build exercises the algorithm and a GPU test compares the kernel against it. On a CPU
@@ -33,7 +37,7 @@ use crate::nvrtc::KernelSource;
 
 /// The decode-attention kernel source; compiled once per device on first use.
 pub const DECODE_ATTENTION_SRC: KernelSource = KernelSource {
-    name: "candle_quant_kernels_decode_attention_v2",
+    name: "candle_quant_kernels_decode_attention_v3",
     src: include_str!("decode_attention.cu"),
     // Builtins, warp shuffles and software bf16 conversions only.
     cc_floor: (7, 0),
@@ -126,7 +130,9 @@ pub struct DecodeAttnPlan {
     pub value_dim: usize,
     /// Operand dtype (`F32` or `BF16`).
     pub dtype: DType,
-    /// Chunks of [`DECODE_ATTN_CHUNK`] keys covering the capacity.
+    /// Position of the buffers' first row.
+    pub first: usize,
+    /// Chunks of [`DECODE_ATTN_CHUNK`] positions covering the buffers.
     pub chunks: usize,
 }
 
@@ -140,12 +146,14 @@ pub fn served_dtype(dtype: DType) -> bool {
 }
 
 /// Validate `q: [B, H, M, dk]`, `k: [B, Hkv, cap, dk]`, `v: [B, Hkv, cap, dv]` and the `u32`
-/// position tensor (its first element is the step start) for [`decode_attention`].
+/// position tensor (its first element is the step start) for [`decode_attention_from`], the
+/// buffers' first row holding position `first`.
 pub fn check_decode_attention(
     q: &Tensor,
     k: &Tensor,
     v: &Tensor,
     start: &Tensor,
+    first: usize,
 ) -> candle_core::Result<DecodeAttnPlan> {
     let (batch, heads, queries, key_dim) = q.dims4()?;
     let (kb, kv_heads, capacity, kd) = k.dims4()?;
@@ -191,9 +199,13 @@ pub fn check_decode_attention(
     if !(same(k) && same(v) && same(start)) {
         return Err(msg("decode_attention: operands on different devices".into()));
     }
-    let chunks = capacity.div_ceil(DECODE_ATTN_CHUNK);
+    let chunks = (first % DECODE_ATTN_CHUNK + capacity).div_ceil(DECODE_ATTN_CHUNK);
     let fits = |n: usize| i32::try_from(n).is_ok();
-    if !(fits(capacity) && fits(heads) && fits(batch * queries) && fits(chunks)) {
+    if !(fits(first.saturating_add(capacity))
+        && fits(heads)
+        && fits(batch * queries)
+        && fits(chunks))
+    {
         return Err(msg("decode_attention: geometry exceeds one launch".into()));
     }
     Ok(DecodeAttnPlan {
@@ -205,13 +217,15 @@ pub fn check_decode_attention(
         key_dim,
         value_dim,
         dtype,
+        first,
         chunks,
     })
 }
 
 /// Device bytes one [`decode_attention`] call holds for its partial-softmax workspace (freed when
 /// the call returns; a graph memory node inside a captured step): `(2 + value_dim)` f32 per
-/// (batch·query, head, chunk), the chunks covering `capacity`. Saturating.
+/// (batch·query, head, chunk), the chunks covering `capacity`. Saturating. Buffers that start
+/// inside a chunk ([`decode_attention_from`]) can touch one chunk more.
 pub fn decode_attention_workspace_bytes(
     batch: usize,
     heads: usize,
@@ -227,25 +241,32 @@ pub fn decode_attention_workspace_bytes(
         .saturating_mul(4)
 }
 
-/// The keys query `i` of a step starting at `start` sees: `[lo, hi)`.
-fn visible_range(start: usize, i: usize, capacity: usize, window: Option<usize>) -> (usize, usize) {
+/// The key positions query `i` of a step starting at `start` sees, of those `held`: `[lo, hi)`.
+fn visible_range(
+    start: usize,
+    i: usize,
+    held: std::ops::Range<usize>,
+    window: Option<usize>,
+) -> (usize, usize) {
     let pos = start + i;
-    let hi = (pos + 1).min(capacity);
+    let hi = (pos + 1).min(held.end);
     let lo = match window {
-        Some(w) if w > 0 => (pos + 1).saturating_sub(w),
-        _ => 0,
+        Some(w) if w > 0 => (pos + 1).saturating_sub(w).max(held.start),
+        _ => held.start,
     };
     (lo, hi)
 }
 
-/// The chunked arithmetic of [`decode_attention`] on the host, in f32 (see the module docs):
-/// `start` is the step start the device tensor would hold. Returns `[B, H, M, dv]` in `q`'s
+/// The chunked arithmetic of [`decode_attention_from`] on the host, in f32 (see the module docs):
+/// `start` is the step start the device tensor would hold, `first` the position of the buffers'
+/// first row. Returns `[B, H, M, dv]` in `q`'s
 /// dtype on `q`'s device. Used as the CPU path and as the GPU kernel's reference.
 pub fn decode_attention_reference(
     q: &Tensor,
     k: &Tensor,
     v: &Tensor,
     start: usize,
+    first: usize,
     spec: DecodeAttnSpec,
 ) -> candle_core::Result<Tensor> {
     let (batch, heads, queries, key_dim) = q.dims4()?;
@@ -254,10 +275,11 @@ pub fn decode_attention_reference(
     if kv_heads == 0 || heads % kv_heads != 0 {
         return Err(msg("decode_attention_reference: heads do not group".into()));
     }
-    if start + queries > capacity {
+    let held = first..first + capacity;
+    if start < first || start + queries > held.end {
         return Err(msg(format!(
-            "decode_attention_reference: a {queries}-query step at {start} ends past the \
-             capacity {capacity}"
+            "decode_attention_reference: a {queries}-query step at {start} is outside the \
+             positions {held:?}"
         )));
     }
     let host = |t: &Tensor| -> candle_core::Result<Vec<f32>> {
@@ -275,7 +297,7 @@ pub fn decode_attention_reference(
             let vbase = (b * kv_heads + kvh) * capacity * value_dim;
             for i in 0..queries {
                 let qrow = &qh[((b * heads + h) * queries + i) * key_dim..][..key_dim];
-                let (lo, hi) = visible_range(start, i, capacity, spec.window);
+                let (lo, hi) = visible_range(start, i, held.clone(), spec.window);
                 // Per-chunk partial state (max, sum, acc), visible chunks only, ascending.
                 let mut partials: Vec<(f32, f32, Vec<f32>)> = Vec::new();
                 let (c_lo, c_hi) = (lo / chunk, (hi - 1) / chunk);
@@ -284,7 +306,7 @@ pub fn decode_attention_reference(
                     let ks = k0.max(lo);
                     let k1 = (k0 + chunk).min(hi);
                     for j in ks..k1 {
-                        let krow = &kh[kbase + j * key_dim..][..key_dim];
+                        let krow = &kh[kbase + (j - first) * key_dim..][..key_dim];
                         let dot = qrow
                             .iter()
                             .zip(krow)
@@ -306,7 +328,7 @@ pub fn decode_attention_reference(
                     let mut acc = vec![0f32; value_dim];
                     for j in ks..k1 {
                         let p = scores[j - k0];
-                        let vrow = &vh[vbase + j * value_dim..][..value_dim];
+                        let vrow = &vh[vbase + (j - first) * value_dim..][..value_dim];
                         for (a, x) in acc.iter_mut().zip(vrow) {
                             *a = p.mul_add(*x, *a);
                         }
@@ -353,9 +375,23 @@ pub fn decode_attention(
     start: &Tensor,
     spec: DecodeAttnSpec,
 ) -> candle_core::Result<Tensor> {
-    let plan = check_decode_attention(q, k, v, start)?;
+    decode_attention_from(q, k, v, start, 0, spec)
+}
+
+/// [`decode_attention`] over buffers whose first row holds position `first` instead of 0. `start`
+/// stays an absolute position. Chunks align to absolute positions, so a query that sees the same
+/// keys gets the same bits whatever `first` is.
+pub fn decode_attention_from(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    start: &Tensor,
+    first: usize,
+    spec: DecodeAttnSpec,
+) -> candle_core::Result<Tensor> {
+    let plan = check_decode_attention(q, k, v, start, first)?;
     match q.device() {
-        Device::Cpu => decode_attention_reference(q, k, v, host_index(start)?, spec),
+        Device::Cpu => decode_attention_reference(q, k, v, host_index(start)?, first, spec),
         #[cfg(feature = "cuda")]
         Device::Cuda(_) => cuda_impl::decode_attention(q, k, v, start, spec, plan),
         other => {
@@ -512,6 +548,15 @@ pub fn available(device: &Device) -> Result<(), String> {
     }
 }
 
+/// Compile the kernels before a load starts.
+#[cfg(feature = "cuda")]
+pub fn require(dev: &candle_core::CudaDevice) -> candle_core::Result<()> {
+    DECODE_ATTENTION_SRC
+        .compiled(dev)
+        .map(|_| ())
+        .map_err(|e| msg(e.to_string()))
+}
+
 #[cfg(feature = "cuda")]
 mod cuda_impl {
     use super::*;
@@ -580,7 +625,8 @@ mod cuda_impl {
             plan.queries as i32,
             plan.capacity as i32,
         );
-        let (dk, dv, chunks) = (
+        let (first, dk, dv, chunks) = (
+            plan.first as i32,
             plan.key_dim as i32,
             plan.value_dim as i32,
             plan.chunks as i32,
@@ -617,6 +663,7 @@ mod cuda_impl {
             .arg(&heads)
             .arg(&kv_heads)
             .arg(&queries)
+            .arg(&first)
             .arg(&cap)
             .arg(&dk)
             .arg(&dv)
@@ -639,6 +686,7 @@ mod cuda_impl {
             .arg(&out)
             .arg(&heads)
             .arg(&queries)
+            .arg(&first)
             .arg(&cap)
             .arg(&dv)
             .arg(&window)
@@ -881,7 +929,7 @@ mod tests {
             for hi in 0..h {
                 let kvh = hi / groups;
                 for i in 0..m {
-                    let (lo, end) = visible_range(start, i, cap, spec.window);
+                    let (lo, end) = visible_range(start, i, 0..cap, spec.window);
                     let q0 = ((bi * h + hi) * m + i) * dk;
                     let scores: Vec<f64> = (lo..end)
                         .map(|j| {
@@ -1036,33 +1084,85 @@ mod tests {
         );
     }
 
+    /// A query's bits depend on its own visible keys only: not on the other queries of the step,
+    /// and not on where the buffers start.
+    #[test]
+    fn a_query_keeps_its_bits_in_a_block_and_over_retained_keys() {
+        let window = DECODE_ATTN_CHUNK + 30;
+        let positions = 3 * DECODE_ATTN_CHUNK + 5;
+        let k = ramp(&[1, 2, positions, 16], 5, 1.0);
+        let v = ramp(&[1, 2, positions, 8], 7, 1.0);
+        let q = ramp(&[1, 4, 4, 16], 3, 4.0);
+        let bits = |t: Tensor| -> Vec<u32> {
+            let values = t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            values.into_iter().map(f32::to_bits).collect()
+        };
+        let at = positions - 4;
+        for (window, firsts) in [
+            (None, &[0][..]),
+            (Some(window), &[0, 1, 64, at + 1 - window][..]),
+        ] {
+            let spec = DecodeAttnSpec {
+                scale: 0.7,
+                softcap: None,
+                window,
+            };
+            for &first in firsts {
+                let held = |t: &Tensor| t.narrow(2, first, positions - first).unwrap();
+                let (k_held, v_held) = (held(&k), held(&v));
+                let attend = |q: &Tensor, at: usize| {
+                    decode_attention_from(q, &k_held, &v_held, &start(at as u32), first, spec)
+                        .unwrap()
+                };
+                let block = attend(&q, at);
+                for i in 0..4 {
+                    // The ordinary one-query step, over a cache that holds no later key.
+                    let end = at + i + 1;
+                    let query = q.narrow(2, i, 1).unwrap();
+                    let (k, v) = (k.narrow(2, 0, end).unwrap(), v.narrow(2, 0, end).unwrap());
+                    let one = decode_attention(&query, &k, &v, &start((at + i) as u32), spec);
+                    assert_eq!(
+                        bits(block.narrow(2, i, 1).unwrap()),
+                        bits(one.unwrap()),
+                        "query {i}, window {window:?}, first {first}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn checks_refuse_malformed_operands() {
         let q = ramp(&[1, 4, 1, 8], 1, 1.0);
         let k = ramp(&[1, 3, 16, 8], 2, 1.0);
         assert!(
-            check_decode_attention(&q, &k, &k, &start(0)).is_err(),
+            check_decode_attention(&q, &k, &k, &start(0), 0).is_err(),
             "4 % 3"
         );
         let k = ramp(&[1, 2, 16, 8], 2, 1.0);
         let v = ramp(&[1, 2, 15, 8], 2, 1.0);
         assert!(
-            check_decode_attention(&q, &k, &v, &start(0)).is_err(),
+            check_decode_attention(&q, &k, &v, &start(0), 0).is_err(),
             "cap"
         );
         assert!(
-            check_decode_attention(&q, &k, &k, &q).is_err(),
+            check_decode_attention(&q, &k, &k, &q, 0).is_err(),
             "start dtype"
         );
-        let plan = check_decode_attention(&q, &k, &k, &start(0)).unwrap();
+        let plan = check_decode_attention(&q, &k, &k, &start(0), 0).unwrap();
         assert_eq!((plan.heads, plan.kv_heads, plan.chunks), (4, 2, 1));
+        // Sixteen positions from 60 on lie in two chunks.
+        let plan = check_decode_attention(&q, &k, &k, &start(60), 60).unwrap();
+        assert_eq!((plan.first, plan.chunks), (60, 2));
+        assert!(check_decode_attention(&q, &k, &k, &start(0), i32::MAX as usize).is_err());
         let f16 = q.to_dtype(DType::F16).unwrap();
-        assert!(check_decode_attention(&f16, &k, &k, &start(0)).is_err());
+        assert!(check_decode_attention(&f16, &k, &k, &start(0), 0).is_err());
         assert!(decode_attention_reference(
             &q,
             &k,
             &k,
             16,
+            0,
             DecodeAttnSpec {
                 scale: 1.0,
                 softcap: None,
@@ -1337,6 +1437,7 @@ mod cuda_tests {
                         &k.to_device(&Device::Cpu).unwrap(),
                         &v.to_device(&Device::Cpu).unwrap(),
                         at,
+                        0,
                         spec,
                     )
                     .unwrap();
@@ -1436,7 +1537,8 @@ mod cuda_tests {
                     let at = len - m;
                     let s = Tensor::new(&[at as u32], &dev).unwrap();
                     let got = host(&decode_attention(&q, &k, &v, &s, spec).unwrap());
-                    let want = host(&decode_attention_reference(&qc, &kc, &vc, at, spec).unwrap());
+                    let want =
+                        host(&decode_attention_reference(&qc, &kc, &vc, at, 0, spec).unwrap());
                     let tol = if dtype == DType::F32 { 1e-5 } else { 1e-2 };
                     for (i, (g, w)) in got.iter().zip(&want).enumerate() {
                         assert!(

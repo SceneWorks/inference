@@ -2232,6 +2232,11 @@ pub mod gqa_diagnostic {
         forward();
     }
 
+    /// Whether a probe expects the weights of every attention call.
+    pub fn active() -> bool {
+        PROBE.get().is_some()
+    }
+
     pub(super) fn observe(scores: &Tensor, probabilities: Tensor, composable: bool) -> Tensor {
         if let Some(probe) = PROBE.get() {
             assert!(!composable);
@@ -4040,6 +4045,21 @@ impl AttentionOp {
         spec: DecodeAttnSpec,
     ) -> candle_core::Result<Tensor> {
         candle_quant_kernels::decode_attention(q, k, v, start, spec)
+    }
+
+    /// [`Self::attend_decode_cuda`] over K/V whose first row holds position `first`, such as the
+    /// retained keys of a sliding-window cache. `start` stays the absolute position of the first
+    /// query. A query's bits depend only on its own visible keys, not on `first` or on the other
+    /// queries of the step.
+    pub fn attend_decode_from(
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        start: &Tensor,
+        first: usize,
+        spec: DecodeAttnSpec,
+    ) -> candle_core::Result<Tensor> {
+        candle_quant_kernels::decode_attention_from(q, k, v, start, first, spec)
     }
 }
 

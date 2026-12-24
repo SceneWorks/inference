@@ -121,13 +121,12 @@ impl LlamaProvider {
     }
 }
 
-/// Every resident v4 gate/up matrix owns its CUDA GGML padding, one
-/// device pointer and the decode indices. The streamed window is priced
-/// separately by wave_bytes at its larger dense BF16 bound.
+/// Every resident v4 gate/up matrix owns its CUDA GGML padding. The streamed
+/// window is priced separately by wave_bytes at its larger dense BF16 bound.
 fn w8a16_overhead(matrices: usize) -> u64 {
     let padding = ggml_device_bytes(0, candle_core::quantized::GgmlDType::Q8_0)
         .expect("fixed CUDA GGML row padding fits u64");
-    matrices as u64 * (padding + candle_layers::glimmer_q8::W8A16_AUX_BYTES)
+    matrices as u64 * padding
 }
 
 fn w8a16_resident_overhead(resident_matrices: usize) -> u64 {
@@ -370,6 +369,10 @@ pub(super) fn request_bytes(
 /// Only a wrapped local K/V view needs reassembly. Charge the residual and
 /// FP32 norm temporaries beside gate/up, attention, logits, and vision even
 /// though these operations execute serially.
+///
+/// BF16 and W8A16 continuations need less than this: their weight products use
+/// no scratch, a LoRA residual stays within the factors' own per-row workspace,
+/// and [`attention_bytes`] covers their attention.
 fn row_bytes(model: &CausalLm, route: DecodeRoute, prompt: usize, max_new: u32) -> Option<u64> {
     let step = route.drafts() as usize + 1;
     let total = prompt
@@ -381,15 +384,8 @@ fn row_bytes(model: &CausalLm, route: DecodeRoute, prompt: usize, max_new: u32) 
     } else {
         total
     };
-    let scores = (rows * g::NUM_HEADS)
-        .checked_mul(keys)?
-        .min((32 << 20).max(total.checked_mul(g::NUM_HEADS)?));
     let scratch = rows
         * (12 * g::HIDDEN_SIZE + 5 * g::INTERMEDIATE_SIZE + 6 * g::NUM_HEADS * g::HEAD_DIM)
-        // One layer's FP32 K and V, including a possible contiguous
-        // materialization of strided batched views.
-        + keys.checked_mul(4 * g::KV_HEADS * g::HEAD_DIM)?
-        + scores * 4
         + (step + 4) * g::VOCAB_SIZE;
     // The five post-layer rows coexist with their concatenation until the
     // current prefill tile is committed to the draft ring.
@@ -402,6 +398,7 @@ fn row_bytes(model: &CausalLm, route: DecodeRoute, prompt: usize, max_new: u32) 
     let bytes = model
         .static_kv_bytes(total)
         .checked_add(scratch.checked_mul(4)?)?
+        .checked_add(attention_bytes(rows, keys, total)?)?
         .checked_add(wrapped)?
         .checked_add(tapped)?;
     // Factors stay resident even as base layers stream. Only the largest
@@ -413,6 +410,18 @@ fn row_bytes(model: &CausalLm, route: DecodeRoute, prompt: usize, max_new: u32) 
                 .glimmer_lora_workspace_per_row
                 .checked_mul(rows as u64)?,
         )
+}
+
+/// One layer's attention over `keys` of `total` positions: FP32 K and V,
+/// including a possible contiguous materialization of strided batched views,
+/// and four score tiles.
+fn attention_bytes(rows: usize, keys: usize, total: usize) -> Option<usize> {
+    let scores = (rows * g::NUM_HEADS)
+        .checked_mul(keys)?
+        .min((32 << 20).max(total.checked_mul(g::NUM_HEADS)?));
+    keys.checked_mul(4 * g::KV_HEADS * g::HEAD_DIM)?
+        .checked_add(scores * 4)?
+        .checked_mul(4)
 }
 
 impl LlamaProvider {

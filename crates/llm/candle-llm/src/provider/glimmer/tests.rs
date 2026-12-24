@@ -1341,15 +1341,40 @@ fn glimmer_admission_binds_exact_mode_draft_and_adapter_before_weights() {
     }
 }
 
+/// The attention of BF16 and W8A16 continuations holds BF16 copies of K and V and
+/// the partial softmax of at most eight queries.
+#[test]
+fn glimmer_byte_plan_covers_the_fixed_order_attention() {
+    for keys in [1, 63, 2303, 17_161, 131_072, 1 << 20] {
+        for rows in [1, 2, 8, GLIMMER_BLOCK] {
+            let copies = 2 * keys * g::KV_HEADS * g::HEAD_DIM * 2;
+            // The first held position can lie anywhere in its chunk.
+            let chunk = candle_quant_kernels::decode_attention::DECODE_ATTN_CHUNK;
+            let partials = candle_quant_kernels::decode_attention_workspace_bytes(
+                1,
+                g::NUM_HEADS,
+                rows.min(candle_quant_kernels::block_gemv::MAX_ROWS),
+                keys + chunk - 1,
+                g::HEAD_DIM,
+            );
+            let layer = rows
+                * (12 * g::HIDDEN_SIZE + 5 * g::INTERMEDIATE_SIZE + 6 * g::NUM_HEADS * g::HEAD_DIM)
+                * 4;
+            let planned = attention_bytes(rows, keys, keys).unwrap() + layer;
+            assert!(copies + partials <= planned, "{rows} rows, {keys} keys");
+        }
+    }
+}
+
 #[test]
 fn glimmer_w8a16_prices_resident_blocks_and_bounds_one_staged_layer() {
     let projections = 2 * g::NUM_LAYERS;
     let values = g::HIDDEN_SIZE * g::INTERMEDIATE_SIZE;
     let packed = values / 32 * 34;
     assert_eq!(projections * packed, 14_686_224_384);
-    assert_eq!(w8a16_overhead(projections), 60_736);
+    assert_eq!(w8a16_overhead(projections), 56_576);
     assert_eq!(w8a16_resident_overhead(0), 33_554_432);
-    assert_eq!(w8a16_resident_overhead(projections), 33_615_168);
+    assert_eq!(w8a16_resident_overhead(projections), 33_611_008);
     for n in [0, projections] {
         let bound = |extra| {
             let working = LoadWorkingSet::resident_payload((1_u64 << 30) + extra, 0, 0, false);

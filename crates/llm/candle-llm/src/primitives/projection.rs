@@ -5,8 +5,8 @@
 
 pub use candle_layers::llm_projection::{
     ggml_bits, ggml_device_bytes, infer_mlx_affine_geometry, nvfp4_device_bytes, KvProjection,
-    Projection, ProjectionCensus, ProjectionFormat, ProjectionKind, ProjectionTally, QuantSpec,
-    QuantizedMode, WeightCensus,
+    Products, Projection, ProjectionCensus, ProjectionFormat, ProjectionKind, ProjectionTally,
+    QuantSpec, QuantizedMode, WeightCensus,
 };
 
 #[cfg(test)]

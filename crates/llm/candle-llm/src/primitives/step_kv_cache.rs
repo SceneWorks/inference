@@ -22,7 +22,7 @@
 //! [`CausalLm`]: crate::models::CausalLm
 
 mod glimmer_packed;
-#[cfg(all(test, feature = "model-inference-proof"))]
+#[cfg(test)]
 pub(crate) use glimmer_packed::tests::fixture as glimmer_int4_fixture;
 pub use glimmer_packed::GlimmerPackedKv;
 

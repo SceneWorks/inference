@@ -43,13 +43,20 @@ impl Layer {
     }
 
     #[inline]
-    pub(super) fn add(&self, projection: Target, x: &Tensor, base: Tensor) -> Result<Tensor> {
+    pub(super) fn add(
+        &self,
+        projection: Target,
+        x: &Tensor,
+        base: Tensor,
+        products: Products,
+    ) -> Result<Tensor> {
         match &self.0 {
             None => Ok(base),
             Some(slots) => slots.add_peft(
                 projection as usize,
                 x,
                 base,
+                products,
                 #[cfg(test)]
                 (self.1, projection),
             ),
@@ -333,6 +340,50 @@ mod tests {
                 assert_eq!((a.dtype, b.dtype), (p.dtype, p.dtype));
             }
         }
+    }
+
+    /// A continuation adds its residual through the fixed-order kernel, so a block's
+    /// rows keep the bits of one-token steps.
+    #[test]
+    fn fixed_order_products_add_the_residual_row_by_row() -> Result<()> {
+        let ramp = |rows: usize, width: usize, seed: usize| -> Result<Tensor> {
+            let values = (0..rows * width).map(|i| ((i * seed) % 1013) as f32 / 506.5 - 1.);
+            Ok(Tensor::from_iter(values, &Device::Cpu)?.reshape((rows, width))?)
+        };
+        let (a, b, scale) = (ramp(3, 600, 211)?, ramp(40, 3, 401)?, 0.3);
+        let factors = std::iter::once((Target::MlpUpProj, &a, &b, scale));
+        let layer = Layer::for_replay(factors, false)?;
+        let x = ramp(11, 600, 607)?.reshape((1, 11, 600))?;
+        let base = ramp(11, 40, 307)?.reshape((1, 11, 40))?;
+        let add = |target, x: &Tensor, base: &Tensor| -> Result<Vec<u32>> {
+            let y = layer.add(target, x, base.clone(), Products::FixedOrder)?;
+            let values = y.flatten_all()?.to_vec1::<f32>()?;
+            Ok(values.into_iter().map(f32::to_bits).collect())
+        };
+        let block = add(Target::MlpUpProj, &x, &base)?;
+        let (kernel, _) = candle_quant_kernels::block_gemv::peft_lora(
+            &x,
+            &base,
+            &a.t()?.contiguous()?,
+            &b.t()?.contiguous()?,
+            scale as f32,
+        )?;
+        let bits = |v: &f32| v.to_bits();
+        let kernel = kernel.flatten_all()?.to_vec1::<f32>()?;
+        assert_eq!(block, kernel.iter().map(bits).collect::<Vec<_>>());
+        for row in 0..11 {
+            let one = add(
+                Target::MlpUpProj,
+                &x.narrow(1, row, 1)?,
+                &base.narrow(1, row, 1)?,
+            )?;
+            assert_eq!(block[row * 40..][..40], one, "row {row}");
+        }
+        // A projection without factors keeps its base.
+        let same = add(Target::MlpGateProj, &x, &base)?;
+        let expected = base.flatten_all()?.to_vec1::<f32>()?;
+        assert_eq!(same, expected.iter().map(bits).collect::<Vec<_>>());
+        Ok(())
     }
 
     #[test]

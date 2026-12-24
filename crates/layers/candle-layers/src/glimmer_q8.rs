@@ -35,9 +35,9 @@ impl Execution {
     }
 }
 
+pub use weight_only::W8A16_WORKSPACE_BYTES;
 #[cfg(feature = "model-inference-proof")]
 pub use weight_only::{w8a16_witness, W8A16Witness};
-pub use weight_only::{W8A16_AUX_BYTES, W8A16_WORKSPACE_BYTES};
 
 pub enum Weight {
     Projection(Projection),
@@ -168,12 +168,7 @@ impl Packed {
         Ok(Self {
             weight,
             dims: matrix.dims(),
-            bytes: matrix.packed_bytes()
-                + if execution == Execution::W8A16 {
-                    W8A16_AUX_BYTES
-                } else {
-                    0
-                },
+            bytes: matrix.packed_bytes(),
             device: device.clone(),
             biased: matrix.biased(),
         })
