@@ -568,24 +568,9 @@ impl DraftLayer {
                 witness::draft_operand(key, &valid);
             }
         }
-        let ring = || {
-            dflash_block_attention(&q, ctx_k, ctx_v, &k, &v, state, spec)?
-                .transpose(1, 2)?
-                .reshape((1, t, nq * hd))
-        };
-        #[cfg(all(test, feature = "model-inference-proof"))]
-        let attn = if witness::draft_arithmetic(witness::DraftArithmetic::Attention) {
-            assert_eq!(
-                cfg.verifier_family,
-                Some(core_llm::BlockDraftFamily::Glimmer)
-            );
-            witness::count_draft_arithmetic();
-            draft_attention_f32_control(&q, ctx_k, ctx_v, &k, &v, state, spec)?
-        } else {
-            ring()?
-        };
-        #[cfg(not(all(test, feature = "model-inference-proof")))]
-        let attn = ring()?;
+        let attn = dflash_block_attention(&q, ctx_k, ctx_v, &k, &v, state, spec)?
+            .transpose(1, 2)?
+            .reshape((1, t, nq * hd))?;
         #[cfg(test)]
         witness::draft_operand("attention", &attn);
         let output = self.o_proj.forward(&attn)?;
@@ -623,112 +608,6 @@ impl DraftLayer {
         self.down_proj
             .forward(&(gate * self.up_proj.forward(normed)?)?)
     }
-}
-
-#[cfg(all(test, feature = "model-inference-proof"))]
-fn draft_attention_control_layout(
-    total: usize,
-    cap: usize,
-    rows: usize,
-) -> (usize, usize, Vec<f32>) {
-    assert!((1..=16).contains(&rows) && (1..=2048).contains(&cap));
-    let filled = total.min(cap);
-    let oldest = if total > cap { total % cap } else { 0 };
-    let width = filled + rows;
-    let mask = (0..rows)
-        .flat_map(|i| {
-            let lo = (filled + i + 1).saturating_sub(2048);
-            (0..width).map(move |j| if j < lo { f32::NEG_INFINITY } else { 0.0 })
-        })
-        .collect();
-    (filled, oldest, mask)
-}
-
-#[cfg(all(test, feature = "model-inference-proof"))]
-#[test]
-fn draft_arithmetic_window_geometry() {
-    for (total, cap, rows, expected_oldest) in [
-        (11, 2047, 16, 0),
-        (37, 2047, 5, 0),
-        (2047, 2047, 16, 0),
-        (2060, 2047, 16, 13),
-    ] {
-        let (filled, oldest, mask) = draft_attention_control_layout(total, cap, rows);
-        assert_eq!(filled, total.min(cap));
-        assert_eq!(oldest, expected_oldest);
-        let width = filled + rows;
-        assert_eq!(mask.len(), rows * width);
-        for (i, row) in mask.chunks_exact(width).enumerate() {
-            // Every block row is visible. Context visibility is the frozen
-            // absolute position difference, independently of ring wrapping.
-            assert!(row[filled..].iter().all(|&value| value == 0.));
-            for (j, value) in row[..filled].iter().enumerate() {
-                let age = total + i - (total - filled + j);
-                assert_eq!(*value, if age < 2048 { 0.0 } else { f32::NEG_INFINITY });
-            }
-        }
-    }
-}
-
-/// Same official noncausal visibility and chronological ring rows, explicit
-/// F32 QK / softmax / PV, then one BF16 round. The frozen teacher places
-/// query positions before GQA groups in its batched matrix products.
-#[cfg(all(test, feature = "model-inference-proof"))]
-fn draft_attention_f32_control(
-    q: &Tensor,
-    ck: &Tensor,
-    cv: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    state: &Tensor,
-    spec: DFlashAttnSpec,
-) -> Result<Tensor> {
-    let (b, heads, t, hd) = q.dims4()?;
-    let (_, kv, cap, _) = ck.dims4()?;
-    assert_eq!((b, heads, kv, hd), (1, 32, 8, 128));
-    assert_eq!(spec.window, Some(2048));
-    assert!(!spec.causal);
-    let total = state.to_vec1::<u32>()?[0] as usize;
-    let (filled, oldest, mask) = draft_attention_control_layout(total, cap, t);
-    let chronological = |ring: &Tensor, block: &Tensor| -> Result<Tensor> {
-        if filled == 0 {
-            return Ok(block.clone());
-        }
-        let left = filled.min(cap - oldest);
-        let a = ring.narrow(2, oldest, left)?;
-        if left == filled {
-            Ok(Tensor::cat(&[&a, block], 2)?)
-        } else {
-            let tail = ring.narrow(2, 0, filled - left)?;
-            Ok(Tensor::cat(&[&a, &tail, block], 2)?)
-        }
-    };
-    let keys = chronological(ck, k)?.squeeze(0)?.to_dtype(DType::F32)?;
-    let values = chronological(cv, v)?.squeeze(0)?.to_dtype(DType::F32)?;
-    let groups = heads / kv;
-    let query = q
-        .transpose(1, 2)?
-        .contiguous()?
-        .reshape((t, kv, groups, hd))?
-        .transpose(0, 1)?
-        .contiguous()?
-        .reshape((kv, t * groups, hd))?
-        .to_dtype(DType::F32)?;
-    let width = filled + t;
-    let scores = (query.matmul(&keys.transpose(1, 2)?)? * f64::from(spec.scale))?
-        .reshape((kv, t, groups, width))?;
-    let mask = Tensor::from_vec(mask, (1, t, 1, width), q.device())?;
-    let scores = scores
-        .broadcast_add(&mask)?
-        .reshape((kv, t * groups, width))?;
-    let probs = candle_nn::ops::softmax_last_dim(&scores)?;
-    Ok(probs
-        .matmul(&values)?
-        .reshape((kv, t, groups, hd))?
-        .transpose(0, 1)?
-        .contiguous()?
-        .reshape((1, t, heads * hd))?
-        .to_dtype(DType::BF16)?)
 }
 
 /// Static circular ring context storage for CUDA / graph-captured DFlash2 execution.
@@ -2031,6 +1910,8 @@ impl DSpineDraft {
 struct DynamicConv {
     base_kernel: Tensor,
     kernel_projection: Projection,
+    /// Accumulate `kernel_projection` in FP32 and round once (`fp32_kernels`).
+    fp32: bool,
 }
 
 /// The reference's `_grouped_dynamic_convolve`: `hidden` `[1, T, H]` viewed as `G` groups of
@@ -2074,29 +1955,22 @@ impl DynamicConv {
         Ok(Self {
             base_kernel: r.dense(&format!("{prefix}.base_kernel"))?,
             kernel_projection: r.proj(&format!("{prefix}.kernel_projection.weight"), quant)?,
+            fp32: false,
         })
     }
 
     /// `prepare`: the first-stage convolution of `hidden` and the second stage's taps.
     fn prepare(&self, hidden: &Tensor, taps: usize, group_size: usize) -> Result<(Tensor, Tensor)> {
         let (_, t, h) = hidden.dims3()?;
-        #[cfg(all(test, feature = "model-inference-proof"))]
-        let projected = if witness::draft_arithmetic(witness::DraftArithmetic::Dense) {
-            let Projection::Dense(linear) = &self.kernel_projection else {
-                panic!("expected official dense BF16 dynamic projection")
-            };
-            assert_eq!(
-                (hidden.dtype(), linear.weight().dtype()),
-                (DType::BF16, DType::BF16)
-            );
-            assert!(linear.bias().is_none());
-            witness::count_draft_arithmetic();
-            mm(&f32(hidden)?, &f32(linear.weight())?)?.to_dtype(DType::BF16)?
+        let projected = if self.fp32 {
+            #[cfg(test)]
+            witness::update(|c| c.widened_kernels += 1);
+            self.kernel_projection
+                .forward_upcast(&f32(hidden)?)?
+                .to_dtype(hidden.dtype())?
         } else {
             self.kernel_projection.forward(hidden)?
         };
-        #[cfg(not(all(test, feature = "model-inference-proof")))]
-        let projected = self.kernel_projection.forward(hidden)?;
         let dynamic = projected.reshape((1, t, 2, taps, h / group_size))?;
         #[cfg(test)]
         witness::draft_operand("dynamic", &dynamic);
@@ -2150,6 +2024,18 @@ pub struct DFlash2Draft {
     official: Option<core_llm::glimmer::draft::DraftIdentity>,
 }
 
+/// Whether an official draft's two `kernel_projection`s per layer accumulate in FP32 and round
+/// once. cuBLAS serves this BF16 shape with one long truncating chain, whose error the layers
+/// amplify (SW-7679). The matmul widens the retained BF16 weight for one call at a time: keeping
+/// ten FP32 copies would hold five times the bytes for the life of the load.
+fn fp32_kernels(tier: core_llm::glimmer::draft::DraftTier) -> bool {
+    use core_llm::glimmer::draft::DraftTier;
+    match tier {
+        DraftTier::Bf16 | DraftTier::Nvfp4 => true,
+        DraftTier::Int4 => false,
+    }
+}
+
 /// Captures retain independent pools for multiple append and block shapes.
 /// The official assistant's source-bound estimate currently accounts only
 /// for eager request workspace. Expose that refusal until SW-7600 qualifies
@@ -2164,6 +2050,16 @@ fn dflash_capture_allowed(official_glimmer: bool, has_ring: bool) -> bool {
 }
 
 impl DFlash2Draft {
+    /// Bind the sealed official draft this was built from and its tier's kernel arithmetic.
+    fn set_official(&mut self, identity: core_llm::glimmer::draft::DraftIdentity) {
+        let fp32 = fp32_kernels(identity.tier);
+        for layer in &mut self.layers {
+            layer.attention_conv.fp32 = fp32;
+            layer.mlp_conv.fp32 = fp32;
+        }
+        self.official = Some(identity);
+    }
+
     fn build(
         source: &DraftSource,
         cfg: BlockDraftConfig,
@@ -2568,7 +2464,7 @@ impl BlockDraft {
                 "incomplete Glimmer draft native projections or converted selector".into(),
             ));
         }
-        draft.official = Some(verified.identity().clone());
+        draft.set_official(verified.identity().clone());
         verified.ensure_unchanged().map_err(refused)?;
         core_llm::check_load_canceled().map_err(refused)?;
         Ok(Self::DFlash2(draft))
@@ -2587,6 +2483,38 @@ impl BlockDraft {
             0
         };
         plan.load_bytes().checked_add(workspace)
+    }
+
+    /// What a request holds for the one kernel projection widened at a time (`fp32_kernels`): its
+    /// FP32 weight, input and product for the largest block. Zero for a draft that widens none.
+    pub(crate) fn widened_kernel_bytes(&self, max_new_tokens: u32) -> Option<u64> {
+        if !self
+            .glimmer_identity()
+            .is_some_and(|d| fp32_kernels(d.tier))
+        {
+            return Some(0);
+        }
+        let cfg = self.config();
+        let rows = u64::from(max_new_tokens.min(cfg.max_depth())) + 1;
+        cfg.tensors()
+            .iter()
+            .filter(|(name, _)| name.ends_with(".kernel_projection.weight"))
+            .map(|(_, shape)| {
+                let (out, input) = (shape[0] as u64, shape[1] as u64);
+                4 * (out * input + rows * (input + out))
+            })
+            .max()
+    }
+
+    /// Bind a synthetic official identity of `tier`, for routing and pricing checks.
+    #[cfg(test)]
+    pub(crate) fn set_glimmer_tier_for_test(&mut self, tier: core_llm::glimmer::draft::DraftTier) {
+        let Self::DFlash2(draft) = self else {
+            panic!("expected a DFlash2 draft")
+        };
+        let mut identity = BlockDraftIdentity::glimmer_for_test(1).official.unwrap();
+        identity.tier = tier;
+        draft.set_official(identity);
     }
 
     /// Named refusal for the official draft's unqualified per-shape graph

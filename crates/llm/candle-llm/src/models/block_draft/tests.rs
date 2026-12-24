@@ -1231,6 +1231,32 @@ fn glimmer_opmath_draft_silu_rounds_once() -> Result<()> {
     Ok(())
 }
 
+/// SW-7679: binding an official BF16 or NVFP4 draft widens both kernel projections of every layer;
+/// the INT4 draft and every other DFlash2 draft keep the plain matmul.
+#[test]
+fn glimmer_only_bf16_and_nvfp4_drafts_widen_their_kernel_projections() {
+    use core_llm::glimmer::draft::DraftTier;
+    let mut draft = tiny_draft(BlockDraftFormat::DFlash2, None);
+    let widened = |draft: &BlockDraft| -> Vec<bool> {
+        let BlockDraft::DFlash2(d) = draft else {
+            panic!("expected the DFlash2 fixture")
+        };
+        d.layers
+            .iter()
+            .flat_map(|l| [l.attention_conv.fp32, l.mlp_conv.fp32])
+            .collect()
+    };
+    assert_eq!(widened(&draft), [false; 4], "a draft outside Glimmer");
+    for (tier, expected) in [
+        (DraftTier::Bf16, true),
+        (DraftTier::Int4, false),
+        (DraftTier::Nvfp4, true),
+    ] {
+        draft.set_glimmer_tier_for_test(tier);
+        assert_eq!(widened(&draft), [expected; 4], "{tier:?}");
+    }
+}
+
 #[test]
 fn glimmer_draft_graph_capture_refusal_keeps_eager_static_ring() {
     // Both append and block call the same selection gate. A ring remains

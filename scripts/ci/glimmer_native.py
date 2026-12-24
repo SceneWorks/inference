@@ -30,7 +30,6 @@ from scripts.ci import glimmer_model_snapshot as snapshots, glimmer_mlx_image as
 from scripts.ci import glimmer_nvfp4_draft_body as draft_body
 from scripts.ci import glimmer_w8a16_adapter as w8_adapter
 from scripts.ci import glimmer_nvfp4_draft_same_input as draft_same
-from scripts.ci import glimmer_nvfp4_draft_arithmetic as draft_arithmetic
 from scripts.ci import glimmer_mlx_q8_parity as mlx_parity
 from scripts.ci import glimmer_nvfp4_draft_components as components
 from scripts.ci import glimmer_nvfp4_draft_parity as parity
@@ -126,8 +125,7 @@ def policy_for(kind, request):
     if components.route(kind,request) is not None:
         key=f'glimmer-quant-native-gpu{components.card(request)}-v1'
         return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
-    if (draft_body.route(kind,request) is not None or draft_same.route(kind,request) is not None
-            or draft_arithmetic.route(kind,request) is not None):
+    if draft_body.route(kind,request) is not None or draft_same.route(kind,request) is not None:
         key='glimmer-quant-native-gpu1-v1'
         return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
     if mlx_parity.route(kind,request) is not None:
@@ -315,10 +313,6 @@ def plan(kind,request,source,*,replay=False):
     if same_case is not None:
         bound[draft_same.FIELD]=same_case
         common.extend(draft_same.SOURCES)
-    arithmetic_case=draft_arithmetic.route(kind,request)
-    if arithmetic_case is not None:
-        bound[draft_arithmetic.FIELD]=arithmetic_case
-        common.extend(draft_arithmetic.SOURCES)
     q8_case=mlx_parity.route(kind,request)
     if q8_case is not None:
         bound[mlx_parity.FIELD]=mlx_parity.bind(q8_case,bound)
@@ -1087,8 +1081,6 @@ def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_sna
         raise ValueError('W8A16 PEFT diagnostic cannot qualify a native proof')
     if draft_same.FIELD in document:
         raise ValueError('NVFP4 draft same-input diagnostics cannot qualify a native proof')
-    if draft_arithmetic.FIELD in document:
-        raise ValueError('NVFP4 draft arithmetic diagnostics cannot qualify a native proof')
     if mlx_parity.FIELD in document:
         raise ValueError('MLX Q8 parity diagnostics cannot qualify a native proof')
     value=quant_art.read_json(output/'native.json')
@@ -1232,13 +1224,10 @@ def execute(kind,document):
     body_only=draft_body.FIELD in document
     window_only=w8_adapter.FIELD in document
     same_only=draft_same.FIELD in document or window_only
-    arithmetic_only=draft_arithmetic.FIELD in document
     q8_only=mlx_parity.FIELD in document
-    child=(work if image_only or body_only or same_only or arithmetic_only or q8_only else out)/'rows';child.mkdir()
+    child=(work if image_only or body_only or same_only or q8_only else out)/'rows';child.mkdir()
     diagnostic=root/f'{prefix}-diagnostic-{run}-{attempt}'/'unaccepted.json'
     diagnostics={'same_input_scratch_retained':True} if same_only else {}
-    if arithmetic_only:
-        diagnostics['arithmetic_scratch_retained']=True
     try:
         prior=parity.check_prior(request) if parity.active(document) else None
         previous=components.authenticate_prior(request) if components.FIELD in document else None
@@ -1246,7 +1235,6 @@ def execute(kind,document):
             draft_body.authenticate_prior()
         w8_prior=w8_adapter.authenticate_prior() if window_only else None
         same_prior=draft_same.authenticate_prior(request) if same_only and not window_only else None
-        arithmetic_prior=draft_arithmetic.authenticate_prior(request) if arithmetic_only else None
         q8_prior=mlx_parity.authenticate_prior(document) if q8_only else None
         q8_previous=None
         if q8_only and 'geometry' in document[mlx_parity.FIELD]:
@@ -1301,8 +1289,6 @@ def execute(kind,document):
         quant_native.verify_supervision(document,supervision,argv)
         if same_only:
             diagnostics['same_input_scratch_retained']=False
-        if arithmetic_only:
-            diagnostics['arithmetic_scratch_retained']=False
         quant_native.copy_native_logs(work,out,policy)
         text=(out/'body.stdout.log').read_text(encoding='utf-8')+'\n'+(out/'body.stderr.log').read_text(encoding='utf-8')
         execution=native.verify_execution(proof,text)
@@ -1328,13 +1314,6 @@ def execute(kind,document):
                             compiled=compiled,executable_sha256=executable_sha,toolchain=toolchain,discovery=discovery,
                             discovery_argv=discovery_argv,supervision=supervision,body_argv=argv,
                             execution=execution,input_assessment=inputs)
-            shutil.rmtree(child)
-            return
-        if arithmetic_prior is not None:
-            draft_arithmetic.seal(out,child,document,roots,run,attempt,bindings=bindings,plan_sha=plan_sha,draft_snapshot=draft,
-                                  prior=arithmetic_prior,paths=paths,compiled=compiled,executable_sha256=executable_sha,
-                                  toolchain=toolchain,build_preparation=preparation,discovery=discovery,discovery_argv=discovery_argv,
-                                  supervision=supervision,body_argv=argv,execution=execution,input_assessment=inputs)
             shutil.rmtree(child)
             return
         if window_only:
@@ -1398,14 +1377,6 @@ def execute(kind,document):
                 error.add_note('Owned same-input scratch cleanup failed')
         if same_only and diagnostics['same_input_scratch_retained']:
             error.add_note('Owned same-input scratch retained: native or teacher release/cleanup not verified')
-        if arithmetic_only and not diagnostics['arithmetic_scratch_retained'] and child.exists():
-            try:
-                shutil.rmtree(child)
-            except OSError:
-                diagnostics['arithmetic_scratch_retained']=True
-                error.add_note('Owned arithmetic scratch cleanup failed')
-        if arithmetic_only and diagnostics['arithmetic_scratch_retained']:
-            error.add_note('Owned arithmetic scratch retained: native release/cleanup not verified')
         diagnostic.parent.mkdir(parents=True,exist_ok=True)
         if isinstance(error,SupervisionError):
             write_unaccepted_record(diagnostic,kind=prefix,coordinate=f'{source}/{run}/{attempt}',error=error)
@@ -1415,12 +1386,6 @@ def execute(kind,document):
                           retained=diagnostics['same_input_scratch_retained'],raw_bytes_cap=w8_adapter.RAW_BYTES if window_only else draft_same.RAW_BYTES))
                 except OSError:
                     error.add_note('Unable to record same-input scratch retention metadata')
-            if arithmetic_only:
-                try:
-                    write(diagnostic.parent/'arithmetic-scratch-retention.json',dict(accepted=False,source_sha=source,run_id=run,run_attempt=attempt,
-                          retained=diagnostics['arithmetic_scratch_retained'],raw_bytes_cap=draft_arithmetic.RAW_BYTES))
-                except OSError:
-                    error.add_note('Unable to record arithmetic scratch retention metadata')
         else:
             write(diagnostic,dict(accepted=False,kind=prefix,source_sha=source,run_id=run,run_attempt=attempt,failure=type(error).__name__,**diagnostics))
         if not q8_only and not window_only:
@@ -1460,8 +1425,6 @@ def verify_directory(kind,out,document,roots,run,attempt,limits=None):
         raise ValueError('W8A16 PEFT diagnostic cannot qualify a native proof')
     if draft_same.FIELD in document:
         raise ValueError('NVFP4 draft same-input diagnostics cannot qualify a native proof')
-    if draft_arithmetic.FIELD in document:
-        raise ValueError('NVFP4 draft arithmetic diagnostics cannot qualify a native proof')
     if mlx_parity.FIELD in document:
         raise ValueError('MLX Q8 parity diagnostics cannot qualify a native proof')
     receipt=quant_art.read_json(out/'receipt.json')
@@ -1547,8 +1510,6 @@ def fetch_verified_receipt(kind,coordinate,out):
             raise ValueError('W8A16 PEFT diagnostic cannot qualify a native proof')
         if draft_same.FIELD in document:
             raise ValueError('NVFP4 draft same-input diagnostic cannot be replayed as a qualification')
-        if draft_arithmetic.FIELD in document:
-            raise ValueError('NVFP4 draft arithmetic diagnostic cannot be replayed as a qualification')
         if mlx_parity.FIELD in document:
             raise ValueError('MLX Q8 parity diagnostics cannot qualify a native proof')
         if kind!=actual_kind and (document['draft'] is None or document['adapter'] is None):
