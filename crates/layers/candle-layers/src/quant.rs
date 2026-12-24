@@ -1709,6 +1709,25 @@ pub fn embedding_dtype_gs(
 mod tests {
     use super::*;
 
+    /// `QTensor::data` returns owned bytes for a tensor on a GPU, and `copy_to_device` passes them
+    /// on. The borrow in the vendored `as_t_slice` is the real protection: an allocator that keeps
+    /// freed memory readable can let this test pass without it.
+    #[test]
+    fn owned_quantized_bytes_are_copied_before_they_are_freed() -> Result<()> {
+        for dtype in [GgmlDType::Q8_0, GgmlDType::BF16] {
+            // Large enough for the allocator to hand the pages back to the system when freed.
+            let blocks = (16 << 20) / dtype.type_size();
+            let bytes = |count: usize| (0..count).map(|i| (i * 31 + i / 251) as u8);
+            let owned: Vec<u8> = bytes(blocks * dtype.type_size()).collect();
+            let storage = QStorage::from_data(owned.into(), &Device::Cpu, dtype)?;
+            let copied = QTensor::new(storage, (blocks, dtype.block_size()))?;
+            let copied = copied.data()?;
+            assert_eq!(copied.len(), blocks * dtype.type_size());
+            assert!(copied.iter().copied().eq(bytes(copied.len())), "{dtype:?}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn ggml_dtype_maps_supported_tiers_and_refuses_nvfp4() {
         assert_eq!(ggml_dtype(Quant::Q8).unwrap(), GgmlDType::Q8_0);
