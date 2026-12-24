@@ -30,6 +30,25 @@ impl Noise {
     }
 }
 
+/// A BF16 `[n, k]` matrix drawn in parts: the FP32 noise of a whole head and its random bits need
+/// four times the head's memory.
+fn matrix(noise: &mut Noise, [n, k]: [i32; 2]) -> Result<Array> {
+    const PART: i32 = 16_384;
+    let parts = (0..n)
+        .step_by(PART as usize)
+        .map(|start| {
+            let part = noise.next(&[PART.min(n - start), k], Dtype::Bfloat16);
+            mlx_rs::memory::clear_cache();
+            part
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let whole = concatenate_axis(&parts.iter().collect::<Vec<_>>(), 0)?;
+    whole.eval()?;
+    drop(parts);
+    mlx_rs::memory::clear_cache();
+    Ok(whole)
+}
+
 fn projection(noise: &mut Noise, weight: &Array, adapted: bool) -> Result<Projection> {
     let weight = weight.clone();
     if !adapted {
@@ -283,6 +302,7 @@ fn time(
 #[ignore = "model inference; explicit model-proof workflow"]
 fn glimmer_bf16_step_against_the_batched_route() -> Result<()> {
     let bf16 = Some(glimmer::source::Mode::Bf16);
+    mlx_rs::memory::reset_peak_memory();
     let mut noise = Noise(0);
     let shapes = [
         [HEADS, HIDDEN],
@@ -294,14 +314,10 @@ fn glimmer_bf16_step_against_the_batched_route() -> Result<()> {
         [INTER, HIDDEN],
         [HIDDEN, INTER],
     ];
-    let mut weights = || -> Result<Vec<Array>> {
-        shapes
-            .iter()
-            .map(|s| noise.next(s, Dtype::Bfloat16))
-            .collect()
-    };
+    let mut weights =
+        || -> Result<Vec<Array>> { shapes.iter().map(|s| matrix(&mut noise, *s)).collect() };
     let weights = [weights()?, weights()?];
-    let head = noise.next(&[VOCAB, HIDDEN], Dtype::Bfloat16)?;
+    let head = matrix(&mut noise, [VOCAB, HIDDEN])?;
     mlx_rs::memory::clear_cache();
     for adapted in [false, true] {
         let label = if adapted { "bf16 with LoRA" } else { "bf16" };
