@@ -2930,16 +2930,16 @@ impl CausalLm {
     }
 
     fn glimmer_kernels(&self) -> Option<glimmer::source::Mode> {
+        #[cfg(test)]
+        if glimmer_row_choice::is_lazy_model(self) {
+            return Some(glimmer::source::Mode::MlxQ8);
+        }
         self.glimmer_plan.as_deref().map(|plan| plan.mode())
     }
 
     /// Whether a decode step gives a sequence the same bits alone and in a group (the BF16 and MLX
     /// Q8 builds of Glimmer).
     pub(crate) fn decodes_by_row(&self) -> bool {
-        #[cfg(test)]
-        if glimmer_row_choice::is_lazy_model(self) {
-            return true;
-        }
         glimmer_decodes_by_row(self.glimmer_kernels())
     }
 
@@ -5005,8 +5005,8 @@ fn glimmer_decodes_by_row(mode: Option<glimmer::source::Mode>) -> bool {
     strict_glimmer_q8(mode) || fixed_order(mode)
 }
 
-/// One attention or MLP product. A group's step takes one row at a time here, whatever `by_row`
-/// says, so no caller in between can drop that choice.
+/// One attention or MLP product. Every row of a group's step gets the bits it has alone, whatever
+/// `by_row` says, so no caller in between can drop that choice.
 fn project(
     mode: Option<glimmer::source::Mode>,
     upcast: bool,
@@ -6661,7 +6661,7 @@ mod tests {
     /// The fixed-order product has no gradient, so a training layer must never take it, not even
     /// for a sequence of one token.
     #[test]
-    fn only_bf16_glimmer_serving_steps_take_the_fixed_order_product() -> Result<()> {
+    fn only_the_bf16_glimmer_build_takes_the_fixed_order_product_by_row_count() -> Result<()> {
         use glimmer::source::Mode;
         let bf16 = Some(Mode::Bf16);
         for (by_row, rows, expected) in [
@@ -6706,6 +6706,28 @@ mod tests {
                     assert_eq!(logits.shape(), [b, s, 5]);
                     assert_eq!(seen.into_inner(), expected);
                 }
+            }
+            Ok(())
+        })
+    }
+
+    /// Nothing is computed. Only the fixed-order kernel refuses rows of another type than BF16, so a
+    /// refusal shows that it got the head's rows.
+    #[test]
+    fn glimmer_q8_head_takes_the_fixed_order_product_for_every_row_count() -> Result<()> {
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let model = crate::provider::tests::synthetic_causal_model(8, 1, 2, 1, 4);
+            let mut model = glimmer_row_choice::lazy_model(model)?;
+            model.lm_head = Some(Projection::Dense {
+                weight: Array::zeros::<half::bf16>(&[32, 8])?,
+                bias: None,
+            });
+            for [b, s] in [[1, 1], [1, 2], [1, 13], [3, 1]] {
+                let rows = Array::zeros::<half::bf16>(&[b, s, 8])?;
+                assert_eq!(model.project_logits(&rows)?.shape(), [b, s, 32]);
+                let wide = rows.as_dtype(Dtype::Float32)?;
+                let refused = model.project_logits(&wide).unwrap_err().to_string();
+                assert!(refused.contains("fixed-order"), "{refused}");
             }
             Ok(())
         })

@@ -2695,8 +2695,8 @@ impl LlamaProvider {
         self.load_report.draft = Some(report);
     }
 
-    /// The backend's depths, with a draft model at one draft where a block is verified row by row:
-    /// that was the most such a target ran, and a deeper block costs it a step per row.
+    /// The backend's depths, with a draft model at one draft where each row of a block has the bits
+    /// of a step: that was the most such a target ran, and no deeper block of it has been timed.
     fn draft_model_depths(&self) -> core_llm::RecommendedDepths {
         let by_row = matches!(&self.model, Decoder::Causal(m) if m.decodes_by_row());
         let depths = *recommended_depths();

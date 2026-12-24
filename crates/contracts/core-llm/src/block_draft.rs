@@ -1534,8 +1534,9 @@ pub fn measured_block_draft_depth(
         // (137.8) and the best slower case (135.1).
         (Backend::CandleCuda, BlockDraftFamily::Qwen4, Format::DFlash2, R::Dense) => Some(6),
         // Muse Glimmer 1.5 30B Q8 on the M5 Max, run 51641135050: a block of two rows took 170 ms
-        // and one of four 380 ms, against 96 ms for a plain step. So one draft is the least slow
-        // until the packed products of a block share a read of their weight.
+        // and one of four 380 ms, against 96 ms for a plain step. Since then the rows of a block
+        // share each read of a packed weight, so a deeper block may be faster. One draft stays the
+        // default until the depths are timed again.
         (Backend::Mlx, BlockDraftFamily::Glimmer, Format::DFlash2, R::Bits(8) | R::Unknown) => {
             Some(1)
         }
