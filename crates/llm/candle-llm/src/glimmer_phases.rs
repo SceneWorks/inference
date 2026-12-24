@@ -44,6 +44,7 @@ struct Clock {
     stack: Vec<Phase>,
     spent: [Duration; NAMES.len()],
     tiles: usize,
+    draft_rows: usize,
     prefill: Option<Value>,
     steps: Vec<Value>,
 }
@@ -58,6 +59,7 @@ impl Clock {
         self.device.synchronize().unwrap();
         self.spent = Default::default();
         self.tiles = 0;
+        self.draft_rows = 0;
         self.open = true;
         self.started = Instant::now();
         self.last = self.started;
@@ -117,6 +119,7 @@ pub(crate) fn capture<T>(device: &Device, split: bool, run: impl FnOnce() -> T) 
         stack: Vec::new(),
         spent: Default::default(),
         tiles: 0,
+        draft_rows: 0,
         prefill: None,
         steps: Vec::new(),
     };
@@ -148,8 +151,14 @@ pub(crate) fn step_end(rows: usize, accepted: usize) {
         let mut step = clock.end();
         step["rows"] = json!(rows);
         step["accepted"] = json!(accepted);
+        step["draft_rows"] = json!(clock.draft_rows);
         clock.steps.push(step);
     });
+}
+
+/// The rows of the block this step's draft forward runs.
+pub(crate) fn draft_block(rows: usize) {
+    with(|clock| clock.draft_rows = rows);
 }
 
 pub(crate) struct Scope(bool);
@@ -206,10 +215,13 @@ fn glimmer_phase_clock_charges_the_innermost_phase_and_keeps_draft_work_whole() 
             step_start();
             {
                 let _draft = scope(Phase::DraftForward);
+                draft_block(16);
                 let _head = scope(Phase::Head);
                 pause();
             }
             step_end(4, 2);
+            step_start();
+            step_end(1, 0);
         });
         assert_eq!(clock["prefill"]["tiles"], 1);
         let step = &clock["steps"][0];
@@ -217,6 +229,8 @@ fn glimmer_phase_clock_charges_the_innermost_phase_and_keeps_draft_work_whole() 
             (&step["rows"], &step["accepted"], &step["tiles"]),
             (&json!(4), &json!(2), &json!(0))
         );
+        assert_eq!(step["draft_rows"], 16);
+        assert_eq!(clock["steps"][1]["draft_rows"], 0);
         assert_eq!(step["phases"].is_object(), split);
         if split {
             assert!(clock["prefill"]["phases"]["kv_tiles"].as_u64() > Some(0));

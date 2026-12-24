@@ -19,21 +19,32 @@ const BLOCK: usize = 4;
 const INPUTS: usize = 4 * BLOCK;
 const WARMUP: usize = 5;
 const SAMPLES: usize = 41;
-const CASES: [(&str, u32); 2] = [("short", 48), ("long", 12)];
+const CASES: [(&str, u32); 2] = [("short", 48), ("long", 32)];
+const ATTENTION: usize = g::NUM_HEADS * g::HEAD_DIM;
 const NEIGHBOURS: [&str; 3] = ["zeros", "other", "large"];
 
-/// The matrices of a build whose one-matrix test applies. The NVFP4 build
-/// packs all of them, so it only runs the timed requests.
+/// One matrix per shape that verification multiplies row by row, because cuBLAS
+/// picks its kernel by shape. W8A16 packs only the MLP gate and up products; its
+/// dense ones run through a cuBLAS handle with a workspace, so they are measured
+/// again. The NVFP4 build packs everything and only runs the timed requests.
 fn matrices(build: &str) -> &'static [&'static str] {
     match build {
         "bf16" => &[
+            "model.language_model.layers.0.self_attn.q_proj.weight",
+            "model.language_model.layers.0.self_attn.k_proj.weight",
+            "model.language_model.layers.0.self_attn.o_proj.weight",
             "model.language_model.layers.0.mlp.gate_proj.weight",
             "model.language_model.layers.0.mlp.down_proj.weight",
             "lm_head.weight",
         ],
         "candle_q8" => &[
+            "model.language_model.layers.0.self_attn.q_proj.weight",
+            "model.language_model.layers.0.self_attn.k_proj.weight",
+            "model.language_model.layers.0.self_attn.o_proj.weight",
             "model.language_model.layers.0.mlp.gate_proj.weight",
             "model.language_model.layers.0.mlp.up_proj.weight",
+            "model.language_model.layers.0.mlp.down_proj.weight",
+            "lm_head.weight",
         ],
         "nvfp4" => &[],
         other => panic!("unexpected kernel probe build {other}"),
@@ -123,16 +134,18 @@ impl Normal {
 }
 
 /// Hidden rows are RMS-normalized, so unit normal values have their scale.
-/// The down projection reads `silu(gate) * up`.
+/// The down projection reads `silu(gate) * up` and the attention output
+/// projection reads `sigmoid(gate) * attention`.
 fn inputs(k: usize, device: &Device) -> Tensor {
     let mut normal = Normal(7682);
     let values = (0..INPUTS * k)
         .map(|_| {
             let x = normal.sample();
-            bf16::from_f32(if k == g::INTERMEDIATE_SIZE {
-                x / (1. + (-x).exp()) * normal.sample()
-            } else {
-                x
+            let sigmoid = 1. / (1. + (-x).exp());
+            bf16::from_f32(match k {
+                g::INTERMEDIATE_SIZE => x * sigmoid * normal.sample(),
+                ATTENTION => sigmoid * normal.sample(),
+                _ => x,
             })
         })
         .collect::<Vec<_>>();
@@ -392,13 +405,20 @@ pub(super) fn one_matrix(proof: &NativeProof) -> Value {
     for &key in matrices(build) {
         let (dtype, shape, bytes) = stored(&proof.model_path, key);
         let (n, k) = match key.rsplit('.').nth(1).unwrap() {
+            "q_proj" => (ATTENTION, g::HIDDEN_SIZE),
+            "k_proj" => (g::KV_HEADS * g::HEAD_DIM, g::HIDDEN_SIZE),
+            "o_proj" => (g::HIDDEN_SIZE, ATTENTION),
             "gate_proj" | "up_proj" => (g::INTERMEDIATE_SIZE, g::HIDDEN_SIZE),
             "down_proj" => (g::HIDDEN_SIZE, g::INTERMEDIATE_SIZE),
             "lm_head" => (g::VOCAB_SIZE, g::HIDDEN_SIZE),
             other => panic!("unexpected matrix {other}"),
         };
         let size = bytes.len();
-        let (comparisons, timings) = if build == "bf16" {
+        let packed = build == "candle_q8"
+            && [".mlp.gate_proj.weight", ".mlp.up_proj.weight"]
+                .iter()
+                .any(|name| key.ends_with(name));
+        let (comparisons, timings) = if !packed {
             assert_eq!((dtype.as_str(), shape.as_slice()), ("BF16", &[n, k][..]));
             let w = Tensor::from_raw_buffer(&bytes, DType::BF16, &shape, &device).unwrap();
             drop(bytes);

@@ -19,16 +19,36 @@ FIELD = 'kernel_probe'
 SAMPLES = 41
 INPUTS = 16
 BLOCK = 4
-CASES = [dict(case='short', max_new_tokens=48), dict(case='long', max_new_tokens=12)]
-LAYER = 'model.language_model.layers.0.mlp.'
-WIDTHS = {LAYER+'gate_proj.weight': (19968, 6656), LAYER+'up_proj.weight': (19968, 6656),
-          LAYER+'down_proj.weight': (6656, 19968), 'lm_head.weight': (202048, 6656)}
+CASES = [dict(case='short', max_new_tokens=48), dict(case='long', max_new_tokens=32)]
+DRAFT_ROWS = 16
+LAYER = 'model.language_model.layers.0.'
+MLP, ATTENTION = LAYER+'mlp.', LAYER+'self_attn.'
+WIDTHS = {ATTENTION+'q_proj.weight': (4096, 6656), ATTENTION+'k_proj.weight': (256, 6656), ATTENTION+'o_proj.weight': (6656, 4096),
+          MLP+'gate_proj.weight': (19968, 6656), MLP+'up_proj.weight': (19968, 6656),
+          MLP+'down_proj.weight': (6656, 19968), 'lm_head.weight': (202048, 6656)}
+DENSE = [ATTENTION+'q_proj.weight', ATTENTION+'k_proj.weight', ATTENTION+'o_proj.weight']
+Q8 = (MLP+'gate_proj.weight', MLP+'up_proj.weight')
+# Every base product the by-row verification runs, with its shape.
+PRODUCTS = {'self_attn.q_proj': (4096, 6656), 'self_attn.gate_proj': (4096, 6656), 'self_attn.k_proj': (256, 6656),
+            'self_attn.v_proj': (256, 6656), 'self_attn.o_proj': (6656, 4096), 'mlp.gate_proj': (19968, 6656),
+            'mlp.up_proj': (19968, 6656), 'mlp.down_proj': (6656, 19968), 'lm_head': (202048, 6656)}
+COVERAGE_NOTE = ('A tested layer 0 matrix stands for other products and layers only by shape and storage; their own weights were not '
+                 'multiplied. W8A16 dense products are measured with its cuBLAS workspace, not taken from the BF16 run. Adapter '
+                 'residuals, draft model products and the attention contractions are not in the one-matrix test. NVFP4 packs every listed '
+                 'product and verifies them in one batch, so its run tests none.')
+FOUR_READS_NOTE = ('This kernel reads the whole matrix once per row, four times here. It does not measure a kernel that reads the '
+                   'weights once per block.')
+BOUNDS_NOTE = ('Derived, not measured: a fixed-order kernel reading the weights once per four-row block. Best is the measured one-row '
+               'time and worst is the measured four-read time of the existing kernel.')
+PHASE_NOTES = ('Split runs add two device waits per decoded KV tile, so kv_tiles and attention shares are not absolute times.',
+               'KV packing is counted under remaining.', 'The lm_head phase includes the final norm.',
+               'Prefill also includes tokenizing and request setup.')
 # Policy: physical card, build, mode, draft tier and the matrices of the one-matrix test.
 POLICIES = {
     'glimmer-draft-native-kernel-probe-bf16-gpu1-v1':
-        (1, 'bf16', 'native-bf16kv', 'bf16', [LAYER+'gate_proj.weight', LAYER+'down_proj.weight', 'lm_head.weight']),
+        (1, 'bf16', 'native-bf16kv', 'bf16', [*DENSE, MLP+'gate_proj.weight', MLP+'down_proj.weight', 'lm_head.weight']),
     'glimmer-draft-native-kernel-probe-w8a16-gpu1-v1':
-        (1, 'candle_q8', 'w8a16-bf16kv', 'bf16', [LAYER+'gate_proj.weight', LAYER+'up_proj.weight']),
+        (1, 'candle_q8', 'w8a16-bf16kv', 'bf16', [*DENSE, *Q8, MLP+'down_proj.weight', 'lm_head.weight']),
     'glimmer-draft-native-kernel-probe-nvfp4kv-gpu1-v1': (1, 'nvfp4', 'mixed-nvfp4kv', 'nvfp4', []),
 }
 FIXED = ('fixed_order_1_row', 'fixed_order_1_row_4_calls', 'fixed_order_4_rows')
@@ -87,10 +107,25 @@ def number(value):
     return value
 
 
+def packed(key, build):
+    return build == 'candle_q8' and key in Q8
+
+
+def stands_for(key, build):
+    """The by-row products with the tested matrix's shape and storage. Each Q8 product is tested itself."""
+    own = key.removeprefix(LAYER).removesuffix('.weight')
+    return [own] if packed(key, build) else [name for name, shape in PRODUCTS.items() if shape == WIDTHS[key]]
+
+
+def coverage(keys, build):
+    tested = {name for key in keys for name in stands_for(key, build)}
+    return dict(untested=[name for name in PRODUCTS if name not in tested], note=COVERAGE_NOTE)
+
+
 def read_matrix(result, key, build):
     exact(result, ('tensor', 'dtype', 'rows', 'columns', 'weight_bytes', 'comparisons', 'timings'), 'matrix')
     rows, columns = WIDTHS[key]
-    dense = build == 'bf16'
+    dense = not packed(key, build)
     size = 2*rows*columns if dense else rows*columns//32*34
     if [result[k] for k in ('tensor', 'dtype', 'rows', 'columns', 'weight_bytes')] != [key, 'BF16' if dense else 'U8', rows, columns, size]:
         raise ValueError('wrong kernel probe matrix')
@@ -114,7 +149,10 @@ def read_matrix(result, key, build):
             raise ValueError('wrong kernel probe weight reads')
         timings[name] = dict(median_ns=median, min_ns=value['min_ns'], max_ns=value['max_ns'],
                              weight_gb_per_second=value['weight_bytes_read']/median)
-    return dict(tensor=key, timings=timings,
+    timings['fixed_order_4_rows']['note'] = FOUR_READS_NOTE
+    bounds = dict(derived=True, best_ns=timings['fixed_order_1_row']['median_ns'],
+                  worst_ns=timings['fixed_order_4_rows']['median_ns'], note=BOUNDS_NOTE)
+    return dict(tensor=key, shape=[rows, columns], stands_for=stands_for(key, build), timings=timings, one_weight_read_per_block=bounds,
                 differing={name: value['differing'] for name, value in result['comparisons'].items()})
 
 
@@ -138,7 +176,7 @@ def median_steps(steps):
     phases = None if steps[0]['phases'] is None else {
         name: statistics.median(step['phases'][name] for step in steps) for name in sorted(PHASES)}
     return dict(steps=len(steps), total_ns=statistics.median(step['total_ns'] for step in steps),
-                tiles=statistics.median(step['tiles'] for step in steps), phases=phases)
+                tiles=statistics.median(step['tiles'] for step in steps), draft_rows=[step['draft_rows'] for step in steps], phases=phases)
 
 
 def read_case(result, case):
@@ -159,8 +197,9 @@ def read_case(result, case):
         count(run['elapsed_ns'], 1)
         read_clock(clock['prefill'], split)
         for step in clock['steps']:
-            read_clock(step, split, ('rows', 'accepted'))
+            read_clock(step, split, ('rows', 'accepted', 'draft_rows'))
             count(step['accepted'], 0, count(step['rows'], 1, BLOCK if draft else 1)-1)
+            count(step['draft_rows'], step['rows'] if step['rows'] > 1 else 0, DRAFT_ROWS if draft else 0)
         name = ('draft' if draft else 'plain')+('_split' if split else '')
         rows = BLOCK if draft else 1
         summary[name] = dict(prefill=clock['prefill'], step=median_steps([s for s in clock['steps'] if s['rows'] == rows]))
@@ -185,7 +224,8 @@ def summarize(request, generation):
         count(part)
     matrices = [read_matrix(result, key, request['build']) for key, result in zip(plan['matrices'], one['matrices'], strict=True)]
     cases = [read_case(result, case) for case, result in zip(CASES, generation['requests'], strict=True)]
-    return dict(accepted=False, environment=environment, matrices=matrices, requests=cases)
+    return dict(accepted=False, environment=environment, coverage=coverage(plan['matrices'], request['build']), matrices=matrices,
+                requests=cases, phase_notes=PHASE_NOTES)
 
 
 def verify_child(document, child, bindings, plan_sha):

@@ -633,6 +633,8 @@ impl<'d> BlockDraftProposer<'d> {
         let cfg = draft.config();
         let depth = ctx.max_drafts.min(cfg.block_size - 1);
         let len = block_len(draft.causal(), cfg.block_size, depth, ctx.budget_drafts);
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        crate::glimmer_phases::draft_block(len);
         let mut block = vec![ctx.cur];
         block.resize(len, cfg.mask_token_id as i32);
         let embeds = target.embed_host(&block)?;
@@ -666,6 +668,8 @@ impl<'d> BlockDraftProposer<'d> {
         let cfg = draft.config();
         let depth = ctx.max_drafts.min(cfg.block_size - 1);
         let len = block_len(draft.causal(), cfg.block_size, depth, ctx.budget_drafts);
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        crate::glimmer_phases::draft_block(len);
         let mut block = vec![ctx.cur];
         block.resize(len, cfg.mask_token_id as i32);
         let embeds = target.embed_device(&block, ctx.cur_ids, cfg.mask_token_id as u32, len)?;

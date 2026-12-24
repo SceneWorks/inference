@@ -22,7 +22,7 @@ def request(policy=BF16):
 
 def matrix(key, build):
     rows, columns = probe.WIDTHS[key]
-    dense = build == 'bf16'
+    dense = build == 'bf16' or 'mlp.gate' not in key and 'mlp.up' not in key
     size = rows*columns*2 if dense else rows*columns//32*34
     names, reads = (probe.DENSE_COMPARISONS, probe.DENSE_READS) if dense else (probe.Q8_COMPARISONS, probe.Q8_READS)
     return dict(tensor=key, dtype='BF16' if dense else 'U8', rows=rows, columns=columns, weight_bytes=size,
@@ -44,8 +44,8 @@ def generation(policy=BF16):
         for draft in (False, True):
             for split in (False, True):
                 # The middle block has the median time. The short last block must not count.
-                steps = ([clock(t, split, rows=4, accepted=3) for t in (900, 400, 300)]+[clock(8, split, rows=2, accepted=0)]
-                         if draft else [clock(t, split, rows=1, accepted=0) for t in (100, 80, 160)])
+                steps = ([clock(t, split, rows=4, accepted=3, draft_rows=16) for t in (900, 400, 300)]+[clock(8, split, rows=2, accepted=0, draft_rows=2)]
+                         if draft else [clock(t, split, rows=1, accepted=0, draft_rows=0) for t in (100, 80, 160)])
                 runs.append(dict(draft=draft, clock=dict(split=split, prefill=clock(800, split), steps=steps), prompt_tokens=9,
                                  generated_tokens=5, proposed_tokens=4, accepted_tokens=3, elapsed_ns=5000))
         requests.append(dict(case=case['case'], same_tokens=True, runs=runs))
@@ -108,12 +108,48 @@ class KernelProbe(unittest.TestCase):
             for case in result['requests']:
                 self.assertEqual(case['block_in_plain_tokens'], 4)
                 self.assertEqual((case['draft']['step']['steps'], case['plain']['step']['steps']), (3, 3))
+                self.assertEqual((case['draft']['step']['draft_rows'], case['plain']['step']['draft_rows']), ([16]*3, [0]*3))
                 self.assertIsNone(case['draft']['step']['phases'])
                 self.assertEqual(case['draft_split']['step']['phases']['lm_head'], 50)
-        one = probe.summarize(request(), generation())['matrices'][0]['timings']
+        one = probe.summarize(request(), generation())['matrices'][3]['timings']
         size = 2*6656*19968
         self.assertEqual(one['cublas_4_rows']['weight_gb_per_second'], size/100)
         self.assertEqual(one['cublas_1_row_4_calls']['weight_gb_per_second'], 4*size/400)
+
+    def test_every_by_row_product_has_a_tested_shape_and_gaps_are_named(self):
+        # The products each_row covers in models/llama.rs, written out independently.
+        expected = {
+            'self_attn.q_proj': {'self_attn.q_proj', 'self_attn.gate_proj'}, 'self_attn.k_proj': {'self_attn.k_proj', 'self_attn.v_proj'},
+            'self_attn.o_proj': {'self_attn.o_proj'}, 'mlp.gate_proj': {'mlp.gate_proj', 'mlp.up_proj'},
+            'mlp.down_proj': {'mlp.down_proj'}, 'lm_head': {'lm_head'}}
+        packed = dict(expected, **{'mlp.gate_proj': {'mlp.gate_proj'}, 'mlp.up_proj': {'mlp.up_proj'}})
+        for policy, products in ((BF16, expected), (W8A16, packed), (NVFP4, {})):
+            result = probe.summarize(request(policy), generation(policy))
+            self.assertEqual({m['tensor'].removeprefix('model.language_model.layers.0.').removesuffix('.weight'): set(m['stands_for'])
+                              for m in result['matrices']}, products)
+            self.assertEqual(result['coverage']['untested'], [] if products else list(probe.PRODUCTS))
+        self.assertEqual(set().union(*expected.values()), set(probe.PRODUCTS))
+        self.assertEqual(probe.coverage([probe.MLP+'gate_proj.weight'], 'candle_q8')['untested'],
+                         [name for name in probe.PRODUCTS if name != 'mlp.gate_proj'])
+
+    def test_a_single_read_kernel_has_only_derived_bounds(self):
+        for matrix_result in probe.summarize(request(W8A16), generation(W8A16))['matrices']:
+            bounds = matrix_result['one_weight_read_per_block']
+            self.assertEqual((bounds['derived'], bounds['best_ns'], bounds['worst_ns']), (True, 100, 400))
+            self.assertIn('four times', matrix_result['timings']['fixed_order_4_rows']['note'])
+
+    def test_requests_are_long_enough_for_full_draft_blocks(self):
+        self.assertEqual({case['case']: case['max_new_tokens'] for case in probe.CASES}, dict(short=48, long=32))
+
+    def test_the_workflow_never_publishes_a_probe_under_the_proof_name(self):
+        text = (g.ROOT/'.github/workflows/glimmer-draft-native.yml').read_text(encoding='utf-8')
+        self.assertIn('      kernel_probe: ${{ steps.plan.outputs.kernel_probe }}\n', text)
+        self.assertIn("\n              print('kernel_probe=' + json.dumps('kernel_probe' in plan), file=output)\n", text)
+        uploads = [step for step in text.split('      - name: ') if 'actions/upload-artifact@' in step and 'if: failure()' not in step]
+        published = [step for step in uploads if "needs.plan.outputs.kernel_probe == 'false'" not in step]
+        self.assertEqual(len(published), 1)
+        self.assertIn("if: needs.plan.outputs.kernel_probe == 'true' && ", published[0])
+        self.assertIn('name: glimmer-kernel-probe-${{ github.sha }}-', published[0])
 
     def test_a_run_without_a_whole_block_has_no_ratio(self):
         value = generation()
@@ -136,8 +172,8 @@ class KernelProbe(unittest.TestCase):
             absent=lambda v: matrices(v).pop(),
             weight=lambda v: first(v).update(weight_bytes=1),
             comparison=lambda v: first(v)['comparisons'].pop('padded_large_3_against_1_row'),
-            values=lambda v: first(v)['comparisons']['cublas_4_rows'].update(values=17*19968),
-            differing=lambda v: first(v)['comparisons']['cublas_4_rows'].update(differing=16*19968+1),
+            values=lambda v: first(v)['comparisons']['cublas_4_rows'].update(values=17*4096),
+            differing=lambda v: first(v)['comparisons']['cublas_4_rows'].update(differing=16*4096+1),
             equal=lambda v: first(v)['comparisons']['cublas_4_rows'].update(differing=0),
             distance=lambda v: first(v)['comparisons']['cublas_4_rows'].update(max_abs=0.),
             nonfinite=lambda v: first(v)['comparisons']['cublas_4_rows'].update(max_abs=float('inf')),
@@ -152,6 +188,9 @@ class KernelProbe(unittest.TestCase):
             tokens=lambda v: runs(v)[0].update(generated_tokens=49),
             accepted_tokens=lambda v: runs(v)[2].update(accepted_tokens=5),
             plain_block=lambda v: runs(v)[0]['clock']['steps'][0].update(rows=2),
+            draft_rows=lambda v: runs(v)[2]['clock']['steps'][0].update(draft_rows=3),
+            draft_rows_high=lambda v: runs(v)[2]['clock']['steps'][0].update(draft_rows=17),
+            plain_draft_rows=lambda v: runs(v)[0]['clock']['steps'][0].update(draft_rows=1),
             step_accepted=lambda v: runs(v)[2]['clock']['steps'][0].update(accepted=4),
             phases_absent=lambda v: runs(v)[1]['clock']['steps'][0].update(phases=None),
             phases_foreign=lambda v: runs(v)[0]['clock']['steps'][0].update(phases={}),
@@ -164,7 +203,7 @@ class KernelProbe(unittest.TestCase):
                 probe.summarize(request(), value)
         # Gate and up have equal shapes, so only the name tells them apart.
         value = generation(W8A16)
-        matrices(value).reverse()
+        matrices(value)[3:5] = reversed(matrices(value)[3:5])
         with self.assertRaisesRegex(ValueError, 'wrong kernel probe matrix'):
             probe.summarize(request(W8A16), value)
 
@@ -206,8 +245,9 @@ class KernelProbe(unittest.TestCase):
         self.assertIn(f'const BLOCK: usize = {probe.BLOCK};', text)
         for case in probe.CASES:
             self.assertIn(f'("{case["case"]}", {case["max_new_tokens"]})', text)
-        for key in probe.WIDTHS:
-            self.assertIn(f'"{key}"', text)
+        for _, build, *_, keys in probe.POLICIES.values():
+            arm = text.split(f'"{build}" => &[', 1)[1].split(']', 1)[0]
+            self.assertEqual([part.strip().strip('"') for part in arm.split(',') if part.strip()], keys)
         for name in {*probe.DENSE_READS, *probe.DENSE_COMPARISONS}:
             if not name.startswith('padded_'):
                 self.assertIn(f'"{name}"', text)
