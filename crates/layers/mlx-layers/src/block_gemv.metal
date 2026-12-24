@@ -16,88 +16,110 @@
 //
 // Fast math could reorder these sums. MLX compiles custom kernels in safe mode today; the pragmas
 // keep that choice here.
+//
+// Every loop over a constant count is unrolled. Left as a loop it indexes arrays on the thread's
+// stack: that code was 2.7 times as long for one packed row and took over four times MLX's time.
 #pragma METAL fp math_mode(safe)
 #pragma METAL fp contract(off)
 
-// BF16 weights `[N, K]`.
-struct BlockDense {
-  const device bfloat16_t* weight;
+#define BLOCK_UNROLL _Pragma("clang loop unroll(full)")
 
-  template <int S>
-  void add(thread float (&acc)[S], long at, thread const bfloat16_t (&x)[S][8],
+// Weights `[N, K]` in the type of `x`: BF16, or the FP32 factors of a LoRA.
+template <typename T>
+struct BlockDense {
+  const device T* weight;
+
+  BlockDense from(long element) const {
+    return BlockDense{weight + element};
+  }
+
+  // Add the first `count` of eight elements.
+  template <int S, bool Whole>
+  void add(thread float (&acc)[S], uint at, uint count, thread const float (&x)[S][8],
            thread const float (&)[S]) const {
-    for (int i = 0; i < 8; ++i) {
-      const float w = float(weight[at + i]);
-      for (int s = 0; s < S; ++s) {
-        acc[s] = metal::fma(w, float(x[s][i]), acc[s]);
+    BLOCK_UNROLL for (uint i = 0; i < 8; ++i) {
+      if (Whole || i < count) {
+        const float w = float(weight[at + i]);
+        BLOCK_UNROLL for (int s = 0; s < S; ++s) {
+          acc[s] = metal::fma(w, x[s][i], acc[s]);
+        }
       }
     }
   }
 };
 
 // Unsigned 8-bit codes, four to a word, with a BF16 scale and bias for each 32 elements. Eight
-// elements add `scale * sum(code * x)` and then `bias * sum(x)`.
+// elements add `scale * sum(code * x)` and then `bias * sum(x)`. K is a multiple of 32.
 struct BlockAffine {
   const device uint32_t* codes;
   const device bfloat16_t* scales;
   const device bfloat16_t* biases;
 
-  template <int S>
-  void add(thread float (&acc)[S], long at, thread const bfloat16_t (&x)[S][8],
+  BlockAffine from(long element) const {
+    return BlockAffine{codes + element / 4, scales + element / 32, biases + element / 32};
+  }
+
+  template <int S, bool Whole>
+  void add(thread float (&acc)[S], uint at, uint, thread const float (&x)[S][8],
            thread const float (&x_sum)[S]) const {
-    const uchar4 word[2] = {as_type<uchar4>(codes[at / 4]), as_type<uchar4>(codes[at / 4 + 1])};
+    static_assert(Whole, "a packed row holds whole groups");
+    const float4 low = float4(as_type<uchar4>(codes[at / 4]));
+    const float4 high = float4(as_type<uchar4>(codes[at / 4 + 1]));
     const float scale = float(scales[at / 32]);
     const float bias = float(biases[at / 32]);
-    float part[S];
-    for (int s = 0; s < S; ++s) {
-      part[s] = 0.0f;
-    }
-    for (int i = 0; i < 8; ++i) {
-      const float w = float(word[i / 4][i % 4]);
-      for (int s = 0; s < S; ++s) {
-        part[s] = metal::fma(w, float(x[s][i]), part[s]);
-      }
-    }
-    for (int s = 0; s < S; ++s) {
-      acc[s] = metal::fma(bias, x_sum[s], metal::fma(scale, part[s], acc[s]));
+    BLOCK_UNROLL for (int s = 0; s < S; ++s) {
+      float part = metal::fma(low.x, x[s][0], 0.0f);
+      part = metal::fma(low.y, x[s][1], part);
+      part = metal::fma(low.z, x[s][2], part);
+      part = metal::fma(low.w, x[s][3], part);
+      part = metal::fma(high.x, x[s][4], part);
+      part = metal::fma(high.y, x[s][5], part);
+      part = metal::fma(high.z, x[s][6], part);
+      part = metal::fma(high.w, x[s][7], part);
+      acc[s] = metal::fma(bias, x_sum[s], metal::fma(scale, part, acc[s]));
     }
   }
 };
 
-// x: [rows, K]   out: [rows, N], of BF16, or of FP32 for the sums before their rounding. K is a
-// multiple of 8. One SIMD group computes outputs `group * O ..` of rows `block * S ..`.
-template <int S, int O, int N, int K, typename Weights, typename Out>
-void block_gemv(Weights weights, const device bfloat16_t* x, device Out* out, int rows, int block,
-                int group, ushort lane) {
+// x: [rows, K]   out: [rows, N], of BF16, or of FP32 for the sums before their rounding. One SIMD
+// group computes outputs `group * O ..` of rows `block * S ..`. `X` is a device or constant pointer.
+template <int S, int O, int N, int K, typename Weights, typename X, typename Out>
+void block_gemv(Weights all, X x, device Out* out, int rows, int block, int group, ushort lane) {
   const int first = group * O;
   const int top = block * S;
+  // Offsets from here on fit 32 bits.
+  const Weights weights = all.from(long(first) * K);
+  const X row = x + long(top) * K;
   float acc[O][S];
-  for (int o = 0; o < O; ++o) {
-    for (int s = 0; s < S; ++s) {
+  BLOCK_UNROLL for (int o = 0; o < O; ++o) {
+    BLOCK_UNROLL for (int s = 0; s < S; ++s) {
       acc[o][s] = 0.0f;
     }
   }
-  for (int c = int(lane) * 8; c < K; c += 256) {
-    bfloat16_t values[S][8];
+  constexpr bool whole = K % 8 == 0;
+  for (uint c = uint(lane) * 8; c < uint(K); c += 256) {
+    const uint count = uint(K) - c;
+    float values[S][8];
     float x_sum[S];
-    for (int s = 0; s < S; ++s) {
+    BLOCK_UNROLL for (int s = 0; s < S; ++s) {
       x_sum[s] = 0.0f;
       // Past the last row: repeat it, never stored.
-      const long at = long(metal::min(top + s, rows - 1)) * K + c;
-      for (int i = 0; i < 8; ++i) {
-        values[s][i] = x[at + i];
-        x_sum[s] += float(values[s][i]);
+      const uint at = uint(S == 1 ? 0 : metal::min(s, rows - 1 - top)) * K + c;
+      BLOCK_UNROLL for (uint i = 0; i < 8; ++i) {
+        values[s][i] = whole || i < count ? float(row[at + i]) : 0.0f;
+        x_sum[s] += values[s][i];
       }
     }
-    for (int o = 0; o < O; ++o) {
+    BLOCK_UNROLL for (int o = 0; o < O; ++o) {
       // Past the last output: repeat it, never stored.
-      weights.add(acc[o], long(metal::min(first + o, N - 1)) * K + c, values, x_sum);
+      const uint output = uint(N % O == 0 ? o : metal::min(o, N - 1 - first));
+      weights.template add<S, whole>(acc[o], output * K + c, count, values, x_sum);
     }
   }
-  for (int o = 0; o < O; ++o) {
-    for (int s = 0; s < S; ++s) {
+  BLOCK_UNROLL for (int o = 0; o < O; ++o) {
+    BLOCK_UNROLL for (int s = 0; s < S; ++s) {
       float sum = acc[o][s];
-      for (ushort offset = 16; offset > 0; offset >>= 1) {
+      BLOCK_UNROLL for (ushort offset = 16; offset > 0; offset >>= 1) {
         sum += metal::simd_shuffle(sum, ushort(lane ^ offset));
       }
       if (lane == 0 && first + o < N && top + s < rows) {
