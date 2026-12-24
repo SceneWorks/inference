@@ -6,6 +6,8 @@ use super::{DType, Result, Tensor};
 use half::{bf16, f16};
 use std::{cell::RefCell, fs::OpenOptions, io::Write, path::PathBuf};
 
+mod steps;
+
 const SCHEMA_ROWS: usize = 215;
 const SCHEMA_FIRST_PREDICTOR: usize = 205;
 const NVFP4_LAYERS: [usize; 6] = [0, 1, 3, 13, 25, 37];
@@ -148,6 +150,7 @@ fn q4_layer(state: &W4a16Trace) -> Option<usize> {
 }
 
 pub(crate) fn record_q4_pack(key: &Tensor, value: &Tensor, codes: &Tensor, metadata: &Tensor) {
+    steps::pack(codes, metadata);
     W4A16.with(|slot| {
         let state = slot.borrow();
         let Some(state) = state.as_ref() else {
@@ -399,6 +402,7 @@ pub(crate) fn active() -> bool {
 
 pub(super) fn start(index: usize) {
     crate::glimmer_parity::components::start_layer(index);
+    steps::start(index);
     W4A16.with(|slot| {
         if let Some(state) = &mut *slot.borrow_mut() {
             assert!(index < TEXT_LAYERS && state.layer.replace(index).is_none());
@@ -435,6 +439,7 @@ pub(super) fn start(index: usize) {
 pub(super) fn end(output: &Tensor) {
     observe(&[("tap", output)]);
     crate::glimmer_parity::components::end_layer();
+    steps::end();
     W4A16.with(|slot| {
         if let Some(state) = &mut *slot.borrow_mut() {
             let layer = state.layer.take().unwrap();
@@ -700,6 +705,7 @@ fn save_bytes(path: PathBuf, bytes: &[u8], cap: usize) {
 
 pub(super) fn observe(rows: &[(&'static str, &Tensor)]) {
     crate::glimmer_parity::components::observe(rows);
+    steps::observe(rows);
     TRACE.with(|slot| {
         if let Some(trace) = &*slot.borrow() {
             for (key, t) in rows {
@@ -717,6 +723,7 @@ pub(super) fn rms_norm(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> 
         let Some(trace) = slot.as_mut().filter(|t| t.layer.is_some()) else {
             let y = glimmer_rms::apply(x, weight, eps)?;
             crate::glimmer_parity::components::weighted(x, &y);
+            steps::weighted(x, &y);
             return Ok(y);
         };
         let (input, output) = [
@@ -748,6 +755,7 @@ pub(super) fn rms_norm_unscaled(x: &Tensor, scale: &Tensor, eps: f64) -> Result<
         let Some(trace) = slot.as_mut() else {
             let y = glimmer_rms::apply(x, scale, eps)?;
             crate::glimmer_parity::components::unscaled(x, &y);
+            steps::unscaled(x, &y);
             return Ok(y);
         };
         let dim = x.dim(candle_core::D::Minus1)?;

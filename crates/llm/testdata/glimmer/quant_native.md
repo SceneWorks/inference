@@ -231,6 +231,217 @@ historical v1 receipt remains replayable from its exact source. Both arms publis
 metrics and hashes. Full target and matching-draft qualification continues under the original
 native gates.
 
+## Candle W4A8 step check on identical inputs
+
+The whole-model limits for the four W4A8 references do not reliably catch RoPE
+inverse frequencies rounded to BF16. For the base modes the BF16/FP32 pair limits
+refuse that defect on 1 of 44 matrices. For the adapter modes they refuse it on
+none, and its worst result is 0.888 of the limit. The limits from eight
+accumulation orders refuse it on none. This check adds a test of each decoder step
+on the inputs that the native step itself received. It changes no whole-model
+limit, sealed reference or earlier verdict, and does not replace the whole-model
+proof.
+
+This method was written after the existing W4A8 whole-model results, including the
+missed RoPE defect, were known. An independent review of the first version then found
+that its projection bound accepted three rounding defects. The projection rounding
+check, its controls and the retained evidence were added in response. No run of
+either version had been made. Every limit
+below comes from the arithmetic, not from an observed native error. A change to a
+bound, case, layer or control after a run needs a recorded reason and a new run.
+
+### Procedure
+
+The policies `glimmer-w4a8-steps-gpu0-v1` and `glimmer-w4a8-steps-gpu1-v1` accept
+resident Candle CUDA INT4 `w4a8-bf16kv` and `w4a8-q4kv`. The native test runs its
+ordinary seven frozen cases, with ordinary prefill chunks and one-token forced
+steps, and copies operands without changing them. The guarded PyTorch process then
+checks them. Layer 49 is a whole-model tap: its captured predictor rows must equal
+the ordinary tap byte for byte.
+
+| Case | Checked positions (end excluded) |
+| --- | --- |
+| short | 0-32, 129-161 |
+| window | 2032-2064, 2335-2367 |
+| long | 8192-8224, 16368-16400, 17135-17167 |
+| image | 132-164 |
+| video | 149-181 |
+| tool | 697-729 |
+| schema | 183-215 |
+
+The layers are 0 and 49 (local attention, window 2048, RoPE) and 3 and 51 (global
+attention, no RoPE, Q4 KV in `w4a8-q4kv`). Rotated keys and values are saved for
+every earlier row, so attention uses the real history. Q4 KV codes, scales and
+offsets are checked for every row of layers 3 and 51.
+
+### Exact steps
+
+These must be equal to the sealed quantizer on the native input:
+
+- the activation codes and scale that each of the eight projections multiplied;
+- the packed KV codes, scales and offsets of the global layers. The check divides by
+  a tensor of 15. PyTorch CUDA replaces division by a Python number with
+  multiplication by a rounded reciprocal, which can move an FP16 scale by one step.
+  The native cache divides.
+
+### Floating-point steps
+
+Each step is evaluated in FP64 on the native BF16 inputs, giving `y` and a bound
+`B` on the error of the FP32 calculation. The native BF16 value `a` passes only if
+`bf16(y-B) <= a <= bf16(y+B)`, where `bf16` rounds once, ties to even. With
+`u = 2^-24` and `g(n) = nu/(1-nu)`:
+
+| Step | Bound |
+| --- | --- |
+| projection, `K` inputs | `scale * (g(K+2) * sum(abs(code*weight)) + K*2^-126)` |
+| RMSNorm, `n` inputs | relative `(1-g(n+3))^(-1/2) * (1+4u) * (1+u)^3 - 1` |
+| query scale | relative `g(2)`, then its own BF16 rounding before RoPE |
+| RoPE | `(abs(a)+abs(b))*t + g(2)*(size + (abs(a)+abs(b))*t)`; `size` sums the absolute products and `t = angle*((1+8u)*(1+u)^2/(1-8u)-1) + 4u` |
+| attention | score error `g(131)*sum(abs(q*k))/sqrt(128)`, carried through the exponential, each product, both sums over `N` keys (`g(2N+4)`) and the division; tiled Q4 KV adds `ceil(N/256)` exponential rescales |
+| gate, SiLU gate | relative `4u + g(3)` on the activation, its BF16 rounding, then the product |
+| residual, layer output | `u*abs(y)` |
+
+These bounds hold for any summation order. `4u` and `8u` are 2 and 4 ULP, the
+maximum errors that NVIDIA documents for CUDA `expf`, `sinf`, `cosf`, `rsqrtf` (2)
+and `powf` (4). NVIDIA states that those figures come from extensive but not
+exhaustive tests and are not guaranteed.
+
+Q4 KV attention reads K and V decoded from the captured native bytes. The
+unmodified sealed equations also run on the same inputs and must pass the same
+bounds. That detects an error in the FP64 equations.
+
+### Projection rounding
+
+The worst-case projection bound is loose. Its median is 2.5 BF16 steps at 4,096
+inputs, 6 at 6,656 and 29 at 19,968. It accepts activations rounded to BF16 before
+the product, an accumulator rounded to BF16 before scaling, and weights that were not
+rounded to BF16. A second check therefore counts, for each projection, layer and
+position range, the native values that differ from `bf16(y)`.
+
+The permitted count comes from `y`, the products `p` and `u`, never from native output:
+
+1. A code has 7 bits and a BF16 weight 8, so each product is exact in FP32. Only the
+   `K-1` additions and the scale product round.
+2. Rounding errors are taken as mean zero given the earlier ones, each at most `u`
+   relative. By Azuma's inequality the sum's error exceeds `4*u*sqrt(sum(s^2))` with
+   probability at most `2*exp(-8)`, where `s` are the partial sums.
+3. Column order is taken as unrelated to the products. For any order or tree, the
+   mean of `s^2` is then at most `y^2 + norm(p)^2*K/(4*(K-1))`. The check uses the
+   larger `(abs(y)+norm(p))^2`.
+4. A value may differ if `y +- r` round to different BF16 values, with
+   `r = 4*u*sqrt(K-1)*(abs(y)+norm(p)) + u*abs(y)`. The permitted count is the number
+   of such values. Cancellation raises it through `norm(p)`.
+5. Chebyshev's inequality with the variance in step 3 and each value's distance to its
+   midpoint gives the expected count `E`. If values round independently, Chernoff's
+   bound gives the probability of exceeding the permitted count. The count is raised
+   until that is at most `1e-12`.
+
+The native kernel sends all `K` columns to one FP32 cuBLAS GEMM and splits output rows
+only. NVIDIA does not document the accumulation order. Steps 2 and 3 hold for
+sequential, blocked, lane and tree sums, but not for a fast matrix algorithm that
+forms other sums.
+
+The run makes 352 such native comparisons, so correct code is refused with
+probability below `4e-10` under these assumptions. Without independence, Markov's
+inequality gives only `E` divided by the permitted count, about 0.3 for one
+comparison. The tested correct sums differed on at most 0.06% of values, or 0.62%
+under strong cancellation, which is less than 1/50 of the permitted share.
+
+### Controls
+
+Each control is a sealed step with one defect, evaluated on the same native inputs
+in the same process. A control must have at least one refused value in every case,
+layer and position range where it applies, for each step it changes. The run fails
+if even one of those places refuses none.
+
+- RoPE inverse frequencies rounded to BF16: queries and keys of layers 0 and 49.
+- Q4 KV omitted: attention of layers 3 and 51 in `w4a8-q4kv`.
+- Activation codes truncated, not rounded: all eight projections.
+- Activation scale divided by 128, not 127: all eight projections.
+- Activations rounded to BF16 before the product: rounding count, all projections.
+- Accumulator rounded to BF16 before scaling: rounding count, all projections.
+- Weights not rounded to BF16: rounding count, all projections.
+
+A control with a non-finite value is an error, not a refusal.
+
+Rounding halves away from zero is not a control. It differs only on exact ties,
+which a captured row need not contain. The Rust quantizer unit test covers it.
+
+### Offline separation
+
+`scripts/tests/test_glimmer_w4a8_steps.py` was run on random operands before any
+model run, with PyTorch 2.9.1 on a CPU, real head and key sizes and 512-wide hidden
+rows. The bounds refused no value of the sealed FP32 arithmetic. The table gives
+the share of values refused for the RoPE control (lower of query and key).
+
+| Positions | Refused |
+| --- | --- |
+| 0-32 | 15.8% |
+| 129-161 | 31.6% |
+| 132-164 | 32.0% |
+| 149-181 | 32.5% |
+| 183-215 | 34.0% |
+| 697-729 | 43.1% |
+| 2032-2064 | 50.8% |
+| 2335-2367 | 52.2% |
+| 8192-8224 | 60.4% |
+| 16368-16400 | 64.8% |
+| 17135-17167 | 65.0% |
+
+Omitted Q4 KV was refused on 96.0% to 98.7% of attention values. Truncated codes
+were refused on 45.8% to 50.1% of codes and the wrong scale on every row. Random
+operands do not predict the shares on real activations.
+
+Projection rounding, as shares of all values. The weights are the first 256 rows of
+four published INT4 projections: `o_proj` and `down_proj` of layer 49, `q_proj` of
+layer 3 and `v_proj` of layer 0. The activations are 32 random normal rows.
+
+| Inputs | Permitted | Correct FP32 | Activation BF16 | Accumulator BF16 | Weight FP32 |
+| --- | --- | --- | --- | --- | --- |
+| 4,096 (`o_proj`) | 3.1% | 0.00% | 43.9% | 25.7% | 43.2% |
+| 6,656 (`q_proj`) | 4.0% | 0.00% | 42.5% | 25.9% | 42.6% |
+| 6,656 (`v_proj`) | 4.0% | 0.01% | 39.9% | 24.8% | 42.3% |
+| 19,968 (`down_proj`) | 6.9% | 0.01% | 39.2% | 24.2% | 43.1% |
+
+When random weights and activations were made to cancel at 19,968 inputs, so that the
+median `abs(y)` was 2% of `norm(p)`, the permitted share was 62.9%. The activation and
+weight controls were still refused (93.5% and 96.6%), but the accumulator control was
+not (25.0%). If a real projection cancels that strongly across a whole position
+range, its accumulator control fails and the run stays red.
+
+### Not covered
+
+- The other 48 decoder layers. They run the same code with other weights.
+- Embedding, final norm, output head and vision tower.
+- Positions outside the table, except keys, values and Q4 KV bytes as inputs.
+- Batches, padding, verifier and draft paths, and sequential residency.
+- Small attention errors at long context. The attention bound stays worst case. On
+  random operands its median is 0.15 BF16 steps at 161 keys, 0.4 to 2.1 for the local
+  window, and 2.4 to 29 for 17,167 global keys. There it accepts, for example, softmax
+  weights rounded to BF16, which it refuses at 161 keys. The rounding count is not
+  used, because one score error enters 128 outputs, so they are not independent, and
+  the documented exponential error is a maximum with no claim of zero mean.
+- Rounding defects of a projection that change fewer values than the permitted count.
+- The decoded Q4 KV tensors, which are checked only through attention.
+- The adapted W4A8 modes. Their LoRA residual enters between a projection and its
+  captured output, and their proof uses another controller. They share the
+  quantizer, RoPE, Q4 KV and attention code that this check covers, and the adapter
+  reference checks the adapter products on their own inputs.
+
+### Dispatch and result
+
+Use the ordinary request with one of the two policies, `build: int4`, the W4A8 mode,
+both residencies `resident`, and the sealed quantized reference of the same mode.
+Omit `limits_reference`. `diagnostic.json` holds the result in `comparison`, whose
+`accepted` is true only if all steps pass and every control is refused. Otherwise
+the job fails. `comparison` also holds every count, the SHA-256 digest of each captured
+file and, for each layer, raw operands of position 17166 of the long case. These allow
+the quantizer, one projection, RMSNorm and RoPE to be recomputed from the published
+weights. A failed check prints the same report, with `accepted` false, the number of
+failures and the first 100, to `components.stdout.log`. The failed job keeps that log
+in its diagnostic artifact. The outer `accepted` stays false because this check alone cannot
+qualify the model. No release check reads this result.
+
 ## Candle W8A16 window diagnostic
 
 Select `glimmer-w8a16-components-gpu1-v3` on the manual native route with
