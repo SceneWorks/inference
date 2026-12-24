@@ -240,6 +240,71 @@ fn held(provider: &LlamaProvider, target: &TappedCausalLm<'_>, ids: &[i32]) -> V
         .collect()
 }
 
+/// What a long drafted reply leaves in memory between two releases. It runs the serving loop itself,
+/// without the stop tokens, so that the reply always reaches the window.
+fn footprint(
+    provider: &LlamaProvider,
+    target: &TappedCausalLm<'_>,
+    draft: &BlockDraft,
+    ids: &[i32],
+) -> Value {
+    use crate::decode::{engine, footprint, GenerationConfig};
+    let [prompt, new, depth] = record::REPLY;
+    let ids = &ids[..prompt as usize];
+    let route = SpeculativeRoute::BlockDraft {
+        width: depth as usize,
+    };
+    let price = provider
+        .speculative_request_bytes(route, None, ids.len(), new, 0)
+        .unwrap();
+    let _held = provider.step_memory([(ids.len(), new)], route).unwrap();
+    mlx_rs::memory::clear_cache();
+    let start = footprint::now();
+    let mut cache = target.new_cache();
+    let out = {
+        let _piece = crate::models::llama::PrefillPiece::begin();
+        target
+            .forward(&mut cache, &input_ids(ids), 0, LogitsScope::Last, true)
+            .unwrap()
+    };
+    materialize_all([&out.logits, out.hidden.as_ref().unwrap()]).unwrap();
+    glimmer::end_prefill(&[&out.logits, out.hidden.as_ref().unwrap()]).unwrap();
+    let config = GenerationConfig {
+        max_new_tokens: new as usize,
+        sampling: SamplingParams::default(),
+        seed: Some(0),
+        stop_tokens: Vec::new(),
+    };
+    let (run, samples) = footprint::during(|| {
+        engine::generate_speculative(
+            target,
+            &mut crate::decode::block_draft::BlockDraftProposer::new(draft),
+            engine::SpeculativePrompt::Prefilled {
+                cache: &mut cache,
+                logits: out.logits,
+                hidden: out.hidden,
+                history: ids,
+                position_delta: 0,
+            },
+            &config,
+            depth as usize,
+            &core_llm::CancelFlag::new(),
+            &mut |_| {},
+            engine::EngineOptions::default(),
+        )
+        .unwrap()
+    });
+    assert_eq!(run.output.tokens.len(), new as usize);
+    let counts = [run.stats.verify_steps, run.stats.accepted];
+    record::footprint(
+        record::REPLY,
+        price,
+        start,
+        counts.map(|n| n as u64),
+        &samples,
+    )
+}
+
 /// Every depth on each case. A request limited to one token runs before the whole one, with the
 /// same stored prefix, so that their difference is the time of the later tokens.
 fn served(provider: &LlamaProvider, proof: &NativeProof) -> Vec<Value> {
@@ -313,5 +378,8 @@ pub(in super::super) fn diagnostic(provider: &LlamaProvider, proof: &NativeProof
     } else {
         Vec::new()
     };
-    record::generation(steps, drafted, kept, served(provider, proof))
+    let long = footprint(provider, &target, draft, &ids);
+    record::publish("footprint", &long);
+    mlx_rs::memory::clear_cache();
+    record::generation(steps, drafted, kept, long, served(provider, proof))
 }

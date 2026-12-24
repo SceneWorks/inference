@@ -19,6 +19,9 @@ ROWS = (1, 2, 3, 4, 5, 7, 9, 13)
 PROPOSALS = (1, 2, 3, 4, 6, 8, 12)
 CASES = ('image', 'long')
 HELD, HELD_TOKENS = ('plain', 'changing', 'changing_unchecked'), 256
+# A drafted reply after a short prompt: prompt tokens, new tokens, depth. One release follows the first step,
+# and one each 256 tokens.
+REPLY, RELEASES = (20, 2064, 12), 9
 DEPTHS = (0, 1, 2, 3, 4, 6, 8, 12)
 # Plain decoding and the draft each fill their own stored prefix once.
 REQUESTS = tuple((case, kind, depth) for case in CASES for depth in DEPTHS
@@ -26,6 +29,7 @@ REQUESTS = tuple((case, kind, depth) for case in CASES for depth in DEPTHS
 SOURCES = ('scripts/ci/glimmer_kernel_probe.py', 'scripts/ci/glimmer_mlx_speed_probe.py',
            'crates/layers/mlx-layers/src/block_gemv.rs', 'crates/layers/mlx-layers/src/glimmer_q8.rs',
            'crates/layers/mlx-layers/src/attention.rs', 'crates/llm/mlx-llm/src/decode/step_memory.rs',
+           'crates/llm/mlx-llm/src/decode/mod.rs', 'crates/llm/mlx-llm/src/models/block_draft.rs',
            'crates/llm/mlx-llm/src/provider/glimmer_proof/record.rs',
            'crates/llm/mlx-llm/src/provider/glimmer_draft_proof/serving.rs',
            'crates/llm/mlx-llm/src/provider/glimmer_draft_proof/serving/speed.rs')
@@ -40,6 +44,7 @@ BF16_NOTE = 'held is empty: BF16 has no check between its steps.'
 NOTES = ('Decoding time is the whole request less the one that stops after its first token, with the same stored prefix.',
          'held.grown_mb is the most that MLX held before a step beyond the start of the run; limit_mb is what the check allows.',
          'held compares changing row counts with and without the check: the time between them is the whole cost of the releases.',
+         'footprint holds what MLX and the process hold just before each release, beyond the start of the request. The price covers both.',
          'rows_equal compares each row of a block with the lone step at the same position.')
 
 
@@ -108,6 +113,24 @@ def read_held(held):
     return result
 
 
+def read_footprint(part):
+    """What a long drafted reply leaves in memory just before each release."""
+    from scripts.ci.glimmer_kernel_probe import count, exact
+    exact(part, ('prompt_tokens', 'new_tokens', 'depth', 'price_bytes', 'start', 'verify_steps', 'accepted_tokens', 'samples'), 'footprint')
+    if (part['prompt_tokens'], part['new_tokens'], part['depth']) != REPLY or len(part['start']) != 2 or len(part['samples']) != RELEASES:
+        raise ValueError('wrong speed probe footprint')
+    for value in (part['price_bytes'], part['verify_steps'], *part['start']):
+        count(value, 1)
+    count(part['accepted_tokens'])
+    grown = []
+    for i, sample in enumerate(part['samples']):
+        if len(sample) != 3 or not (1 if i == 0 else 256*i) <= count(sample[0]) <= 256*i+REPLY[2]+1:
+            raise ValueError('wrong speed probe footprint sample')
+        grown.append(dict(tokens=sample[0], mlx_mb=round((count(sample[1], 1)-part['start'][0])/1e6),
+                          process_mb=round((count(sample[2], 1)-part['start'][1])/1e6)))
+    return dict(price_mb=round(part['price_bytes']/1e6), verify_steps=part['verify_steps'], accepted=part['accepted_tokens'], grown=grown)
+
+
 def read_served(served):
     """Each case and depth with its decoding time and its speed against plain decoding."""
     from scripts.ci.glimmer_kernel_probe import count, exact
@@ -147,7 +170,7 @@ def summarize(request, generation):
     """Check every measured value and reduce it. This never decides anything."""
     from scripts.ci.glimmer_kernel_probe import count, exact
     route('draft', request)
-    exact(generation, ('accepted', 'steps', 'draft', 'held', 'served'), 'generation')
+    exact(generation, ('accepted', 'steps', 'draft', 'held', 'footprint', 'served'), 'generation')
     if generation['accepted'] is not False:
         raise ValueError('wrong speed probe result')
     drafted = [*(('committed_context', n) for n in ROWS), *(('proposal', n) for n in PROPOSALS)]
@@ -162,4 +185,4 @@ def summarize(request, generation):
     if bf16 and generation['held'] != []:
         raise ValueError('wrong speed probe memory runs')
     return dict(accepted=False, steps=read_steps(generation['steps']), draft=draft, held=[] if bf16 else read_held(generation['held']),
-                served=read_served(generation['served']), notes=(*NOTES, BF16_NOTE) if bf16 else NOTES)
+                footprint=read_footprint(generation['footprint']), served=read_served(generation['served']), notes=(*NOTES, BF16_NOTE) if bf16 else NOTES)

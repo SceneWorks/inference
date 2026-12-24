@@ -110,6 +110,8 @@ class SpeedProbe(unittest.TestCase):
         self.assertEqual([(s['case'], s['depth']) for s in result['served']], [(c, d) for c in ('image', 'long') for d in (0, 1, 2, 3, 4, 6, 8, 12)])
         self.assertEqual([(h['name'], h['grown_mb'], h['limit_mb'], h['releases']) for h in result['held']],
                          [('plain', 1074, 2147, 3), ('changing', 1074, 2147, 3), ('changing_unchecked', 1074, 0, 0)])
+        self.assertEqual((result['footprint']['price_mb'], len(result['footprint']['grown'])), (3221, 9))
+        self.assertEqual(result['footprint']['grown'][-1], dict(tokens=2048, mlx_mb=1082, process_mb=1074))
         for row in result['served']:
             # The record makes 20 later tokens take 200 ms.
             self.assertEqual((row['decode_ms_per_token'], row['speed_against_plain'], row['same_tokens']), (10, 1, True))
@@ -130,7 +132,8 @@ class SpeedProbe(unittest.TestCase):
             return result
         for path, value in ((('accepted',), True), (('steps', 0, 'ns'), [1]), (('steps', 0, 'rows'), 2),
                             (('steps', 0, 'compared'), 1), (('steps', 0, 'equal'), 99), (('draft', 1, 'rows'), 9),
-                            (('served', 0, 'kind'), 'whole'), (('served', 0, 'generated_tokens'), 2), (('served', 2, 'requested_depth'), 5),
+                            (('served', 0, 'kind'), 'whole'), (('footprint', 'depth'), 3),
+                            (('footprint', 'samples', 8, 0), 2062), (('footprint', 'samples', 0, 1), 0), (('footprint', 'price_bytes'), 0), (('served', 0, 'generated_tokens'), 2), (('served', 2, 'requested_depth'), 5),
                             (('served', 1, 'same_tokens'), 1), (('served', 1, 'releases'), -1), (('held', 0, 'name'), 'changing'),
                             (('held', 0, 'most_bytes'), 1), (('held', 0, 'limit_bytes'), 0), (('held', 2, 'limit_bytes'), 5), (('served', 1, 'elapsed_ns'), 1.5)):
             with self.subTest(path=path), self.assertRaises(ValueError):
@@ -231,7 +234,7 @@ class SpeedProbe(unittest.TestCase):
                 self.assertEqual(json.loads(line.removeprefix('GLIMMER_SPEED_PROBE steps ')), generation()['steps'])
                 self.assertFalse((root/'glimmer-draft-native-7-1/diagnostic.json').exists())
         body = (g.ROOT/speed.SOURCES[-1]).read_text(encoding='utf-8')
-        for part in ('publish("steps"', 'publish("draft"', 'publish("held"', 'publish("request"'):
+        for part in ('publish("steps"', 'publish("draft"', 'publish("held"', 'publish("footprint"', 'publish("request"'):
             self.assertIn(part, body)
         upload = (g.ROOT/g.workflow('draft')).read_text(encoding='utf-8').split('Retain separate unaccepted native diagnostics', 1)[1]
         self.assertIn('glimmer-draft-native-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}\n', upload)

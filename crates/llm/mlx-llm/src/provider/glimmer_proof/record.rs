@@ -88,6 +88,23 @@ pub(in crate::provider) mod speed {
             "releases":held.released.0,"release_ns":held.released.1})
     }
 
+    /// A drafted reply after a short prompt. It is 16 tokens longer than the window, so that the
+    /// last periodic release sees the draft's context full.
+    pub const REPLY: [u32; 3] = [20, 2_048 + 16, 12];
+
+    /// `start` is before the prompt. It and each sample hold what MLX holds and the process
+    /// footprint. A sample is taken just before a release and starts with the tokens so far.
+    pub fn footprint(
+        [prompt, new, depth]: [u32; 3],
+        price: u64,
+        start: [u64; 2],
+        [verified, accepted]: [u64; 2],
+        samples: &[[u64; 3]],
+    ) -> Value {
+        json!({"prompt_tokens":prompt,"new_tokens":new,"depth":depth,"price_bytes":price,"start":start,
+            "verify_steps":verified,"accepted_tokens":accepted,"samples":samples})
+    }
+
     pub fn measurement(name: &str, rows: i32, ns: &[u64]) -> Value {
         json!({"name":name,"rows":rows,"ns":ns})
     }
@@ -117,9 +134,11 @@ pub(in crate::provider) mod speed {
         steps: Vec<Value>,
         draft: Vec<Value>,
         kept: Vec<Value>,
+        footprint: Value,
         served: Vec<Value>,
     ) -> Value {
-        json!({"accepted":false,"steps":steps,"draft":draft,"held":kept,"served":served})
+        json!({"accepted":false,"steps":steps,"draft":draft,"held":kept,"footprint":footprint,
+            "served":served})
     }
 
     /// Print one finished part. The test's stdout is uploaded even when the run or its report
@@ -314,7 +333,11 @@ fn the_speed_probe_record_matches_the_controller_fixture() {
             held(name, &run)
         })
         .to_vec();
-    let generation = generation(steps, draft, kept, requests);
+    let samples: Vec<_> = (0..=8)
+        .map(|i| [(256 * i).max(2), (50 << 30) + (i << 20), 51 << 30])
+        .collect();
+    let footprint = footprint(REPLY, 3 << 30, [49 << 30, 50 << 30], [900, 1_163], &samples);
+    let generation = generation(steps, draft, kept, footprint, requests);
     let manifest: Value = serde_json::from_str(include_str!(
         "../../../../../../release/glimmer-official-manifest.json"
     ))
