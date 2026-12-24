@@ -249,6 +249,26 @@ class ToyDraft(Child):
         self.assertEqual(first("control-window", "layer0_q_rope", "layer0_context_v", "layer0_attn_post"), [False, False, True])
         self.assertEqual(first("control-rope-bf16", "layer0_q_norm", "layer0_context_k_rope"), [False, True])
 
+    def test_the_difference_flag_is_true_for_every_real_control_and_false_for_v0(self):
+        shapes, units = {}, art.units
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for case in self.cases:
+                ids = None
+                for role in ("v0", *("control-" + name for name in rules.CONTROLS["draft"])):
+                    got, _ = self.output(role, case, ids)
+                    ids = got["candidate_ids"] if ids is None else ids
+                    heads = {"bf16": {key: got.pop(key) for key in ("raw_logits", "candidate_ids", "selector_scores", "actual_selector_scores")}}
+                    shapes[case["name"]] = {name: list(matrix.shape) for name, matrix in {**got, **heads["bf16"]}.items() if name != "actual_selector_scores"}
+                    with patch.object(fmt, "matrix_shapes", return_value=shapes[case["name"]]):
+                        self.model.write_draft(root / role, case, got, heads)
+            v0 = art.locate(root, "draft", "v0", "bf16")
+            with patch.object(fmt, "matrix_shapes", side_effect=lambda case: shapes[case["name"]]), patch.dict(units._cache, clear=True):
+                for name in rules.CONTROLS["draft"]:
+                    role = "control-" + name
+                    self.assertIs(units.differs("draft", role, art.locate(root, "draft", role, "bf16"), v0), True, name)
+                    self.assertIs(units.differs("draft", role, v0, v0), False, name)
+
     def test_every_output_scores_the_sealed_candidates(self):
         case = self.cases[0]
         ids = self.torch.arange(16).expand(3, 16).clone()

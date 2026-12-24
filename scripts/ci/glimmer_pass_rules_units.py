@@ -197,3 +197,99 @@ class Shadow:
     def measure(self, files):
         """{unit: [distances, same bytes as S, all zero]}. Raises Refused for a missing or nonfinite value."""
         return self.measure_data(load(self.kind, files))
+
+
+# --- Does a control change anything? -------------------------------------------------------------------------------
+
+BLOCK_PLANES = ("attn_pre", "q_norm", "q_rope", "k_norm", "k_rope", "attn_post", "mlp_pre", "mlp_post", "residual")
+DOWN_51 = "model.language_model.layers.51.mlp.down_proj"
+GATE_0 = "model.language_model.layers.0.self_attn.gate_proj"
+
+
+def _onward(layer, plane):
+    """Draft matrices that a change of one block plane reaches."""
+    names = [f"layer{i}_{name}" for i in range(layer, 5) for name in BLOCK_PLANES]
+    return names[names.index(f"layer{layer}_{plane}"):] + ["block_hidden", "selector_hidden", "raw_logits", "selector_scores"]
+
+
+def _draft_reach(control):
+    keys = [f"layer{i}_context_{name}" for i in range(5) for name in ("k_norm", "k_rope", "v")]
+    rotary = ["layer0_q_rope", "layer0_k_rope", *_onward(0, "attn_post")]
+    names = set({
+        "rope-bf16": [name for name in keys if name.endswith("k_rope")] + rotary, "block-position": rotary,
+        "context-row": ["context_fc", "context_norm", *keys, *_onward(0, "attn_post")],
+        "projection-skip": _onward(2, "mlp_post"), "no-previous-row": _onward(3, "mlp_pre"), "one-head": _onward(2, "attn_post"),
+        "conv-group": _onward(4, "attn_pre"), "window": _onward(0, "attn_post")}[control])
+    # Only this case has a context row at the end of the window.
+    cases = ("window",) if control == "window" else tuple(case["name"] for case in draft_fmt.CASES)
+    return {case: [unit for name, unit in table("draft").items()
+                   if name.split(".")[0] == case and name.split(".", 1)[1].split("[")[0] in names] for case in cases}
+
+
+def _training_reach(control):
+    result = {}
+    for objective in training.OBJECTIVES:
+        names = [name for name in table("training") if name.startswith(objective + ".")]
+        if control == "gate-detached":
+            # The factors of the detached gate itself. Its forward values stay.
+            names = [name for name in names if "layers.0.self_attn.gate_proj." in name]
+        elif control == "gradient-negated":
+            # The second moment is a square, so it stays.
+            names = [name for name in names if "layers.0.self_attn.k_proj." in name and ".v." not in name]
+        elif control.startswith("lora-"):
+            # The base policy has no adapter.
+            names = [name for name in names if not name.startswith(("grpo.base", "grpo.reference"))]
+        elif control not in ("rope-bf16", "position-gap", "projection-skip", "one-head", *rules.BF16_ONLY):
+            raise KeyError(control)
+        result[objective] = [table("training")[name] for name in names]
+    return result
+
+
+def _adapter_reach(control):
+    shapes = adapter_fmt.witness_shapes()
+
+    def planes(targets, *names):
+        return [Unit(adapter.witness_file(target, name), 0, shapes[target][name][1], "worst") for target in targets for name in names]
+
+    # A changed residual is not graded, so section 9 judges these three controls by the witness recomputation. Its planes count.
+    edited = {"lora-scale": [GATE_0], "lora-skip": [DOWN_51], "lora-negated": list(shapes)}
+    result = {"residual": planes(edited[control], "residual", "adapted")} if control in edited else {}
+    if control == "wrong-row":
+        return {target: planes([target], *GRADED_PLANES) for target in shapes}
+    if control == "one-channel":
+        return {DOWN_51: planes([DOWN_51], "base")}
+    if control in ("lora-scale", "lora-negated", "projection-skip", "one-head", "kv-unquantized"):
+        result["layer 51"] = planes([target for target in shapes if ".layers.51." in target], *GRADED_PLANES)
+    if not result:
+        raise KeyError(control)
+    return result
+
+
+def reach(kind, control):
+    """{place: units} that one control should change. A place is an objective, a draft case or a set of adapter targets."""
+    return dict(training=_training_reach, draft=_draft_reach, adapter=_adapter_reach)[kind](control)
+
+
+def baseline(role):
+    """The output that one control is compared with: the same activations without the control. V0 has BF16, S has FP32."""
+    return "s" if role.endswith("-fp32") else "v0"
+
+
+def control_name(role):
+    return role.removeprefix("control-").removesuffix("-fp32")
+
+
+def differs(kind, role, files, base, stopped=()):
+    """True when the control changed a value in every place it should reach. Nothing else about the change is returned.
+
+    An objective that stopped has no values. V0 and S completed both, so that place has changed.
+    """
+    np = numpy()
+
+    def values(lookup, unit):
+        with Path(lookup(unit.file)).open("rb") as stream:
+            stream.seek(4 * unit.offset)
+            return np.frombuffer(stream.read(4 * unit.count), "<f4")
+
+    return all(place in stopped or any(not np.array_equal(values(files, unit), values(base, unit)) for unit in units)
+               for place, units in reach(kind, control_name(role)).items())

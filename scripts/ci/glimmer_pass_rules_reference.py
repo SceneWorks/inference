@@ -1,7 +1,8 @@
 """Plan and supervise one reference campaign of the locked v3 pass rules (SW-7687).
 
-A request may add `rehearsal: true`, which computes no score, or `report_only`, which repeats the report on raw rows that
-an earlier run of the same source left on the runner.
+A request may add `rehearsal: true`, which computes no score, `report_only`, which repeats the report on raw rows that an
+earlier run of the same source left on the runner, or `upload_only`, which sends its finished artifacts again. A campaign
+whose seeds already gave a score does not start.
 """
 from __future__ import annotations
 
@@ -37,7 +38,7 @@ FIELD = "glimmer_qualification_request"
 WORKFLOW = artifact.WORKFLOW
 CHILD = "scripts/ci/glimmer_pass_rules_model.py"
 FIELDS = {"selection", "source_sha", "gpu", "download_missing", "kind", "build", "mode", "input", "references"}
-OPTIONAL = {"rehearsal", "report_only"}
+OPTIONAL = {"rehearsal", "report_only", "upload_only"}
 # Draft bodies of section 5.3. Each head names the sealed reference that V0 must reproduce.
 BODIES = {
     "bf16": {"bf16": ("candle-cuda", "bf16", "native-bf16kv")},
@@ -84,12 +85,13 @@ def exact_request(request, source):
         inputs.permission(ROOT)
     if request.get("rehearsal", True) is not True:
         raise ValueError("a rehearsal says exactly rehearsal: true")
-    resume = request.get("report_only")
-    if resume is not None or "report_only" in request:
-        if (not isinstance(resume, dict) or set(resume) != {"run_id", "run_attempt", "manifest_sha256"}
+    for field, sha in (("report_only", "manifest_sha256"), ("upload_only", "receipt_sha256")):
+        resume = request.get(field)
+        if field in request and (
+                not isinstance(resume, dict) or set(resume) != {"run_id", "run_attempt", sha}
                 or any(type(resume[key]) is not int or resume[key] < 1 for key in ("run_id", "run_attempt"))
-                or not isinstance(resume["manifest_sha256"], str) or not re.fullmatch("[0-9a-f]{64}", resume["manifest_sha256"])):
-            raise ValueError("a report_only request names one run, its attempt and the manifest of its raw rows")
+                or not isinstance(resume[sha], str) or not re.fullmatch("[0-9a-f]{64}", resume[sha])):
+            raise ValueError(f"a {field} request names one run, its attempt and one {sha}")
     names = reference_names(request["kind"], request["build"], request["input"])
     if not isinstance(request["references"], dict) or set(request["references"]) != set(names):
         raise ValueError(f"this pass rule campaign binds exactly {', '.join(names)}")
@@ -105,7 +107,12 @@ def exact_request(request, source):
 
 def executed_request(request):
     """The request of the child. A report_only request repeats only what follows it."""
-    return {key: value for key, value in request.items() if key != "report_only"}
+    return {key: value for key, value in request.items() if key not in ("report_only", "upload_only")}
+
+
+def computed_request(request):
+    """The request of the run that made the artifacts. An upload_only request only sends them again."""
+    return {key: value for key, value in request.items() if key != "upload_only"}
 
 
 def caller_route(text):
@@ -271,6 +278,50 @@ def repeat_request(plan_document, execution):
     return json.dumps(dict(executed_request(plan_document["request"]), report_only=execution), separators=(",", ":"))
 
 
+def upload_request(request, receipt):
+    """The request that only sends the finished artifacts of one receipt again."""
+    if "upload_only" not in request:
+        request = dict(request, upload_only=dict(run_id=receipt["run_id"], run_attempt=receipt["run_attempt"],
+                                                 receipt_sha256=custody.receipt_sha256(receipt)))
+    return request
+
+
+def resend(plan_document, folder, out, rows, run_id, attempt):
+    """Put the finished artifacts of an earlier run in place for another upload. Computes no result."""
+    receipt = custody.finished(folder, plan_document["request"]["upload_only"], out, rows)
+    (out / "receipt.json").unlink()
+    write(out / "receipt.json", dict(receipt, plan=plan_document, plan_sha256=quant.plan_sha256(plan_document), run_id=run_id,
+                                     run_attempt=attempt))
+    return artifact.verify_directory(out, dict(source_sha=plan_document["source"]["revision"], run_id=run_id, run_attempt=attempt))["report"]
+
+
+def rehearse_repeats(plan_document, folder, ledger, work, receipt, run_id, attempt):
+    """The two steps that protect the seeds, on this host: a second start is refused, and the upload can be repeated."""
+    request = plan_document["request"]
+    try:
+        custody.refuse(ledger, request)
+    except custody.SeedsUsed:
+        pass
+    else:
+        raise ValueError("the ledger would let used seeds run again")
+    again, repeat = work / "again", upload_request(request, receipt)
+    for name in ("main", "rows"):
+        (again / name).mkdir(parents=True)
+    resend(document(repeat, plan_document["source"]), folder, again / "main", again / "rows", run_id, attempt)
+    shutil.rmtree(again)
+
+
+def announce(complete_out, summary):
+    """Write the job summary, print how to repeat a failed upload, and start the uploads."""
+    with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
+        stream.write(summary)
+    receipt = quant_artifact.read_json(complete_out / "receipt.json")
+    print("Both artifacts are kept on the runner. If an upload fails, repeat only the upload from the same commit with: "
+          + json.dumps(upload_request(receipt["plan"]["request"], receipt), separators=(",", ":")), flush=True)
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+        print("complete=true", file=stream)
+
+
 def run(plan_document):
     request, source = plan_document["request"], plan_document["source"]["revision"]
     require_caller(os.environ, request, source)
@@ -285,6 +336,15 @@ def run(plan_document):
     # The raw rows live outside RUNNER_TEMP until both uploads are verified.
     folder, store, execution, complete = custody.parent(os.environ), None, None, False
     try:
+        if "upload_only" in request:
+            report = resend(plan_document, folder, out, rows, run_id, attempt)
+            announce(out, rehearsal.summary(out) if request.get("rehearsal") else artifact.summary(report))
+            complete = True
+            if report["valid"] is not True and not request.get("rehearsal"):
+                raise ValueError(report["outcome"])
+            return
+        if not request.get("rehearsal"):
+            custody.refuse(folder, request, request.get("report_only"))
         write(work / "plan.json", plan_document)
         write(work / "policy.json", plan_document["policy"])
         references, limits = fetch_references(request, work, source)
@@ -307,16 +367,19 @@ def run(plan_document):
         device, supervision = evidence["device"], evidence["supervision"]
         for name in ("child.json", "device.json"):
             shutil.copyfile(store / name, out / name)
-        raw, child, predicted = store / "raw", quant_artifact.read_json(out / "child.json"), None
+        raw, child, problems = store / "raw", quant_artifact.read_json(out / "child.json"), []
+        # The numbers of a rehearsal are synthetic, so they are no score, and its ledger is a temporary one.
+        ledger, marker = (work, "rehearsed") if request.get("rehearsal") else (folder, custody.SCORED)
         context = dict(v2=limits, adapter=plan_document["adapter"], draft_snapshot=assistant,
-                       # The numbers of a rehearsal are synthetic, so they are no score.
-                       scored=store / ("rehearsed" if request.get("rehearsal") else custody.SCORED),
+                       scored=custody.Scored(ledger, store, request, source, execution, marker),
                        receipts={name: item[0] / "receipt.json" for name, item in references.items()})
         if request.get("rehearsal"):
-            raw, child, predicted = rehearsal.run(request, store, out, child, device, supervision, plan_document["policy"])
+            raw, child, problems = rehearsal.run(request, store, out, child, device, supervision, plan_document["policy"])
             (out / "child.json").unlink()
             write(out / "child.json", child)
         report = artifact.compute_report(request, raw, out, child, context)
+        # A finished report also uses up its seeds when set A was unusable and no limit exists.
+        context["scored"].touch()
         published = artifact.publish(request, raw, out, rows)
         write(out / "receipt.json", dict(
             schema=SCHEMA, plan=plan_document, plan_sha256=quant.plan_sha256(plan_document), run_id=run_id,
@@ -324,17 +387,17 @@ def run(plan_document):
             references={name: item[1] for name, item in references.items()}, rows=published,
             files={name: digest(out / name) for name in sorted(artifact.main_names(request))}, **evidence))
         bound = artifact.verify_directory(out, dict(source_sha=source, run_id=run_id, run_attempt=attempt))
+        # From here on both artifacts outlive this job, whatever happens to the uploads.
+        custody.keep(store, out, rows)
         if request.get("rehearsal"):
             print(json.dumps(dict(recomputed_from_rows=artifact.verify_rows(bound, rows, context))), flush=True)
-        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
-            stream.write(rehearsal.summary(out) if request.get("rehearsal") else artifact.summary(report))
-        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
-            print("complete=true", file=stream)
+            rehearse_repeats(plan_document, folder, ledger, work, quant_artifact.read_json(out / "receipt.json"), run_id, attempt)
+        announce(out, rehearsal.summary(out) if request.get("rehearsal") else artifact.summary(report))
         complete = True
         if request.get("rehearsal"):
             print((out / artifact.REHEARSED).read_text(encoding="utf-8"))
-            if predicted > plan_document["policy"]["deadlineSeconds"]:
-                raise ValueError(f"the campaign needs about {predicted} s, more than its deadline")
+            if problems:
+                raise ValueError("; ".join(problems))
             return
         print(json.dumps(dict(valid=report["valid"], outcome=report["outcome"], device=device)))
         if report["valid"] is not True:
@@ -347,9 +410,11 @@ def run(plan_document):
         else:
             write(failure, dict(accepted=False, kind=SELECTION, coordinate=coordinate, failure=type(error).__name__,
                                 message=str(error)[:2000]))
-        scored = store is not None and (store / custody.SCORED).exists()
+        used, resumed = isinstance(error, custody.SeedsUsed), {"report_only", "upload_only"} & set(request)
+        scored = used or "upload_only" in request and not request.get("rehearsal") or store is not None and (store / custody.SCORED).exists()
         write(failure.with_name("scores.json"), dict(
-            scores_exist=scored, report_complete=complete, raw_rows=execution, may_repeat_seeds=not scored and not complete,
+            scores_exist=scored, report_complete=complete, raw_rows=execution,
+            may_repeat_seeds=not scored and not complete and (store is not None or not resumed),
             note="Section 9: the same seeds may be repeated only while no score exists. With raw_rows set, repeat only the report."))
         for source_folder in (out, *(() if store is None else (store,))):
             for path in sorted(source_folder.iterdir()):
@@ -357,7 +422,7 @@ def run(plan_document):
                 target = failure.with_name(path.name)
                 if path.is_file() and not target.exists():
                     shutil.copyfile(path, target)
-        if execution is not None and not complete:
+        if execution is not None and not complete and not used:
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
                 stream.write("## The report crashed, and the raw rows are safe on the runner\n\nDo not repeat the campaign. Dispatch this "
                              f"request on the same commit:\n\n```json\n{repeat_request(plan_document, execution)}\n```\n")
@@ -375,9 +440,16 @@ def release(request, source):
     receipt = quant_artifact.read_json(Path(os.environ["RUNNER_TEMP"]) / f"{SELECTION}-{run_id}-{attempt}" / "receipt.json")
     if receipt["plan"]["request"] != request:
         raise ValueError("the uploaded campaign belongs to another request")
-    custody.release(custody.parent(os.environ), receipt["execution"], source, run_id, attempt, {
-        SELECTION: (os.environ["MAIN_ID"], os.environ["MAIN_SHA256"]),
-        SELECTION + "-rows": (os.environ["ROWS_ID"], os.environ["ROWS_SHA256"])})
+    try:
+        custody.release(custody.parent(os.environ), receipt["execution"], source, run_id, attempt, {
+            SELECTION: (os.environ["MAIN_ID"], os.environ["MAIN_SHA256"]),
+            SELECTION + "-rows": (os.environ["ROWS_ID"], os.environ["ROWS_SHA256"])})
+    except Exception:
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
+            stream.write("## An upload is not verified, and the results are safe on the runner\n\nDo not repeat the campaign. Dispatch this "
+                         f"request on the same commit. It sends the same files and computes nothing:\n\n```json\n"
+                         f"{json.dumps(upload_request(request, receipt), separators=(',', ':'))}\n```\n")
+        raise
 
 
 if __name__ == "__main__":

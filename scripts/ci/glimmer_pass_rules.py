@@ -25,12 +25,13 @@ REHEARSAL = "rehearsal"
 SEEDS = {
     "first": dict(a=(1001, 1032), b=(2001, 2199), d1=(3001, 3016), d2=(3101, 3132), f=(4001, 4032)),
     "second": dict(a=(5001, 5032), b=(5101, 5299), d1=(5301, 5316), d2=(5401, 5432), f=(5501, 5532)),
-    # Not in the document. A rehearsal uses these numbers so that it never sees an output of a campaign.
-    REHEARSAL: dict(a=(9101, 9102), b=(9103, 9104), d1=(9105, 9105), d2=(9001, 9004), f=(9106, 9106)),
+    # Not in the document. A rehearsal uses these numbers so that it never sees an output of a campaign. The sets are as
+    # large as the real ones, so its report, its files and its uploads are too. rehearsal_roles() names what the child runs.
+    REHEARSAL: dict(a=(9101, 9132), b=(9201, 9399), d1=(9401, 9416), d2=(9001, 9032), f=(9501, 9532)),
 }
 # The v2 limits of the second training input come from V1..V8 on that input. They belong to no set of this document.
 LIMIT_SEEDS = tuple(range(1, 9))
-ADAPTER_B = {"first": (2001, 2099), "second": (5101, 5199)}
+ADAPTER_B = {"first": (2001, 2099), "second": (5101, 5199), REHEARSAL: (9201, 9299)}
 CEILINGS = {"training": dict(rows=10., factors=10., scalars=30., level=1.5),
             "draft": dict(worst=8., level=1.5), "adapter": dict(worst=8.)}
 # Scores that take the maximum over their units, and the units of a level.
@@ -67,8 +68,7 @@ class CampaignInvalid(ValueError):
 
 
 def seeds(kind, name, which="first"):
-    short = kind == "adapter" and name == "b" and which in ADAPTER_B
-    first, last = ADAPTER_B[which] if short else SEEDS[which][name]
+    first, last = ADAPTER_B[which] if kind == "adapter" and name == "b" else SEEDS[which][name]
     return tuple(range(first, last + 1))
 
 
@@ -100,7 +100,7 @@ def limit_roles(kind, which):
 
 def rehearsal_roles(kind, mode="", which="first"):
     """What the child runs in a rehearsal: one output of every kind of role, every tile count and every control."""
-    d2 = [f"d2-{seed}" for seed in seeds(kind, "d2", REHEARSAL)]
+    d2 = [f"d2-{seed}" for seed in seeds(kind, "d2", REHEARSAL)[:4]]
     names = [f"control-{name}{half}" for name in controls(kind, mode)
              for half in (("", "-fp32") if kind == "training" and name not in BF16_ONLY else ("",))]
     return ("s", "v0", *limit_roles(kind, which)[:1], f"a-{seeds(kind, 'a', REHEARSAL)[0]}", *d2, d2[0] + "-fp32", *names)
@@ -127,9 +127,6 @@ def role_set(role):
 
 def published(kind, mode="", which="first"):
     """Outputs whose raw rows are published (section 7). Only hashes and errors exist for the others."""
-    if which == REHEARSAL:
-        # One output of a set and one control, so that a verifier recomputes every kind of entry.
-        return "s", "v0", f"a-{seeds(kind, 'a', which)[0]}", f"control-{next(iter(controls(kind, mode)))}"
     first = {f"{name}-{seed}" for name in sets(kind) for seed in seeds(kind, name, which)[:PUBLISHED_PER_SET]}
     return tuple(role for role in roles(kind, mode, which)
                  if role_set(role) in ("s", "v0", "control") or role.removesuffix("-fp32") in first)
@@ -412,7 +409,7 @@ def validate(kind, *, which="first", failures=(), limits=None, v0_refused, d, co
     """
     expected = controls(kind, mode)
     wanted = {f"{name}-{seed}" for name in ("d1", "d2") for seed in seeds(kind, name, which)}
-    if set(d) != wanted or set(old_d) != wanted or which != REHEARSAL and len(wanted) != VALIDATION_SIZE:
+    if set(d) != wanted or set(old_d) != wanted or len(wanted) != VALIDATION_SIZE:
         raise CampaignInvalid("validation needs exactly the 48 variants of D1 and D2")
     if set(controls_refused) != set(expected) or set(old_controls) != set(expected):
         raise CampaignInvalid("validation needs exactly the declared controls")

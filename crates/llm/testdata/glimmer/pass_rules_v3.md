@@ -39,10 +39,15 @@ maximum 0.20, cosine distance 0.005, KL, JS, NLL).
 - **The rules widen some current limits.** Section 8 says which and by how much.
 - An independent reviewer asked for changes to the first version of this document
   (commit `efb222dd6`). This version contains them. The reviewer used reference data only.
-- **Amendment 1, 2026-12-24.** It changes one condition of section 10.2 (b) and nothing else. The first locked version
+- **Amendment 1, 2026-12-24.** It changes one condition of section 10.2 (b) and adds one published flag. The first locked version
   (SHA-256 `0ab83bc3b51f43731158e1e678ce11d5dc24082a2b99220d86def50db7f333da`) said: "The binary is unchanged, proved
   by its hash." Every job builds in its own folder and that path is compiled into the binary, so equal hashes cannot
   be expected from two builds of the same source. The condition now compares what went into the build.
+  The flag stands beside each control, for each half and each draft head: did the control change the output that it is
+  compared with? That output is V0 for BF16 activations and S for FP32 activations, because S is the same run without the
+  control. The flag is true when at least one value differs in every place the control should reach: each training
+  objective, each draft case, or the adapter targets. No condition of section 9 reads it. A rehearsal
+  publishes the same flag for its own real outputs, without any size, and fails when a required control has a false one.
   The coordinator decided this before any limit campaign had run and before any native result had been graded with these
   rules. Only rehearsals had been started, and they compute no score. No formula, unit, seed, control, limit or ceiling
   changed, and neither did the permission for the second training input. A file cannot contain its own hash, so the new

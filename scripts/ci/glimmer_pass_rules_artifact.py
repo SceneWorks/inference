@@ -262,6 +262,7 @@ class Head:
         result = dict(head=self.head, label=label(self.request, self.head), limits_sha256=sealed, limits=campaign.document()["limits"],
                       ceilings=rules.CEILINGS[kind], old_rule=old, grades={},
                       fp32_limit=rules.FP32_LIMIT if kind == "training" else None)
+        result["controls_differ"] = self.controls_differ(rest)
         if kind == "adapter":
             result["ungraded_planes"] = self.ungraded_planes()
         if campaign.limits is not None:
@@ -306,6 +307,11 @@ class Head:
                     role: attempt_distances(units.plain(Path(self.paths(role)[name]).read_bytes()), s)
                     for role in self.records}
         return result
+
+    def controls_differ(self, roles):
+        """{control: did it change the output?}. It is published beside the control and decides nothing (Amendment 1)."""
+        return {role: units.differs(self.kind, role, self.files(role), self.files(units.baseline(role)),
+                                    tuple(self.child["incomplete"].get(role, ()))) for role in roles if rules.role_set(role) == "control"}
 
     def limit_ratios(self):
         """New limit over old limit, before any native result is graded (section 8)."""
@@ -399,6 +405,11 @@ def notes(request, heads):
     if request["kind"] == "draft":
         result.append("Candidate check: the condition `within twice the largest logit error of that row from the reference cutoff` "
                       "can never refuse a result whose IDs are the top 16 of its own logits. It follows by arithmetic (section 5.2).")
+    if request.get("rehearsal"):
+        result.append(f"controls_differ of this report belongs to synthetic copies of V0. {REHEARSED} holds the flags of the real outputs.")
+    else:
+        result += [f"Control finding, {head['label']}: {role} left a place unchanged that it should change. Section 9 does not read this."
+                   for head in heads.values() for role, changed in sorted(head["controls_differ"].items()) if not changed]
     if request["kind"] == "training":
         found = [f"{role}: {row['unit']} {row['metric']}" for head in heads.values() for role, graded in head["grades"].items()
                  if "fp32" in graded for row in graded["fp32"]["between_constants"]]
@@ -525,6 +536,29 @@ def verify_second_limits(root, receipt_rows):
     return document
 
 
+def verify_flags(kind, flags, records, shadow_sha256):
+    """The published hashes and errors contradict no control flag. verify_rows recomputes the flags from the rows."""
+    names = {unit: name for name, unit in units.table(kind).items()}
+    if set(flags) != {role for role in records if rules.role_set(role) == "control"}:
+        raise ValueError("the report does not say of every control whether it changed the output")
+    for role, flag in flags.items():
+        record, v0 = records[role], records["v0"]
+        shadow = units.baseline(role) == "s"
+        sealed = shadow_sha256 if shadow else v0["sha256"]
+
+        def moved(unit):
+            name = names.get(unit)
+            if name is None or record["errors"] is None or v0["errors"] is None:
+                return False
+            return record["errors"][name][0] != ([0.] * len(v0["errors"][name][0]) if shadow else v0["errors"][name][0])
+
+        places = [units_ for place, units_ in units.reach(kind, units.control_name(role)).items() if place not in record["missing"]]
+        surely = all(any(map(moved, members)) for members in places)
+        never = any(all(record["sha256"][unit.file] == sealed[unit.file] for unit in members) for members in places)
+        if type(flag) is not bool or flag and never or not flag and surely:
+            raise ValueError(f"the report misstates whether {role} changed the output")
+
+
 def verify_head(request, root, head, result, receipt_rows, child, factors):
     """Recompute s, T and the verdict from the published errors, and the units from the raw S and V0 rows.
 
@@ -555,6 +589,7 @@ def verify_head(request, root, head, result, receipt_rows, child, factors):
             published = receipt_rows.get(locate(Path(), kind, role, head)(name).as_posix())
             if published not in (None, sha):
                 raise ValueError("the error log binds other published rows")
+    verify_flags(kind, result["controls_differ"], records, shadow.sha256)
     campaign = rules.Campaign(kind, sealed, which)
 
     def step(name):
@@ -635,6 +670,8 @@ def verify_rows(bound, rows, context):
                         or not all(near(a, b, step.shadow.units[name]["peak"]) for a, b in zip(entry[0], logged[name][0]))
                         for name, entry in errors.items())):
                     raise ValueError(f"{role}: the logged errors do not follow from the rows")
+            if step.controls_differ(roles) != result["controls_differ"]:
+                raise ValueError("the report misstates whether a control changed the output")
             plain = [role for role in roles if role in result["old_rule"]]
             step.failures = ["see " + SECOND_LIMITS]
             for role, reason in step.old_rule(plain).items():
@@ -671,8 +708,16 @@ def verify_directory(root, coordinate, *, require_valid=None):
                     files={name: quant.file_digest(root / name) for name in sorted(names)})
     if receipt != expected or child["request"] != controller.executed_request(request) or child["schema"] != SCHEMA:
         raise ValueError("pass rule receipt identity or files differ")
-    execution = receipt["execution"]
-    if request.get("report_only", dict(execution, run_id=coordinate["run_id"], run_attempt=coordinate["run_attempt"])) != execution:
+    execution, first = receipt["execution"], coordinate
+    if "upload_only" in request:
+        # The files come from an earlier run. Only the plan and the run of its receipt were replaced.
+        first = request["upload_only"]
+        plan = controller.document(controller.computed_request(request), source)
+        original = dict(receipt, plan=plan, plan_sha256=hashlib.sha256(canonical(plan)).hexdigest(), run_id=first["run_id"],
+                        run_attempt=first["run_attempt"])
+        if hashlib.sha256(canonical(original)).hexdigest() != first["receipt_sha256"]:
+            raise ValueError("the repeated upload holds other results than the run it names")
+    if request.get("report_only", dict(execution, run_id=first["run_id"], run_attempt=first["run_attempt"])) != execution:
         raise ValueError("the receipt names another execution of the child")
     controller.verify_execution(receipt["plan"], device, receipt["supervision"], receipt["argv"])
     if set(report["heads"]) != set(heads(request)):

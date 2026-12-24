@@ -109,7 +109,8 @@ jobs:
           path: ${{ runner.temp }}/glimmer-pass-rules-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: warn
       # A campaign that fails its validation fails this job and still publishes every number. The raw rows stay on the
-      # runner until both uploads are verified, and a `report_only` request can repeat everything after the child.
+      # runner until both uploads are verified. An `upload_only` request sends the finished files again and computes
+      # nothing, and a `report_only` request repeats everything after the child.
       - name: Publish the sealed limits, every score and the S and V0 rows
         id: main1
         if: (success() || failure()) && steps.campaign.outputs.complete == 'true'

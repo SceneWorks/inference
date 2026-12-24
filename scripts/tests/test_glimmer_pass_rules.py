@@ -13,7 +13,7 @@ from scripts.ci import glimmer_pass_rules as rules, glimmer_pass_rules_units as 
 from scripts.ci import glimmer_second_inputs as inputs, glimmer_training_contract as contract
 
 # Amendment 1 changed only the binary condition of section 10.2. The first locked version was 0ab83bc3b51f43731158e1e678ce11d5dc24082a2b99220d86def50db7f333da.
-DOCUMENT_SHA256 = "8c444f7c9ad2dc6db8fbf43a409590de42473790ded3c843dca5974a0b91b483"
+DOCUMENT_SHA256 = "4cfa0f255c38fed906a2b092848708e8e48b009a8d95a9789bd02211602965d6"
 INF = math.inf
 
 
@@ -425,6 +425,11 @@ class Rehearsal(unittest.TestCase):
         for kind in rules.KINDS:
             used = {seed for name in ("a", "b", "d1", "d2", "f") for seed in rules.seeds(kind, name, rules.REHEARSAL)}
             self.assertFalse(used & document)
+
+    def test_its_report_and_uploads_are_as_large_as_those_of_a_campaign(self):
+        for kind, mode in (("training", ""), ("draft", "all"), ("adapter", "native-bf16kv"), ("adapter", "w4a8-q4kv")):
+            for made in (rules.roles, rules.published):
+                self.assertEqual(len(made(kind, mode, "first")), len(made(kind, mode, rules.REHEARSAL)), (kind, made.__name__))
 
     def test_it_covers_every_tile_count_and_control(self):
         found = {}

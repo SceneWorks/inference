@@ -2,9 +2,9 @@
 
 The child runs S, V0, one permuted variant, one structural variant per tile count, one of them with FP32 activations,
 and every control. Their seeds are in no table of the document. This module checks that those outputs are complete and
-finite. It measures no distance between them. The report, the uploads and the verification then run on synthetic outputs
-of the real size: every variant and control is a copy of V0, and S is V0 times 1 + 1/256. So every ratio is 1 by
-construction, the toy rule always fails, and nothing is learned about the campaign.
+finite, and says of every control only whether it changed the output. It publishes no distance. The report, the uploads and
+the verification then run on as many synthetic outputs as the campaign has: every variant and control is a copy of V0, and S
+is V0 times 1 + 1/256. So every ratio is 1 by construction, the toy rule always fails, and nothing is learned about the campaign.
 """
 from __future__ import annotations
 
@@ -54,6 +54,22 @@ def check(request, raw, child):
     return count
 
 
+def controls(request, raw, child):
+    """{head: {control: did it change the output?}} of the real outputs. No size, count or place of a change leaves this function."""
+    return {head: {role: units.differs(request["kind"], role, artifact.locate(raw, request["kind"], role, head),
+                                       artifact.locate(raw, request["kind"], units.baseline(role), head),
+                                       tuple(child["incomplete"].get(role, ())))
+                   for role in sorted(path.name for path in raw.iterdir()) if rules.role_set(role) == "control"}
+            for head in artifact.heads(request)}
+
+
+def findings(request, differ):
+    """(required, report only) controls that left a place unchanged. A required one fails the rehearsal, the other is named."""
+    equal = sorted({role for flags in differ.values() for role, changed in flags.items() if not changed})
+    table = rules.controls(request["kind"], request["mode"])
+    return tuple([role for role in equal if (table[units.control_name(role)] is None) is report_only] for report_only in (False, True))
+
+
 def project(request, seconds):
     """Seconds of all outputs of the campaign, from the outputs of this rehearsal."""
     permuted = seconds[f"a-{rules.seeds(request['kind'], 'a', rules.REHEARSAL)[0]}"]
@@ -84,25 +100,37 @@ def synthesize(request, raw, toy, child):
 def summary(out):
     """No score and no limit, because the report behind them is synthetic."""
     text = (out / artifact.REHEARSED).read_text(encoding="utf-8")
-    seconds = json.loads(text)["seconds"]
-    return "\n".join(["## Rehearsal: every output is complete and finite. No score was computed.", "", "| Output | Seconds |", "|---|---|",
+    value = json.loads(text)
+    seconds, lines = value["seconds"], []
+    if value["equal_required_controls"]:
+        lines += [f"## REHEARSAL FAILED: these required controls equal V0 or S where they should differ: {', '.join(value['equal_required_controls'])}", ""]
+    if value["equal_report_only_controls"]:
+        lines += [f"## FINDING: these report-only controls equal V0 or S where they should differ: {', '.join(value['equal_report_only_controls'])}", ""]
+    return "\n".join([*lines, "## Rehearsal: every output is complete and finite. No score was computed.", "", "| Output | Seconds |", "|---|---|",
                       *(f"| {role} | {value} |" for role, value in seconds.items()), "", "```json", text, "```", ""])
 
 
 def run(request, store, out, child, device, supervision, policy):
-    """Check the real outputs, then hand synthetic ones to the report. Returns (raw folder, child record)."""
+    """Check the real outputs, then hand synthetic ones to the report. Returns (raw folder, child record, problems)."""
     files, seconds = check(request, store / "raw", child), device["seconds"]
     if set(seconds) != set(rules.child_roles(request["kind"], request["mode"], request["input"], True)):
         raise ValueError("the child did not time every output")
-    predicted = project(request, seconds)
+    predicted, differ = project(request, seconds), controls(request, store / "raw", child)
+    required, optional = findings(request, differ)
+    problems = [f"required controls that equal V0 or S where they should differ: {', '.join(required)}"] if required else []
+    if predicted > policy["deadlineSeconds"]:
+        problems.append(f"the campaign needs about {predicted} s, more than its deadline")
     write(out / artifact.REHEARSED, dict(
         roles=list(rules.child_roles(request["kind"], request["mode"], request["input"], True)), files=files, finite=True, passes=device["passes"], tensors=device["tensor_count"],
         peak_allocated_bytes=device["peak_allocated_bytes"], peak_reserved_bytes=device["peak_reserved_bytes"],
         gpu_cap_bytes=policy["childGpuCapBytes"], peak_host_bytes=supervision["process"]["peak_host_bytes"], seconds=seconds,
         campaign_outputs=len(rules.report_roles({key: value for key, value in request.items() if key != "rehearsal"})),
         projected_campaign_seconds=predicted, deadline_seconds=policy["deadlineSeconds"],
-        note="Report, limits and rows of this artifact hold synthetic numbers."))
+        controls_differ=differ, equal_required_controls=required, equal_report_only_controls=optional,
+        stopped_controls=sorted(child["incomplete"]),
+        note="Report, limits and rows of this artifact hold synthetic numbers. controls_differ comes from the real outputs: true means "
+             "that the control changed a value in every objective, draft case or adapter target it should reach."))
     toy = store / "toy"
     if toy.exists():
         shutil.rmtree(toy)
-    return toy, synthesize(request, store / "raw", toy, child), predicted
+    return toy, synthesize(request, store / "raw", toy, child), problems

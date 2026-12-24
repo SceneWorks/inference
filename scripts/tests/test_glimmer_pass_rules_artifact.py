@@ -77,10 +77,11 @@ class Requests(unittest.TestCase):
 
     def test_optional_fields_are_exact(self):
         resume = dict(run_id=4, run_attempt=1, manifest_sha256="a" * 64)
-        for extra in (dict(rehearsal=True), dict(report_only=resume), dict(rehearsal=True, report_only=resume)):
+        for extra in (dict(rehearsal=True), dict(report_only=resume), dict(rehearsal=True, report_only=resume),
+                      dict(upload_only=dict(run_id=4, run_attempt=1, receipt_sha256="a" * 64))):
             self.assertEqual(ctrl.exact_request(dict(request(), **extra), SHA)["deadlineSeconds"], 14400)
         for extra in (dict(rehearsal=False), dict(rehearsal=1), dict(report_only=None), dict(report_only=dict(resume, run_id=True)),
-                      dict(report_only=dict(resume, manifest_sha256="A" * 64)), dict(report_only=dict(resume, extra=1))):
+                      dict(report_only=dict(resume, manifest_sha256="A" * 64)), dict(report_only=dict(resume, extra=1)), dict(upload_only=resume), dict(upload_only=None)):
             with self.assertRaises(ValueError, msg=str(extra)):
                 ctrl.exact_request(dict(request(), **extra), SHA)
 
@@ -151,7 +152,8 @@ class Campaign(unittest.TestCase):
         for change in (patch.dict(units._cache, draft=TOY), patch.object(art, "output_files", return_value=FILES),
                        patch.object(art, "HEAD_KEYS", ("raw_logits",)),
                        patch.object(art.Head, "old_rule", autospec=True, side_effect=lambda head, roles: self.old(head, roles)),
-                       patch.object(ctrl, "document", side_effect=lambda *_: self.document), patch.object(ctrl, "require_caller"),
+                       patch.object(ctrl, "document", side_effect=lambda value, _: dict(self.document, request=value)), patch.object(ctrl, "require_caller"),
+                       patch.object(units, "reach", side_effect=lambda *_: dict(short=list(TOY.values()))),
                        patch.object(ctrl, "plan", side_effect=lambda *_: self.document), patch.object(ctrl, "checkout", return_value=(1, 1)),
                        patch.object(ctrl, "fetch_references", return_value=({name: (sealed, "e" * 64) for name in ("w4a16", "w4a8")}, None)),
                        patch.object(ctrl.quant, "stage", return_value=self.temp / "snapshot"), patch.object(ctrl.quant, "verify_source_bytes"),
@@ -261,6 +263,8 @@ class Campaign(unittest.TestCase):
             self.run_campaign()
         report = self.verify()["report"]
         self.assertIn("a-1005", report["heads"]["w4a16"]["verdict"]["conditions"]["limits"]["failures"][0])
+        with self.assertRaises(custody.SeedsUsed):
+            custody.refuse(self.store.parent, self.request)
 
     def test_missing_old_limits_fail_an_otherwise_valid_rule(self):
         with patch.object(art, "verdict", wraps=art.verdict) as called:
@@ -306,12 +310,10 @@ class Campaign(unittest.TestCase):
         repeat = json.loads((self.temp / "summary.md").read_text(encoding="utf-8").split("```")[1].removeprefix("json"))
         self.assertEqual(repeat, dict(self.request, report_only=scores["raw_rows"]))
         self.clear()
-        plain = self.document
         # A crash can leave a folder of links behind.
         (self.store / "raw/links-x").mkdir()
-        self.document = dict(plain, request=dict(self.request, report_only=scores["raw_rows"]))
-        with patch.object(ctrl, "document", side_effect=lambda value, _: dict(plain, request=value)), \
-                patch.object(ctrl, "guarded", side_effect=AssertionError("the child ran again")):
+        self.document = dict(self.document, request=dict(self.request, report_only=scores["raw_rows"]))
+        with patch.object(ctrl, "guarded", side_effect=AssertionError("the child ran again")):
             self.run_campaign()
             self.verify(require_valid="w4a16")
             self.assertEqual(json.loads((self.out / "receipt.json").read_bytes())["execution"], scores["raw_rows"])
@@ -340,7 +342,7 @@ class Campaign(unittest.TestCase):
 
     def test_the_rows_leave_the_runner_only_after_both_verified_uploads(self):
         self.run_campaign()
-        env = dict(DEV_HOST_ROOT=str(self.host), RUNNER_TEMP=str(self.temp), MAIN_ID="11", MAIN_SHA256="a" * 64, ROWS_ID="12", ROWS_SHA256="b" * 64)
+        env = dict(DEV_HOST_ROOT=str(self.host), RUNNER_TEMP=str(self.temp), GITHUB_STEP_SUMMARY=str(self.temp / "summary.md"), MAIN_ID="11", MAIN_SHA256="a" * 64, ROWS_ID="12", ROWS_SHA256="b" * 64)
         items = {id: dict(name=f"glimmer-pass-rules{suffix}-{SHA}-1-1", expired=False, digest="sha256:" + sha * 64, workflow_run=dict(id=1))
                  for id, suffix, sha in ((11, "", "a"), (12, "-rows", "b"))}
         with patch.object(ctrl, "os", SimpleNamespace(name="nt", environ=env)), \
@@ -371,6 +373,13 @@ class Campaign(unittest.TestCase):
             os.utime(folder / "glimmer-native-training-1-1", (0, 0))
             self.assertEqual(sorted(custody.prune(folder, now)), [f"glimmer-pass-rules-{run}-1" for run in (1, 2, 3)])
             self.assertEqual(len(list(folder.iterdir())), 5)
+            # Rows with a score cannot be made again, so they stay the full time.
+            for run, days in ((8, 13), (9, 15)):
+                store = folder / f"glimmer-pass-rules-{run}-1"
+                store.mkdir()
+                (store / custody.SCORED).touch()
+                os.utime(store, (now - days * custody.DAY,) * 2)
+            self.assertEqual(custody.prune(folder, now), ["glimmer-pass-rules-9-1"])
 
     def test_another_host_recomputes_every_bit(self):
         """A host whose pow rounds the other way must not get into any sealed number."""
@@ -450,16 +459,200 @@ class Campaign(unittest.TestCase):
         value = json.loads((self.out / "rehearsal.json").read_text(encoding="utf-8"))
         self.assertEqual(value["roles"], list(rules.child_roles("draft", "all", "first", True)))
         self.assertEqual((value["campaign_outputs"], value["projected_campaign_seconds"]), (289, 578))
-        self.assertEqual({path.name for path in self.rows().iterdir()}, {"a-9101", "control-" + next(iter(rules.controls("draft")))})
+        # The uploads hold as many files as those of the campaign, each with its real size.
+        campaign, trial = ({path.split("-")[0] for path in rules.published("draft", "all", which)} for which in ("first", rules.REHEARSAL))
+        self.assertEqual(campaign, trial)
+        published = rules.published("draft", "all", "first")
+        self.assertEqual(len(list(self.rows().iterdir())), len(published) - 2)
+        self.assertEqual(sum(path.stat().st_size for path in self.rows().rglob("*") if path.is_file()), 40 * (8 + 2 * 4) * WIDTH + 40 * 2 * 2)
+        self.assertEqual(len((self.out / "errors.w4a16.jsonl").read_text(encoding="utf-8").splitlines()), 288)
+        self.assertEqual(set(value["controls_differ"]), {"w4a16", "w4a8"})
+        self.assertEqual(value["controls_differ"]["w4a8"], {"control-" + name: True for name in rules.controls("draft")})
+        self.assertEqual((value["equal_required_controls"], value["equal_report_only_controls"], value["stopped_controls"]), ([], [], []))
         report = self.verify()["report"]
         self.assertIs(report["rehearsal"], True)
         self.assertTrue(report["outcome"].startswith("RULE FAILED"))
         self.assertFalse((self.store / custody.SCORED).exists())
+        self.assertFalse((self.store.parent / custody.LEDGER).exists())
         summary = (self.temp / "summary.md").read_text(encoding="utf-8")
         self.assertIn("No score was computed", summary)
         self.assertNotIn("worst", summary)
         with self.assertRaisesRegex(ValueError, "never limits"):
             self.verify(require_valid="w4a16")
+
+    def copy_v0(self, *names):
+        """The child writes these controls as copies of V0."""
+        plain = self.child
+
+        def child(argv, *args, **kwargs):
+            result = plain(argv, *args, **kwargs)
+            for name in names:
+                shutil.rmtree(Path(argv[-1]) / "raw" / name)
+                shutil.copytree(Path(argv[-1]) / "raw/v0", Path(argv[-1]) / "raw" / name)
+            return result
+
+        self.stack.enter_context(patch.object(ctrl, "guarded", side_effect=child))
+
+    def test_a_required_control_that_equals_v0_fails_the_rehearsal_after_its_uploads_are_ready(self):
+        self.copy_v0("control-one-head", "control-window")
+        with self.assertRaisesRegex(ValueError, "required controls that equal V0 or S where they should differ: control-one-head$"):
+            self.rehearse()
+        value = json.loads((self.out / "rehearsal.json").read_text(encoding="utf-8"))
+        self.assertEqual((value["equal_required_controls"], value["equal_report_only_controls"]), (["control-one-head"], ["control-window"]))
+        self.assertIn("complete=true", (self.temp / "output").read_text(encoding="utf-8"))
+        summary = (self.temp / "summary.md").read_text(encoding="utf-8")
+        self.assertTrue(summary.startswith("## REHEARSAL FAILED: these required controls equal V0 or S where they should differ: control-one-head"))
+        self.assertIn("## FINDING: these report-only controls equal V0 or S where they should differ: control-window", summary)
+
+    def test_an_equal_report_only_control_is_named_and_does_not_fail_the_rehearsal(self):
+        self.copy_v0("control-conv-group")
+        self.rehearse()
+        self.assertTrue((self.temp / "summary.md").read_text(encoding="utf-8").startswith("## FINDING: these report-only controls equal V0 or S where they should differ: control-conv-group"))
+
+    def test_the_campaign_records_the_flag_and_no_condition_reads_it(self):
+        self.copy_v0("control-window")
+        self.run_campaign()
+        report = self.verify(require_valid="w4a16")["report"]
+        flags = report["heads"]["w4a8"]["controls_differ"]
+        self.assertEqual({name for name, changed in flags.items() if not changed}, {"control-window"})
+        self.assertEqual(len(flags), 8)
+        self.assertEqual(sum("control-window left a place unchanged" in note for note in report["notes"]), 2)
+        self.assertTrue(report["valid"])
+        records = art.read_records(self.out, "w4a8")
+        shadow = {name: art.quant.file_digest(art.locate(self.out / "raw", "draft", "s", "w4a8")(name)) for name in FILES}
+        art.verify_flags("draft", flags, records, shadow)
+        for change in ({"control-window": True}, {"control-one-head": False}, {"control-one-head": 1}, {"control-extra": True}):
+            with self.assertRaises(ValueError, msg=str(change)):
+                art.verify_flags("draft", {**flags, **change}, records, shadow)
+        result, receipt = report["heads"]["w4a8"], json.loads((self.out / "receipt.json").read_bytes())
+        with self.assertRaisesRegex(ValueError, "misstates whether control-window"):
+            art.verify_head(self.request, self.out, "w4a8", dict(result, controls_differ={**flags, "control-window": True}), receipt["rows"], {}, None)
+        bound = self.verify()
+        bound["report"]["heads"]["w4a8"]["controls_differ"]["control-window"] = True
+        with self.assertRaisesRegex(ValueError, "misstates whether a control"):
+            art.verify_rows(bound, self.rows(), dict(v2=None, adapter=None, draft_snapshot=None, receipts={}))
+
+    def test_seeds_that_gave_a_score_never_run_again(self):
+        self.run_campaign()
+        ledger = self.store.parent / custody.LEDGER / "draft-int4-all-first.json"
+        self.assertEqual(json.loads(ledger.read_bytes())["execution"], json.loads((self.out / "receipt.json").read_bytes())["execution"])
+        self.assertEqual([path.name for path in ledger.parent.iterdir()], [ledger.name])
+        # Neither the upload nor the cleanup frees the seeds.
+        shutil.rmtree(self.store)
+        custody.prune(self.store.parent, 1e12)
+        self.clear()
+        with patch.object(ctrl, "guarded", side_effect=AssertionError("the child ran")), \
+                patch.object(ctrl, "fetch_references", side_effect=AssertionError("inputs were read")), self.assertRaisesRegex(custody.SeedsUsed, "already gave a score"):
+            self.run_campaign()
+        scores = self.scores()
+        self.assertEqual((scores["scores_exist"], scores["may_repeat_seeds"], scores["raw_rows"]), (True, False, None))
+        self.assertFalse((self.temp / "output").exists())
+        # Another card, commit or reference changes no seed. Another build, mode, kind or input has its own outputs.
+        folder = self.store.parent
+        for same in (dict(gpu=0), dict(source_sha="0" * 40), dict(references={})):
+            with self.assertRaises(custody.SeedsUsed):
+                custody.refuse(folder, dict(self.request, **same))
+        for other in (dict(build="bf16"), dict(input="second"), dict(mode="x"), dict(kind="adapter")):
+            custody.refuse(folder, dict(self.request, **other))
+        ledger.write_text("", encoding="utf-8")
+        with self.assertRaises(custody.SeedsUsed):
+            custody.refuse(folder, self.request)
+        self.clear()
+        self.rehearse()
+
+    def test_lost_rows_never_say_that_the_seeds_are_free(self):
+        self.document = dict(self.document, request=dict(self.request, report_only=dict(run_id=7, run_attempt=1, manifest_sha256="a" * 64)))
+        with self.assertRaisesRegex(ValueError, "no longer holds"):
+            self.run_campaign()
+        self.assertFalse(self.scores()["may_repeat_seeds"])
+
+    def test_a_rehearsal_proves_that_the_ledger_refuses(self):
+        with patch.object(custody, "refuse"), self.assertRaisesRegex(ValueError, "would let used seeds run again"):
+            self.rehearse()
+
+    def test_a_campaign_that_loses_the_race_computes_no_score_file(self):
+        folder, other = custody.parent(dict(DEV_HOST_ROOT=str(self.host))), dict(run_id=9, run_attempt=1, manifest_sha256="a" * 64)
+        store = folder / "glimmer-pass-rules-9-1"
+        store.mkdir()
+        limit = rules.Campaign.limit
+
+        def late(campaign, errors):
+            custody.Scored(folder, store, self.request, SHA, other).touch()
+            return limit(campaign, errors)
+
+        with patch.object(rules.Campaign, "limit", late), self.assertRaises(custody.SeedsUsed):
+            self.run_campaign()
+        self.assertFalse(list(self.out.glob("limits.*")))
+        self.assertNotIn("report crashed", (self.temp / "summary.md").read_text(encoding="utf-8") if (self.temp / "summary.md").exists() else "")
+        self.assertFalse(self.scores()["may_repeat_seeds"])
+
+    def test_a_crash_before_any_score_leaves_the_seeds_free(self):
+        with patch.object(rules.Campaign, "limit", side_effect=OSError("disk")), self.assertRaises(OSError):
+            self.run_campaign()
+        self.assertFalse((self.store.parent / custody.LEDGER).exists())
+        shutil.rmtree(self.store)
+        self.clear()
+        self.run_campaign()
+
+    def upload_again(self, request, run_id=2):
+        self.clear()
+        self.document = dict(self.document, request=request)
+        with patch.object(ctrl, "checkout", return_value=(run_id, 1)), patch.object(ctrl, "guarded", side_effect=AssertionError("the child ran again")), \
+                patch.object(art, "compute_report", side_effect=AssertionError("the report ran again")), \
+                patch.object(ctrl, "fetch_references", side_effect=AssertionError("inputs were read")):
+            self.run_campaign()
+
+    def test_a_failed_upload_is_repeated_without_computing(self):
+        self.run_campaign()
+        before = {path.relative_to(self.out).as_posix(): path.read_bytes() for path in self.out.rglob("*") if path.is_file()}
+        rows = {path.relative_to(self.rows()).as_posix(): path.read_bytes() for path in self.rows().rglob("*") if path.is_file()}
+        env = dict(DEV_HOST_ROOT=str(self.host), RUNNER_TEMP=str(self.temp), GITHUB_STEP_SUMMARY=str(self.temp / "summary.md"), MAIN_ID="", MAIN_SHA256="", ROWS_ID="", ROWS_SHA256="")
+        with patch.object(ctrl, "os", SimpleNamespace(name="nt", environ=env)), self.assertRaises(ValueError):
+            ctrl.release(self.request, SHA)
+        repeat = json.loads((self.temp / "summary.md").read_text(encoding="utf-8").split("```json")[-1].split("```")[0])
+        self.assertEqual({key: value for key, value in repeat.items() if key != "upload_only"}, self.request)
+        ctrl_request = ctrl.exact_request(repeat, SHA)
+        self.assertEqual(ctrl_request["deadlineSeconds"], 14400)
+        for run_id in (2, 3):  # The repeated upload may fail too.
+            self.upload_again(repeat, run_id)
+            self.assertIn("complete=true", (self.temp / "output").read_text(encoding="utf-8"))
+            out, sent = (self.temp / f"{ctrl.SELECTION}{part}-{run_id}-1" for part in ("", "-rows"))
+            after = {path.relative_to(out).as_posix(): path.read_bytes() for path in out.rglob("*") if path.is_file()}
+            self.assertEqual({name for name in before if before[name] != after.get(name)} | set(after) - set(before), {"receipt.json"})
+            self.assertEqual({path.relative_to(sent).as_posix(): path.read_bytes() for path in sent.rglob("*") if path.is_file()}, rows)
+            coordinate = dict(source_sha=SHA, run_id=run_id, run_attempt=1)
+            art.verify_directory(out, coordinate, require_valid="w4a16")
+            with self.assertRaises(ValueError):
+                art.verify_directory(out, dict(coordinate, run_id=1))
+        # A receipt cannot claim another origin.
+        receipt = json.loads((out / "receipt.json").read_bytes())
+        receipt["references"]["w4a8"] = "f" * 64
+        (out / "receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "other results than the run it names"):
+            art.verify_directory(out, coordinate)
+
+    def test_only_unchanged_finished_files_are_sent_again(self):
+        self.run_campaign()
+        repeat = ctrl.upload_request(self.request, json.loads((self.out / "receipt.json").read_bytes()))
+        named = repeat["upload_only"]
+        for wrong in (dict(named, run_id=4), dict(named, receipt_sha256="0" * 64)):
+            with self.assertRaisesRegex(ValueError, "does not hold the named finished artifacts"):
+                self.upload_again(dict(repeat, upload_only=wrong))
+            self.assertFalse(self.scores_of(2)["may_repeat_seeds"])
+        path = self.store / "finished/rows/b-2001/body.f32le"
+        data = path.read_bytes()
+        path.write_bytes(data[::-1])
+        with self.assertRaisesRegex(ValueError, "changed after the report"):
+            self.upload_again(repeat)
+        path.write_bytes(data)
+        path = self.store / "finished/main/errors.w4a16.jsonl"
+        path.write_bytes(path.read_bytes() + b"\n")
+        with self.assertRaises(ValueError):
+            self.upload_again(repeat)
+        self.assertTrue(self.store.exists())
+
+    def scores_of(self, run_id):
+        return json.loads((self.temp / f"glimmer-pass-rules-diagnostic-{run_id}-1/scores.json").read_text(encoding="utf-8"))
 
     def test_a_rehearsal_finds_bad_outputs(self):
         self.wild = {"control-window": float("nan")}
@@ -525,6 +718,76 @@ class SecondLimits(unittest.TestCase):
         (self.root / art.SECOND_LIMITS).unlink()
         stopped = self.head(dict(incomplete={"v-3": dict(grpo="left support")}, contract={}, actions=[]))
         self.assertEqual(stopped.failures, ["v-3 of the v2 limits is refused outright (left support)"])
+
+
+class Reach(unittest.TestCase):
+    """What the difference flag looks at, on files of zeros in the real layout."""
+
+    def files(self, root, kind):
+        for role in ("base", "control"):
+            (root / role).mkdir()
+            for name, count in units.extents(kind).items():
+                with (root / role / name).open("wb") as stream:
+                    stream.truncate(4 * count)
+        if kind == "adapter":
+            for role in ("base", "control"):
+                for name, size in art.output_files(kind).items():
+                    (root / role / name).write_bytes(bytes(size))
+        return (lambda name: root / "control" / name), (lambda name: root / "base" / name)
+
+    def put(self, path, offset, data):
+        with path.open("r+b") as stream:
+            stream.seek(offset)
+            stream.write(data)
+
+    def test_one_value_in_every_place_and_nowhere_else(self):
+        one, places = struct.pack("<f", 1.), {}
+        for kind in rules.KINDS:
+            with tempfile.TemporaryDirectory() as folder:
+                files, base = self.files(Path(folder), kind)
+                for name in rules.CONTROLS[kind]:
+                    role, found = f"control-{name}", units.reach(kind, name)
+                    places[kind, name] = tuple(found)
+                    self.assertTrue(all(found.values()), role)
+                    self.assertFalse(units.differs(kind, role, files, base), role)
+                    last = [(files(members[-1].file), 4 * (members[-1].offset + members[-1].count) - 4) for members in found.values()]
+                    for path, offset in last:
+                        self.put(path, offset, one)
+                    self.assertTrue(units.differs(kind, role, files, base), role)
+                    # Minus zero is no other value.
+                    self.put(*last[0], struct.pack("<f", -0.))
+                    self.assertFalse(units.differs(kind, role, files, base), role)
+                    self.assertTrue(units.differs(kind, role, files, base, stopped=tuple(found)[:1]), role)
+                    for path, offset in last:
+                        self.put(path, offset, bytes(4))
+        cases = tuple(case["name"] for case in draft_fmt.CASES)
+        self.assertEqual({value for (kind, _), value in places.items() if kind == "training"}, {("sft", "grpo")})
+        self.assertEqual({name: value for (kind, name), value in places.items() if kind == "draft" and value != cases}, {"window": ("window",)})
+        self.assertEqual(places["adapter", "lora-skip"], ("residual",))
+        self.assertEqual(places["adapter", "lora-negated"], ("residual", "layer 51"))
+        self.assertEqual(len(places["adapter", "wrong-row"]), 8)
+        with self.assertRaises(KeyError):
+            units.reach("training", "unknown")
+
+    def names(self, kind, control):
+        found = {unit: name for name, unit in units.table(kind).items()}
+        return {found[unit].split("[")[0].split(".", 1)[1] for members in units.reach(kind, control).values() for unit in members}
+
+    def test_only_values_behind_the_edit_count(self):
+        for control, inside, outside in (
+                ("projection-skip", "layer2_mlp_post", "layer2_mlp_pre"), ("one-head", "layer2_attn_post", "layer2_q_rope"),
+                ("no-previous-row", "layer3_mlp_pre", "layer3_attn_post"), ("conv-group", "layer4_attn_pre", "layer4_context_v"),
+                ("block-position", "layer0_q_rope", "layer0_q_norm"), ("context-row", "context_fc", "raw_embeddings"),
+                ("window", "layer0_attn_post", "layer0_attn_pre"), ("rope-bf16", "layer0_context_k_rope", "layer0_context_k_norm")):
+            names = self.names("draft", control)
+            self.assertIn(inside, names)
+            self.assertNotIn(outside, names)
+        self.assertEqual({name.split(".")[0] for name in self.names("training", "gradient-negated")}, {"gradient", "m", "updated"})
+        self.assertFalse({"base", "reference"} & self.names("training", "lora-scale"))
+        self.assertIn("base", self.names("training", "projection-skip"))
+
+    def test_each_half_has_its_own_baseline(self):
+        self.assertEqual([units.baseline(role) for role in ("control-one-head", "control-one-head-fp32")], ["v0", "s"])
 
 
 class StoppedControl(unittest.TestCase):
