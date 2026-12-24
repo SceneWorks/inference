@@ -68,10 +68,10 @@ fn decode(
     values.to_dtype(DType::BF16)?.reshape((codes.dim(0)?, ()))
 }
 
-/// Whether a product runs in the fixed order, in which no row's bits depend on the others. Longer
-/// inputs are prefill tiles.
+/// Whether a product runs in the fixed order, in which no row's bits depend on the others. Two
+/// launches cover the rows of a drafter's block. Longer inputs are prefill tiles.
 fn takes_fixed_order(format: Format, rows: usize) -> bool {
-    format == Format::FractionalQ4 && rows <= block_gemv::MAX_ROWS
+    format == Format::FractionalQ4 && rows <= 2 * block_gemv::MAX_ROWS
 }
 
 /// Bytes of one decoded weight tile of a prompt's product. A tile holds whole output rows, so
@@ -461,8 +461,8 @@ mod tests {
     fn prompts_and_vision_keep_their_products() {
         for (format, rows, fixed) in [
             (Format::FractionalQ4, 1, true),
-            (Format::FractionalQ4, 8, true),
-            (Format::FractionalQ4, 9, false),
+            (Format::FractionalQ4, 16, true),
+            (Format::FractionalQ4, 17, false),
             (Format::AffineQ4, 1, false),
             (Format::SignedQ8, 1, false),
         ] {
