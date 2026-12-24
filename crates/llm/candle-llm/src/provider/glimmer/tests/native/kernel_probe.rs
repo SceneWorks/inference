@@ -4,6 +4,8 @@
 use super::*;
 use crate::glimmer_phases;
 use candle_core::Module;
+use candle_layers::attention::{AttentionOp, AttnMask, DecodeAttnSpec};
+use candle_quant_kernels::block_gemv;
 use candle_quant_kernels::moe_gemv::{IndexedExperts, MoeRows};
 use half::bf16;
 use std::{
@@ -22,9 +24,20 @@ const SAMPLES: usize = 41;
 const CASES: [(&str, u32); 2] = [("short", 48), ("long", 32)];
 const ATTENTION: usize = g::NUM_HEADS * g::HEAD_DIM;
 const NEIGHBOURS: [&str; 3] = ["zeros", "other", "large"];
+/// Row counts of the kernels that Glimmer decodes with.
+const SHARED_ROWS: [usize; 4] = [1, 2, 4, 8];
+/// Rank of the generated adapter factors.
+const RANK: usize = 16;
+/// Generated attention caches: name, positions before the step, first held
+/// position and window.
+const CACHES: [(&str, usize, usize, Option<usize>); 3] = [
+    ("global_short", 600, 0, None),
+    ("local_wrapped", 17_161, 14_866, Some(g::SLIDING_WINDOW)),
+    ("global_long", 17_161, 0, None),
+];
 
-/// One matrix per shape that verification multiplies row by row, because cuBLAS
-/// picks its kernel by shape. W8A16 packs only the MLP gate and up products; its
+/// One matrix per shape that a decoder step multiplies, because cuBLAS picks its
+/// kernel by shape. W8A16 packs only the MLP gate and up products; its
 /// dense ones run through a cuBLAS handle with a workspace, so they are measured
 /// again. The NVFP4 build packs everything and only runs the timed requests.
 fn matrices(build: &str) -> &'static [&'static str] {
@@ -51,15 +64,26 @@ fn matrices(build: &str) -> &'static [&'static str] {
     }
 }
 
+/// NVFP4 keeps its own attention, so its run measures none here.
+fn caches(build: &str) -> &'static [(&'static str, usize, usize, Option<usize>)] {
+    if build == "nvfp4" {
+        &[]
+    } else {
+        &CACHES
+    }
+}
+
 pub(super) fn validate(proof: &NativeProof) {
     let build = proof.request["build"].as_str().unwrap();
     assert!(proof.draft_path.is_some() && proof.adapter_path.is_none());
     assert_eq!(proof.request["layer_residency"], "resident");
     assert_eq!(proof.request["offload_policy"], "resident");
     let cases = CASES.map(|(name, tokens)| json!({"case":name,"max_new_tokens":tokens}));
+    let caches = caches(build).iter().map(|(name, ..)| name);
     assert_eq!(
         proof.plan["kernel_probe"],
-        json!({"matrices":matrices(build),"cases":cases,"samples":SAMPLES,"inputs":INPUTS})
+        json!({"matrices":matrices(build),"cases":cases,"samples":SAMPLES,"inputs":INPUTS,
+            "shared_rows":SHARED_ROWS,"adapter_rank":RANK,"attention":caches.collect::<Vec<_>>()})
     );
 }
 
@@ -319,6 +343,16 @@ fn dense(device: &Device, w: &Tensor) -> (Value, Value) {
             "fixed_order_1_row_against_cublas_1_row".into(),
             compare(&one, |row| fixed_order(&rows(&x, row, 1)), 1),
         );
+        let shared = |x: &Tensor| block_gemv::dense(w, x).unwrap();
+        shared_read_cases(
+            device,
+            bytes,
+            &x,
+            shared,
+            fixed_order,
+            &mut compared,
+            &mut timed,
+        );
     }
 
     // NVIDIA documents that a batch stride must not be zero, so each batch
@@ -374,7 +408,212 @@ fn fixed_order_cases(
     );
 }
 
-/// The same calls as `candle_layers::glimmer_q8` for at most eight rows.
+/// Row `row` of `x` at `position` of a `count`-row block among other rows.
+fn among(x: &Tensor, row: usize, position: usize, count: usize, neighbours: &str) -> Tensor {
+    let scale = match neighbours {
+        "zeros" => 0.,
+        "other" => 1.,
+        "large" => 1e4,
+        other => panic!("unexpected neighbours {other}"),
+    };
+    let block: Vec<_> = (0..count)
+        .map(|i| {
+            if i == position {
+                rows(x, row, 1)
+            } else {
+                (rows(x, (row + count + i - position) % INPUTS, 1) * scale).unwrap()
+            }
+        })
+        .collect();
+    Tensor::cat(&block, 0).unwrap()
+}
+
+/// The kernel that reads the weights once per launch. Its one-row result is
+/// also compared with the older kernel, whose order it repeats.
+fn shared_read_cases(
+    device: &Device,
+    bytes: usize,
+    x: &Tensor,
+    run: impl Fn(&Tensor) -> Tensor,
+    older: impl Fn(&Tensor) -> Tensor,
+    compared: &mut serde_json::Map<String, Value>,
+    timed: &mut serde_json::Map<String, Value>,
+) {
+    let one: Vec<_> = (0..INPUTS)
+        .map(|row| host(&run(&rows(x, row, 1))))
+        .collect();
+    compared.insert(
+        "shared_read_1_row_repeated".into(),
+        compare(&one, |row| run(&rows(x, row, 1)), 1),
+    );
+    compared.insert(
+        "shared_read_1_row_against_fixed_order_1_row".into(),
+        compare(
+            &(0..INPUTS)
+                .map(|row| host(&older(&rows(x, row, 1))))
+                .collect::<Vec<_>>(),
+            |row| run(&rows(x, row, 1)),
+            1,
+        ),
+    );
+    for count in SHARED_ROWS {
+        timed.insert(
+            format!("shared_read_{count}_rows"),
+            time(device, bytes, || vec![run(&rows(x, 0, count))]),
+        );
+        if count == 1 {
+            continue;
+        }
+        compared.insert(
+            format!("shared_read_{count}_rows"),
+            compare(&one, |first| run(&rows(x, first, count)), count),
+        );
+        for neighbours in NEIGHBOURS {
+            for position in 0..count {
+                let one_of = |row| {
+                    let block = run(&among(x, row, position, count, neighbours));
+                    rows(&block, position, 1)
+                };
+                compared.insert(
+                    format!("shared_read_{count}_rows_{neighbours}_{position}"),
+                    compare(&one, one_of, 1),
+                );
+            }
+        }
+    }
+}
+
+/// The adapter kernel on generated factors of one matrix's shape.
+fn adapter(device: &Device, n: usize, k: usize) -> Value {
+    let mut normal = Normal(7689);
+    let mut factor = |rows: usize, width: usize| {
+        let values: Vec<_> = (0..rows * width).map(|_| 0.02 * normal.sample()).collect();
+        Tensor::from_vec(values, (rows, width), device).unwrap()
+    };
+    let (a, b, base) = (factor(k, RANK), factor(RANK, n), factor(INPUTS, n));
+    let base = base.to_dtype(DType::BF16).unwrap();
+    let x = inputs(k, device);
+    let add = |x: &Tensor, base: &Tensor| block_gemv::peft_lora(x, base, &a, &b, 0.7).unwrap().0;
+    let block = |first, count| add(&rows(&x, first, count), &rows(&base, first, count));
+    let one: Vec<_> = (0..INPUTS).map(|row| host(&block(row, 1))).collect();
+    let (mut compared, mut timed) = (serde_json::Map::new(), serde_json::Map::new());
+    for count in SHARED_ROWS {
+        let name = format!("{count}_rows");
+        timed.insert(
+            name.clone(),
+            time(device, 4 * RANK * (n + k), || vec![block(0, count)]),
+        );
+        compared.insert(
+            name.clone(),
+            compare(&one, |first| block(first, count), count),
+        );
+        let large = |row: usize| {
+            let x = among(&x, row, count - 1, count, "large");
+            let base = among(&base, row, count - 1, count, "large");
+            rows(&add(&x, &base), count - 1, 1)
+        };
+        compared.insert(name + "_large_neighbours", compare(&one, large, 1));
+    }
+    json!({"comparisons":compared,"timings":timed})
+}
+
+/// Decode attention on generated queries and caches. A query of a block, whose
+/// cache already holds the block's later keys, is compared with its own step.
+fn attention(
+    device: &Device,
+    mode: GlimmerMode,
+    (name, base, first, window): (&str, usize, usize, Option<usize>),
+) -> Value {
+    const MOST: usize = SHARED_ROWS[SHARED_ROWS.len() - 1];
+    let mut normal = Normal(7690);
+    let mut generated = |heads: usize, positions: usize| {
+        let values: Vec<_> = (0..heads * positions * g::HEAD_DIM)
+            .map(|_| bf16::from_f32(normal.sample()))
+            .collect();
+        Tensor::from_vec(values, (1, heads, positions, g::HEAD_DIM), device).unwrap()
+    };
+    let q = generated(g::NUM_HEADS, MOST);
+    let (k, v) = (
+        generated(g::KV_HEADS, base - first + MOST),
+        generated(g::KV_HEADS, base - first + MOST),
+    );
+    let scale = (g::HEAD_DIM as f32).sqrt().recip();
+    let spec = DecodeAttnSpec {
+        scale,
+        softcap: None,
+        window,
+    };
+    let part =
+        |t: &Tensor, at: usize, count: usize| t.narrow(2, at, count).unwrap().contiguous().unwrap();
+    // `held` positions of the cache are present.
+    let attend = |q: &Tensor, k: &Tensor, v: &Tensor, at: usize, held: usize| {
+        let start = Tensor::new(&[at as u32], device).unwrap();
+        let (k, v) = (part(k, 0, held), part(v, 0, held));
+        AttentionOp::attend_decode_from(q, &k, &v, &start, first, spec).unwrap()
+    };
+    let one: Vec<_> = (0..MOST)
+        .map(|row| {
+            let at = base + row;
+            host(&attend(&part(&q, row, 1), &k, &v, at, at + 1 - first))
+        })
+        .collect();
+    let (mut compared, mut timed) = (serde_json::Map::new(), serde_json::Map::new());
+    for count in SHARED_ROWS {
+        let held = base + count - first;
+        timed.insert(
+            format!("{count}_rows"),
+            time(device, 0, || {
+                vec![attend(&part(&q, 0, count), &k, &v, base, held)]
+            }),
+        );
+        for neighbours in ["other", "large"] {
+            let scale = if neighbours == "large" { 1e4 } else { 1. };
+            let mut difference = Difference::default();
+            for (row, one) in one.iter().enumerate().take(count) {
+                // Scale every other query, and the keys and values this one may not see.
+                let others = |t: &Tensor, own: std::ops::Range<usize>, end: usize| {
+                    let scaled = |at, count| (part(t, at, count) * scale).unwrap();
+                    let mut parts = Vec::new();
+                    if own.start > 0 {
+                        parts.push(scaled(0, own.start));
+                    }
+                    parts.push(part(t, own.start, own.len()));
+                    if own.end < end {
+                        parts.push(scaled(own.end, end - own.end));
+                    }
+                    Tensor::cat(&parts, 2).unwrap()
+                };
+                let seen = 0..base + row + 1 - first;
+                let block = attend(
+                    &others(&q, row..row + 1, count),
+                    &others(&k, seen.clone(), held),
+                    &others(&v, seen, held),
+                    base,
+                    held,
+                );
+                difference.add(&host(&part(&block, row, 1)), one);
+            }
+            compared.insert(format!("{count}_rows_{neighbours}"), difference.json());
+        }
+    }
+    // The attention that one-token steps used before.
+    let keys = base + 1 - first;
+    let ordinary = || {
+        let count = window.map_or(keys, |w| keys.min(w));
+        let (k, v) = (part(&k, keys - count, count), part(&v, keys - count, count));
+        let q = part(&q, 0, 1);
+        crate::primitives::attention::sdpa_gqa_f32(&q, &k, &v, scale, AttnMask::Causal, mode)
+            .unwrap()
+    };
+    timed.insert(
+        "ordinary_1_row".into(),
+        time(device, 0, || vec![ordinary()]),
+    );
+    json!({"cache":name,"held":base - first,"comparisons":compared,"timings":timed})
+}
+
+/// The packed product in `candle_layers::glimmer_q8` for at most eight rows,
+/// and the one it replaced.
 fn q8(device: &Device, blocks: &Tensor, bytes: usize) -> (Value, Value) {
     let matrix = Arc::new(candle_layers::from_ggml_block_tensor(blocks, device).unwrap());
     let experts = IndexedExperts::ggml(std::slice::from_ref(&matrix), true).unwrap();
@@ -390,6 +629,8 @@ fn q8(device: &Device, blocks: &Tensor, bytes: usize) -> (Value, Value) {
     let x = inputs(g::HIDDEN_SIZE, device);
     let (mut compared, mut timed) = Default::default();
     fixed_order_cases(device, bytes, &x, run, &mut compared, &mut timed);
+    let shared = |x: &Tensor| block_gemv::q8_0(&matrix, x).unwrap();
+    shared_read_cases(device, bytes, &x, shared, run, &mut compared, &mut timed);
     (Value::Object(compared), Value::Object(timed))
 }
 
@@ -434,13 +675,24 @@ pub(super) fn one_matrix(proof: &NativeProof) -> Value {
             q8(&device, &blocks, size)
         };
         let result = json!({"tensor":key,"dtype":dtype,"rows":n,"columns":k,"weight_bytes":size,
-            "comparisons":comparisons,"timings":timings});
+            "comparisons":comparisons,"timings":timings,"adapter":adapter(&device, n, k)});
         // Keep each finished matrix in the log if a later part fails.
         println!("GLIMMER_KERNEL_PROBE {result}");
         results.push(result);
         device.synchronize().unwrap();
     }
-    json!({"environment":environment,"matrices":results})
+    let mode = if build == "candle_q8" {
+        GlimmerMode::CandleQ8W8A16
+    } else {
+        GlimmerMode::Bf16
+    };
+    let mut attentions = Vec::new();
+    for &cache in caches(build) {
+        let result = attention(&device, mode, cache);
+        println!("GLIMMER_KERNEL_PROBE {result}");
+        attentions.push(result);
+    }
+    json!({"environment":environment,"matrices":results,"attention":attentions})
 }
 
 /// The same cold greedy requests with and without the draft, each once with a

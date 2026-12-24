@@ -1,4 +1,4 @@
-"""Nonqualifying probe of one-row and four-row Glimmer kernels on CUDA (SW-7682).
+"""Nonqualifying probe of one-row and block Glimmer kernels on CUDA (SW-7682, SW-7689).
 
 It reports how many output values change with the row count, the row position
 and the neighbouring rows, and where the time of a verified block goes. It has
@@ -14,13 +14,20 @@ from scripts.ci import model_inference_proofs as native
 from scripts.ci.sensenova_loop_assets import digest, write
 from scripts.media_campaign_supervisor import canonical
 
-SCHEMA = 'glimmer-kernel-probe-diagnostic-v1'
+SCHEMA = 'glimmer-kernel-probe-diagnostic-v2'
 FIELD = 'kernel_probe'
 SAMPLES = 41
 INPUTS = 16
 BLOCK = 4
 CASES = [dict(case='short', max_new_tokens=48), dict(case='long', max_new_tokens=32)]
 DRAFT_ROWS = 16
+# Row counts of the kernels that BF16 and W8A16 decode with, and the rank of the generated adapter.
+SHARED_ROWS = [1, 2, 4, 8]
+ADAPTER_RANK = 16
+NEIGHBOURS = ('zeros', 'other', 'large')
+# Generated attention caches, with their positions before the step.
+CACHES = dict(global_short=600, local_wrapped=2295, global_long=17161)
+HEADS, HEAD_DIM = 32, 128
 LAYER = 'model.language_model.layers.0.'
 MLP, ATTENTION = LAYER+'mlp.', LAYER+'self_attn.'
 WIDTHS = {ATTENTION+'q_proj.weight': (4096, 6656), ATTENTION+'k_proj.weight': (256, 6656), ATTENTION+'o_proj.weight': (6656, 4096),
@@ -28,18 +35,20 @@ WIDTHS = {ATTENTION+'q_proj.weight': (4096, 6656), ATTENTION+'k_proj.weight': (2
           MLP+'down_proj.weight': (6656, 19968), 'lm_head.weight': (202048, 6656)}
 DENSE = [ATTENTION+'q_proj.weight', ATTENTION+'k_proj.weight', ATTENTION+'o_proj.weight']
 Q8 = (MLP+'gate_proj.weight', MLP+'up_proj.weight')
-# Every base product the by-row verification runs, with its shape.
+# Every base product of a decoder step, with its shape.
 PRODUCTS = {'self_attn.q_proj': (4096, 6656), 'self_attn.gate_proj': (4096, 6656), 'self_attn.k_proj': (256, 6656),
             'self_attn.v_proj': (256, 6656), 'self_attn.o_proj': (6656, 4096), 'mlp.gate_proj': (19968, 6656),
             'mlp.up_proj': (19968, 6656), 'mlp.down_proj': (6656, 19968), 'lm_head': (202048, 6656)}
 COVERAGE_NOTE = ('A tested layer 0 matrix stands for other products and layers only by shape and storage; their own weights were not '
                  'multiplied. W8A16 dense products are measured with its cuBLAS workspace, not taken from the BF16 run. Adapter '
-                 'residuals, draft model products and the attention contractions are not in the one-matrix test. NVFP4 packs every listed '
+                 'factors and attention operands are generated, and draft model products are not tested. NVFP4 packs every listed '
                  'product and verifies them in one batch, so its run tests none.')
 FOUR_READS_NOTE = ('This kernel reads the whole matrix once per row, four times here. It does not measure a kernel that reads the '
                    'weights once per block.')
 BOUNDS_NOTE = ('Derived, not measured: a fixed-order kernel reading the weights once per four-row block. Best is the measured one-row '
-               'time and worst is the measured four-read time of the existing kernel.')
+               'time and worst is the measured four-read time of the older kernel. shared_read holds the measured times.')
+SHARED_NOTE = ('The kernel that decodes: it reads the weights once per launch. rows_differing adds every row count, position and set of '
+               'neighbours against its own one-row result.')
 PHASE_NOTES = ('Split runs add two device waits per decoded KV tile, so kv_tiles and attention shares are not absolute times.',
                'KV packing is counted under remaining.', 'The lm_head phase includes the final norm.',
                'Prefill also includes tokenizing and request setup.')
@@ -52,13 +61,16 @@ POLICIES = {
     'glimmer-draft-native-kernel-probe-nvfp4kv-gpu1-v1': (1, 'nvfp4', 'mixed-nvfp4kv', 'nvfp4', []),
 }
 FIXED = ('fixed_order_1_row', 'fixed_order_1_row_4_calls', 'fixed_order_4_rows')
-Q8_COMPARISONS = {'fixed_order_1_row_repeated', 'fixed_order_4_rows'}
+SHARED_COMPARISONS = {'shared_read_1_row_repeated'} | {f'shared_read_{rows}_rows' for rows in SHARED_ROWS[1:]} | {
+    f'shared_read_{rows}_rows_{neighbours}_{position}' for rows in SHARED_ROWS[1:] for neighbours in NEIGHBOURS
+    for position in range(rows)}
+Q8_COMPARISONS = SHARED_COMPARISONS | {'fixed_order_1_row_repeated', 'fixed_order_4_rows', 'shared_read_1_row_against_fixed_order_1_row'}
 DENSE_COMPARISONS = Q8_COMPARISONS | {'cublas_1_row_repeated', 'cublas_4_rows', 'batched_4_by_1_row',
                                       'fixed_order_1_row_against_cublas_1_row'} | {
-    f'padded_{neighbours}_{position}_against_{base}' for neighbours in ('zeros', 'other', 'large')
+    f'padded_{neighbours}_{position}_against_{base}' for neighbours in NEIGHBOURS
     for position in range(BLOCK) for base in ('1_row', 'padded_zeros_0')}
 # How often each call reads the whole matrix.
-Q8_READS = dict(zip(FIXED, (1, BLOCK, BLOCK), strict=True))
+Q8_READS = dict(zip(FIXED, (1, BLOCK, BLOCK), strict=True), **{f'shared_read_{rows}_rows': 1 for rows in SHARED_ROWS})
 DENSE_READS = dict(Q8_READS, cublas_1_row=1, cublas_1_row_4_calls=BLOCK, cublas_4_rows=1, cublas_padded_to_4_rows=1,
                    batched_4_by_1_row=BLOCK)
 PHASES = {'remaining', 'base_projections', 'attention', 'kv_tiles', 'lm_head', 'draft_forward', 'draft_context', 'readback'}
@@ -66,7 +78,8 @@ REPORT_BYTES = 16*1024**2
 SOURCES = ('scripts/ci/glimmer_kernel_probe.py', 'scripts/ci/glimmer_nvfp4_draft_parity.py',
            'crates/llm/candle-llm/src/glimmer_phases.rs', 'crates/llm/candle-llm/src/provider/glimmer/tests/native.rs',
            'crates/llm/candle-llm/src/provider/glimmer/tests/native/kernel_probe.rs',
-           'crates/kernels/candle-quant-kernels/src/moe_gemv.cu', 'crates/kernels/candle-quant-kernels/src/moe_gemv.rs')
+           *(f'crates/kernels/candle-quant-kernels/src/{name}.{kind}' for name in ('moe_gemv', 'block_gemv', 'decode_attention')
+             for kind in ('cu', 'rs')))
 
 
 def route(kind, request):
@@ -78,7 +91,13 @@ def route(kind, request):
             or (request['layer_residency'], request['offload_policy']) != ('resident', 'resident')
             or any(request[k] is not None for k in ('adapter_origin', 'adapter_digest', 'adapter_reference', 'adapted_bf16_reference'))):
         raise ValueError('the Glimmer kernel probe requires its exact resident draft build without an adapter')
-    return dict(matrices=matrices, cases=CASES, samples=SAMPLES, inputs=INPUTS)
+    return dict(matrices=matrices, cases=CASES, samples=SAMPLES, inputs=INPUTS, shared_rows=SHARED_ROWS, adapter_rank=ADAPTER_RANK,
+                attention=caches(build))
+
+
+def caches(build):
+    """NVFP4 keeps its own attention, so its run measures none here."""
+    return [] if build == 'nvfp4' else list(CACHES)
 
 
 def active(document):
@@ -112,7 +131,7 @@ def packed(key, build):
 
 
 def stands_for(key, build):
-    """The by-row products with the tested matrix's shape and storage. Each Q8 product is tested itself."""
+    """The decoder products with the tested matrix's shape and storage. Each Q8 product is tested itself."""
     own = key.removeprefix(LAYER).removesuffix('.weight')
     return [own] if packed(key, build) else [name for name, shape in PRODUCTS.items() if shape == WIDTHS[key]]
 
@@ -122,8 +141,56 @@ def coverage(keys, build):
     return dict(untested=[name for name in PRODUCTS if name not in tested], note=COVERAGE_NOTE)
 
 
+def read_comparison(value, values):
+    exact(value, ('values', 'differing', 'max_abs', 'max_ulps', 'expected_rms'), 'comparison')
+    count(value['values'], values, values)
+    different = count(value['differing'], 0, value['values']) > 0
+    # -0 and +0 differ in bits only, so differing values may have no distance.
+    if (count(value['max_ulps']) > 0) != (number(value['max_abs']) > 0) or value['max_ulps'] > 0 and not different:
+        raise ValueError('kernel probe difference disagrees with its count')
+    number(value['expected_rms'])
+    return value['differing']
+
+
+def read_timing(value, weight_bytes):
+    exact(value, ('samples', 'median_ns', 'min_ns', 'max_ns', 'weight_bytes_read'), 'timing')
+    count(value['samples'], SAMPLES, SAMPLES)
+    median = count(value['median_ns'], count(value['min_ns'], 1), count(value['max_ns']))
+    if value['weight_bytes_read'] != weight_bytes:
+        raise ValueError('wrong kernel probe weight reads')
+    return dict(median_ns=median, min_ns=value['min_ns'], max_ns=value['max_ns'])
+
+
+def block_kernel(differing, medians):
+    """How far rows depend on their block, and each block's time in one-row times."""
+    return dict(rows_differing=sum(differing), median_ns=medians, in_one_row_times={rows: medians[rows]/medians[1] for rows in medians})
+
+
+def read_adapter(result, rows, columns):
+    exact(result, ('comparisons', 'timings'), 'adapter')
+    names = {f'{n}_rows': n for n in SHARED_ROWS}
+    exact(result['comparisons'], {*names, *(name+'_large_neighbours' for name in names)}, 'adapter comparisons')
+    exact(result['timings'], names, 'adapter timings')
+    return block_kernel([read_comparison(value, INPUTS*rows) for value in result['comparisons'].values()],
+                        {n: read_timing(result['timings'][name], 4*ADAPTER_RANK*(rows+columns))['median_ns'] for name, n in names.items()})
+
+
+def read_attention(result, name):
+    exact(result, ('cache', 'held', 'comparisons', 'timings'), 'attention')
+    if [result['cache'], result['held']] != [name, CACHES[name]]:
+        raise ValueError('wrong kernel probe cache')
+    names = {f'{n}_rows': n for n in SHARED_ROWS}
+    compared = {f'{name}_{neighbours}': n for name, n in names.items() for neighbours in NEIGHBOURS[1:]}
+    exact(result['comparisons'], compared, 'attention comparisons')
+    exact(result['timings'], {*names, 'ordinary_1_row'}, 'attention timings')
+    differing = [read_comparison(result['comparisons'][key], n*HEADS*HEAD_DIM) for key, n in compared.items()]
+    medians = {key: read_timing(value, 0)['median_ns'] for key, value in result['timings'].items()}
+    return dict(cache=name, held=result['held'], ordinary_1_row_ns=medians.pop('ordinary_1_row'),
+                **block_kernel(differing, {n: medians[key] for key, n in names.items()}))
+
+
 def read_matrix(result, key, build):
-    exact(result, ('tensor', 'dtype', 'rows', 'columns', 'weight_bytes', 'comparisons', 'timings'), 'matrix')
+    exact(result, ('tensor', 'dtype', 'rows', 'columns', 'weight_bytes', 'comparisons', 'timings', 'adapter'), 'matrix')
     rows, columns = WIDTHS[key]
     dense = not packed(key, build)
     size = 2*rows*columns if dense else rows*columns//32*34
@@ -132,28 +199,18 @@ def read_matrix(result, key, build):
     reads = DENSE_READS if dense else Q8_READS
     exact(result['comparisons'], DENSE_COMPARISONS if dense else Q8_COMPARISONS, 'comparisons')
     exact(result['timings'], reads, 'timings')
-    for value in result['comparisons'].values():
-        exact(value, ('values', 'differing', 'max_abs', 'max_ulps', 'expected_rms'), 'comparison')
-        count(value['values'], INPUTS*rows, INPUTS*rows)
-        different = count(value['differing'], 0, value['values']) > 0
-        # -0 and +0 differ in bits only, so differing values may have no distance.
-        if (count(value['max_ulps']) > 0) != (number(value['max_abs']) > 0) or value['max_ulps'] > 0 and not different:
-            raise ValueError('kernel probe difference disagrees with its count')
-        number(value['expected_rms'])
+    differing = {name: read_comparison(value, INPUTS*rows) for name, value in result['comparisons'].items()}
     timings = {}
     for name, value in result['timings'].items():
-        exact(value, ('samples', 'median_ns', 'min_ns', 'max_ns', 'weight_bytes_read'), 'timing')
-        count(value['samples'], SAMPLES, SAMPLES)
-        median = count(value['median_ns'], count(value['min_ns'], 1), count(value['max_ns']))
-        if value['weight_bytes_read'] != reads[name]*size:
-            raise ValueError('wrong kernel probe weight reads')
-        timings[name] = dict(median_ns=median, min_ns=value['min_ns'], max_ns=value['max_ns'],
-                             weight_gb_per_second=value['weight_bytes_read']/median)
+        timings[name] = read_timing(value, reads[name]*size)
+        timings[name]['weight_gb_per_second'] = value['weight_bytes_read']/value['median_ns']
     timings['fixed_order_4_rows']['note'] = FOUR_READS_NOTE
     bounds = dict(derived=True, best_ns=timings['fixed_order_1_row']['median_ns'],
                   worst_ns=timings['fixed_order_4_rows']['median_ns'], note=BOUNDS_NOTE)
+    shared = dict(block_kernel([differing[name] for name in SHARED_COMPARISONS],
+                               {n: timings[f'shared_read_{n}_rows']['median_ns'] for n in SHARED_ROWS}), note=SHARED_NOTE)
     return dict(tensor=key, shape=[rows, columns], stands_for=stands_for(key, build), timings=timings, one_weight_read_per_block=bounds,
-                differing={name: value['differing'] for name, value in result['comparisons'].items()})
+                shared_read=shared, adapter=read_adapter(result['adapter'], rows, columns), differing=differing)
 
 
 def read_clock(value, split, extra=()):
@@ -213,7 +270,7 @@ def summarize(request, generation):
     plan = route('draft', request)
     exact(generation, ('accepted', 'one_matrix', 'requests'), 'generation')
     one = generation['one_matrix']
-    exact(one, ('environment', 'matrices'), 'one matrix')
+    exact(one, ('environment', 'matrices', 'attention'), 'one matrix')
     environment = one['environment']
     exact(environment, ('cublas_version', 'gpu', 'compute_capability'), 'environment')
     count(environment['cublas_version'], 1)
@@ -223,9 +280,10 @@ def summarize(request, generation):
     for part in environment['compute_capability']:
         count(part)
     matrices = [read_matrix(result, key, request['build']) for key, result in zip(plan['matrices'], one['matrices'], strict=True)]
+    attention = [read_attention(result, name) for name, result in zip(plan['attention'], one['attention'], strict=True)]
     cases = [read_case(result, case) for case, result in zip(CASES, generation['requests'], strict=True)]
     return dict(accepted=False, environment=environment, coverage=coverage(plan['matrices'], request['build']), matrices=matrices,
-                requests=cases, phase_notes=PHASE_NOTES)
+                attention=attention, requests=cases, phase_notes=PHASE_NOTES)
 
 
 def verify_child(document, child, bindings, plan_sha):
