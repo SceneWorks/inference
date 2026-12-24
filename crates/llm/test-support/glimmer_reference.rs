@@ -8,6 +8,12 @@ use core_llm::{
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Component, Path};
+use std::sync::Mutex;
+
+/// Folder that makes a proof keep every observed matrix. A limit miss then
+/// waits for `require_limits`, so one bad case does not hide the later ones.
+const ROWS_DIR: &str = "GLIMMER_BF16_ROWS_DIR";
+static MISSES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -63,6 +69,12 @@ fn check_bytes(bytes: &[u8], expected: &str, label: &str) -> Result<()> {
     require(sha256_bytes_hex(bytes) == expected, || {
         format!("{label}: SHA-256 mismatch")
     })
+}
+
+/// Fail with every limit miss that `ROWS_DIR` deferred.
+pub fn require_limits() -> Result<()> {
+    let misses = std::mem::take(&mut *MISSES.lock().map_err(|e| e.to_string())?);
+    require(misses.is_empty(), || misses.join("\n"))
 }
 
 pub struct Reference {
@@ -532,6 +544,7 @@ pub struct Case {
     pub current_date: String,
     pub media: Vec<Media>,
     inputs: Value,
+    tiny: bool,
     logits: Rows,
     projection: Option<Rows>,
     top_ids: Vec<u32>,
@@ -667,6 +680,7 @@ impl Case {
             current_date,
             media,
             inputs: entry["inputs"].clone(),
+            tiny,
             logits,
             projection,
             top_ids,
@@ -785,8 +799,48 @@ impl Case {
     }
 
     pub fn verify_logits(&self, observed: &[f32]) -> Result<()> {
-        self.logits
-            .decide(|limits| self.verify_logits_with(observed, limits))
+        let result = self
+            .logits
+            .decide(|limits| self.verify_logits_with(observed, limits));
+        self.finish("logits", observed, result)
+    }
+
+    fn finish(&self, key: &str, observed: &[f32], result: Result<()>) -> Result<()> {
+        match std::env::var_os(ROWS_DIR) {
+            Some(root) => self.keep_rows(Path::new(&root), key, observed, result, &MISSES),
+            None => result,
+        }
+    }
+
+    fn keep_rows(
+        &self,
+        root: &Path,
+        key: &str,
+        observed: &[f32],
+        result: Result<()>,
+        misses: &Mutex<Vec<String>>,
+    ) -> Result<()> {
+        let prefix = if self.tiny { "tiny." } else { "" };
+        let path = root.join(format!("{prefix}{}.{key}.native.f32le", self.name));
+        let bytes: Vec<_> = observed.iter().flat_map(|v| v.to_le_bytes()).collect();
+        if path.exists() {
+            // The serving checks grade the projection again. Identical rows add
+            // nothing to the kept ones; different rows must pass on their own.
+            return if read(&path)? == bytes {
+                Ok(())
+            } else {
+                result
+            };
+        }
+        fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Err(miss) = result {
+            println!("deferred limit miss: {prefix}{miss}");
+            misses
+                .lock()
+                .map_err(|e| e.to_string())?
+                .push(prefix.to_owned() + &miss);
+        }
+        Ok(())
     }
 
     fn verify_logits_with(&self, observed: &[f32], limits: [f64; 3]) -> Result<()> {
@@ -816,13 +870,16 @@ impl Case {
 
     pub fn verify_projection(&self, observed: &[f32]) -> Result<()> {
         match &self.projection {
-            Some(projection) => projection.decide(|limits| {
-                let errors = projection
-                    .verify(observed, limits)
-                    .map_err(|e| format!("{} projection: {e}", self.name))?;
-                println!("{} projection: {} rows, errors {:?}, limits {:?} (max_abs, rmse, cosine_distance)", self.name, projection.shape[0], errors, limits);
-                Ok(())
-            }),
+            Some(projection) => {
+                let result = projection.decide(|limits| {
+                    let errors = projection
+                        .verify(observed, limits)
+                        .map_err(|e| format!("{} projection: {e}", self.name))?;
+                    println!("{} projection: {} rows, errors {:?}, limits {:?} (max_abs, rmse, cosine_distance)", self.name, projection.shape[0], errors, limits);
+                    Ok(())
+                });
+                self.finish("projection", observed, result)
+            }
             None => require(observed.is_empty(), || {
                 format!("{}: unexpected projection", self.name)
             }),
@@ -1103,6 +1160,7 @@ mod tests {
                 current_date: String::new(),
                 media: vec![],
                 inputs: Value::Null,
+                tiny: true,
                 logits: rows,
                 projection: None,
                 top_ids: vec![0],
@@ -1156,6 +1214,50 @@ mod tests {
         assert!(apply(&other, &mut load()).is_err());
         let rejected = publish(bf16, "sealed", false);
         assert!(apply(&rejected, &mut load()).is_err());
+    }
+
+    #[test]
+    fn kept_rows_defer_every_limit_miss() {
+        let temp = tempfile::tempdir().unwrap();
+        let rows = |values: &[f32]| Rows {
+            shape: [1, 3],
+            values: values.to_vec(),
+            calibrated: [0.; 3],
+            limits: [0.; 3],
+            limits_v2: None,
+        };
+        let case = Case {
+            name: "short".into(),
+            input_ids: vec![1],
+            position_ids: vec![0],
+            forced_ids: vec![],
+            current_date: String::new(),
+            media: vec![],
+            inputs: Value::Null,
+            tiny: true,
+            logits: rows(&[4., 1., 0.]),
+            projection: Some(rows(&[1., 2., 3.])),
+            top_ids: vec![0],
+            margins: vec![3.],
+        };
+        let misses = Mutex::new(vec![]);
+        let keep = |key: &str, observed: &[f32], result| {
+            case.keep_rows(temp.path(), key, observed, result, &misses)
+        };
+        keep("projection", &[1., 2., 4.], Err("first".into())).unwrap();
+        keep("logits", &[4., 2., 0.], Err("second".into())).unwrap();
+        assert_eq!(*misses.lock().unwrap(), ["tiny.first", "tiny.second"]);
+        let saved = fs::read(temp.path().join("tiny.short.logits.native.f32le")).unwrap();
+        assert_eq!(saved[4..8], 2f32.to_le_bytes());
+        // Later observations never replace the kept rows or repeat their miss.
+        keep("logits", &[4., 2., 0.], Err("again".into())).unwrap();
+        keep("logits", &[4., 1., 0.], Ok(())).unwrap();
+        assert!(keep("logits", &[4., 9., 0.], Err("other".into())).is_err());
+        assert_eq!(misses.lock().unwrap().len(), 2);
+        assert_eq!(
+            fs::read(temp.path().join("tiny.short.logits.native.f32le")).unwrap(),
+            saved
+        );
     }
 
     #[test]

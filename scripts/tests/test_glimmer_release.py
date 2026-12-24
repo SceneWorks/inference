@@ -343,6 +343,7 @@ class GlimmerReleaseTests(unittest.TestCase):
                 raise ValueError("altered body")
             return {"accepted_model_run":True}
         with patch.object(gate, "artifact", return_value=(receipt, raw)), \
+                patch.object(gate.actions, "api", return_value=dict(path=gate.actions.WORKFLOW)), \
                 patch.object(gate.actions,"verify_ancestry"), patch.object(gate.actions,"fetch",return_value=LINK["receipt_sha256"]), \
                 patch.object(native,"load_registry",return_value=()), patch.object(native,"select",return_value=[{"source":release.PROBE}]), \
                 patch.object(native,"verify_artifacts",side_effect=verify_raw) as replay:
@@ -370,6 +371,7 @@ class GlimmerReleaseTests(unittest.TestCase):
                        request_configuration=configuration, cases=[case])
         raw = {"receipt.json": json.dumps(receipt).encode()}
         with patch.object(gate, "artifact", return_value=(receipt, raw)), \
+                patch.object(gate.actions, "api", return_value=dict(path=gate.actions.WORKFLOW)), \
                 patch.object(gate.actions, "verify_ancestry"), \
                 patch.object(gate.actions, "fetch", return_value=LINK["receipt_sha256"]), \
                 patch.object(native, "load_registry", return_value=()), \

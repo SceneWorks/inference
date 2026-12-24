@@ -926,6 +926,7 @@ fn glimmer_bf16_cuda_reference() {
         provider.synchronize_before_release().unwrap();
         base.ensure_unchanged().unwrap();
     });
+    reference::require_limits().unwrap();
     println!(
         "\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::glimmer_bf16_cuda_reference"
     );

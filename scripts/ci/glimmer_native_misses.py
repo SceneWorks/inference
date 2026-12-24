@@ -32,18 +32,56 @@ SCHEMA = "glimmer-native-misses-v1"
 MIB = 1024**2
 # Raw rows plus the child receipt of one rejected run.
 MAX_BYTES = {"glimmer-quant-native": 64 * MIB, "glimmer-draft-native": 384 * MIB,
-             "glimmer-adapter-native": 384 * MIB, "glimmer-native-training": 32 * MIB}
+             "glimmer-adapter-native": 384 * MIB, "glimmer-native-training": 32 * MIB, "glimmer-bf16-native": 64 * MIB}
 MAX_METADATA = 32 * MIB
 # Artifact names of accepted proofs that contain their raw rows. Accepted numerical
 # training publishes digests only, so it needs a new run.
 ACCEPTED = {"glimmer-quant-native": "glimmer-quant-native", "glimmer-draft-native": "glimmer-draft",
-            "glimmer-adapter-native": "glimmer-adapter"}
+            "glimmer-adapter-native": "glimmer-adapter", "glimmer-bf16-native": "glimmer-bf16-native"}
 
 
 def miss(case, matrix, row, metric, value, limits, **details):
     """One value beyond at least one version of its limit."""
     return dict(case=case, matrix=matrix, row=row, metric=metric, value=value, limits=limits,
                 rejected_by=[version for version, limit in limits.items() if value > limit], **details)
+
+
+def target(label, observed, primary, shadow, shape, logits, bound):
+    """Every row of one target matrix beyond its reference limit."""
+    if observed.stat().st_size != 4 * math.prod(shape):
+        raise ValueError("wrong native matrix byte length")
+    case, _, key = label.rpartition(".")
+    table = []
+    v1, top, margins, _ = quant.analyze_matrix(primary, shadow, shape, None, [] if logits else None)
+    limits = dict(v1=v1)
+    if bound is not None:
+        limits["v2"] = dict(zip(quant.METRICS, bound["report"]["matrices"][label]["limits"]["v2"], strict=True))
+    with primary.open("rb") as reference, observed.open("rb") as native:
+        for index in range(shape[0]):
+            expected, actual = quant.row(reference, shape[1]), quant.row(native, shape[1])
+            for metric, value in zip(quant.METRICS, quant.distances(expected, actual)[0], strict=True):
+                bounds = {version: limit[metric] for version, limit in limits.items()}
+                if any(value > limit for limit in bounds.values()):
+                    table.append(miss(case, key, index, metric, value, bounds))
+            if logits:
+                best = max(range(shape[1]), key=lambda i: (actual[i], -i))
+                # The reference token is fixed only when its margin exceeds twice the limit.
+                bounds = {version: 2 * limit["max_abs"] for version, limit in limits.items()}
+                if best != top[index] and any(margins[index] > limit for limit in bounds.values()):
+                    table.append(miss(case, key, index, "top_id_margin", margins[index], bounds,
+                                      observed_id=best, reference_id=top[index]))
+    return table
+
+
+def bf16_rows(output, sealed, bound):
+    """Every row of the standalone BF16 cases, synthetic ones included. native.json names missing matrices."""
+    table = []
+    for label, matrix in variants.matrices(bound["request"]).items():
+        observed = output / f"{label}.native.f32le"
+        if observed.exists():
+            table += target(label, observed, sealed / matrix["primary"], sealed / matrix["shadow"], matrix["shape"],
+                            matrix["logits"], bound)
+    return table
 
 
 def forward(output, prefix, sealed, roles, bound, *, taps=True, q8=None):
@@ -60,34 +98,14 @@ def forward(output, prefix, sealed, roles, bound, *, taps=True, q8=None):
             label = f"{case['name']}.{key}"
             observed = output / f"{prefix}{label}.native.f32le"
             primary, shadow = (sealed / f"{label}.{role}.f32le" for role in roles)
-            if observed.stat().st_size != 4 * math.prod(shape):
-                raise ValueError("wrong native matrix byte length")
             forced = case["forced_ids"] if key == "logits" else None
-            v1, top, margins, _ = quant.analyze_matrix(primary, shadow, shape, None, forced)
-            limits = dict(v1=v1)
-            if bound is not None:
-                v2 = bound["report"]["matrices"][label]["limits"]["v2"]
-                limits["v2"] = dict(zip(quant.METRICS, v2, strict=True))
-            with primary.open("rb") as reference, observed.open("rb") as native:
-                for index in range(shape[0]):
-                    expected, actual = quant.row(reference, shape[1]), quant.row(native, shape[1])
-                    for metric, value in zip(quant.METRICS, quant.distances(expected, actual)[0], strict=True):
-                        bounds = {version: limit[metric] for version, limit in limits.items()}
-                        if any(value > limit for limit in bounds.values()):
-                            table.append(miss(case["name"], key, index, metric, value, bounds))
-                    if forced is not None:
-                        best = max(range(shape[1]), key=lambda i: (actual[i], -i))
-                        # The reference token is fixed only when its margin exceeds twice the limit.
-                        bounds = {version: 2 * limit["max_abs"] for version, limit in limits.items()}
-                        if best != top[index] and any(margins[index] > limit for limit in bounds.values()):
-                            table.append(miss(case["name"], key, index, "top_id_margin", margins[index], bounds,
-                                              observed_id=best, reference_id=top[index]))
+            table += target(label, observed, primary, shadow, shape, forced is not None, bound)
             if q8 is not None and (q8[2] or not tap):
                 values = quant.analyze_matrix(observed, shadow, shape, q8[0] / f"{label}.{q8[1]}.f32le", forced)[3]
                 for metric, limit in quant.fmt.Q8_FIDELITY.items():
                     if metric in values and values[metric] > limit:
                         table.append(miss(case["name"], key, None, "bf16_fidelity." + metric, values[metric],
-                                          dict.fromkeys(limits, limit)))
+                                          dict.fromkeys(("v1",) if bound is None else ("v1", "v2"), limit)))
     return table
 
 
@@ -320,12 +338,16 @@ def download(coordinate, root):
     record = r"receipt\.json" if conclusion == "success" else r"misses\.json"
     with zipfile.ZipFile(path) as archive:
         entries = [entry for entry in archive.infolist()
-                   if re.fullmatch(record + r"|plan\.json|rows/[A-Za-z0-9_][A-Za-z0-9_.-]*", entry.filename)]
+                   if re.fullmatch(record + r"|plan\.json|(?:rows|proof|proof/00000)/[A-Za-z0-9_][A-Za-z0-9_.-]*", entry.filename)]
         if len(entries) != len({entry.filename for entry in entries}) or sum(entry.file_size for entry in entries) > cap:
             raise ValueError("unexpected retained archive contents")
         for entry in entries:
+            # Only the standalone BF16 proof has the runner's evidence below proof/.
+            (root / entry.filename).parent.mkdir(parents=True, exist_ok=True)
             with archive.open(entry) as data, (root / entry.filename).open("xb") as output:
                 shutil.copyfileobj(data, output)
+        foreign = sorted(set(archive.namelist()) - {entry.filename for entry in entries})
+    return kind, conclusion == "success", foreign
 
 
 def variants_controller():
@@ -361,6 +383,12 @@ def regrade_artifact(coordinate, limits, work):
         bound = variants.fetch(limits, work / "limits", "training", "bf16", "native-bf16kv",
                                dict(training=(request["training_reference"], reference, receipt)), head)
         collect = lambda: training_rows(reference, (rows / "native.f32le").read_bytes(), bound)
+    elif kind == "glimmer-bf16-native":
+        reference = work / "bf16-reference"
+        found, sealed = bf16.fetch(request["bf16_reference"], reference), child["bf16_receipt_sha256"]
+        bound = variants.fetch(limits, work / "limits", "bf16", "bf16", "native-bf16kv",
+                               dict(bf16=(request["bf16_reference"], reference, found)), head)
+        collect = lambda: bf16_rows(rows, reference, bound)
     else:
         from scripts.ci import glimmer_native as controller
         roots, found = controller.get_references(current, work, head)

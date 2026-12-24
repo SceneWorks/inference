@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib
-import os
 import sys
 import io
 import json
@@ -111,7 +110,14 @@ def memory_receipt(link, row, build, draft):
 
 
 def bf16_receipt(link, backend, build, source, root):
-    from scripts.ci import model_inference_proofs as native
+    from scripts.ci import glimmer_bf16_native as controller, model_inference_proofs as native
+    if actions.api(f'runs/{link["run_id"]}/attempts/{link["run_attempt"]}')["path"] == REAL:
+        # Graded with v2 limits. The replay checks both references and every raw row.
+        digest, proof, rows = controller.fetch(coordinate(link), root, source, backend)
+        require(digest == link["receipt_sha256"], "replayed BF16 receipt digest differs")
+        receipt = json.loads((proof / "receipt.json").read_bytes(), object_pairs_hook=unique)
+        require(receipt["source"] == source, "wrong BF16 proof source")
+        return require_bf16(receipt, rows, backend, build)
     sha, selection = source["revision"], actions.PROOFS[backend]
     receipt, raw = artifact(link, actions.WORKFLOW, f"model-proof-{sha}-{backend}", "receipt.json", None)
     ref = dict(receipt["glimmer_reference"])
@@ -131,20 +137,16 @@ def bf16_receipt(link, backend, build, source, root):
     for name, content in raw.items():
         (out / name).write_bytes(content)
     rows = native.select(native.load_registry(), selection, backend, request.get("configuration"))
-    overrides = {"GLIMMER_REFERENCE_DIR": str(reference), "GLIMMER_RECEIPT_SHA256": reference_digest}
-    previous = {k: os.environ.get(k) for k in overrides}
-    try:
-        os.environ.update(overrides)
+    with controller.reference_environment(reference, reference_digest):
         result = native.verify_artifacts(out, root, request, sha, rows, backend)
-    finally:
-        for k, old in previous.items():
-            if old is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = old
+    require(result["accepted_model_run"] is True, "missing native BF16 acceptance")
+    require_bf16(receipt, rows, backend, build)
+
+
+def require_bf16(receipt, rows, backend, build):
     case, = receipt["cases"]
     slot = case["hub_snapshots"]["GLIMMER_BF16_DIR"]
-    require(result["accepted_model_run"] is True and case["actual_devices"] == [DEVICES[backend]]
+    require(case["actual_devices"] == [DEVICES[backend]]
             and case["source_file_sha256"] == file_sha(formats.ROOT / rows[0]["source"])
             and slot["status"] == "hub_content_verified"
             and all(slot[k] == build[k] for k in ("repository", "revision", "subfolder")),
