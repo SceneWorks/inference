@@ -262,8 +262,8 @@ mod tests {
             };
             let adapted = |mut a: AdaptableLinear| -> Result<Projection> {
                 a.push_peft_lora_fp32(
-                    Array::zeros::<f32>(&[4, k])?,
-                    Array::zeros::<f32>(&[n, 4])?,
+                    Array::zeros::<f32>(&[k, 4])?,
+                    Array::zeros::<f32>(&[4, n])?,
                     1.,
                 );
                 Ok(Projection::Adapted(Box::new(a)))

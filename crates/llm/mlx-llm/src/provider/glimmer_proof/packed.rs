@@ -619,8 +619,8 @@ fn verify_q8_rows() -> crate::Result<()> {
     let (scales, biases) = (dense(heads, hidden / 32)?, dense(heads, hidden / 32)?);
     let lora = |mut base: AdaptableLinear, n: i32, k: i32| -> crate::Result<Projection> {
         base.push_peft_lora_fp32(
-            noise(&[16, k], Dtype::Float32)?,
-            noise(&[n, 16], Dtype::Float32)?,
+            noise(&[k, 16], Dtype::Float32)?,
+            noise(&[16, n], Dtype::Float32)?,
             1.,
         );
         Ok(Projection::Adapted(Box::new(base)))
