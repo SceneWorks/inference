@@ -22,8 +22,8 @@
 //!   per-sequence ([`CausalLm::decode_logits_per_seq`]): throughput scales with occupancy, at the
 //!   cost of sub-ULP divergence (a row *tracks* its batch-1 run, like `generate_batch`).
 //!
-//! MLX Q8 Glimmer is the exception: its `Throughput` rows take the products of a one-row step, so
-//! they are byte-identical to `Exact` and share only the dispatches whose bits do not depend on the
+//! The BF16 and MLX Q8 builds of Glimmer are the exception: their `Throughput` rows have the bits of
+//! a one-row step, so they are byte-identical to `Exact` and share only the dispatches whose bits do not depend on the
 //! row count. That covers decode steps. A prompt's bits also depend on where its prefill is cut,
 //! which each slot's prefill decides.
 //!

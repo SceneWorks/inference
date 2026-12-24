@@ -1,0 +1,331 @@
+//! A whole BF16 decode step at full size with seeded weights: the bits of blocks and groups are
+//! asserted, the times are printed for a decision and have no limit here.
+use super::*;
+use mlx_rs::ops::indexing::TryIndexOp as _;
+use std::time::Instant;
+
+const WINDOW: i32 = glimmer::SLIDING_WINDOW as i32;
+const HIDDEN: i32 = glimmer::HIDDEN_SIZE as i32;
+const VOCAB: i32 = glimmer::VOCAB_SIZE as i32;
+const HEAD_DIM: i32 = glimmer::HEAD_DIM as i32;
+const INTER: i32 = 19_968;
+const HEADS: i32 = 4096;
+/// Every fourth layer is global. A step runs this pattern 13 times. The three local layers share
+/// one layer's weights, 968 MB, which no GPU cache holds.
+const PATTERN: [Option<i32>; 4] = [Some(WINDOW), Some(WINDOW), Some(WINDOW), None];
+const REPEATS: usize = glimmer::NUM_LAYERS / PATTERN.len();
+const CACHED: [i32; 2] = [600, 17_161];
+const ROWS: i32 = 4;
+const SAMPLES: usize = 15;
+
+struct Noise(u64);
+
+impl Noise {
+    fn next(&mut self, shape: &[i32], dtype: Dtype) -> Result<Array> {
+        self.0 += 1;
+        let key = mlx_rs::random::key(self.0)?;
+        let x = mlx_rs::random::normal::<f32>(shape, None, None, Some(&key))?.as_dtype(dtype)?;
+        x.eval()?;
+        Ok(x)
+    }
+}
+
+fn projection(noise: &mut Noise, weight: &Array, adapted: bool) -> Result<Projection> {
+    let weight = weight.clone();
+    if !adapted {
+        return Ok(Projection::Dense { weight, bias: None });
+    }
+    let [n, k] = *weight.shape() else {
+        unreachable!()
+    };
+    let mut base = mlx_layers::AdaptableLinear::dense(weight, None);
+    base.push_peft_lora_fp32(
+        noise.next(&[k, 16], Dtype::Float32)?,
+        noise.next(&[16, n], Dtype::Float32)?,
+        1.,
+    );
+    Ok(Projection::Adapted(Box::new(base)))
+}
+
+/// The local and the global layer of one route, and its head.
+struct Step {
+    local: LlamaLayer,
+    global: LlamaLayer,
+    head: Projection,
+    mode: Option<glimmer::source::Mode>,
+    rope: Rope,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Shape {
+    /// Rows of one sequence.
+    Block,
+    /// One row for each sequence.
+    Group,
+}
+
+impl Step {
+    fn new(
+        noise: &mut Noise,
+        mode: Option<glimmer::source::Mode>,
+        weights: &[Vec<Array>; 2],
+        head: &Array,
+        adapted: bool,
+    ) -> Result<Self> {
+        let mut build = |weights: &[Array], window| -> Result<LlamaLayer> {
+            let projections = weights
+                .iter()
+                .map(|w| projection(noise, w, adapted))
+                .collect::<Result<Vec<_>>>()?;
+            let dims = [
+                glimmer::NUM_HEADS as i32,
+                glimmer::KV_HEADS as i32,
+                HEAD_DIM,
+                HIDDEN,
+            ];
+            let projections = projections.try_into().expect("eight projections");
+            layer(mode, projections, dims, window)
+        };
+        Ok(Self {
+            local: build(&weights[0], Some(WINDOW))?,
+            global: build(&weights[1], None)?,
+            head: Projection::Dense {
+                weight: head.clone(),
+                bias: None,
+            },
+            mode,
+            rope: Rope::glimmer(HEAD_DIM, glimmer::ROPE_THETA as f32)?,
+        })
+    }
+
+    fn cache(&self, noise: &mut Noise, cached: i32) -> Result<ContiguousKvCache> {
+        let mut cache = ContiguousKvCache::with_windows(PATTERN.to_vec());
+        for i in 0..PATTERN.len() {
+            let shape = [1, glimmer::KV_HEADS as i32, cached, HEAD_DIM];
+            // A prompt arrives in one piece, and a local layer keeps the last window of it.
+            let mut piece = || noise.next(&shape, Dtype::Bfloat16);
+            cache.update(i, &piece()?, &piece()?)?;
+        }
+        Ok(cache)
+    }
+
+    /// Four layers over `x`, `[1, rows, hidden]` for a block and `[rows, 1, hidden]` for a group.
+    fn layers(&self, x: &Array, shape: Shape, caches: &mut [ContiguousKvCache]) -> Result<Array> {
+        let offsets: Vec<i32> = caches.iter().map(|c| c.offset()).collect();
+        let (cos, sin) = match shape {
+            Shape::Block => self
+                .rope
+                .cos_sin(x.shape()[1], offsets[0], Dtype::Float32)?,
+            Shape::Group => {
+                let (cos, sin) = self.rope.cos_sin_at(&offsets, Dtype::Float32)?;
+                let shape = [offsets.len() as i32, 1, HEAD_DIM];
+                (cos.reshape(&shape)?, sin.reshape(&shape)?)
+            }
+        };
+        let ropes = RopeTables::uniform(cos, sin);
+        let narrowing = row_narrowing(self.mode, offsets[0], x.shape());
+        let mut x = x.clone();
+        for (i, window) in PATTERN.iter().enumerate() {
+            let layer = if window.is_some() {
+                &self.local
+            } else {
+                &self.global
+            };
+            x = match shape {
+                Shape::Block => layer.forward(
+                    &x,
+                    &ropes,
+                    AttnMask::Causal,
+                    narrowing,
+                    Some(&mut caches[0]),
+                    i,
+                    &mut SharedKv::default(),
+                )?,
+                Shape::Group => {
+                    let mut caches: Vec<_> =
+                        caches.iter_mut().map(|c| c as &mut dyn KvCache).collect();
+                    layer.forward_per_seq(&x, &ropes, &mut caches, i)?
+                }
+            };
+        }
+        Ok(x)
+    }
+
+    fn logits(&self, x: &Array) -> Result<Array> {
+        if fixed_order(self.mode) {
+            Ok(mlx_layers::block_gemv::projection(&self.head, x)?)
+        } else {
+            self.head.forward(x)
+        }
+    }
+}
+
+fn same_bits(a: &Array, b: &Array) -> Result<bool> {
+    let word = |a: &Array| a.reshape(&[-1])?.view::<u16>();
+    Ok(word(a)?.array_eq(&word(b)?, None)?.item::<bool>())
+}
+
+/// Four rows of one sequence, and one row of each of four, repeat lone steps through four layers
+/// and the head.
+fn check(step: &Step, noise: &mut Noise, label: &str) -> Result<()> {
+    for cached in CACHED {
+        let x = noise.next(&[ROWS, 1, HIDDEN], Dtype::Bfloat16)?;
+        let row = |i: i32| x.try_index((i..i + 1, .., ..));
+        let start = noise.0;
+        let lone = |cache: &mut [ContiguousKvCache], i| -> Result<[Array; 2]> {
+            let h = step.layers(&row(i)?, Shape::Block, cache)?;
+            let y = step.logits(&h)?;
+            mlx_rs::transforms::eval([&h, &y])?;
+            Ok([h, y])
+        };
+        for shape in [Shape::Block, Shape::Group] {
+            // The same keys for the lone steps and for the rows together.
+            let caches = |noise: &mut Noise| -> Result<Vec<ContiguousKvCache>> {
+                noise.0 = start;
+                (0..if shape == Shape::Block { 1 } else { ROWS })
+                    .map(|i| step.cache(noise, cached + i))
+                    .collect()
+            };
+            let mut alone = caches(noise)?;
+            let expected = (0..ROWS)
+                .map(|i| match shape {
+                    Shape::Block => lone(&mut alone, i),
+                    Shape::Group => lone(&mut alone[i as usize..i as usize + 1], i),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let input = match shape {
+                Shape::Block => x.transpose_axes(&[1, 0, 2])?,
+                Shape::Group => x.clone(),
+            };
+            let h = step.layers(&input, shape, &mut caches(noise)?)?;
+            for (at, (name, together)) in [("layers", h.clone()), ("head", step.logits(&h)?)]
+                .into_iter()
+                .enumerate()
+            {
+                let together = together.reshape(&[ROWS, 1, -1])?;
+                for (i, expected) in expected.iter().enumerate() {
+                    let i = i as i32;
+                    assert!(
+                        same_bits(&together.try_index((i..i + 1, .., ..))?, &expected[at])?,
+                        "{label}: {name}, row {i} of a {shape:?} after {cached} keys"
+                    );
+                }
+            }
+            assert!(h.abs()?.max(None)?.item::<half::bf16>().is_finite());
+            assert!(h.abs()?.max(None)?.item::<half::bf16>() > half::bf16::ZERO);
+            println!("glimmer_step {label}: {shape:?} of {ROWS} rows after {cached} keys exact");
+        }
+    }
+    Ok(())
+}
+
+/// Median milliseconds of the four layers and of the head for each route, the routes taking turns.
+/// Every sample appends to the route's own cache, as decoding does.
+fn time(
+    steps: &[(&str, &Step)],
+    noise: &mut Noise,
+    label: &str,
+    cached: i32,
+    rows: i32,
+    shape: Shape,
+) -> Result<()> {
+    let x = match shape {
+        Shape::Block => noise.next(&[1, rows, HIDDEN], Dtype::Bfloat16)?,
+        Shape::Group => noise.next(&[rows, 1, HIDDEN], Dtype::Bfloat16)?,
+    };
+    let sequences = if shape == Shape::Block { 1 } else { rows };
+    let mut caches = steps
+        .iter()
+        .map(|(_, step)| {
+            (0..sequences)
+                .map(|_| step.cache(noise, cached))
+                .collect::<Result<Vec<_>>>()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut seconds = vec![[Vec::new(), Vec::new()]; steps.len()];
+    for sample in 0..=SAMPLES {
+        for (((_, step), caches), seconds) in steps.iter().zip(&mut caches).zip(&mut seconds) {
+            let started = Instant::now();
+            let h = step.layers(&x, shape, caches)?;
+            h.eval()?;
+            let layers = started.elapsed().as_secs_f64();
+            let started = Instant::now();
+            step.logits(&h)?.eval()?;
+            let head = started.elapsed().as_secs_f64();
+            // The first turn compiles the kernels.
+            if sample > 0 {
+                seconds[0].push(layers);
+                seconds[1].push(head);
+            }
+        }
+    }
+    let mut first = None;
+    for ((route, _), seconds) in steps.iter().zip(&mut seconds) {
+        let [layers, head] = seconds.each_mut().map(|s| {
+            s.sort_by(f64::total_cmp);
+            s[SAMPLES / 2] * 1e3
+        });
+        let whole = layers * REPEATS as f64 + head;
+        println!(
+            "glimmer_step time {label} cached={cached} rows={rows} {shape:?} route={route} \
+             four_layers_ms={layers:.3} head_ms={head:.3} step_ms={whole:.1} ms_per_row={:.1} \
+             vs_first={:.3}",
+            whole / f64::from(rows),
+            whole / *first.get_or_insert(whole)
+        );
+    }
+    Ok(())
+}
+
+/// Manual only. It needs about 6 GB and no files. A step here leaves out the embedding, the final
+/// norm and sampling, which are the same on both routes.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn glimmer_bf16_step_against_the_batched_route() -> Result<()> {
+    let bf16 = Some(glimmer::source::Mode::Bf16);
+    let mut noise = Noise(0);
+    let shapes = [
+        [HEADS, HIDDEN],
+        [256, HIDDEN],
+        [256, HIDDEN],
+        [HEADS, HIDDEN],
+        [HIDDEN, HEADS],
+        [INTER, HIDDEN],
+        [INTER, HIDDEN],
+        [HIDDEN, INTER],
+    ];
+    let mut weights = || -> Result<Vec<Array>> {
+        shapes
+            .iter()
+            .map(|s| noise.next(s, Dtype::Bfloat16))
+            .collect()
+    };
+    let weights = [weights()?, weights()?];
+    let head = noise.next(&[VOCAB, HIDDEN], Dtype::Bfloat16)?;
+    mlx_rs::memory::clear_cache();
+    for adapted in [false, true] {
+        let label = if adapted { "bf16 with LoRA" } else { "bf16" };
+        // Without a build a layer takes MLX's products, as BF16 did before.
+        let start = noise.0;
+        let before = Step::new(&mut noise, None, &weights, &head, adapted)?;
+        noise.0 = start;
+        let now = Step::new(&mut noise, bf16, &weights, &head, adapted)?;
+        check(&now, &mut noise, label)?;
+        let steps = [("before", &before), ("now", &now)];
+        for cached in CACHED {
+            time(&steps, &mut noise, label, cached, 1, Shape::Block)?;
+            time(&steps, &mut noise, label, cached, ROWS, Shape::Block)?;
+            time(&steps, &mut noise, label, cached, ROWS, Shape::Group)?;
+        }
+        mlx_rs::memory::clear_cache();
+    }
+    println!(
+        "glimmer_step memory: peak {} bytes",
+        mlx_rs::memory::get_peak_memory()
+    );
+    crate::model_inference_device::record_model_inference_device();
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED models::llama::glimmer_row_choice::step_probe::glimmer_bf16_step_against_the_batched_route"
+    );
+    Ok(())
+}

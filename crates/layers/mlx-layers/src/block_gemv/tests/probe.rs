@@ -147,7 +147,7 @@ fn run(route: Route, weight: &Weight, head: bool, x: &Array) -> Result<Array> {
     Ok(match (route, weight) {
         (Route::Links, _) => x.clone(),
         (Route::Block(tile), _) => product(weight.matrix(), x, tile, BF16)?,
-        (Route::Batched(_), Weight::Dense(w)) => matmul(x, w.t())?,
+        (Route::Batched(dtype), Weight::Dense(w)) => dense_batched(w, x, dtype)?.as_dtype(BF16)?,
         (_, Weight::Dense(w)) => each_row(x, |_, x| matmul(x, w.t()).map_err(Error::from))?,
         (Route::Batched(dtype), Weight::Packed(Projection::Quantized(q), wide)) => {
             batched(q, wide, &x.as_dtype(dtype)?)?.as_dtype(BF16)?
@@ -366,73 +366,37 @@ fn check_piece(name: &str, weight: &Weight, seed: &mut u64) -> Result<()> {
 }
 
 /// Errors against sums taken in FP64, in which every product is exact: 64 outputs of 8 rows in a
-/// full piece, with zero points like a real checkpoint's (codes spread about zero). The errors are
-/// reported, not enforced.
-fn check_error(seed: &mut u64) -> Result<()> {
-    let (n, k, rows) = (19_968, 6656, 8);
-    let mut q = affine_noise(seed, n, k)?;
-    q.scales = q.scales.abs()?;
-    q.biases = q
-        .scales
-        .multiply(Array::from_slice(&[bf16::from_f32(-127.5)], &[1]))?;
-    let wide = [&q.scales, &q.biases].map(|a| a.as_dtype(Dtype::Float32));
-    let [scales, biases] = wide;
-    let wide = [scales?.expand_dims(0)?, biases?.expand_dims(0)?];
-    mlx_rs::transforms::eval([&q.scales, &q.biases, &wide[0], &wide[1]])?;
+/// full piece. The errors are reported, not enforced.
+fn report_errors(
+    seed: &mut u64,
+    matrix: &str,
+    [n, k]: [i32; 2],
+    weight: impl Fn(usize, usize) -> f64,
+    routes: impl Fn(&Array) -> Result<Vec<(&'static str, Array)>>,
+) -> Result<()> {
+    const ROWS: i32 = 8;
     let plain = noise(seed, [PIECE, k], 1.)?;
     // Some features of real hidden states are far larger than the rest.
     let gain: Vec<bf16> = (0..k)
         .map(|i| bf16::from_f32(if i % 997 == 5 { 200. } else { 1. }))
         .collect();
     let outliers = plain.multiply(Array::from_slice(&gain, &[1, k]))?;
-    let ids = (0..32).chain(n - 32..n).collect::<Vec<_>>();
-    let ids = Array::from_slice(&ids, &[64]);
-    let host = |a: &Array| -> Result<Vec<f32>> {
-        // Flattening also copies a transposed view into row order.
-        let a = a.as_dtype(Dtype::Float32)?.reshape(&[-1])?;
-        a.eval()?;
-        Ok(a.as_slice::<f32>().to_vec())
-    };
-    let (words, scales, biases) = (
-        q.weight.take_axis(&ids, 0)?,
-        host(&q.scales.take_axis(&ids, 0)?)?,
-        host(&q.biases.take_axis(&ids, 0)?)?,
-    );
-    words.eval()?;
-    let words = words.as_slice::<u32>();
+    let ids = error_ids(n);
     for (kind, x) in [("plain", plain), ("outliers", outliers)] {
         x.eval()?;
         let mut exact = Vec::new();
-        for row in host(&x.try_index((..rows, ..))?)?.chunks_exact(k as usize) {
+        for row in host(&x.try_index((..ROWS, ..))?)?.chunks_exact(k as usize) {
             for output in 0..64 {
-                let mut sum = 0f64;
-                for (i, x) in row.iter().enumerate() {
-                    let at = output * k as usize + i;
-                    let code = f64::from(words[at / 4].to_le_bytes()[at % 4]);
-                    let w = code * f64::from(scales[at / 32]) + f64::from(biases[at / 32]);
-                    sum += w * f64::from(*x);
-                }
-                exact.push(sum);
+                let sum = |(i, x): (usize, &f32)| weight(output, i) * f64::from(*x);
+                exact.push(row.iter().enumerate().map(sum).sum::<f64>());
             }
         }
         let rms = |v: &mut dyn Iterator<Item = f64>| {
             (v.map(|v| v * v).sum::<f64>() / exact.len() as f64).sqrt()
         };
         let size = rms(&mut exact.iter().copied());
-        let by_row = by_row_sums(&q, &wide, &x)?.reshape(&[PIECE, n])?;
-        for (route, sums) in [
-            ("by row", by_row),
-            (
-                "fixed order",
-                product(Matrix::Affine(&q), &x, TILE, Dtype::Float32)?,
-            ),
-            (
-                "batched FP32",
-                batched(&q, &wide, &x.as_dtype(Dtype::Float32)?)?,
-            ),
-            ("batched BF16", batched(&q, &wide, &x)?),
-        ] {
-            let sums = sums.try_index((..rows, ..))?.take_axis(&ids, 1)?;
+        for (route, sums) in routes(&x)? {
+            let sums = sums.try_index((..ROWS, ..))?.take_axis(&ids, 1)?;
             let (rounded, sums) = (host(&sums.as_dtype(BF16)?)?, host(&sums)?);
             let error = |v: &[f32]| rms(&mut v.iter().zip(&exact).map(|(v, e)| f64::from(*v) - e));
             let largest = sums
@@ -446,7 +410,7 @@ fn check_error(seed: &mut u64) -> Result<()> {
                 .filter(|(v, e)| **v != bf16::from_f64(**e).to_f32())
                 .count();
             println!(
-                "block_gemv error (reported, not enforced) {kind} {route}: rms={:.3e} \
+                "block_gemv error (reported, not enforced) {matrix} {kind} {route}: rms={:.3e} \
                  largest={:.3e} after BF16 rms={:.3e} (all over the rms output); {wrong} of {} not the nearest BF16",
                 error(&sums) / size,
                 largest / size,
@@ -456,6 +420,82 @@ fn check_error(seed: &mut u64) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn host(a: &Array) -> Result<Vec<f32>> {
+    // Flattening also copies a transposed view into row order.
+    let a = a.as_dtype(Dtype::Float32)?.reshape(&[-1])?;
+    a.eval()?;
+    Ok(a.as_slice::<f32>().to_vec())
+}
+
+fn error_ids(n: i32) -> Array {
+    let ids = (0..32).chain(n - 32..n).collect::<Vec<_>>();
+    Array::from_slice(&ids, &[64])
+}
+
+/// A packed matrix with zero points like a real checkpoint's: codes spread about zero.
+fn check_packed_error(seed: &mut u64) -> Result<()> {
+    let (n, k) = (19_968, 6656);
+    let mut q = affine_noise(seed, n, k)?;
+    q.scales = q.scales.abs()?;
+    q.biases = q
+        .scales
+        .multiply(Array::from_slice(&[bf16::from_f32(-127.5)], &[1]))?;
+    let wide = [&q.scales, &q.biases].map(|a| a.as_dtype(Dtype::Float32));
+    let [scales, biases] = wide;
+    let wide = [scales?.expand_dims(0)?, biases?.expand_dims(0)?];
+    mlx_rs::transforms::eval([&q.scales, &q.biases, &wide[0], &wide[1]])?;
+    let ids = error_ids(n);
+    let (words, scales, biases) = (
+        q.weight.take_axis(&ids, 0)?,
+        host(&q.scales.take_axis(&ids, 0)?)?,
+        host(&q.biases.take_axis(&ids, 0)?)?,
+    );
+    words.eval()?;
+    let words = words.as_slice::<u32>();
+    let weight = |output: usize, i: usize| {
+        let at = output * k as usize + i;
+        let code = f64::from(words[at / 4].to_le_bytes()[at % 4]);
+        code * f64::from(scales[at / 32]) + f64::from(biases[at / 32])
+    };
+    report_errors(seed, "packed", [n, k], weight, |x| {
+        Ok(vec![
+            ("by row", by_row_sums(&q, &wide, x)?.reshape(&[PIECE, n])?),
+            (
+                "fixed order",
+                product(Matrix::Affine(&q), x, TILE, Dtype::Float32)?,
+            ),
+            (
+                "batched FP32",
+                batched(&q, &wide, &x.as_dtype(Dtype::Float32)?)?,
+            ),
+            ("batched BF16", batched(&q, &wide, x)?),
+        ])
+    })
+}
+
+/// The BF16 build's matrix of the same shape: what a prompt runs today against FP32 operands.
+fn check_dense_error(seed: &mut u64) -> Result<()> {
+    let (n, k) = (19_968, 6656);
+    let w = dense_noise(seed, n, k)?;
+    let some = host(&w.take_axis(error_ids(n), 0)?)?;
+    let weight = |output: usize, i: usize| f64::from(some[output * k as usize + i]);
+    report_errors(seed, "dense", [n, k], weight, |x| {
+        Ok(vec![
+            (
+                "fixed order",
+                product(Matrix::Dense(&w), x, TILE, Dtype::Float32)?,
+            ),
+            ("batched FP32", dense_batched(&w, x, Dtype::Float32)?),
+            ("batched BF16", dense_batched(&w, x, BF16)?),
+        ])
+    })
+}
+
+/// MLX's several-row dense product with both operands in `dtype`.
+fn dense_batched(w: &Array, x: &Array, dtype: Dtype) -> Result<Array> {
+    Ok(matmul(x.as_dtype(dtype)?, w.as_dtype(dtype)?.t())?)
 }
 
 fn report(label: &str, routes: &[Route], seconds: &[f64], rows: i32) {
@@ -564,7 +604,7 @@ fn glimmer_block_products_against_current_routes() -> Result<()> {
             report(&format!("{build} step products"), &routes, &step, rows);
         }
         if packed {
-            check_error(&mut seed)?;
+            check_packed_error(&mut seed)?;
             mlx_rs::memory::clear_cache();
             for rows in [128, PIECE] {
                 let x = noise(&mut seed, [rows, 19_968], 1.)?.reshape(&[1, rows, -1])?;
@@ -588,6 +628,20 @@ fn glimmer_block_products_against_current_routes() -> Result<()> {
                 let dense = |w: &Weight| !is_packed(w);
                 let piece = time_layers("mlx_q8 piece", &routes, &layers, dense, &x, 5)?;
                 report("mlx_q8 piece dense products", &routes, &piece, rows);
+            }
+        }
+        if !packed {
+            check_dense_error(&mut seed)?;
+            mlx_rs::memory::clear_cache();
+            for rows in [128, PIECE] {
+                let x = noise(&mut seed, [rows, 19_968], 1.)?.reshape(&[1, rows, -1])?;
+                let routes = [
+                    Route::Batched(BF16),
+                    Route::Batched(Dtype::Float32),
+                    Route::Links,
+                ];
+                let piece = time_layers("bf16 piece", &routes, &layers, |_| true, &x, 5)?;
+                report("bf16 piece products", &routes, &piece, rows);
             }
         }
         println!(

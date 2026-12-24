@@ -533,15 +533,18 @@ fn verify_scoring(
 }
 
 pub(super) fn media_batch(provider: &LlamaProvider, reference: &Reference) {
-    // Only MLX Q8 promises a group the text of a lone request.
-    let alone =
-        (provider.glimmer_mode() == Some(core_llm::glimmer::source::Mode::MlxQ8)).then(|| {
-            MEDIA_BATCH.map(|name| {
-                provider.clear_prefix_cache();
-                generate(provider, &request(reference, name)).text
-            })
-        });
+    let alone = decodes_by_row(provider).then(|| {
+        MEDIA_BATCH.map(|name| {
+            provider.clear_prefix_cache();
+            generate(provider, &request(reference, name)).text
+        })
+    });
     media_batch_with(provider, reference, None, alone);
+}
+
+/// Whether this build promises a group the text of its lone requests.
+pub(super) fn decodes_by_row(provider: &LlamaProvider) -> bool {
+    matches!(&provider.model, Decoder::Causal(m) if m.decodes_by_row())
 }
 
 /// The plain requests of [`media_batch_with`], in order.
@@ -911,6 +914,8 @@ fn bf16_native_reference_and_generation() {
         std::path::PathBuf::from(std::env::var_os("GLIMMER_BF16_DIR").expect("BF16 directory"));
     core_llm::template::with_template_clock(1_788_307_200, || {
         verify_rounding().unwrap();
+        #[cfg(feature = "model-inference-proof")]
+        packed::verify_layers(core_llm::glimmer::source::Mode::Bf16).unwrap();
         small(&root.join("tiny"));
         mlx_rs::memory::clear_cache();
         let reference = Reference::load(&root, &dir).unwrap();

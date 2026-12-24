@@ -4,6 +4,9 @@
 use super::*;
 use std::cell::RefCell;
 
+#[cfg(feature = "model-inference-proof")]
+mod step_probe;
+
 thread_local! {
     /// `(by_row, inside a prefill piece)` of each product and attention.
     static SEEN: RefCell<Option<Vec<(bool, bool)>>> = const { RefCell::new(None) };
@@ -44,13 +47,13 @@ pub(crate) fn record_pieces<T>(f: impl FnOnce() -> T) -> (T, Vec<(bool, bool)>) 
     (out, SEEN.take().unwrap())
 }
 
-/// A Q8 layer over `[q, k, v, attention gate, o, MLP gate, up, down]`.
-fn layer(
+/// A layer over `[q, k, v, attention gate, o, MLP gate, up, down]`.
+pub(super) fn layer(
+    mode: Option<glimmer::source::Mode>,
     [q, k, v, attention_gate, o, gate, up, down]: [Projection; 8],
     [heads, num_kv_heads, head_dim, hidden]: [i32; 4],
     sliding_window: Option<i32>,
 ) -> Result<LlamaLayer> {
-    let mode = Some(glimmer::source::Mode::MlxQ8);
     let unit = Array::ones::<f32>(&[hidden])?;
     Ok(LlamaLayer {
         input_ln: unit.clone(),
@@ -98,7 +101,7 @@ fn layer(
 
 /// A layer whose operands are unevaluated zeros: two heads of width 4, one K/V
 /// head, hidden width 8 and MLP width 16.
-pub(super) fn lazy_layer() -> Result<LlamaLayer> {
+pub(super) fn lazy_layer(mode: glimmer::source::Mode) -> Result<LlamaLayer> {
     let op = |out: i32, input: i32| -> Result<Projection> {
         Ok(Projection::Dense {
             weight: Array::zeros::<half::bf16>(&[out, input])?,
@@ -115,12 +118,12 @@ pub(super) fn lazy_layer() -> Result<LlamaLayer> {
         op(16, 8)?,
         op(8, 16)?,
     ];
-    layer(projections, [2, 1, 4, 8], None)
+    layer(Some(mode), projections, [2, 1, 4, 8], None)
 }
 
-/// `model` with [`lazy_layer`] as its only layer.
+/// `model` with an MLX Q8 [`lazy_layer`] as its only layer.
 pub(crate) fn lazy_model(mut model: CausalLm) -> Result<CausalLm> {
-    model.stack = Stack::Resident(vec![lazy_layer()?]);
+    model.stack = Stack::Resident(vec![lazy_layer(glimmer::source::Mode::MlxQ8)?]);
     Ok(model)
 }
 
@@ -129,7 +132,7 @@ pub(crate) fn lazy_model(mut model: CausalLm) -> Result<CausalLm> {
 #[cfg(feature = "model-inference-proof")]
 pub(crate) fn verify() -> Result<()> {
     mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
-        let (hidden, layer) = (8, lazy_layer()?);
+        let (hidden, layer) = (8, lazy_layer(glimmer::source::Mode::MlxQ8)?);
         let x = Array::zeros::<half::bf16>(&[1, 2, hidden])?;
         // A global layer applies no RoPE, so the tables stay unread.
         let unread = Array::ones::<f32>(&[hidden])?;
@@ -168,12 +171,14 @@ pub(crate) fn verify() -> Result<()> {
     })
 }
 
-/// Compute a full-size local or global layer for groups of two, three and four
-/// sequences whose caches hold different numbers of keys, on both sides of the
-/// 2,047 and 4,096 key kernels. Each must repeat its own ordinary step.
+/// Compute a full-size local or global layer for blocks of two and four rows and
+/// for groups of two, three and four sequences whose caches hold different
+/// numbers of keys, on both sides of the 2,047 and 4,096 key kernels. Each row
+/// must repeat its own ordinary step.
 #[cfg(feature = "model-inference-proof")]
 pub(crate) fn compare_group(
     name: &str,
+    mode: glimmer::source::Mode,
     projections: [Projection; 8],
     local: bool,
     noise: impl Fn(&[i32]) -> Result<Array>,
@@ -186,7 +191,7 @@ pub(crate) fn compare_group(
         glimmer::HIDDEN_SIZE as i32,
     ];
     let window = local.then_some(glimmer::SLIDING_WINDOW as i32);
-    let layer = layer(projections, dims, window)?;
+    let layer = layer(Some(mode), projections, dims, window)?;
     let rope = Rope::glimmer(dims[2], glimmer::ROPE_THETA as f32)?;
     let cached = if local {
         [2047, 9, 2046, 3000]
@@ -227,6 +232,33 @@ pub(crate) fn compare_group(
         .iter()
         .flatten()
         .all(|x| f32::from_bits(*x).is_finite()));
+    let rows = x.transpose_axes(&[1, 0, 2])?;
+    for i in [0, 2] {
+        let mut alone = cache(i)?;
+        let run = |cache: &mut ContiguousKvCache, range: std::ops::Range<i32>, narrowing| {
+            let (cos, sin) =
+                rope.cos_sin(range.len() as i32, cached[i] + range.start, Dtype::Float32)?;
+            bits(&layer.forward(
+                &rows.try_index((.., range, ..))?,
+                &RopeTables::uniform(cos, sin),
+                AttnMask::Causal,
+                narrowing,
+                Some(cache),
+                0,
+                &mut SharedKv::default(),
+            )?)
+        };
+        let mut lone = Vec::new();
+        for row in 0..4 {
+            lone.extend(run(&mut alone, row..row + 1, MaskNarrowing::Causal)?);
+        }
+        for n in [2, 4] {
+            let block = run(&mut cache(i)?, 0..n, MaskNarrowing::CausalByRow)?;
+            let differ = block.iter().zip(&lone).filter(|(a, b)| a != b).count();
+            assert_eq!(block.len(), (n * dims[3]) as usize);
+            assert_eq!(differ, 0, "{name}: a block of {n} after {} keys", cached[i]);
+        }
+    }
     for group in 2..=4 {
         let (cos, sin) = rope.cos_sin_at(&cached[..group], Dtype::Float32)?;
         let shape = [group as i32, 1, dims[2]];
@@ -245,6 +277,6 @@ pub(crate) fn compare_group(
             assert_eq!(differ, 0, "{name}: sequence {i} of {group} left its step");
         }
     }
-    println!("Glimmer Q8 {name}: groups of 2, 3 and 4 repeat their lone steps");
+    println!("Glimmer {name}: blocks and groups of up to 4 rows repeat their lone steps");
     Ok(())
 }

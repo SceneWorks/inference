@@ -1,5 +1,7 @@
 use super::super::glimmer_proof::glimmer_native::plain_reason;
-use super::super::glimmer_proof::{check_stream, media_batch_with, request, MEDIA_BATCH};
+use super::super::glimmer_proof::{
+    check_stream, decodes_by_row, media_batch_with, request, MEDIA_BATCH,
+};
 use super::*;
 pub(crate) mod q8_parity;
 use core_llm::{Content, Sampling, Speculative, SpeculativeVerify};
@@ -654,9 +656,9 @@ pub(super) fn generation(provider: &LlamaProvider, proof: &NativeProof) -> Value
         provider,
         &proof.reference,
         (mode != Speculative::Off).then_some(mode),
-        (provider.glimmer_mode() == Some(g::source::Mode::MlxQ8)).then_some(alone),
+        decodes_by_row(provider).then_some(alone),
     );
-    if provider.glimmer_mode() == Some(g::source::Mode::MlxQ8) {
+    if decodes_by_row(provider) {
         second_turn(provider, proof, mode);
     }
     let mut req = request(&proof.reference, "short");

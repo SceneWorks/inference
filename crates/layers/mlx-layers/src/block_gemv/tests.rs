@@ -16,47 +16,53 @@ fn lanes_sum(mut lanes: [f32; 32]) -> f32 {
     lanes[0]
 }
 
-/// The kernel's arithmetic for one row `x`, element for element, in the bits of each output.
+/// The kernel's FP32 sums for one row `x`, element for element.
+fn sums(k: usize, n: usize, add: impl Fn(f32, usize, std::ops::Range<usize>) -> f32) -> Vec<f32> {
+    (0..n)
+        .map(|output| {
+            let mut lanes = [0f32; 32];
+            for start in (0..k).step_by(8) {
+                let lane = &mut lanes[start / 8 % 32];
+                *lane = add(*lane, output * k, start..k.min(start + 8));
+            }
+            lanes_sum(lanes)
+        })
+        .collect()
+}
+
+fn dense_sums(w: &[f32], x: &[f32]) -> Vec<f32> {
+    sums(x.len(), w.len() / x.len(), |lane, row, range| {
+        range.fold(lane, |sum, i| w[row + i].mul_add(x[i], sum))
+    })
+}
+
+/// The kernel's arithmetic for one row `x`, in the bits of each output.
 fn reference(matrix: Matrix<'_>, x: &[bf16]) -> Vec<u16> {
-    let host = |a: &Array| a.as_slice::<bf16>().to_vec();
-    let k = x.len();
-    let run = |n: usize, add: &dyn Fn(f32, usize, &[bf16]) -> f32| {
-        (0..n)
-            .map(|output| {
-                let mut lanes = [0f32; 32];
-                for (i, x) in x.chunks_exact(8).enumerate() {
-                    let lane = &mut lanes[i % 32];
-                    *lane = add(*lane, output * k + i * 8, x);
-                }
-                bf16::from_f32(lanes_sum(lanes)).to_bits()
-            })
-            .collect()
+    let host = |a: &Array| -> Vec<f32> {
+        let values = a.as_slice::<bf16>();
+        values.iter().map(|v| v.to_f32()).collect()
     };
-    match matrix {
-        Matrix::Dense(w) => {
-            let w = host(w);
-            run(w.len() / k, &|lane, at, x| {
-                x.iter()
-                    .zip(&w[at..])
-                    .fold(lane, |sum, (x, w)| w.to_f32().mul_add(x.to_f32(), sum))
-            })
-        }
+    let x: Vec<f32> = x.iter().map(|v| v.to_f32()).collect();
+    let k = x.len();
+    let sums = match matrix {
+        Matrix::Dense(w) => dense_sums(&host(w), &x),
         Matrix::Affine(q) => {
             let (words, scales, biases) =
                 (q.weight.as_slice::<u32>(), host(&q.scales), host(&q.biases));
-            run(scales.len() * 32 / k, &|lane, at, x| {
-                let mut part = 0f32;
-                let mut x_sum = 0f32;
-                for (i, x) in x.iter().enumerate() {
-                    let code = words[(at + i) / 4].to_le_bytes()[(at + i) % 4];
-                    part = f32::from(code).mul_add(x.to_f32(), part);
-                    x_sum += x.to_f32();
+            sums(k, scales.len() * 32 / k, |lane, row, range| {
+                let group = (row + range.start) / 32;
+                let (mut part, mut x_sum) = (0f32, 0f32);
+                for i in range {
+                    let code = words[(row + i) / 4].to_le_bytes()[(row + i) % 4];
+                    part = f32::from(code).mul_add(x[i], part);
+                    x_sum += x[i];
                 }
-                let lane = scales[at / 32].to_f32().mul_add(part, lane);
-                biases[at / 32].to_f32().mul_add(x_sum, lane)
+                biases[group].mul_add(x_sum, scales[group].mul_add(part, lane))
             })
         }
-    }
+    };
+    let round = |v: f32| bf16::from_f32(v).to_bits();
+    sums.into_iter().map(round).collect()
 }
 
 fn bits(a: &Array) -> Result<Vec<u16>> {
@@ -167,6 +173,55 @@ fn block_products_have_the_bits_of_the_row_contract() -> Result<()> {
     Ok(())
 }
 
+/// The FP32 products of a LoRA, for ranks that fill no lane, one lane in part, or several.
+#[test]
+fn fp32_products_have_the_bits_of_the_row_contract_at_any_width() -> Result<()> {
+    let host = |a: &Array| -> Result<Vec<f32>> {
+        a.eval()?;
+        Ok(a.as_slice::<f32>().to_vec())
+    };
+    let normal = |seed: u64, shape: &[i32]| -> Result<Array> {
+        let key = mlx_rs::random::key(seed)?;
+        let x = mlx_rs::random::normal::<f32>(shape, None, None, Some(&key))?;
+        x.eval()?;
+        Ok(x)
+    };
+    let word = |v: &f32| v.to_bits();
+    for k in [1, 6, 8, 20, 300] {
+        let n = 37;
+        let (w, x) = (normal(1, &[n, k])?, normal(2, &[5, k])?);
+        let (weights, rows) = (host(&w)?, host(&x)?);
+        let expected: Vec<u32> = rows
+            .chunks_exact(k as usize)
+            .flat_map(|row| dense_sums(&weights, row))
+            .map(|v| v.to_bits())
+            .collect();
+        for rows in [1, 5] {
+            let y = dense(&w, &x.try_index((..rows, ..))?)?;
+            let bits: Vec<u32> = host(&y)?.iter().map(word).collect();
+            assert_eq!(bits, expected[..(rows * n) as usize], "k={k} rows={rows}");
+        }
+    }
+    Ok(())
+}
+
+/// Rows past one dispatch keep their bits and their order.
+#[test]
+fn block_products_split_long_inputs_without_a_change() -> Result<()> {
+    let (n, k, rows, mut seed) = (5, 64, 2 * DISPATCH_ROWS + 3, 0);
+    let w = dense_noise(&mut seed, n, k)?;
+    let x = row_noise(&mut seed, rows, k)?;
+    let expected: Vec<u16> = x
+        .as_slice::<bf16>()
+        .chunks_exact(k as usize)
+        .flat_map(|row| reference(Matrix::Dense(&w), row))
+        .collect();
+    let y = dense(&w, &x.reshape(&[1, rows, k])?)?;
+    assert_eq!(y.shape(), [1, rows, n]);
+    assert_eq!(bits(&y)?, expected);
+    Ok(())
+}
+
 /// The Rust binding has no math-mode argument, so this pins the mode itself. Fast math may cancel
 /// `(x + y) - x` to `y`; safe math keeps the rounding of the sum. The control shows that this
 /// compiler does cancel it when it may.
@@ -214,7 +269,7 @@ fn block_products_refuse_other_operands() -> Result<()> {
     ] {
         assert!(dense(&weight, &x).is_err(), "{:?}", x.shape());
     }
-    assert!(dense(&bf(&[4, 60])?, &bf(&[1, 60])?).is_err());
+    assert!(dense(&bf(&[1, 4])?, &bf(&[2, 4])?).is_err());
     let mut packed = affine_noise(&mut 0, 4, 64)?;
     let x = bf(&[1, 1, 64])?;
     affine(&packed, &x)?;
