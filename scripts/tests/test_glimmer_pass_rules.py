@@ -12,8 +12,10 @@ sys.path.insert(0, str(ROOT))
 from scripts.ci import glimmer_pass_rules as rules, glimmer_pass_rules_units as units
 from scripts.ci import glimmer_second_inputs as inputs, glimmer_training_contract as contract
 
-# Amendment 1 changed only the binary condition of section 10.2. The first locked version was 0ab83bc3b51f43731158e1e678ce11d5dc24082a2b99220d86def50db7f333da.
-DOCUMENT_SHA256 = "4cfa0f255c38fed906a2b092848708e8e48b009a8d95a9789bd02211602965d6"
+# Amendment 1 changed the build condition of section 10.2, and added the control flag, what follows a false one, and the rehearsal that a
+# campaign needs. The disclosure in section 1 says who decided that. The first locked version was
+# 0ab83bc3b51f43731158e1e678ce11d5dc24082a2b99220d86def50db7f333da.
+DOCUMENT_SHA256 = "79c621ec3c48b25479011efb918aae47530fc8a153d39c4f905799c0ff2e56b7"
 INF = math.inf
 
 

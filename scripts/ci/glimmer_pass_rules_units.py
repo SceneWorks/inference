@@ -234,8 +234,11 @@ def _training_reach(control):
             # The factors of the detached gate itself. Its forward values stay.
             names = [name for name in names if "layers.0.self_attn.gate_proj." in name]
         elif control == "gradient-negated":
-            # The second moment is a square, so it stays.
-            names = [name for name in names if "layers.0.self_attn.k_proj." in name and ".v." not in name]
+            # Two separate edits, and neither changes the other factor. The second moment is a square, so it stays.
+            for side in ("lora_A", "lora_B"):
+                result[f"{objective}.{side}"] = [table("training")[name] for name in names
+                                                 if f"layers.0.self_attn.k_proj.{side}." in name and ".v." not in name]
+            continue
         elif control.startswith("lora-"):
             # The base policy has no adapter.
             names = [name for name in names if not name.startswith(("grpo.base", "grpo.reference"))]
@@ -253,11 +256,11 @@ def _adapter_reach(control):
 
     # A changed residual is not graded, so section 9 judges these three controls by the witness recomputation. Its planes count.
     edited = {"lora-scale": [GATE_0], "lora-skip": [DOWN_51], "lora-negated": list(shapes)}
-    result = {"residual": planes(edited[control], "residual", "adapted")} if control in edited else {}
+    result = {target: planes([target], "residual", "adapted") for target in edited.get(control, ())}
     if control == "wrong-row":
         return {target: planes([target], *GRADED_PLANES) for target in shapes}
     if control == "one-channel":
-        return {DOWN_51: planes([DOWN_51], "base")}
+        return {plane: planes([DOWN_51], plane) for plane in ("base", "adapted")}
     if control in ("lora-scale", "lora-negated", "projection-skip", "one-head", "kv-unquantized"):
         result["layer 51"] = planes([target for target in shapes if ".layers.51." in target], *GRADED_PLANES)
     if not result:
@@ -266,8 +269,16 @@ def _adapter_reach(control):
 
 
 def reach(kind, control):
-    """{place: units} that one control should change. A place is an objective, a draft case or a set of adapter targets."""
+    """{place: units} that one control should change. A control with several separate edits has a place for each of them.
+
+    A place is an objective, one factor of an objective, a draft case, or an adapter target, one of its planes or layer 51.
+    """
     return dict(training=_training_reach, draft=_draft_reach, adapter=_adapter_reach)[kind](control)
+
+
+def running(kind, control, stopped):
+    """The places of `reach` whose objective did not stop."""
+    return {place: members for place, members in reach(kind, control).items() if place.split(".")[0] not in stopped}
 
 
 def baseline(role):
@@ -291,5 +302,5 @@ def differs(kind, role, files, base, stopped=()):
             stream.seek(4 * unit.offset)
             return np.frombuffer(stream.read(4 * unit.count), "<f4")
 
-    return all(place in stopped or any(not np.array_equal(values(files, unit), values(base, unit)) for unit in units)
-               for place, units in reach(kind, control_name(role)).items())
+    return all(any(not np.array_equal(values(files, unit), values(base, unit)) for unit in units)
+               for units in running(kind, control_name(role), stopped).values())

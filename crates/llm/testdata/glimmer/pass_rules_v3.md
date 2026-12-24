@@ -3,6 +3,7 @@
 Status: **locked on 2026-12-24**, before any reference run of section 7 and before
 any native result was graded with it. The owner approved writing these rules. An
 independent reviewer checked the first draft and this version applies the findings.
+Amendment 1 in section 1 changed one condition of section 10.2 on the same day and added a check of the controls.
 Nothing here is in force yet. Until a rule below has passed its own validation, the
 current limits stay in force and a native result that fails them stays refused.
 
@@ -31,23 +32,32 @@ maximum 0.20, cosine distance 0.005, KL, JS, NLL).
   - The commit subjects of this branch mention draft and long-prompt fixes.
   None of these gave an error value.
 - The coordinator who locked this document had already seen native results and their
-  error values. The coordinator changed only the status paragraph, this statement and
-  the permission wording in section 10.2, and no formula, unit, seed, control or limit.
+  error values, also when deciding Amendment 1 below. The coordinator changed the status
+  paragraph, this statement, the permission wording and the build condition in section 10.2, and
+  added the control flag of Amendment 1 with its consequences. The coordinator changed no formula,
+  unit, seed, control or limit.
 - Because of the first statement, this method drops no training unit. Dropping
   the derived units (second moments, KL) has a good technical argument, but it would
   remove exactly the units known to fail. They stay graded.
 - **The rules widen some current limits.** Section 8 says which and by how much.
 - An independent reviewer asked for changes to the first version of this document
   (commit `efb222dd6`). This version contains them. The reviewer used reference data only.
-- **Amendment 1, 2026-12-24.** It changes one condition of section 10.2 (b) and adds one published flag. The first locked version
+- **Amendment 1, 2026-12-24.** It changes one condition of section 10.2 (b) and adds one published flag with its consequences. The first locked version
   (SHA-256 `0ab83bc3b51f43731158e1e678ce11d5dc24082a2b99220d86def50db7f333da`) said: "The binary is unchanged, proved
   by its hash." Every job builds in its own folder and that path is compiled into the binary, so equal hashes cannot
   be expected from two builds of the same source. The condition now compares what went into the build.
   The flag stands beside each control, for each half and each draft head: did the control change the output that it is
   compared with? That output is V0 for BF16 activations and S for FP32 activations, because S is the same run without the
   control. The flag is true when at least one value differs in every place the control should reach: each training
-  objective, each draft case, or the adapter targets. No condition of section 9 reads it. A rehearsal
+  objective, each draft case, or the adapter targets. A control with several separate edits has a place for each of them:
+  each of the eight targets of `lora-negated` in the adapter witnesses, both planes of `one-channel`, and both factors of
+  `gradient-negated`. In training, negating one target also changes the results at the others, so there the flag cannot show a partial `lora-negated`.
+  The code instead refuses to build that control unless it edits all eight targets. No condition of section 9 reads the flag. A rehearsal
   publishes the same flag for its own real outputs, without any size, and fails when a required control has a false one.
+  A false flag of a required control is repaired in one way only: the code is made to match the table entry of that control, and a
+  new review checks it before any campaign of that kind starts. The table entry, the seeds and the limits do not change.
+  A campaign starts only after a rehearsal of the same kind, build and mode has passed with the same code and the same version of
+  this document. The code enforces that. The review is a duty of the coordinator.
   The coordinator decided this before any limit campaign had run and before any native result had been graded with these
   rules. Only rehearsals had been started, and they compute no score. No formula, unit, seed, control, limit or ceiling
   changed, and neither did the permission for the second training input. A file cannot contain its own hash, so the new

@@ -1,4 +1,4 @@
-"""The build inputs of one native proof binary (SW-7687). Two runs with equal records compiled the same binary.
+"""The recorded build inputs of one native proof binary (SW-7687). Equal records mean equal recorded inputs, not equal binaries.
 
 The hash of a binary cannot show that: every job builds in its own folder, and that path is compiled into the binary.
 Section 10.2 of crates/llm/testdata/glimmer/pass_rules_v3.md therefore compares what went into the build. The record holds
@@ -6,6 +6,8 @@ hashes and version texts, never a path or a value of the environment.
 
 A run with v3 pass rules builds in an emptied folder of its slot. cudaforge reuses kernel objects of an earlier build
 without looking at the version of nvcc, so an old folder could hide another compiler.
+
+`host` names the system, card, driver and CUDA libraries of the run. It explains a result and is no build input, so nothing compares it.
 """
 from __future__ import annotations
 
@@ -22,8 +24,9 @@ from scripts.ci import glimmer_second_inputs as inputs
 from scripts.ci.model_inference_proofs import SENSITIVE_ENVIRONMENT, unlinked_path
 
 FOLDER = "glimmer-pass-rules-build"
-KEYS = {"sources", "cargo_lock", "cargo_configuration", "toolchain", "command", "units", "environment", "compiled_environment",
-        "prebuilt", "reused"}
+KEYS = {"sources", "dependencies", "cargo_lock", "cargo_configuration", "toolchain", "command", "units", "environment",
+        "compiled_environment", "prebuilt", "reused"}
+HOST = "host"
 # Everything below these paths counts, compiled or not. cargo names the other compiled files, such as release/*.json.
 ROOTS = ("crates", "vendor", ".cargo", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml")
 # The second training run reads the owner's permission while it runs, and both controllers check it. It counts only if something compiles it.
@@ -32,6 +35,7 @@ PREBUILT = ("PMETAL_MLX_PREBUILT_DIR", "PMETAL_METALLIB_PATH", "CANDLE_FLASH_ATT
 # A folder of kernel objects that outlives the job. Nothing says which compiler made them.
 OBJECTS = "CANDLE_FLASH_ATTN_BUILD_DIR"
 UNKNOWN = ("absent", "unusable")
+CUDA_LIBRARY = re.compile(r"(nvcuda|cudart|cublas|cublasLt|cudnn|cufft|cusolver|cusparse|curand|nvJitLink|nvrtc)[^\\/]*\.dll", re.I)
 RELEVANT = re.compile(
     r"(CARGO|CC|CXX|AR|LD|CFLAGS|CXXFLAGS|CPPFLAGS|LDFLAGS|ARFLAGS|RANLIB|NVCC|CUDA|CUDAFORGE|CUTLASS|CANDLE|MLX|PMETAL|METAL|CMAKE|"
     r"BINDGEN|LIBCLANG|CLANG|LLVM|PKG_CONFIG|INCLUDE|EXTERNAL_INCLUDE|LIB|LIBPATH|LIBRARY_PATH|CPATH|C_INCLUDE_PATH|CPLUS_INCLUDE_PATH|"
@@ -61,17 +65,22 @@ def prepare(request, env):
 
 def neutral(text, root, env):
     """The same text without the folders of this job, this runner and this user."""
-    places = dict(build=env.get("CARGO_TARGET_DIR"), checkout=str(root), temp=env.get("RUNNER_TEMP"), cargo=env.get("CARGO_HOME"),
+    places = dict(build=env.get("CARGO_TARGET_DIR"), checkout=str(root), temp=env.get("RUNNER_TEMP"), cargo=str(cargo_home(env)),
                   home=env.get("USERPROFILE") or env.get("HOME"))
     for name, place in sorted(places.items(), key=lambda item: -len(item[1] or "")):
-        if place:
+        if place and Path(place).is_absolute():
             text = re.sub(r"[\\/]".join(map(re.escape, re.split(r"[\\/]", place))), lambda _: f"<{name}>", text, flags=re.I)
-    return text
+    # cargo shortens the revision to a length that depends on the clone. `units` holds the full one.
+    return re.sub(r"(<cargo>[\\/]git[\\/]checkouts[\\/][^\\/]+[\\/])[0-9a-f]{4,40}(?![^\\/])", r"\1<revision>", text)
+
+
+def cargo_home(env):
+    return Path(env.get("CARGO_HOME") or Path(env.get("USERPROFILE") or env.get("HOME") or "") / ".cargo")
 
 
 def dep_info(root, env):
-    """({compiled file inside the checkout}, [environment read by the compiler]) from cargo's dep-info files."""
-    folder, files, names = Path(env["CARGO_TARGET_DIR"]), set(), set()
+    """({compiled file inside the checkout}, {compiled file outside it}, [environment read by the compiler]) from cargo's dep-info files."""
+    folder, files, outside, names = Path(env["CARGO_TARGET_DIR"]), set(), set(), set()
     listed = sorted(folder.glob("*/deps/*.d"))
     if not listed:
         raise ValueError("cargo left no dep-info files")
@@ -83,9 +92,13 @@ def dep_info(root, env):
                     names.add(name + "=" + neutral(value.replace("\\\\", "\\"), root, env))
             elif line.endswith(":"):
                 file = Path(os.path.normpath(root / line[:-1].replace("\\ ", " ")))
-                if file.is_relative_to(root) and not file.is_relative_to(folder):
+                if file.is_relative_to(folder):
+                    continue
+                if file.is_relative_to(root):
                     files.add(file.relative_to(root).as_posix())
-    return files, sorted(names)
+                else:
+                    outside.add(file)
+    return files, outside, sorted(names)
 
 
 def sources(root, compiled):
@@ -95,13 +108,40 @@ def sources(root, compiled):
     return sha([(name, sha((root / name).read_bytes())) for name in names])
 
 
-def version(argv, root, env):
-    """What a tool says about itself. `differences` refuses a compiler that says nothing."""
+def packages(discovery, root, env):
+    """The folder of every built package outside the checkout. A git dependency counts with its whole checkout."""
+    result = set()
+    home = cargo_home(env)
+    for line in discovery.splitlines():
+        value = json.loads(line) if line.startswith("{") else {}
+        if value.get("reason") == "compiler-artifact":
+            folder = Path(os.path.normpath(value["manifest_path"])).parent
+            if folder.is_relative_to(home):
+                # registry/src/<index>/<package> or git/checkouts/<repository>/<revision>
+                folder = home.joinpath(*folder.relative_to(home).parts[:4])
+            if not folder.is_relative_to(root):
+                result.add(folder)
+    return result
+
+
+def dependencies(compiled, folders, root, env):
+    """The hash of every source byte outside the checkout. cargo does not list the C++, CUDA and Metal files of a package."""
+    files = set(compiled)
+    for folder in folders:
+        found = {path for path in folder.rglob("*") if path.is_file() and ".git" not in path.relative_to(folder).parts}
+        if not found:
+            raise ValueError("a package folder is empty")
+        files |= found
+    return sha(sorted((neutral(str(path), root, env), sha(path.read_bytes())) for path in files))
+
+
+def version(argv, root, env, banner=None):
+    """What a tool says about itself. `differences` refuses a compiler that says nothing. A matching banner counts whatever the exit code."""
     found = shutil.which(argv[0], path=env.get("PATH"))
     if found is None:
         return UNKNOWN[0]
     done = subprocess.run([found, *argv[1:]], cwd=root, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
-    if done.returncode:
+    if done.returncode and not (banner and re.search(banner, done.stdout + done.stderr)):
         return UNKNOWN[1]
     # cargo names the system it runs on, and clang the folder it is mounted in.
     lines = (done.stdout + "\n" + done.stderr).splitlines()
@@ -116,7 +156,7 @@ def toolchain(backend, tools, root, env):
         homes = [str(Path(env[name]) / "bin/nvcc") for name in ("CUDA_HOME", "CUDA_PATH") if env.get(name)]
         found = {version([name, "--version"], root, env) for name in (*filter(None, [env.get("NVCC")]), "nvcc", *homes)}
         result.update(nvcc="\n".join(sorted(found - set(UNKNOWN))) or UNKNOWN[0],
-                      cl=version(["cl"], root, env))
+                      cl=version(["cl"], root, env, banner=r"Version \d+\.\d+"))
     else:
         settings = Path(env.get("SDKROOT") or root) / "SDKSettings.json"
         sdk = sha(settings.read_bytes()) if settings.is_file() else version(["xcrun", "--sdk", "macosx", "--show-sdk-version"], root, env)
@@ -160,9 +200,25 @@ def prebuilt(env):
 
 def configuration(root, env):
     """cargo also reads the configuration of its home and of every folder above the checkout."""
-    user = env.get("USERPROFILE") or env.get("HOME") or ""
-    folders = [*(parent / ".cargo" for parent in root.parents), Path(env.get("CARGO_HOME") or Path(user) / ".cargo")]
+    folders = [*(parent / ".cargo" for parent in root.parents), cargo_home(env)]
     return sorted({sha(path.read_bytes()) for folder in folders for path in (folder / "config.toml", folder / "config") if path.is_file()})
+
+
+def host(backend, root, env):
+    """The system, card, driver and CUDA libraries of the run. A failure to read them changes nothing else."""
+    try:
+        if backend != "candle-cuda":
+            return dict(system=version(["sw_vers"], root, env), gpu=version(["sysctl", "-n", "hw.model", "machdep.cpu.brand_string"], root, env))
+        libraries = {}
+        for folder in filter(None, env.get("PATH", "").split(os.pathsep)):
+            for path in sorted(Path(folder).glob("*")) if Path(folder).is_dir() else ():
+                # The first one on the path counts.
+                if CUDA_LIBRARY.fullmatch(path.name) and path.name.lower() not in libraries:
+                    libraries[path.name.lower()] = sha(path.read_bytes())
+        return dict(system=version(["cmd", "/c", "ver"], root, env), libraries=libraries,
+                    gpu=version(["nvidia-smi", "--query-gpu=index,name,driver_version", "--format=csv,noheader"], root, env))
+    except Exception as error:
+        return dict(error=type(error).__name__)
 
 
 def record(request, command, tools, discovery, root, env):
@@ -173,11 +229,12 @@ def record(request, command, tools, discovery, root, env):
         root = Path(root).resolve()
         if Path(env["CARGO_TARGET_DIR"]).name != FOLDER:
             raise ValueError("the build folder was not emptied")
-        compiled, read = dep_info(root, env)
+        compiled, outside, read = dep_info(root, env)
         built, reused = units(discovery, root)
         reused += [OBJECTS] if env.get(OBJECTS) else []
         names = sorted(name for name in env if RELEVANT.fullmatch(name) and not IRRELEVANT.fullmatch(name) and not SENSITIVE_ENVIRONMENT.search(name))
-        return dict(sources=sources(root, compiled), cargo_lock=sha((root / "Cargo.lock").read_bytes()),
+        return dict(sources=sources(root, compiled), dependencies=dependencies(outside, packages(discovery, root, env), root, env),
+                    host=host(request["backend"], root, env), cargo_lock=sha((root / "Cargo.lock").read_bytes()),
                     cargo_configuration=configuration(root, env), toolchain=toolchain(request["backend"], tools, root, env),
                     command=command, units=sha(built), environment={name: sha(neutral(env[name], root, env)) for name in names},
                     compiled_environment=sha(read), prebuilt=prebuilt(env), reused=reused)
@@ -191,7 +248,7 @@ def differences(first, second):
     """Why two runs cannot be shown to come from the same build inputs. An empty list shows it."""
     problems = []
     for name, value in (("first", first), ("second", second)):
-        if not isinstance(value, dict) or set(value) != KEYS:
+        if not isinstance(value, dict) or set(value) - {HOST} != KEYS:
             problems.append(f"the build inputs of the {name} run are not recorded")
         elif value["reused"]:
             problems.append(f"the {name} run reused earlier build output: {', '.join(value['reused'])}")

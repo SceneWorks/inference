@@ -314,10 +314,11 @@ def build(kind, role, arguments, options=None, channel=None):
             raise ValueError("the one-channel control needs the S base plane first")
         net.channel = channel
     elif control in ("lora-scale", "lora-negated", "lora-skip"):
-        for suffix, (_, _, rank, alpha) in spec.TARGETS.items():
+        # The unadapted training policy has no residual.
+        if net.slots and set(net.slots) != {LAYERS + suffix for suffix in spec.TARGETS}:
+            raise ValueError(f"{control} edits all eight adapter targets, and this output has others")
+        for suffix, (_, _, rank, alpha) in spec.TARGETS.items() if net.slots else ():
             slot = LAYERS + suffix
-            if slot not in net.slots:
-                continue  # The unadapted training policy has no residual.
             a, b, scale = net.slots[slot]
             if control == "lora-scale":
                 scale = alpha / rank
@@ -327,9 +328,10 @@ def build(kind, role, arguments, options=None, channel=None):
                 scale = 0.
             net.slots[slot] = a, b, scale
     elif control == "gradient-negated":
-        for key in FLIPPED:
-            if key in net.params:
-                net.params[key].register_hook(torch.neg)
+        if net.params and not set(FLIPPED) <= set(net.params):
+            raise ValueError("this output lacks a factor whose gradient changes sign")
+        for key in FLIPPED if net.params else ():
+            net.params[key].register_hook(torch.neg)
     elif control == "kv-unquantized":
         if not net.mode.endswith("-q4kv"):
             raise ValueError("this mode has no Q4 KV quantization to omit")

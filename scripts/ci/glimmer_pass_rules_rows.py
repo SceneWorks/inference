@@ -6,6 +6,7 @@ The child writes below the managed dev-host root. manifest.json binds every row 
 kept beside the rows, so an `upload_only` request can send them again and computes nothing.
 
 A small ledger beside the campaigns names every campaign whose seeds reached a score. No later run may use them again.
+Another one names every passed rehearsal with the hash of its code and method. A campaign needs one of the same hash.
 
 This module decides nothing about a rule and reserves no disk space.
 """
@@ -29,6 +30,7 @@ SCHEMA = NAME + "-rows-v1"
 MANIFEST = "manifest.json"
 SCORED = "scored"
 LEDGER = NAME + "-scored"
+REHEARSED = NAME + "-rehearsed"
 FINISHED = "finished"
 DAY = 86400
 KEEP_DAYS, KEEP_NEWEST = 14, 4
@@ -89,6 +91,30 @@ def refuse(folder, request, execution=None):
     if found is None or found != execution:
         raise SeedsUsed(f"the seeds of this campaign already gave a score in the run {found}. Section 9 forbids to use them again. "
                         "Only its report or its upload may be repeated")
+
+
+def rehearsed(folder, request):
+    """The rehearsal of one kind, build and mode. Its code is the same for both inputs."""
+    return folder / REHEARSED / ("-".join(request[key] for key in ("kind", "build", "mode")) + ".json")
+
+
+def passed(folder, request, files, execution):
+    """Record a rehearsal that found nothing and whose uploads GitHub holds."""
+    path = rehearsed(folder, request)
+    path.parent.mkdir(exist_ok=True)
+    path.unlink(missing_ok=True)
+    write(path, dict(schema=NAME + "-rehearsed-v1", files_sha256=receipt_sha256(files), execution=execution))
+
+
+def require_rehearsal(folder, request, files):
+    """Amendment 1: no campaign starts before a passed rehearsal of the same code. An unreadable entry does not count."""
+    try:
+        found = json.loads(rehearsed(folder, request).read_bytes())["files_sha256"]
+    except (OSError, ValueError, KeyError, TypeError):
+        found = None
+    if found != receipt_sha256(files):
+        raise ValueError("this campaign needs a passed rehearsal of the same kind, build and mode with the same code and method. "
+                         + ("There is none on this host" if found is None else "The last one used other files"))
 
 
 class Scored:

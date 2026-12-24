@@ -2,7 +2,7 @@
 
 A request may add `rehearsal: true`, which computes no score, `report_only`, which repeats the report on raw rows that an
 earlier run of the same source left on the runner, or `upload_only`, which sends its finished artifacts again. A campaign
-whose seeds already gave a score does not start.
+whose seeds already gave a score does not start, and neither does one without a passed rehearsal of the same code.
 """
 from __future__ import annotations
 
@@ -340,11 +340,18 @@ def run(plan_document):
             report = resend(plan_document, folder, out, rows, run_id, attempt)
             announce(out, rehearsal.summary(out) if request.get("rehearsal") else artifact.summary(report))
             complete = True
-            if report["valid"] is not True and not request.get("rehearsal"):
+            if request.get("rehearsal"):
+                rehearsal.judge(out)
+            elif report["valid"] is not True:
                 raise ValueError(report["outcome"])
             return
-        if not request.get("rehearsal"):
+        if request.get("rehearsal"):
+            # Only a rehearsal that passes puts it back.
+            custody.rehearsed(folder, request).unlink(missing_ok=True)
+        else:
             custody.refuse(folder, request, request.get("report_only"))
+            if "report_only" not in request:
+                custody.require_rehearsal(folder, request, plan_document["files"])
         write(work / "plan.json", plan_document)
         write(work / "policy.json", plan_document["policy"])
         references, limits = fetch_references(request, work, source)
@@ -367,14 +374,14 @@ def run(plan_document):
         device, supervision = evidence["device"], evidence["supervision"]
         for name in ("child.json", "device.json"):
             shutil.copyfile(store / name, out / name)
-        raw, child, problems = store / "raw", quant_artifact.read_json(out / "child.json"), []
+        raw, child = store / "raw", quant_artifact.read_json(out / "child.json")
         # The numbers of a rehearsal are synthetic, so they are no score, and its ledger is a temporary one.
         ledger, marker = (work, "rehearsed") if request.get("rehearsal") else (folder, custody.SCORED)
         context = dict(v2=limits, adapter=plan_document["adapter"], draft_snapshot=assistant,
                        scored=custody.Scored(ledger, store, request, source, execution, marker),
                        receipts={name: item[0] / "receipt.json" for name, item in references.items()})
         if request.get("rehearsal"):
-            raw, child, problems = rehearsal.run(request, store, out, child, device, supervision, plan_document["policy"])
+            raw, child = rehearsal.run(request, store, out, child, device, supervision, plan_document["policy"])
             (out / "child.json").unlink()
             write(out / "child.json", child)
         report = artifact.compute_report(request, raw, out, child, context)
@@ -396,8 +403,7 @@ def run(plan_document):
         complete = True
         if request.get("rehearsal"):
             print((out / artifact.REHEARSED).read_text(encoding="utf-8"))
-            if problems:
-                raise ValueError("; ".join(problems))
+            rehearsal.judge(out)
             return
         print(json.dumps(dict(valid=report["valid"], outcome=report["outcome"], device=device)))
         if report["valid"] is not True:
@@ -435,13 +441,14 @@ def run(plan_document):
 
 
 def release(request, source):
-    """After the uploads: remove the raw rows once GitHub's digests equal the uploaded ones."""
+    """After the uploads: remove the raw rows once GitHub's digests equal the uploaded ones. Only then has a rehearsal passed."""
     run_id, attempt = checkout(os.environ, ROOT, Path.cwd())
-    receipt = quant_artifact.read_json(Path(os.environ["RUNNER_TEMP"]) / f"{SELECTION}-{run_id}-{attempt}" / "receipt.json")
+    out = Path(os.environ["RUNNER_TEMP"]) / f"{SELECTION}-{run_id}-{attempt}"
+    receipt, folder = quant_artifact.read_json(out / "receipt.json"), custody.parent(os.environ)
     if receipt["plan"]["request"] != request:
         raise ValueError("the uploaded campaign belongs to another request")
     try:
-        custody.release(custody.parent(os.environ), receipt["execution"], source, run_id, attempt, {
+        custody.release(folder, receipt["execution"], source, run_id, attempt, {
             SELECTION: (os.environ["MAIN_ID"], os.environ["MAIN_SHA256"]),
             SELECTION + "-rows": (os.environ["ROWS_ID"], os.environ["ROWS_SHA256"])})
     except Exception:
@@ -450,6 +457,9 @@ def release(request, source):
                          f"request on the same commit. It sends the same files and computes nothing:\n\n```json\n"
                          f"{json.dumps(upload_request(request, receipt), separators=(',', ':'))}\n```\n")
         raise
+    if request.get("rehearsal"):
+        rehearsal.judge(out)
+        custody.passed(folder, request, receipt["plan"]["files"], receipt["execution"])
 
 
 if __name__ == "__main__":

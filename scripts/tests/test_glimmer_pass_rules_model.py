@@ -373,6 +373,9 @@ class DecoderControls(Child):
         self.assertEqual(adapter("s").dtype, torch.float32)
         with self.assertRaisesRegex(ValueError, "unknown adapter control"):
             adapter("control-window")
+        slots.popitem()
+        with self.assertRaisesRegex(ValueError, "all eight adapter targets"):
+            adapter("control-lora-negated")
 
 
 class ToyDecoder(Child):

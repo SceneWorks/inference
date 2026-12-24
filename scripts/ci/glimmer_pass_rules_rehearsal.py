@@ -110,16 +110,24 @@ def summary(out):
                       *(f"| {role} | {value} |" for role, value in seconds.items()), "", "```json", text, "```", ""])
 
 
+def judge(out):
+    """Raise the reasons why this rehearsal failed. The sealed record gives them, so a repeated upload fails in the same way."""
+    value, reasons = json.loads((out / artifact.REHEARSED).read_bytes()), []
+    if value["equal_required_controls"]:
+        reasons.append(f"required controls that equal V0 or S where they should differ: {', '.join(value['equal_required_controls'])}")
+    if value["projected_campaign_seconds"] > value["deadline_seconds"]:
+        reasons.append(f"the campaign needs about {value['projected_campaign_seconds']} s, more than its deadline")
+    if reasons:
+        raise ValueError("; ".join(reasons))
+
+
 def run(request, store, out, child, device, supervision, policy):
-    """Check the real outputs, then hand synthetic ones to the report. Returns (raw folder, child record, problems)."""
+    """Check the real outputs, then hand synthetic ones to the report. Returns (raw folder, child record)."""
     files, seconds = check(request, store / "raw", child), device["seconds"]
     if set(seconds) != set(rules.child_roles(request["kind"], request["mode"], request["input"], True)):
         raise ValueError("the child did not time every output")
     predicted, differ = project(request, seconds), controls(request, store / "raw", child)
     required, optional = findings(request, differ)
-    problems = [f"required controls that equal V0 or S where they should differ: {', '.join(required)}"] if required else []
-    if predicted > policy["deadlineSeconds"]:
-        problems.append(f"the campaign needs about {predicted} s, more than its deadline")
     write(out / artifact.REHEARSED, dict(
         roles=list(rules.child_roles(request["kind"], request["mode"], request["input"], True)), files=files, finite=True, passes=device["passes"], tensors=device["tensor_count"],
         peak_allocated_bytes=device["peak_allocated_bytes"], peak_reserved_bytes=device["peak_reserved_bytes"],
@@ -129,8 +137,8 @@ def run(request, store, out, child, device, supervision, policy):
         controls_differ=differ, equal_required_controls=required, equal_report_only_controls=optional,
         stopped_controls=sorted(child["incomplete"]),
         note="Report, limits and rows of this artifact hold synthetic numbers. controls_differ comes from the real outputs: true means "
-             "that the control changed a value in every objective, draft case or adapter target it should reach."))
+             "that the control changed a value in every objective, draft case, adapter target and separately edited factor or plane it should reach."))
     toy = store / "toy"
     if toy.exists():
         shutil.rmtree(toy)
-    return toy, synthesize(request, store / "raw", toy, child), problems
+    return toy, synthesize(request, store / "raw", toy, child)

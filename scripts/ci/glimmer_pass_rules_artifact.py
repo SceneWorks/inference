@@ -552,7 +552,7 @@ def verify_flags(kind, flags, records, shadow_sha256):
                 return False
             return record["errors"][name][0] != ([0.] * len(v0["errors"][name][0]) if shadow else v0["errors"][name][0])
 
-        places = [units_ for place, units_ in units.reach(kind, units.control_name(role)).items() if place not in record["missing"]]
+        places = units.running(kind, units.control_name(role), record["missing"]).values()
         surely = all(any(map(moved, members)) for members in places)
         never = any(all(record["sha256"][unit.file] == sealed[unit.file] for unit in members) for members in places)
         if type(flag) is not bool or flag and never or not flag and surely:

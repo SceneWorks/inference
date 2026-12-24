@@ -142,9 +142,11 @@ class Campaign(unittest.TestCase):
         self.wild, self.device = {}, dict(passes=1, tensor_count=2, peak_allocated_bytes=3, peak_reserved_bytes=4)
         self.old = lambda head, roles: dict.fromkeys(roles)
         tree = subprocess.check_output(["git", "rev-parse", SHA + "^{tree}"], cwd=ROOT, text=True, encoding="utf-8").strip()
-        self.document = dict(request=self.request, source=dict(revision=SHA, tree=tree), policy={}, model={}, draft=None, adapter=None)
+        self.document = dict(request=self.request, source=dict(revision=SHA, tree=tree), policy={}, model={}, draft=None, adapter=None, files=dict(code="1"))
         self.host = self.temp / "dev-host"
         self.host.mkdir()
+        self.folder = custody.parent(dict(DEV_HOST_ROOT=str(self.host)))
+        custody.passed(self.folder, self.request, self.document["files"], {})
         sealed = self.temp / "sealed"
         sealed.mkdir()
         (sealed / "receipt.json").write_text("{}", encoding="utf-8")
@@ -312,6 +314,8 @@ class Campaign(unittest.TestCase):
         self.clear()
         # A crash can leave a folder of links behind.
         (self.store / "raw/links-x").mkdir()
+        # Its rehearsal passed before the child started, so a newer one does not matter.
+        custody.rehearsed(self.folder, self.request).unlink()
         self.document = dict(self.document, request=dict(self.request, report_only=scores["raw_rows"]))
         with patch.object(ctrl, "guarded", side_effect=AssertionError("the child ran again")):
             self.run_campaign()
@@ -481,7 +485,10 @@ class Campaign(unittest.TestCase):
             self.verify(require_valid="w4a16")
 
     def copy_v0(self, *names):
-        """The child writes these controls as copies of V0."""
+        self.stack.enter_context(patch.object(ctrl, "guarded", side_effect=self.copying(*names)))
+
+    def copying(self, *names):
+        """A child that writes these controls as copies of V0."""
         plain = self.child
 
         def child(argv, *args, **kwargs):
@@ -491,7 +498,69 @@ class Campaign(unittest.TestCase):
                 shutil.copytree(Path(argv[-1]) / "raw/v0", Path(argv[-1]) / "raw" / name)
             return result
 
-        self.stack.enter_context(patch.object(ctrl, "guarded", side_effect=child))
+        return child
+
+    def released(self, run_id=1):
+        """The step after both uploads."""
+        env = dict(DEV_HOST_ROOT=str(self.host), RUNNER_TEMP=str(self.temp), GITHUB_STEP_SUMMARY=str(self.temp / "summary.md"), MAIN_ID="11", MAIN_SHA256="", ROWS_ID="12", ROWS_SHA256="")
+        with patch.object(ctrl, "os", SimpleNamespace(name="nt", environ=env)), patch.object(ctrl, "checkout", return_value=(run_id, 1)), \
+                patch.object(custody, "release") as release:
+            ctrl.release(self.document["request"], SHA)
+        release.assert_called_once()
+
+    def test_a_campaign_needs_a_passed_rehearsal_of_the_same_code(self):
+        plain, trial = self.request, dict(self.request, rehearsal=True)
+        self.document["files"] = dict(code="2")
+        with patch.object(ctrl, "guarded", side_effect=AssertionError("the child ran")), \
+                patch.object(ctrl, "fetch_references", side_effect=AssertionError("inputs were read")):
+            with self.assertRaisesRegex(ValueError, "passed rehearsal.*used other files"):
+                self.run_campaign()
+            self.assertTrue(self.scores()["may_repeat_seeds"])
+            self.clear()
+            for change in (dict(build="bf16"), dict(mode="x"), dict(kind="adapter")):
+                with self.assertRaisesRegex(ValueError, "none on this host"):
+                    custody.require_rehearsal(self.folder, dict(self.request, **change), self.document["files"])
+        self.rehearse()
+        # The uploads belong to the rehearsal, so it has not passed before them.
+        self.assertFalse(custody.rehearsed(self.folder, trial).exists())
+        self.released()
+        self.clear()
+        shutil.rmtree(self.store)
+        self.request, self.document = plain, dict(self.document, request=plain, policy={})
+        self.run_campaign()
+        self.released()
+        custody.require_rehearsal(self.folder, dict(plain, input="second"), self.document["files"])
+        custody.rehearsed(self.folder, plain).write_text("", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "none on this host"):
+            custody.require_rehearsal(self.folder, plain, self.document["files"])
+
+    def test_a_failed_rehearsal_stays_failed_when_its_upload_is_repeated(self):
+        for name, change, reason in (("equal", None, "required controls that equal"), ("slow", 14401, "more than its deadline")):
+            with self.subTest(name), contextlib.ExitStack() as stack:
+                custody.passed(self.folder, self.request, self.document["files"], {})
+                if change:
+                    stack.enter_context(patch.object(rehearsal, "project", return_value=change))
+                else:
+                    stack.enter_context(patch.object(ctrl, "guarded", side_effect=self.copying("control-one-head")))
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.rehearse()
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.released()
+                repeat = ctrl.upload_request(self.request, json.loads((self.out / "receipt.json").read_bytes()))
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.upload_again(repeat)
+                self.assertIn("complete=true", (self.temp / "output").read_text(encoding="utf-8"))
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.released(2)
+                self.assertFalse(custody.rehearsed(self.folder, self.request).exists())
+            shutil.rmtree(self.store)
+            self.clear()
+
+    def test_a_repeated_upload_completes_a_passed_rehearsal(self):
+        self.rehearse()
+        self.upload_again(ctrl.upload_request(self.request, json.loads((self.out / "receipt.json").read_bytes())))
+        self.released(2)
+        custody.require_rehearsal(self.folder, self.request, self.document["files"])
 
     def test_a_required_control_that_equals_v0_fails_the_rehearsal_after_its_uploads_are_ready(self):
         self.copy_v0("control-one-head", "control-window")
@@ -757,17 +826,38 @@ class Reach(unittest.TestCase):
                     # Minus zero is no other value.
                     self.put(*last[0], struct.pack("<f", -0.))
                     self.assertFalse(units.differs(kind, role, files, base), role)
-                    self.assertTrue(units.differs(kind, role, files, base, stopped=tuple(found)[:1]), role)
+                    self.assertTrue(units.differs(kind, role, files, base, stopped=(next(iter(found)).split(".")[0],)), role)
                     for path, offset in last:
                         self.put(path, offset, bytes(4))
         cases = tuple(case["name"] for case in draft_fmt.CASES)
-        self.assertEqual({value for (kind, _), value in places.items() if kind == "training"}, {("sft", "grpo")})
+        factors = tuple(f"{objective}.{side}" for objective in ("sft", "grpo") for side in ("lora_A", "lora_B"))
+        self.assertEqual({name: value for (kind, name), value in places.items() if kind == "training" and value != ("sft", "grpo")},
+                         {"gradient-negated": factors})
         self.assertEqual({name: value for (kind, name), value in places.items() if kind == "draft" and value != cases}, {"window": ("window",)})
-        self.assertEqual(places["adapter", "lora-skip"], ("residual",))
-        self.assertEqual(places["adapter", "lora-negated"], ("residual", "layer 51"))
+        self.assertEqual(places["adapter", "lora-skip"], (units.DOWN_51,))
+        self.assertEqual(places["adapter", "lora-scale"], (units.GATE_0, "layer 51"))
+        self.assertEqual(places["adapter", "lora-negated"], (*art.adapter_fmt.witness_shapes(), "layer 51"))
+        self.assertEqual(places["adapter", "one-channel"], ("base", "adapted"))
         self.assertEqual(len(places["adapter", "wrong-row"]), 8)
         with self.assertRaises(KeyError):
             units.reach("training", "unknown")
+
+    def test_a_control_that_edits_only_some_of_its_places_is_flagged(self):
+        one = struct.pack("<f", 1.)
+        with tempfile.TemporaryDirectory() as folder:
+            files, base = self.files(Path(folder), "adapter")
+            found = units.reach("adapter", "lora-negated")
+            for left in found:
+                for place, members in found.items():
+                    self.put(files(members[0].file), 0, bytes(4) if place == left else one)
+                self.assertFalse(units.differs("adapter", "control-lora-negated", files, base), left)
+        with tempfile.TemporaryDirectory() as folder:
+            files, base = self.files(Path(folder), "training")
+            table = units.table("training")
+            for name, unit in table.items():
+                if ".k_proj.lora_A." in name and "layers.0." in name:
+                    self.put(files(unit.file), 4 * unit.offset, one)
+            self.assertFalse(units.differs("training", "control-gradient-negated", files, base))
 
     def names(self, kind, control):
         found = {unit: name for name, unit in units.table(kind).items()}
@@ -785,6 +875,19 @@ class Reach(unittest.TestCase):
         self.assertEqual({name.split(".")[0] for name in self.names("training", "gradient-negated")}, {"gradient", "m", "updated"})
         self.assertFalse({"base", "reference"} & self.names("training", "lora-scale"))
         self.assertIn("base", self.names("training", "projection-skip"))
+
+    def test_the_published_errors_check_the_flag_of_a_control_that_stopped_once(self):
+        table, role = units.table("training"), "control-gradient-negated"
+        files = {unit.file for unit in table.values()}
+
+        def record(value, sha, names):
+            return dict(errors={name: [[value]] for name in names}, sha256=dict.fromkeys(files, sha), missing=[])
+
+        grpo = [name for name in table if name.startswith("grpo.")]
+        records = {"v0": record(1., "a", table), role: dict(record(2., "b", grpo), missing=["sft"])}
+        art.verify_flags("training", {role: True}, records, {})
+        with self.assertRaisesRegex(ValueError, "misstates"):
+            art.verify_flags("training", {role: False}, records, {})
 
     def test_each_half_has_its_own_baseline(self):
         self.assertEqual([units.baseline(role) for role in ("control-one-head", "control-one-head-fp32")], ["v0", "s"])

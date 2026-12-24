@@ -11,6 +11,10 @@ from scripts.ci import glimmer_native_misses as misses, glimmer_pass_rules_build
 
 ROOT = Path(__file__).resolve().parents[2]
 V3 = dict(pass_rules=dict(input="first", limits=None), backend="candle-cuda")
+SERDE, MLX = "registry/src/index-1/serde-1.0", "git/checkouts/mlx-2f/{revision}"
+# Outside the checkout: the compiler lists only the .rs files, and a git package counts with its whole checkout.
+CARGO = {f"{SERDE}/src/lib.rs": "serde", f"{SERDE}/src/fast.cpp": "c++", f"{SERDE}/cuda/add.cu": "cuda",
+         f"{MLX}/mlx-sys/src/lib.rs": "mlx", f"{MLX}/mlx/ops.metal": "metal"}
 KERNEL, VENDORED, DATA = "crates/kernels/src/attention.cu", "vendor/regex/src/lib.rs", "release/evidence.json"
 COMMAND = ["cargo", "test", "--locked", "--release", "-p", "proof", "--features", "cuda"]
 
@@ -30,9 +34,16 @@ class Job:
             subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True)
         for file in changes.get("untracked", ()):
             (self.root / file).write_text("untracked", encoding="utf-8")
+        self.home, self.std = parent / name / f"home-{name}", parent / name / "std.rs"
+        self.revision = changes.get("revision", "11d0ff7")
+        for file, text in {**CARGO, "registry/src/index-1/unused-1.0/lib.rs": name, **changes.get("cargo", {})}.items():
+            file = self.home / file.format(revision=self.revision)
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(text, encoding="utf-8")
+        self.std.write_text(changes.get("std", "std"), encoding="utf-8")
         self.slot.mkdir()
         self.env = dict(PATH="", CARGO_TARGET_DIR=str(self.slot), RUNNER_TEMP=str(parent / name / "temp"),
-                        INCLUDE=str(self.root / "include"), GITHUB_RUN_ID=name, CARGO_REGISTRY_TOKEN=name,
+                        INCLUDE=str(self.root / "include"), GITHUB_RUN_ID=name, CARGO_HOME=str(self.home), HOME=str(parent / name), CARGO_REGISTRY_TOKEN=name,
                         **dict(dict(CUDA_COMPUTE_CAP="80"), **changes.get("env", {})))
         self.features, self.profile = changes.get("features", ["cuda"]), changes.get("profile", dict(opt_level="3"))
         self.fresh, self.nvcc = changes.get("fresh", False), changes.get("nvcc", "nvcc 13.0")
@@ -42,16 +53,21 @@ class Job:
     def record(self, request=V3):
         deps = Path(self.env["CARGO_TARGET_DIR"]) / "release/deps"
         deps.mkdir(parents=True, exist_ok=True)
+        crate, mlx = self.home / SERDE, self.home / MLX.format(revision=self.revision) / "mlx-sys"
         (deps / "proof-1.d").write_text(
             f"{deps}/proof: crates/proof/src/lib.rs\n\ncrates/proof/src/lib.rs:\ncrates/proof/src/../../../{DATA}:\n"
-            f"{deps.parent}/build/out/ptx.rs:\n/registry/serde/lib.rs:\n\n# env-dep:CARGO_MANIFEST_DIR={self.root}/crates/proof\n"
+            f"{deps.parent}/build/out/ptx.rs:\n{crate}/src/lib.rs:\n{mlx}/src/lib.rs:\n{self.std}:\n\n"
+            f"# env-dep:CARGO_MANIFEST_DIR={self.root}/crates/proof\n# env-dep:MLX={mlx}\n"
             f"# env-dep:OUT_DIR={deps}/{self.root.name}\n", encoding="utf-8")
         package = f"path+file://{self.root}/crates/proof#0.1.0"
-        lines = [dict(reason="compiler-artifact", package_id=package, features=self.features, profile=self.profile, fresh=self.fresh,
+        others = [(package, crate), ("git+https://host/mlx?rev=11d0ff7c#11d0ff7c", mlx)]
+        lines = [dict(reason="compiler-artifact", package_id=package, manifest_path=f"{self.root}/crates/proof/Cargo.toml", features=self.features, profile=self.profile, fresh=self.fresh,
                       target=dict(kind=["lib"], name="proof", crate_types=["lib"], src_path=str(self.root))),
+                 *(dict(reason="compiler-artifact", package_id=name, manifest_path=f"{folder}/Cargo.toml", features=[], profile={}, fresh=False,
+                        target=dict(kind=["lib"], name="dependency", crate_types=["lib"])) for name, folder in others),
                  dict(reason="build-script-executed", package_id=package, linked_libs=["moe"], cfgs=[], out_dir=str(deps))]
         answers = dict(nvcc=self.nvcc, rustc=self.rustc)
-        with patch.object(build, "version", side_effect=lambda argv, root, env: answers.get(Path(argv[0]).name, "19.4")):
+        with patch.object(build, "version", side_effect=lambda argv, root, env, banner=None: answers.get(Path(argv[0]).name, "19.4")):
             return build.record(request, self.command, {},
                                 "proof: test\n" + "\n".join(map(json.dumps, lines)), self.root, self.env)
 
@@ -77,6 +93,12 @@ class BuildInputs(unittest.TestCase):
             ("a build script", dict(files={"crates/proof/build.rs": "other"}), "sources"),
             ("a vendored crate", dict(files={VENDORED: "other"}), "sources"),
             ("included data outside the crates", dict(files={DATA: "other"}), "sources"),
+            ("a Rust file of a registry crate", dict(cargo={f"{SERDE}/src/lib.rs": "other"}), "dependencies"),
+            ("a C++ file of a registry crate", dict(cargo={f"{SERDE}/src/fast.cpp": "other"}), "dependencies"),
+            ("a CUDA file of a registry crate", dict(cargo={f"{SERDE}/cuda/add.cu": "other"}), "dependencies"),
+            ("a new header of a registry crate", dict(cargo={f"{SERDE}/cuda/add.cuh": "new"}), "dependencies"),
+            ("a kernel beside a git package", dict(cargo={f"{MLX}/mlx/ops.metal": "other"}), "dependencies"),
+            ("a compiled file of no package", dict(std="other"), "dependencies"),
             ("the lock file", dict(files={"Cargo.lock": "other"}), "cargo_lock"),
             ("nvcc", dict(nvcc="nvcc 13.1"), r"toolchain \(nvcc\)"),
             ("rustc", dict(rustc="rustc 1.97"), r"toolchain \(rustc\)"),
@@ -94,6 +116,32 @@ class BuildInputs(unittest.TestCase):
 
     def test_files_that_nothing_compiles_do_not_count(self):
         self.assertEqual(self.against(files={"docs/other.md": "other", build.inputs.PERMISSION: "{}"}), [])
+
+    def test_git_data_and_a_shorter_revision_folder_do_not_count(self):
+        self.assertEqual(self.against(revision="11d0ff7c", cargo={f"{MLX}/.git/index": "other"}), [])
+
+    def test_a_missing_package_folder_is_not_recorded(self):
+        with self.assertRaisesRegex(ValueError, "package folder is empty"):
+            build.dependencies(set(), {self.parent / "gone"}, self.parent, {})
+
+    def test_the_host_is_recorded_beside_the_inputs_and_never_compared(self):
+        records = []
+        for name, driver in (("one", "1"), ("two", "2")):
+            folders = [self.parent / f"{name}-{part}" for part in ("first", "second")]
+            for folder in folders:
+                folder.mkdir()
+                (folder / "cublas64_13.dll").write_text(folder.name, encoding="utf-8")
+            (folders[0] / "other.dll").touch()
+            answers = {"cmd": "Windows " + name, "nvidia-smi": "card, " + driver}
+            path = build.os.pathsep.join(["/missing", *map(str, folders)])
+            with patch.object(build, "version", side_effect=lambda argv, root, env: answers[argv[0]]):
+                found = build.host("candle-cuda", ROOT, dict(PATH=path))
+            self.assertEqual(found, dict(system="Windows " + name, gpu="card, " + driver,
+                                         libraries={"cublas64_13.dll": build.sha(f"{name}-first".encode())}))
+            records.append(dict(Job(self.parent, name).record(), host=found))
+        self.assertEqual(build.differences(*records), [])
+        with patch.object(build, "version", side_effect=OSError):
+            self.assertEqual(build.host("mlx", ROOT, {}), dict(error="OSError"))
 
     def test_a_compiled_permission_file_would_count(self):
         root = Job(self.parent, "one", files={build.inputs.PERMISSION: "{}"}).root
@@ -120,11 +168,10 @@ class BuildInputs(unittest.TestCase):
     def test_prebuilt_libraries_and_outer_cargo_configuration_count(self):
         records = []
         for name, text in (("one", "a"), ("two", "b")):
-            library, home = self.parent / f"{name}-lib", self.parent / f"{name}-home"
-            for folder, file in ((library, "libmlx.a"), (home, "config.toml")):
-                folder.mkdir()
-                (folder / file).write_text(text, encoding="utf-8")
-            records.append(Job(self.parent, name, env=dict(PMETAL_MLX_PREBUILT_DIR=str(library), CARGO_HOME=str(home))).record())
+            library = self.parent / f"{name}-lib"
+            library.mkdir()
+            (library / "libmlx.a").write_text(text, encoding="utf-8")
+            records.append(Job(self.parent, name, env=dict(PMETAL_MLX_PREBUILT_DIR=str(library)), cargo={"config.toml": text}).record())
         self.assertEqual(build.differences(*records), ["the build inputs changed: cargo_configuration",
                                                        "the build inputs changed: prebuilt (PMETAL_MLX_PREBUILT_DIR)"])
 
@@ -153,6 +200,10 @@ class BuildInputs(unittest.TestCase):
             self.assertEqual(build.version(["nvcc"], ROOT, env), "metal 1\nbuilt in <checkout>")
             done.returncode = 1
             self.assertEqual(build.version(["nvcc"], ROOT, env), "unusable")
+            # cl prints its version and then complains that no file was given.
+            self.assertEqual(build.version(["cl"], ROOT, env, banner=r"Version \d"), "unusable")
+            done.stderr = "Compiler Version 19.44.1 for x64"
+            self.assertEqual(build.version(["cl"], ROOT, env, banner=r"Version \d"), "metal 1\nbuilt in <checkout>\nCompiler Version 19.44.1 for x64")
 
     def test_only_build_relevant_variables_count(self):
         for name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_PROFILE_RELEASE_LTO", "CC", "CC_x86_64-pc-windows-msvc", "CFLAGS", "CL",
