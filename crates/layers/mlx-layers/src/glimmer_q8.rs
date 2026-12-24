@@ -188,7 +188,7 @@ impl Product<'_> {
 /// Apple M5), which round differently. `by_row` gives every row of `x` the
 /// product of an ordinary one-token step; prefill keeps its GEMM.
 pub fn decoder_projection(p: &Projection, x: &Array, by_row: bool) -> Result<Array> {
-    route(p, x, by_row, Product::run)
+    route(p, x, by_row, |product, x| product.run(x))
 }
 
 fn route(

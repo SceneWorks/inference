@@ -98,6 +98,8 @@ pub(crate) mod glimmer_rms_diagnostic;
 use glimmer_rms_diagnostic::{observe as observe_rms, Site as RmsSite};
 #[cfg(all(test, feature = "model-inference-proof"))]
 pub(crate) mod glimmer_rope_diagnostic;
+#[cfg(all(test, feature = "model-inference-proof"))]
+pub(crate) mod glimmer_row_choice;
 
 pub(crate) mod glimmer_training_attention;
 
@@ -3942,7 +3944,7 @@ impl CausalLm {
 }
 
 /// Head products of `normed` `[batch, rows, hidden]`, one row at a time for a verified block.
-fn head_logits(
+pub(crate) fn head_logits(
     normed: &Array,
     narrowing: MaskNarrowing,
     project: impl Fn(&Array) -> Result<Array>,
@@ -4901,8 +4903,8 @@ impl LlamaAttention {
         mask: AttnMask<'_>,
         by_row: bool,
     ) -> Result<Array> {
-        #[cfg(test)]
-        if tests::row_probe::note(by_row) {
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        if glimmer_row_choice::note(by_row) {
             return Ok(q.clone());
         }
         if strict_glimmer_q8(self.glimmer_mode) {
@@ -4920,9 +4922,9 @@ impl LlamaAttention {
     }
 
     fn proj_forward(&self, p: &Projection, x: &Array, by_row: bool) -> Result<Array> {
-        #[cfg(test)]
-        if tests::row_probe::note(by_row) {
-            return tests::row_probe::zeros(p, x);
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        if glimmer_row_choice::note(by_row) {
+            return glimmer_row_choice::zeros(p, x);
         }
         #[cfg(all(test, feature = "model-inference-proof"))]
         if let Some(y) = geometry::projection(p, x)? {
@@ -5739,9 +5741,9 @@ impl LlamaMlp {
     }
 
     fn proj_forward(&self, p: &Projection, x: &Array, by_row: bool) -> Result<Array> {
-        #[cfg(test)]
-        if tests::row_probe::note(by_row) {
-            return tests::row_probe::zeros(p, x);
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        if glimmer_row_choice::note(by_row) {
+            return glimmer_row_choice::zeros(p, x);
         }
         #[cfg(all(test, feature = "model-inference-proof"))]
         if let Some(y) = geometry::projection(p, x)? {
@@ -6405,41 +6407,6 @@ impl LayerPlan {
 mod tests {
     use super::*;
 
-    /// Replaces each layer product by unevaluated zeros and notes its row choice.
-    pub(super) mod row_probe {
-        use super::{Array, Projection, Result};
-        use std::cell::RefCell;
-        thread_local! {
-            static SEEN: RefCell<Option<Vec<bool>>> = const { RefCell::new(None) };
-        }
-
-        pub fn note(by_row: bool) -> bool {
-            SEEN.with_borrow_mut(|seen| seen.as_mut().map(|s| s.push(by_row)).is_some())
-        }
-
-        pub fn zeros(p: &Projection, x: &Array) -> Result<Array> {
-            let Projection::Dense { weight, .. } = p else {
-                panic!("expected a dense stand-in")
-            };
-            let mut shape = x.shape().to_vec();
-            *shape.last_mut().unwrap() = weight.shape()[0];
-            Ok(Array::zeros::<half::bf16>(&shape)?)
-        }
-
-        pub fn record<T>(f: impl FnOnce() -> T) -> (T, Vec<bool>) {
-            struct Clear;
-            impl Drop for Clear {
-                fn drop(&mut self) {
-                    SEEN.take();
-                }
-            }
-            let _clear = Clear;
-            SEEN.set(Some(Vec::new()));
-            let out = f();
-            (out, SEEN.take().unwrap())
-        }
-    }
-
     #[test]
     fn glimmer_verified_blocks_take_their_row_choice_from_the_mode() {
         use glimmer::{
@@ -6483,93 +6450,6 @@ mod tests {
                 })?;
                 assert_eq!(logits.shape(), [1, 3, 5]);
                 assert_eq!(seen.into_inner(), expected);
-            }
-            Ok(())
-        })
-    }
-
-    /// Every product is a recorder and nothing is evaluated: this follows the
-    /// row choice from the layer entry to its eight projections and attention.
-    #[test]
-    fn glimmer_verified_layer_passes_its_row_choice_to_every_product() -> Result<()> {
-        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
-            let (heads, head_dim, hidden, inter) = (2, 4, 8, 16);
-            let mode = Some(glimmer::source::Mode::MlxQ8);
-            let op = |out: i32, input: i32| -> Result<Projection> {
-                Ok(Projection::Dense {
-                    weight: Array::zeros::<half::bf16>(&[out, input])?,
-                    bias: None,
-                })
-            };
-            let unit = Array::ones::<f32>(&[hidden])?;
-            let layer = LlamaLayer {
-                input_ln: unit.clone(),
-                post_ln: unit.clone(),
-                pre_ff_ln: Some(unit.clone()),
-                post_ff_ln: Some(unit.clone()),
-                attn: Attention::Gqa(LlamaAttention {
-                    qkv: QkvWeights::Separate {
-                        q: op(heads * head_dim, hidden)?,
-                        kv: Some(KvProjection::separate(
-                            op(head_dim, hidden)?,
-                            op(head_dim, hidden)?,
-                        )),
-                    },
-                    glimmer_gate: Some(Box::new(op(heads * head_dim, hidden)?)),
-                    glimmer_mode: mode,
-                    glimmer_training: false,
-                    o: op(hidden, heads * head_dim)?,
-                    q_norm: None,
-                    k_norm: None,
-                    v_norm: false,
-                    num_heads: heads,
-                    num_kv_heads: 1,
-                    head_dim,
-                    scale: 1.,
-                    eps: 1e-5,
-                    softcap: None,
-                    rope_interleaved: false,
-                    sliding_window: None,
-                    bidirectional_sliding: false,
-                    kind: LayerAttentionType::Full,
-                    stores_kv: false,
-                    upcast: false,
-                }),
-                ffn: Ffn::Dense(LlamaMlp {
-                    glimmer_mode: mode,
-                    gate_up: GateUp::Separate {
-                        gate: op(inter, hidden)?,
-                        up: op(inter, hidden)?,
-                    },
-                    down: op(hidden, inter)?,
-                    activation: DenseActivation::SiluFp32,
-                    upcast: false,
-                }),
-                eps: 1e-5,
-                post_eps: 1e-5,
-                layer_scalar: None,
-                rope_slot: RopeSlot::Primary,
-            };
-            let x = Array::zeros::<half::bf16>(&[1, 2, hidden])?;
-            // A global layer applies no RoPE, so the tables stay unread.
-            let ropes = RopeTables::uniform(unit.clone(), unit);
-            for (narrowing, by_row) in [
-                (MaskNarrowing::Causal, false),
-                (MaskNarrowing::CausalByRow, true),
-            ] {
-                let (out, seen) = row_probe::record(|| {
-                    layer.forward(
-                        &x,
-                        &ropes,
-                        AttnMask::Causal,
-                        narrowing,
-                        None,
-                        0,
-                        &mut SharedKv::default(),
-                    )
-                });
-                assert_eq!(out?.shape(), x.shape());
-                assert_eq!(seen, [by_row; 9]);
             }
             Ok(())
         })

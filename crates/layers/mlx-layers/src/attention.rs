@@ -1677,9 +1677,10 @@ impl AttentionOp {
     /// Reuse the fused route's aligned prefix, sliding and explicit mask
     /// slices. Materialize before the next tile to bound widened scratch.
     ///
-    /// The V dot sums over the key slice in blocks of 32 and softmax changes
-    /// kernel above 4096 keys, so a row's rounding can depend on which slice
-    /// its tile shares. `by_row` gives each query the slice of a one-token step.
+    /// The V dot sums over the key slice in blocks of 32, softmax changes kernel
+    /// above 4096 keys, and the QK GEMV changes its threadgroup layout at 4096
+    /// keys, so a row's rounding can depend on which slice its tile shares.
+    /// `by_row` gives each query the slice of a one-token step.
     #[allow(clippy::too_many_arguments)]
     pub fn attend_grouped_fp32(
         queries: &Array,

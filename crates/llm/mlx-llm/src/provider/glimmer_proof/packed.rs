@@ -571,6 +571,154 @@ fn q8_components(
     }
 }
 
+/// A verified two-row block must repeat two one-token steps bit for bit. Dense
+/// operands have the real `o` and `down` shapes; every operand is seeded noise.
+/// The printed count shows how far the batched products are from those steps.
+fn verify_q8_rows() -> crate::Result<()> {
+    use crate::models::llama::{head_logits, MaskNarrowing};
+    use mlx_layers::{
+        attention::{AttentionOp, AttnMask},
+        glimmer_q8::{decoder_projection, one_row},
+        AdaptableLinear, Projection, QuantizedLinear,
+    };
+    use mlx_rs::ops::{concatenate_axis, indexing::TryIndexOp};
+    const BF16: Dtype = Dtype::Bfloat16;
+    let seed = std::cell::Cell::new(0);
+    let noise = |shape: &[i32], dtype: Dtype| -> crate::Result<Array> {
+        seed.set(seed.get() + 1);
+        let key = mlx_rs::random::key(seed.get())?;
+        let x = mlx_rs::random::normal::<f32>(shape, None, None, Some(&key))?.as_dtype(dtype)?;
+        x.eval()?;
+        Ok(x)
+    };
+    let check = |name: &str, block: &Array, steps: [Array; 2], batched: &Array, axis: i32| {
+        let bits = |a: &Array| -> crate::Result<Vec<u32>> {
+            Ok(to_f32_host(a)?.iter().map(|x| x.to_bits()).collect())
+        };
+        let steps = concatenate_axis(&[&steps[0], &steps[1]], axis)?;
+        assert_eq!(block.shape(), steps.shape(), "{name}");
+        let (block, steps, batched) = (bits(block)?, bits(&steps)?, bits(batched)?);
+        let differ = |a: &[u32]| a.iter().zip(&steps).filter(|(a, b)| a != b).count();
+        assert!(steps.iter().all(|x| f32::from_bits(*x).is_finite()));
+        assert_eq!(differ(&block), 0, "{name}: a verified row left its step");
+        println!(
+            "Glimmer Q8 {name}: verified rows exact; batched differs in {} of {}",
+            differ(&batched),
+            steps.len()
+        );
+        crate::Result::Ok(())
+    };
+
+    let hidden = g::HIDDEN_SIZE as i32;
+    let (heads, inter) = (4096, 19_968);
+    let dense = |n: i32, k: i32| noise(&[n, k], BF16);
+    let words: Vec<u32> = (0..(heads * hidden / 4) as u32)
+        .map(|i| i.wrapping_mul(0x9e37_79b1) ^ (i >> 7))
+        .collect();
+    let words = Array::from_slice(&words, &[heads, hidden / 4]);
+    let (scales, biases) = (dense(heads, hidden / 32)?, dense(heads, hidden / 32)?);
+    let lora = |mut base: AdaptableLinear, n: i32, k: i32| -> crate::Result<Projection> {
+        base.push_peft_lora_fp32(
+            noise(&[16, k], Dtype::Float32)?,
+            noise(&[n, 16], Dtype::Float32)?,
+            1.,
+        );
+        Ok(Projection::Adapted(Box::new(base)))
+    };
+    let bare = |weight| Projection::Dense { weight, bias: None };
+    for (name, p, k) in [
+        ("o", bare(dense(hidden, heads)?), heads),
+        ("down", bare(dense(hidden, inter)?), inter),
+        (
+            "o with LoRA",
+            lora(
+                AdaptableLinear::dense(dense(hidden, heads)?, None),
+                hidden,
+                heads,
+            )?,
+            heads,
+        ),
+        (
+            "q with LoRA",
+            lora(
+                AdaptableLinear::from_quantized_parts(
+                    words.clone(),
+                    scales.clone(),
+                    biases.clone(),
+                    None,
+                    32,
+                    8,
+                ),
+                heads,
+                hidden,
+            )?,
+            hidden,
+        ),
+    ] {
+        let x = noise(&[1, 2, k], BF16)?;
+        let step = |row| -> crate::Result<Array> {
+            Ok(decoder_projection(&p, &one_row(&x, row)?, false)?)
+        };
+        check(
+            name,
+            &decoder_projection(&p, &x, true)?,
+            [step(0)?, step(1)?],
+            &decoder_projection(&p, &x, false)?,
+            1,
+        )?;
+    }
+
+    let head = Projection::Quantized(QuantizedLinear::from_stored(
+        words, scales, biases, 32, 8, None, BF16,
+    )?);
+    let x = noise(&[1, 2, hidden], BF16)?;
+    check(
+        "head",
+        &head_logits(&x, MaskNarrowing::CausalByRow, |x| head.forward(x))?,
+        [
+            head.forward(&one_row(&x, 0)?)?,
+            head.forward(&one_row(&x, 1)?)?,
+        ],
+        &head.forward(&x)?,
+        1,
+    )?;
+
+    // A full local window, whose later row drops one key, and a global prefix
+    // that crosses the 4096-key kernels between its two rows.
+    let window = 2048;
+    for (name, cached, mask, dropped) in [
+        (
+            "local attention",
+            window - 1,
+            AttnMask::SlidingCausal { window },
+            1,
+        ),
+        ("global attention", 4095, AttnMask::Causal, 0),
+    ] {
+        let q = noise(&[1, 32, 2, 128], BF16)?;
+        let keys = [1, 2, cached + 2, 128];
+        let (k, v) = (noise(&keys, BF16)?, noise(&keys, BF16)?);
+        let attend = |q: &Array, k: &Array, v: &Array, by_row| {
+            let scale = 1. / 128f32.sqrt();
+            AttentionOp::attend_grouped_fp32(q, k, v, scale, mask, by_row, || Ok(()))
+        };
+        let step = |row: i32| -> crate::Result<Array> {
+            let seen = |a: &Array| a.try_index((.., .., dropped * row..cached + row + 1, ..));
+            let q = q.try_index((.., .., row..row + 1, ..))?;
+            Ok(attend(&q, &seen(&k)?, &seen(&v)?, false)?)
+        };
+        check(
+            name,
+            &attend(&q, &k, &v, true)?,
+            [step(0)?, step(1)?],
+            &attend(&q, &k, &v, false)?,
+            2,
+        )?;
+    }
+    mlx_rs::memory::clear_cache();
+    Ok(())
+}
+
 /// Manual device witnesses only. Detect BF16 rounding of the decoded
 /// weight, and BF16 or TF32 rounding of the probability before the V dot.
 pub(in crate::provider) fn verify_q8_rounding() -> crate::Result<()> {
@@ -633,6 +781,8 @@ pub(in crate::provider) fn verify_q8_rounding() -> crate::Result<()> {
             }
         }
     }
+    crate::models::llama::glimmer_row_choice::verify()?;
+    verify_q8_rows()?;
     println!("Glimmer Q8 packed projection, FP32 grouped attention and mask rounding verified");
     Ok(())
 }
