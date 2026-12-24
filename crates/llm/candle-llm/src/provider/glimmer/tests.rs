@@ -362,6 +362,50 @@ fn glimmer_snapshots_stay_on_the_tile_grid() {
     );
 }
 
+/// What the reuse checks of the proofs expect of their recorded prompts.
+#[test]
+fn glimmer_reference_prompts_have_the_expected_whole_tiles() {
+    let inputs: Value = serde_json::from_str(include_str!(
+        "../../../../testdata/glimmer/reference_inputs.json"
+    ))
+    .unwrap();
+    for (name, reuse) in [
+        ("short", None),
+        ("image", None),
+        ("window", Some(WINDOW_REUSE)),
+    ] {
+        let mut cases = inputs.as_array().unwrap().iter();
+        let case = cases.find(|c| c["name"] == name).unwrap();
+        let ids: Vec<u32> = serde_json::from_value(case["input_ids"].clone()).unwrap();
+        // The conversation ends before the header of the answer.
+        let answer = ids.iter().rposition(|&id| id == g::START).unwrap();
+        let candidates = tile_boundaries(BoundaryCandidates {
+            conversation_end: Some(answer),
+            ..Default::default()
+        });
+        for policy in [
+            PrefixCheckpointPolicy::auto(),
+            PrefixCheckpointPolicy::off(),
+        ] {
+            let plan = core_llm::plan_prefix_boundaries_with_exact(
+                ids.len(),
+                0,
+                PrefixReuse::WholeEntry,
+                policy,
+                candidates,
+                TILE_NEAR_TAIL,
+                |_| false,
+            );
+            let captures = plan.captures.iter().map(|b| b.position);
+            assert_eq!(
+                captures.collect::<Vec<_>>(),
+                Vec::from_iter(reuse),
+                "{name}"
+            );
+        }
+    }
+}
+
 /// Restore `snapshot` of the prompt `ids` through a prefix cache, and return the tokens reused.
 fn restore(ids: &[i32], snapshot: Boundary, cache: &mut StepKvCache) -> usize {
     let mut prefix = PrefixCache::with_budget(1 << 30);
@@ -1118,30 +1162,14 @@ fn check_sampled_trace(provider: &LlamaProvider, case: &Case) {
         .iter()
         .map(|&id| id as i32)
         .collect::<Vec<_>>();
-    // Off disables multi-boundary checkpoints, but WholeEntry still
-    // captures the conversation before the assistant generation prompt.
-    // Verify what serving actually saved. Never replay from its KV state.
+    // The prompt has less than one tile, so serving prefills it in one step
+    // and saves no snapshot of it.
     let report = out.decode.unwrap();
     assert_eq!(report.prefix_hit_tokens, 0);
     let checkpoints = report.prefix_checkpoints.unwrap();
     assert_eq!(checkpoints.policy, "off");
-    assert_eq!(checkpoints.checkpoints_captured, 1);
-    let split = provider
-        .prefix_cache()
-        .peek_reused_for_adapter(None, &history, false);
-    assert_eq!(
-        Some(split),
-        core_llm::prefix::render_prefix_boundary(
-            &g::Chat::for_request(&req).unwrap(),
-            &provider.tokenizer,
-            &req.messages,
-            &req,
-            &history,
-            None
-        )
-    );
-    // Retain the original one-shot prefill as an independent first-row
-    // comparison. Its BF16 GEMMs have different shapes from split prefill.
+    assert_eq!(checkpoints.checkpoints_captured, 0);
+    // An independent prefill for the first row.
     let (ids, first) = provider.step0_logits(&req).unwrap();
     assert_eq!(ids, history);
     let one_shot = processed_token_logprob_f64(
@@ -1155,8 +1183,8 @@ fn check_sampled_trace(provider: &LlamaProvider, case: &Case) {
     .unwrap();
     let recorded = trace.processed_logprobs[0];
     println!(
-        "Glimmer cold prefill {split}+{}, draw 0 recorded {recorded} one-shot {one_shot}",
-        history.len() - split
+        "Glimmer cold prefill {}, draw 0 recorded {recorded} one-shot {one_shot}",
+        history.len()
     );
     assert!(matches_processed_score(recorded, one_shot));
     let mut inspected = 0;
@@ -1168,13 +1196,6 @@ fn check_sampled_trace(provider: &LlamaProvider, case: &Case) {
     let mut cache = model
         .new_static_cache(history.len() + req.max_new_tokens as usize)
         .unwrap();
-    model
-        .forward_step(
-            &mut cache,
-            StepRequest::last(&history[..split]).as_prefill(),
-        )
-        .unwrap();
-    assert_eq!(cache.offset() as usize, split);
     let mut rng = SplitMix64::new(req.seed.unwrap());
     let mut max_error = 0f64;
     let mut distinguishable = 0;
@@ -1185,7 +1206,7 @@ fn check_sampled_trace(provider: &LlamaProvider, case: &Case) {
         .enumerate()
     {
         let step = if i == 0 {
-            StepRequest::last(&history[split..]).as_prefill()
+            StepRequest::last(&history).as_prefill()
         } else {
             StepRequest::last(&history[history.len() - 1..])
         };
@@ -1223,7 +1244,7 @@ fn check_sampled_trace(provider: &LlamaProvider, case: &Case) {
             usize::from(!matches_processed_score(0., expected) && !matches_processed_score(lp, 0.));
         if i == 0 {
             println!(
-                "Glimmer draw 0 split replay {expected} one-shot delta {}",
+                "Glimmer draw 0 replay {expected} one-shot delta {}",
                 (expected - one_shot).abs()
             );
         }
@@ -1348,6 +1369,24 @@ fn check_active_cancel(provider: &LlamaProvider, case: &Case) {
     println!("Glimmer canceled active single, mixed and full batch requests");
 }
 
+/// Tokens of the `window` prompt that its repeat reuses in the BF16 and W8A16 modes: every
+/// whole tile of its conversation. The `image` prompt has less than one tile.
+const WINDOW_REUSE: usize = 9 * GLIMMER_BLOCK;
+
+/// The repeat of a prompt reuses exactly `reuse` tokens and gives the same new tokens.
+fn check_repeat(provider: &LlamaProvider, mut req: TextLlmRequest, reuse: usize) {
+    req.capture_policy_trace = true;
+    req.max_new_tokens = 8;
+    provider.clear_prefix_cache();
+    let [first, repeated] = [0, reuse].map(|hits| {
+        let out = provider.generate(&req, &mut |_| {}).unwrap();
+        assert_eq!(out.decode.unwrap().prefix_hit_tokens as usize, hits);
+        out.policy_trace.unwrap().sampled_token_ids
+    });
+    assert!(!first.is_empty());
+    assert_eq!(repeated, first);
+}
+
 fn check_generation(provider: &LlamaProvider, reference: &Reference) {
     let short = reference.case("short").unwrap();
     let image = reference.case("image").unwrap();
@@ -1452,8 +1491,9 @@ fn check_generation(provider: &LlamaProvider, reference: &Reference) {
         );
         println!("Glimmer {} generated {} policy draws including stop {:?} with seed 7, greedy, prompt {}",case.name,trace.sampled_token_ids.len(),trace.sampled_token_ids.last(),trace.prompt_token_ids.len());
     }
-    let repeated = provider.generate(&request(image), &mut |_| {}).unwrap();
-    assert!(repeated.decode.unwrap().prefix_hit_tokens > 0);
+    check_repeat(provider, request(image), 0);
+    let window = reference.case("window").unwrap();
+    check_repeat(provider, request(window), WINDOW_REUSE);
     core_llm::template::with_template_clock(1788307200 + 86400, || {
         check_sampled_trace(provider, short)
     });
