@@ -1,6 +1,9 @@
 //! Bind an exact Glimmer Q8 source through MLX's existing access-tracked
 //! weight map, retaining the original words and BF16 affine parameters.
-use crate::{LinearBase, MlxWeightSource, Projection, QuantizedEmbedding, QuantizedLinear, Result};
+use crate::{
+    AdaptableLinear, LinearBase, MlxWeightSource, Projection, QuantizedEmbedding, QuantizedLinear,
+    Result,
+};
 use core_llm::{
     adapter::glimmer::Variant,
     glimmer::q8::{Matrix, MLX_GROUP_SIZE},
@@ -141,20 +144,88 @@ pub fn decoder_affine(q: &QuantizedLinear, x: &Array) -> Result<Array> {
     Ok(concatenate_axis(&pieces.iter().collect::<Vec<_>>(), 0)?.reshape(&shape)?)
 }
 
+/// Run `step` once per sequence row and join its `[b, 1, ..]` outputs in order.
+pub fn each_row<E: From<mlx_rs::error::Exception>>(
+    rows: i32,
+    step: impl FnMut(i32) -> std::result::Result<Array, E>,
+) -> std::result::Result<Array, E> {
+    let parts = (0..rows)
+        .map(step)
+        .collect::<std::result::Result<Vec<_>, E>>()?;
+    Ok(concatenate_axis(&parts.iter().collect::<Vec<_>>(), 1)?)
+}
+
+/// Row `row` of `[b, s, k]`, shaped as an ordinary one-token step's input.
+pub fn one_row(x: &Array, row: i32) -> Result<Array> {
+    Ok(x.try_index((.., row..row + 1, ..))?)
+}
+
+/// A matrix product of one language layer projection.
+enum Product<'a> {
+    /// The stored affine base. [`decoder_affine`] gives any number of rows
+    /// their one-row kernel.
+    Packed(&'a QuantizedLinear),
+    /// The FP32 adapter sum over this narrowed base output.
+    Residual(&'a AdaptableLinear, Array),
+    /// A retained BF16 matrix, with its adapter if it has one.
+    Dense(&'a Projection),
+}
+
+impl Product<'_> {
+    fn run(self, x: &Array) -> Result<Array> {
+        match self {
+            Self::Packed(q) => decoder_affine(q, x),
+            Self::Residual(a, base) => a.apply_adapters_with_scales(x, base, None),
+            Self::Dense(p) => Ok(p.forward(x)?),
+        }
+    }
+}
+
 /// Only the language layer projections use this recipe. The retained
 /// dense attention output and MLP down matrices still use ordinary BF16.
-pub fn decoder_projection(p: &Projection, x: &Array) -> Result<Array> {
+///
+/// MLX sends a one-row dense product to GEMV and a longer one to GEMM (NAX on
+/// Apple M5), which round differently. `by_row` gives every row of `x` the
+/// product of an ordinary one-token step; prefill keeps its GEMM.
+pub fn decoder_projection(p: &Projection, x: &Array, by_row: bool) -> Result<Array> {
+    route(p, x, by_row, Product::run)
+}
+
+fn route(
+    p: &Projection,
+    x: &Array,
+    by_row: bool,
+    run: impl Fn(Product<'_>, &Array) -> Result<Array>,
+) -> Result<Array> {
+    let rows = || match *x.shape() {
+        [_, rows, _] => Ok(rows),
+        _ => Err(crate::Error::from("expected Glimmer Q8 sequence rows")),
+    };
+    let dense = || {
+        if by_row {
+            each_row(rows()?, |i| run(Product::Dense(p), &one_row(x, i)?))
+        } else {
+            run(Product::Dense(p), x)
+        }
+    };
     match p {
-        Projection::Quantized(q) => decoder_affine(q, x),
+        Projection::Quantized(q) => run(Product::Packed(q), x),
         Projection::Adapted(a) => match &a.base {
             LinearBase::Quantized(q) => {
-                let base = decoder_affine(&QuantizedLinear::from_mlx_quantized(q), x)?;
-                a.apply_adapters_with_scales(x, base, None)
+                let q = QuantizedLinear::from_mlx_quantized(q);
+                let base = run(Product::Packed(&q), x)?;
+                if by_row {
+                    each_row(rows()?, |i| {
+                        run(Product::Residual(a, one_row(&base, i)?), &one_row(x, i)?)
+                    })
+                } else {
+                    run(Product::Residual(a, base), x)
+                }
             }
-            LinearBase::Dense(_) => a.forward(x),
+            LinearBase::Dense(_) => dense(),
             _ => Err("wrong Glimmer Q8 adapter base".into()),
         },
-        Projection::Dense { .. } => Ok(p.forward(x)?),
+        Projection::Dense { .. } => dense(),
         _ => Err("wrong Glimmer Q8 decoder projection".into()),
     }
 }
@@ -164,6 +235,85 @@ mod tests {
     use super::*;
     use half::bf16;
     use mlx_rs::{with_new_default_stream, Stream};
+
+    /// Lazy operands only: `run` notes the rows of every product and returns
+    /// unevaluated zeros.
+    #[test]
+    fn glimmer_q8_verified_rows_take_one_row_products() -> Result<()> {
+        with_new_default_stream(Stream::cpu(), || {
+            let (n, k, rows) = (8, 512, 3);
+            let bf = |shape: &[i32]| Array::zeros::<bf16>(shape);
+            let dense = || -> Result<Projection> {
+                Ok(Projection::Dense {
+                    weight: bf(&[n, k])?,
+                    bias: None,
+                })
+            };
+            let packed = || -> Result<QuantizedLinear> {
+                QuantizedLinear::from_stored(
+                    Array::zeros::<u32>(&[n, k / 4])?,
+                    bf(&[n, k / GROUP_SIZE])?,
+                    bf(&[n, k / GROUP_SIZE])?,
+                    GROUP_SIZE,
+                    8,
+                    None,
+                    Dtype::Bfloat16,
+                )
+            };
+            let adapted = |mut a: AdaptableLinear| -> Result<Projection> {
+                a.push_peft_lora_fp32(
+                    Array::zeros::<f32>(&[4, k])?,
+                    Array::zeros::<f32>(&[n, 4])?,
+                    1.,
+                );
+                Ok(Projection::Adapted(Box::new(a)))
+            };
+            let q = packed()?;
+            let adapted_packed = adapted(AdaptableLinear::from_quantized_parts(
+                q.weight, q.scales, q.biases, None, GROUP_SIZE, 8,
+            ))?;
+            let adapted_dense = adapted(AdaptableLinear::dense(bf(&[n, k])?, None))?;
+            let x = bf(&[1, rows, k])?;
+            let block = |name| vec![(name, rows)];
+            let single = |name| vec![(name, 1); rows as usize];
+            for (p, by_row, expected) in [
+                (&dense()?, false, block("dense")),
+                (&dense()?, true, single("dense")),
+                (&adapted_dense, false, block("dense")),
+                (&adapted_dense, true, single("dense")),
+                // The packed kernel is already one-row for any block.
+                (&Projection::Quantized(packed()?), true, block("packed")),
+                (
+                    &adapted_packed,
+                    false,
+                    [block("packed"), block("residual")].concat(),
+                ),
+                (
+                    &adapted_packed,
+                    true,
+                    [block("packed"), single("residual")].concat(),
+                ),
+            ] {
+                let seen = std::cell::RefCell::new(Vec::new());
+                let y = route(p, &x, by_row, |product, x| {
+                    let rows = x.shape()[1];
+                    let name = match product {
+                        Product::Packed(_) => "packed",
+                        Product::Residual(_, base) => {
+                            assert_eq!(base.shape(), [1, rows, n]);
+                            "residual"
+                        }
+                        Product::Dense(_) => "dense",
+                    };
+                    seen.borrow_mut().push((name, rows));
+                    Ok(bf(&[1, rows, n])?)
+                })?;
+                assert_eq!(y.shape(), [1, rows, n]);
+                assert_eq!(seen.into_inner(), expected, "by_row={by_row}");
+            }
+            Ok(())
+        })
+    }
 
     #[test]
     fn glimmer_q8_preserves_words_affine_params_and_separate_bias() -> Result<()> {

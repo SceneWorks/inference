@@ -405,6 +405,27 @@ pub(crate) enum MaskNarrowing {
     Bidirectional,
     /// Caller owns the complete explicit mask (do not inject a causal sliding triangle).
     Explicit,
+    /// [`Self::Causal`] over a verified block of drafted tokens whose every row takes the products
+    /// of an ordinary one-token step (see [`verify_narrowing`]).
+    CausalByRow,
+}
+
+/// How an all-logits pass over `[batch, rows, ..]` treats its rows after `cached` positions.
+///
+/// Several rows after cached history are a verified draft. MLX chooses a kernel, and with it a
+/// rounding order, from the row count, so on MLX Q8 every such row must take the kernels of
+/// ordinary decode, or its K/V and its greedy token drift from it. A cold pass stays batched, and
+/// so do the other modes, which have the same exposure.
+fn verify_narrowing(
+    mode: Option<glimmer::source::Mode>,
+    cached: i32,
+    shape: &[i32],
+) -> MaskNarrowing {
+    if strict_glimmer_q8(mode) && cached > 0 && matches!(shape, [1, rows, ..] if *rows > 1) {
+        MaskNarrowing::CausalByRow
+    } else {
+        MaskNarrowing::Causal
+    }
 }
 
 /// A loaded causal decoder.
@@ -2240,20 +2261,25 @@ impl CausalLm {
         let sh = embeds.shape();
         let (b, s) = (sh[0], sh[1]);
         let ropes = self.stack_rope(s, offset)?;
+        let narrowing = if all_logits {
+            self.verify_narrowing(cache, embeds)
+        } else {
+            MaskNarrowing::Causal
+        };
         let (h, taps) = self.run_decoder_stack_tapped_with_policy(
             embeds,
             cache,
             &ropes,
             StackMaskPolicy::Uniform {
                 mask: AttnMask::Causal,
-                narrowing: MaskNarrowing::Causal,
+                narrowing,
             },
             None,
             Some((layers, keep)),
         )?;
         let taps = taps.ok_or_else(|| Error::Msg("forward_tapped: missing tapped rows".into()))?;
         let logits = if all_logits {
-            self.project_logits(&h)?
+            self.project_rows(&h, narrowing)?.1
         } else {
             let last_h = take_last(&h, s)?;
             self.project_logits(&last_h)?
@@ -2843,8 +2869,22 @@ impl CausalLm {
         let embeds = self.embed(input_ids)?;
         let s = embeds.shape()[1];
         let ropes = self.stack_rope(s, offset)?;
-        let h = self.run_decoder_stack(&embeds, cache, &ropes, AttnMask::Causal)?;
-        self.project_hidden_and_logits(&h)
+        let narrowing = self.verify_narrowing(cache, &embeds);
+        let h = self.run_decoder_stack_with_policy(
+            &embeds,
+            cache,
+            &ropes,
+            StackMaskPolicy::Uniform {
+                mask: AttnMask::Causal,
+                narrowing,
+            },
+        )?;
+        self.project_rows(&h, narrowing)
+    }
+
+    fn verify_narrowing(&self, cache: &dyn KvCache, embeds: &Array) -> MaskNarrowing {
+        let mode = self.glimmer_plan.as_deref().map(|plan| plan.mode());
+        verify_narrowing(mode, cache.offset(), embeds.shape())
     }
 
     /// Verify a candidate tree in one forward (feature SW-F328): `input_ids` `[1, rows]` are the
@@ -3860,21 +3900,26 @@ impl CausalLm {
 
     /// Final RMSNorm + `lm_head` (+ Gemma-2 logit soft-cap) over hidden states `[batch, n, hidden]`.
     fn project_hidden_and_logits(&self, h: &Array) -> Result<(Array, Array)> {
+        self.project_rows(h, MaskNarrowing::Causal)
+    }
+
+    /// [`Self::project_hidden_and_logits`] with one head product per row of a
+    /// [`MaskNarrowing::CausalByRow`] block.
+    fn project_rows(&self, h: &Array, narrowing: MaskNarrowing) -> Result<(Array, Array)> {
         let norm = self.require_norm()?;
         let lm_head = self.require_lm_head()?;
         let normed = self.final_norm(h, norm)?;
-        let project = || -> Result<Array> {
+        let logits = head_logits(&normed, narrowing, |x| {
             #[cfg(all(test, feature = "model-inference-proof"))]
-            if let Some(y) = geometry::projection(lm_head, &normed)? {
+            if let Some(y) = geometry::projection(lm_head, x)? {
                 return Ok(y);
             }
             if self.upcast_projections {
-                lm_head.forward_upcast(&normed)
+                lm_head.forward_upcast(x)
             } else {
-                lm_head.forward(&normed)
+                lm_head.forward(x)
             }
-        };
-        let logits = project()?;
+        })?;
         let logits = if self.cfg.architecture == Architecture::Glimmer {
             multiply(
                 &logits.as_dtype(Dtype::Float32)?,
@@ -3894,6 +3939,19 @@ impl CausalLm {
     pub(crate) fn project_logits(&self, h: &Array) -> Result<Array> {
         self.project_hidden_and_logits(h).map(|(_, logits)| logits)
     }
+}
+
+/// Head products of `normed` `[batch, rows, hidden]`, one row at a time for a verified block.
+fn head_logits(
+    normed: &Array,
+    narrowing: MaskNarrowing,
+    project: impl Fn(&Array) -> Result<Array>,
+) -> Result<Array> {
+    use mlx_layers::glimmer_q8::{each_row, one_row};
+    if narrowing != MaskNarrowing::CausalByRow {
+        return project(normed);
+    }
+    each_row(normed.shape()[1], |row| project(&one_row(normed, row)?))
 }
 
 /// Resolve `(weight_dtype, compute_dtype)` from [`ComputePrecision`].
@@ -4544,7 +4602,8 @@ impl LlamaLayer {
         let attn = self
             .attn
             .forward(&normed, cos, sin, mask, narrowing, cache, layer_idx, shared)?;
-        self.combine_ffn_inner(x, &attn, capture_gemma4)
+        let by_row = narrowing == MaskNarrowing::CausalByRow;
+        self.combine_ffn_inner(x, &attn, by_row, capture_gemma4)
     }
 
     pub(crate) fn forward_per_seq(
@@ -4559,7 +4618,7 @@ impl LlamaLayer {
         let attn = self
             .attn
             .forward_per_seq(&normed, cos, sin, caches, layer_idx)?;
-        let (out, _) = self.combine_ffn_inner(x, &attn, false)?;
+        let (out, _) = self.combine_ffn_inner(x, &attn, false, false)?;
         Ok(out)
     }
 
@@ -4593,6 +4652,7 @@ impl LlamaLayer {
         &self,
         x: &Array,
         attn: &Array,
+        by_row: bool,
         capture_gemma4: bool,
     ) -> Result<(Array, Option<Gemma4LayerTrace>)> {
         let mut trace: Option<Gemma4LayerTrace> = None;
@@ -4601,7 +4661,7 @@ impl LlamaLayer {
                 let attn = rms_norm(attn, &self.post_ln, self.post_eps)?;
                 let r = add(x, &attn)?;
                 let h1 = rms_norm(
-                    &g4.dense.forward(&rms_norm(&r, pre_ff, self.eps)?)?,
+                    &g4.dense.forward(&rms_norm(&r, pre_ff, self.eps)?, false)?,
                     &g4.post_ff_ln_1,
                     self.eps,
                 )?;
@@ -4636,14 +4696,18 @@ impl LlamaLayer {
                 let h = add(x, &attn)?;
                 #[cfg(all(test, feature = "model-inference-proof"))]
                 glimmer_q8_equations::residual(&h, false)?;
-                let ffn = self.ffn.forward(&self.block_norm(&h, pre_ff, self.eps)?)?;
+                let ffn = self
+                    .ffn
+                    .forward(&self.block_norm(&h, pre_ff, self.eps)?, by_row)?;
                 let ffn = self.block_norm(&ffn, post_ff, self.post_eps)?;
                 add(&h, &ffn)?
             }
             // Llama pre-norm: `post_ln` is the MLP pre-norm.
             _ => {
                 let h = add(x, attn)?;
-                let ffn = self.ffn.forward(&rms_norm(&h, &self.post_ln, self.eps)?)?;
+                let ffn = self
+                    .ffn
+                    .forward(&rms_norm(&h, &self.post_ln, self.eps)?, by_row)?;
                 add(&h, &ffn)?
             }
         };
@@ -4829,7 +4893,18 @@ fn strict_glimmer_q8(mode: Option<glimmer::source::Mode>) -> bool {
 }
 
 impl LlamaAttention {
-    fn attend(&self, q: &Array, k: &Array, v: &Array, mask: AttnMask<'_>) -> Result<Array> {
+    fn attend(
+        &self,
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        mask: AttnMask<'_>,
+        by_row: bool,
+    ) -> Result<Array> {
+        #[cfg(test)]
+        if tests::row_probe::note(by_row) {
+            return Ok(q.clone());
+        }
         if strict_glimmer_q8(self.glimmer_mode) {
             return Ok(mlx_layers::attention::AttentionOp::attend_grouped_fp32(
                 q,
@@ -4837,13 +4912,18 @@ impl LlamaAttention {
                 v,
                 self.scale,
                 mask.to_layers(),
+                by_row,
                 || crate::decode::cancel::check_prefill().map_err(Into::into),
             )?);
         }
         sdpa_capped(q, k, v, self.scale, self.softcap, mask)
     }
 
-    fn proj_forward(&self, p: &Projection, x: &Array) -> Result<Array> {
+    fn proj_forward(&self, p: &Projection, x: &Array, by_row: bool) -> Result<Array> {
+        #[cfg(test)]
+        if tests::row_probe::note(by_row) {
+            return tests::row_probe::zeros(p, x);
+        }
         #[cfg(all(test, feature = "model-inference-proof"))]
         if let Some(y) = geometry::projection(p, x)? {
             return Ok(y);
@@ -4853,7 +4933,7 @@ impl LlamaAttention {
             return Ok(y);
         }
         if strict_glimmer_q8(self.glimmer_mode) {
-            return Ok(mlx_layers::glimmer_q8::decoder_projection(p, x)?);
+            return Ok(mlx_layers::glimmer_q8::decoder_projection(p, x, by_row)?);
         }
         if self.upcast {
             p.forward_upcast(x)
@@ -4862,18 +4942,19 @@ impl LlamaAttention {
         }
     }
 
-    fn kv_forward(&self, kv: &KvProjection, x: &Array) -> Result<(Array, Array)> {
+    fn kv_forward(&self, kv: &KvProjection, x: &Array, by_row: bool) -> Result<(Array, Array)> {
         let separate = strict_glimmer_q8(self.glimmer_mode);
         #[cfg(all(test, feature = "model-inference-proof"))]
         let separate = separate || glimmer_q8_diagnostic::active() || geometry::active();
         if separate {
             return Ok((
-                self.proj_forward(kv.key(), x)?,
+                self.proj_forward(kv.key(), x, by_row)?,
                 self.proj_forward(
                     kv.value().ok_or_else(|| {
                         Error::Config("missing Glimmer Q8 value projection".into())
                     })?,
                     x,
+                    by_row,
                 )?,
             ));
         }
@@ -4968,16 +5049,17 @@ impl LlamaAttention {
         x: &Array,
         cos: &Array,
         sin: &Array,
+        by_row: bool,
     ) -> Result<(Array, Option<(Array, Array)>)> {
         let sh = x.shape();
         let (b, s) = (sh[0], sh[1]);
         match &self.qkv {
             QkvWeights::Separate { q, kv } => {
-                let raw_q = self.proj_forward(q, x)?;
+                let raw_q = self.proj_forward(q, x, by_row)?;
                 let q = self.project_q_raw(raw_q, b, s, cos, sin)?;
                 let kv = match kv {
                     Some(kv) => {
-                        let (raw_k, raw_v) = self.kv_forward(kv, x)?;
+                        let (raw_k, raw_v) = self.kv_forward(kv, x, by_row)?;
                         Some(self.project_kv_raw(raw_k, raw_v, b, s, cos, sin)?)
                     }
                     None => None,
@@ -4987,7 +5069,7 @@ impl LlamaAttention {
             QkvWeights::Fused(qkv) => {
                 let qd = self.num_heads * self.head_dim;
                 let kvd = self.num_kv_heads * self.head_dim;
-                let fused = self.proj_forward(qkv, x)?;
+                let fused = self.proj_forward(qkv, x, by_row)?;
                 let parts = split_sections(&fused, &[qd, qd + kvd], 2)?;
                 let q = self.project_q_raw(parts[0].clone(), b, s, cos, sin)?;
                 let kv = self.project_kv_raw(parts[1].clone(), parts[2].clone(), b, s, cos, sin)?;
@@ -5101,14 +5183,14 @@ impl LlamaAttention {
     }
 
     /// Project the attended output `[b, heads, s, head_dim]` back to `[b, s, hidden]` through `o`.
-    fn output(&self, attn: &Array, x: &Array) -> Result<Array> {
+    fn output(&self, attn: &Array, x: &Array, by_row: bool) -> Result<Array> {
         let sh = attn.shape(); // [b, heads, s, head_dim]
         let (b, s) = (sh[0], sh[2]);
         let merged =
             attn.transpose_axes(&[0, 2, 1, 3])?
                 .reshape(&[b, s, self.num_heads * self.head_dim])?;
         let merged = if let Some(gate) = &self.glimmer_gate {
-            let g = self.proj_forward(gate, x)?;
+            let g = self.proj_forward(gate, x, by_row)?;
             let gate = if self.glimmer_training {
                 mlx_layers::strict_training::sigmoid_bf16(&g)?
             } else {
@@ -5118,7 +5200,7 @@ impl LlamaAttention {
         } else {
             merged
         };
-        self.proj_forward(&self.o, &merged)
+        self.proj_forward(&self.o, &merged, by_row)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5133,7 +5215,8 @@ impl LlamaAttention {
         layer_idx: usize,
         shared: &mut SharedKv,
     ) -> Result<Array> {
-        let (q, kv_opt) = self.project_qkv(x, cos, sin)?;
+        let by_row = narrowing == MaskNarrowing::CausalByRow;
+        let (q, kv_opt) = self.project_qkv(x, cos, sin, by_row)?;
         if self.glimmer_training {
             if cache.is_some() || !matches!(mask, AttnMask::Causal) || self.stores_kv {
                 return Err(Error::Config(
@@ -5143,7 +5226,7 @@ impl LlamaAttention {
             let (k, v) =
                 kv_opt.ok_or_else(|| Error::Config("missing Glimmer training Q/K/V".into()))?;
             let out = glimmer_training_attention::attend(&q, &k, &v, self.sliding_window)?;
-            return self.output(&out, x);
+            return self.output(&out, x, by_row);
         }
         // A KV-sharing tail layer neither projects nor caches K/V — it reads the full-length K/V the
         // last earlier layer of its type stored. Everything else projects and optionally updates
@@ -5178,7 +5261,7 @@ impl LlamaAttention {
                                         self.scale,
                                         self.stores_kv,
                                     )? {
-                                        return self.output(&out, x);
+                                        return self.output(&out, x, by_row);
                                     }
                                 }
                             }
@@ -5191,7 +5274,7 @@ impl LlamaAttention {
                                 self.scale,
                                 self.stores_kv,
                             )? {
-                                return self.output(&out, x);
+                                return self.output(&out, x, by_row);
                             }
                         } else if let Some(softcap) = self.softcap {
                             let reason = format!(
@@ -5230,17 +5313,17 @@ impl LlamaAttention {
         #[cfg(all(test, feature = "model-inference-proof"))]
         if let Some(result) = geometry::attention(&q, &k_all, &v_all, self.scale, mask, layer_idx)?
         {
-            return self.output(&result, x);
+            return self.output(&result, x, by_row);
         }
         #[cfg(all(test, feature = "model-inference-proof"))]
         if let Some(result) = glimmer_q8_equations::attention(&q, &k_all, &v_all, mask, layer_idx)?
         {
-            return self.output(&result, x);
+            return self.output(&result, x, by_row);
         }
-        let out = self.attend(&q, &k_all, &v_all, mask)?;
+        let out = self.attend(&q, &k_all, &v_all, mask, by_row)?;
         #[cfg(all(test, feature = "model-inference-proof"))]
         glimmer_components::attention(&q, &k_all, &v_all, &out);
-        self.output(&out, x)
+        self.output(&out, x, by_row)
     }
 
     pub(crate) fn forward_per_seq(
@@ -5251,7 +5334,7 @@ impl LlamaAttention {
         caches: &mut [&mut dyn KvCache],
         layer_idx: usize,
     ) -> Result<Array> {
-        let (q, kv_opt) = self.project_qkv(x, cos, sin)?;
+        let (q, kv_opt) = self.project_qkv(x, cos, sin, false)?;
         let (k, v) = kv_opt.ok_or_else(|| {
             Error::Msg(
                 "continuous-batching Throughput mode is not supported for Gemma 4's KV-sharing \
@@ -5343,7 +5426,7 @@ impl LlamaAttention {
                 qi.dtype(),
                 &mut buf,
             )?;
-            outs[i] = Some(self.attend(&qi, &k_all, &v_all, mask)?);
+            outs[i] = Some(self.attend(&qi, &k_all, &v_all, mask, false)?);
         }
         let outs = outs
             .into_iter()
@@ -5351,7 +5434,7 @@ impl LlamaAttention {
             .collect::<Result<Vec<_>>>()?;
         let refs: Vec<&Array> = outs.iter().collect();
         let out = concatenate_axis(&refs, 0)?; // [b, heads, s, head_dim]
-        self.output(&out, x)
+        self.output(&out, x, false)
     }
 }
 
@@ -5596,9 +5679,9 @@ enum Ffn {
 }
 
 impl Ffn {
-    fn forward(&self, x: &Array) -> Result<Array> {
+    fn forward(&self, x: &Array, by_row: bool) -> Result<Array> {
         match self {
-            Ffn::Dense(m) => m.forward(x),
+            Ffn::Dense(m) => m.forward(x, by_row),
             Ffn::Moe(m) => m.forward(x),
             Ffn::Gemma4Moe(_) => Err(Error::Config(
                 "Gemma 4 MoE block requires pre-normed residual routing inside `LlamaLayer::combine_ffn_inner`"
@@ -5655,7 +5738,11 @@ impl LlamaMlp {
         self.down.push_arrays(out);
     }
 
-    fn proj_forward(&self, p: &Projection, x: &Array) -> Result<Array> {
+    fn proj_forward(&self, p: &Projection, x: &Array, by_row: bool) -> Result<Array> {
+        #[cfg(test)]
+        if tests::row_probe::note(by_row) {
+            return tests::row_probe::zeros(p, x);
+        }
         #[cfg(all(test, feature = "model-inference-proof"))]
         if let Some(y) = geometry::projection(p, x)? {
             return Ok(y);
@@ -5665,7 +5752,7 @@ impl LlamaMlp {
             return Ok(y);
         }
         if strict_glimmer_q8(self.glimmer_mode) {
-            return Ok(mlx_layers::glimmer_q8::decoder_projection(p, x)?);
+            return Ok(mlx_layers::glimmer_q8::decoder_projection(p, x, by_row)?);
         }
         if self.upcast {
             p.forward_upcast(x)
@@ -5674,13 +5761,14 @@ impl LlamaMlp {
         }
     }
 
-    fn forward(&self, x: &Array) -> Result<Array> {
+    fn forward(&self, x: &Array, by_row: bool) -> Result<Array> {
         let (g, up) = match &self.gate_up {
-            GateUp::Separate { gate, up } => {
-                (self.proj_forward(gate, x)?, self.proj_forward(up, x)?)
-            }
+            GateUp::Separate { gate, up } => (
+                self.proj_forward(gate, x, by_row)?,
+                self.proj_forward(up, x, by_row)?,
+            ),
             GateUp::Fused(gu) => {
-                let fused = self.proj_forward(gu, x)?;
+                let fused = self.proj_forward(gu, x, by_row)?;
                 let half = fused.shape()[2] / 2;
                 let parts = split_sections(&fused, &[half], 2)?;
                 (parts[0].clone(), parts[1].clone())
@@ -5691,7 +5779,7 @@ impl LlamaMlp {
             DenseActivation::Silu => multiply(&silu(&g)?, &up)?,
             DenseActivation::SiluFp32 => silu_times_fp32(&g, &up)?,
         };
-        self.proj_forward(&self.down, &gated)
+        self.proj_forward(&self.down, &gated, by_row)
     }
 }
 
@@ -6316,6 +6404,176 @@ impl LayerPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Replaces each layer product by unevaluated zeros and notes its row choice.
+    pub(super) mod row_probe {
+        use super::{Array, Projection, Result};
+        use std::cell::RefCell;
+        thread_local! {
+            static SEEN: RefCell<Option<Vec<bool>>> = const { RefCell::new(None) };
+        }
+
+        pub fn note(by_row: bool) -> bool {
+            SEEN.with_borrow_mut(|seen| seen.as_mut().map(|s| s.push(by_row)).is_some())
+        }
+
+        pub fn zeros(p: &Projection, x: &Array) -> Result<Array> {
+            let Projection::Dense { weight, .. } = p else {
+                panic!("expected a dense stand-in")
+            };
+            let mut shape = x.shape().to_vec();
+            *shape.last_mut().unwrap() = weight.shape()[0];
+            Ok(Array::zeros::<half::bf16>(&shape)?)
+        }
+
+        pub fn record<T>(f: impl FnOnce() -> T) -> (T, Vec<bool>) {
+            struct Clear;
+            impl Drop for Clear {
+                fn drop(&mut self) {
+                    SEEN.take();
+                }
+            }
+            let _clear = Clear;
+            SEEN.set(Some(Vec::new()));
+            let out = f();
+            (out, SEEN.take().unwrap())
+        }
+    }
+
+    #[test]
+    fn glimmer_verified_blocks_take_their_row_choice_from_the_mode() {
+        use glimmer::{
+            int4::Execution::{W4A16, W4A8},
+            source::{Kv, Mode},
+        };
+        let q8 = Some(Mode::MlxQ8);
+        let choice = |mode, cached, shape: &[i32]| {
+            verify_narrowing(mode, cached, shape) == MaskNarrowing::CausalByRow
+        };
+        for rows in [2, 4] {
+            assert!(choice(q8, 1, &[1, rows, 8]));
+        }
+        // An ordinary step, a cold pass and a batch are not verified drafts.
+        assert!(!choice(q8, 9, &[1, 1, 8]));
+        assert!(!choice(q8, 0, &[1, 2, 8]));
+        assert!(!choice(q8, 9, &[2, 2, 8]));
+        let mut others = vec![None, Some(Mode::Bf16), Some(Mode::CandleQ8W8A16)];
+        for activation in [W4A8, W4A16] {
+            for kv in [Kv::Int4, Kv::Bf16] {
+                others.push(Some(Mode::Int4 { activation, kv }));
+            }
+        }
+        for mode in others {
+            assert!(!choice(mode, 9, &[1, 2, 8]), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn glimmer_verified_head_projects_one_row_at_a_time() -> Result<()> {
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let h = Array::zeros::<half::bf16>(&[1, 3, 8])?;
+            for (narrowing, expected) in [
+                (MaskNarrowing::Causal, vec![3]),
+                (MaskNarrowing::CausalByRow, vec![1; 3]),
+            ] {
+                let seen = std::cell::RefCell::new(Vec::new());
+                let logits = head_logits(&h, narrowing, |x| {
+                    seen.borrow_mut().push(x.shape()[1]);
+                    Ok(Array::zeros::<half::bf16>(&[1, x.shape()[1], 5])?)
+                })?;
+                assert_eq!(logits.shape(), [1, 3, 5]);
+                assert_eq!(seen.into_inner(), expected);
+            }
+            Ok(())
+        })
+    }
+
+    /// Every product is a recorder and nothing is evaluated: this follows the
+    /// row choice from the layer entry to its eight projections and attention.
+    #[test]
+    fn glimmer_verified_layer_passes_its_row_choice_to_every_product() -> Result<()> {
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let (heads, head_dim, hidden, inter) = (2, 4, 8, 16);
+            let mode = Some(glimmer::source::Mode::MlxQ8);
+            let op = |out: i32, input: i32| -> Result<Projection> {
+                Ok(Projection::Dense {
+                    weight: Array::zeros::<half::bf16>(&[out, input])?,
+                    bias: None,
+                })
+            };
+            let unit = Array::ones::<f32>(&[hidden])?;
+            let layer = LlamaLayer {
+                input_ln: unit.clone(),
+                post_ln: unit.clone(),
+                pre_ff_ln: Some(unit.clone()),
+                post_ff_ln: Some(unit.clone()),
+                attn: Attention::Gqa(LlamaAttention {
+                    qkv: QkvWeights::Separate {
+                        q: op(heads * head_dim, hidden)?,
+                        kv: Some(KvProjection::separate(
+                            op(head_dim, hidden)?,
+                            op(head_dim, hidden)?,
+                        )),
+                    },
+                    glimmer_gate: Some(Box::new(op(heads * head_dim, hidden)?)),
+                    glimmer_mode: mode,
+                    glimmer_training: false,
+                    o: op(hidden, heads * head_dim)?,
+                    q_norm: None,
+                    k_norm: None,
+                    v_norm: false,
+                    num_heads: heads,
+                    num_kv_heads: 1,
+                    head_dim,
+                    scale: 1.,
+                    eps: 1e-5,
+                    softcap: None,
+                    rope_interleaved: false,
+                    sliding_window: None,
+                    bidirectional_sliding: false,
+                    kind: LayerAttentionType::Full,
+                    stores_kv: false,
+                    upcast: false,
+                }),
+                ffn: Ffn::Dense(LlamaMlp {
+                    glimmer_mode: mode,
+                    gate_up: GateUp::Separate {
+                        gate: op(inter, hidden)?,
+                        up: op(inter, hidden)?,
+                    },
+                    down: op(hidden, inter)?,
+                    activation: DenseActivation::SiluFp32,
+                    upcast: false,
+                }),
+                eps: 1e-5,
+                post_eps: 1e-5,
+                layer_scalar: None,
+                rope_slot: RopeSlot::Primary,
+            };
+            let x = Array::zeros::<half::bf16>(&[1, 2, hidden])?;
+            // A global layer applies no RoPE, so the tables stay unread.
+            let ropes = RopeTables::uniform(unit.clone(), unit);
+            for (narrowing, by_row) in [
+                (MaskNarrowing::Causal, false),
+                (MaskNarrowing::CausalByRow, true),
+            ] {
+                let (out, seen) = row_probe::record(|| {
+                    layer.forward(
+                        &x,
+                        &ropes,
+                        AttnMask::Causal,
+                        narrowing,
+                        None,
+                        0,
+                        &mut SharedKv::default(),
+                    )
+                });
+                assert_eq!(out?.shape(), x.shape());
+                assert_eq!(seen, [by_row; 9]);
+            }
+            Ok(())
+        })
+    }
 
     #[test]
     fn glimmer_vector_rms_follows_the_packed_source() {

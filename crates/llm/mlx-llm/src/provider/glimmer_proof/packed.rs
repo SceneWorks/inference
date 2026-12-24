@@ -622,13 +622,15 @@ pub(in crate::provider) fn verify_q8_rounding() -> crate::Result<()> {
         ),
         (AttnMask::Additive(&padding), [[0., 0.], [5. / 8., 5. / 8.]]),
     ] {
-        let out = AttentionOp::attend_grouped_fp32(&q, &k, &v, 1., mask, || Ok(()))?;
-        let data = to_f32_host(&out)?;
-        assert_eq!(out.shape(), q.shape());
-        for (index, row) in data.chunks_exact(128).enumerate() {
-            let sign = if index < 64 { 1. } else { -1. };
-            let value = sign * expected[(index / 32) % 2][index % 2];
-            assert!(row.iter().all(|x| *x == value));
+        for by_row in [false, true] {
+            let out = AttentionOp::attend_grouped_fp32(&q, &k, &v, 1., mask, by_row, || Ok(()))?;
+            let data = to_f32_host(&out)?;
+            assert_eq!(out.shape(), q.shape());
+            for (index, row) in data.chunks_exact(128).enumerate() {
+                let sign = if index < 64 { 1. } else { -1. };
+                let value = sign * expected[(index / 32) % 2][index % 2];
+                assert!(row.iter().all(|x| *x == value));
+            }
         }
     }
     println!("Glimmer Q8 packed projection, FP32 grouped attention and mask rounding verified");
