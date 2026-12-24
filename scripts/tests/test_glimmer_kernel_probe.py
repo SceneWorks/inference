@@ -1,4 +1,5 @@
 """Routing, refusal and result reading of the nonqualifying Glimmer kernel probe. No model or GPU."""
+import ast
 import copy
 import hashlib
 import json
@@ -95,16 +96,22 @@ def packed_generation(policy):
         tiled = policy == PACKED[2] and name.startswith('mlp_')
         comparisons = {**{f'{n}_rows': same(inputs*rows) for n, inputs in BLOCKS.items()},
                        **{f'{n}_rows_{kind}_{at}': same(16*rows) for n in BLOCKS for kind in probe.NEIGHBOURS for at in range(n)},
-                       **{f'tile_{kind}_{at}': same(16*rows) for kind in probe.NEIGHBOURS for at in range(16) if tiled}, 'prompt_tile': compared(16*rows)}
+                       **{f'tile_{kind}_{at}': same(16*rows) for kind in probe.NEIGHBOURS for at in range(16) if tiled},
+                       'draft_tile': same(16*rows), 'prompt_piece': compared(16*rows)}
         products.append(dict(product=name, rows=rows, columns=columns, weight_bytes=77, comparisons=comparisons,
-                             timings={**{f'{n}_rows': timed(100+n, 77) for n in BLOCKS}, 'prompt_tile': timed(400, 77)}))
+                             timings={**{f'{n}_rows': timed(100+n, 77) for n in BLOCKS}, 'draft_tile': timed(400, 77),
+                                      'prompt_piece': timed(500, 77), 'prompt_piece_in_blocks': timed(600, 77)}))
     caches = [dict(cache=name, held=held, comparisons={**{f'{n}_rows_{kind}': same(n*4096) for n in BLOCKS for kind in ('other', 'large')},
-                                                       '1_row_against_decoded_rows': same(8*4096), '1_row_against_ordinary': compared(8*4096)},
+                                                       '1_row_against_decoded_rows': same(8*4096), '1_row_against_ordinary': compared(8*4096),
+                                                       'prompt_piece_against_narrow_tiles': compared(256*4096)},
                    timings={**{f'{kind}_{n}_rows': timed(base*n, 0) for kind, base in (('packed', 100), ('decoded', 90)) for n in BLOCKS},
-                            'ordinary_1_row': timed(700, 0)}) for name, held in (('global_short', 600), ('global_long', 17161))]
+                            'ordinary_1_row': timed(700, 0), 'prompt_piece_256_keys': timed(800, 0), 'prompt_piece_2048_keys': timed(200, 0)},
+                   sweeps=[[dict(rows=n, alone=timed(90+n, 0), burst=timed(8*(100+n), 0)) for n in order] for order in probe.SWEEPS])
+              for name, held in (('global_short', 600), ('global_long', 17161))]
+    masks = [dict(mask=name, keys=keys, values=256*keys, differing=0, timing=timed(100, 0)) for name, keys in (('global', 17161), ('local', 2303))]
     value = generation(NVFP4)
     return dict(value, one_matrix=dict(environment=value['one_matrix']['environment']),
-                requests=dict(products=products, attention=caches, cases=value['requests']))
+                requests=dict(products=products, attention=caches, masks=masks, cases=value['requests']))
 
 
 class KernelProbe(unittest.TestCase):
@@ -197,6 +204,7 @@ class KernelProbe(unittest.TestCase):
             products[3]['comparisons']['8_rows_large_7'].update(differing=2)
             caches[1]['comparisons']['4_rows_other'].update(differing=3)
             caches[1]['comparisons']['1_row_against_decoded_rows'].update(differing=4)
+            value['requests']['masks'][0].update(differing=7)
             if policy == PACKED[2]:
                 for kind in probe.NEIGHBOURS:
                     products[4]['comparisons'][f'tile_{kind}_15'].update(differing=5)
@@ -206,7 +214,15 @@ class KernelProbe(unittest.TestCase):
             self.assertEqual([p['tile_positions'] for p in result['products']],
                              [[], [], [], [0]*16, [0]*15+[15], []] if policy == PACKED[2] else [[]]*6)
             self.assertEqual(result['products'][0]['decode']['median_ns'], {n: 100+n for n in BLOCKS})
-            self.assertEqual((result['products'][0]['prompt_tile']['median_ns'], result['products'][0]['prompt_tile']['differing']), (400, 3))
+            first = result['products'][0]
+            self.assertEqual((first['draft_tile']['median_ns'], first['draft_tile']['differing']), (400, 0))
+            self.assertEqual([first['prompt_piece'][key] for key in ('median_ns', 'in_blocks_ns', 'differing')], [500, 600, 3])
+            piece = result['attention'][1]['prompt_piece']
+            self.assertEqual((piece['median_ns'], piece['differing']), ({256: 800, 2048: 200}, 3))
+            # Every row count once in each order, and the time of one call of a burst.
+            self.assertEqual([sorted(s['rows'] for s in sweep) for sweep in result['attention'][0]['sweeps']], [list(range(1, 9))]*3)
+            self.assertEqual(result['attention'][0]['sweeps'][1][0], dict(rows=2, alone_ns=92, burst_ns=102))
+            self.assertEqual(result['masks'], [dict(mask='global', differing=7, median_ns=100), dict(mask='local', differing=0, median_ns=100)])
             self.assertEqual([(a['cache'], a['rows_differing'], a['packed_against_decoded'], a['ordinary_1_row_ns']) for a in result['attention']],
                              [('global_short', 0, 0, 700), ('global_long', 3, 4, 700)])
             self.assertEqual((result['attention'][0]['median_ns'][4], result['attention'][0]['decoded_ns'][4]), (400, 360))
@@ -226,13 +242,17 @@ class KernelProbe(unittest.TestCase):
             position=lambda v: product(v)['comparisons'].pop('8_rows_large_7'),
             place=lambda v: product(v)['comparisons'].pop('tile_zeros_15'),
             values=lambda v: product(v)['comparisons']['3_rows'].update(values=16*19968),
-            prompt=lambda v: product(v)['comparisons'].pop('prompt_tile'),
-            timing=lambda v: product(v)['timings'].pop('prompt_tile'),
+            prompt=lambda v: product(v)['comparisons'].pop('prompt_piece'),
+            timing=lambda v: product(v)['timings'].pop('prompt_piece_in_blocks'),
             cache_order=lambda v: v['requests']['attention'].reverse(),
             cache_absent=lambda v: v['requests']['attention'].pop(),
             cache_values=lambda v: cache(v)['comparisons']['8_rows_large'].update(values=4096),
             cache_decoded=lambda v: cache(v)['comparisons'].pop('1_row_against_decoded_rows'),
             cache_timing=lambda v: cache(v)['timings'].pop('decoded_4_rows'),
+            sweep_order=lambda v: cache(v)['sweeps'].reverse(),
+            sweep_absent=lambda v: cache(v)['sweeps'][2].pop(),
+            mask_values=lambda v: v['requests']['masks'][1].update(values=17161),
+            mask_absent=lambda v: v['requests']['masks'].pop(),
             case_absent=lambda v: v['requests']['cases'].pop(),
         )
         for name, change in changes.items():
@@ -250,14 +270,21 @@ class KernelProbe(unittest.TestCase):
         text = (g.ROOT/'crates/llm/candle-llm/src/provider/glimmer/tests/native/kernel_probe/packed.rs').read_text(encoding='utf-8')
         def listed(source): return [part.strip().strip('"') for part in source.replace('\n', ' ').split(',') if part.strip()]
         self.assertEqual(listed(text.split('const PRODUCTS: [&str; 6] = [', 1)[1].split(']', 1)[0]), list(probe.PACKED_PRODUCTS))
-        self.assertIn(f'const TILE: usize = {probe.TILE};', text)
+        for name in ('TILE', 'PIECE', 'BURST'):
+            self.assertIn(f'const {name}: usize = {getattr(probe, name)};', text)
+        for name in ('KEY_TILES', 'SWEEPS'):
+            source = text.split(f'const {name}: ', 1)[1].split('= ', 1)[1].split(';', 1)[0]
+            self.assertEqual(ast.literal_eval(source), getattr(probe, name))
+        for name, keys in probe.MASKS.items():
+            self.assertIn(f'("{name}", {keys},', text.replace('_', ''))
         for build, names in probe.TILE_PRODUCTS.items():
             self.assertEqual(listed(text.split(f'"{build}" => &[', 1)[1].split(']', 1)[0]), names)
         for name, held in probe.PACKED_CACHES.items():
             self.assertRegex(text.replace('_', ''), rf'\("{name}", {held}\)'.replace('_', ''))
-        for name in ('{count}_rows_{neighbours}_{position}', 'tile_{neighbours}_{position}', 'packed_{count}_rows', 'decoded_{count}_rows', '{count}_rows_{neighbours}'):
+        for name in ('{count}_rows_{neighbours}_{position}', 'tile_{neighbours}_{position}', 'packed_{count}_rows', 'decoded_{count}_rows', '{count}_rows_{neighbours}',
+                     'prompt_piece_{width}_keys'):
             self.assertIn(f'format!("{name}")', text)
-        for name in ('prompt_tile', '1_row_against_decoded_rows', '1_row_against_ordinary', 'ordinary_1_row'):
+        for name in ('draft_tile', 'prompt_piece', 'prompt_piece_in_blocks', 'prompt_piece_against_narrow_tiles', '1_row_against_decoded_rows', '1_row_against_ordinary', 'ordinary_1_row'):
             self.assertIn(f'"{name}"', text)
 
     def test_every_decoder_product_has_a_tested_shape_and_gaps_are_named(self):

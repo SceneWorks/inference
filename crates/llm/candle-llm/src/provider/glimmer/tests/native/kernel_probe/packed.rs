@@ -2,10 +2,28 @@
 //! global cache, on the routes that decode steps and prompts take. It reports counts and
 //! times and never judges them.
 use super::*;
+use candle_layers::attention::{causal_mask_chunk, sliding_causal_mask_chunk};
 use candle_layers::llm_projection::Projection;
 
 /// A tile of every W4A4 product and more rows than a fixed-order launch takes.
 const TILE: usize = 16;
+/// A whole piece of a long prompt, and the keys its attention decodes at once.
+const PIECE: usize = 256;
+const KEY_TILES: [usize; 2] = [256, 2048];
+/// Row counts of the repeated attention timing, in three orders. A time that follows the kernel
+/// belongs to a row count, and one that follows the device's clock belongs to a place in time.
+const SWEEPS: [[usize; 8]; 3] = [
+    [5, 1, 8, 3, 6, 2, 7, 4],
+    [2, 7, 4, 8, 1, 5, 3, 6],
+    [8, 6, 3, 1, 7, 4, 2, 5],
+];
+/// Attention calls between two device waits.
+const BURST: usize = 8;
+/// Name, keys and window of the masks of a prompt's last piece.
+const MASKS: [(&str, usize, Option<usize>); 2] = [
+    ("global", 17_161, None),
+    ("local", 2_303, Some(g::SLIDING_WINDOW)),
+];
 /// Name and positions before the step of the generated packed caches.
 const PACKED_CACHES: [(&str, usize); 2] = [("global_short", 600), ("global_long", 17_161)];
 /// One product per shape and format of a decoder step.
@@ -26,7 +44,8 @@ pub(super) fn validate(proof: &NativeProof, cases: Value) {
         proof.plan["kernel_probe"],
         json!({"products":PRODUCTS,"tile_products":tile_products(build),"cases":cases,
             "samples":SAMPLES,"inputs":INPUTS,"shared_rows":SHARED_ROWS,"tile":TILE,
-            "attention":PACKED_CACHES.map(|(name, _)| name)})
+            "piece":PIECE,"key_tiles":KEY_TILES,"sweeps":SWEEPS,"burst":BURST,
+            "attention":PACKED_CACHES.map(|(name, _)| name),"masks":MASKS.map(|(name, ..)| name)})
     );
 }
 
@@ -39,7 +58,8 @@ fn tile_products(build: &str) -> &'static [&'static str] {
     }
 }
 
-pub(super) fn measure(proof: &NativeProof, model: &CausalLm, device: &Device) -> (Value, Value) {
+/// The packed products, caches and masks.
+pub(super) fn measure(proof: &NativeProof, model: &CausalLm, device: &Device) -> [Value; 3] {
     let tiles = tile_products(proof.request["build"].as_str().unwrap());
     let products: Vec<_> = PRODUCTS
         .into_iter()
@@ -55,11 +75,38 @@ pub(super) fn measure(proof: &NativeProof, model: &CausalLm, device: &Device) ->
         println!("GLIMMER_KERNEL_PROBE {result}");
         result
     });
-    (json!(products), json!(caches))
+    let masks = MASKS.map(|case| {
+        let result = mask(device, case);
+        println!("GLIMMER_KERNEL_PROBE {result}");
+        result
+    });
+    [json!(products), json!(caches), json!(masks)]
 }
 
-/// One product of the loaded model. A decode step takes it through `forward_fixed_order`; a
-/// prompt tile, here of all the inputs, takes it through `forward`.
+/// The mask that the device builds for a prompt's last piece, against the host's.
+fn mask(device: &Device, (name, keys, window): (&str, usize, Option<usize>)) -> Value {
+    let build = |device: &Device| {
+        match window {
+            None => causal_mask_chunk(0, PIECE, PIECE, keys, DType::F32, device, None),
+            Some(w) => {
+                sliding_causal_mask_chunk(0, PIECE, PIECE, keys, w as i32, DType::F32, device)
+            }
+        }
+        .unwrap()
+    };
+    let bits = |t: Tensor| -> Vec<u32> {
+        let values = t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        values.into_iter().map(f32::to_bits).collect()
+    };
+    let (built, expected) = (bits(build(device)), bits(build(&Device::Cpu)));
+    assert_eq!(built.len(), expected.len());
+    let differing = built.iter().zip(&expected).filter(|(a, b)| a != b).count();
+    json!({"mask":name,"keys":keys,"values":built.len(),"differing":differing,
+        "timing":time(device, 0, || vec![build(device)])})
+}
+
+/// One product of the loaded model. A decode step takes it through `forward_fixed_order`. A
+/// drafter's block, here of all the inputs, and a piece of a prompt take it through `forward`.
 fn product(device: &Device, name: &str, projection: &Projection, tiles: bool) -> Value {
     let (n, k) = projection.dims();
     let bytes = projection.resident_bytes().unwrap() as usize;
@@ -96,14 +143,26 @@ fn product(device: &Device, name: &str, projection: &Projection, tiles: bool) ->
             }
         }
     }
+    let piece = Tensor::cat(&[&x; PIECE / INPUTS], 0).unwrap();
     compared.insert(
-        "prompt_tile".into(),
+        "draft_tile".into(),
         compare(&one, |first| prompt(&rows(&x, first, TILE)), TILE),
     );
-    timed.insert(
-        "prompt_tile".into(),
-        time(device, bytes, || vec![prompt(&x)]),
+    compared.insert(
+        "prompt_piece".into(),
+        compare(&one, |_| rows(&prompt(&piece), 0, INPUTS), INPUTS),
     );
+    // The piece also takes the route of a decode step, eight rows at a time, to compare times.
+    for (name, seconds) in [
+        ("draft_tile", time(device, bytes, || vec![prompt(&x)])),
+        ("prompt_piece", time(device, bytes, || vec![prompt(&piece)])),
+        (
+            "prompt_piece_in_blocks",
+            time(device, bytes, || vec![run(&piece)]),
+        ),
+    ] {
+        timed.insert(name.into(), seconds);
+    }
     if tiles {
         for neighbours in NEIGHBOURS {
             for position in 0..TILE {
@@ -213,5 +272,40 @@ fn attention(device: &Device, model: &CausalLm, (name, base): (&str, usize)) -> 
         }
     }
     timed.insert("ordinary_1_row".into(), time(device, 0, || vec![tiled(0)]));
-    json!({"cache":name,"held":base,"comparisons":compared,"timings":timed})
+    let sweeps = SWEEPS.map(|order| {
+        order.map(|count| {
+            let block = part(&q, 0, count);
+            let step = || attend(&block, base, base + count);
+            json!({"rows":count,"alone":time(device, 0, || vec![step()]),
+                "burst":time(device, 0, || (0..BURST).map(|_| step()).collect())})
+        })
+    });
+    // A prompt's last piece over the whole cache.
+    let queries = generated(g::NUM_HEADS, PIECE);
+    let read = |width: usize| {
+        AttentionOp::attend_llm_gqa_tiled(
+            &queries,
+            g::KV_HEADS,
+            all,
+            spec.scale,
+            AttnMask::Causal,
+            (PIECE, width),
+            |range| Ok(kv.decode_tile(range)?),
+        )
+        .unwrap()
+    };
+    let [narrow, wide] = KEY_TILES;
+    let mut difference = Difference::default();
+    difference.add(&host(&read(wide)), &host(&read(narrow)));
+    compared.insert(
+        "prompt_piece_against_narrow_tiles".into(),
+        difference.json(),
+    );
+    for width in KEY_TILES {
+        timed.insert(
+            format!("prompt_piece_{width}_keys"),
+            time(device, 0, || vec![read(width)]),
+        );
+    }
+    json!({"cache":name,"held":base,"comparisons":compared,"timings":timed,"sweeps":sweeps})
 }

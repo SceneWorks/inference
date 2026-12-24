@@ -14,7 +14,7 @@ from scripts.ci import model_inference_proofs as native
 from scripts.ci.sensenova_loop_assets import digest, write
 from scripts.media_campaign_supervisor import canonical
 
-SCHEMA = 'glimmer-kernel-probe-diagnostic-v4'
+SCHEMA = 'glimmer-kernel-probe-diagnostic-v5'
 FIELD = 'kernel_probe'
 SAMPLES = 41
 INPUTS = 16
@@ -73,10 +73,21 @@ PACKED_PRODUCTS = {'q_proj': (4096, 6656), 'k_proj': (256, 6656), 'o_proj': (665
 # The W4A4 products, whose launches always have whole tiles of rows.
 TILE_PRODUCTS = dict(int4=[], nvfp4=['mlp_gate', 'mlp_down'])
 TILE = 16
+# A whole piece of a long prompt, and the keys its attention decodes at once.
+PIECE = 256
+KEY_TILES = [256, 2048]
+# Row counts of the repeated attention timing, in three orders, and the calls between two device waits of its bursts.
+SWEEPS = [[5, 1, 8, 3, 6, 2, 7, 4], [2, 7, 4, 8, 1, 5, 3, 6], [8, 6, 3, 1, 7, 4, 2, 5]]
+BURST = 8
 PACKED_CACHES = dict(global_short=600, global_long=17161)
+MASKS = {'global': 17161, 'local': 2303}
 PACKED_NOTES = ('Products are those of the loaded model in layer 0, on the route of a decode step. rows_differing adds every row count, '
                 'position and set of neighbours against its own one-row result.',
-                'prompt_tile holds the product of a prompt tile, here of 16 rows. It may round differently from a decode step.',
+                'draft_tile holds the product of a drafter block of 16 rows, and prompt_piece that of 256 prompt rows. A prompt may round '
+                'differently from a decode step. in_blocks_ns is the time of the same 256 rows on the route of a decode step.',
+                'attention sweeps time each row count three times, in three orders. A slow level that moves with the order comes from the '
+                'device, not from the kernel. burst_ns is the time of one call when eight run between two device waits.',
+                'masks compares the causal masks that the GPU builds with those of the host.',
                 'tile_positions counts the values of a row that change with its place among 16 rows, for each place. All zero means '
                 'that a W4A4 row does not depend on its place or its neighbours.',
                 'packed_against_decoded compares the attention over the packed cache with the BF16 attention over its decoded rows.',
@@ -102,6 +113,7 @@ SOURCES = ('scripts/ci/glimmer_kernel_probe.py', 'scripts/ci/glimmer_nvfp4_draft
            'crates/llm/candle-llm/src/provider/glimmer/tests/native/kernel_probe.rs',
            'crates/llm/candle-llm/src/provider/glimmer/tests/native/kernel_probe/packed.rs',
            'crates/llm/candle-llm/src/modelopt/glimmer.rs', 'crates/layers/candle-layers/src/glimmer_int4.rs',
+           'crates/layers/candle-layers/src/attention.rs',
            'crates/kernels/candle-quant-kernels/src/nvfp4_gemv.cu', 'crates/kernels/candle-quant-kernels/src/nvfp4_weight.rs',
            *(f'crates/kernels/candle-quant-kernels/src/{name}.{kind}' for name in ('moe_gemv', 'block_gemv', 'decode_attention')
              for kind in ('cu', 'rs')))
@@ -124,7 +136,8 @@ def route(kind, request):
         raise ValueError('the Glimmer kernel probe requires its exact resident draft build without an adapter')
     if request['policy'] in PACKED_POLICIES:
         return dict(products=list(PACKED_PRODUCTS), tile_products=TILE_PRODUCTS[build], cases=CASES, samples=SAMPLES, inputs=INPUTS,
-                    shared_rows=SHARED_ROWS, tile=TILE, attention=list(PACKED_CACHES))
+                    shared_rows=SHARED_ROWS, tile=TILE, piece=PIECE, key_tiles=KEY_TILES, sweeps=SWEEPS, burst=BURST,
+                    attention=list(PACKED_CACHES), masks=list(MASKS))
     return dict(matrices=POLICIES[request['policy']][4], cases=CASES, samples=SAMPLES, inputs=INPUTS, shared_rows=SHARED_ROWS,
                 adapter_rank=ADAPTER_RANK, attention=caches(build))
 
@@ -317,7 +330,7 @@ def read_case(result, case):
 
 
 def read_product(result, name, build):
-    """One product of the loaded model: decode launches, a prompt tile and the places in a W4A4 tile."""
+    """One product of the loaded model: decode launches, a drafter block, a prompt piece and the places in a W4A4 tile."""
     exact(result, ('product', 'rows', 'columns', 'weight_bytes', 'comparisons', 'timings'), 'product')
     if (result['product'], result['rows'], result['columns']) != (name, *PACKED_PRODUCTS[name]):
         raise ValueError('wrong kernel probe product')
@@ -327,30 +340,57 @@ def read_product(result, name, build):
                        for n in SHARED_ROWS for neighbours in NEIGHBOURS for position in range(n)}
     places = range(TILE) if name in TILE_PRODUCTS[build] else ()
     tiles = {f'tile_{neighbours}_{position}' for neighbours in NEIGHBOURS for position in places}
-    exact(result['comparisons'], {*decode, *tiles, 'prompt_tile'}, 'product comparisons')
-    exact(result['timings'], {*blocks, 'prompt_tile'}, 'product timings')
+    exact(result['comparisons'], {*decode, *tiles, 'draft_tile', 'prompt_piece'}, 'product comparisons')
+    exact(result['timings'], {*blocks, 'draft_tile', 'prompt_piece', 'prompt_piece_in_blocks'}, 'product timings')
     differing = {key: read_comparison(value, decode.get(key, INPUTS)*result['rows']) for key, value in result['comparisons'].items()}
     medians = {key: read_timing(value, size)['median_ns'] for key, value in result['timings'].items()}
     return dict(product=name, shape=[result['rows'], result['columns']], weight_bytes=size,
                 decode=block_kernel([differing[key] for key in decode], {n: medians[f'{n}_rows'] for n in SHARED_ROWS}),
-                prompt_tile=dict(result['comparisons']['prompt_tile'], median_ns=medians['prompt_tile']),
+                draft_tile=dict(result['comparisons']['draft_tile'], median_ns=medians['draft_tile']),
+                prompt_piece=dict(result['comparisons']['prompt_piece'], median_ns=medians['prompt_piece'],
+                                  in_blocks_ns=medians['prompt_piece_in_blocks']),
                 tile_positions=[sum(differing[f'tile_{neighbours}_{position}'] for neighbours in NEIGHBOURS) for position in places])
 
 
+def read_sweeps(result):
+    """The time of one call of every row count, in the order of the measurements."""
+    summary = []
+    for order, sweep in zip(SWEEPS, result, strict=True):
+        for rows, value in zip(order, sweep, strict=True):
+            exact(value, ('rows', 'alone', 'burst'), 'sweep')
+            if value['rows'] != rows:
+                raise ValueError('wrong kernel probe sweep order')
+        summary.append([dict(rows=value['rows'], alone_ns=read_timing(value['alone'], 0)['median_ns'],
+                             burst_ns=read_timing(value['burst'], 0)['median_ns']/BURST) for value in sweep])
+    return summary
+
+
+def read_mask(result, name):
+    exact(result, ('mask', 'keys', 'values', 'differing', 'timing'), 'mask')
+    if [result['mask'], result['keys'], result['values']] != [name, MASKS[name], PIECE*MASKS[name]]:
+        raise ValueError('wrong kernel probe mask')
+    return dict(mask=name, differing=count(result['differing'], 0, result['values']),
+                median_ns=read_timing(result['timing'], 0)['median_ns'])
+
+
 def read_packed_attention(result, name):
-    exact(result, ('cache', 'held', 'comparisons', 'timings'), 'attention')
+    exact(result, ('cache', 'held', 'comparisons', 'timings', 'sweeps'), 'attention')
     if [result['cache'], result['held']] != [name, PACKED_CACHES[name]]:
         raise ValueError('wrong kernel probe cache')
     blocks = {f'{n}_rows_{neighbours}': n for n in SHARED_ROWS for neighbours in NEIGHBOURS[1:]}
-    rows = blocks | dict.fromkeys(('1_row_against_decoded_rows', '1_row_against_ordinary'), max(SHARED_ROWS))
+    rows = blocks | dict.fromkeys(('1_row_against_decoded_rows', '1_row_against_ordinary'), max(SHARED_ROWS)) | {
+        'prompt_piece_against_narrow_tiles': PIECE}
     exact(result['comparisons'], rows, 'attention comparisons')
-    exact(result['timings'], {'ordinary_1_row', *(f'{kind}_{n}_rows' for kind in ('packed', 'decoded') for n in SHARED_ROWS)},
+    exact(result['timings'], {'ordinary_1_row', *(f'prompt_piece_{keys}_keys' for keys in KEY_TILES), *(f'{kind}_{n}_rows' for kind in ('packed', 'decoded') for n in SHARED_ROWS)},
           'attention timings')
     differing = {key: read_comparison(value, rows[key]*HEADS*HEAD_DIM) for key, value in result['comparisons'].items()}
     medians = {key: read_timing(value, 0)['median_ns'] for key, value in result['timings'].items()}
     return dict(cache=name, held=result['held'], packed_against_decoded=differing['1_row_against_decoded_rows'],
                 decoded_ns={n: medians[f'decoded_{n}_rows'] for n in SHARED_ROWS}, ordinary_1_row_ns=medians['ordinary_1_row'],
                 against_ordinary=dict(result['comparisons']['1_row_against_ordinary'], note=ORDINARY_NOTE),
+                prompt_piece=dict(result['comparisons']['prompt_piece_against_narrow_tiles'],
+                                  median_ns={keys: medians[f'prompt_piece_{keys}_keys'] for keys in KEY_TILES}),
+                sweeps=read_sweeps(result['sweeps']),
                 **block_kernel([differing[key] for key in blocks], {n: medians[f'packed_{n}_rows'] for n in SHARED_ROWS}))
 
 
@@ -371,11 +411,12 @@ def summarize(request, generation):
         count(part)
     if packed_probe:
         loaded = generation['requests']
-        exact(loaded, ('products', 'attention', 'cases'), 'packed probe')
+        exact(loaded, ('products', 'attention', 'masks', 'cases'), 'packed probe')
         return dict(accepted=False, environment=environment, notes=PACKED_NOTES, phase_notes=PHASE_NOTES,
                     products=[read_product(result, name, request['build'])
                               for name, result in zip(PACKED_PRODUCTS, loaded['products'], strict=True)],
                     attention=[read_packed_attention(result, name) for name, result in zip(PACKED_CACHES, loaded['attention'], strict=True)],
+                    masks=[read_mask(result, name) for name, result in zip(MASKS, loaded['masks'], strict=True)],
                     requests=[read_case(result, case) for case, result in zip(CASES, loaded['cases'], strict=True)])
     matrices = [read_matrix(result, key, request['build']) for key, result in zip(plan['matrices'], one['matrices'], strict=True)]
     attention = [read_attention(result, name) for name, result in zip(plan['attention'], one['attention'], strict=True)]

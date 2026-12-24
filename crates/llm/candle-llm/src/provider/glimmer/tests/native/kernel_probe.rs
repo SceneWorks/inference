@@ -741,9 +741,9 @@ pub(super) fn requests(proof: &NativeProof, provider: &LlamaProvider, device: &D
     let Decoder::Causal(model) = &provider.model else {
         panic!("expected causal decoder")
     };
-    let (products, attention) = packed::measure(proof, model, device);
+    let [products, attention, masks] = packed::measure(proof, model, device);
     let cases = cold_requests(proof, provider, device);
-    json!({"products":products,"attention":attention,"cases":cases})
+    json!({"products":products,"attention":attention,"masks":masks,"cases":cases})
 }
 
 /// The same cold greedy requests with and without the draft, each once with a
