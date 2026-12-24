@@ -2695,8 +2695,8 @@ impl LlamaProvider {
         self.load_report.draft = Some(report);
     }
 
-    /// The backend's depths, with a draft model at one draft where a block is verified row by row:
-    /// that was the most such a target ran, and a deeper block costs it a step per row.
+    /// The backend's depths, with a draft model at one draft where each row of a block has the bits
+    /// of a step: that was the most such a target ran, and no deeper block of it has been timed.
     fn draft_model_depths(&self) -> core_llm::RecommendedDepths {
         let by_row = matches!(&self.model, Decoder::Causal(m) if m.decodes_by_row());
         let depths = *recommended_depths();
@@ -6306,6 +6306,23 @@ impl LlamaProvider {
                 Option<core_llm::KvCacheReport>,
             )>,
         >;
+        let step_memory = self.step_memory(
+            admitted
+                .iter()
+                .map(|s| (s.admitted_prompt, reqs[s.orig_index].max_new_tokens)),
+            SpeculativeRoute::Plain,
+        );
+        let _step_memory = match step_memory {
+            Ok(held) => held,
+            Err(error) => {
+                let message = error.to_string();
+                results.extend(admitted.into_iter().map(|s| {
+                    let error = CoreError::InvalidRequest(message.clone());
+                    (s.orig_index, Err(error))
+                }));
+                return results;
+            }
+        };
         let outcomes: CoreResult<BatchSlotOutcomes> = if any_multimodal {
             let slots = admitted
                 .iter()
@@ -9277,6 +9294,8 @@ impl LlamaProvider {
         } else {
             crate::decode::Pipelining::Auto
         };
+        let _step_memory =
+            self.step_memory([(admitted_prompt, req.max_new_tokens)], admission_route)?;
         let mut run = {
             let mut sink = |ev: StreamEvent| {
                 if let StreamEvent::Token { id, .. } = ev {
@@ -10898,6 +10917,45 @@ impl LlamaProvider {
             (Decoder::Qwen35(m), Some(b)) => m.config().prefix_snapshot_bytes(b, mtp),
             _ => Some(0),
         }
+    }
+
+    /// Hold the decode steps of the admitted `(prompt, new)` requests, which run on this thread,
+    /// inside their price. `None` unless their build submits steps without waiting (MLX Q8 Glimmer).
+    fn step_memory(
+        &self,
+        requests: impl IntoIterator<Item = (usize, u32)>,
+        route: SpeculativeRoute,
+    ) -> CoreResult<Option<crate::decode::step_memory::StepMemory>> {
+        let (Some(runtime), Decoder::Causal(model)) = (self.glimmer.as_deref(), &self.model) else {
+            return Ok(None);
+        };
+        if runtime.mode() != core_llm::glimmer::source::Mode::MlxQ8 {
+            return Ok(None);
+        }
+        let overflow = || CoreError::InvalidRequest("Glimmer step memory overflow".into());
+        let width = u32::try_from(route.width()).map_err(|_| overflow())?;
+        let draft = runtime
+            .draft
+            .as_ref()
+            .filter(|_| matches!(route, SpeculativeRoute::BlockDraft { .. }))
+            .map(|d| d.plan());
+        let mut smallest: Option<crate::decode::step_memory::Prices> = None;
+        for (prompt, new) in requests {
+            let prices = glimmer::step_prices(
+                model.config(),
+                prompt,
+                new,
+                self.model.memory_geometry(),
+                width,
+                Some(runtime),
+                draft,
+            )
+            .ok_or_else(overflow)?;
+            if smallest.is_none_or(|s| prices.limit < s.limit) {
+                smallest = Some(prices);
+            }
+        }
+        Ok(smallest.map(crate::decode::step_memory::StepMemory::begin))
     }
 
     /// The request's admission price under its speculative route. Prompt lookup and a draft

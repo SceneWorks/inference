@@ -292,7 +292,14 @@ impl Prefill<'_> {
                 Ok(())
             },
         )?;
-        last.ok_or_else(|| crate::Error::Msg("empty Glimmer draft segment".into()))
+        let last = last.ok_or_else(|| crate::Error::Msg("empty Glimmer draft segment".into()))?;
+        // The engine still appends the final tile's rows to the draft's context. The draft's own
+        // price covers that and stays in both phases.
+        if model.decodes_by_row() {
+            let kept: Vec<&Array> = std::iter::once(&last.logits).chain(&last.hidden).collect();
+            super::end_prefill(&kept)?;
+        }
+        Ok(last)
     }
 }
 #[cfg(test)]

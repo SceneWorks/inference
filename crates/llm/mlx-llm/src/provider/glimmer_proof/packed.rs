@@ -585,7 +585,6 @@ fn q8_words(n: i32, k: i32) -> Array {
 /// `down` shapes; every operand is seeded noise. The printed count shows how
 /// far the batched products are from those steps.
 fn verify_q8_rows() -> crate::Result<()> {
-    use crate::models::llama::{head_logits, MaskNarrowing};
     use mlx_layers::{
         attention::{AttentionOp, AttnMask},
         glimmer_q8::{decoder_projection, one_row, prefill_projection},
@@ -670,25 +669,24 @@ fn verify_q8_rows() -> crate::Result<()> {
         ),
     ] {
         let x = noise(&[1, 2, k], BF16)?;
-        let step = |row| -> crate::Result<Array> {
-            Ok(decoder_projection(&p, &one_row(&x, row)?, false)?)
-        };
+        let step =
+            |row| -> crate::Result<Array> { Ok(decoder_projection(&p, &one_row(&x, row)?)?) };
         check(
             name,
-            &decoder_projection(&p, &x, true)?,
+            &decoder_projection(&p, &x)?,
             &[step(0)?, step(1)?],
             &prefill_projection(&p, &x)?,
             1,
         )?;
         let x = noise(&[4, 1, k], BF16)?;
         let steps = (0..4)
-            .map(|i| Ok(decoder_projection(&p, &sequences(&x, i..i + 1)?, false)?))
+            .map(|i| Ok(decoder_projection(&p, &sequences(&x, i..i + 1)?)?))
             .collect::<crate::Result<Vec<_>>>()?;
         for group in 2..=4 {
             let x = sequences(&x, 0..group)?;
             check(
                 &format!("{name}, group of {group}"),
-                &decoder_projection(&p, &x, true)?,
+                &decoder_projection(&p, &x)?,
                 &steps[..group as usize],
                 &prefill_projection(&p, &x)?,
                 0,
@@ -699,32 +697,6 @@ fn verify_q8_rows() -> crate::Result<()> {
     let head = Projection::Quantized(QuantizedLinear::from_stored(
         words, scales, biases, 32, 8, None, BF16,
     )?);
-    // The one-row kernel keeps FP32 sums for BF16 operands: widened operands,
-    // rounded afterwards, give the same bits at every packed shape of a layer.
-    for n in [(g::KV_HEADS * g::HEAD_DIM) as i32, heads, inter] {
-        let stored = affine(n)?;
-        let x = noise(&[2, 1, hidden], BF16)?;
-        let wide = |a: &Array| a.as_dtype(Dtype::Float32);
-        let widened = mlx_rs::ops::quantized_matmul(
-            wide(&x)?,
-            stored[0].expand_dims(0)?,
-            wide(&stored[1])?.expand_dims(0)?,
-            Some(&wide(&stored[2])?.expand_dims(0)?),
-            true,
-            32,
-            8,
-        )?
-        .as_dtype(BF16)?;
-        let [w, s, b] = stored;
-        let p = Projection::Quantized(QuantizedLinear::from_stored(w, s, b, 32, 8, None, BF16)?);
-        check(
-            &format!("packed {n}, stored against widened"),
-            &decoder_projection(&p, &x, false)?,
-            &[widened],
-            &prefill_projection(&p, &x)?,
-            0,
-        )?;
-    }
     // The first piece of a prompt, and short last ones. A piece repeats its bits
     // wherever its rows lie in a buffer.
     for rows in [1, 57, 128] {
@@ -735,34 +707,29 @@ fn verify_q8_rows() -> crate::Result<()> {
             &format!("packed prefill piece of {rows}"),
             &prefill_projection(&head, &inside)?,
             &[prefill_projection(&head, &alone)?],
-            &decoder_projection(&head, &alone, false)?,
+            &decoder_projection(&head, &alone)?,
             1,
         )?;
     }
-    let x = noise(&[1, 2, hidden], BF16)?;
-    check(
-        "head",
-        &head_logits(&x, MaskNarrowing::CausalByRow, |x| head.forward(x))?,
-        &[
-            head.forward(&one_row(&x, 0)?)?,
-            head.forward(&one_row(&x, 1)?)?,
-        ],
-        &head.forward(&x)?,
-        1,
-    )?;
+    // The head takes the same route.
     let x = noise(&[4, 1, hidden], BF16)?;
     let steps = (0..4)
-        .map(|i| head.forward(&sequences(&x, i..i + 1)?))
+        .map(|i| Ok(decoder_projection(&head, &sequences(&x, i..i + 1)?)?))
         .collect::<crate::Result<Vec<_>>>()?;
-    for group in 2..=4 {
-        let x = sequences(&x, 0..group)?;
-        check(
-            &format!("head, group of {group}"),
-            &head_logits(&x, MaskNarrowing::CausalByRow, |x| head.forward(x))?,
-            &steps[..group as usize],
-            &head.forward(&x)?,
-            0,
-        )?;
+    for rows in 2..=4 {
+        let group = sequences(&x, 0..rows)?;
+        for (name, x) in [
+            ("block", group.transpose_axes(&[1, 0, 2])?),
+            ("group", group.clone()),
+        ] {
+            check(
+                &format!("head, {name} of {rows}"),
+                &decoder_projection(&head, &x)?.reshape(&[rows, 1, heads])?,
+                &steps[..rows as usize],
+                &prefill_projection(&head, &x)?,
+                0,
+            )?;
+        }
     }
 
     // A full local window, whose later row drops one key, and a global prefix
@@ -928,7 +895,7 @@ pub(in crate::provider) fn verify_q8_rounding() -> crate::Result<()> {
     use mlx_layers::attention::{AttentionOp, AttnMask};
     let bf = |v: &[f32], shape: &[i32]| Array::from_slice(v, shape).as_dtype(Dtype::Bfloat16);
     // Codes 0,1 give 1 and 1 + 2^-12, identical after BF16 or TF32 rounding.
-    let matrix = mlx_layers::QuantizedLinear::from_stored(
+    let matrix = mlx_layers::Projection::Quantized(mlx_layers::QuantizedLinear::from_stored(
         Array::from_slice(&vec![0x100u32; 256 * 128], &[256, 128]),
         bf(&vec![1. / 4096.; 256 * 16], &[256, 16])?,
         bf(&vec![1.; 256 * 16], &[256, 16])?,
@@ -936,12 +903,12 @@ pub(in crate::provider) fn verify_q8_rounding() -> crate::Result<()> {
         8,
         None,
         Dtype::Bfloat16,
-    )?;
+    )?);
     let mut x = [0.; 512];
     x[..2].copy_from_slice(&[1., -1.]);
     for rows in [1, 2, 128, 2049] {
         let input = bf(&x.repeat(rows), &[1, rows as i32, 512])?;
-        let y = mlx_layers::glimmer_q8::decoder_affine(&matrix, &input)?;
+        let y = mlx_layers::glimmer_q8::decoder_projection(&matrix, &input)?;
         assert_eq!(to_f32_host(&y)?, vec![-1. / 4096.; rows * 256]);
     }
 
@@ -984,9 +951,34 @@ pub(in crate::provider) fn verify_q8_rounding() -> crate::Result<()> {
             }
         }
     }
+    verify_widened_blocks()?;
     crate::models::llama::glimmer_row_choice::verify()?;
     verify_q8_rows()?;
     println!("Glimmer Q8 packed projection, FP32 grouped attention and mask rounding verified");
+    Ok(())
+}
+
+/// A step reads its keys from a block of 256. It must repeat the products over K/V of exactly its
+/// width, on both sides of the block and of the 4,096 key kernels.
+fn verify_widened_blocks() -> crate::Result<()> {
+    use mlx_layers::attention::{AttentionOp, AttnMask};
+    let [heads, kv, dim] = [32, 2, 128];
+    let normal = |shape: &[i32]| -> crate::Result<Array> {
+        Ok(mlx_rs::random::normal::<f32>(shape, None, None, None)?.as_dtype(Dtype::Bfloat16)?)
+    };
+    for width in [1, 255, 256, 257, 2047, 2049, 4095, 4097, 19_211] {
+        let q = normal(&[1, heads, 1, dim])?;
+        let [k, v] = [normal(&[1, kv, width, dim])?, normal(&[1, kv, width, dim])?];
+        let mask = AttnMask::Causal;
+        let step = AttentionOp::attend_grouped_fp32(&q, &k, &v, 0.0884, mask, true, || Ok(()))?;
+        let exact = AttentionOp::attend_gemv_fp32_post_scale_bhsd(
+            &q.reshape(&[1, kv, heads / kv, dim])?,
+            &k.as_dtype(Dtype::Float32)?,
+            &v.as_dtype(Dtype::Float32)?,
+            0.0884,
+        )?;
+        assert_eq!(to_f32_host(&step)?, to_f32_host(&exact)?, "{width} keys");
+    }
     Ok(())
 }
 

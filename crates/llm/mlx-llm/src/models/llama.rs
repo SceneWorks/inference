@@ -2919,7 +2919,21 @@ impl CausalLm {
         row_narrowing(self.glimmer_kernels(), cache.offset(), embeds.shape())
     }
 
+    /// Keep the buffers that decode steps leave behind inside the request's price. A prefill piece
+    /// has its own price and release.
+    fn before_step(&self, rows: i32, cached: impl IntoIterator<Item = i32>) -> Result<()> {
+        if PrefillPiece::active() || !self.decodes_by_row() {
+            return Ok(());
+        }
+        let keys: Vec<_> = cached.into_iter().map(|n| (n + rows) as u64).collect();
+        crate::decode::step_memory::before_step(rows as u64, &keys)
+    }
+
     fn glimmer_kernels(&self) -> Option<glimmer::source::Mode> {
+        #[cfg(test)]
+        if glimmer_row_choice::is_lazy_model(self) {
+            return Some(glimmer::source::Mode::MlxQ8);
+        }
         self.glimmer_plan.as_deref().map(|plan| plan.mode())
     }
 
@@ -3074,6 +3088,7 @@ impl CausalLm {
                 positions.len()
             )));
         }
+        self.before_step(s, caches.iter().map(|c| c.offset()))?;
         let ropes = self.stack_rope_at(positions, b, s)?;
         let mut h = self.embed(input_ids)?;
         match &self.stack {
@@ -3699,6 +3714,7 @@ impl CausalLm {
         taps: Option<(&[usize], Option<usize>)>,
     ) -> Result<(Array, Option<Array>)> {
         self.check_glimmer_cache(cache)?;
+        self.before_step(input_embeds.shape()[1], [cache.offset()])?;
         let mut h = input_embeds.clone();
         if let Some(sink) = collect.as_deref_mut() {
             sink.push(h.clone());
@@ -3962,7 +3978,7 @@ impl CausalLm {
     /// [`Self::project_hidden_and_logits`] with one head product per row of a
     /// [`MaskNarrowing::CausalByRow`] block.
     fn project_rows(&self, h: &Array, narrowing: MaskNarrowing) -> Result<(Array, Array)> {
-        let block = fixed_order(self.glimmer_kernels()) && !self.upcast_projections;
+        let block = glimmer_decodes_by_row(self.glimmer_kernels()) && !self.upcast_projections;
         self.project_rows_by(h, narrowing, block)
     }
 
@@ -4973,7 +4989,8 @@ fn strict_glimmer_q8(mode: Option<glimmer::source::Mode>) -> bool {
     strict
 }
 
-/// Whether decode steps run the fixed-order products of [`mlx_layers::block_gemv`].
+/// Whether the build's one-row passes take the fixed-order products of [`mlx_layers::block_gemv`]
+/// by their shape alone. MLX Q8 takes them for every pass that is not a [`PrefillPiece`].
 fn fixed_order(mode: Option<glimmer::source::Mode>) -> bool {
     use glimmer::source::Mode;
     matches!(mode, Some(Mode::Bf16 | Mode::Int4 { .. }))
@@ -4989,8 +5006,8 @@ fn glimmer_decodes_by_row(mode: Option<glimmer::source::Mode>) -> bool {
     strict_glimmer_q8(mode) || fixed_order(mode)
 }
 
-/// One attention or MLP product. A group's step takes one row at a time here, whatever `by_row`
-/// says, so no caller in between can drop that choice.
+/// One attention or MLP product. Every row of a group's step gets the bits it has alone, whatever
+/// `by_row` says, so no caller in between can drop that choice.
 fn project(
     mode: Option<glimmer::source::Mode>,
     upcast: bool,
@@ -5020,7 +5037,7 @@ fn project(
                 ))
             }
             (true, false) => mlx_layers::glimmer_q8::prefill_projection(p, x)?,
-            (false, by_row) => mlx_layers::glimmer_q8::decoder_projection(p, x, by_row)?,
+            (false, _) => mlx_layers::glimmer_q8::decoder_projection(p, x)?,
         });
     }
     if upcast {
@@ -6655,7 +6672,7 @@ mod tests {
     /// The fixed-order product has no gradient, so a training layer must never take it, not even
     /// for a sequence of one token.
     #[test]
-    fn only_bf16_and_int4_glimmer_serving_steps_take_the_fixed_order_product() -> Result<()> {
+    fn only_bf16_and_int4_glimmer_builds_take_the_fixed_order_product_by_row_count() -> Result<()> {
         use glimmer::{
             int4::Execution::{W4A16, W4A8},
             source::{Kv, Mode},
@@ -6709,6 +6726,28 @@ mod tests {
                     assert_eq!(logits.shape(), [b, s, 5]);
                     assert_eq!(seen.into_inner(), expected);
                 }
+            }
+            Ok(())
+        })
+    }
+
+    /// Nothing is computed. Only the fixed-order kernel refuses rows of another type than BF16, so a
+    /// refusal shows that it got the head's rows.
+    #[test]
+    fn glimmer_q8_head_takes_the_fixed_order_product_for_every_row_count() -> Result<()> {
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let model = crate::provider::tests::synthetic_causal_model(8, 1, 2, 1, 4);
+            let mut model = glimmer_row_choice::lazy_model(model)?;
+            model.lm_head = Some(Projection::Dense {
+                weight: Array::zeros::<half::bf16>(&[32, 8])?,
+                bias: None,
+            });
+            for [b, s] in [[1, 1], [1, 2], [1, 13], [3, 1]] {
+                let rows = Array::zeros::<half::bf16>(&[b, s, 8])?;
+                assert_eq!(model.project_logits(&rows)?.shape(), [b, s, 32]);
+                let wide = rows.as_dtype(Dtype::Float32)?;
+                let refused = model.project_logits(&wide).unwrap_err().to_string();
+                assert!(refused.contains("fixed-order"), "{refused}");
             }
             Ok(())
         })

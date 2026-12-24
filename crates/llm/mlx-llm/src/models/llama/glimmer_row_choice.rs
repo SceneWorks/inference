@@ -127,6 +127,16 @@ pub(crate) fn lazy_model(mut model: CausalLm) -> Result<CausalLm> {
     Ok(model)
 }
 
+/// A [`lazy_model`] has no sealed plan to name its build: its layer does.
+pub(super) fn is_lazy_model(model: &CausalLm) -> bool {
+    let Stack::Resident(layers) = &model.stack else {
+        return false;
+    };
+    let q8 = Some(glimmer::source::Mode::MlxQ8);
+    model.glimmer_plan.is_none()
+        && matches!(&layers[..], [l] if matches!(&l.ffn, Ffn::Dense(mlp) if mlp.glimmer_mode == q8))
+}
+
 /// Every product is a recorder and nothing is evaluated: this follows the
 /// row choice from the layer entry to its eight projections and attention.
 #[cfg(feature = "model-inference-proof")]

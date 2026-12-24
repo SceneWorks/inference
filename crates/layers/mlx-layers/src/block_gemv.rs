@@ -7,9 +7,10 @@
 //! on how many rows share the launch or on what they hold (see the row contract in
 //! `block_gemv.metal`).
 //!
-//! Muse Glimmer decodes with the dense products: the whole BF16 build, the BF16 `o` and `down` of the
-//! MLX Q8 build, and the INT4 build over each weight tile it decodes. No model uses the packed product yet; the probe in `block_gemv/tests/probe.rs`
-//! measures it against the current route.
+//! Muse Glimmer decodes with these products: the BF16 build with the dense one, the MLX Q8 build with
+//! the packed one and, for its BF16 `o` and `down`, the dense one, and the INT4 build with the dense
+//! one over each weight tile it decodes. The probe in `block_gemv/tests/probe.rs` measures them against
+//! MLX's kernels.
 
 use std::cell::OnceCell;
 use std::thread::LocalKey;
@@ -100,19 +101,25 @@ pub fn dense(weight: &Array, x: &Array) -> Result<Array> {
     product(Matrix::Dense(weight), x, TILE, x.dtype())
 }
 
-/// A dense or Glimmer INT4 projection, with its LoRA if it has one, whose every row of
-/// `x: [batch, rows, k]` has the bits it has alone. The kernel needs a GPU; on the CPU each row takes MLX's product by itself.
+/// A dense, affine Q8 or Glimmer INT4 projection, with its LoRA if it has one, whose every row of
+/// `x: [batch, rows, k]` has the bits it has alone. The kernel needs a GPU; on the CPU each row takes
+/// MLX's product by itself.
 pub fn projection(p: &Projection, x: &Array) -> Result<Array> {
     match p {
         Projection::Dense { weight, bias: None } => dense_rows(weight, x),
+        Projection::Quantized(q) => affine_rows(q, x),
         Projection::Native(NativeProjection::GlimmerInt4(p)) => p.forward_rows(x),
         Projection::Adapted(a) => {
             let base = match &a.base {
                 LinearBase::Dense(l) if l.bias.value.is_none() => dense_rows(&l.weight.value, x)?,
+                LinearBase::Quantized(q) => {
+                    affine_rows(&QuantizedLinear::from_mlx_quantized(q), x)?
+                }
                 LinearBase::GlimmerInt4(p) => p.forward_rows(x)?,
                 _ => {
                     return Err(Error::Unsupported(
-                        "fixed-order projection: adapter base is neither dense nor INT4".into(),
+                        "fixed-order projection: adapter base is neither dense, affine Q8 nor INT4"
+                            .into(),
                     ))
                 }
             };
@@ -122,7 +129,8 @@ pub fn projection(p: &Projection, x: &Array) -> Result<Array> {
             })
         }
         _ => Err(Error::Unsupported(
-            "fixed-order projection: neither a dense matrix without a bias nor INT4".into(),
+            "fixed-order projection: neither a dense matrix without a bias, affine Q8 nor INT4"
+                .into(),
         )),
     }
 }
@@ -138,10 +146,21 @@ pub(crate) fn dense_rows_as(weight: &Array, x: &Array, dtype: Dtype) -> Result<A
     if crate::prism::stream_is_gpu(&Stream::task_local_or_default()) {
         product(Matrix::Dense(weight), x, TILE, dtype)
     } else {
+        geometry(Matrix::Dense(weight), x)?;
         let weight = weight.as_dtype(dtype)?;
         each_row(&x.as_dtype(dtype)?, |_, row| {
             Ok(mlx_rs::ops::matmul(row, weight.t())?)
         })
+    }
+}
+
+/// [`affine`] for `x: [batch, rows, k]`, on any device, as [`dense_rows`].
+fn affine_rows(matrix: &QuantizedLinear, x: &Array) -> Result<Array> {
+    if crate::prism::stream_is_gpu(&Stream::task_local_or_default()) {
+        affine(matrix, x)
+    } else {
+        geometry(Matrix::Affine(matrix), x)?;
+        each_row(x, |_, row| Ok(matrix.forward(row)?))
     }
 }
 

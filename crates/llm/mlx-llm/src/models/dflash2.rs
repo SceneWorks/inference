@@ -673,6 +673,7 @@ impl DFlash2Draft {
                 .map_err(|err| Error::Msg(err.to_string()))?;
         }
         let t = embeds.shape()[1];
+        crate::decode::step_memory::before_draft_rows(t as u64)?;
         let (cos, sin) = self
             .rope
             .cos_sin(t, ctx.next, draft_rope_dtype(&self.cfg))?;

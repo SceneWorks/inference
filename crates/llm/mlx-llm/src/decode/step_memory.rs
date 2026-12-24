@@ -1,0 +1,230 @@
+//! Keep what MLX caches between the decode steps of an MLX Q8 Glimmer request inside its price.
+//!
+//! MLX serves an array from a freed buffer only if that buffer is at least as large. Steps whose
+//! arrays differ in size (another row count, more keys, another group) therefore leave buffers
+//! behind that no later step can take. The price holds the arrays of one step, so before a step
+//! brings new sizes this counts them, and releases the cache once their sum would pass the price.
+//!
+//! It counts sizes instead of reading MLX's totals. Those include the buffers that the next step
+//! will reuse, and every other model in the process: one that loads would force a release, and one
+//! that unloads would hide a needed one.
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
+/// Arrays that a later step can reuse only if it has the same class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Class {
+    /// The widened K/V of `lane` at a capacity of `keys`.
+    Keys { lane: usize, keys: u64 },
+    /// The K/V that `lane` frees when its cache grows to a capacity of `keys`.
+    Outgrown { lane: usize, keys: u64 },
+    /// The other arrays of a target step.
+    Rows { lane: usize, rows: u64, keys: u64 },
+    /// The draft's K/V at a number of 16 KiB pages.
+    DraftKeys { pages: u64 },
+    /// The other arrays of a block that the draft proposes.
+    DraftRows { rows: u64 },
+}
+
+/// The bytes of each class for one request, or for the smallest one of a group.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Prices {
+    /// What the classes that are held together may take, per sequence.
+    pub(crate) limit: u64,
+    /// Of a step's row beyond [`Prices::step`], and of a row that the draft proposes.
+    pub(crate) row: u64,
+    pub(crate) draft_row: u64,
+    /// Of a context row in every K/V array of the draft that is alive at once.
+    pub(crate) draft_key: u64,
+    /// The target's `[keys, outgrown, rest]` for `(rows, keys)`.
+    pub(crate) step: fn(u64, u64) -> Option<[u64; 3]>,
+}
+
+#[derive(Debug)]
+struct Ledger {
+    prices: Prices,
+    lanes: Option<usize>,
+    held: BTreeMap<Class, u64>,
+    releases: usize,
+}
+
+/// The keys at which the arrays of a step change size.
+pub(crate) const KEYS: u64 = crate::primitives::kv_cache::KV_BLOCK_TOKENS as u64;
+/// A row's scores of 32 heads take 128 bytes per key, so they grow by a page of 16 KiB.
+const SCORE_KEYS: u64 = 128;
+const PAGE: u64 = 16 << 10;
+
+impl Ledger {
+    fn new(prices: Prices) -> Self {
+        Self {
+            prices,
+            lanes: None,
+            held: BTreeMap::new(),
+            releases: 0,
+        }
+    }
+
+    /// Whether the cache must be released before the arrays of `next` are allocated.
+    fn admit(&mut self, lanes: Option<usize>, next: &[(Class, u64)]) -> bool {
+        let limit = self
+            .prices
+            .limit
+            .saturating_mul(self.lanes.or(lanes).unwrap_or(1) as u64);
+        let new: Vec<_> = next
+            .iter()
+            .filter(|(c, _)| !self.held.contains_key(c))
+            .collect();
+        let total = self
+            .held
+            .values()
+            .chain(new.iter().map(|(_, bytes)| bytes))
+            .fold(0_u64, |sum, &bytes| sum.saturating_add(bytes));
+        // A sequence that left the group takes its share of the price with it.
+        let regrouped = matches!((self.lanes, lanes), (Some(a), Some(b)) if a != b);
+        let outgrows = !new.is_empty() && total > limit;
+        let release = !self.held.is_empty() && (regrouped || outgrows);
+        if release {
+            self.held.clear();
+            self.releases += 1;
+        }
+        self.lanes = lanes.or(self.lanes);
+        self.held.extend(next.iter().copied());
+        release
+    }
+
+    fn target(&mut self, rows: u64, keys: &[u64]) -> crate::Result<bool> {
+        let mut next = Vec::with_capacity(2 * keys.len());
+        for (lane, &keys) in keys.iter().enumerate() {
+            let [capacity, scores] = [KEYS, SCORE_KEYS].map(|n| keys.div_ceil(n) * n);
+            let priced = |keys| {
+                (self.prices.step)(rows, keys)
+                    .ok_or_else(|| crate::Error::Msg("Glimmer step price overflow".into()))
+            };
+            let [widened, outgrown, _] = priced(capacity)?;
+            let [_, _, rest] = priced(scores)?;
+            let rest = rest.saturating_add(rows.saturating_mul(self.prices.row));
+            next.push((
+                Class::Keys {
+                    lane,
+                    keys: capacity,
+                },
+                widened,
+            ));
+            if (keys - rows).div_ceil(KEYS) != keys.div_ceil(KEYS) {
+                let class = Class::Outgrown {
+                    lane,
+                    keys: capacity,
+                };
+                next.push((class, outgrown));
+            }
+            next.push((
+                Class::Rows {
+                    lane,
+                    rows,
+                    keys: scores,
+                },
+                rest,
+            ));
+        }
+        Ok(self.admit(Some(keys.len()), &next))
+    }
+
+    fn draft_keys(&mut self, rows: u64, key_bytes: u64) -> bool {
+        let pages = (rows * key_bytes).div_ceil(PAGE);
+        let bytes = (pages * PAGE / key_bytes.max(1)).saturating_mul(self.prices.draft_key);
+        self.admit(None, &[(Class::DraftKeys { pages }, bytes)])
+    }
+
+    fn draft_rows(&mut self, rows: u64) -> bool {
+        let bytes = rows.saturating_mul(self.prices.draft_row);
+        self.admit(None, &[(Class::DraftRows { rows }, bytes)])
+    }
+}
+
+thread_local! {
+    static LEDGER: RefCell<Option<Ledger>> = const { RefCell::new(None) };
+    #[cfg(test)]
+    static RELEASED: RefCell<Option<Vec<&'static str>>> = const { RefCell::new(None) };
+}
+
+/// While it lives, the steps of this thread stay inside `prices`.
+pub(crate) struct StepMemory {
+    before: Option<Ledger>,
+}
+
+impl StepMemory {
+    pub(crate) fn begin(prices: Prices) -> Self {
+        Self {
+            before: LEDGER.replace(Some(Ledger::new(prices))),
+        }
+    }
+
+    /// How often the cache was released between steps so far.
+    #[cfg(test)]
+    pub(crate) fn releases() -> usize {
+        LEDGER.with_borrow(|l| l.as_ref().map_or(0, |l| l.releases))
+    }
+}
+
+impl Drop for StepMemory {
+    fn drop(&mut self) {
+        LEDGER.set(self.before.take());
+    }
+}
+
+fn before(admit: impl FnOnce(&mut Ledger) -> crate::Result<bool>) -> crate::Result<()> {
+    let release = LEDGER.with_borrow_mut(|l| l.as_mut().map_or(Ok(false), admit))?;
+    if release {
+        release_cache()?;
+    }
+    Ok(())
+}
+
+/// Call before a target step of `rows` rows; `keys` has each sequence's keys with those rows.
+pub(crate) fn before_step(rows: u64, keys: &[u64]) -> crate::Result<()> {
+    before(|l| l.target(rows, keys))
+}
+
+/// Call before the draft holds K/V of `rows` rows, each `key_bytes` long.
+pub(crate) fn before_draft_keys(rows: u64, key_bytes: u64) -> crate::Result<()> {
+    before(|l| Ok(l.draft_keys(rows, key_bytes)))
+}
+
+/// Call before the draft computes a block of `rows` rows.
+pub(crate) fn before_draft_rows(rows: u64) -> crate::Result<()> {
+    before(|l| Ok(l.draft_rows(rows)))
+}
+
+/// The end of a prefill has released the cache itself.
+pub(crate) fn forget() {
+    LEDGER.with_borrow_mut(|l| {
+        if let Some(l) = l {
+            l.held.clear();
+            l.lanes = None;
+        }
+    });
+}
+
+/// Wait for the device, then release. The submitted step still owns buffers that are not in the
+/// cache yet, and an evaluation can return before Metal's completion handler has freed them.
+fn release_cache() -> crate::Result<()> {
+    use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+    #[cfg(test)]
+    if RELEASED.with_borrow_mut(|r| r.as_mut().map(|r| r.extend(["wait", "clear"])).is_some()) {
+        return Ok(());
+    }
+    mlx_layers::exec_policy::MlxExecPolicy::new().synchronize()?;
+    mlx_rs::memory::clear_cache();
+    Ok(())
+}
+
+/// Run `f` and return the releases it asked for, without touching MLX.
+#[cfg(test)]
+pub(crate) fn recorded<T>(f: impl FnOnce() -> T) -> (T, Vec<&'static str>) {
+    RELEASED.set(Some(Vec::new()));
+    let out = f();
+    (out, RELEASED.take().unwrap())
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

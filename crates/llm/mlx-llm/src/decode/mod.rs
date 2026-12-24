@@ -21,6 +21,7 @@ pub mod observe;
 pub mod prefix;
 pub mod proposers;
 pub mod speculative;
+pub(crate) mod step_memory;
 pub mod step_profile;
 pub mod stream;
 

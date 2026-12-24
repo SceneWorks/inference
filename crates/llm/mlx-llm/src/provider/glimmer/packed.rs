@@ -148,9 +148,13 @@ const GLOBAL_EVERY: u64 = 4;
 /// What the MLX Q8 products and attentions of a decode step of `rows` rows hold.
 ///
 /// A step only submits them. MLX waits once more than ten unfinished command buffers have reached
-/// its size limit, and the buffer that ends a submission does not count. `down` alone reaches the
-/// limit in every layer, so the layers of a whole window can be alive. Keep the BF16 inputs and
-/// outputs of their packed projections, twice for the layouts, and their attentions.
+/// its size limit, and the buffer that ends a submission does not count. The size is the number of
+/// elements that the kernels bind (`needs_commit`): more than 50 Mi, or 40 Mi on a base chip. The
+/// fixed-order kernel binds the arrays of MLX's own product: 39.6 Mi for the largest packed matrix
+/// of a layer, which ends its own submission, and 126.8 Mi for `down`. Only `down` is sure to reach
+/// the limit in every layer, so the layers of a whole window can be alive. Keep the BF16 inputs and
+/// outputs of their packed projections, twice for the layouts, and their attentions. The kernel has
+/// no other scratch.
 pub(in crate::provider) fn step_workspace(rows: u64, keys: u64) -> Option<u64> {
     let layers = MLX_EVAL_BUFFER_WINDOW;
     let [h, n] = [g::HIDDEN_SIZE, g::INTERMEDIATE_SIZE].map(|n| n as u64);
@@ -166,6 +170,24 @@ pub(in crate::provider) fn step_workspace(rows: u64, keys: u64) -> Option<u64> {
         checked_product([global, attention(keys)?])?,
         checked_product([layers - global, attention(window)?])?,
     ])
+}
+
+/// `[widened, outgrown, rest]`: the widened K/V of [`step_workspace`], the global K/V that a cache
+/// frees when it grows to `keys`, and the rest of the workspace.
+pub(in crate::provider) fn step_parts(rows: u64, keys: u64) -> Option<[u64; 3]> {
+    let [kv_heads, dim] = [g::KV_HEADS, g::HEAD_DIM].map(|n| n as u64);
+    let layers = MLX_EVAL_BUFFER_WINDOW;
+    let global = layers.div_ceil(GLOBAL_EVERY);
+    let window = keys.min((g::SLIDING_WINDOW as u64).checked_add(rows)?);
+    let widened = |keys| mlx_layers::attention::grouped_fp32_key_bytes(keys, kv_heads, dim);
+    let widened = checked_sum([
+        checked_product([global, widened(keys)?])?,
+        checked_product([layers - global, widened(window)?])?,
+    ])?;
+    let rest = step_workspace(rows, keys)?.checked_sub(widened)?;
+    let globals = (g::NUM_LAYERS as u64).div_ceil(GLOBAL_EVERY);
+    let outgrown = checked_product([globals, 2, 2, kv_heads, dim, keys])?;
+    Some([widened, outgrown, rest])
 }
 
 /// Price the peak bounded weight tile, activation conversion and online

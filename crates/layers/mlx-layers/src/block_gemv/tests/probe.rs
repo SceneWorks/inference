@@ -2,7 +2,7 @@
 //! bits are asserted. The times and the errors against FP64 sums are printed for a decision: they
 //! have no limit here, so a pass says nothing about them.
 use super::*;
-use crate::glimmer_q8::{decoder_projection, each_row};
+use crate::glimmer_q8::each_row;
 use crate::Projection;
 use mlx_rs::ops::{indexing::TryIndexOp, matmul, quantized_matmul};
 use std::time::Instant;
@@ -96,10 +96,10 @@ impl Weight {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Route {
-    /// The Q8 build's route: one read of the weights for each row.
+    /// MLX's one-row kernel for each row, submitted after each packed product: the Q8 build's
+    /// route before the fixed-order product.
     ByRow,
-    /// [`Route::ByRow`] without its wait after each packed product and with FP32 scales prepared
-    /// once.
+    /// [`Route::ByRow`] in one submission and with FP32 scales prepared once.
     ByRowUnsynced,
     /// MLX's kernel for all rows, with activations of this type. The BF16 build runs it today.
     Batched(Dtype),
@@ -108,7 +108,7 @@ enum Route {
     Links,
 }
 
-/// The FP32 sums of the one-row packed kernel, as [`decoder_projection`] computes them.
+/// The FP32 sums of the one-row packed kernel.
 fn by_row_sums(q: &QuantizedLinear, [scales, biases]: &[Array; 2], x: &Array) -> Result<Array> {
     let k = *x.shape().last().expect("a width");
     Ok(quantized_matmul(
@@ -153,7 +153,20 @@ fn run(route: Route, weight: &Weight, head: bool, x: &Array) -> Result<Array> {
             batched(q, wide, &x.as_dtype(dtype)?)?.as_dtype(BF16)?
         }
         (_, Weight::Packed(p, _)) if head => each_row(x, |_, x| p.forward(x))?,
-        (Route::ByRow, Weight::Packed(p, _)) => decoder_projection(p, x, true)?,
+        (Route::ByRow, Weight::Packed(Projection::Quantized(q), _)) => {
+            let y = quantized_matmul(
+                x.reshape(&[-1, 1, q.weight.shape()[1] * 4])?,
+                q.weight.expand_dims(0)?,
+                q.scales.expand_dims(0)?,
+                Some(&q.biases.expand_dims(0)?),
+                true,
+                GROUP_SIZE,
+                8,
+            )?;
+            let y = y.reshape(&[b, s, -1])?;
+            crate::exec_policy::async_eval([&y])?;
+            y
+        }
         (Route::ByRowUnsynced, Weight::Packed(Projection::Quantized(q), wide)) => {
             by_row_sums(q, wide, x)?
                 .as_dtype(BF16)?
@@ -590,7 +603,6 @@ fn glimmer_block_products_against_current_routes() -> Result<()> {
 
         for rows in [1, 2, 3, 4, 8] {
             let x = noise(&mut seed, [rows, 19_968], 1.)?.reshape(&[1, rows, -1])?;
-            // What a step runs today comes first.
             let mut routes = match packed {
                 true => vec![Route::ByRow, Route::ByRowUnsynced],
                 false => vec![Route::Batched(BF16), Route::ByRow],
