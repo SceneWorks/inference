@@ -1,6 +1,6 @@
-//! Proof-only: follow the row choice of a verified block and of a group's step
+//! Test-only: follow the row choice of a verified block and of a group's step
 //! through one layer, every product replaced by unevaluated zeros while
-//! [`record`] runs. [`compare_group`] then computes one layer at full size.
+//! [`record`] runs. The model proof also computes one layer at full size.
 use super::*;
 use std::cell::RefCell;
 
@@ -21,7 +21,7 @@ pub(super) fn zeros(p: &Projection, x: &Array) -> Result<Array> {
     Ok(Array::zeros::<half::bf16>(&shape)?)
 }
 
-fn record<T>(f: impl FnOnce() -> T) -> (T, Vec<bool>) {
+pub(super) fn record<T>(f: impl FnOnce() -> T) -> (T, Vec<bool>) {
     struct Clear;
     impl Drop for Clear {
         fn drop(&mut self) {
@@ -86,31 +86,34 @@ fn layer(
     })
 }
 
+/// A layer whose operands are unevaluated zeros: two heads of width 4, one K/V
+/// head, hidden width 8 and MLP width 16.
+pub(super) fn lazy_layer() -> Result<LlamaLayer> {
+    let op = |out: i32, input: i32| -> Result<Projection> {
+        Ok(Projection::Dense {
+            weight: Array::zeros::<half::bf16>(&[out, input])?,
+            bias: None,
+        })
+    };
+    let projections = [
+        op(8, 8)?,
+        op(4, 8)?,
+        op(4, 8)?,
+        op(8, 8)?,
+        op(8, 8)?,
+        op(16, 8)?,
+        op(16, 8)?,
+        op(8, 16)?,
+    ];
+    layer(projections, [2, 1, 4, 8], None)
+}
+
 /// Every product is a recorder and nothing is evaluated: this follows the
 /// row choice from the layer entry to its eight projections and attention.
+#[cfg(feature = "model-inference-proof")]
 pub(crate) fn verify() -> Result<()> {
     mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
-        let (heads, head_dim, hidden, inter) = (2, 4, 8, 16);
-        let op = |out: i32, input: i32| -> Result<Projection> {
-            Ok(Projection::Dense {
-                weight: Array::zeros::<half::bf16>(&[out, input])?,
-                bias: None,
-            })
-        };
-        let layer = layer(
-            [
-                op(heads * head_dim, hidden)?,
-                op(head_dim, hidden)?,
-                op(head_dim, hidden)?,
-                op(heads * head_dim, hidden)?,
-                op(hidden, heads * head_dim)?,
-                op(inter, hidden)?,
-                op(inter, hidden)?,
-                op(hidden, inter)?,
-            ],
-            [heads, 1, head_dim, hidden],
-            None,
-        )?;
+        let (hidden, layer) = (8, lazy_layer()?);
         let x = Array::zeros::<half::bf16>(&[1, 2, hidden])?;
         // A global layer applies no RoPE, so the tables stay unread.
         let unread = Array::ones::<f32>(&[hidden])?;
@@ -133,15 +136,17 @@ pub(crate) fn verify() -> Result<()> {
             assert_eq!(out?.shape(), x.shape());
             assert_eq!(seen, [by_row; 9]);
         }
-        // One token of each sequence: eight projections, then attention once
-        // per sequence. A lone sequence is the ordinary step.
+        // One token of each sequence. Attention sees each sequence alone, as a
+        // lone step does, so only the eight projections need the choice.
         for group in 1..=4 {
             let x = Array::zeros::<half::bf16>(&[group, 1, hidden])?;
             let mut caches: Vec<_> = (0..group).map(|_| ContiguousKvCache::new(1)).collect();
             let mut caches: Vec<_> = caches.iter_mut().map(|c| c as &mut dyn KvCache).collect();
             let (out, seen) = record(|| layer.forward_per_seq(&x, &ropes, &mut caches, 0));
             assert_eq!(out?.shape(), x.shape());
-            assert_eq!(seen, vec![group > 1; 8 + group as usize]);
+            let mut expected = vec![group > 1; 8];
+            expected.splice(3..3, vec![false; group as usize]);
+            assert_eq!(seen, expected);
         }
         Ok(())
     })
@@ -150,6 +155,7 @@ pub(crate) fn verify() -> Result<()> {
 /// Compute a full-size local or global layer for groups of two, three and four
 /// sequences whose caches hold different numbers of keys, on both sides of the
 /// 2,047 and 4,096 key kernels. Each must repeat its own ordinary step.
+#[cfg(feature = "model-inference-proof")]
 pub(crate) fn compare_group(
     name: &str,
     projections: [Projection; 8],

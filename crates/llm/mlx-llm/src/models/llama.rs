@@ -98,7 +98,7 @@ pub(crate) mod glimmer_rms_diagnostic;
 use glimmer_rms_diagnostic::{observe as observe_rms, Site as RmsSite};
 #[cfg(all(test, feature = "model-inference-proof"))]
 pub(crate) mod glimmer_rope_diagnostic;
-#[cfg(all(test, feature = "model-inference-proof"))]
+#[cfg(test)]
 pub(crate) mod glimmer_row_choice;
 
 pub(crate) mod glimmer_training_attention;
@@ -3017,6 +3017,9 @@ impl CausalLm {
     /// dense paged sequences with paged compressed ones. The compressed sequences of one page pool
     /// attend through one fused paged dispatch per layer (a page table and per-sequence lengths,
     /// no padding mask); every other sequence attends on its own as before.
+    ///
+    /// Generation feeds one token per sequence. Only such a step repeats a lone step's bits on MLX
+    /// Q8 Glimmer; several tokens of several sequences share a batched product.
     pub fn decode_logits_per_seq_dyn(
         &self,
         input_ids: &Array,
@@ -3040,20 +3043,6 @@ impl CausalLm {
                 "decode_logits_per_seq: {} positions for a {b}x{s} step",
                 positions.len()
             )));
-        }
-        if b > 1 && s > 1 && self.decodes_by_row() {
-            // Several tokens at once are a prefill piece, whose products depend on the row count.
-            use mlx_rs::ops::indexing::TryIndexOp as _;
-            let rows = caches
-                .chunks_mut(1)
-                .zip(positions.chunks(s as usize))
-                .zip(0..b)
-                .map(|((cache, positions), i)| {
-                    let ids = input_ids.try_index((i..i + 1, ..))?;
-                    self.decode_logits_per_seq_dyn(&ids, cache, positions)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            return Ok(concatenate_axis(&rows.iter().collect::<Vec<_>>(), 0)?);
         }
         let ropes = self.stack_rope_at(positions, b, s)?;
         let mut h = self.embed(input_ids)?;
@@ -4651,16 +4640,11 @@ impl LlamaLayer {
         layer_idx: usize,
     ) -> Result<Array> {
         let (cos, sin) = ropes.get(self.rope_slot);
-        let mode = match &self.attn {
-            Attention::Gqa(a) => a.glimmer_mode,
-            Attention::Mla(_) => None,
-        };
-        let by_row = row_narrowing(mode, 0, x.shape()) == MaskNarrowing::CausalByRow;
         let normed = self.block_norm(x, &self.input_ln, self.eps)?;
         let attn = self
             .attn
-            .forward_per_seq(&normed, cos, sin, caches, layer_idx, by_row)?;
-        let (out, _) = self.combine_ffn_inner(x, &attn, by_row, false)?;
+            .forward_per_seq(&normed, cos, sin, caches, layer_idx)?;
+        let (out, _) = self.combine_ffn_inner(x, &attn, false, false)?;
         Ok(out)
     }
 
@@ -4853,10 +4837,9 @@ impl Attention {
         sin: &Array,
         caches: &mut [&mut dyn KvCache],
         layer_idx: usize,
-        by_row: bool,
     ) -> Result<Array> {
         match self {
-            Attention::Gqa(a) => a.forward_per_seq(x, cos, sin, caches, layer_idx, by_row),
+            Attention::Gqa(a) => a.forward_per_seq(x, cos, sin, caches, layer_idx),
             Attention::Mla(_) => Err(Error::Msg(
                 "continuous-batching Throughput mode is not supported for MLA (DeepSeek-V2); use the \
                  Exact mode"
@@ -4935,6 +4918,38 @@ fn strict_glimmer_q8(mode: Option<glimmer::source::Mode>) -> bool {
     strict
 }
 
+/// One attention or MLP product. A group's step takes one row at a time here, whatever `by_row`
+/// says, so no caller in between can drop that choice.
+fn project(
+    mode: Option<glimmer::source::Mode>,
+    upcast: bool,
+    p: &Projection,
+    x: &Array,
+    by_row: bool,
+) -> Result<Array> {
+    let by_row = by_row || row_narrowing(mode, 0, x.shape()) == MaskNarrowing::CausalByRow;
+    #[cfg(test)]
+    if glimmer_row_choice::note(by_row) {
+        return glimmer_row_choice::zeros(p, x);
+    }
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    if let Some(y) = geometry::projection(p, x)? {
+        return Ok(y);
+    }
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    if let Some(y) = glimmer_q8_diagnostic::project(p, x)? {
+        return Ok(y);
+    }
+    if strict_glimmer_q8(mode) {
+        return Ok(mlx_layers::glimmer_q8::decoder_projection(p, x, by_row)?);
+    }
+    if upcast {
+        p.forward_upcast(x)
+    } else {
+        p.forward(x)
+    }
+}
+
 impl LlamaAttention {
     fn attend(
         &self,
@@ -4944,7 +4959,7 @@ impl LlamaAttention {
         mask: AttnMask<'_>,
         by_row: bool,
     ) -> Result<Array> {
-        #[cfg(all(test, feature = "model-inference-proof"))]
+        #[cfg(test)]
         if glimmer_row_choice::note(by_row) {
             return Ok(q.clone());
         }
@@ -4963,26 +4978,7 @@ impl LlamaAttention {
     }
 
     fn proj_forward(&self, p: &Projection, x: &Array, by_row: bool) -> Result<Array> {
-        #[cfg(all(test, feature = "model-inference-proof"))]
-        if glimmer_row_choice::note(by_row) {
-            return glimmer_row_choice::zeros(p, x);
-        }
-        #[cfg(all(test, feature = "model-inference-proof"))]
-        if let Some(y) = geometry::projection(p, x)? {
-            return Ok(y);
-        }
-        #[cfg(all(test, feature = "model-inference-proof"))]
-        if let Some(y) = glimmer_q8_diagnostic::project(p, x)? {
-            return Ok(y);
-        }
-        if strict_glimmer_q8(self.glimmer_mode) {
-            return Ok(mlx_layers::glimmer_q8::decoder_projection(p, x, by_row)?);
-        }
-        if self.upcast {
-            p.forward_upcast(x)
-        } else {
-            p.forward(x)
-        }
+        project(self.glimmer_mode, self.upcast, p, x, by_row)
     }
 
     fn kv_forward(&self, kv: &KvProjection, x: &Array, by_row: bool) -> Result<(Array, Array)> {
@@ -5376,9 +5372,8 @@ impl LlamaAttention {
         sin: &Array,
         caches: &mut [&mut dyn KvCache],
         layer_idx: usize,
-        by_row: bool,
     ) -> Result<Array> {
-        let (q, kv_opt) = self.project_qkv(x, cos, sin, by_row)?;
+        let (q, kv_opt) = self.project_qkv(x, cos, sin, false)?;
         let (k, v) = kv_opt.ok_or_else(|| {
             Error::Msg(
                 "continuous-batching Throughput mode is not supported for Gemma 4's KV-sharing \
@@ -5470,7 +5465,7 @@ impl LlamaAttention {
                 qi.dtype(),
                 &mut buf,
             )?;
-            outs[i] = Some(self.attend(&qi, &k_all, &v_all, mask, by_row)?);
+            outs[i] = Some(self.attend(&qi, &k_all, &v_all, mask, false)?);
         }
         let outs = outs
             .into_iter()
@@ -5478,7 +5473,7 @@ impl LlamaAttention {
             .collect::<Result<Vec<_>>>()?;
         let refs: Vec<&Array> = outs.iter().collect();
         let out = concatenate_axis(&refs, 0)?; // [b, heads, s, head_dim]
-        self.output(&out, x, by_row)
+        self.output(&out, x, false)
     }
 }
 
@@ -5783,26 +5778,7 @@ impl LlamaMlp {
     }
 
     fn proj_forward(&self, p: &Projection, x: &Array, by_row: bool) -> Result<Array> {
-        #[cfg(all(test, feature = "model-inference-proof"))]
-        if glimmer_row_choice::note(by_row) {
-            return glimmer_row_choice::zeros(p, x);
-        }
-        #[cfg(all(test, feature = "model-inference-proof"))]
-        if let Some(y) = geometry::projection(p, x)? {
-            return Ok(y);
-        }
-        #[cfg(all(test, feature = "model-inference-proof"))]
-        if let Some(y) = glimmer_q8_diagnostic::project(p, x)? {
-            return Ok(y);
-        }
-        if strict_glimmer_q8(self.glimmer_mode) {
-            return Ok(mlx_layers::glimmer_q8::decoder_projection(p, x, by_row)?);
-        }
-        if self.upcast {
-            p.forward_upcast(x)
-        } else {
-            p.forward(x)
-        }
+        project(self.glimmer_mode, self.upcast, p, x, by_row)
     }
 
     fn forward(&self, x: &Array, by_row: bool) -> Result<Array> {
@@ -6479,6 +6455,42 @@ mod tests {
             assert!(!choice(mode, 9, &[1, 2, 8]), "{mode:?}");
             assert!(!choice(mode, 9, &[2, 1, 8]), "{mode:?}");
         }
+    }
+
+    /// Every product is a recorder that returns unevaluated zeros.
+    #[test]
+    fn glimmer_group_products_take_one_row_whatever_the_caller_says() -> Result<()> {
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let layer = glimmer_row_choice::lazy_layer()?;
+            let (Attention::Gqa(attention), Ffn::Dense(mlp)) = (&layer.attn, &layer.ffn) else {
+                unreachable!()
+            };
+            let unread = Array::ones::<f32>(&[1])?;
+            for ([b, s], by_row, expected) in [
+                ([1, 1], false, false),
+                ([1, 2], false, false),
+                ([1, 2], true, true),
+                ([2, 1], false, true),
+                ([3, 1], false, true),
+                ([4, 1], false, true),
+                ([2, 2], false, false),
+            ] {
+                let x = Array::zeros::<half::bf16>(&[b, s, 8])?;
+                let attended = Array::zeros::<half::bf16>(&[b, 2, s, 4])?;
+                let (out, seen) = glimmer_row_choice::record(|| {
+                    attention.project_qkv(&x, &unread, &unread, by_row)?;
+                    attention.output(&attended, &x, by_row)
+                });
+                assert_eq!(out?.shape(), [b, s, 8]);
+                assert_eq!(seen, [expected; 5], "[{b}, {s}] by_row={by_row}");
+                let x = Array::zeros::<half::bf16>(&[b, s, 16])?;
+                let (out, seen) =
+                    glimmer_row_choice::record(|| mlp.proj_forward(&mlp.down, &x, by_row));
+                assert_eq!(out?.shape(), [b, s, 8]);
+                assert_eq!(seen, [expected], "[{b}, {s}] by_row={by_row}");
+            }
+            Ok(())
+        })
     }
 
     #[test]

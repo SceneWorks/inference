@@ -22,7 +22,9 @@
 //!
 //! That holds up to the rounding of MLX's batched kernels. MLX Q8 Glimmer promises exact bits, so
 //! [`generate_batch`] runs it through [`continuous`](crate::decode::continuous): each prompt
-//! prefills alone, no row is padded, and every decode row takes the kernels of a one-row step.
+//! prefills alone in one piece, no row is padded, and every decode row takes the kernels of a
+//! one-row step. The bits are those of a lone run whose prefill is not cut, so not of one that
+//! restored a prefix or stopped to snapshot one.
 //!
 //! ## Scope
 //! This is *synchronous* dynamic batching: a batch decodes in lockstep to completion, with
@@ -137,12 +139,40 @@ fn generate_unpadded(
         exactness: crate::decode::BatchExactness::Throughput,
         ..Default::default()
     };
-    generate_continuous_causal_slots(model, slots, &config, cancel, on_event)?
+    let slots = generate_continuous_causal_slots(model, slots, &config, cancel, on_event)?
         .into_iter()
         .map(|slot| match slot {
             Ok(slot) => Ok(slot.output),
             Err(CausalPrefillError::Backend(error)) => Err(error),
             Err(CausalPrefillError::Core(error)) => Err(Error::Msg(error.to_string())),
+        });
+    finish_unpadded(slots, on_event)
+}
+
+/// A cancel during one request's prefill ends that request with no tokens; it must not cost the
+/// others their partial output. The scheduler reported every other request's end, but not this one.
+pub(super) fn finish_unpadded(
+    slots: impl Iterator<Item = Result<GenerationOutput>>,
+    on_event: &mut dyn FnMut(usize, StreamEvent),
+) -> Result<Vec<GenerationOutput>> {
+    slots
+        .enumerate()
+        .map(|(i, slot)| match slot {
+            Err(Error::Canceled) => {
+                let reason = FinishReason::Cancelled;
+                on_event(
+                    i,
+                    StreamEvent::Done {
+                        reason,
+                        generated: 0,
+                    },
+                );
+                Ok(GenerationOutput {
+                    tokens: Vec::new(),
+                    finish_reason: reason,
+                })
+            }
+            slot => slot,
         })
         .collect()
 }

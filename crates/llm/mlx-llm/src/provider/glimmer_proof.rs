@@ -534,27 +534,28 @@ fn verify_scoring(
 
 pub(super) fn media_batch(provider: &LlamaProvider, reference: &Reference) {
     // Only MLX Q8 promises a group the text of a lone request.
-    let video =
+    let alone =
         (provider.glimmer_mode() == Some(core_llm::glimmer::source::Mode::MlxQ8)).then(|| {
-            provider.clear_prefix_cache();
-            generate(provider, &request(reference, "video")).text
+            MEDIA_BATCH.map(|name| {
+                provider.clear_prefix_cache();
+                generate(provider, &request(reference, name)).text
+            })
         });
-    media_batch_with(provider, reference, None, video.as_deref());
+    media_batch_with(provider, reference, None, alone);
 }
 
-/// `video` is the text of the video request run alone, where the build promises
-/// the group the same text.
+/// The plain requests of [`media_batch_with`], in order.
+pub(super) const MEDIA_BATCH: [&str; 3] = ["image", "video", "schema"];
+
+/// `alone` holds the text of each [`MEDIA_BATCH`] request run alone and cold,
+/// where the build promises the group the same text.
 pub(super) fn media_batch_with(
     provider: &LlamaProvider,
     reference: &Reference,
     block: Option<Speculative>,
-    video: Option<&str>,
+    alone: Option<[String; 3]>,
 ) {
-    let mut batch = vec![
-        request(reference, "image"),
-        request(reference, "video"),
-        request(reference, "schema"),
-    ];
+    let mut batch = MEDIA_BATCH.map(|name| request(reference, name)).to_vec();
     if let Some(mode) = block {
         let mut video = batch[1].clone();
         video.speculative = Some(mode);
@@ -563,8 +564,8 @@ pub(super) fn media_batch_with(
     let mut events: Vec<_> = batch.iter().map(|_| Vec::new()).collect();
     let results = provider.generate_batch(&batch, &mut |i, e| events[i].push(e));
     assert_eq!(results.len(), batch.len());
-    if let Some(alone) = video {
-        assert_eq!(results[1].as_ref().unwrap().text, alone);
+    for ((name, alone), grouped) in MEDIA_BATCH.iter().zip(alone.iter().flatten()).zip(&results) {
+        assert_eq!(&grouped.as_ref().unwrap().text, alone, "{name}");
     }
     if block.is_some() {
         let plain = results[1].as_ref().unwrap();

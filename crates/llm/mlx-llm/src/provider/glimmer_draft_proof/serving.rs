@@ -1,5 +1,5 @@
 use super::super::glimmer_proof::glimmer_native::plain_reason;
-use super::super::glimmer_proof::{check_stream, media_batch_with, request};
+use super::super::glimmer_proof::{check_stream, media_batch_with, request, MEDIA_BATCH};
 use super::*;
 pub(crate) mod q8_parity;
 use core_llm::{Content, Sampling, Speculative, SpeculativeVerify};
@@ -614,13 +614,15 @@ pub(super) fn generation(provider: &LlamaProvider, proof: &NativeProof) -> Value
     };
     let fallback = fallback(provider, proof, mode);
     let cancellation = cancel(provider, proof, mode);
-    let video = greedy.iter().find(|row| row["case"] == "video").unwrap();
-    let video = video["baseline"]["text"].as_str().unwrap();
+    let alone = MEDIA_BATCH.map(|name| {
+        let row = greedy.iter().find(|row| row["case"] == name).unwrap();
+        row["baseline"]["text"].as_str().unwrap().to_owned()
+    });
     media_batch_with(
         provider,
         &proof.reference,
         (mode != Speculative::Off).then_some(mode),
-        (provider.glimmer_mode() == Some(g::source::Mode::MlxQ8)).then_some(video),
+        (provider.glimmer_mode() == Some(g::source::Mode::MlxQ8)).then_some(alone),
     );
     let mut req = request(&proof.reference, "short");
     provider.clear_prefix_cache();

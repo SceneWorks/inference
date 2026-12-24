@@ -10807,6 +10807,11 @@ impl LlamaProvider {
     /// Where a Glimmer request that runs alone, with nothing cached and memory to spare, splits its
     /// prefill to snapshot a prefix. A prefill product's rounding depends on its row count, so a
     /// request in a group splits at the same positions, though it stores nothing.
+    ///
+    /// This is the limit of the MLX Q8 guarantee: a group repeats the bits of a lone request that is
+    /// cold and not short of memory. A lone request cuts its prefill differently, and may round
+    /// differently, when it restores a cached prefix, when memory pressure drops a snapshot, or when
+    /// it falls back to pieces of 512 tokens to fit.
     fn glimmer_prefill_splits(
         &self,
         req: &TextLlmRequest,
