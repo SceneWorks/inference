@@ -36,9 +36,10 @@ HALF_FILES = ("receipt.json", "native.f32le", RECORD, ROPE)
 TRAINING_FILES = {*HALF_FILES, *("fp32." + name for name in HALF_FILES), "fp32.json"}
 RECORD_SCHEMA = "glimmer-training-math-record-v1"
 MAX_ROPE = 4 * 1024**2
-# The fewest records of one numerical proof: two objectives, 52 layers, eight LoRA targets. Recomputation adds more.
+# The fewest records of one numerical proof: two objectives, 52 layers, eight LoRA targets.
+# Norms: embedding and final, then query, key and four block norms in each layer. Recomputation adds more.
 LAYERS = fp32.LAYERS
-SITES = {"rope.cos": 2, "rope.sin": 2, "norm": 2 * (2 + 4 * LAYERS), "attention.scores": 2 * LAYERS,
+SITES = {"rope.cos": 2, "rope.sin": 2, "norm": 2 * (2 + 6 * LAYERS), "attention.scores": 2 * LAYERS,
          "attention.probabilities": 2 * LAYERS, "lora.product": 2 * 8, "lora.residual": 2 * 8}
 
 
@@ -87,6 +88,11 @@ def requested(request, route=None):
         if value["input"] == "second":
             inputs.permission()
     return value
+
+
+def requested_limits(request):
+    """The v3 limits this request names, or None. Read without checking the rest of the field."""
+    return (request.get(FIELD) or {}).get("limits")
 
 
 def mode(request):

@@ -41,6 +41,10 @@ MIB = 1024**2
 MAX_MAIN = 512 * MIB
 
 
+class InvalidRule(ValueError):
+    """The campaign is complete and authentic, and its rule failed section 9."""
+
+
 def heads(request):
     """Every set of limits one campaign makes: one for each draft target head, otherwise one."""
     from scripts.ci import glimmer_pass_rules_reference as controller
@@ -517,7 +521,7 @@ def verify_directory(root, coordinate, *, require_valid=None):
     if report["valid_heads"] != valid or report["valid"] is not all(valid.values()):
         raise ValueError("the report hides a failed rule")
     if require_valid is not None and valid[require_valid] is not True:
-        raise ValueError("these limits failed their validation, so the old rule stays in force. " + report["outcome"])
+        raise InvalidRule("these limits failed their validation, so the old rule stays in force. " + report["outcome"])
     return dict(request=request, report=report, heads=bound, child=child, root=root, coordinate=coordinate,
                 files=receipt["files"], receipt_sha256=quant.file_digest(root / "receipt.json"))
 
