@@ -129,7 +129,7 @@ impl Reference {
         } else {
             root
         };
-        let _receipt_sha =
+        let receipt_sha =
             validate_receipt(receipt_root, &manifest_bytes, conditions, tiny, &testdata)?;
         let expected_inputs = parse(&inputs_bytes)?;
         let entries = array(&manifest, "cases")?;
@@ -155,9 +155,33 @@ impl Reference {
                 Case::load(root, entry, vocab, hidden, tiny).map_err(|e| format!("{name}: {e}"))?,
             );
         }
+        // v1 stays the default. Both variables are needed to select v2.
+        let _limit_files = match (
+            std::env::var_os("GLIMMER_LIMITS_V2_DIR"),
+            std::env::var("GLIMMER_LIMITS_V2_RECEIPT_SHA256").ok(),
+        ) {
+            (None, None) => vec![],
+            (Some(limits), Some(sha)) => load_limits_v2(
+                Path::new(&limits),
+                &sha,
+                &receipt_sha,
+                root,
+                entries,
+                &mut cases,
+                tiny,
+            )?,
+            _ => return Err("v2 limits need their directory and their receipt SHA-256".into()),
+        };
         validate_model(model, &manifest["model"], tiny, &testdata)?;
         #[cfg(feature = "model-inference-proof")]
-        record_reference_inputs(root, receipt_root, &manifest_bytes, &_receipt_sha, entries);
+        record_reference_inputs(
+            root,
+            receipt_root,
+            &manifest_bytes,
+            &receipt_sha,
+            entries,
+            _limit_files,
+        );
         Ok(Self { cases })
     }
 
@@ -167,6 +191,65 @@ impl Reference {
             .find(|case| case.name == name)
             .ok_or_else(|| format!("missing reference case {name}"))
     }
+}
+
+/// Replace the one-pair limits of every loaded matrix by the limits of the
+/// eight published reference variants. The artifact was accepted by the
+/// producer; the caller names its receipt and the raw rows are recomputed here.
+fn load_limits_v2(
+    limits: &Path,
+    expected_receipt: &str,
+    reference_receipt: &str,
+    root: &Path,
+    entries: &[Value],
+    cases: &mut [Case],
+    tiny: bool,
+) -> Result<Vec<(std::path::PathBuf, String)>> {
+    let bytes = read(&limits.join("receipt.json"))?;
+    check_bytes(&bytes, expected_receipt, "v2 limits receipt")?;
+    let receipt = parse(&bytes)?;
+    require(
+        receipt["schema"] == "glimmer-reference-variants-v2"
+            && receipt["accepted"] == true
+            && receipt["plan"]["request"]["kind"] == "bf16"
+            && receipt["references"] == json!({"bf16": reference_receipt}),
+        || "v2 limits are unaccepted or bind another reference".into(),
+    )?;
+    let files = &receipt["files"];
+    let mut used = vec![(limits.join("receipt.json"), expected_receipt.to_owned())];
+    for (case, entry) in cases.iter_mut().zip(entries) {
+        let name = case.name.clone();
+        for (key, rows) in [
+            ("logits", Some(&mut case.logits)),
+            ("projection", case.projection.as_mut()),
+        ] {
+            let Some(rows) = rows else { continue };
+            let shadow = read_rows(root, &entry[key]["fp32"], rows.shape)?;
+            let primary = rows.calibrated;
+            let mut worst = primary;
+            for seed in 1..=8 {
+                let prefix = if tiny { "tiny." } else { "" };
+                let file = format!("v{seed}.{prefix}{name}.{key}.f32le");
+                let sha = string(files, &file)?;
+                let variant = read_rows(limits, &json!({"file": file, "sha256": sha}), rows.shape)?;
+                let errors = max_row_errors(&variant, &shadow, rows.shape[1])?;
+                worst = std::array::from_fn(|index| worst[index].max(errors[index]));
+                used.push((limits.join(&file), sha.to_owned()));
+            }
+            rows.limits_v2 = Some(combine_limits(primary, worst));
+        }
+    }
+    Ok(used)
+}
+
+/// Primary error plus the worst reference error. Cosine distances add as
+/// chord lengths. Equal errors give the v1 factors 2, 2 and 4.
+fn combine_limits(primary: [f64; 3], worst: [f64; 3]) -> [f64; 3] {
+    [
+        primary[0] + worst[0],
+        primary[1] + worst[1],
+        primary[2] + worst[2] + 2. * (primary[2] * worst[2]).sqrt(),
+    ]
 }
 
 fn validate_receipt(
@@ -262,6 +345,7 @@ fn record_reference_inputs(
     manifest: &[u8],
     receipt_sha: &str,
     entries: &[Value],
+    limit_files: Vec<(std::path::PathBuf, String)>,
 ) {
     use core_llm::model_input_proof::{
         record_inputs, sha256_from_hex, InputIdentity, InputRole, SourceOrigin,
@@ -273,6 +357,7 @@ fn record_reference_inputs(
         (receipt_root.join("receipt.json"), receipt_sha.to_owned()),
         (root.join("manifest.json"), sha256_bytes_hex(manifest)),
     ];
+    files.extend(limit_files);
     for case in entries {
         for matrix in ["logits", "projection"] {
             if let Some(rows) = case.get(matrix) {
@@ -700,9 +785,14 @@ impl Case {
     }
 
     pub fn verify_logits(&self, observed: &[f32]) -> Result<()> {
+        self.logits
+            .decide(|limits| self.verify_logits_with(observed, limits))
+    }
+
+    fn verify_logits_with(&self, observed: &[f32], limits: [f64; 3]) -> Result<()> {
         let errors = self
             .logits
-            .verify(observed)
+            .verify(observed, limits)
             .map_err(|e| format!("{} logits: {e}", self.name))?;
         let mut stable_top_ids = 0;
         for (index, (row, (&id, &margin))) in observed
@@ -710,7 +800,7 @@ impl Case {
             .zip(self.top_ids.iter().zip(&self.margins))
             .enumerate()
         {
-            if margin > 2.0 * self.logits.limits[0] {
+            if margin > 2.0 * limits[0] {
                 stable_top_ids += 1;
                 require(top_one_and_margin(row).0 == id, || {
                     format!(
@@ -720,19 +810,19 @@ impl Case {
                 })?;
             }
         }
-        println!("{} logits: {} rows, errors {:?}, limits {:?} (max_abs, rmse, cosine_distance), stable top-1 {stable_top_ids}", self.name, self.logits.shape[0], errors, self.logits.limits);
+        println!("{} logits: {} rows, errors {:?}, limits {:?} (max_abs, rmse, cosine_distance), stable top-1 {stable_top_ids}", self.name, self.logits.shape[0], errors, limits);
         Ok(())
     }
 
     pub fn verify_projection(&self, observed: &[f32]) -> Result<()> {
         match &self.projection {
-            Some(projection) => {
+            Some(projection) => projection.decide(|limits| {
                 let errors = projection
-                    .verify(observed)
+                    .verify(observed, limits)
                     .map_err(|e| format!("{} projection: {e}", self.name))?;
-                println!("{} projection: {} rows, errors {:?}, limits {:?} (max_abs, rmse, cosine_distance)", self.name, projection.shape[0], errors, projection.limits);
+                println!("{} projection: {} rows, errors {:?}, limits {:?} (max_abs, rmse, cosine_distance)", self.name, projection.shape[0], errors, limits);
                 Ok(())
-            }
+            }),
             None => require(observed.is_empty(), || {
                 format!("{}: unexpected projection", self.name)
             }),
@@ -744,7 +834,9 @@ struct Rows {
     shape: [usize; 2],
     values: Vec<f32>,
     // Maximum per-row absolute error, RMSE and cosine distance.
+    calibrated: [f64; 3],
     limits: [f64; 3],
+    limits_v2: Option<[f64; 3]>,
 }
 
 fn read_rows(root: &Path, blob: &Value, shape: [usize; 2]) -> Result<Vec<f32>> {
@@ -824,6 +916,19 @@ fn row_errors(expected: &[f32], observed: &[f32]) -> Result<[f64; 3]> {
     Ok([maximum, rmse, cosine])
 }
 
+fn max_row_errors(expected: &[f32], observed: &[f32], width: usize) -> Result<[f64; 3]> {
+    let mut maxima = [0.0f64; 3];
+    for (expected, observed) in expected
+        .chunks_exact(width)
+        .zip(observed.chunks_exact(width))
+    {
+        for (maximum, error) in maxima.iter_mut().zip(row_errors(expected, observed)?) {
+            *maximum = maximum.max(error);
+        }
+    }
+    Ok(maxima)
+}
+
 fn close(actual: f64, expected: f64) -> bool {
     actual.is_finite()
         && actual >= 0.0
@@ -849,15 +954,7 @@ impl Rows {
         )?;
         let values = read_rows(root, entry, shape)?;
         let fp32 = read_rows(root, &entry["fp32"], shape)?;
-        let mut calibrated = [0.0f64; 3];
-        for (expected, observed) in values
-            .chunks_exact(shape[1])
-            .zip(fp32.chunks_exact(shape[1]))
-        {
-            for (maximum, error) in calibrated.iter_mut().zip(row_errors(expected, observed)?) {
-                *maximum = maximum.max(error);
-            }
-        }
+        let calibrated = max_row_errors(&values, &fp32, shape[1])?;
         // The reference derives the allowances from an independent FP32/BF16
         // pair: twice the errors for L-infinity and RMSE by triangle inequality,
         // four times cosine distance (half the squared normalized chord length).
@@ -879,11 +976,24 @@ impl Rows {
         Ok(Self {
             shape,
             values,
+            calibrated,
             limits,
+            limits_v2: None,
         })
     }
 
-    fn verify(&self, observed: &[f32]) -> Result<[f64; 3]> {
+    /// Report the v1 outcome, then let explicit v2 limits decide when loaded.
+    fn decide(&self, grade: impl Fn([f64; 3]) -> Result<()>) -> Result<()> {
+        let v1 = grade(self.limits);
+        let Some(limits) = self.limits_v2 else {
+            return v1;
+        };
+        let v2 = grade(limits);
+        println!("reference limits: v1 {v1:?}, v2 {v2:?}");
+        v2
+    }
+
+    fn verify(&self, observed: &[f32], limits: [f64; 3]) -> Result<[f64; 3]> {
         require(observed.len() == self.values.len(), || {
             format!("wrong observed row count/width, expected {:?}", self.shape)
         })?;
@@ -899,7 +1009,7 @@ impl Rows {
             for (maximum, error) in maxima.iter_mut().zip(errors) {
                 *maximum = maximum.max(error);
             }
-            for ((error, limit), label) in errors.iter().zip(self.limits).zip(labels) {
+            for ((error, limit), label) in errors.iter().zip(limits).zip(labels) {
                 require(*error <= limit, || {
                     format!("row {index} {label}: {error} exceeds calibrated limit {limit}")
                 })?;
@@ -950,10 +1060,14 @@ mod tests {
         entry["limits"] =
             json!({"max_abs":errors[0]*2.,"rmse":errors[1]*2.,"cosine_distance":errors[2]*4.});
         let rows = Rows::load(root, &entry, [2, 3]).unwrap();
-        assert!(rows.verify(&bf16).is_ok());
-        assert!(rows.verify(&[1.3, 2., 3., -2., 3., 4.]).is_err());
-        assert!(rows.verify(&[1., 2., f32::NAN, -2., 3., 4.]).is_err());
-        assert!(rows.verify(&bf16[..5]).is_err());
+        assert!(rows.verify(&bf16, rows.limits).is_ok());
+        assert!(rows
+            .verify(&[1.3, 2., 3., -2., 3., 4.], rows.limits)
+            .is_err());
+        assert!(rows
+            .verify(&[1., 2., f32::NAN, -2., 3., 4.], rows.limits)
+            .is_err());
+        assert!(rows.verify(&bf16[..5], rows.limits).is_err());
         assert!(Rows::load(root, &entry, [3, 2]).is_err());
         let mut altered = entry.clone();
         altered["limits"]["max_abs"] = json!(1.);
@@ -963,6 +1077,85 @@ mod tests {
         assert!(Rows::load(root, &altered, [2, 3]).is_err());
         fs::write(root.join("row.f32le"), [0u8; 24]).unwrap();
         assert!(Rows::load(root, &entry, [2, 3]).is_err());
+    }
+
+    #[test]
+    fn v2_limits_come_from_bound_variant_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, limits) = (temp.path().join("sealed"), temp.path().join("limits"));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&limits).unwrap();
+        let (bf16, fp32) = ([4f32, 1., 0.], [4f32, 1.5, 0.]);
+        let mut logits = blob(&root, "short.logits.bf16.f32le", &bf16);
+        logits["fp32"] = blob(&root, "short.logits.fp32.f32le", &fp32);
+        logits["shape"] = json!([1, 3]);
+        logits["dtype"] = json!("f32le");
+        let base = row_errors(&bf16, &fp32).unwrap();
+        logits["limits"] =
+            json!({"max_abs":base[0]*2.,"rmse":base[1]*2.,"cosine_distance":base[2]*4.});
+        let load = || {
+            let rows = Rows::load_named(&root, &logits, [1, 3], "short.logits").unwrap();
+            vec![Case {
+                name: "short".into(),
+                input_ids: vec![1],
+                position_ids: vec![0],
+                forced_ids: vec![],
+                current_date: String::new(),
+                media: vec![],
+                inputs: Value::Null,
+                logits: rows,
+                projection: None,
+                top_ids: vec![0],
+                margins: vec![3.],
+            }]
+        };
+        let entries = [json!({"logits": logits.clone()})];
+        let publish = |worst: [f32; 3], reference: &str, accepted: bool| {
+            let mut files = serde_json::Map::new();
+            for seed in 1..=8 {
+                let name = format!("v{seed}.short.logits.f32le");
+                let rows = if seed == 5 { worst } else { bf16 };
+                files.insert(name.clone(), blob(&limits, &name, &rows)["sha256"].clone());
+            }
+            let receipt = serde_json::to_vec(&json!({
+                "schema": "glimmer-reference-variants-v2", "accepted": accepted,
+                "plan": {"request": {"kind": "bf16"}}, "references": {"bf16": reference},
+                "files": files,
+            }))
+            .unwrap();
+            fs::write(limits.join("receipt.json"), &receipt).unwrap();
+            sha256_bytes_hex(&receipt)
+        };
+        let apply = |sha: &str, cases: &mut [Case]| {
+            load_limits_v2(&limits, sha, "sealed", &root, &entries, cases, false)
+        };
+
+        // Variants equal to the primary reproduce v1 exactly.
+        let mut cases = load();
+        let sha = publish(bf16, "sealed", true);
+        assert_eq!(apply(&sha, &mut cases).unwrap().len(), 9);
+        assert_eq!(cases[0].logits.limits_v2, Some(cases[0].logits.limits));
+
+        // One wider variant: 0.5 + 1.0 instead of 0.5 + 0.5.
+        let sha = publish([4., 2.5, 0.], "sealed", true);
+        let mut cases = load();
+        let native = [4f32, 2.25, 0.];
+        assert!(cases[0].verify_logits(&native).is_err());
+        apply(&sha, &mut cases).unwrap();
+        assert_eq!(cases[0].logits.limits_v2.unwrap()[0], 1.5);
+        assert!(cases[0].verify_logits(&native).is_ok());
+        assert!(cases[0].verify_logits(&[4., 2.75, 0.]).is_err());
+
+        // Unbound, unaccepted, tampered or missing artifacts are refused.
+        assert!(apply(&"0".repeat(64), &mut load()).is_err());
+        fs::write(limits.join("v3.short.logits.f32le"), [0u8; 12]).unwrap();
+        assert!(apply(&sha, &mut load()).is_err());
+        fs::remove_file(limits.join("v3.short.logits.f32le")).unwrap();
+        assert!(apply(&sha, &mut load()).is_err());
+        let other = publish(bf16, "other", true);
+        assert!(apply(&other, &mut load()).is_err());
+        let rejected = publish(bf16, "sealed", false);
+        assert!(apply(&rejected, &mut load()).is_err());
     }
 
     #[test]

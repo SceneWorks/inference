@@ -84,6 +84,8 @@ class NativeGlimmerMetadata(unittest.TestCase):
             base = f'glimmer-adapter-native-mlx-{route}'
             value.update(policy=base+'-bf16-adapter-v1', offload_policy='sequential')
             _, policy, runner = controller.exact_request('adapter', value, SOURCE)
+            limits = {controller.variants.FIELD: value['bf16_reference']}
+            self.assertEqual(policy, controller.exact_request('adapter', value | limits, SOURCE)[1])
             self.assertEqual(policy, dict(controller.quant_native.MLX_POLICY, childFootprintCapBytes=80 << 30))
             self.assertEqual(runner, controller.exact_request('adapter', dict(value, policy=base+'-v1'), SOURCE)[2])
             for change in (dict(backend='candle-cuda'), dict(layer_residency='sequential'), dict(offload_policy='resident'),
@@ -281,7 +283,7 @@ class NativeGlimmerMetadata(unittest.TestCase):
         shapes={'tap1':[3,2],'tap49':[3,2]}
         inventory={f'target.short.{key}.native.f32le':shape for key,shape in shapes.items()}
         req=request('adapter','mlx','bf16','native-bf16kv',with_draft=False)
-        doc=dict(request=req,adapter={},source={},model={},proof={})
+        doc=dict(request=req,draft=None,adapter={},source={},model={},proof={})
         with (tempfile.TemporaryDirectory() as folder,
               mock.patch.multiple(controller.quant_art,cases=lambda:[case],matrix_shapes=lambda _:shapes),
               mock.patch.multiple(controller.adapter_art,cases=lambda:[case],matrix_shapes=lambda _:shapes),
@@ -309,8 +311,11 @@ class NativeGlimmerMetadata(unittest.TestCase):
             diagnostics={}
             def compare():
                 return controller.verify_child('adapter',doc,output,roots,bindings,'plan',None,diagnostics=diagnostics)
-            with self.assertRaisesRegex(ValueError,'exceeds independent bound') as failure:
-                compare()
+            with mock.patch.object(controller.adapter_fmt,'witness_shapes',return_value={}):
+                with self.assertRaisesRegex(ValueError,'exceeds independent bound') as failure:
+                    compare()
+            self.assertEqual([(entry['matrix'],entry['row'],entry['value'],entry['limits']) for entry in failure.exception.limit_misses
+                              if entry['metric']=='max_abs'],[(key,row,value,dict(v1=.25)) for key in shapes for row,value in ((1,1.),(2,3.))])
             summary=diagnostics.pop('adapter_bound_failures')
             self.assertEqual(set(summary),{'short.tap1','short.tap49'})
             self.assertEqual(summary['short.tap1']['max_abs'],dict(first_row=1,first_observed=1.,limit=.25,
@@ -333,6 +338,74 @@ class NativeGlimmerMetadata(unittest.TestCase):
                 compare()
             self.assertIn('diagnostic unavailable',failure.exception.__notes__[0])
             self.assertEqual(diagnostics,{})
+
+    def test_rejected_draft_lists_every_case_and_plane_and_keeps_timings(self):
+        misses,art,fmt=controller.misses,controller.draft_art,controller.draft_fmt
+        cases=[dict(name=name) for name in ('short','image')]
+        shapes=dict(layer1_attn_post=[2,2],block_hidden=[1,2],candidate_ids=[1,2])
+        source='a'*40
+        req=dict(request('draft','candle-cuda','bf16','native-bf16kv',with_adapter=False),source_sha=source)
+        doc=dict(request=req,draft={},adapter=None,source=dict(revision=source),model={},proof={})
+        plan_sha=controller.hashlib.sha256(controller.canonical(doc)).hexdigest()
+        inventory={f"{case['name']}.{key}.{'i32le' if key=='candidate_ids' else 'f32le'}":shape for case in cases for key,shape in shapes.items()}
+        speed=dict(baseline=dict(elapsed_ns=900,generated_tokens=8),
+                   selected=dict(elapsed_ns=400,generated_tokens=8,proposed_tokens=9,accepted_tokens=6))
+        with (tempfile.TemporaryDirectory() as folder,
+              mock.patch.multiple(fmt,CASES=cases,matrix_shapes=lambda _:shapes),
+              mock.patch.multiple(controller.quant_art,cases=lambda:[],matrix_shapes=lambda _:{}),
+              mock.patch.object(controller,'matrix_inventory',return_value=inventory),
+              mock.patch.object(controller,'expected_inputs',return_value={}),
+              mock.patch.object(controller,'verify_runtime'),mock.patch.object(controller,'verify_generation'),
+              mock.patch.object(controller,'target_comparison')):
+            root=Path(folder);oracle,output=root/'oracle',root/'rows'
+            oracle.mkdir();output.mkdir()
+            def compare_draft(*_):
+                # The frozen comparison stops at the first plane and names no case.
+                for case in cases:
+                    for key in ('layer1_attn_post','block_hidden'):
+                        name=art.matrix_file(case,key)
+                        art.compare_native_matrix(oracle/name,output/name,shapes[key],key)
+            def run(**changed):
+                rows={}
+                for name,shape in inventory.items():
+                    values=[1.]*(shape[0]*shape[1])
+                    (oracle/name).write_bytes(struct.pack(f'<{len(values)}f',*values))
+                    values=changed.get(name.rsplit('.',1)[0].replace('.','_'),values)
+                    (output/name).write_bytes(struct.pack(f'<{len(values)}f',*values))
+                    rows[name]=dict(shape=shape,sha256=controller.digest(output/name))
+                (output/'native.json').unlink(missing_ok=True)
+                controller.write(output/'native.json',dict(schema='glimmer-draft-native-child-v1',request=req,source=doc['source'],model={},
+                    proof={},plan_sha256=plan_sha,bindings={},inputs={},rows=rows,runtime={},generation=dict(sampled=dict(rows=1),speed=speed)))
+                with mock.patch.object(controller,'compare_draft',side_effect=compare_draft):
+                    return controller.verify_child('draft',doc,output,dict(draft_reference=oracle,bf16_reference=oracle),{},plan_sha,None)
+            run()
+            bad=dict(short_layer1_attn_post=[1.,1.,1.,3.],short_block_hidden=[5.,1.],image_layer1_attn_post=[3.,1.,1.,1.])
+            with self.assertRaisesRegex(ValueError,'native DFlash2 layer1_attn_post exceeds') as failure:
+                run(**bad)
+            peaks=[(entry['case'],entry['matrix'],entry['row'],entry['value'],entry['limits']) for entry in failure.exception.limit_misses
+                   if entry['metric']=='peak_relative_abs']
+            limit=lambda key:dict(fixed=fmt.limits_for(key)['peak_relative_abs'])
+            self.assertEqual(peaks,[('short','draft.layer1_attn_post',1,2.,limit('layer1_attn_post')),
+                                    ('short','draft.block_hidden',0,4.,limit('block_hidden')),
+                                    ('image','draft.layer1_attn_post',0,2.,limit('layer1_attn_post'))])
+            coordinate=dict(source_sha=source,run_id=7,run_attempt=1)
+            kept,small=root/'kept',root/'small'
+            misses.retain(failure.exception,kept,output,doc,7,1)
+            _,_,child=misses.verify_retained(kept,coordinate)
+            self.assertEqual(child['generation']['speed'],speed)
+            with mock.patch.dict(misses.MAX_BYTES,{'glimmer-draft-native':8}):
+                misses.retain(failure.exception,small,output,doc,7,1)
+            record=controller.quant_art.read_json(small/'misses.json')
+            self.assertEqual((record['rows']['retained'],len(record['misses'])),(False,len(failure.exception.limit_misses)))
+            # The timings and counts survive an oversized row set.
+            self.assertEqual(record['generation']['speed'],speed)
+            timing=kept/'rows/native.json'
+            timing.write_text(timing.read_text().replace('400','100'))
+            with self.assertRaisesRegex(ValueError,'bytes changed'):
+                misses.verify_retained(kept,coordinate)
+            with self.assertRaises(ValueError) as failure:
+                run(**dict(bad,image_layer1_attn_post=[3.,1.,1.,math.nan]))
+            self.assertFalse(hasattr(failure.exception,'limit_misses'))
 
     def test_rejected_adapter_plane_names_exact_witness_without_publishing_rows(self):
         target,planes=next(iter(adapter.witness_shapes().items()))
@@ -536,7 +609,7 @@ class NativeGlimmerMetadata(unittest.TestCase):
             self.assertEqual((out/'receipt.json').read_bytes(),contents['receipt.json'].encode())
             plan.assert_called_once_with('draft',document['request'],SOURCE,replay=True)
             refs.assert_called_once()
-            replay.assert_called_once_with('draft',out,document,{},1,1)
+            replay.assert_called_once_with('draft',out,document,{},1,1,None)
         with tempfile.TemporaryDirectory() as temporary, mock.patch.object(controller,'git',return_value=SOURCE), \
                 mock.patch.object(controller.native,'repository_identity'), mock.patch.object(controller.adapter_ctrl,'verify_ancestor'), \
                 mock.patch.object(controller.bf16_art,'api',side_effect=(run,meta)), mock.patch.object(controller,'archive_bytes',return_value=data), \

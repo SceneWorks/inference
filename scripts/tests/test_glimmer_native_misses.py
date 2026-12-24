@@ -1,0 +1,304 @@
+"""Rejected native proofs list every miss and keep rows that can be regraded. No model runs."""
+import json
+import math
+from pathlib import Path
+import shutil
+import struct
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from scripts.ci import glimmer_native_misses as misses, glimmer_quant_native as quant_native, glimmer_variants_artifact as art
+
+SOURCE = "a" * 40
+COORDINATE = dict(source_sha=SOURCE, run_id=7, run_attempt=1, artifact_id=9, artifact_sha256="b" * 64)
+CASE = dict(name="short", input_ids=[1], position_ids=[0, 1], forced_ids=[2], media=[])
+SHAPES = {"tap37": [2, 3], "logits": [1, 3]}
+
+
+def pack(values):
+    return struct.pack(f"<{len(values)}f", *values)
+
+
+class Forward(unittest.TestCase):
+    """The real quant controller and frozen verifier over two tiny matrices."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.sealed, self.bf16, self.output = (self.root / name for name in ("sealed", "bf16", "rows"))
+        for folder in (self.sealed, self.bf16, self.output):
+            folder.mkdir()
+        self.primary = {"tap37": [4., 1., 0., 4., 1., 0.], "logits": [4., 1., 0.]}
+        for key, values in self.primary.items():
+            (self.sealed / f"short.{key}.primary.f32le").write_bytes(pack(values))
+            # Every matrix gets max_abs 1.0 under v1.
+            (self.sealed / f"short.{key}.shadow.f32le").write_bytes(pack([4., 1.5, 0.] * (len(values) // 3)))
+        (self.bf16 / "short.logits.bf16.f32le").write_bytes(pack([4., 1., 0.]))
+        request = dict(selection="glimmer-quant-native", source_sha=SOURCE, build="int4")
+        self.document = dict(request=request, source=dict(revision=SOURCE), model={}, proof={})
+        self.bindings = dict(quant_reference_receipt_sha256="c" * 64)
+        self.plan_sha = misses.quant.hashlib.sha256(misses.canonical(self.document)).hexdigest()
+        for active in (patch.object(misses.quant, "cases", return_value=[CASE]),
+                       patch.object(misses.quant, "matrix_shapes", return_value=SHAPES),
+                       patch.object(quant_native, "component_controller", return_value=None),
+                       patch.object(quant_native, "verify_runtime")):
+            active.start()
+            self.addCleanup(active.stop)
+
+    def run_native(self, limits=None, **changed):
+        rows = {}
+        for key, values in (self.primary | changed).items():
+            path = self.output / f"short.{key}.native.f32le"
+            path.write_bytes(pack(values))
+            rows[path.name] = dict(shape=SHAPES[key], sha256=misses.quant.file_digest(path))
+        child = dict(schema="glimmer-quant-native-child-v1", request=self.document["request"], source=self.document["source"],
+                     model={}, proof={}, plan_sha256=self.plan_sha, **self.bindings, rows=rows, runtime={}, generation={},
+                     inputs=dict(short=dict(input_ids=[1], position_ids=[0, 1], media_ranges=[])))
+        (self.output / "native.json").write_text(json.dumps(child))
+        return self.verify(limits)
+
+    def verify(self, limits=None):
+        with patch.object(art, "require_bound"):
+            return quant_native.verify_child(self.document, self.output, self.sealed, self.bf16, self.bindings, self.plan_sha, limits)
+
+    def reject(self, **options):
+        with self.assertRaises(ValueError) as caught:
+            self.run_native(**options)
+        return caught.exception
+
+    def limits(self, scale):
+        matrices = {f"short.{key}": art.measure(self.sealed / f"short.{key}.primary.f32le", self.sealed / f"short.{key}.shadow.f32le",
+                                                {}, shape, key == "logits") for key, shape in SHAPES.items()}
+        for record in matrices.values():
+            record["limits"]["v2"] = [value * scale for value in record["limits"]["v1"]]
+        return dict(report=dict(matrices=matrices), request={}, receipt_sha256="d" * 64)
+
+    def retained(self):
+        error = self.reject(tap37=[4., 2.5, 0., 4., 1., 3.], logits=[1., 4., 0.])
+        folder = self.root / "diagnostic"
+        misses.retain(error, folder, self.output, self.document, 7, 1)
+        return folder
+
+    def regrade(self, folder, scale):
+        bound = self.limits(scale)
+        return misses.regrade(folder, COORDINATE, lambda: quant_native.limit_misses(
+            self.document, folder / "rows", self.sealed, self.bf16, bound), bound)
+
+    def test_a_pass_never_collects(self):
+        with patch.object(misses, "explain") as explain:
+            result = self.run_native()
+        explain.assert_not_called()
+        self.assertEqual(result["cases"][0]["tap37"]["limits"]["max_abs"], 1.)
+        self.assertEqual(result["bf16_fidelity_decision"], misses.quant.fidelity_decision("int4", []))
+
+    def test_every_miss_is_listed_and_the_first_rejection_is_unchanged(self):
+        error = self.reject(tap37=[4., 2.5, 0., 4., 1., 3.], logits=[1., 4., 0.])
+        self.assertTrue(str(error).startswith("short.tap37 native row 0: max_abs 1.5 > 1.0"))
+        table = error.limit_misses
+        peaks = [(entry["matrix"], entry["row"], entry["value"], entry["limits"]) for entry in table if entry["metric"] == "max_abs"]
+        self.assertEqual(peaks, [("tap37", 0, 1.5, dict(v1=1.)), ("tap37", 1, 3., dict(v1=1.)), ("logits", 0, 3., dict(v1=1.))])
+        top, = [entry for entry in table if entry["metric"] == "top_id_margin"]
+        self.assertEqual((top["value"], top["limits"], top["observed_id"], top["reference_id"]), (3., dict(v1=2.), 1, 0))
+        self.assertTrue(all(entry["case"] == "short" and entry["rejected_by"] == ["v1"] for entry in table))
+
+    def test_v2_limits_are_listed_beside_v1(self):
+        with patch.object(art, "native_rows", side_effect=ValueError("v2 miss")):
+            error = self.reject(tap37=[4., 2.5, 0., 4., 1., 3.], limits=self.limits(2.))
+        peaks = [(entry["limits"], entry["rejected_by"]) for entry in error.limit_misses if entry["metric"] == "max_abs"]
+        self.assertEqual(peaks, [(dict(v1=1., v2=2.), ["v1"]), (dict(v1=1., v2=2.), ["v1", "v2"])])
+
+    def test_q8_fidelity_misses_are_listed(self):
+        self.document["request"]["build"] = "mlx_q8"
+        self.plan_sha = "0" * 64
+        (self.bf16 / "short.logits.bf16.f32le").write_bytes(pack([4., 3., 0.]))
+        error = self.reject()
+        self.assertIn("Q8 fidelity", str(error))
+        self.assertIn("bf16_fidelity.max_relative_rmse", {entry["metric"] for entry in error.limit_misses})
+
+    def test_invalid_rows_fail_without_a_table(self):
+        for value in (math.nan, math.inf):
+            # The miss in row 0 does not hide the invalid value behind it.
+            error = self.reject(tap37=[4., 2.5, 0., 4., 1., value])
+            self.assertFalse(hasattr(error, "limit_misses"))
+            misses.retain(error, self.root / "diagnostic", self.output, self.document, 7, 1)
+            self.assertFalse((self.root / "diagnostic").exists())
+        self.run_native()
+        (self.output / "short.tap37.native.f32le").write_bytes(pack([4., 9., 0., 4., 1., 0.]))
+        with self.assertRaisesRegex(ValueError, "hash or exact shape") as caught:
+            self.verify()
+        self.assertFalse(hasattr(caught.exception, "limit_misses"))
+        self.run_native()
+        child = json.loads((self.output / "native.json").read_text())
+        child["rows"]["short.tap37.native.f32le"]["shape"] = [3, 2]
+        (self.output / "native.json").write_text(json.dumps(child))
+        with self.assertRaisesRegex(ValueError, "hash or exact shape"):
+            self.verify()
+
+    def test_retained_rows_can_only_be_reported_under_v2(self):
+        folder = self.retained()
+        record = json.loads((folder / "misses.json").read_text())
+        self.assertIs(record["accepted"], False)
+        self.assertEqual(set(record["files"]), {"plan.json", "rows/native.json", "rows/short.tap37.native.f32le",
+                                                "rows/short.logits.native.f32le"})
+        for scale, remaining in ((1., len(record["misses"])), (100., 0)):
+            report = self.regrade(folder, scale)
+            self.assertEqual(report["missed"], dict(v1=len(record["misses"]), v2=remaining))
+            self.assertEqual((report["report_only"], report["run_accepted"]), (True, False))
+
+    def accepted(self, limits=None, **changed):
+        """The published folder of an accepted proof, which has a receipt and no miss table."""
+        self.run_native(limits, **changed)
+        folder = self.root / "accepted"
+        shutil.copytree(self.output, folder / "rows")
+        (folder / "plan.json").write_bytes(misses.canonical(self.document))
+        (folder / "body.stdout.log").write_text("log")
+        files = {path.relative_to(folder).as_posix(): misses.quant.file_digest(path) for path in folder.rglob("*") if path.is_file()}
+        (folder / "receipt.json").write_text(json.dumps(dict(accepted=True, source=self.document["source"], run_id=7, run_attempt=1,
+                                                             request=self.document["request"], files=files)))
+        return folder
+
+    def test_accepted_rows_can_be_regraded(self):
+        folder = self.accepted(tap37=[4., 1.75, 0., 4., 1., 0.])
+        for scale, count in ((1., 0), (.5, 1)):
+            report = self.regrade(folder, scale)
+            self.assertEqual((report["missed"]["v1"], bool(report["missed"]["v2"]), report["run_accepted"]), (0, bool(count), True))
+        record = folder / "receipt.json"
+        original = record.read_text()
+        for change in (dict(accepted=False), dict(run_id=8), dict(files={})):
+            record.write_text(json.dumps(json.loads(original) | change))
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                misses.verify_retained(folder, COORDINATE)
+        record.write_text(original)
+        (folder / "rows/short.tap37.native.f32le").write_bytes(pack([4., 3., 0., 4., 1., 0.]))
+        with self.assertRaisesRegex(ValueError, "bytes changed"):
+            misses.verify_retained(folder, COORDINATE)
+
+    def test_an_accepted_proof_with_a_v1_miss_must_have_named_v2_limits(self):
+        with patch.object(art, "native_rows", return_value=dict(versions=dict(v1=dict(accepted=False), v2=dict(accepted=True)))), \
+                patch.object(art, "require_native", return_value={}):
+            folder = self.accepted(self.limits(2.), tap37=[4., 2.5, 0., 4., 1., 0.])
+        with self.assertRaisesRegex(ValueError, "does not follow"):
+            self.regrade(folder, 2.)
+        with patch.object(art, "FIELD", "build"):  # Any field the request has.
+            self.assertGreater(self.regrade(folder, 2.)["missed"]["v1"], 0)
+
+    def test_tampered_or_foreign_retained_rows_are_refused(self):
+        folder = self.retained()
+        for change in (dict(source_sha="e" * 40), dict(run_id=8), dict(run_attempt=2)):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "another source, run"):
+                misses.verify_retained(folder, COORDINATE | change)
+        path, record = folder / "rows/short.tap37.native.f32le", folder / "misses.json"
+        raw, original = path.read_bytes(), record.read_text()
+        path.write_bytes(pack([4., 1., 0., 4., 1., 0.]))
+        with self.assertRaisesRegex(ValueError, "bytes changed"):
+            misses.verify_retained(folder, COORDINATE)
+        # Resealing the outer record does not match the child receipt.
+        value = json.loads(original)
+        value["files"]["rows/" + path.name] = misses.quant.file_digest(path)
+        record.write_text(json.dumps(value))
+        with self.assertRaisesRegex(ValueError, "hash or shape"):
+            misses.verify_retained(folder, COORDINATE)
+        path.write_bytes(raw)
+        value = json.loads(original)
+        value["misses"].pop()
+        record.write_text(json.dumps(value))
+        with self.assertRaisesRegex(ValueError, "do not follow"):
+            self.regrade(folder, 1.)
+        value["accepted"] = True
+        record.write_text(json.dumps(value))
+        with self.assertRaises(ValueError):
+            misses.verify_retained(folder, COORDINATE)
+        record.write_text(original)
+        path.unlink()
+        with self.assertRaises(ValueError):
+            misses.verify_retained(folder, COORDINATE)
+
+    def test_the_artifact_is_fetched_only_from_its_exact_failed_run(self):
+        retained, accepted, head = self.retained(), self.accepted(), self.document["source"]["revision"]
+        (retained / "body.stderr.log").write_text("log")
+        run = dict(id=7, run_attempt=1, head_sha=head, event="workflow_dispatch", path=misses.variants_controller().CALLER,
+                   status="completed", conclusion="failure", head_repository=dict(full_name="SceneWorks/inference"))
+        meta = dict(id=9, expired=False, workflow_run=dict(id=7, head_sha=head), digest="sha256:" + "b" * 64,
+                    name=f"glimmer-quant-native-diagnostic-{head}-7-1")
+
+        folder = retained
+
+        def transfer(_aid, path, _cap):
+            with misses.zipfile.ZipFile(path, "w") as archive:
+                for file in folder.rglob("*"):
+                    if file.is_file():
+                        archive.write(file, file.relative_to(folder).as_posix())
+            return "b" * 64
+
+        def fetch(name, **changes):
+            nonlocal folder
+            folder = accepted if meta["name"] == f"glimmer-quant-native-{head}-7-1" else retained
+            with patch.object(misses.bf16, "api", side_effect=[run | changes, meta]), \
+                    patch.object(art, "download", side_effect=transfer):
+                misses.download(COORDINATE, self.root / name)
+        fetch("good")
+        self.assertEqual({path.name for path in (self.root / "good").iterdir()}, {"misses.json", "plan.json", "rows"})
+        misses.verify_retained(self.root / "good", COORDINATE)
+        for index, change in enumerate((dict(conclusion="success"), dict(head_sha="f" * 40), dict(run_attempt=2))):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "exact manual run"):
+                fetch(f"bad{index}", **change)
+        meta["name"] = f"glimmer-quant-native-{head}-7-1"
+        fetch("passed", conclusion="success")
+        self.assertEqual({path.name for path in (self.root / "passed").iterdir()}, {"receipt.json", "plan.json", "rows"})
+        misses.verify_retained(self.root / "passed", COORDINATE)
+        with self.assertRaisesRegex(ValueError, "exact manual run"):
+            fetch("mixed")
+        # Accepted training publishes no rows, so its artifact is never read as rows.
+        meta["name"] = f"glimmer-native-training-{head}-7-1"
+        with self.assertRaisesRegex(ValueError, "exact manual run"):
+            fetch("training", conclusion="success")
+
+    def test_oversized_rows_keep_the_table_and_say_so(self):
+        with patch.dict(misses.MAX_BYTES, {"glimmer-quant-native": 8}):
+            folder = self.retained()
+        record = json.loads((folder / "misses.json").read_text())
+        self.assertIs(record["rows"]["retained"], False)
+        self.assertTrue(record["misses"])
+        self.assertFalse((folder / "rows").exists())
+        with self.assertRaisesRegex(ValueError, "kept no raw rows"):
+            misses.verify_retained(folder, COORDINATE)
+
+
+class FixedLimits(unittest.TestCase):
+    def test_draft_rows_reuse_the_frozen_row_comparison(self):
+        with tempfile.TemporaryDirectory() as folder:
+            reference, observed = Path(folder) / "reference", Path(folder) / "observed"
+            reference.write_bytes(pack([1., 1.] * 3))
+            observed.write_bytes(pack([3., 1., 1., 1., 1., 5.]))
+            table = misses.fixed("short", "draft.block_hidden", reference, observed, [3, 2], "block_hidden")
+            self.assertEqual({entry["row"] for entry in table}, {0, 2})
+            self.assertTrue(all(entry["rejected_by"] == ["fixed"] for entry in table))
+            observed.write_bytes(pack([3., 1., 1., 1., 1., math.nan]))
+            with self.assertRaisesRegex(ValueError, "nonfinite"):
+                misses.fixed("short", "draft.block_hidden", reference, observed, [3, 2], "block_hidden")
+
+
+class Training(unittest.TestCase):
+    def test_every_rejected_logit_row_and_scalar_is_listed(self):
+        spec = misses.training.spec
+        layout = {"sft.logits": dict(offset=0, shape=[2, 2]), "sft.loss": dict(offset=4, shape=[1])}
+        with tempfile.TemporaryDirectory() as folder, patch.object(spec, "layout", return_value=layout), \
+                patch.object(spec, "initial_values", return_value={}), patch.object(spec, "VOCAB", 2), \
+                patch.object(misses.training, "WIDTH", 20):
+            sealed = Path(folder)
+            (sealed / f"{spec.ROLES[0]}.f32le").write_bytes(pack([4., 1., 4., 1., 2.]))
+            (sealed / f"{spec.ROLES[1]}.f32le").write_bytes(pack([4., 1.5, 4., 1.5, 2.25]))
+            self.assertEqual(misses.training_rows(sealed, pack([4., 1.5, 4., 1.5, 2.5]), None), [])
+            data = pack([4., 3., 4., 4., 4.])
+            table = misses.training_rows(sealed, data, None)
+            peaks = [(entry["matrix"], entry["row"], entry["value"], entry["limits"]["v1"]) for entry in table
+                     if entry["metric"] in ("max_abs", "scalar_abs")]
+            self.assertEqual(peaks, [("sft.logits", 0, 2., 1.), ("sft.logits", 1, 3., 1.), ("sft.loss", 0, 2., .5)])
+            with self.assertRaisesRegex(ValueError, "nonfinite"):
+                misses.training_rows(sealed, pack([4., math.nan, 4., 4., 4.]), None)
+
+
+if __name__ == "__main__":
+    unittest.main()

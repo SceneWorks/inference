@@ -35,6 +35,16 @@ class NativeTrainingTests(unittest.TestCase):
             stage.assert_not_called()
         return document
 
+    def test_only_the_numerical_case_takes_v2_limits(self):
+        coordinate = {k: v for k, v in self.ref.items() if k != 'gpu'}
+        coordinate['source_sha'] = ctrl.bridge.git(ctrl.ROOT, 'rev-parse', 'HEAD')
+        named = {ctrl.variants.FIELD: coordinate}
+        document = self.training_plan(dict(self.request, **named))
+        self.assertTrue(set(ctrl.variants.SOURCES) <= set(document['native_files']))
+        self.assertFalse(set(ctrl.variants.SOURCES) & set(self.training_plan(self.request)['native_files']))
+        with self.assertRaisesRegex(ValueError, 'diagnostic'):
+            ctrl.exact_request(dict(self.request, mode='supervised', **named), self.source)
+
     def test_all_native_modes_bind_complete_inventory_and_exact_readers(self):
         def item(path, sha=None):
             packet = dict(display=str(path), os_encoded_hex=str(path).encode().hex())
@@ -454,8 +464,10 @@ class NativeTrainingTests(unittest.TestCase):
         self.assertEqual(set(workflow[True]),{'workflow_call'})
         self.assertTrue(all(job['if']=="github.event_name == 'workflow_dispatch'" for job in workflow['jobs'].values()))
         uploads = [step for step in workflow['jobs']['native']['steps'] if 'actions/upload-artifact' in step.get('uses','')]
-        self.assertEqual(len(uploads),2)
-        failure = uploads[1]
+        self.assertEqual(len(uploads),3)
+        self.assertEqual((uploads[1]['if'], uploads[1]['with']['path']),
+                         ('failure()', '${{ runner.temp }}/glimmer-native-training-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}'))
+        failure = uploads[2]
         self.assertIn('failure()', failure['if'])
         self.assertTrue(failure['continue-on-error'])
         for backend in ('mlx', 'cuda'):
@@ -544,6 +556,12 @@ class NativeTrainingTests(unittest.TestCase):
             self.assertEqual(json.loads(reject(ValueError('sft.logits: max abs, RMSE, cosine distance private'))),
                              dict(first_failed_field=0,**stats))
             self.assertEqual(reject(ValueError('private child error')),'')
+            with patch.object(a, 'checked_result', side_effect=[ValueError('private child error'), {}]), \
+                    patch.object(ctrl.misses, 'training_rows', return_value=['miss']) as table:
+                with self.assertRaises(ValueError) as caught:
+                    ctrl.child_result(dict(request=self.request),out,dict(manifest=packet['manifest']),ref,expected)
+                self.assertEqual(caught.exception.limit_misses, ['miss'])
+                table.assert_called_once_with(ref, observed, None)
             with patch.object(ctrl, 'report_rejection', side_effect=BrokenPipeError('private diagnostic')) as report:
                 primary = ValueError('sft.loss: scalar error private')
                 self.assertEqual(reject(primary), '')
