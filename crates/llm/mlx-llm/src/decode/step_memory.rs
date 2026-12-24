@@ -157,6 +157,8 @@ thread_local! {
     static LEDGER: RefCell<Option<Ledger>> = const { RefCell::new(None) };
     #[cfg(test)]
     static RELEASED: RefCell<Option<Vec<&'static str>>> = const { RefCell::new(None) };
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    static TOTAL: std::cell::Cell<(usize, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// While it lives, the steps of this thread stay inside `prices`.
@@ -171,11 +173,24 @@ impl StepMemory {
         }
     }
 
-    /// How often the cache was released between steps so far.
+    /// How often this request released the cache between steps so far.
     #[cfg(test)]
     pub(crate) fn releases() -> usize {
         LEDGER.with_borrow(|l| l.as_ref().map_or(0, |l| l.releases))
     }
+}
+
+#[cfg(all(test, feature = "model-inference-proof"))]
+impl StepMemory {
+    pub(crate) fn limit() -> u64 {
+        LEDGER.with_borrow(|l| l.as_ref().map_or(0, |l| l.prices.limit))
+    }
+}
+
+/// Every release of this thread and the nanoseconds they took, over all requests.
+#[cfg(all(test, feature = "model-inference-proof"))]
+pub(crate) fn released() -> (usize, u64) {
+    TOTAL.get()
 }
 
 impl Drop for StepMemory {
@@ -187,7 +202,14 @@ impl Drop for StepMemory {
 fn before(admit: impl FnOnce(&mut Ledger) -> crate::Result<bool>) -> crate::Result<()> {
     let release = LEDGER.with_borrow_mut(|l| l.as_mut().map_or(Ok(false), admit))?;
     if release {
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let start = std::time::Instant::now();
         release_cache()?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        TOTAL.with(|t| {
+            let (n, ns) = t.get();
+            t.set((n + 1, ns + start.elapsed().as_nanos() as u64));
+        });
     }
     Ok(())
 }

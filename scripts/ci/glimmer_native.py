@@ -124,8 +124,8 @@ def policy_for(kind, request):
         key=f"glimmer-quant-native-gpu{parity.POLICIES[value]['card']}-v1"
         return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
     if kernel_probe.route(kind,request) is not None:
-        key=f'glimmer-quant-native-gpu{kernel_probe.POLICIES[value][0]}-v1'
-        return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
+        key=kernel_probe.guard_policy(value)
+        return quant_native.POLICIES[key],[*quant_native.runner_for(dict(request,policy=key)),*kernel_probe.extra_labels(value)]
     if components.route(kind,request) is not None:
         key=f'glimmer-quant-native-gpu{components.card(request)}-v1'
         return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
@@ -308,7 +308,7 @@ def plan(kind,request,source,*,replay=False):
     probe=kernel_probe.route(kind,request)
     if probe is not None:
         bound[kernel_probe.FIELD]=probe
-        common.extend(kernel_probe.SOURCES)
+        common.extend(kernel_probe.sources(request['policy']))
     component_case=components.route(kind,request)
     if component_case is not None:
         bound[components.FIELD]=component_case
@@ -1413,6 +1413,8 @@ def execute(kind,document):
             write(diagnostic,dict(accepted=False,kind=prefix,source_sha=source,run_id=run,run_attempt=attempt,failure=type(error).__name__,**diagnostics))
         if not q8_only and not window_only:
             quant_native.copy_diagnostics(work,out,diagnostic.parent,policy)
+        if kernel_probe.active(document):
+            kernel_probe.retain(out,diagnostic.parent,error)
         misses.retain(error,diagnostic.parent,child,document,run,attempt)
         raise
 

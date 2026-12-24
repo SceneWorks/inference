@@ -1,7 +1,7 @@
 //! Dedicated sealed MLX proof. All captures observe the same model and
 //! generation paths as the normal provider. The controller grades the rows.
 use super::glimmer_proof::glimmer_native::NativeProof;
-use super::glimmer_proof::{packed, proof_spec, reference};
+use super::glimmer_proof::{packed, proof_spec, record, reference};
 use super::*;
 use crate::models::BlockDraft;
 use crate::primitives::nn::to_f32_host;
@@ -151,6 +151,8 @@ fn run(selection: &str) {
         draft.is_some()
     );
     let parity = proof.plan.get("mlx_q8_parity").is_some();
+    let probe = proof.plan.get("kernel_probe").is_some();
+    assert_eq!(probe, req["policy"] == serving::speed::POLICY);
     let mut estimate = runtime.admission.unwrap().required_bytes;
     let mut settled = None;
     if let Some(verified) = draft {
@@ -179,7 +181,7 @@ fn run(selection: &str) {
             assert!((1..=BF16_DRAFT_SETTLED_MAX).contains(&bytes));
             settled = Some(bytes);
         }
-        if !parity {
+        if !parity && !probe {
             body::draft(&proof, model, block);
             mlx_rs::memory::clear_cache();
         }
@@ -224,6 +226,10 @@ fn run(selection: &str) {
         );
         q8_parity::diagnostic(&provider, &proof);
         None
+    } else if probe {
+        assert!(draft.is_some() && adapter.is_none() && mode == Mode::MlxQ8);
+        assert!(!layers.is_sequential() && !vision.is_sequential());
+        Some(serving::speed::diagnostic(&provider, &proof))
     } else if diagnostic {
         assert!(adapter.is_some() && draft.is_none() && mode == Mode::Bf16);
         assert!(!layers.is_sequential() && vision.is_sequential());
@@ -292,15 +298,35 @@ fn run(selection: &str) {
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     });
-    let observation = json!({"build":build,"mode":name,"repo":base.repository(),"revision":base.revision(),
-        "load_required_bytes":estimate,"working_room_bytes":runtime.admission.unwrap().working_room_bytes,
-        "peak_allocated_bytes":mlx_rs::memory::get_peak_memory(),"settled_load_footprint_bytes":settled,
-        "config_sha256":base.config_sha256(),"device":"mlx-metal","local_kv":"bf16","global_kv":global,
-        "activation":activation,"layer_residency":placement(layers.is_sequential()),"offload_policy":placement(vision.is_sequential()),
-        "draft_precision":precision,"draft_sha256":weights,"draft_revision":draft.map(|d|&d.plan().tier().artifact().revision),
-        "supports_lora_adapter":provider.descriptor().capabilities.supports_lora_adapter,
-        "bf16_transfer":transfer,"adapter_transfer_refusal":refusal,"adapter_digest":adapter.map(|a|&a.adapter_digest),"adapter_origin":origin,"adapter_base_revision":adapter.map(|_|base.origin().revision())});
-    if let Some(generation) = generation {
+    let observation = record::Observation {
+        build,
+        mode: name,
+        repo: base.repository(),
+        revision: base.revision(),
+        config_sha256: base.config_sha256(),
+        load_required_bytes: estimate,
+        working_room_bytes: runtime.admission.unwrap().working_room_bytes,
+        peak_allocated_bytes: mlx_rs::memory::get_peak_memory(),
+        settled_load_footprint_bytes: settled,
+        global_kv: global,
+        activation,
+        layer_residency: placement(layers.is_sequential()),
+        offload_policy: placement(vision.is_sequential()),
+        draft_precision: precision,
+        draft_sha256: weights,
+        draft_revision: draft.map(|d| d.plan().tier().artifact().revision.as_str()),
+        supports_lora_adapter: provider.descriptor().capabilities.supports_lora_adapter,
+        bf16_transfer: transfer,
+        adapter_transfer_refusal: refusal,
+        adapter_digest: adapter.map(|a| a.adapter_digest.as_str()),
+        adapter_origin: origin,
+        adapter_base_revision: adapter.map(|_| base.origin().revision()),
+    }
+    .json();
+    if let (true, Some(generation)) = (probe, &generation) {
+        record::speed::publish("runtime", &observation);
+        proof.finish_speed(observation, generation.clone()).unwrap();
+    } else if let Some(generation) = generation {
         proof.finish(observation, generation).unwrap();
     } else {
         image::finish(&proof, &observation);
