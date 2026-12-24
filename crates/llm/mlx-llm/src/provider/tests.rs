@@ -7749,6 +7749,20 @@ fn resident_quantization_follows_the_affine_bit_width() {
     );
 }
 
+/// SW-7690: the width of MLX's vector kernel does not bound a target that verifies row by row. Its
+/// step scratch is priced for the longest block, which holds the anchor too.
+#[test]
+fn a_target_that_verifies_by_row_takes_the_dense_draft_range() {
+    use core_llm::ResidentQuantization as R;
+    let most = core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH;
+    for resident in [R::Bits(8), R::Unknown] {
+        assert_eq!(block_verify_bound(1, resident, true), most);
+        assert_eq!(block_verify_bound(1, resident, false), 1);
+    }
+    assert_eq!(block_verify_bound(1, R::Dense, false), most);
+    assert!(u64::from(most) < mlx_layers::glimmer_q8::STEP_ROWS);
+}
+
 /// SW-7200: the provider looks `auto`'s block-draft decision up by the resident draft's own format
 /// and the target's resident quantization, and passes the result to the resolver — no block
 /// draft, no preference.

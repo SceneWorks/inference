@@ -6543,7 +6543,7 @@ mod tests {
             row_narrowing(mode, cached, shape) == MaskNarrowing::CausalByRow
         };
         for mode in [Some(Mode::MlxQ8), Some(Mode::Bf16)] {
-            for rows in [2, 4] {
+            for rows in [2, 4, 13] {
                 assert!(choice(mode, 1, &[1, rows, 8]));
             }
             for group in [2, 3, 4] {

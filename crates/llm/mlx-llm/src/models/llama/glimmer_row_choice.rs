@@ -171,7 +171,7 @@ pub(crate) fn verify() -> Result<()> {
     })
 }
 
-/// Compute a full-size local or global layer for blocks of two and four rows and
+/// Compute a full-size local or global layer for blocks of 2, 4 and 13 rows and
 /// for groups of two, three and four sequences whose caches hold different
 /// numbers of keys, on both sides of the 2,047 and 4,096 key kernels. Each row
 /// must repeat its own ordinary step.
@@ -198,7 +198,9 @@ pub(crate) fn compare_group(
     } else {
         [4096, 2047, 4095, 9]
     };
-    let x = noise(&[4, 1, dims[3]])?;
+    // The anchor and the most drafts a block may hold.
+    let most = core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH as i32 + 1;
+    let x = noise(&[most, 1, dims[3]])?;
     let kv = cached
         .iter()
         .map(|&n| Ok((noise(&[1, 2, n, dims[2]])?, noise(&[1, 2, n, dims[2]])?)))
@@ -249,10 +251,10 @@ pub(crate) fn compare_group(
             )?)
         };
         let mut lone = Vec::new();
-        for row in 0..4 {
+        for row in 0..most {
             lone.extend(run(&mut alone, row..row + 1, MaskNarrowing::Causal)?);
         }
-        for n in [2, 4] {
+        for n in [2, 4, most] {
             let block = run(&mut cache(i)?, 0..n, MaskNarrowing::CausalByRow)?;
             let differ = block.iter().zip(&lone).filter(|(a, b)| a != b).count();
             assert_eq!(block.len(), (n * dims[3]) as usize);
@@ -277,6 +279,8 @@ pub(crate) fn compare_group(
             assert_eq!(differ, 0, "{name}: sequence {i} of {group} left its step");
         }
     }
-    println!("Glimmer {name}: blocks and groups of up to 4 rows repeat their lone steps");
+    println!(
+        "Glimmer {name}: blocks of up to {most} rows and groups of up to 4 repeat their lone steps"
+    );
     Ok(())
 }

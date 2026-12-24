@@ -1267,6 +1267,34 @@ mod tests {
         });
     }
 
+    /// The largest verified block, at every count of accepted drafts, on both sides of a full window.
+    #[test]
+    fn glimmer_local_tiles_roll_back_the_largest_verified_block() {
+        on_cpu(|| {
+            let range = |a: i32, b: i32| (a..b).map(|i| i as f32).collect::<Vec<_>>();
+            let rows = core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH as i32 + 1;
+            for cached in [9, 2040, 2047, 2048, 3000] {
+                for committed in 1..=rows {
+                    let mut cache = ContiguousKvCache::with_windows(vec![Some(2048), None]);
+                    let append = |cache: &mut ContiguousKvCache, a: i32, b: i32| {
+                        let k = Array::from_slice(&range(a, b), &[1, 1, b - a, 1]);
+                        let (local, _) = cache.update(0, &k, &k).unwrap();
+                        let (global, _) = cache.update(1, &k, &k).unwrap();
+                        assert_eq!(host(&local), range((a - 2047).max(0), b));
+                        assert_eq!(host(&global), range(0, b));
+                    };
+                    append(&mut cache, 0, cached);
+                    cache.begin_speculation().unwrap();
+                    append(&mut cache, cached, cached + rows);
+                    let end = cached + committed;
+                    cache.truncate(end).unwrap();
+                    assert_eq!(cache.offset(), end);
+                    append(&mut cache, end, end + 1);
+                }
+            }
+        });
+    }
+
     #[test]
     fn first_update_stores_and_returns_input() {
         on_cpu(|| {

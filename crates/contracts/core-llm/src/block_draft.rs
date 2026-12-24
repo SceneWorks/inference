@@ -1533,6 +1533,12 @@ pub fn measured_block_draft_depth(
         // default (clamped to 7); MTP 83.6 / 82.8, plain 93.7 / 94.2. Depth 6 has the best mean
         // (137.8) and the best slower case (135.1).
         (Backend::CandleCuda, BlockDraftFamily::Qwen4, Format::DFlash2, R::Dense) => Some(6),
+        // Muse Glimmer 1.5 30B Q8 on the M5 Max, run 51641135050: a block of two rows took 170 ms
+        // and one of four 380 ms, against 96 ms for a plain step. So one draft is the least slow
+        // until the packed products of a block share a read of their weight.
+        (Backend::Mlx, BlockDraftFamily::Glimmer, Format::DFlash2, R::Bits(8) | R::Unknown) => {
+            Some(1)
+        }
         _ => None,
     }
 }

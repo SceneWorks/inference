@@ -52,10 +52,12 @@ pub(super) fn check_profiles(
 ) {
     // The fourth, explicit block lane runs after the ordinary three-lane
     // batch. Price the entire 2048-token generation budget on the long
-    // prompt, including depth one and a whole extra block of dense KV.
+    // prompt, including the deepest draft and a whole extra block of dense KV.
     let row = g::NUM_LAYERS * g::KV_HEADS * g::HEAD_DIM * 2 * 2;
     let overshoot = crate::primitives::kv_cache::KV_BLOCK_TOKENS as usize * row
-        + (g::HIDDEN_SIZE + g::VOCAB_SIZE) * 2;
+        + core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH as usize
+            * (g::HIDDEN_SIZE + g::VOCAB_SIZE)
+            * 2;
     let long_target =
         glimmer::request_bytes(cfg, long, GENERATION, glimmer::proof_geometry(), 0, 1, None)
             .unwrap()

@@ -8038,12 +8038,11 @@ impl LlamaProvider {
         draft_max: u32,
     ) -> core_llm::ProposerCapabilities {
         let resident = self.model.resident_quantization();
-        let base_bound = core_llm::verify_depth_bound(&self.descriptor.capabilities);
-        let verify_bound = if resident == core_llm::ResidentQuantization::Dense {
-            base_bound.max(core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH)
-        } else {
-            base_bound
-        };
+        let verify_bound = block_verify_bound(
+            core_llm::verify_depth_bound(&self.descriptor.capabilities),
+            resident,
+            matches!(&self.model, Decoder::Causal(m) if m.decodes_by_row()),
+        );
         core_llm::measured_block_draft_capabilities(
             verify_bound,
             draft_max,
@@ -11869,6 +11868,17 @@ fn resident_quantization(quantized: bool, bits: Option<i32>) -> core_llm::Reside
         (false, _) => core_llm::ResidentQuantization::Dense,
         (true, Some(bits)) => core_llm::ResidentQuantization::Bits(bits),
         (true, None) => core_llm::ResidentQuantization::Unknown,
+    }
+}
+
+/// The most drafts a verified block may hold. `base` is the width of MLX's vector attention kernel
+/// ([`speculative_max_depth`]). It does not bind a dense target, nor one that computes the attention
+/// of each block row by itself (`by_row`). A slower depth is the caller's choice.
+fn block_verify_bound(base: u32, resident: core_llm::ResidentQuantization, by_row: bool) -> u32 {
+    if by_row || resident == core_llm::ResidentQuantization::Dense {
+        base.max(core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH)
+    } else {
+        base
     }
 }
 

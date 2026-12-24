@@ -675,7 +675,10 @@ pub(super) fn request_bytes(
     glimmer: Option<&Runtime>,
 ) -> Option<u64> {
     let total = (prompt as u64).checked_add(new as u64)?;
-    let active = prompt.min(qwen4::prefill_tokens() as usize);
+    // A verified block can hold more rows than a short prompt.
+    let active = prompt
+        .min(qwen4::prefill_tokens() as usize)
+        .max(width as usize + 1);
     let kv = kv_bytes(cfg, total, geometry.element_bytes, glimmer)?;
     let attention = prefill_attention_tile_bytes(
         total,
@@ -715,12 +718,11 @@ pub(super) fn request_bytes(
         g::SLIDING_WINDOW as u64 + active as u64,
     ])?;
     let gate = checked_product([active as u64, geometry.query_heads, geometry.head_dim, 4, 3])?;
-    let active_rows = active.max(width as usize + 1);
     let adapter = match glimmer.and_then(|r| r.adapter_memory) {
-        Some(m) => m.workspace_bytes(active_rows).ok()?,
+        Some(m) => m.workspace_bytes(active).ok()?,
         None => 0,
     };
-    let packed = packed::workspace(mode, active_rows, total.checked_add(width as u64)?)?;
+    let packed = packed::workspace(mode, active, total.checked_add(width as u64)?)?;
     checked_sum([
         base,
         runtime,
@@ -1049,6 +1051,25 @@ mod tests {
                 assert!(super::draft::probe(&broken, Variant::Bf16).is_err());
                 assert!(LlamaProvider::load_memory_estimate(&broken).is_err());
             }
+        }
+    }
+
+    /// The largest block of drafts counts its own rows when the prompt is shorter.
+    #[test]
+    fn glimmer_prices_every_row_of_a_verified_block() {
+        let raw = serde_json::from_str(include_str!(
+            "../../../../contracts/core-llm/src/glimmer/config.json"
+        ))
+        .unwrap();
+        let cfg = ModelConfig::from_json(&raw).unwrap();
+        let bytes = |prompt: usize, width| {
+            let new = 100 - prompt as u32;
+            request_bytes(&cfg, prompt, new, proof_geometry(), 0, width, None).unwrap()
+        };
+        let most = core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH;
+        assert_eq!(bytes(5, most), bytes(most as usize + 1, most));
+        for depth in 1..most {
+            assert!(bytes(5, depth) < bytes(5, depth + 1));
         }
     }
 
