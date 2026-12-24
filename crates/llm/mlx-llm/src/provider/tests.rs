@@ -7750,7 +7750,8 @@ fn resident_quantization_follows_the_affine_bit_width() {
 }
 
 /// SW-7690: a target that verifies row by row takes every depth up to the largest by request. A
-/// deeper request runs at the largest and says so. The recommended depth and `auto` stay at one.
+/// deeper request runs at the largest and says so. `auto` keeps prompt lookup at one draft and a Q8
+/// target's block draft at the depth measured fastest.
 #[test]
 fn a_target_that_verifies_by_row_takes_the_dense_draft_range() {
     use core_llm::{BlockDraftFormat, ResidentQuantization as R, Speculative};
@@ -7807,7 +7808,7 @@ fn a_target_that_verifies_by_row_takes_the_dense_draft_range() {
             if dense {
                 (block.recommended_depth, most)
             } else {
-                (1, 1)
+                (3, 3)
             }
         );
         assert_eq!(plan.candidate(ProposerKind::None).unwrap().max_depth, 0);
