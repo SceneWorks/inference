@@ -12,7 +12,8 @@ use core_llm::{
 };
 use serde_json::Value;
 
-fn assistant(variant: Variant) -> (DraftPlan, u64, u64) {
+/// The plan, its load, and its request with the part that only a proposed block holds.
+fn assistant(variant: Variant) -> (DraftPlan, u64, [u64; 2]) {
     let (tier, config) = match variant {
         Variant::Bf16 | Variant::MlxQ8 => (
             DraftTier::Bf16,
@@ -37,7 +38,8 @@ fn assistant(variant: Variant) -> (DraftPlan, u64, u64) {
     let load = BlockDraft::glimmer_load_bytes(&plan).unwrap();
     let request =
         BlockDraft::glimmer_request_bytes(&plan, GENERATION).unwrap() + (raw_head + taps) as u64;
-    (plan, load, request)
+    let block = BlockDraft::glimmer_block_bytes(&plan, GENERATION).unwrap();
+    (plan, load, [request, block])
 }
 
 pub(super) fn check_profiles(
@@ -82,10 +84,10 @@ pub(super) fn check_profiles(
             "mlx_q8",
             Variant::MlxQ8,
             dense.len() + affine,
-            70_850_326_392,
+            70_847_131_512,
             66,
         ),
-        ("int4", Variant::Int4, int4.len(), 45_781_275_720, 56),
+        ("int4", Variant::Int4, int4.len(), 46_036_169_800, 56),
     ] {
         let files = manifest["builds"]
             .as_array()
@@ -124,7 +126,7 @@ pub(super) fn check_profiles(
         let factors = adapter.load_peak_bytes().unwrap() + adapter.workspace_bytes(active).unwrap();
         // BF16's 80 GiB policy permits the standalone adapter only. Packed
         // profiles charge both optional components, even in isolation.
-        let (plan, draft_load, draft_request) = assistant(variant);
+        let (plan, draft_load, [draft_request, draft_block]) = assistant(variant);
         let draft = if variant == Variant::Bf16 {
             // The 85 GiB route materializes the original BF16 assistant
             // before any tower load or serving workspace. Count its full
@@ -143,15 +145,21 @@ pub(super) fn check_profiles(
             let retained =
                 plan.payload_bytes() + crate::primitives::weights::MATERIALIZE_PACE_SLACK_BYTES;
             let serving = load + retained + views + workspace + capture + draft_request;
-            assert_eq!(draft_request, 761_569_024);
-            assert_eq!(serving, 88_886_317_000);
-            assert_eq!(serving + factors, 90_563_600_328);
+            assert_eq!(draft_request, 1_016_463_104);
+            assert_eq!(serving, 89_141_211_080);
+            assert_eq!(serving + factors, 90_818_494_408);
             let after_load = tower + views + workspace + capture + draft_request + factors;
             assert_eq!((85_u64 << 30) - after_load, BF16_DRAFT_SETTLED_MAX);
             assert!(loading.max(serving + factors) <= 85 << 30);
             0
         } else {
-            draft_load + draft_request
+            // MLX Q8 prices the block's scratch by phase, below.
+            let by_phase = if variant == Variant::MlxQ8 {
+                draft_block
+            } else {
+                0
+            };
+            draft_load + draft_request - by_phase
         };
         let extra = match variant {
             Variant::Int4 => glimmer::packed::workspace(
@@ -181,8 +189,13 @@ pub(super) fn check_profiles(
                     )
                     .unwrap()
                 };
-                let peak =
+                let prefill =
                     (long_target + extra(active, long)).max(batch + extra(media_rows, media_rows));
+                // The block lane runs alone, after the batch. A block is proposed and verified
+                // only after that lane's prefill, which holds none of the block's FP32 scratch.
+                let block = long_target + extra(plan.config().block_size, long) + draft_block;
+                let peak = prefill.max(block);
+                println!("Glimmer mlx_q8 prefill {prefill} block {block}");
                 2 * glimmer::affine_vision_bytes() + (peak - batch)
             }
             _ => 0,
@@ -223,7 +236,7 @@ pub(super) fn check_profiles(
             )
             .unwrap();
             let staged_peak = peak - load + staged_load;
-            assert_eq!(staged_peak, 35_917_692_792);
+            assert_eq!(staged_peak, 35_914_497_912);
             assert!(staged_peak <= 34 << 30);
         }
     }
