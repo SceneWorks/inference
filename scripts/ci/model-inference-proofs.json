@@ -314109,6 +314109,72 @@
     "package": "mlx-llm",
     "target": "mlx_llm",
     "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "models::dflash2::tests::only_a_glimmer_dflash2_draft_rounds_its_arithmetic_once",
+    "source": "crates/llm/mlx-llm/src/models/dflash2/tests.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/models/dflash2/tests.rs::models::dflash2::tests::only_a_glimmer_dflash2_draft_rounds_its_arithmetic_once; tiny random drafts built in code",
+    "configuration_source": "crates/llm/mlx-llm/src/models/dflash2/tests.rs::models::dflash2::tests::only_a_glimmer_dflash2_draft_rounds_its_arithmetic_once",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/models/dflash2/tests.rs::models::dflash2::tests::only_a_glimmer_dflash2_draft_rounds_its_arithmetic_once",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-cpu"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "models::dflash2::tests::a_dspine_draft_keeps_the_stock_layer_arithmetic",
+    "source": "crates/llm/mlx-llm/src/models/dflash2/tests.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/models/dflash2/tests.rs::models::dflash2::tests::a_dspine_draft_keeps_the_stock_layer_arithmetic; tiny random drafts built in code",
+    "configuration_source": "crates/llm/mlx-llm/src/models/dflash2/tests.rs::models::dflash2::tests::a_dspine_draft_keeps_the_stock_layer_arithmetic",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/models/dflash2/tests.rs::models::dflash2::tests::a_dspine_draft_keeps_the_stock_layer_arithmetic",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-cpu"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
     "fqn": "models::dspine::tests::a_draft_loaded_from_disk_releases_its_sources_and_matches_the_resident_build",
     "execution_role": "direct",
     "backend": "mlx",

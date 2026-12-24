@@ -48,7 +48,8 @@ pub(crate) fn rows_from(a: &Array, start: i32, axis: i32) -> Result<Array> {
 }
 
 /// Whether `cfg` is the official Glimmer draft's. Only that draft rotates in FP32 and rounds each
-/// norm, SiLU and kernel projection once, as its reference does (SW-7690).
+/// norm, SiLU and kernel projection once, as its reference does (SW-7690). The norm's FP32 sum
+/// also has its reference's order, except for fewer than 16 rows of the hidden width.
 pub(crate) fn glimmer_arithmetic(cfg: &BlockDraftConfig) -> bool {
     cfg.verifier_family == Some(core_llm::BlockDraftFamily::Glimmer)
         && cfg.head_dim == core_llm::glimmer::HEAD_DIM
@@ -775,28 +776,29 @@ impl BlockDraft {
     }
 
     /// The draft's own request plus its FP32 kernel projections. The kernels read the BF16 weight
-    /// and hold only the copies of split rows. With them switched off, MLX widens every weight of
-    /// the lazily built block at once.
+    /// and hold only the copies of split rows, for the whole lazily built block. With them
+    /// switched off, MLX widens the weight, and each norm evaluates the block so far
+    /// (`rms_norm_vector`), so one widened projection is live at a time.
     pub fn glimmer_request_bytes(
         plan: &core_llm::glimmer::draft::DraftPlan,
         max_new_tokens: u32,
     ) -> Option<u64> {
         let rows = u64::from(max_new_tokens.min(plan.config().max_depth())) + 1;
-        let fused = crate::switches::GDN_KERNEL.enabled();
-        plan.tensors()
+        let tensors = plan.tensors();
+        let shapes = tensors
             .iter()
             .filter(|(name, _)| name.ends_with(".kernel_projection.weight"))
-            .try_fold(
-                plan.request_bytes(max_new_tokens)?,
-                |sum, (_, (_, shape))| {
-                    let (out, input) = (shape[0] as u64, shape[1] as u64);
-                    sum.checked_add(if fused {
-                        rows * (2 * input + 4 * out)
-                    } else {
-                        4 * (out * input + rows * (input + out))
-                    })
-                },
-            )
+            .map(|(_, (_, shape))| (shape[0] as u64, shape[1] as u64));
+        let projections = if crate::switches::GDN_KERNEL.enabled() {
+            shapes
+                .map(|(out, input)| rows * (2 * input + 4 * out))
+                .sum()
+        } else {
+            shapes
+                .map(|(out, input)| 4 * (out * input + rows * (input + out)))
+                .max()?
+        };
+        plan.request_bytes(max_new_tokens)?.checked_add(projections)
     }
 
     /// The parsed config.

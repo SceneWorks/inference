@@ -543,7 +543,8 @@ const STOCK: Arithmetic = Arithmetic {
     kernel: |x, w| matmul(x, w.swap_axes(0, 1).unwrap()).unwrap(),
 };
 
-/// The same three in FP32 with one rounding each. The norm's sum follows its reference's order.
+/// The same three in FP32 with one rounding each. The norm sums 32 lanes, as PyTorch does for
+/// rows of 128 values and for 16 or more rows of 6,656. It gives fewer such rows 64 to 512 lanes.
 const ROUNDS_ONCE: Arithmetic = Arithmetic {
     norm: |x, w| crate::primitives::nn::rms_norm_vector(x, Some(&f32(w).unwrap()), EPS).unwrap(),
     gated: |gate, up| {
@@ -678,6 +679,7 @@ fn uneven_norms(mut tensors: HashMap<String, Array>) -> HashMap<String, Array> {
 /// SW-7690: only the Glimmer draft rounds its norms, SiLU and kernel projections once. A DFlash2
 /// draft of any other family keeps MLX's own BF16 operations, bit for bit, through a whole block.
 #[test]
+#[ignore = "model inference; explicit model-proof workflow"]
 fn only_a_glimmer_dflash2_draft_rounds_its_arithmetic_once() {
     use core_llm::BlockDraftFamily::{Gemma4, Glimmer, Qwen35};
     mlx_rs::with_new_default_stream(Stream::cpu(), || {
@@ -732,11 +734,35 @@ fn only_a_glimmer_dflash2_draft_rounds_its_arithmetic_once() {
                 }
             }
         }
+        crate::model_inference_device::record_model_inference_device();
+    });
+    println!("MODEL_INFERENCE_BODY_COMPLETED models::dflash2::tests::only_a_glimmer_dflash2_draft_rounds_its_arithmetic_once");
+}
+
+/// SW-7690: only a Glimmer draft is built to widen its kernel projections. This builds the drafts
+/// and runs none of them; the two model proofs beside it compare whole blocks.
+#[test]
+fn only_a_glimmer_dflash2_draft_is_built_to_round_once() {
+    use core_llm::BlockDraftFamily::{Gemma4, Glimmer, Qwen35};
+    mlx_rs::with_new_default_stream(Stream::cpu(), || {
+        for family in [None, Some(Gemma4), Some(Qwen35), Some(Glimmer)] {
+            let draft = arithmetic_draft(family);
+            let once = family == Some(Glimmer);
+            for l in &draft.layers {
+                assert_eq!([l.attention_conv.fp32, l.mlp_conv.fp32], [once; 2]);
+            }
+            let (x, w) = (rows_of(5, 4, 128), &draft.layers[0].body.input_layernorm);
+            let got = bits(&crate::models::block_draft::draft_norm(&draft.cfg, &x, w).unwrap());
+            let [stock, rounded] = [STOCK, ROUNDS_ONCE].map(|a| bits(&(a.norm)(&x, w)));
+            assert_ne!(stock, rounded);
+            assert!(got == if once { rounded } else { stock }, "{family:?}");
+        }
     });
 }
 
 /// SW-7690: a DSpine draft shares the layer body and keeps its stock arithmetic.
 #[test]
+#[ignore = "model inference; explicit model-proof workflow"]
 fn a_dspine_draft_keeps_the_stock_layer_arithmetic() {
     use crate::models::dspine::tests as dspine;
     mlx_rs::with_new_default_stream(Stream::cpu(), || {
@@ -764,11 +790,13 @@ fn a_dspine_draft_keeps_the_stock_layer_arithmetic() {
         let got = layer.mlp(&cfg, &x).unwrap();
         assert_eq!(bits(&got), bits(&STOCK.mlp(&layer, &x)));
         assert_ne!(bits(&got), bits(&ROUNDS_ONCE.mlp(&layer, &x)));
+        crate::model_inference_device::record_model_inference_device();
     });
+    println!("MODEL_INFERENCE_BODY_COMPLETED models::dflash2::tests::a_dspine_draft_keeps_the_stock_layer_arithmetic");
 }
 
 /// SW-7690: the request of a Glimmer draft covers the kernel projections' FP32 products: split
-/// rows beside the BF16 weight, or every widened weight when the fused kernels are off.
+/// rows beside the BF16 weight, or one widened weight when the fused kernels are off.
 #[test]
 fn a_glimmer_draft_request_prices_its_fp32_kernel_projections() {
     use core_llm::adapter::glimmer::Variant;
@@ -795,7 +823,7 @@ fn a_glimmer_draft_request_prices_its_fp32_kernel_projections() {
                     - plan.request_bytes(new).unwrap()
             };
             assert_eq!(added(true), 10 * rows * (2 * 6656 + 2 * 2 * 1664));
-            assert_eq!(added(false), 10 * 4 * (1664 * 6656 + rows * (6656 + 1664)));
+            assert_eq!(added(false), 4 * (1664 * 6656 + rows * (6656 + 1664)));
         }
     }
 }
