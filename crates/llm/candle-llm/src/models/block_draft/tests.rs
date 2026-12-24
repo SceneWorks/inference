@@ -1231,6 +1231,79 @@ fn glimmer_opmath_draft_silu_rounds_once() -> Result<()> {
     Ok(())
 }
 
+/// SW-7679: the official BF16 and NVFP4 drafts widen their kernel projections; the INT4 draft and
+/// every other DFlash2 draft keep the plain matmul.
+#[test]
+fn glimmer_only_bf16_and_nvfp4_drafts_widen_their_kernel_projections() {
+    use core_llm::glimmer::draft::DraftTier;
+    let BlockDraft::DFlash2(mut draft) = tiny_draft(BlockDraftFormat::DFlash2, None) else {
+        panic!("expected the DFlash2 fixture")
+    };
+    assert!(!draft.fp32_kernels(), "a draft outside Glimmer");
+    let identity = BlockDraftIdentity::glimmer_for_test(1).official.unwrap();
+    for (tier, widened) in [
+        (DraftTier::Bf16, true),
+        (DraftTier::Int4, false),
+        (DraftTier::Nvfp4, true),
+    ] {
+        draft.official = Some(core_llm::glimmer::draft::DraftIdentity {
+            tier,
+            ..identity.clone()
+        });
+        assert_eq!(draft.fp32_kernels(), widened, "{tier:?}");
+    }
+}
+
+/// Only the widened route rounds once, and it leaves the stored weight in BF16. The CPU has no
+/// BF16 matmul, so the plain route must refuse: this is what the other drafts still ask for.
+#[test]
+fn glimmer_opmath_draft_kernel_projection_rounds_once() -> Result<()> {
+    let cpu = &Device::Cpu;
+    // 1 + 2^-8 + 2^-9 rounds up once. Rounding after each term leaves 1.
+    let weight = Tensor::new(&[[1f32, 0.00390625, 0.001953125]], cpu)?.to_dtype(DType::BF16)?;
+    let conv = DynamicConv {
+        base_kernel: Tensor::zeros((2, 2, 3), DType::BF16, cpu)?,
+        kernel_projection: Projection::load(weight, None)?,
+    };
+    let hidden = Tensor::ones((1, 1, 3), DType::BF16, cpu)?;
+    let taps = conv.project(&hidden, true)?;
+    assert_eq!((taps.dtype(), taps.dims()), (DType::BF16, &[1, 1, 1][..]));
+    let taps = taps.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+    assert_eq!(taps, [1.0078125]);
+    let Projection::Dense(linear) = &conv.kernel_projection else {
+        panic!("expected a dense projection")
+    };
+    assert_eq!(linear.weight().dtype(), DType::BF16);
+    assert!(conv.project(&hidden, false).is_err());
+    Ok(())
+}
+
+/// One widened projection is live at a time, so a request is charged one FP32 weight, not ten.
+#[test]
+fn glimmer_draft_request_prices_one_widened_kernel_projection() {
+    use core_llm::adapter::glimmer::Variant;
+    use core_llm::glimmer::draft::{DraftPlan, DraftTier};
+    let data = "/../../contracts/core-llm/src/glimmer/draft/";
+    for (variant, tier, config, widened) in [
+        (Variant::Bf16, DraftTier::Bf16, "bf16.json", true),
+        (Variant::Int4, DraftTier::Int4, "int4.json", false),
+        (Variant::Nvfp4, DraftTier::Nvfp4, "nvfp4.json", true),
+    ] {
+        let path = format!("{}{data}{config}", env!("CARGO_MANIFEST_DIR"));
+        let raw = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let backend = core_llm::DecodeBackend::CandleCuda;
+        let plan = DraftPlan::new(variant, backend, tier, &raw).unwrap();
+        for (new, rows) in [(1u32, 2u64), (15, 16), (4096, 16)] {
+            let extra = 4 * (1664 * 6656 + rows * (1664 + 6656));
+            assert_eq!(
+                BlockDraft::glimmer_request_bytes(&plan, new).unwrap(),
+                plan.request_bytes(new).unwrap() + if widened { extra } else { 0 },
+                "{tier:?} {new}"
+            );
+        }
+    }
+}
+
 #[test]
 fn glimmer_draft_graph_capture_refusal_keeps_eager_static_ring() {
     // Both append and block call the same selection gate. A ring remains

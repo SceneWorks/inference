@@ -2077,27 +2077,37 @@ impl DynamicConv {
         })
     }
 
+    /// The dynamic taps of `hidden`. `fp32` widens the matmul's operands and rounds its product
+    /// once to `hidden`'s dtype ([`fp32_kernels`]).
+    fn project(&self, hidden: &Tensor, fp32: bool) -> Result<Tensor> {
+        if fp32 {
+            let wide = self.kernel_projection.forward_upcast(&f32(hidden)?)?;
+            return Ok(wide.to_dtype(hidden.dtype())?);
+        }
+        self.kernel_projection.forward(hidden)
+    }
+
     /// `prepare`: the first-stage convolution of `hidden` and the second stage's taps.
-    fn prepare(&self, hidden: &Tensor, taps: usize, group_size: usize) -> Result<(Tensor, Tensor)> {
+    fn prepare(
+        &self,
+        hidden: &Tensor,
+        taps: usize,
+        group_size: usize,
+        fp32: bool,
+    ) -> Result<(Tensor, Tensor)> {
         let (_, t, h) = hidden.dims3()?;
         #[cfg(all(test, feature = "model-inference-proof"))]
-        let projected = if witness::draft_arithmetic(witness::DraftArithmetic::Dense) {
-            let Projection::Dense(linear) = &self.kernel_projection else {
-                panic!("expected official dense BF16 dynamic projection")
-            };
-            assert_eq!(
-                (hidden.dtype(), linear.weight().dtype()),
-                (DType::BF16, DType::BF16)
+        if witness::draft_arithmetic(witness::DraftArithmetic::Dense) {
+            // SW-7679 made this recorded arm the stock arithmetic: only its count remains.
+            assert!(
+                fp32,
+                "the dense arm is the official draft's stock arithmetic"
             );
-            assert!(linear.bias().is_none());
             witness::count_draft_arithmetic();
-            mm(&f32(hidden)?, &f32(linear.weight())?)?.to_dtype(DType::BF16)?
-        } else {
-            self.kernel_projection.forward(hidden)?
-        };
-        #[cfg(not(all(test, feature = "model-inference-proof")))]
-        let projected = self.kernel_projection.forward(hidden)?;
-        let dynamic = projected.reshape((1, t, 2, taps, h / group_size))?;
+        }
+        let dynamic = self
+            .project(hidden, fp32)?
+            .reshape((1, t, 2, taps, h / group_size))?;
         #[cfg(test)]
         witness::draft_operand("dynamic", &dynamic);
         if taps == 2 && matches!(hidden.dtype(), DType::F32 | DType::BF16) {
@@ -2150,6 +2160,18 @@ pub struct DFlash2Draft {
     official: Option<core_llm::glimmer::draft::DraftIdentity>,
 }
 
+/// Whether an official draft's two `kernel_projection`s per layer accumulate in FP32 and round
+/// once. cuBLAS serves this BF16 shape with one long truncating chain, whose error the layers
+/// amplify (SW-7679). The matmul widens the retained BF16 weight for one call at a time: keeping
+/// ten FP32 copies would hold five times the bytes for the life of the load.
+fn fp32_kernels(tier: core_llm::glimmer::draft::DraftTier) -> bool {
+    use core_llm::glimmer::draft::DraftTier;
+    match tier {
+        DraftTier::Bf16 | DraftTier::Nvfp4 => true,
+        DraftTier::Int4 => false,
+    }
+}
+
 /// Captures retain independent pools for multiple append and block shapes.
 /// The official assistant's source-bound estimate currently accounts only
 /// for eager request workspace. Expose that refusal until SW-7600 qualifies
@@ -2164,6 +2186,11 @@ fn dflash_capture_allowed(official_glimmer: bool, has_ring: bool) -> bool {
 }
 
 impl DFlash2Draft {
+    /// [`fp32_kernels`] of the sealed official draft; every other draft keeps its own dtype.
+    fn fp32_kernels(&self) -> bool {
+        self.official.as_ref().is_some_and(|d| fp32_kernels(d.tier))
+    }
+
     fn build(
         source: &DraftSource,
         cfg: BlockDraftConfig,
@@ -2248,6 +2275,7 @@ impl DFlash2Draft {
     ) -> Result<Tensor> {
         let body = &self.body;
         let (taps, groups, eps) = (self.taps, self.group_size, body.eps());
+        let fp32 = self.fp32_kernels();
         let mut x = embeds.clone();
         if self.embedding_scale != 1.0 {
             x = (x * f64::from(self.embedding_scale))?;
@@ -2262,7 +2290,7 @@ impl DFlash2Draft {
             let normed = rms_norm(&x, &layer.body.input_layernorm, eps)?;
             #[cfg(test)]
             witness::draft_operand("norm", &normed);
-            let (h, second) = layer.attention_conv.prepare(&normed, taps, groups)?;
+            let (h, second) = layer.attention_conv.prepare(&normed, taps, groups, fp32)?;
             #[cfg(test)]
             witness::record("attn_pre", &h);
             let attn = layer.body.attend_dflash_ring(
@@ -2286,7 +2314,7 @@ impl DFlash2Draft {
             let normed = rms_norm(&x, &layer.body.post_attention_layernorm, eps)?;
             #[cfg(test)]
             witness::draft_operand("norm", &normed);
-            let (h, second) = layer.mlp_conv.prepare(&normed, taps, groups)?;
+            let (h, second) = layer.mlp_conv.prepare(&normed, taps, groups, fp32)?;
             #[cfg(test)]
             witness::record("mlp_pre", &h);
             let mlp = layer.body.mlp(&body.cfg, &h)?;
@@ -2319,19 +2347,20 @@ impl DFlash2Draft {
         let additive = body.mask(ctx, t, self.causal)?;
         let mask = additive.as_ref().map_or(AttnMask::None, AttnMask::Additive);
         let (taps, groups, eps) = (self.taps, self.group_size, body.eps());
+        let fp32 = self.fp32_kernels();
         let mut x = embeds.to_dtype(body.dtype)?;
         if self.embedding_scale != 1.0 {
             x = (x * f64::from(self.embedding_scale))?;
         }
         for (i, layer) in self.layers.iter().enumerate() {
             let normed = rms_norm(&x, &layer.body.input_layernorm, eps)?;
-            let (h, second) = layer.attention_conv.prepare(&normed, taps, groups)?;
+            let (h, second) = layer.attention_conv.prepare(&normed, taps, groups, fp32)?;
             let attn = layer
                 .body
                 .attend(&body.cfg, &h, ctx.layer(i), (&cos, &sin), mask)?;
             x = (&x + layer.attention_conv.finish(&attn, &second, groups)?)?;
             let normed = rms_norm(&x, &layer.body.post_attention_layernorm, eps)?;
-            let (h, second) = layer.mlp_conv.prepare(&normed, taps, groups)?;
+            let (h, second) = layer.mlp_conv.prepare(&normed, taps, groups, fp32)?;
             let mlp = layer.body.mlp(&body.cfg, &h)?;
             x = (&x + layer.mlp_conv.finish(&mlp, &second, groups)?)?;
         }
@@ -2587,6 +2616,29 @@ impl BlockDraft {
             0
         };
         plan.load_bytes().checked_add(workspace)
+    }
+
+    /// The plan's request storage plus the one kernel projection widened at a time
+    /// ([`fp32_kernels`]): its FP32 weight, input and product for the largest block.
+    pub fn glimmer_request_bytes(
+        plan: &core_llm::glimmer::draft::DraftPlan,
+        max_new_tokens: u32,
+    ) -> Option<u64> {
+        let base = plan.request_bytes(max_new_tokens)?;
+        if !fp32_kernels(plan.tier()) {
+            return Some(base);
+        }
+        let rows = u64::from(max_new_tokens.min(plan.config().max_depth())) + 1;
+        let widened = plan
+            .tensors()
+            .iter()
+            .filter(|(name, _)| name.ends_with(".kernel_projection.weight"))
+            .map(|(_, (_, shape))| {
+                let (out, input) = (shape[0] as u64, shape[1] as u64);
+                4 * (out * input + rows * (input + out))
+            })
+            .max()?;
+        base.checked_add(widened)
     }
 
     /// Named refusal for the official draft's unqualified per-shape graph

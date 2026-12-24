@@ -3395,7 +3395,10 @@ impl LlamaProvider {
             ) => {
                 let block = self.block_draft.as_ref()?;
                 if let Some(verified) = &block.glimmer {
-                    return verified.plan().request_bytes(max_new_tokens);
+                    return crate::models::BlockDraft::glimmer_request_bytes(
+                        verified.plan(),
+                        max_new_tokens,
+                    );
                 }
                 let draft = &block.model;
                 let (head, act) = match &self.model {
