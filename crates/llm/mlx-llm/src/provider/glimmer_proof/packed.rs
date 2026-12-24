@@ -677,7 +677,7 @@ fn verify_q8_rows() -> crate::Result<()> {
             name,
             &decoder_projection(&p, &x, true)?,
             &[step(0)?, step(1)?],
-            &decoder_projection(&p, &x, false)?,
+            &prefill_projection(&p, &x)?,
             1,
         )?;
         let x = noise(&[4, 1, k], BF16)?;
@@ -690,7 +690,7 @@ fn verify_q8_rows() -> crate::Result<()> {
                 &format!("{name}, group of {group}"),
                 &decoder_projection(&p, &x, true)?,
                 &steps[..group as usize],
-                &decoder_projection(&p, &x, false)?,
+                &prefill_projection(&p, &x)?,
                 0,
             )?;
         }

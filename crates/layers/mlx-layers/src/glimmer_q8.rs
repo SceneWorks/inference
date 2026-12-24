@@ -225,8 +225,11 @@ enum Product<'a> {
     PackedPiece(&'a QuantizedLinear),
     /// The FP32 adapter sum over this narrowed base output.
     Residual(&'a AdaptableLinear, Array),
-    /// A retained BF16 matrix, with its adapter if it has one.
+    /// A retained BF16 matrix, with its adapter if it has one. The fixed-order
+    /// kernel gives any number of rows the bits each has alone.
     Dense(&'a Projection),
+    /// The same over a piece of a prompt, in MLX's kernel for that many rows.
+    DensePiece(&'a Projection),
 }
 
 impl Product<'_> {
@@ -235,7 +238,8 @@ impl Product<'_> {
             Self::Packed(q) => decoder_affine(q, x),
             Self::PackedPiece(q) => prefill_affine(q, x),
             Self::Residual(a, base) => a.apply_adapters_with_scales(x, base, None),
-            Self::Dense(p) => Ok(p.forward(x)?),
+            Self::Dense(p) => crate::block_gemv::projection(p, x),
+            Self::DensePiece(p) => Ok(p.forward(x)?),
         }
     }
 }
@@ -252,20 +256,22 @@ enum Rows {
     Piece,
 }
 
-/// Only the language layer projections use this recipe. The retained
-/// dense attention output and MLP down matrices still use ordinary BF16.
+/// Only the language layer projections use this recipe. The retained dense
+/// attention output and MLP down matrices take [`crate::block_gemv::projection`]
+/// in every decode step, so that rows together repeat a lone step's bits while
+/// they share one read of the weight. MLX's own product would not: it sends one
+/// row to GEMV and more to GEMM (NAX on Apple M5), which round differently.
 ///
-/// MLX sends a one-row dense product to GEMV and a longer one to GEMM (NAX on
-/// Apple M5), which round differently. It also folds a `[b, 1, k]` batch into
-/// `b` rows of one GEMM. `by_row` gives every row of `x`, in either layout, the
-/// product of an ordinary one-token step; prefill keeps its GEMM.
+/// The packed base takes its one-row kernel for any rows. `by_row` says that
+/// the rows are a verified block or one token of each sequence in a group; only
+/// a packed matrix's adapter still needs it, whose sum then runs row by row.
 pub fn decoder_projection(p: &Projection, x: &Array, by_row: bool) -> Result<Array> {
     let rows = if by_row { Rows::Apart } else { Rows::Together };
     route(p, x, rows, |product, x| product.run(x))
 }
 
 /// [`decoder_projection`] for one piece of a prompt, cut by position. Its
-/// packed products take [`prefill_affine`]; dense products keep their GEMM.
+/// packed products take [`prefill_affine`]; dense products take MLX's GEMM.
 pub fn prefill_projection(p: &Projection, x: &Array) -> Result<Array> {
     route(p, x, Rows::Piece, |product, x| product.run(x))
 }
@@ -286,11 +292,12 @@ fn route(
         run(product, x)
     };
     let dense = || {
-        if by_row {
-            each_row(x, |_, x| run(Product::Dense(p), x))
+        let product = if rows == Rows::Piece {
+            Product::DensePiece(p)
         } else {
-            run(Product::Dense(p), x)
-        }
+            Product::Dense(p)
+        };
+        run(product, x)
     };
     match p {
         Projection::Quantized(q) => packed(q),
@@ -322,7 +329,7 @@ mod tests {
     /// Lazy operands only: `run` notes the rows of every product and returns
     /// unevaluated zeros.
     #[test]
-    fn glimmer_q8_block_and_group_rows_take_one_row_products() -> Result<()> {
+    fn glimmer_q8_block_and_group_rows_keep_their_one_row_bits() -> Result<()> {
         with_new_default_stream(Stream::cpu(), || {
             let (n, k) = (8, 512);
             let bf = |shape: &[i32]| Array::zeros::<bf16>(shape);
@@ -367,11 +374,11 @@ mod tests {
                 let plain_packed = Projection::Quantized(packed()?);
                 for (p, choice, expected) in [
                     (&dense()?, Together, block("dense")),
-                    (&dense()?, Apart, single("dense")),
-                    (&dense()?, Piece, block("dense")),
+                    (&dense()?, Apart, block("dense")),
+                    (&dense()?, Piece, block("dense piece")),
                     (&adapted_dense, Together, block("dense")),
-                    (&adapted_dense, Apart, single("dense")),
-                    (&adapted_dense, Piece, block("dense")),
+                    (&adapted_dense, Apart, block("dense")),
+                    (&adapted_dense, Piece, block("dense piece")),
                     // The packed kernel is already one-row for any layout.
                     (&plain_packed, Together, block("packed")),
                     (&plain_packed, Apart, block("packed")),
@@ -403,6 +410,7 @@ mod tests {
                                 "residual"
                             }
                             Product::Dense(_) => "dense",
+                            Product::DensePiece(_) => "dense piece",
                         };
                         seen.borrow_mut().push((name, lead));
                         Ok(bf(&[lead[0], lead[1], n])?)
