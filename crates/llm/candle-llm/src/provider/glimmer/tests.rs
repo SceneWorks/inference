@@ -1788,6 +1788,8 @@ fn glimmer_byte_plan_covers_packed_attention() {
         }
     }
     assert_eq!(packed_step_bytes(1, usize::MAX), None);
+    // A prompt scores no more keys at once than the local window that the plan above prices.
+    const { assert!(crate::primitives::step_kv_cache::PROMPT_KV_TILE <= 2303) };
 }
 
 #[test]

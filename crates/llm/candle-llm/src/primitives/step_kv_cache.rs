@@ -25,6 +25,7 @@ mod glimmer_packed;
 #[cfg(test)]
 pub(crate) use glimmer_packed::tests::fixture as glimmer_int4_fixture;
 pub use glimmer_packed::GlimmerPackedKv;
+pub(crate) use glimmer_packed::PROMPT_KV_TILE;
 
 use candle_core::{DType, Device, Tensor};
 

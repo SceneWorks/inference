@@ -423,6 +423,10 @@ pub struct GlimmerPackedKv<'a> {
     cache: std::marker::PhantomData<&'a StepKvCache>,
 }
 
+/// Keys that a prompt's attention decodes and scores at once. Up to 256 queries of 32 heads
+/// score them within the workspace of a local layer's window, which is slightly wider.
+pub(crate) const PROMPT_KV_TILE: usize = 2048;
+
 impl GlimmerPackedKv<'_> {
     pub fn positions(&self) -> usize {
         self.codes.dims()[2]
@@ -435,7 +439,7 @@ impl GlimmerPackedKv<'_> {
 
     /// Absolute token range. Narrow before flattening any strided buffer.
     pub fn decode_tile(&self, rows: Range<usize>) -> Result<(Tensor, Tensor)> {
-        if rows.is_empty() || rows.end > self.positions() || rows.len() > KV_TILE {
+        if rows.is_empty() || rows.end > self.positions() || rows.len() > PROMPT_KV_TILE {
             return Err(Error::Msg("invalid Glimmer global KV tile".into()));
         }
         #[cfg(all(test, feature = "model-inference-proof"))]
@@ -669,6 +673,18 @@ pub(super) mod tests {
         assert_eq!(host(&values), vec![-45.; 256]);
         assert!(packed.decode_tile(0..2).is_err());
         assert!(packed.decode_tile(1..1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_decoded_tile_holds_at_most_the_keys_of_a_prompt_tile() -> Result<()> {
+        let (cfg, layout) = fixture();
+        let mut cache = StepKvCache::glimmer_int4_growing(cfg, &layout)?;
+        let kv = Tensor::ones((1, 2, PROMPT_KV_TILE + 1, 128), DType::BF16, &Device::Cpu)?;
+        let packed = cache.append_glimmer_global(3, &kv, &kv)?;
+        let (keys, _) = packed.decode_tile(1..PROMPT_KV_TILE + 1)?;
+        assert_eq!(keys.dims(), [1, 2, PROMPT_KV_TILE, 128]);
+        assert!(packed.decode_tile(0..PROMPT_KV_TILE + 1).is_err());
         Ok(())
     }
 

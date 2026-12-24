@@ -64,7 +64,9 @@ use crate::primitives::projection::{
 };
 use crate::primitives::quant::{from_ggml_block_tensor, is_ggml_block_tensor};
 use crate::primitives::rope::{apply_glimmer_rope, apply_rope, rms_norm_rope, Rope};
-use crate::primitives::step_kv_cache::{GlimmerPackedKv, KvLayout, LayerKvShape, StepKvCache};
+use crate::primitives::step_kv_cache::{
+    GlimmerPackedKv, KvLayout, LayerKvShape, StepKvCache, PROMPT_KV_TILE,
+};
 use crate::primitives::{repeat_kv, ContiguousKvCache, PagedKvCache, Weights};
 
 use crate::primitives::nn::{rms_norm, rms_norm_unscaled};
@@ -7550,7 +7552,7 @@ impl LlamaAttention {
                                 kv.positions(),
                                 self.scale,
                                 mask,
-                                (GLIMMER_BLOCK, glimmer::int4::KV_TILE),
+                                (GLIMMER_BLOCK, PROMPT_KV_TILE),
                                 |range| {
                                     crate::decode::cancel::check_canceled()?;
                                     Ok(kv.decode_tile(range)?)
