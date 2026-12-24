@@ -2108,64 +2108,6 @@ pub(super) fn host_load_budget(cuda: bool, budget: Option<u64>) -> Option<u64> {
     (!cuda).then_some(budget).flatten()
 }
 
-/// Combine CUDA driver-free bytes with idle bytes retained by cudarc's asynchronous allocator.
-///
-/// `cuMemGetInfo` excludes memory reserved by the current CUDA memory pool, even when part of that
-/// reservation is unused and immediately reusable by this process. Admission must include that
-/// idle reservation without counting live pool allocations a second time. Invalid or internally
-/// inconsistent snapshots fail closed.
-#[cfg(any(feature = "cuda", test))]
-pub(super) fn cuda_usable_memory_bytes(
-    driver_free: u64,
-    device_total: u64,
-    pool_usage: Option<(u64, u64)>,
-) -> Option<u64> {
-    if driver_free > device_total {
-        return None;
-    }
-    let Some((reserved, used)) = pool_usage else {
-        return Some(driver_free);
-    };
-    if used > reserved || reserved > device_total {
-        return None;
-    }
-    let free_plus_reserved = driver_free.checked_add(reserved)?;
-    if free_plus_reserved > device_total {
-        return None;
-    }
-    free_plus_reserved.checked_sub(used)
-}
-
-#[cfg(feature = "cuda")]
-pub(super) fn cuda_pool_usage(
-    context: &candle_core::cuda_backend::cudarc::driver::CudaContext,
-) -> Option<(u64, u64)> {
-    use candle_core::cuda_backend::cudarc::driver::{result, sys};
-
-    context.bind_to_thread().ok()?;
-    // SAFETY: the live context is bound to this thread, `cu_device` remains owned by it,
-    // `get_mem_pool` returns that device's live current pool, and both output pointers have the u64
-    // type required by these two CUDA attributes.
-    unsafe {
-        let pool = result::device::get_mem_pool(context.cu_device()).ok()?;
-        let mut reserved = 0_u64;
-        result::mem_pool::get_attribute(
-            pool,
-            sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT,
-            (&mut reserved as *mut u64).cast(),
-        )
-        .ok()?;
-        let mut used = 0_u64;
-        result::mem_pool::get_attribute(
-            pool,
-            sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_CURRENT,
-            (&mut used as *mut u64).cast(),
-        )
-        .ok()?;
-        Some((reserved, used))
-    }
-}
-
 pub(super) fn request_available_memory(device: &Device) -> CoreResult<u64> {
     let capacity = if device.is_cuda() {
         #[cfg(feature = "cuda")]
@@ -2201,24 +2143,18 @@ pub(super) fn request_available_memory(device: &Device) -> CoreResult<u64> {
                         "Could not reclaim unused CUDA graph memory before admission"
                     );
                 }
-                let (free, total) = context.mem_get_info().ok()?;
-                let pool_usage = if context.has_async_alloc() {
-                    Some(cuda_pool_usage(context)?)
-                } else {
-                    None
-                };
-                let usable = cuda_usable_memory_bytes(free as u64, total as u64, pool_usage);
+                let memory = candle_quant_kernels::cuda_mempool::device_memory(device)?;
                 tracing::debug!(
                     event = "llm_cuda_memory_admission",
-                    driver_free_bytes = free,
-                    device_total_bytes = total,
-                    async_pool_reserved_bytes = pool_usage.map(|(reserved, _)| reserved),
-                    async_pool_used_bytes = pool_usage.map(|(_, used)| used),
+                    driver_free_bytes = memory.driver_free,
+                    device_total_bytes = memory.total,
+                    async_pool_reserved_bytes = memory.pool.map(|(reserved, _)| reserved),
+                    async_pool_used_bytes = memory.pool.map(|(_, used)| used),
                     graph_reserved_before_trim_bytes =
                         (graph_status == sys::CUresult::CUDA_SUCCESS).then_some(graph_reserved),
-                    usable_bytes = usable,
+                    usable_bytes = memory.usable,
                 );
-                usable
+                Some(memory.usable)
             })
         }
         #[cfg(not(feature = "cuda"))]

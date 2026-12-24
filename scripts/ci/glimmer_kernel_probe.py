@@ -14,7 +14,7 @@ from scripts.ci import model_inference_proofs as native
 from scripts.ci.sensenova_loop_assets import digest, write
 from scripts.media_campaign_supervisor import canonical
 
-SCHEMA = 'glimmer-kernel-probe-diagnostic-v7'
+SCHEMA = 'glimmer-kernel-probe-diagnostic-v8'
 FIELD = 'kernel_probe'
 SAMPLES = 41
 INPUTS = 16
@@ -59,9 +59,13 @@ PHASE_NOTES = ('Split runs add two device waits per decoded KV tile, so kv_tiles
                'Prefill also includes tokenizing and request setup.',
                'A request keeps the memory that it frees until it ends. The released runs hand it back to the driver at every device wait, '
                'as before. The full runs start with as much idle memory in the pool as the request is priced at. The others start with an empty pool.',
-               'request_bytes is the most that the pool held for the request, unused parts included. price_covers_pool compares it with the '
-               'price that admits the request and with the prefix cache. exits shows whether the pool kept memory during a request and '
-               'handed it back after each way to end.')
+               'request_bytes is the most that the pool held for the request, unused parts included, and live_bytes the most that was in use. '
+               'price_covers_pool compares request_bytes with the price that admits the request and with the prefix cache.',
+               'The state after a request is read before anything waits. released_by_wait_bytes is what a wait then still handed back.')
+# The pool probe (SW-7688): the most tokens of each lane's answer. More than one lane makes a group.
+POOL_CASES = [dict(case='long_answer', max_new_tokens=[2048]), dict(case='shrinking_group', max_new_tokens=[16, 128, 256]),
+              dict(case='image', max_new_tokens=[64])]
+READING = 16
 # Policy: physical card, build, mode, draft tier and the matrices of the one-matrix test.
 POLICIES = {
     'glimmer-draft-native-kernel-probe-bf16-gpu1-v1':
@@ -75,6 +79,11 @@ PACKED_POLICIES = {
     'glimmer-draft-native-packed-probe-w4a16-q4kv-gpu1-v1': (1, 'int4', 'w4a16-q4kv', 'int4'),
     'glimmer-draft-native-packed-probe-w4a8-q4kv-gpu1-v1': (1, 'int4', 'w4a8-q4kv', 'int4'),
     'glimmer-draft-native-packed-probe-nvfp4kv-gpu1-v1': (1, 'nvfp4', 'mixed-nvfp4kv', 'nvfp4'),
+}
+POOL_POLICIES = {
+    'glimmer-draft-native-pool-probe-bf16-gpu1-v1': (1, 'bf16', 'native-bf16kv', 'bf16'),
+    'glimmer-draft-native-pool-probe-w4a16-q4kv-gpu1-v1': (1, 'int4', 'w4a16-q4kv', 'int4'),
+    'glimmer-draft-native-pool-probe-nvfp4kv-gpu1-v1': (1, 'nvfp4', 'mixed-nvfp4kv', 'nvfp4'),
 }
 PACKED_PRODUCTS = {'q_proj': (4096, 6656), 'k_proj': (256, 6656), 'o_proj': (6656, 4096), 'mlp_gate': (19968, 6656),
                    'mlp_down': (6656, 19968), 'lm_head': (202048, 6656)}
@@ -124,6 +133,7 @@ SOURCES = ('scripts/ci/glimmer_kernel_probe.py', 'scripts/ci/glimmer_nvfp4_draft
            'crates/llm/candle-llm/src/glimmer_phases.rs', 'crates/llm/candle-llm/src/provider/glimmer/tests/native.rs',
            'crates/llm/candle-llm/src/provider/glimmer/tests/native/kernel_probe.rs',
            'crates/llm/candle-llm/src/provider/glimmer/tests/native/kernel_probe/packed.rs',
+           'crates/llm/candle-llm/src/provider/glimmer/tests/native/kernel_probe/pool_price.rs',
            'crates/llm/candle-llm/src/modelopt/glimmer.rs', 'crates/layers/candle-layers/src/glimmer_int4.rs',
            'crates/layers/candle-layers/src/attention.rs',
            'crates/kernels/candle-quant-kernels/src/cuda_mempool.rs', 'crates/kernels/candle-quant-kernels/src/pool_retention.rs',
@@ -135,7 +145,7 @@ SOURCES = ('scripts/ci/glimmer_kernel_probe.py', 'scripts/ci/glimmer_nvfp4_draft
 
 def placement(policy):
     """The card, build, mode and draft tier of a probe policy, or None."""
-    return POLICIES[policy][:4] if policy in POLICIES else PACKED_POLICIES.get(policy)
+    return POLICIES[policy][:4] if policy in POLICIES else (PACKED_POLICIES | POOL_POLICIES).get(policy)
 
 
 def route(kind, request):
@@ -148,6 +158,8 @@ def route(kind, request):
             or (request['layer_residency'], request['offload_policy']) != ('resident', 'resident')
             or any(request[k] is not None for k in ('adapter_origin', 'adapter_digest', 'adapter_reference', 'adapted_bf16_reference'))):
         raise ValueError('the Glimmer kernel probe requires its exact resident draft build without an adapter')
+    if request['policy'] in POOL_POLICIES:
+        return dict(pool_cases=POOL_CASES)
     if request['policy'] in PACKED_POLICIES:
         return dict(products=list(PACKED_PRODUCTS), tile_products=TILE_PRODUCTS[build], cases=CASES, samples=SAMPLES, inputs=INPUTS,
                     shared_rows=SHARED_ROWS, tile=TILE, piece=PIECE, key_tiles=KEY_TILES, sweeps=SWEEPS, burst=BURST,
@@ -316,12 +328,15 @@ def median_steps(steps):
 
 def read_pool(value, extra):
     """What a request added to the pool. A price that does not cover it is reported, not refused."""
-    sizes = ('held_bytes', 'idle_bytes', 'peak_bytes', 'price_bytes', 'prefix_bytes')
+    sizes = ('held_bytes', 'idle_bytes', 'peak_bytes', 'live_bytes', 'price_bytes', 'prefix_bytes', 'idle_after_bytes', 'released_by_wait_bytes')
     exact(value, (*sizes, 'kept_after', *extra), 'pool')
     for name in sizes:
         count(value[name])
     if value['idle_bytes'] > value['held_bytes'] or value['peak_bytes'] < value['held_bytes'] or type(value['kept_after']) is not bool:
         raise ValueError('wrong kernel probe pool')
+    # Only the scope around a full run is still open after the request.
+    if value['kept_after'] is not (value.get('start') == 'full'):
+        raise ValueError('the pool keeps freed memory after a request, or stopped before the end of an outer scope')
     # Idle memory at the start serves the request before the pool grows.
     used = value['peak_bytes']-value['held_bytes']+value['idle_bytes']
     # A full pool holds the priced bytes from the start, whatever the request uses.
@@ -329,16 +344,47 @@ def read_pool(value, extra):
     return dict(value, request_bytes=used, price_covers_pool=covers)
 
 
+def read_ended(value, extra):
+    """The pool of a request that nothing waited for after its end, so its own end handed the memory back."""
+    summary = read_pool(value, extra)
+    if value['released_by_wait_bytes'] != 0:
+        raise ValueError('a request left idle memory in the pool')
+    return summary
+
+
 def read_exit(value, name):
-    exact(value, ('exit', 'kept_during', 'idle_after_bytes', 'held_bytes', 'idle_bytes', 'peak_bytes', 'price_bytes', 'prefix_bytes', 'kept_after'), 'exit')
-    if value['exit'] != name or type(value['kept_during']) is not bool:
-        raise ValueError('wrong kernel probe exit')
-    count(value['idle_after_bytes'])
-    return read_pool(value, ('exit', 'kept_during', 'idle_after_bytes'))
+    extra = ('exit', 'kept_during', 'lanes')
+    summary = read_ended(value, extra)
+    if value['exit'] != name or value['kept_during'] is not True:
+        raise ValueError('wrong kernel probe exit, or a request that did not keep its memory')
+    lanes = 2 if name == 'group' else 0
+    count(value['lanes'], lanes, lanes)
+    return summary
 
 
 def read_exits(values):
     return [read_exit(value, name) for name, value in zip(EXITS, values, strict=True)]
+
+
+def read_pool_cases(values):
+    """The pool of each case against its price. An answer that ended before its limit is reported."""
+    runs = [(case, draft) for case in POOL_CASES for draft in ((False,) if len(case['max_new_tokens']) > 1 else (False, True))]
+    summary = []
+    for (case, draft), value in zip(runs, values, strict=True):
+        exact(value, ('case', 'draft', 'prompt_tokens', 'generated_tokens', 'held_over_tokens', 'pool'), 'pool case')
+        limits, generated, held = case['max_new_tokens'], value['generated_tokens'], value['held_over_tokens']
+        if value['case'] != case['case'] or value['draft'] is not draft:
+            raise ValueError('wrong kernel probe pool case')
+        count(value['prompt_tokens'], 1)
+        # Every lane of a group must have decoded in it.
+        for tokens, limit in zip(generated, limits, strict=True):
+            count(tokens, 1, limit)
+        if not held or [at for at, _ in held] != list(range(0, len(held)*READING, READING)):
+            raise ValueError('wrong kernel probe pool readings')
+        for _, held_bytes in held:
+            count(held_bytes, 1, value['pool']['peak_bytes'])
+        summary.append(dict(value, pool=read_ended(value['pool'], ()), whole_answers=generated == limits))
+    return summary
 
 
 def read_case(result, case):
@@ -465,7 +511,8 @@ def summarize(request, generation):
     packed_probe = request['policy'] in PACKED_POLICIES
     exact(generation, ('accepted', 'one_matrix', 'requests'), 'generation')
     one = generation['one_matrix']
-    exact(one, ('environment',) if packed_probe else ('environment', 'matrices', 'attention'), 'one matrix')
+    pool_probe = request['policy'] in POOL_POLICIES
+    exact(one, ('environment',) if packed_probe or pool_probe else ('environment', 'matrices', 'attention'), 'one matrix')
     environment = one['environment']
     exact(environment, ('cublas_version', 'gpu', 'compute_capability'), 'environment')
     count(environment['cublas_version'], 1)
@@ -474,6 +521,10 @@ def summarize(request, generation):
         raise ValueError('wrong kernel probe result')
     for part in environment['compute_capability']:
         count(part)
+    if pool_probe:
+        exact(generation['requests'], ('pool_cases', 'exits'), 'pool probe')
+        return dict(accepted=False, environment=environment, phase_notes=PHASE_NOTES,
+                    pool_cases=read_pool_cases(generation['requests']['pool_cases']), exits=read_exits(generation['requests']['exits']))
     if packed_probe:
         loaded = generation['requests']
         exact(loaded, ('products', 'attention', 'masks', 'cases', 'exits'), 'packed probe')

@@ -17,6 +17,7 @@ use std::{
 };
 
 mod packed;
+mod pool_price;
 
 const BLOCK: usize = 4;
 /// Four blocks of distinct inputs.
@@ -81,6 +82,9 @@ pub(super) fn validate(proof: &NativeProof) {
     assert!(proof.draft_path.is_some() && proof.adapter_path.is_none());
     assert_eq!(proof.request["layer_residency"], "resident");
     assert_eq!(proof.request["offload_policy"], "resident");
+    if pool_price::selected(proof) {
+        return pool_price::validate(proof);
+    }
     let cases = CASES.map(|(name, tokens)| json!({"case":name,"max_new_tokens":tokens}));
     if packed::selected(proof) {
         return packed::validate(proof, json!(cases));
@@ -256,45 +260,76 @@ fn time_kept(device: &Device, bytes_read: usize, run: impl FnMut() -> Vec<Tensor
     time(device, bytes_read, run)
 }
 
-/// The device's pool after a wait: the bytes it holds from the driver, those in use, the most it
-/// has held since the last call, and whether it keeps freed memory.
-fn pool_state(device: &Device) -> (u64, u64, u64, bool) {
-    device.synchronize().unwrap();
-    #[cfg(feature = "cuda")]
-    if let Device::Cuda(cuda) = device {
-        let ordinal = cuda.cuda_stream().context().ordinal() as i32;
-        let pool = candle_quant_kernels::cuda_mempool::MemPool::device_current(ordinal).unwrap();
-        let state = (
-            pool.reserved().unwrap(),
-            pool.used().unwrap(),
-            pool.reserved_high().unwrap(),
-            pool.release_threshold().unwrap() > 0,
-        );
-        assert!(pool.reset_high_water());
-        return state;
+/// The device's memory pool: the bytes it holds from the driver and those in use, now and at most
+/// since [`settled`], and whether it keeps freed memory.
+struct Counters {
+    held: u64,
+    used: u64,
+    held_peak: u64,
+    used_peak: u64,
+    kept: bool,
+}
+
+#[cfg(feature = "cuda")]
+fn pool(device: &Device) -> candle_quant_kernels::cuda_mempool::MemPool {
+    let Device::Cuda(cuda) = device else {
+        panic!("expected CUDA")
+    };
+    let ordinal = cuda.cuda_stream().context().ordinal() as i32;
+    candle_quant_kernels::cuda_mempool::MemPool::device_current(ordinal).unwrap()
+}
+
+/// Read the counters without a wait, because a wait can itself hand memory back.
+#[cfg(feature = "cuda")]
+fn counters(device: &Device) -> Counters {
+    let pool = pool(device);
+    Counters {
+        held: pool.reserved().unwrap(),
+        used: pool.used().unwrap(),
+        held_peak: pool.reserved_high().unwrap(),
+        used_peak: pool.used_high().unwrap(),
+        kept: pool.release_threshold().unwrap() > 0,
     }
+}
+#[cfg(not(feature = "cuda"))]
+fn counters(device: &Device) -> Counters {
     panic!("the pool of {device:?} has no counters")
 }
 
+/// Wait for the device, read the counters and start new peaks.
+fn settled(device: &Device) -> Counters {
+    device.synchronize().unwrap();
+    let state = counters(device);
+    #[cfg(feature = "cuda")]
+    assert!(pool(device).reset_high_water());
+    state
+}
+
 /// What `run` added to the memory that the pool holds, beside the bytes that `price` admits it
-/// with and those that the prefix cache still holds afterwards.
+/// with and those that the prefix cache still holds afterwards. The state after the end is read
+/// before anything waits, and then compared with that after a wait.
 fn pool_growth<T>(
     provider: &LlamaProvider,
     device: &Device,
     price: u64,
     run: impl FnOnce() -> T,
 ) -> (T, Value) {
-    let (held, used, ..) = pool_state(device);
+    let before = settled(device);
     let output = run();
-    let (_, _, peak, kept) = pool_state(device);
-    let state = json!({"held_bytes":held,"idle_bytes":held - used,"peak_bytes":peak,
+    let after = counters(device);
+    let waited = settled(device);
+    // A pool that did not grow may report no new peak.
+    let peak = after.held_peak.max(after.held).max(before.held);
+    let state = json!({"held_bytes":before.held,"idle_bytes":before.held - before.used,
+        "peak_bytes":peak,"live_bytes":after.used_peak.saturating_sub(before.used),
         "price_bytes":price,"prefix_bytes":provider.prefix_cache_resident_bytes(),
-        "kept_after":kept});
+        "kept_after":after.kept,"idle_after_bytes":after.held - after.used,
+        "released_by_wait_bytes":after.held.saturating_sub(waited.held)});
     (output, state)
 }
 
-/// The price of a text request, drafted at the depth of [`selected`].
-fn price(provider: &LlamaProvider, prompt: usize, max_new: u32, draft: bool) -> u64 {
+/// The price of one request, drafted at the depth of [`selected`].
+fn price(provider: &LlamaProvider, prompt: usize, max_new: u32, draft: bool, vision: u64) -> u64 {
     let route = DecodeRoute::Engine {
         proposer: if draft {
             ProposerKind::BlockDraft
@@ -303,7 +338,9 @@ fn price(provider: &LlamaProvider, prompt: usize, max_new: u32, draft: bool) -> 
         },
         drafts: if draft { BLOCK as u32 - 1 } else { 0 },
     };
-    provider.request_bytes(route, prompt, max_new, 0).unwrap()
+    provider
+        .request_bytes(route, prompt, max_new, vision)
+        .unwrap()
 }
 
 fn rows(x: &Tensor, first: usize, count: usize) -> Tensor {
@@ -731,7 +768,7 @@ pub(super) fn one_matrix(proof: &NativeProof) -> Value {
     let build = proof.request["build"].as_str().unwrap();
     let mut device = crate::device::select_glimmer_device().unwrap();
     assert!(device.is_cuda());
-    if packed::selected(proof) {
+    if packed::selected(proof) || pool_price::selected(proof) {
         return json!({"environment":environment(&device)});
     }
     if build == "candle_q8" {
@@ -791,13 +828,17 @@ pub(super) fn one_matrix(proof: &NativeProof) -> Value {
 }
 
 pub(super) fn requests(proof: &NativeProof, provider: &LlamaProvider, device: &Device) -> Value {
+    let Decoder::Causal(model) = &provider.model else {
+        panic!("expected causal decoder")
+    };
+    if pool_price::selected(proof) {
+        let cases = pool_price::measure(proof, provider, model, device);
+        return json!({"pool_cases":cases,"exits":exits(proof, provider, device)});
+    }
     if !packed::selected(proof) {
         let cases = cold_requests(proof, provider, device);
         return json!({"cases":cases,"exits":exits(proof, provider, device)});
     }
-    let Decoder::Causal(model) = &provider.model else {
-        panic!("expected causal decoder")
-    };
     let [products, attention, masks] = packed::measure(proof, model, device);
     let cases = cold_requests(proof, provider, device);
     json!({"products":products,"attention":attention,"masks":masks,"cases":cases,
@@ -814,7 +855,7 @@ fn cold_requests(proof: &NativeProof, provider: &LlamaProvider, device: &Device)
     let cold = |req: &TextLlmRequest, draft: bool, split: bool, pool: &str, price: u64| {
         provider.clear_prefix_cache();
         // An empty pool also at the start of a run after a full one.
-        pool_state(device);
+        settled(device);
         let _full = (pool == "full").then(|| {
             let kept = glimmer::keep_pool(device);
             Tensor::zeros(price as usize, DType::U8, device).unwrap();
@@ -844,7 +885,7 @@ fn cold_requests(proof: &NativeProof, provider: &LlamaProvider, device: &Device)
         let mut runs = Vec::new();
         let mut texts = Vec::new();
         for draft in [false, true] {
-            let price = price(provider, prompts[0], tokens, draft);
+            let price = price(provider, prompts[0], tokens, draft, 0);
             for (split, pool) in [(true, "kept")]
                 .into_iter()
                 .chain(POOLS.map(|pool| (false, pool)))
@@ -896,54 +937,45 @@ fn exits(proof: &NativeProof, provider: &LlamaProvider, device: &Device) -> Valu
             };
             glimmer::batch_bytes(model, prompt, 16, 2, 0).unwrap()
         } else {
-            price(provider, prompt, 16, false)
+            price(provider, prompt, 16, false, 0)
         };
         let mut kept = Vec::new();
-        let ((), mut state) = pool_growth(provider, device, price, || match exit {
-            "group" => {
-                let replies = provider.generate_batch(&[req, early], &mut |_, event| {
-                    if matches!(event, CoreEvent::Token { .. }) {
-                        kept.push(keeps(device));
-                    }
-                });
-                assert!(replies.iter().all(Result::is_ok));
-            }
-            _ => {
-                let cancel = req.cancel.clone();
-                let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    provider.generate(&req, &mut |event| {
+        let (seen, mut state) = pool_growth(provider, device, price, || {
+            capture(|| match exit {
+                "group" => {
+                    let replies = provider.generate_batch(&[req, early], &mut |_, event| {
                         if matches!(event, CoreEvent::Token { .. }) {
-                            kept.push(keeps(device));
-                            match exit {
-                                "cancelled" => cancel.cancel(),
-                                "panicked" => panic!("a reader that fails"),
-                                _ => {}
-                            }
+                            kept.push(counters(device).kept);
                         }
-                    })
-                }));
-                assert_eq!(reply.is_err(), exit == "panicked");
-            }
+                    });
+                    assert!(replies.iter().all(Result::is_ok));
+                }
+                _ => {
+                    let cancel = req.cancel.clone();
+                    let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        provider.generate(&req, &mut |event| {
+                            if matches!(event, CoreEvent::Token { .. }) {
+                                kept.push(counters(device).kept);
+                                match exit {
+                                    "cancelled" => cancel.cancel(),
+                                    "panicked" => panic!("a reader that fails"),
+                                    _ => {}
+                                }
+                            }
+                        })
+                    }));
+                    assert_eq!(reply.is_err(), exit == "panicked");
+                }
+            })
+            .1
         });
         state["exit"] = json!(exit);
         state["kept_during"] = json!(!kept.is_empty() && kept.iter().all(|&k| k));
-        // Memory that is still held after the end, beside the prefix cache's.
-        let (held, used, ..) = pool_state(device);
-        state["idle_after_bytes"] = json!(held - used);
+        // Requests that decoded as a group, or none.
+        state["lanes"] = json!(seen.batch.len());
         println!("GLIMMER_KERNEL_PROBE {state}");
         state
     });
     provider.clear_prefix_cache();
     json!(results)
-}
-
-/// Whether the pool keeps freed memory now, without a wait and with its counters left alone.
-fn keeps(device: &Device) -> bool {
-    #[cfg(feature = "cuda")]
-    if let Device::Cuda(cuda) = device {
-        let ordinal = cuda.cuda_stream().context().ordinal() as i32;
-        let pool = candle_quant_kernels::cuda_mempool::MemPool::device_current(ordinal).unwrap();
-        return pool.release_threshold().unwrap() > 0;
-    }
-    panic!("the pool of {device:?} has no counters")
 }

@@ -63,7 +63,8 @@ def clock(total, split, **extra):
 
 def memory():
     """A pool with 10 idle bytes, which grows by 20 for a request that is priced at 25."""
-    return dict(held_bytes=50, idle_bytes=10, peak_bytes=70, price_bytes=25, prefix_bytes=5, kept_after=False)
+    return dict(held_bytes=50, idle_bytes=10, peak_bytes=70, price_bytes=25, prefix_bytes=5, kept_after=False, live_bytes=18, idle_after_bytes=3,
+                released_by_wait_bytes=0)
 
 
 def generation(policy=BF16):
@@ -78,12 +79,12 @@ def generation(policy=BF16):
                          if draft else [clock(t, split, rows=1, accepted=0, draft_rows=0) for t in (100, 80, 160)])
                 if pool == 'released':  # Twice the time of a block, and the same of a token.
                     steps = [dict(step, total_ns=step['total_ns']*(1+draft)) for step in steps]
-                runs.append(dict(draft=draft, pool=dict(memory(), start=pool), clock=dict(split=split, prefill=clock(800, split), steps=steps), prompt_tokens=9,
+                runs.append(dict(draft=draft, pool=dict(memory(), start=pool, kept_after=pool == 'full'), clock=dict(split=split, prefill=clock(800, split), steps=steps), prompt_tokens=9,
                                  generated_tokens=5, proposed_tokens=4, accepted_tokens=3, elapsed_ns=5000))
         requests.append(dict(case=case['case'], same_tokens=True, runs=runs))
     environment = dict(cublas_version=120900, gpu='test', compute_capability=[12, 0])
     caches = {} if policy == NVFP4 else dict(global_short=600, local_wrapped=2295, global_long=17161)
-    exits = [dict(memory(), exit=name, kept_during=True, idle_after_bytes=0) for name in probe.EXITS]
+    exits = [dict(memory(), exit=name, kept_during=True, lanes=2*(name == 'group')) for name in probe.EXITS]
     return dict(accepted=False, requests=dict(cases=requests, exits=exits), one_matrix=dict(
         environment=environment, matrices=[matrix(key, build) for key in keys], attention=[attention(*cache) for cache in caches.items()]))
 
@@ -127,9 +128,27 @@ def packed_generation(policy):
                 requests=dict(products=products, attention=caches, masks=masks, **value['requests']))
 
 
+POOL = list(probe.POOL_POLICIES)
+
+
+def pool_request(policy):
+    _, build, mode, tier = probe.POOL_POLICIES[policy]
+    return dict(fixtures.request(), policy=policy, build=build, mode=mode, draft_tier=tier,
+                base_reference=fixtures.p.BF16 if build == 'bf16' else dict(fixtures.p.BF16, artifact_id=2))
+
+
+def pool_generation():
+    value = generation(NVFP4)
+    cases = [dict(case=name, draft=draft, prompt_tokens=9, generated_tokens=tokens, held_over_tokens=[[0, 60], [16, 70]], pool=memory())
+             for name, draft, tokens in (('long_answer', False, [2048]), ('long_answer', True, [2000]), ('shrinking_group', False, [16, 128, 256]),
+                                         ('image', False, [64]), ('image', True, [64]))]
+    return dict(value, one_matrix=dict(environment=value['one_matrix']['environment']),
+                requests=dict(pool_cases=cases, exits=value['requests']['exits']))
+
+
 class KernelProbe(unittest.TestCase):
     def test_exact_routes_use_one_guarded_card_and_refuse_other_requests(self):
-        for req in (*map(request, probe.POLICIES), *map(packed_request, PACKED)):
+        for req in (*map(request, probe.POLICIES), *map(packed_request, PACKED), *map(pool_request, POOL)):
             policy = req['policy']
             _, guard, runner = g.exact_request('draft', req, fixtures.SOURCE)
             self.assertEqual(g.quant_native.REGISTERED_CUDA_CARDS[guard['cudaDeviceUuid']], 1)
@@ -371,6 +390,48 @@ class KernelProbe(unittest.TestCase):
         value['requests']['exits'][3].update(prefix_bytes=4)
         self.assertIs(probe.summarize(request(), value)['exits'][3]['price_covers_pool'], False)
 
+    def test_the_pool_probe_reports_each_case_against_its_price(self):
+        self.assertEqual([probe.POOL_POLICIES[policy][1:3] for policy in POOL],
+                         [('bf16', 'native-bf16kv'), ('int4', 'w4a16-q4kv'), ('nvfp4', 'mixed-nvfp4kv')])
+        for policy in POOL:
+            value = pool_generation()
+            value['requests']['pool_cases'][2]['pool'].update(price_bytes=24)
+            result = probe.summarize(pool_request(policy), value)
+            self.assertIs(result['accepted'], False)
+            self.assertEqual([(c['case'], c['draft'], c['whole_answers'], c['pool']['request_bytes'], c['pool']['price_covers_pool']) for c in result['pool_cases']],
+                             [('long_answer', False, True, 30, True), ('long_answer', True, False, 30, True), ('shrinking_group', False, True, 30, False),
+                              ('image', False, True, 30, True), ('image', True, True, 30, True)])
+            self.assertEqual([e['exit'] for e in result['exits']], list(probe.EXITS))
+        def cases(v): return v['requests']['pool_cases']
+        changes = dict(
+            extra=lambda v: cases(v)[0].update(text='private'),
+            order=lambda v: cases(v).reverse(),
+            absent=lambda v: cases(v).pop(),
+            draft=lambda v: cases(v)[1].update(draft=False),
+            not_a_group=lambda v: cases(v)[2].update(generated_tokens=[]),
+            prompt=lambda v: cases(v)[0].update(prompt_tokens=0),
+            too_many=lambda v: cases(v)[2].update(generated_tokens=[17, 128, 256]),
+            readings=lambda v: cases(v)[0].update(held_over_tokens=[]),
+            reading_step=lambda v: cases(v)[0].update(held_over_tokens=[[0, 60], [17, 70]]),
+            above_the_peak=lambda v: cases(v)[0].update(held_over_tokens=[[0, 71]]),
+            kept_after=lambda v: cases(v)[0]['pool'].update(kept_after=True),
+            left_idle=lambda v: cases(v)[0]['pool'].update(released_by_wait_bytes=1),
+            exits=lambda v: v['requests'].pop('exits'),
+        )
+        for name, change in changes.items():
+            value = pool_generation()
+            change(value)
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                probe.summarize(pool_request(POOL[0]), value)
+        with self.assertRaises(ValueError):
+            probe.summarize(pool_request(POOL[0]), generation())
+
+    def test_the_pool_native_body_uses_the_same_cases(self):
+        text = (g.ROOT/'crates/llm/candle-llm/src/provider/glimmer/tests/native/kernel_probe/pool_price.rs').read_text(encoding='utf-8')
+        source = text.split('const POOL_CASES: ', 1)[1].split('= ', 1)[1].split(';', 1)[0].replace('&', '')
+        self.assertEqual([dict(case=name, max_new_tokens=tokens) for name, tokens in ast.literal_eval(source)], probe.POOL_CASES)
+        self.assertIn(f'const READING: usize = {probe.READING};', text)
+
     def test_wrong_measurements_refuse(self):
         def matrices(v): return v['one_matrix']['matrices']
         def first(v): return matrices(v)[0]
@@ -420,7 +481,15 @@ class KernelProbe(unittest.TestCase):
             pool_kept_after=lambda v: runs(v)[0]['pool'].update(kept_after=0),
             exit_order=lambda v: v['requests']['exits'].reverse(),
             exit_absent=lambda v: v['requests']['exits'].pop(),
+            pool_still_kept=lambda v: runs(v)[1]['pool'].update(kept_after=True),
+            pool_outer_ended=lambda v: runs(v)[3]['pool'].update(kept_after=False),
+            pool_live=lambda v: runs(v)[0]['pool'].pop('live_bytes'),
             exit_kept=lambda v: v['requests']['exits'][0].update(kept_during=1),
+            exit_not_kept=lambda v: v['requests']['exits'][0].update(kept_during=False),
+            exit_still_kept=lambda v: v['requests']['exits'][1].update(kept_after=True),
+            exit_left_idle=lambda v: v['requests']['exits'][2].update(released_by_wait_bytes=1),
+            exit_not_a_group=lambda v: v['requests']['exits'][3].update(lanes=0),
+            exit_single=lambda v: v['requests']['exits'][0].update(lanes=2),
             exit_idle=lambda v: v['requests']['exits'][0].update(idle_after_bytes=-1),
             run_absent=lambda v: runs(v).pop(),
             tokens=lambda v: runs(v)[0].update(generated_tokens=49),

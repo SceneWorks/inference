@@ -10,7 +10,8 @@ use g::draft::{DraftPlan, DraftTier};
 
 /// Keep the memory that a request frees in the pool of a CUDA device until the returned value
 /// drops. The pool otherwise hands it back at every device wait, so that each decode step maps its
-/// buffers again. Kept memory is part of the request's admitted peak.
+/// buffers again. The request's price is expected to cover the kept memory. The kernel probe
+/// (`glimmer_kernel_probe.py`) compares the two.
 #[cfg(feature = "cuda")]
 pub(super) fn keep_pool(
     device: &Device,

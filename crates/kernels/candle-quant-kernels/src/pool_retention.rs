@@ -1,7 +1,18 @@
-//! When a device's memory pool keeps freed memory across device waits. `cuda_mempool::retain`
-//! applies it to the CUDA driver, and the tests to a counting stand-in.
+//! When a device's memory pool keeps freed memory across device waits, and how much memory that
+//! leaves for others. `cuda_mempool` applies both to the CUDA driver, and the tests to a stand-in.
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+
+/// Driver-free bytes and the idle part of what the pool holds, given as `(held, in use)`. `None`
+/// when the counters contradict each other.
+pub(crate) fn usable_bytes(driver_free: u64, total: u64, pool: Option<(u64, u64)>) -> Option<u64> {
+    let (held, used) = pool.unwrap_or((0, 0));
+    let free_and_held = driver_free.checked_add(held)?;
+    if used > held || free_and_held > total {
+        return None;
+    }
+    Some(free_and_held - used)
+}
 
 /// The driver calls that a scope makes on one device's pool.
 pub(crate) trait Pool {
@@ -53,6 +64,11 @@ impl<P: Pool> Retention<P> {
 
 impl<P: Pool> Drop for Retention<P> {
     fn drop(&mut self) {
+        if !self.poisoned {
+            // Frees are ordered by stream, and scopes can use different ones. Each waits for its
+            // own while it still counts, so that the last one can hand everything back.
+            self.pool.synchronize();
+        }
         let mut scopes = self.open.lock().unwrap_or_else(|e| e.into_inner());
         let Some((count, found)) = scopes.get_mut(&self.pool.device()) else {
             return;
@@ -64,12 +80,7 @@ impl<P: Pool> Drop for Retention<P> {
         let found = *found;
         scopes.remove(&self.pool.device());
         self.pool.set_threshold(found);
-        if self.poisoned {
-            return;
-        }
-        // The frees are stream-ordered: they land at the wait, then the pages can go back.
-        self.pool.synchronize();
-        if found == 0 {
+        if found == 0 && !self.poisoned {
             self.pool.trim();
         }
     }
@@ -83,9 +94,9 @@ mod tests {
     #[derive(Default)]
     struct State {
         threshold: u64,
-        /// Bytes freed since the last wait, which nothing can hand back yet.
-        pending: u64,
-        /// Bytes freed before it that the pool still holds.
+        /// Bytes freed on each stream since its last wait, which nothing can hand back yet.
+        pending: [u64; 2],
+        /// Bytes freed before that and still in the pool.
         idle: u64,
         waits: usize,
         trims: usize,
@@ -93,23 +104,26 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
-    struct Fake(Arc<Mutex<State>>);
+    struct Fake {
+        state: Arc<Mutex<State>>,
+        stream: usize,
+    }
 
     impl Fake {
         fn free(&self, bytes: u64) {
-            self.0.lock().unwrap().pending += bytes;
+            self.state.lock().unwrap().pending[self.stream] += bytes;
         }
 
         /// What the driver does at a device wait. Returns the bytes still held.
         fn wait(&self) -> u64 {
             self.synchronize();
-            self.0.lock().unwrap().idle
+            self.state.lock().unwrap().idle
         }
 
         /// The state before any scope: nothing held, and nothing kept at the next wait.
         fn released(&self) -> bool {
-            let state = self.0.lock().unwrap();
-            (state.threshold, state.pending, state.idle) == (0, 0, 0)
+            let state = self.state.lock().unwrap();
+            (state.threshold, state.pending, state.idle) == (0, [0, 0], 0)
         }
     }
 
@@ -118,24 +132,24 @@ mod tests {
             0
         }
         fn threshold(&self) -> Option<u64> {
-            Some(self.0.lock().unwrap().threshold)
+            Some(self.state.lock().unwrap().threshold)
         }
         fn set_threshold(&self, bytes: u64) -> bool {
-            let mut state = self.0.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             if !state.refuse {
                 state.threshold = bytes;
             }
             !state.refuse
         }
         fn synchronize(&self) -> bool {
-            let mut state = self.0.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             state.waits += 1;
-            state.idle = (state.idle + state.pending).min(state.threshold);
-            state.pending = 0;
+            let freed = std::mem::take(&mut state.pending[self.stream]);
+            state.idle = (state.idle + freed).min(state.threshold);
             true
         }
         fn trim(&self) {
-            let mut state = self.0.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             state.trims += 1;
             state.idle = 0;
         }
@@ -170,7 +184,7 @@ mod tests {
             assert_eq!(result.is_err(), end == "panic");
             assert!(fake.released(), "{end}");
             // The driver only tries to release at a wait.
-            assert_eq!(fake.0.lock().unwrap().trims, 1, "{end}");
+            assert_eq!(fake.state.lock().unwrap().trims, 1, "{end}");
             assert!(open.lock().unwrap().is_empty(), "{end}");
         }
     }
@@ -208,6 +222,49 @@ mod tests {
         assert!(fake.released());
     }
 
+    /// A language model and a media model use different streams of one device.
+    #[test]
+    fn a_scope_waits_for_its_own_stream() {
+        for poisoned in [false, true] {
+            let (first, open) = (Fake::default(), open());
+            let second = Fake {
+                stream: 1,
+                ..first.clone()
+            };
+            let scopes = [&first, &second].map(|f| Retention::begin(f.clone(), open).unwrap());
+            first.free(7);
+            second.free(3);
+            let [ends_first, ends_last] = scopes;
+            if poisoned {
+                ends_first.abandon();
+            } else {
+                drop(ends_first);
+            }
+            let idle = first.state.lock().unwrap().idle;
+            assert_eq!(idle, if poisoned { 0 } else { 7 });
+            drop(ends_last);
+            assert_eq!(first.released(), !poisoned);
+        }
+    }
+
+    #[test]
+    fn usable_memory_counts_the_idle_part_of_the_pool() {
+        assert_eq!(usable_bytes(4, 16, None), Some(4));
+        // Nothing is free for the driver, and 40 of the 100 held bytes are idle.
+        assert_eq!(usable_bytes(0, 100, Some((100, 60))), Some(40));
+        assert_eq!(usable_bytes(4, 16, Some((3, 1))), Some(6));
+        assert_eq!(usable_bytes(4, 16, Some((3, 3))), Some(4));
+        for (free, total, pool) in [
+            (9, 8, None),
+            (0, 8, Some((7, 8))),
+            (0, 8, Some((9, 0))),
+            (1, 8, Some((8, 0))),
+            (u64::MAX, u64::MAX, Some((1, 1))),
+        ] {
+            assert_eq!(usable_bytes(free, total, pool), None);
+        }
+    }
+
     #[test]
     fn a_scope_restores_what_it_found_and_a_refusal_changes_nothing() {
         let (fake, open) = (Fake::default(), open());
@@ -220,12 +277,19 @@ mod tests {
         assert_eq!((fake.threshold(), fake.wait()), (Some(9), 9));
 
         let kept = Retention::begin(fake.clone(), open).unwrap();
-        let waits = fake.0.lock().unwrap().waits;
+        let waits = fake.state.lock().unwrap().waits;
         kept.abandon();
         assert_eq!(fake.threshold(), Some(9));
-        assert_eq!(fake.0.lock().unwrap().waits, waits, "no wait after poison");
+        assert_eq!(
+            fake.state.lock().unwrap().waits,
+            waits,
+            "no wait after poison"
+        );
+        let poisoned = Fake::default();
+        Retention::begin(poisoned.clone(), open).unwrap().abandon();
+        assert_eq!(poisoned.state.lock().unwrap().trims, 0, "nor a trim");
 
-        fake.0.lock().unwrap().refuse = true;
+        fake.state.lock().unwrap().refuse = true;
         assert!(Retention::begin(fake.clone(), open).is_none());
         assert!(open.lock().unwrap().is_empty());
         assert_eq!(fake.threshold(), Some(9));

@@ -15,6 +15,36 @@ fn config() -> ModelConfig {
     .unwrap()
 }
 
+/// Reads the source, because opening the scope for real takes a CUDA device and a model. Each entry
+/// must bind the scope to a name before its prefill: `let _ =` would end it at once.
+#[test]
+fn glimmer_requests_keep_their_memory_from_before_the_prefill() {
+    let source = include_str!("../generate.rs");
+    for (entry, condition, prefill) in [
+        (
+            "    fn generate_resolving(",
+            "let _pool = glimmer .is_some() .then(||",
+            "self.glimmer_prefill(",
+        ),
+        (
+            "    fn generate_embedded_batch<",
+            "let is_glimmer = self.architecture == Architecture::Glimmer; let _pool = is_glimmer.then(||",
+            "self.glimmer_wave_prefill(",
+        ),
+    ] {
+        let body = source.split_once(entry).unwrap().1;
+        let body = body.split_once("\n    }\n").unwrap().0;
+        let (before, _) = body.split_once(prefill).unwrap();
+        let words = before.split_whitespace().collect::<Vec<_>>().join(" ");
+        let scope = format!("{condition} glimmer::keep_pool(self.model.device()));");
+        assert_eq!(words.matches(&scope).count(), 1, "{entry}");
+        assert!(!words.contains("drop(_pool"), "{entry}");
+    }
+    // No other place prefills a request.
+    assert_eq!(source.matches("self.glimmer_prefill(").count(), 1);
+    assert_eq!(source.matches("self.glimmer_wave_prefill(").count(), 1);
+}
+
 #[test]
 fn glimmer_streamed_window_is_admitted_once_per_wave() {
     for lanes in [1, 4] {

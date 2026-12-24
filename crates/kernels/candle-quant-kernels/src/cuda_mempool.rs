@@ -52,7 +52,7 @@ use std::ffi::c_void;
 
 use candle_core::cuda::cudarc::driver::sys;
 
-use crate::pool_retention::{Open, Pool, Retention};
+use crate::pool_retention::{usable_bytes, Open, Pool, Retention};
 
 /// A handle to a CUDA stream-ordered memory pool.
 ///
@@ -248,8 +248,9 @@ impl PoolRetention {
 ///
 /// Opening the first scope releases what was already free, and a step's blocks reuse one another's
 /// buffers, so the pool settles at the step's own peak.
-/// Dropping the last open scope restores the threshold it found, synchronizes and trims, so whatever
-/// runs next (a decoder, an admission check, another process) sees the memory come back.
+/// Every scope waits for its own stream when it drops. The last one then restores the threshold that
+/// the first one found and trims the pool, so whatever runs next (a decoder, an admission check,
+/// another process) sees the memory come back.
 ///
 /// `None` (nothing changes) off CUDA or when the driver refuses the attribute.
 pub fn retain(device: &candle_core::Device) -> Option<PoolRetention> {
@@ -288,6 +289,45 @@ pub fn mem_info() -> Option<(u64, u64)> {
     let (mut free, mut total) = (0usize, 0usize);
     let ok = unsafe { sys::cuMemGetInfo_v2(&mut free, &mut total) == sys::CUresult::CUDA_SUCCESS };
     ok.then_some((free as u64, total as u64))
+}
+
+/// A device's memory as this process can use it ([`device_memory`]).
+#[derive(Clone, Copy, Debug)]
+pub struct DeviceMemory {
+    /// What the driver reports as free. It leaves out everything the pool holds.
+    pub driver_free: u64,
+    pub total: u64,
+    /// The bytes that the pool holds and those of them in use, when candle allocates from it.
+    pub pool: Option<(u64, u64)>,
+    /// The bytes a new allocation can have: driver-free memory and the idle part of the pool. Zero
+    /// when the counters contradict each other.
+    pub usable: u64,
+}
+
+/// Read what this process can still allocate on `device`, or `None` off CUDA and on a driver
+/// error. A check of free memory must use this and not the driver's free bytes: a [`retain`] scope
+/// of any model keeps freed memory in the pool, where every later allocation can reuse it.
+///
+/// Nothing waits here. Memory freed on this stream but not yet waited for already counts as idle.
+pub fn device_memory(device: &candle_core::Device) -> Option<DeviceMemory> {
+    let candle_core::Device::Cuda(device) = device else {
+        return None;
+    };
+    let context = device.cuda_stream().context().clone();
+    context.bind_to_thread().ok()?;
+    let (driver_free, total) = mem_info()?;
+    let pool = if context.has_async_alloc() {
+        let pool = MemPool::device_current(i32::try_from(context.ordinal()).ok()?)?;
+        Some((pool.reserved()?, pool.used()?))
+    } else {
+        None
+    };
+    Some(DeviceMemory {
+        driver_free,
+        total,
+        pool,
+        usable: usable_bytes(driver_free, total, pool).unwrap_or(0),
+    })
 }
 
 /// Reset logical device `ordinal`'s **default** pool `USED_MEM_HIGH` watermark so a later
