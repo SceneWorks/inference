@@ -48,7 +48,7 @@ class Route(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
         self.store, self.observed = {}, {}
-        self.returncode, self.read_limits = 0, True
+        self.returncode, self.exit_code, self.read_limits = 0, 0, True
         (self.root / "runner").mkdir()
         verify = lambda root, *_: ctrl.digest(root / "receipt.json")
         claim = contextlib.contextmanager(self.claim)
@@ -187,7 +187,7 @@ class Route(unittest.TestCase):
         if ctrl.RUNNER not in str(argv[2:3]):
             return REAL_RUN(argv, *args, **options)
         with patch.dict(os.environ, options["env"], clear=True), patch.object(sys, "argv", argv[2:]):
-            return subprocess.CompletedProcess(argv, native.main())
+            return subprocess.CompletedProcess(argv, native.main() or self.exit_code)
 
     def configuration(self):
         return "source-fixed-candle-cuda" if self.backend == "candle-cuda" else None
@@ -330,12 +330,20 @@ class Route(unittest.TestCase):
         self.returncode = 1
         folder = self.reject("runner rejected the native run")
         self.assertEqual(json.loads((folder / "misses.json").read_text())["misses"], [])
-        # Its evidence is genuine, so only the runner's own verdict refuses it.
+        # The evidence is genuine, so its replay is refused by the verdict in the runner's receipt.
         sealed = dict(bf16=(self.bf16, self.reference, ctrl.digest(self.reference / "receipt.json")))
         with self.assertRaisesRegex(ValueError, "runner rejected the native run"):
             ctrl.verify_proof(json.loads((folder / "plan.json").read_text()), folder / "proof", sealed, {})
-        self.returncode, self.read_limits = 0, False
+        # The runner can also fail after it wrote an accepted receipt. Only its exit code shows that.
+        self.returncode, self.exit_code = 0, 1
+        folder = self.reject("runner rejected the native run")
+        self.assertIs(json.loads((folder / "proof/receipt.json").read_text())["accepted"], True)
+        self.exit_code, self.read_limits = 0, False
         self.reject("did not read both")
+
+    def test_a_native_test_that_forgets_its_deferred_misses_is_still_rejected(self):
+        self.observed = {"tiny.short.logits": [1., 4., 0.]}  # The Rust test itself passes.
+        self.reject("exceeds the v2 limits: tiny.short.logits")
 
     def test_limits_are_refused_before_the_runner_starts(self):
         failed = self.publish_limits(variant=(4., 3.5, 0.), control=(4., 2.25, 0.))

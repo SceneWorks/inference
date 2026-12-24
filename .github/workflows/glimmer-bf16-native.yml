@@ -92,6 +92,21 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      # `uses: ./...` resolves against GITHUB_WORKSPACE, not the isolated checkout.
+      - name: Check out the storage action
+        if: runner.os == 'Windows'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          path: proof-storage-action
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          sparse-checkout: .github/actions/cleanup-runner-storage
+          persist-credentials: false
+      - name: Own disposable Windows proof storage (exports DEV_HOST_JOB_ROOT)
+        if: runner.os == 'Windows'
+        uses: ./proof-storage-action/.github/actions/cleanup-runner-storage
+        with:
+          dev-host: 'true'
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
           version: '0.12.3'
@@ -162,17 +177,28 @@ jobs:
         run: |
           call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           set "RUSTC_WRAPPER="
+          if not defined DEV_HOST_JOB_ROOT exit /b 1
+          set "TEMP=%DEV_HOST_JOB_ROOT%"
+          set "TMP=%DEV_HOST_JOB_ROOT%"
           "%REVIEWED_PYTHON%" -I scripts\ci\glimmer_bf16_native.py --execute --request-env GLIMMER_BF16_NATIVE_REQUEST --expected-sha "%GITHUB_SHA%"
       - name: Publish the sealed proof with its raw rows
+        id: proof_artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: glimmer-bf16-native-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/glimmer-bf16-native-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
       - name: Retain unaccepted rows, misses and runner logs
+        id: failed_artifact
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: glimmer-bf16-native-diagnostic-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/glimmer-bf16-native-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: warn
+      - name: Confirm evidence is published before disposable cleanup
+        if: >-
+          always() && runner.os == 'Windows' &&
+          (steps.proof_artifact.outcome == 'success' || steps.failed_artifact.outputs.artifact-id != '')
+        shell: powershell
+        run: '"DEV_HOST_WORK_UPLOADS_COMPLETE=true" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append'

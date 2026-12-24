@@ -7,13 +7,28 @@ use core_llm::{
 };
 use serde_json::{json, Value};
 use std::fs;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 /// Folder that makes a proof keep every observed matrix. A limit miss then
 /// waits for `require_limits`, so one bad case does not hide the later ones.
 const ROWS_DIR: &str = "GLIMMER_BF16_ROWS_DIR";
-static MISSES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static KEPT: Mutex<Kept> = Mutex::new(Kept::new());
+
+/// The matrices this process wrote and their deferred limit misses.
+struct Kept {
+    written: Vec<PathBuf>,
+    misses: Vec<String>,
+}
+
+impl Kept {
+    const fn new() -> Self {
+        Self {
+            written: Vec::new(),
+            misses: Vec::new(),
+        }
+    }
+}
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -73,7 +88,7 @@ fn check_bytes(bytes: &[u8], expected: &str, label: &str) -> Result<()> {
 
 /// Fail with every limit miss that `ROWS_DIR` deferred.
 pub fn require_limits() -> Result<()> {
-    let misses = std::mem::take(&mut *MISSES.lock().map_err(|e| e.to_string())?);
+    let misses = std::mem::take(&mut KEPT.lock().map_err(|e| e.to_string())?.misses);
     require(misses.is_empty(), || misses.join("\n"))
 }
 
@@ -807,7 +822,7 @@ impl Case {
 
     fn finish(&self, key: &str, observed: &[f32], result: Result<()>) -> Result<()> {
         match std::env::var_os(ROWS_DIR) {
-            Some(root) => self.keep_rows(Path::new(&root), key, observed, result, &MISSES),
+            Some(root) => self.keep_rows(Path::new(&root), key, observed, result, &KEPT),
             None => result,
         }
     }
@@ -818,12 +833,13 @@ impl Case {
         key: &str,
         observed: &[f32],
         result: Result<()>,
-        misses: &Mutex<Vec<String>>,
+        kept: &Mutex<Kept>,
     ) -> Result<()> {
         let prefix = if self.tiny { "tiny." } else { "" };
         let path = root.join(format!("{prefix}{}.{key}.native.f32le", self.name));
         let bytes: Vec<_> = observed.iter().flat_map(|v| v.to_le_bytes()).collect();
-        if path.exists() {
+        let mut kept = kept.lock().map_err(|e| e.to_string())?;
+        if kept.written.contains(&path) {
             // The serving checks grade the projection again. Identical rows add
             // nothing to the kept ones; different rows must pass on their own.
             return if read(&path)? == bytes {
@@ -832,13 +848,18 @@ impl Case {
                 result
             };
         }
+        // A leftover matrix of another run would hide this one and its miss.
+        require(!path.exists(), || {
+            format!(
+                "{}: left over from another run; {ROWS_DIR} must name an empty folder",
+                path.display()
+            )
+        })?;
         fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        kept.written.push(path);
         if let Err(miss) = result {
             println!("deferred limit miss: {prefix}{miss}");
-            misses
-                .lock()
-                .map_err(|e| e.to_string())?
-                .push(prefix.to_owned() + &miss);
+            kept.misses.push(prefix.to_owned() + &miss);
         }
         Ok(())
     }
@@ -1216,9 +1237,8 @@ mod tests {
         assert!(apply(&rejected, &mut load()).is_err());
     }
 
-    #[test]
-    fn kept_rows_defer_every_limit_miss() {
-        let temp = tempfile::tempdir().unwrap();
+    /// One synthetic case that accepts only its exact reference values.
+    fn exact_case() -> Case {
         let rows = |values: &[f32]| Rows {
             shape: [1, 3],
             values: values.to_vec(),
@@ -1226,7 +1246,7 @@ mod tests {
             limits: [0.; 3],
             limits_v2: None,
         };
-        let case = Case {
+        Case {
             name: "short".into(),
             input_ids: vec![1],
             position_ids: vec![0],
@@ -1239,25 +1259,74 @@ mod tests {
             projection: Some(rows(&[1., 2., 3.])),
             top_ids: vec![0],
             margins: vec![3.],
-        };
-        let misses = Mutex::new(vec![]);
+        }
+    }
+
+    #[test]
+    fn kept_rows_defer_every_limit_miss() {
+        let temp = tempfile::tempdir().unwrap();
+        let case = exact_case();
+        let kept = Mutex::new(Kept::new());
         let keep = |key: &str, observed: &[f32], result| {
-            case.keep_rows(temp.path(), key, observed, result, &misses)
+            case.keep_rows(temp.path(), key, observed, result, &kept)
         };
         keep("projection", &[1., 2., 4.], Err("first".into())).unwrap();
         keep("logits", &[4., 2., 0.], Err("second".into())).unwrap();
-        assert_eq!(*misses.lock().unwrap(), ["tiny.first", "tiny.second"]);
+        assert_eq!(kept.lock().unwrap().misses, ["tiny.first", "tiny.second"]);
         let saved = fs::read(temp.path().join("tiny.short.logits.native.f32le")).unwrap();
         assert_eq!(saved[4..8], 2f32.to_le_bytes());
         // Later observations never replace the kept rows or repeat their miss.
         keep("logits", &[4., 2., 0.], Err("again".into())).unwrap();
         keep("logits", &[4., 1., 0.], Ok(())).unwrap();
         assert!(keep("logits", &[4., 9., 0.], Err("other".into())).is_err());
-        assert_eq!(misses.lock().unwrap().len(), 2);
+        assert_eq!(kept.lock().unwrap().misses.len(), 2);
         assert_eq!(
             fs::read(temp.path().join("tiny.short.logits.native.f32le")).unwrap(),
             saved
         );
+        // Another process reusing the folder is refused, even with identical rows.
+        let other = Mutex::new(Kept::new());
+        for result in [Ok(()), Err("hidden".into())] {
+            let error = case
+                .keep_rows(temp.path(), "logits", &[4., 2., 0.], result, &other)
+                .unwrap_err();
+            assert!(error.contains("left over from another run"), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_rows_folder_decides_when_a_miss_fails() {
+        let case = exact_case();
+        if std::env::var_os(ROWS_DIR).is_some() {
+            // The child below: both misses wait for the end of the proof.
+            case.verify_projection(&[1., 2., 4.]).unwrap();
+            case.verify_logits(&[4., 2., 0.]).unwrap();
+            let misses = require_limits().unwrap_err();
+            assert!(misses.contains("tiny.short projection"), "{misses}");
+            assert!(misses.contains("tiny.short logits"), "{misses}");
+            return;
+        }
+        assert!(case.verify_projection(&[1., 2., 4.]).is_err());
+        assert!(case.verify_logits(&[4., 2., 0.]).is_err());
+        require_limits().unwrap();
+        // The variable is process-wide, so set it only for a child that runs
+        // this one test. Neither process loads a model.
+        let temp = tempfile::tempdir().unwrap();
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(format!(
+                "{module}::the_rows_folder_decides_when_a_miss_fails"
+            ))
+            .arg("--exact")
+            .env(ROWS_DIR, temp.path())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "{text}"
+        );
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
     }
 
     #[test]

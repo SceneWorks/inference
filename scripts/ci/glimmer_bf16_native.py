@@ -228,7 +228,7 @@ def execute(document):
         record_rows(document, rows, sealed, limits)
         # Grade first, so a limit miss is the reported reason rather than the runner's exit code.
         grade(document, rows, sealed, limits)
-        if code:
+        if code:  # The runner can fail after it wrote an accepted receipt, so the receipt alone is not enough.
             raise ValueError("the unchanged proof runner rejected the native run")
         shutil.copytree(evidence, out / "proof")
         receipt = receipt_for(out, document, sealed, limits, run, attempt)
