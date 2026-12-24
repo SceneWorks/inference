@@ -21,9 +21,20 @@ weaker argument uses the sealed BF16 error as a measurement of that growth:
 
 LIMIT = 2^-16 * 100 * 10 = 0.0153. At or below it, rounding explains the unit. An
 error of at least sqrt(LIMIT) = 0.124 is nearer, in log scale, to the BF16 error that
-FP32 activations should have removed than to the limit: evidence of a defect (which
-includes an accidental BF16 or TF32 step). Between the two the result is unexplained.
-The random summation and first-order assumptions are not proved for this decoder.
+FP32 activations should have removed than to the limit: evidence of a defect. Between
+the two the result is unexplained. The random summation and first-order assumptions
+are not proved for this decoder.
+
+What the verdicts do not show. The ratios here are estimates, not measurements:
+
+* One hidden BF16 rounding should give a ratio of 0.02 to 0.05, and TF32 matrix
+  products up to about 0.12. Both normally grade "unexplained", not "defect". A BF16
+  step in every layer should give about 0.2, a "defect". The dtype witness reads layer
+  boundaries only and cannot see a step inside a layer, so any cluster of
+  "unexplained" units must be investigated.
+* A difference at or below about 1% of the BF16 error passes by design.
+* Where 32 FP32 ulp exceed LIMIT times the scale, that floor decides. It decides all
+  four grpo.kl units, so "rounding" there only excludes defects above about 3.8e-6.
 """
 import json
 import math
@@ -62,6 +73,15 @@ FACTOR = 'base_model.model.model.language_model.layers.51.self_attn.v_proj.lora_
 # The two checks that native BF16 training failed, and the gradient behind the second.
 NAMED = ('grpo.kl[2]', 'sft.v.' + FACTOR, 'sft.gradient.' + FACTOR)
 VERDICTS = ('rounding', 'unexplained', 'defect')
+NOTES = (
+    'ratio = native / scale. For a matrix row, scale is its BF16 error. For a scalar, it is the RMS BF16 error '
+    'of its field, so ratio differs from native / bf16. Cosine distance uses the squared limits.',
+    'decided_by names the limit that set the verdict: the 32 ulp floor or the ratio limit.',
+    'The floor decides grpo.kl: "rounding" there only excludes defects above about 3.8e-6.',
+    'A difference at or below about 1% of the BF16 error passes by design.',
+    'Estimates: one hidden BF16 rounding gives a ratio of 0.02-0.05 and TF32 products up to about 0.12, both '
+    'normally "unexplained". Investigate any cluster of "unexplained" units.',
+)
 
 
 def estimate(backend, staged, policy, short=None):
@@ -94,7 +114,10 @@ def estimate(backend, staged, policy, short=None):
 
 
 def grade(name, scalar, shadow, errors, scales):
-    """Classify one unit from its errors against the shadow and its BF16 scale."""
+    """Classify one unit from its errors against the shadow and its BF16 scale.
+
+    decided_by is the limit that applied to the metric furthest over (or nearest to) it.
+    """
     floor = artifact.spec.CALIBRATION['fp32_floor']  # The frozen FP32 allowance, 32 ulp.
     if scalar:
         # Losses and policy terms are differences of log probabilities of order one.
@@ -104,11 +127,14 @@ def grade(name, scalar, shadow, errors, scales):
     else:
         peak = floor * max(map(abs, shadow))
         floors, powers = [peak, peak, floor**2], [1, 1, 2]  # Cosine distance is quadratic.
-    worst = 0
+    metrics = []
     for error, scale, smallest, power in zip(errors, scales, floors, powers, strict=True):
-        if error > max(smallest, LIMIT**power * scale):
-            worst = max(worst, 2 if error >= DEFECT**power * scale else 1)
-    return VERDICTS[worst]
+        limit = max(smallest, LIMIT**power * scale)
+        verdict = 0 if error <= limit else 2 if error >= DEFECT**power * scale else 1
+        excess = error / limit if limit else math.inf if error else 0
+        metrics.append((verdict, excess, 'floor' if limit == smallest else 'ratio'))
+    verdict, _, decided_by = max(metrics)
+    return dict(verdict=VERDICTS[verdict], decided_by=decided_by, floor=floors)
 
 
 def compare(primary, shadow, actual):
@@ -127,7 +153,7 @@ def compare(primary, shadow, actual):
             # One scalar error can be near zero by chance. Its field shares one scale.
             values = fields[name.split('[')[0]]
             scales = [math.sqrt(math.fsum(v*v for v in values) / len(values))]
-        report[name] = dict(native=errors, bf16=reference, verdict=grade(name, scalar, b, errors, scales),
+        report[name] = dict(native=errors, bf16=reference, scale=scales, **grade(name, scalar, b, errors, scales),
                             ratio=[error / scale if scale else None
                                    for error, scale in zip(errors, scales, strict=True)])
     return report
@@ -163,5 +189,5 @@ def result(out, context, reference, expected, backend):
         raise ValueError('incomplete FP32 comparison')
     counts = {verdict: sum(row['verdict'] == verdict for row in units.values()) for verdict in VERDICTS}
     return dict(accepted=False, native_sha256=artifact.sha(data), arithmetic=arithmetic,
-                criterion=dict(rounding_limit=LIMIT, defect_threshold=DEFECT), counts=counts,
+                criterion=dict(rounding_limit=LIMIT, defect_threshold=DEFECT, notes=NOTES), counts=counts,
                 named={name: units[name] for name in NAMED}, units=units)

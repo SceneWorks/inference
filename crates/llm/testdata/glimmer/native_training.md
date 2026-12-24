@@ -68,15 +68,29 @@ reference and policies as `rms-diagnostic`; MLX also accepts
 boundaries under the existing caps. On MLX it disables TF32, which the
 BF16 path never reaches. `diagnostic.json` always has `accepted=false`.
 
-For each unit it reports the native error, the BF16 reference error and
-their ratio. We fixed this criterion before any native FP32 run. A
+For each unit it reports the native error, the unit's own BF16 reference
+error (`bf16`), a `scale`, a `floor` of 32 FP32 ulp, and `ratio`, which
+is native / scale. The scale of a matrix row is its own BF16 error. The
+scale of a scalar is the RMS BF16 error of its field. `decided_by` says
+whether the floor or the ratio limit set the verdict. We fixed this criterion before any native FP32 run. A
 rigorous bound through 52 layers is too large to be useful, so the BF16
 reference error serves as a measurement of how the decoder amplifies
-rounding. An error up to 0.0153 of it (or 32 FP32 ulp) is rounding. An
+rounding. An error up to 0.0153 of the scale (or the floor) is rounding. An
 error of 0.124 or more is evidence of a defect. Anything between needs
 FP32 runs of the reference in other summation orders before we conclude.
-`scripts/ci/glimmer_training_fp32.py` holds the derivation. The mode
-cannot test where BF16 rounds or the BF16 matrix kernels.
+`scripts/ci/glimmer_training_fp32.py` holds the derivation.
+
+The check has these limits. The ratios are estimates, not measurements:
+
+- One hidden BF16 rounding gives a ratio of about 0.02 to 0.05, and TF32
+  matrix products up to about 0.12. Both normally grade `unexplained`,
+  not `defect`. A BF16 step in every layer gives about 0.2, a `defect`.
+- The dtype check reads layer boundaries only, so it misses a step inside
+  a layer. Investigate any cluster of `unexplained` units.
+- A difference at or below about 1% of the BF16 error passes by design.
+- The floor decides all four `grpo.kl` units. `rounding` there only
+  excludes defects above about 3.8e-6.
+- The mode cannot test where BF16 rounds or the BF16 matrix kernels.
 
 The manual CUDA `forward-diagnostic` mode accepts only `gpu1` and the
 same original training reference. The native process must reproduce
