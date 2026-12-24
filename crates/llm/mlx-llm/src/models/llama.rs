@@ -445,7 +445,7 @@ impl Drop for PrefillPiece {
 ///
 /// Several rows after cached history are a verified draft, and one row of each of several sequences
 /// is a group's decode step. MLX chooses a kernel, and with it a rounding order, from the row count
-/// (it folds a batch into rows), so in the BF16 and MLX Q8 builds every such row must take the
+/// (it folds a batch into rows), so in every MLX build every such row must take the
 /// kernels of ordinary decode, or its K/V and its greedy token drift from it. A cold pass stays
 /// batched, and so do the other modes, which have the same exposure.
 fn row_narrowing(mode: Option<glimmer::source::Mode>, cached: i32, shape: &[i32]) -> MaskNarrowing {
@@ -2923,8 +2923,8 @@ impl CausalLm {
         self.glimmer_plan.as_deref().map(|plan| plan.mode())
     }
 
-    /// Whether a decode step gives a sequence the same bits alone and in a group (the BF16 and MLX
-    /// Q8 builds of Glimmer).
+    /// Whether a decode step gives a sequence the same bits alone and in a group (every MLX
+    /// build of Glimmer).
     pub(crate) fn decodes_by_row(&self) -> bool {
         glimmer_decodes_by_row(self.glimmer_kernels())
     }
@@ -4975,7 +4975,8 @@ fn strict_glimmer_q8(mode: Option<glimmer::source::Mode>) -> bool {
 
 /// Whether decode steps run the fixed-order products of [`mlx_layers::block_gemv`].
 fn fixed_order(mode: Option<glimmer::source::Mode>) -> bool {
-    mode == Some(glimmer::source::Mode::Bf16)
+    use glimmer::source::Mode;
+    matches!(mode, Some(Mode::Bf16 | Mode::Int4 { .. }))
 }
 
 /// An ordinary step takes the product its row has in a block or a group. A longer piece of a prompt
@@ -5389,10 +5390,13 @@ impl LlamaAttention {
                         // tensor.
                         if self.softcap.is_none() {
                             let packed_mask = self.packed_attention_mask(mask, narrowing);
-                            // The generic mask enum only describes additive masks.
-                            // Forward the actual padding view for packed Glimmer.
-                            if let (Some(_), AttnMask::Additive(bias)) = (&self.glimmer_gate, mask)
-                            {
+                            // The generic mask enum describes neither the padding of an additive
+                            // mask nor the rows of a block. Packed Glimmer needs both.
+                            if self.glimmer_gate.is_some() {
+                                let bias = match mask {
+                                    AttnMask::Additive(bias) => Some(bias),
+                                    _ => None,
+                                };
                                 if let Some(rows) =
                                     cache.as_any_mut().downcast_mut::<ContiguousKvCache>()
                                 {
@@ -5402,7 +5406,8 @@ impl LlamaAttention {
                                         &k,
                                         &v,
                                         packed_mask,
-                                        Some(bias),
+                                        bias,
+                                        by_row,
                                         self.scale,
                                         self.stores_kv,
                                     )? {
@@ -6542,7 +6547,13 @@ mod tests {
         let choice = |mode, cached, shape: &[i32]| {
             row_narrowing(mode, cached, shape) == MaskNarrowing::CausalByRow
         };
-        for mode in [Some(Mode::MlxQ8), Some(Mode::Bf16)] {
+        let mut builds = vec![Some(Mode::MlxQ8), Some(Mode::Bf16)];
+        for activation in [W4A8, W4A16] {
+            for kv in [Kv::Int4, Kv::Bf16] {
+                builds.push(Some(Mode::Int4 { activation, kv }));
+            }
+        }
+        for mode in builds {
             for rows in [2, 4, 13] {
                 assert!(choice(mode, 1, &[1, rows, 8]));
             }
@@ -6554,13 +6565,8 @@ mod tests {
             assert!(!choice(mode, 0, &[1, 2, 8]));
             assert!(!choice(mode, 9, &[2, 2, 8]));
         }
-        let mut others = vec![None, Some(Mode::CandleQ8W8A16)];
-        for activation in [W4A8, W4A16] {
-            for kv in [Kv::Int4, Kv::Bf16] {
-                others.push(Some(Mode::Int4 { activation, kv }));
-            }
-        }
-        for mode in others {
+        let nvfp4 = Some(Mode::Nvfp4 { kv: Kv::Bf16 });
+        for mode in [None, Some(Mode::CandleQ8W8A16), nvfp4] {
             assert!(!choice(mode, 9, &[1, 2, 8]), "{mode:?}");
             assert!(!choice(mode, 9, &[2, 1, 8]), "{mode:?}");
         }
@@ -6574,7 +6580,12 @@ mod tests {
             let unread = Array::ones::<f32>(&[1])?;
             let q8 = glimmer_row_choice::lazy_layer(Mode::MlxQ8)?;
             let bf16 = glimmer_row_choice::lazy_layer(Mode::Bf16)?;
-            for (layer, ([b, s], by_row, expected)) in [&q8, &bf16].into_iter().flat_map(|layer| {
+            let int4 = glimmer_row_choice::lazy_layer(Mode::Int4 {
+                activation: glimmer::int4::Execution::W4A8,
+                kv: glimmer::source::Kv::Int4,
+            })?;
+            let layers = [&q8, &bf16, &int4].into_iter();
+            for (layer, ([b, s], by_row, expected)) in layers.flat_map(|layer| {
                 [
                     ([1, 1], false, false),
                     ([1, 2], false, false),
@@ -6644,9 +6655,16 @@ mod tests {
     /// The fixed-order product has no gradient, so a training layer must never take it, not even
     /// for a sequence of one token.
     #[test]
-    fn only_bf16_glimmer_serving_steps_take_the_fixed_order_product() -> Result<()> {
-        use glimmer::source::Mode;
+    fn only_bf16_and_int4_glimmer_serving_steps_take_the_fixed_order_product() -> Result<()> {
+        use glimmer::{
+            int4::Execution::{W4A16, W4A8},
+            source::{Kv, Mode},
+        };
         let bf16 = Some(Mode::Bf16);
+        let int4 = [W4A8, W4A16].map(|activation| {
+            let kv = Kv::Int4;
+            Some(Mode::Int4 { activation, kv })
+        });
         for (by_row, rows, expected) in [
             (false, 1, true),
             (true, 1, true),
@@ -6654,7 +6672,9 @@ mod tests {
             (false, 4, false),
             (false, 512, false),
         ] {
-            assert_eq!(takes_fixed_order(bf16, by_row, rows), expected);
+            for mode in [bf16, int4[0], int4[1]] {
+                assert_eq!(takes_fixed_order(mode, by_row, rows), expected);
+            }
             for other in [None, Some(Mode::MlxQ8), Some(Mode::CandleQ8W8A16)] {
                 assert!(!takes_fixed_order(other, by_row, rows));
             }

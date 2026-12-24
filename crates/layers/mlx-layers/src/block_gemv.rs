@@ -7,8 +7,8 @@
 //! on how many rows share the launch or on what they hold (see the row contract in
 //! `block_gemv.metal`).
 //!
-//! Muse Glimmer decodes with the dense products: the whole BF16 build, and the BF16 `o` and `down` of
-//! the MLX Q8 build. No model uses the packed product yet; the probe in `block_gemv/tests/probe.rs`
+//! Muse Glimmer decodes with the dense products: the whole BF16 build, the BF16 `o` and `down` of the
+//! MLX Q8 build, and the INT4 build over each weight tile it decodes. No model uses the packed product yet; the probe in `block_gemv/tests/probe.rs`
 //! measures it against the current route.
 
 use std::cell::OnceCell;
@@ -20,7 +20,7 @@ use mlx_rs::{fast::MetalKernel, Array, Dtype, Stream};
 use crate::adapters::LinearBase;
 use crate::{
     glimmer_q8::{each_row, GROUP_SIZE},
-    Error, KernelLaunch, Projection, QuantizedLinear, Result,
+    Error, KernelLaunch, NativeProjection, Projection, QuantizedLinear, Result,
 };
 
 const HEADER: &str = include_str!("block_gemv.metal");
@@ -99,25 +99,29 @@ pub fn dense(weight: &Array, x: &Array) -> Result<Array> {
     product(Matrix::Dense(weight), x, TILE, x.dtype())
 }
 
-/// A dense projection, with its LoRA if it has one, whose every row of `x: [batch, rows, k]` has the
-/// bits it has alone. The kernel needs a GPU; on the CPU each row takes MLX's product by itself.
+/// A dense or Glimmer INT4 projection, with its LoRA if it has one, whose every row of
+/// `x: [batch, rows, k]` has the bits it has alone. The kernel needs a GPU; on the CPU each row takes MLX's product by itself.
 pub fn projection(p: &Projection, x: &Array) -> Result<Array> {
     match p {
         Projection::Dense { weight, bias: None } => dense_rows(weight, x),
-        Projection::Adapted(a) => match &a.base {
-            LinearBase::Dense(l) if l.bias.value.is_none() => {
-                let base = dense_rows(&l.weight.value, x)?;
-                // The factors are stored for `x · A · B`, the kernel reads one row per output.
-                a.apply_adapters_by(x, base, None, |x, a, b| {
-                    dense_rows(&b.t(), &dense_rows(&a.t(), x)?)
-                })
-            }
-            _ => Err(Error::Unsupported(
-                "fixed-order projection: adapter base is not dense".into(),
-            )),
-        },
+        Projection::Native(NativeProjection::GlimmerInt4(p)) => p.forward_rows(x),
+        Projection::Adapted(a) => {
+            let base = match &a.base {
+                LinearBase::Dense(l) if l.bias.value.is_none() => dense_rows(&l.weight.value, x)?,
+                LinearBase::GlimmerInt4(p) => p.forward_rows(x)?,
+                _ => {
+                    return Err(Error::Unsupported(
+                        "fixed-order projection: adapter base is neither dense nor INT4".into(),
+                    ))
+                }
+            };
+            // The factors are stored for `x · A · B`, the kernel reads one row per output.
+            a.apply_adapters_by(x, base, None, |x, a, b| {
+                dense_rows(&b.t(), &dense_rows(&a.t(), x)?)
+            })
+        }
         _ => Err(Error::Unsupported(
-            "fixed-order projection: not a dense matrix without a bias".into(),
+            "fixed-order projection: neither a dense matrix without a bias nor INT4".into(),
         )),
     }
 }
@@ -125,10 +129,18 @@ pub fn projection(p: &Projection, x: &Array) -> Result<Array> {
 /// [`dense`] for `x: [batch, rows, k]`, on any device. Every row has the bits it has alone, and up to
 /// eight rows share one read of the weight.
 pub fn dense_rows(weight: &Array, x: &Array) -> Result<Array> {
+    dense_rows_as(weight, x, x.dtype())
+}
+
+/// [`dense_rows`] rounded to `dtype`: that of `x`, or FP32 for the sums themselves.
+pub(crate) fn dense_rows_as(weight: &Array, x: &Array, dtype: Dtype) -> Result<Array> {
     if crate::prism::stream_is_gpu(&Stream::task_local_or_default()) {
-        dense(weight, x)
+        product(Matrix::Dense(weight), x, TILE, dtype)
     } else {
-        each_row(x, |_, row| Ok(mlx_rs::ops::matmul(row, weight.t())?))
+        let weight = weight.as_dtype(dtype)?;
+        each_row(&x.as_dtype(dtype)?, |_, row| {
+            Ok(mlx_rs::ops::matmul(row, weight.t())?)
+        })
     }
 }
 

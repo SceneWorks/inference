@@ -392,8 +392,9 @@ fn the_advertisement_is_bounded_by_the_verify_depth_and_the_trained_block() {
         );
         (cap.max_depth, cap.recommended_depth)
     };
-    // One draft is Glimmer Q8's default on MLX, and any depth up to the bound can be asked for.
-    for resident in [R::Bits(8), R::Unknown] {
+    // One draft is the default of Glimmer Q8 and INT4 on MLX, and any depth up to the bound can be
+    // asked for.
+    for resident in [R::Bits(4), R::Bits(8), R::Unknown] {
         let cap = measured(
             12,
             15,

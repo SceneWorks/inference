@@ -89,7 +89,7 @@ pub(super) fn check_profiles(
             70_847_131_512,
             66,
         ),
-        ("int4", Variant::Int4, int4.len(), 45_781_275_720, 56),
+        ("int4", Variant::Int4, int4.len(), 45_808_538_696, 56),
     ] {
         let files = manifest["builds"]
             .as_array()

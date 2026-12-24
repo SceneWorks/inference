@@ -78,6 +78,19 @@ pub struct Matrix {
 }
 
 impl Matrix {
+    /// A language projection without a verified plan, for synthetic operands.
+    #[cfg(any(test, feature = "model-inference-proof"))]
+    pub fn synthetic([rows, cols]: [usize; 2], execution: Execution) -> Self {
+        let format = Format::FractionalQ4;
+        assert!(rows > 0 && cols > 0 && cols % format.group() == 0);
+        Self {
+            format,
+            rows,
+            cols,
+            embedding: false,
+            execution,
+        }
+    }
     pub fn format(self) -> Format {
         self.format
     }

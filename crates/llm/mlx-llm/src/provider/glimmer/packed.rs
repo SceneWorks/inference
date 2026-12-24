@@ -194,6 +194,9 @@ pub(in crate::provider) fn workspace(mode: Mode, active: usize, keys: u64) -> Op
             mlx_layers::attention::grouped_fp32_workspace(rows, keys, heads, kv_heads, dim)?,
         ]);
     }
+    // Unlike an MLX Q8 step, an INT4 step waits for every weight tile and every
+    // K/V tile it decodes, so one layer is alive at a time and the largest
+    // block costs less than a prefill piece of as many rows.
     let Mode::Int4 { activation, kv } = mode else {
         return Some(0);
     };
@@ -208,12 +211,21 @@ pub(in crate::provider) fn workspace(mode: Mode, active: usize, keys: u64) -> Op
     };
     let attention = if kv == g::source::Kv::Int4 {
         let tile = g::int4::KV_TILE as u64;
+        // Each row of a block decodes its own part of the last key tile.
+        let block = u64::from(core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH) + 1;
+        let row_tiles = [
+            rows.min(block),
+            tile,
+            g::KV_HEADS as u64,
+            g::HEAD_DIM as u64,
+        ];
         // FP32 logits, masking, exponentials, sums, decoded K/V and
         // numerator accumulation. Packed codes are stored by the cache.
         checked_sum([
             checked_product([rows.min(tile), tile, g::NUM_HEADS as u64, 4, 6])?,
             checked_product([rows, g::KV_HEADS as u64, g::HEAD_DIM as u64, 2, 4, 12])?,
             checked_product([tile, g::NUM_HEADS as u64, g::HEAD_DIM as u64, 4, 4])?,
+            checked_product(row_tiles.into_iter().chain([2, 4, 4]))?,
         ])?
     } else {
         0
@@ -362,6 +374,15 @@ mod tests {
             256 * g::INTERMEDIATE_SIZE as u64 * 4 * 8
         );
         assert!(cost(W4A8, Kv::Int4) > cost(W4A8, Kv::Bf16));
+        let serving = Mode::Int4 {
+            activation: W4A8,
+            kv: Kv::Int4,
+        };
+        let block = core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH as usize + 1;
+        for rows in 1..block {
+            let bytes = |rows| workspace(serving, rows, 2048).unwrap();
+            assert!(bytes(rows) < bytes(rows + 1));
+        }
         assert_eq!(
             cost(W4A8, Kv::Int4) - cost(W4A16, Kv::Int4),
             cost(W4A8, Kv::Bf16) - base

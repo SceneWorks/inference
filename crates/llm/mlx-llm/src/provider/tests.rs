@@ -7785,7 +7785,7 @@ fn a_target_that_verifies_by_row_takes_the_dense_draft_range() {
         );
     }
 
-    for (resident, dense) in [(R::Dense, true), (R::Bits(8), false)] {
+    for (resident, dense) in [(R::Dense, true), (R::Bits(8), false), (R::Bits(4), false)] {
         let mut caps = caps.clone();
         let block = core_llm::measured_block_draft_capabilities(
             most,

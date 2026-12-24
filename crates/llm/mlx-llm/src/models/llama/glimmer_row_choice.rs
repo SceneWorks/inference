@@ -171,6 +171,58 @@ pub(crate) fn verify() -> Result<()> {
     })
 }
 
+/// Seeded INT4 operands of an `[n, k]` projection: every code, FP16 scales of
+/// both signs, and offsets around the middle code.
+#[cfg(feature = "model-inference-proof")]
+pub(crate) fn int4(
+    execution: glimmer::int4::Execution,
+    [n, k]: [i32; 2],
+    mut noise: impl FnMut(&[i32], Dtype) -> Result<Array>,
+) -> Result<mlx_layers::glimmer_int4::Packed> {
+    let words: Vec<u32> = (0..(n * k / 8) as u32)
+        .map(|i| (i ^ (i >> 15)).wrapping_mul(0x9e37_79b1) ^ (i >> 7))
+        .collect();
+    let codes = Array::from_slice(&words, &[n, k / 8]).view::<u8>()?;
+    let table = [n, k / glimmer::int4::Format::FractionalQ4.group() as i32];
+    let scales = noise(&table, Dtype::Float16)?;
+    let offsets = noise(&table, Dtype::Float32)?
+        .subtract(Array::from_f32(7.5))?
+        .as_dtype(Dtype::Float16)?;
+    mlx_rs::transforms::eval([&codes, &offsets])?;
+    let packed = mlx_layers::glimmer_int4::Packed::synthetic(execution, [codes, scales, offsets]);
+    Ok(packed)
+}
+
+/// Add rows to one layer of a cache as the attention of `mode` stores them.
+#[cfg(feature = "model-inference-proof")]
+fn append(
+    cache: &mut ContiguousKvCache,
+    layer: usize,
+    global: bool,
+    kv: [&Array; 2],
+) -> Result<()> {
+    if global && cache.is_glimmer_int4() {
+        cache.append_glimmer_global(layer, kv[0], kv[1])?;
+    } else {
+        cache.update(layer, kv[0], kv[1])?;
+    }
+    Ok(())
+}
+
+/// An empty cache of `mode` for layers with these windows.
+#[cfg(feature = "model-inference-proof")]
+fn empty_cache(
+    mode: Option<glimmer::source::Mode>,
+    windows: Vec<Option<i32>>,
+) -> ContiguousKvCache {
+    use glimmer::source::{Kv, Mode};
+    if matches!(mode, Some(Mode::Int4 { kv: Kv::Int4, .. })) {
+        ContiguousKvCache::glimmer_int4_windows(windows)
+    } else {
+        ContiguousKvCache::with_windows(windows)
+    }
+}
+
 /// Compute a full-size local or global layer for blocks of 2, 4 and 13 rows and
 /// for groups of two, three and four sequences whose caches hold different
 /// numbers of keys, on both sides of the 2,047 and 4,096 key kernels. Each row
@@ -206,8 +258,8 @@ pub(crate) fn compare_group(
         .map(|&n| Ok((noise(&[1, 2, n, dims[2]])?, noise(&[1, 2, n, dims[2]])?)))
         .collect::<Result<Vec<_>>>()?;
     let cache = |i: usize| -> Result<ContiguousKvCache> {
-        let mut cache = ContiguousKvCache::with_windows(vec![window]);
-        cache.update(0, &kv[i].0, &kv[i].1)?;
+        let mut cache = empty_cache(Some(mode), vec![window]);
+        append(&mut cache, 0, !local, [&kv[i].0, &kv[i].1])?;
         Ok(cache)
     };
     let bits = |a: &Array| -> Result<Vec<u32>> {

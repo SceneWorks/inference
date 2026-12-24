@@ -1536,7 +1536,8 @@ pub fn measured_block_draft_depth(
         // Muse Glimmer 1.5 30B Q8 on the M5 Max, run 51641135050: a block of two rows took 170 ms
         // and one of four 380 ms, against 96 ms for a plain step. So one draft is the least slow
         // until the packed products of a block share a read of their weight.
-        (Backend::Mlx, BlockDraftFamily::Glimmer, Format::DFlash2, R::Bits(8) | R::Unknown) => {
+        // The INT4 build decodes a block with the same bits and is not measured yet: it keeps one.
+        (Backend::Mlx, BlockDraftFamily::Glimmer, Format::DFlash2, R::Bits(4 | 8) | R::Unknown) => {
             Some(1)
         }
         _ => None,

@@ -6110,7 +6110,7 @@ impl LlamaProvider {
             admitted_prompt: usize,
             multimodal: bool,
         }
-        // The price of the BF16 and MLX Q8 builds' fixed prefill pieces ([`glimmer::prefill_pieces`]).
+        // The price of every Glimmer build's fixed prefill pieces ([`glimmer::prefill_pieces`]).
         let _small_pieces = model
             .decodes_by_row()
             .then(crate::models::qwen35::qwen4::SmallPieces::begin);
@@ -8227,7 +8227,7 @@ impl LlamaProvider {
             ));
         }
         let _cancel = crate::decode::cancel::watch_prefill(&req.cancel);
-        // The BF16 and MLX Q8 builds prefill in the small pieces whatever memory is free.
+        // Every Glimmer build prefills in the small pieces whatever memory is free.
         let fixed_pieces = matches!(&self.model, Decoder::Causal(m) if m.decodes_by_row());
         let _small_pieces =
             (flags.small_pieces || fixed_pieces || self.offload_policy.is_sequential())

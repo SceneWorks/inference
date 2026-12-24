@@ -36,6 +36,14 @@ impl ContiguousKvCache {
         Ok(cache)
     }
 
+    /// Packed global layers at chosen places, for a proof of a few layers.
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    pub(crate) fn glimmer_int4_windows(windows: Vec<Option<i32>>) -> Self {
+        let mut cache = Self::with_windows(windows);
+        cache.glimmer_int4 = true;
+        cache
+    }
+
     pub fn is_glimmer_int4(&self) -> bool {
         self.glimmer_int4
     }
@@ -283,6 +291,64 @@ mod tests {
                 ContiguousKvCache::glimmer_int4_bytes(cfg, 2, 2049)?,
                 2 * (39 * 2048 * 1024 + 13 * 2304 * 320)
             );
+            Ok(())
+        })
+    }
+
+    /// The largest verified block, at every count of accepted drafts, on both
+    /// sides of a key tile, of a storage block and of a full local window.
+    #[test]
+    fn packed_tiles_roll_back_the_largest_verified_block() -> Result<()> {
+        on_cpu(|| {
+            // Every value is a multiple of 15 that BF16 and the codes hold exactly.
+            let value = |i: i32| (15 * (i % 17 + 1)) as f32;
+            let rows = |a: i32, b: i32| {
+                let k = (0..2)
+                    .flat_map(|_| (a..b).flat_map(|i| [value(i); HEAD_DIM]))
+                    .collect::<Vec<_>>();
+                Array::from_slice(&k, &[1, 2, b - a, HEAD_DIM as i32])
+                    .as_dtype(Dtype::Bfloat16)
+                    .unwrap()
+            };
+            let most = core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH as i32 + 1;
+            for cached in [9, 250, 256, 2040] {
+                for committed in 1..=most {
+                    let mut cache = ContiguousKvCache::glimmer_int4(fixture())?;
+                    let append = |cache: &mut ContiguousKvCache, a: i32, b: i32| {
+                        let (k, v) = (rows(a, b), rows(a, b).negative()?);
+                        cache.update(0, &k, &v)?;
+                        cache.append_glimmer_global(3, &k, &v)
+                    };
+                    append(&mut cache, 0, cached)?;
+                    cache.begin_speculation()?;
+                    append(&mut cache, cached, cached + most)?;
+                    let end = cached + committed;
+                    cache.truncate(end)?;
+                    assert_eq!(cache.offset(), end);
+                    // The next step stores another value where a rejected draft was.
+                    let view = {
+                        let k = tile(1, 270.);
+                        let v = tile(1, -270.);
+                        cache.update(0, &k, &v)?;
+                        cache.append_glimmer_global(3, &k, &v)?
+                    };
+                    assert_eq!(view.positions() as i32, end + 1);
+                    let first = (end + 1 - KV_TILE as i32).max(0);
+                    let (k, v) = view.decode_tile(first as usize..end as usize + 1)?;
+                    for (decoded, sign) in [(k, 1.), (v, -1.)] {
+                        let decoded = host(&decoded);
+                        for head in decoded.chunks_exact(decoded.len() / 2) {
+                            for (row, i) in head.chunks_exact(HEAD_DIM).zip(first..) {
+                                let x = if i == end { 270. } else { value(i) };
+                                assert!(
+                                    row.iter().all(|y| *y == sign * x),
+                                    "position {i} after {committed} of {most} at {cached}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             Ok(())
         })
     }

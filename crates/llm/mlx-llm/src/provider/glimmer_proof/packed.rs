@@ -806,7 +806,9 @@ fn verify_q8_rows() -> crate::Result<()> {
 /// Blocks and groups must repeat the lone steps of a build that decodes by row.
 pub(in crate::provider) fn verify_layers(mode: Mode) -> crate::Result<()> {
     use crate::models::llama::glimmer_row_choice;
-    use mlx_layers::{AdaptableLinear, Projection, QuantizedLinear};
+    use mlx_layers::{
+        glimmer_int4::Packed, AdaptableLinear, NativeProjection, Projection, QuantizedLinear,
+    };
     const BF16: Dtype = Dtype::Bfloat16;
     let seed = std::cell::Cell::new(100);
     let noise = |shape: &[i32], dtype: Dtype| -> crate::Result<Array> {
@@ -835,15 +837,31 @@ pub(in crate::provider) fn verify_layers(mode: Mode) -> crate::Result<()> {
         Ok(Projection::Adapted(Box::new(base)))
     };
     let kv = (g::KV_HEADS * g::HEAD_DIM) as i32;
+    let int4 = |n, k| -> crate::Result<Option<Packed>> {
+        let Mode::Int4 { activation, .. } = mode else {
+            return Ok(None);
+        };
+        glimmer_row_choice::int4(activation, [n, k], noise).map(Some)
+    };
     let packed = |n| {
         let operand = match mode {
+            Mode::Int4 { .. } => Vec::new(),
             Mode::MlxQ8 => affine(n)?.to_vec(),
             _ => vec![dense(n, hidden)?],
         };
-        Ok((n, hidden, operand))
+        Ok((n, hidden, operand, int4(n, hidden)?))
     };
-    let plain = |k| Ok((hidden, k, vec![dense(hidden, k)?]));
-    let operands: Vec<crate::Result<(i32, i32, Vec<Array>)>> = vec![
+    let plain = |k| {
+        let int4 = int4(hidden, k)?;
+        let operand = if int4.is_some() {
+            Vec::new()
+        } else {
+            vec![dense(hidden, k)?]
+        };
+        Ok((hidden, k, operand, int4))
+    };
+    type Operand = (i32, i32, Vec<Array>, Option<Packed>);
+    let operands: Vec<crate::Result<Operand>> = vec![
         packed(heads),
         packed(kv),
         packed(kv),
@@ -858,7 +876,15 @@ pub(in crate::provider) fn verify_layers(mode: Mode) -> crate::Result<()> {
         for local in [true, false] {
             let projections = operands
                 .iter()
-                .map(|(n, k, operand)| -> crate::Result<Projection> {
+                .map(|(n, k, operand, int4)| -> crate::Result<Projection> {
+                    if let Some(p) = int4 {
+                        let p = NativeProjection::GlimmerInt4(Box::new(p.clone()));
+                        return if adapted {
+                            lora(AdaptableLinear::from_native(p), *n, *k)
+                        } else {
+                            Ok(Projection::Native(p))
+                        };
+                    }
                     let operand = operand.clone();
                     Ok(match (<[Array; 3]>::try_from(operand), adapted) {
                         (Ok([w, s, b]), true) => {
@@ -996,6 +1022,8 @@ pub(super) fn run() {
     super::verify_rounding().unwrap();
     if *mode == Mode::MlxQ8 {
         verify_q8_rounding().unwrap();
+    } else {
+        verify_layers(*mode).unwrap();
     }
     mlx_rs::memory::reset_peak_memory();
     let mut provider = LlamaProvider::load_glimmer(&spec, *mode).unwrap();

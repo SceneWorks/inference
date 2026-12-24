@@ -957,6 +957,7 @@ impl KvCache for ContiguousKvCache {
             values,
             mask,
             None,
+            false,
             scale,
             retained_for_sharing,
         )

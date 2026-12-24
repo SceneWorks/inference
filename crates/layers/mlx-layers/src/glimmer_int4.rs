@@ -148,6 +148,28 @@ impl Packed {
         Ok(p)
     }
 
+    /// Synthetic operands: codes `[n, k / 2]`, FP16 scales and offsets `[n, k / 256]`.
+    #[cfg(feature = "model-inference-proof")]
+    pub fn synthetic(
+        execution: core_llm::glimmer::int4::Execution,
+        [codes, scales, offsets]: [Array; 3],
+    ) -> Self {
+        let [n, bytes] = [codes.shape()[0], codes.shape()[1]].map(|i| i as usize);
+        let matrix = Matrix::synthetic([n, 2 * bytes], execution);
+        let table = [n as i32, matrix.groups() as i32];
+        assert_eq!(codes.dtype(), Dtype::Uint8);
+        for a in [&scales, &offsets] {
+            assert_eq!((a.shape(), a.dtype()), (&table[..], Dtype::Float16));
+        }
+        Self {
+            matrix,
+            codes,
+            scales,
+            shift: Some(offsets),
+            bias: None,
+        }
+    }
+
     pub fn format_id(&self) -> &'static str {
         self.matrix.format_id()
     }
@@ -223,6 +245,18 @@ impl Packed {
         self.forward_with_bias(x, self.bias.as_ref())
     }
     pub fn forward_with_bias(&self, x: &Array, bias: Option<&Array>) -> Result<Array> {
+        self.product(x, bias, false)
+    }
+    /// The product of `x: [batch, rows, k]` with a matrix without a bias. Every row has the bits it
+    /// has alone, and the rows share one decoding of each weight tile.
+    pub fn forward_rows(&self, x: &Array) -> Result<Array> {
+        if self.bias.is_some() || x.ndim() != 3 {
+            return Err("invalid Glimmer packed rows".into());
+        }
+        self.product(x, None, true)
+    }
+    /// `by_row` takes the fixed-order kernel in place of MLX's.
+    fn product(&self, x: &Array, bias: Option<&Array>, by_row: bool) -> Result<Array> {
         let [n, k] = self.shape();
         if self.matrix.embedding()
             || x.dtype() != Dtype::Bfloat16
@@ -247,9 +281,17 @@ impl Packed {
             let w = self.decode_rows(|p| p.try_index((range.clone(), ..)))?;
             let y = match (bias, &scale) {
                 (Some(b), _) => addmm(b.try_index(range)?, &input, w.t(), 1., 1.)?,
-                (_, Some(s)) => matmul(&input, w.as_dtype(Dtype::Float32)?.t())?
-                    .multiply(s)?
-                    .as_dtype(Dtype::Bfloat16)?,
+                (_, Some(s)) => {
+                    let sums = if by_row {
+                        // BF16 holds the weights and the codes, at most 127, exactly.
+                        let codes = input.as_dtype(Dtype::Bfloat16)?;
+                        crate::block_gemv::dense_rows_as(&w, &codes, Dtype::Float32)?
+                    } else {
+                        matmul(&input, w.as_dtype(Dtype::Float32)?.t())?
+                    };
+                    sums.multiply(s)?.as_dtype(Dtype::Bfloat16)?
+                }
+                _ if by_row => crate::block_gemv::dense_rows(&w, &input)?,
                 _ => matmul(&input, w.t())?,
             };
             // Break the lazy graph at tile boundaries. Otherwise the full
@@ -307,6 +349,40 @@ mod tests {
                     .map(bf16::to_bits)
                     .collect::<Vec<_>>();
                 assert_eq!(bits, oracle::expected(format));
+            }
+            Ok(())
+        })
+    }
+
+    /// On the CPU both routes multiply one row alike, so the fixed-order route
+    /// must keep the codes, the FP32 sums and the token scales.
+    #[cfg(feature = "model-inference-proof")]
+    #[test]
+    fn rows_repeat_the_product_of_one_row() -> Result<()> {
+        use core_llm::glimmer::int4::Execution;
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let codes: Vec<u8> = (0..3 * 256u32).map(|i| (i * 37 % 251) as u8).collect();
+            let table = |v: [f32; 6]| Array::from_slice(&v, &[3, 2]).as_dtype(Dtype::Float16);
+            let x: Vec<f32> = (0..4 * 512).map(|i| ((i * 29) % 83) as f32 - 40.).collect();
+            let x = Array::from_slice(&x, &[2, 2, 512]).as_dtype(Dtype::Bfloat16)?;
+            let bits = |a: &Array| {
+                let a = a.as_slice::<bf16>().iter().map(|x| x.to_bits());
+                a.collect::<Vec<_>>()
+            };
+            for execution in [Execution::W4A8, Execution::W4A16] {
+                let packed = Packed::synthetic(
+                    execution,
+                    [
+                        Array::from_slice(&codes, &[3, 256]),
+                        table([0.3, -0.7, 0.01, 1.1, 0.9, -0.2])?,
+                        table([-7.5, -6.1, -8.2, -7.9, -3.3, -9.4])?,
+                    ],
+                );
+                let rows = packed.forward_rows(&x)?;
+                assert_eq!(rows.shape(), [2, 2, 3]);
+                let alone = crate::glimmer_q8::each_row(&x, |_, row| packed.forward(row))?;
+                assert_eq!(bits(&rows), bits(&alone));
+                assert!(packed.forward_rows(&x.reshape(&[4, 512])?).is_err());
             }
             Ok(())
         })

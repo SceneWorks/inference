@@ -1,4 +1,4 @@
-//! A whole BF16 decode step at full size with seeded weights: the bits of blocks and groups are
+//! A whole BF16 or INT4 decode step at full size with seeded weights: the bits of blocks and groups are
 //! asserted, the times are printed for a decision and have no limit here.
 use super::*;
 use mlx_rs::ops::indexing::TryIndexOp as _;
@@ -11,7 +11,7 @@ const HEAD_DIM: i32 = glimmer::HEAD_DIM as i32;
 const INTER: i32 = 19_968;
 const HEADS: i32 = 4096;
 /// Every fourth layer is global. A step runs this pattern 13 times. The three local layers share
-/// one layer's weights, 968 MB, which no GPU cache holds.
+/// one layer's weights, 968 MB in BF16 and 243 MB in INT4, which no GPU cache holds.
 const PATTERN: [Option<i32>; 4] = [Some(WINDOW), Some(WINDOW), Some(WINDOW), None];
 const REPEATS: usize = glimmer::NUM_LAYERS / PATTERN.len();
 const CACHED: [i32; 2] = [600, 17_161];
@@ -49,15 +49,38 @@ fn matrix(noise: &mut Noise, [n, k]: [i32; 2]) -> Result<Array> {
     Ok(whole)
 }
 
-fn projection(noise: &mut Noise, weight: &Array, adapted: bool) -> Result<Projection> {
-    let weight = weight.clone();
-    if !adapted {
-        return Ok(Projection::Dense { weight, bias: None });
+/// One matrix as its build stores it. Clones share the arrays.
+#[derive(Clone)]
+enum Weight {
+    Dense(Array),
+    Int4(mlx_layers::glimmer_int4::Packed),
+}
+
+impl Weight {
+    fn shape(&self) -> [i32; 2] {
+        match self {
+            Self::Dense(w) => [w.shape()[0], w.shape()[1]],
+            Self::Int4(p) => p.shape(),
+        }
     }
-    let [n, k] = *weight.shape() else {
-        unreachable!()
+
+    fn native(p: &mlx_layers::glimmer_int4::Packed) -> mlx_layers::NativeProjection {
+        mlx_layers::NativeProjection::GlimmerInt4(Box::new(p.clone()))
+    }
+}
+
+fn projection(noise: &mut Noise, weight: &Weight, adapted: bool) -> Result<Projection> {
+    if !adapted {
+        return Ok(match weight.clone() {
+            Weight::Dense(weight) => Projection::Dense { weight, bias: None },
+            Weight::Int4(p) => Projection::Native(Weight::native(&p)),
+        });
+    }
+    let [n, k] = weight.shape();
+    let mut base = match weight.clone() {
+        Weight::Dense(w) => mlx_layers::AdaptableLinear::dense(w, None),
+        Weight::Int4(p) => mlx_layers::AdaptableLinear::from_native(Weight::native(&p)),
     };
-    let mut base = mlx_layers::AdaptableLinear::dense(weight, None);
     base.push_peft_lora_fp32(
         noise.next(&[k, 16], Dtype::Float32)?,
         noise.next(&[16, n], Dtype::Float32)?,
@@ -72,6 +95,8 @@ struct Step {
     global: LlamaLayer,
     head: Projection,
     mode: Option<glimmer::source::Mode>,
+    /// The build whose K/V format both routes store.
+    kv: glimmer::source::Mode,
     rope: Rope,
 }
 
@@ -87,11 +112,12 @@ impl Step {
     fn new(
         noise: &mut Noise,
         mode: Option<glimmer::source::Mode>,
-        weights: &[Vec<Array>; 2],
-        head: &Array,
+        kv: glimmer::source::Mode,
+        weights: &[Vec<Weight>; 2],
+        head: &Weight,
         adapted: bool,
     ) -> Result<Self> {
-        let mut build = |weights: &[Array], window| -> Result<LlamaLayer> {
+        let mut build = |weights: &[Weight], window| -> Result<LlamaLayer> {
             let projections = weights
                 .iter()
                 .map(|w| projection(noise, w, adapted))
@@ -105,25 +131,24 @@ impl Step {
             let projections = projections.try_into().expect("eight projections");
             layer(mode, projections, dims, window)
         };
+        let (local, global) = (build(&weights[0], Some(WINDOW))?, build(&weights[1], None)?);
         Ok(Self {
-            local: build(&weights[0], Some(WINDOW))?,
-            global: build(&weights[1], None)?,
-            head: Projection::Dense {
-                weight: head.clone(),
-                bias: None,
-            },
+            local,
+            global,
+            head: projection(noise, head, false)?,
             mode,
+            kv,
             rope: Rope::glimmer(HEAD_DIM, glimmer::ROPE_THETA as f32)?,
         })
     }
 
     fn cache(&self, noise: &mut Noise, cached: i32) -> Result<ContiguousKvCache> {
-        let mut cache = ContiguousKvCache::with_windows(PATTERN.to_vec());
-        for i in 0..PATTERN.len() {
+        let mut cache = empty_cache(Some(self.kv), PATTERN.to_vec());
+        for (i, window) in PATTERN.iter().enumerate() {
             let shape = [1, glimmer::KV_HEADS as i32, cached, HEAD_DIM];
             // A prompt arrives in one piece, and a local layer keeps the last window of it.
             let mut piece = || noise.next(&shape, Dtype::Bfloat16);
-            cache.update(i, &piece()?, &piece()?)?;
+            append(&mut cache, i, window.is_none(), [&piece()?, &piece()?])?;
         }
         Ok(cache)
     }
@@ -296,52 +321,82 @@ fn time(
     Ok(())
 }
 
+/// The projections of a layer.
+const SHAPES: [[i32; 2]; 8] = [
+    [HEADS, HIDDEN],
+    [256, HIDDEN],
+    [256, HIDDEN],
+    [HEADS, HIDDEN],
+    [HIDDEN, HEADS],
+    [INTER, HIDDEN],
+    [INTER, HIDDEN],
+    [HIDDEN, INTER],
+];
+
+/// Check the bits and time the route of `mode` against the products a layer without a build takes.
+fn compare(
+    name: &str,
+    mode: glimmer::source::Mode,
+    mut matrix: impl FnMut(&mut Noise, [i32; 2]) -> Result<Weight>,
+) -> Result<()> {
+    mlx_rs::memory::reset_peak_memory();
+    let mut noise = Noise(0);
+    let mut weights =
+        || -> Result<Vec<Weight>> { SHAPES.iter().map(|s| matrix(&mut noise, *s)).collect() };
+    let weights = [weights()?, weights()?];
+    let head = matrix(&mut noise, [VOCAB, HIDDEN])?;
+    mlx_rs::memory::clear_cache();
+    for adapted in [false, true] {
+        let label = format!("{name}{}", if adapted { " with LoRA" } else { "" });
+        let start = noise.0;
+        let before = Step::new(&mut noise, None, mode, &weights, &head, adapted)?;
+        noise.0 = start;
+        let now = Step::new(&mut noise, Some(mode), mode, &weights, &head, adapted)?;
+        check(&now, &mut noise, &label)?;
+        let steps = [("before", &before), ("now", &now)];
+        for cached in CACHED {
+            time(&steps, &mut noise, &label, cached, 1, Shape::Block)?;
+            time(&steps, &mut noise, &label, cached, ROWS, Shape::Block)?;
+            time(&steps, &mut noise, &label, cached, ROWS, Shape::Group)?;
+        }
+        mlx_rs::memory::clear_cache();
+    }
+    println!(
+        "glimmer_step memory: {name} peak {} bytes",
+        mlx_rs::memory::get_peak_memory()
+    );
+    crate::model_inference_device::record_model_inference_device();
+    Ok(())
+}
+
 /// Manual only. It needs about 6 GB and no files. A step here leaves out the embedding, the final
 /// norm and sampling, which are the same on both routes.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn glimmer_bf16_step_against_the_batched_route() -> Result<()> {
-    let bf16 = Some(glimmer::source::Mode::Bf16);
-    mlx_rs::memory::reset_peak_memory();
-    let mut noise = Noise(0);
-    let shapes = [
-        [HEADS, HIDDEN],
-        [256, HIDDEN],
-        [256, HIDDEN],
-        [HEADS, HIDDEN],
-        [HIDDEN, HEADS],
-        [INTER, HIDDEN],
-        [INTER, HIDDEN],
-        [HIDDEN, INTER],
-    ];
-    let mut weights =
-        || -> Result<Vec<Array>> { shapes.iter().map(|s| matrix(&mut noise, *s)).collect() };
-    let weights = [weights()?, weights()?];
-    let head = matrix(&mut noise, [VOCAB, HIDDEN])?;
-    mlx_rs::memory::clear_cache();
-    for adapted in [false, true] {
-        let label = if adapted { "bf16 with LoRA" } else { "bf16" };
-        // Without a build a layer takes MLX's products, as BF16 did before.
-        let start = noise.0;
-        let before = Step::new(&mut noise, None, &weights, &head, adapted)?;
-        noise.0 = start;
-        let now = Step::new(&mut noise, bf16, &weights, &head, adapted)?;
-        check(&now, &mut noise, label)?;
-        let steps = [("before", &before), ("now", &now)];
-        for cached in CACHED {
-            time(&steps, &mut noise, label, cached, 1, Shape::Block)?;
-            time(&steps, &mut noise, label, cached, ROWS, Shape::Block)?;
-            time(&steps, &mut noise, label, cached, ROWS, Shape::Group)?;
-        }
-        mlx_rs::memory::clear_cache();
-    }
-    println!(
-        "glimmer_step memory: peak {} bytes",
-        mlx_rs::memory::get_peak_memory()
-    );
-    crate::model_inference_device::record_model_inference_device();
+    compare("bf16", glimmer::source::Mode::Bf16, |noise, shape| {
+        Ok(Weight::Dense(matrix(noise, shape)?))
+    })?;
     println!(
         "\nMODEL_INFERENCE_BODY_COMPLETED models::llama::glimmer_row_choice::step_probe::glimmer_bf16_step_against_the_batched_route"
+    );
+    Ok(())
+}
+
+/// Manual only. The INT4 build as it serves: W4A8 products and packed K/V in the global layers. It
+/// needs about 3 GB and no files.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn glimmer_int4_step_against_the_batched_route() -> Result<()> {
+    let activation = glimmer::int4::Execution::W4A8;
+    let kv = glimmer::source::Kv::Int4;
+    let mode = glimmer::source::Mode::Int4 { activation, kv };
+    compare("int4 w4a8-q4kv", mode, |noise, shape| {
+        let packed = int4(activation, shape, |shape, dtype| noise.next(shape, dtype))?;
+        Ok(Weight::Int4(packed))
+    })?;
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED models::llama::glimmer_row_choice::step_probe::glimmer_int4_step_against_the_batched_route"
     );
     Ok(())
 }

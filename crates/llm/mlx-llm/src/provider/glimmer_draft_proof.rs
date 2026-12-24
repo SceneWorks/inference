@@ -93,7 +93,7 @@ fn run(selection: &str) {
     super::glimmer_proof::verify_rounding().unwrap();
     if mode == Mode::MlxQ8 {
         packed::verify_q8_rounding().unwrap();
-    } else if mode == Mode::Bf16 {
+    } else {
         packed::verify_layers(mode).unwrap();
     }
     if req["policy"] == image::POLICY {
