@@ -175,6 +175,14 @@ impl GroupReader<'_> {
     }
 }
 
+/// `p` on `x`. A proof can compare the product with its exact value.
+fn product(p: &Projection, x: &Array) -> Result<Array> {
+    let y = p.forward(x)?;
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    crate::provider::glimmer_draft_proof::product(p, x, &y);
+    Ok(y)
+}
+
 /// One draft decoder layer's Qwen3 attention (with q/k norms) and SwiGLU MLP.
 #[derive(Debug)]
 pub(crate) struct DraftLayer {
@@ -248,15 +256,15 @@ impl DraftLayer {
         let t = x.shape()[1];
         let q = draft_norm(
             cfg,
-            &heads(cfg, &self.q_proj.forward(x)?, cfg.num_attention_heads)?,
+            &heads(cfg, &product(&self.q_proj, x)?, cfg.num_attention_heads)?,
             &self.q_norm,
         )?;
         let k = draft_norm(
             cfg,
-            &heads(cfg, &self.k_proj.forward(x)?, cfg.num_key_value_heads)?,
+            &heads(cfg, &product(&self.k_proj, x)?, cfg.num_key_value_heads)?,
             &self.k_norm,
         )?;
-        let v = heads(cfg, &self.v_proj.forward(x)?, cfg.num_key_value_heads)?;
+        let v = heads(cfg, &product(&self.v_proj, x)?, cfg.num_key_value_heads)?;
         #[cfg(all(test, feature = "model-inference-proof"))]
         crate::provider::glimmer_draft_proof::qk("norm", &q, &k);
         let q = rotate(cfg, &q, cos, sin)?;
@@ -280,18 +288,21 @@ impl DraftLayer {
         let attn = sdpa(&q, &k, &v, scale, mask)?
             .transpose_axes(&[0, 2, 1, 3])?
             .reshape(&[1, t, -1])?;
-        self.o_proj.forward(&attn)
+        product(&self.o_proj, &attn)
     }
 
     /// The SwiGLU MLP over already-normalized rows.
     pub(crate) fn mlp(&self, cfg: &BlockDraftConfig, normed: &Array) -> Result<Array> {
-        let gate = self.gate_proj.forward(normed)?;
-        let up = self.up_proj.forward(normed)?;
-        self.down_proj.forward(&if glimmer_arithmetic(cfg) {
-            silu_times_fp32(&gate, &up)?
-        } else {
-            multiply(&silu(&gate)?, &up)?
-        })
+        let gate = product(&self.gate_proj, normed)?;
+        let up = product(&self.up_proj, normed)?;
+        product(
+            &self.down_proj,
+            &if glimmer_arithmetic(cfg) {
+                silu_times_fp32(&gate, &up)?
+            } else {
+                multiply(&silu(&gate)?, &up)?
+            },
+        )
     }
 }
 
@@ -723,7 +734,7 @@ impl ContextWriter<'_> {
         };
         let fed = taps.shape()[1];
         let skipped = n - fed;
-        let fc = self.fc.forward(&bf16(&taps)?)?;
+        let fc = product(self.fc, &bf16(&taps)?)?;
         let x = draft_norm(cfg, &fc, self.hidden_norm)?;
         #[cfg(all(test, feature = "model-inference-proof"))]
         crate::provider::glimmer_draft_proof::context(&fc, &x);
@@ -744,11 +755,11 @@ impl ContextWriter<'_> {
         for (i, layer) in self.layers.iter().enumerate() {
             let k = draft_norm(
                 cfg,
-                &heads(cfg, &layer.k_proj.forward(&x)?, kv)?,
+                &heads(cfg, &product(&layer.k_proj, &x)?, kv)?,
                 &layer.k_norm,
             )?;
             let rotated = rotate(cfg, &k, &cos, &sin)?;
-            let v = heads(cfg, &layer.v_proj.forward(&x)?, kv)?;
+            let v = heads(cfg, &product(&layer.v_proj, &x)?, kv)?;
             #[cfg(all(test, feature = "model-inference-proof"))]
             crate::provider::glimmer_draft_proof::context_layer(i, &k, &rotated, &v);
             let k = rotated.transpose_axes(&[0, 2, 1, 3])?;

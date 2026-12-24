@@ -3,7 +3,9 @@ use super::super::glimmer_proof::{
     check_stream, decodes_by_row, media_batch_with, request, MEDIA_BATCH,
 };
 use super::*;
+pub(super) mod exact;
 pub(crate) mod q8_parity;
+pub(super) mod speed;
 use core_llm::{Content, Sampling, Speculative, SpeculativeVerify};
 use std::time::Instant;
 

@@ -316,9 +316,10 @@ impl DynamicConv {
     fn prepare(&self, hidden: &Array, taps: usize, group_size: usize) -> Result<(Array, Array)> {
         let s = hidden.shape();
         let groups = s[2] / group_size as i32;
-        let dynamic = self
-            .project(hidden)?
-            .reshape(&[1, s[1], 2, taps as i32, groups])?;
+        let dynamic = self.project(hidden)?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        crate::provider::glimmer_draft_proof::product(&self.kernel_projection, hidden, &dynamic);
+        let dynamic = dynamic.reshape(&[1, s[1], 2, taps as i32, groups])?;
         if taps == 2 {
             if let Some(prepared) =
                 convolve_metal(hidden, &dynamic, &self.base_kernel, group_size, 2, 0)?

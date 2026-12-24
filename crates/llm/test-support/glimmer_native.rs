@@ -384,6 +384,22 @@ impl NativeProof {
         self.finish_child(runtime, generation)
     }
 
+    /// The MLX Q8 or BF16 speed diagnosis publishes only wall times and counts.
+    #[allow(dead_code)]
+    pub fn finish_speed(&self, runtime: Value, generation: Value) -> Result<()> {
+        require(
+            self.request["backend"] == "mlx"
+                && self.request["selection"] == "glimmer-draft-native"
+                && (self.request["build"] == "mlx_q8" || self.request["build"] == "bf16")
+                && self.plan["kernel_probe"].is_object()
+                && generation["accepted"] == false
+                && self.inputs.borrow().is_empty()
+                && self.rows.borrow().is_empty(),
+            "wrong nonqualifying MLX speed diagnostic",
+        )?;
+        self.finish_child(runtime, generation)
+    }
+
     /// The first-block NVFP4 attention diagnosis publishes only bounded
     /// digests and scalar comparisons. Its raw rows must stay in the child.
     #[allow(dead_code)]
@@ -464,10 +480,15 @@ impl NativeProof {
     }
 
     fn finish_child(&self, runtime: Value, generation: Value) -> Result<()> {
-        let receipt = json!({"schema":format!("{}-child-v1",self.request["selection"].as_str().ok_or("missing selection")?),
-            "request":self.request,"source":self.plan["source"],"proof":self.plan["proof"],"model":self.plan["model"],
-            "plan_sha256":self.plan_sha256,"bindings":self.bindings,"inputs":*self.inputs.borrow(),"rows":*self.rows.borrow(),
-            "runtime":runtime,"generation":generation});
+        let receipt = child_record(
+            &self.plan,
+            &self.request,
+            &self.plan_sha256,
+            &self.bindings,
+            [json!(*self.inputs.borrow()), json!(*self.rows.borrow())],
+            runtime,
+            generation,
+        )?;
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -483,6 +504,23 @@ impl NativeProof {
             serde_json::to_writer_pretty(file, &receipt).map_err(|e| e.to_string())
         }
     }
+}
+
+/// The whole of `native.json`. The controller refuses any other field.
+pub fn child_record(
+    plan: &Value,
+    request: &Value,
+    plan_sha256: &str,
+    bindings: &Value,
+    [inputs, rows]: [Value; 2],
+    runtime: Value,
+    generation: Value,
+) -> Result<Value> {
+    let selection = request["selection"].as_str().ok_or("missing selection")?;
+    Ok(json!({"schema":format!("{selection}-child-v1"),
+        "request":request,"source":plan["source"],"proof":plan["proof"],"model":plan["model"],
+        "plan_sha256":plan_sha256,"bindings":bindings,"inputs":inputs,"rows":rows,
+        "runtime":runtime,"generation":generation}))
 }
 
 /// An unavailable explicit proposer resolves to plain decoding with the

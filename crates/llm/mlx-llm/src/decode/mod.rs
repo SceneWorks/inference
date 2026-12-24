@@ -117,6 +117,8 @@ impl BufferRelease {
     /// then whenever the count crosses a [`BUFFER_RELEASE_TOKENS`] boundary.
     pub(crate) fn advance(&mut self, n: usize) {
         if self.count(n) {
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            footprint::sample(self.tokens);
             mlx_rs::memory::clear_cache();
         }
     }
@@ -131,6 +133,41 @@ impl BufferRelease {
             return true;
         }
         self.tokens / BUFFER_RELEASE_TOKENS > before
+    }
+}
+
+/// What MLX and the process hold just before each release of a run under test.
+#[cfg(all(test, feature = "model-inference-proof"))]
+pub(crate) mod footprint {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SAMPLES: RefCell<Option<Vec<[u64; 3]>>> = const { RefCell::new(None) };
+    }
+
+    /// The bytes that MLX holds in live arrays and in its cache, and the process footprint.
+    pub(crate) fn now() -> [u64; 2] {
+        let mlx = mlx_rs::memory::get_active_memory() + mlx_rs::memory::get_cache_memory();
+        [
+            mlx as u64,
+            crate::primitives::weights::process_footprint_bytes(),
+        ]
+    }
+
+    pub(super) fn sample(tokens: usize) {
+        SAMPLES.with_borrow_mut(|s| {
+            if let Some(s) = s {
+                let [mlx, process] = now();
+                s.push([tokens as u64, mlx, process]);
+            }
+        });
+    }
+
+    /// Run `f` and return the tokens and [`now`] of each of its releases.
+    pub(crate) fn during<T>(f: impl FnOnce() -> T) -> (T, Vec<[u64; 3]>) {
+        assert!(SAMPLES.replace(Some(Vec::new())).is_none());
+        let out = f();
+        (out, SAMPLES.take().unwrap())
     }
 }
 
