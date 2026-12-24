@@ -253,6 +253,7 @@ impl Prefill<'_> {
             &ids[..range.end],
             media,
             range.start,
+            super::prefill_pieces(model.decodes_by_row(), range.start, range.end),
             |_, _| Ok(()),
             |x, left| {
                 if cache.offset() != left as i32 || self.context.next_position() != cache.offset() {

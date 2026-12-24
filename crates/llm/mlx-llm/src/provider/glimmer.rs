@@ -13,60 +13,82 @@ use crate::primitives::glimmer_lora::{Factors, Memory};
 use crate::residency::WeightsSource;
 use core_llm::adapter::glimmer::{validate_adapter_load, verify_base, Adapter, Base, Variant};
 use core_llm::adapter::AdapterIdentity;
-use std::path::PathBuf;
+use std::{ops::Range, path::PathBuf};
 
-/// Where a lone cold request cuts its prefill to snapshot a prefix within `budget` bytes, given
-/// each snapshot's size. `None` when a size overflows.
-pub(super) fn prefill_splits(
-    ids: &[i32],
-    media: &[g::Media<'_>],
-    fused: bool,
-    policy: PrefixCheckpointPolicy,
-    candidates: BoundaryCandidates,
-    budget: u64,
-    bytes: impl Fn(PlannedBoundary) -> Option<u64>,
-) -> Option<Vec<usize>> {
-    let keyed = match media.first().filter(|_| !fused) {
-        Some(m) => m.tokens.start + 1,
-        None => ids.len(),
-    };
-    let reuse = PrefixReuse::WholeEntry;
-    let near_tail = NearTailConfig::default();
-    let mut plan = core_llm::plan_prefix_boundaries_with_exact(
-        keyed,
-        0,
-        reuse,
-        policy,
-        candidates,
-        near_tail,
-        |_| false,
-    );
-    if fused {
-        draft::retain_outside_media(&mut plan.captures, media);
+/// Where the MLX Q8 build cuts a prefill: at 128 tokens, then every 512.
+///
+/// A product's rounding can depend on how many rows it computes, so these cuts depend on the
+/// position alone: not on a stored prefix, a draft, the group or the free memory. A snapshot ends
+/// on a cut, so a request that restores one goes on with the pieces of a cold request. Media do not
+/// move the cuts, and no snapshot ends inside an item.
+///
+/// 512 is the piece a request short of memory already used, so nothing that fitted is refused. The
+/// first cut lets a prompt under 512 tokens reuse a prefix at all.
+const FIRST_CUT: usize = 128;
+pub(super) const CUT: usize = qwen4::SMALL_PREFILL_TOKENS as usize;
+
+fn last_cut(position: usize) -> usize {
+    match position {
+        0..FIRST_CUT => 0,
+        FIRST_CUT..CUT => FIRST_CUT,
+        _ => position - position % CUT,
     }
-    let items = plan
-        .captures
-        .iter()
-        .map(|&b| Some((b, bytes(b)?)))
-        .collect::<Option<Vec<_>>>()?;
-    // An empty store applies the budget rules of a cold request and no others.
-    let context = PrefixPlannedContext {
-        prompt: Some(ids),
-        adapter_key: None,
-        keep_match: None,
-        promote_reused: None,
-        conversation_reuse: Some(reuse),
-        conversation_lasts: candidates.conversation_lasts,
-    };
-    let admitted =
-        core_llm::PrefixStore::<()>::new(budget).admit_planned_with(0, &items, u64::MAX, context);
-    Some(admitted.kept.into_iter().map(|b| b.position).collect())
 }
 
-/// The `(start, end)` prefill segments of `len` tokens cut at ascending `splits`.
-pub(super) fn segments(splits: &[usize], len: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
-    let ends = splits.iter().copied().chain([len]);
-    std::iter::once(0).chain(splits.iter().copied()).zip(ends)
+/// The pieces a prefill of `start..end` runs in. `fixed` takes the cuts of [`CUT`].
+pub(super) fn prefill_pieces(fixed: bool, start: usize, end: usize) -> Vec<Range<usize>> {
+    if !fixed {
+        return qwen4::prefill_pieces((end - start) as i32)
+            .map(|r| start + r.start as usize..start + r.end as usize)
+            .collect();
+    }
+    let mut left = start;
+    std::iter::from_fn(|| {
+        let next = match left {
+            0..FIRST_CUT => FIRST_CUT,
+            _ => left - left % CUT + CUT,
+        };
+        let piece = left..next.min(end);
+        left = piece.end;
+        (!piece.is_empty()).then_some(piece)
+    })
+    .collect()
+}
+
+/// Move every snapshot down to a cut that is outside the media.
+pub(super) fn align_to_cuts(
+    candidates: &mut BoundaryCandidates,
+    policy: PrefixCheckpointPolicy,
+    media: &[g::Media<'_>],
+) {
+    let align = |position: Option<usize>| {
+        let mut p = last_cut(position?);
+        while let Some(m) = media
+            .iter()
+            .find(|m| m.tokens.start < p && p < m.tokens.end)
+        {
+            p = last_cut(m.tokens.start);
+        }
+        (p > 0).then_some(p)
+    };
+    let (root, end) = (candidates.shared_root, candidates.conversation_end);
+    for position in [
+        &mut candidates.document,
+        &mut candidates.shared_root,
+        &mut candidates.prev_message,
+        &mut candidates.conversation_end,
+    ] {
+        *position = align(*position);
+    }
+    // The planner takes a root that ends the conversation for no root. Keep one that only the
+    // alignment moved there, because it is protected from eviction.
+    if policy.is_active()
+        && root != end
+        && candidates.shared_root.is_some()
+        && candidates.shared_root == candidates.conversation_end
+    {
+        candidates.conversation_end = None;
+    }
 }
 
 /// Keep the exact request renderer beside its expanded prompt for the
@@ -401,24 +423,6 @@ impl Runtime {
         self.prefill_with(model, cache, ids, media, start, |_| Ok(()))
     }
 
-    /// A cold [`Self::prefill`] in one forward pass per segment between `splits`.
-    pub(super) fn prefill_split(
-        &self,
-        model: &CausalLm,
-        cache: &mut dyn KvCache,
-        ids: &[i32],
-        media: &[g::Media<'_>],
-        splits: &[usize],
-    ) -> crate::Result<Array> {
-        let mut logits = None;
-        for (start, end) in segments(splits, ids.len()) {
-            let last = self.prefill(model, cache, &ids[..end], media, start)?;
-            MlxExecPolicy::new().materialize(&last)?;
-            logits = Some(last);
-        }
-        logits.ok_or_else(|| crate::Error::Msg("empty Glimmer prefill".into()))
-    }
-
     pub(super) fn prefill_with(
         &self,
         model: &CausalLm,
@@ -428,7 +432,8 @@ impl Runtime {
         start: usize,
         mut observe: impl FnMut(&Array) -> crate::Result<()>,
     ) -> crate::Result<Array> {
-        if media.is_empty() {
+        let fixed = model.decodes_by_row();
+        if media.is_empty() && !fixed {
             return model.decode_logits(&input_ids(&ids[start..]), cache, start as i32);
         }
         let mut logits = None;
@@ -437,6 +442,7 @@ impl Runtime {
             ids,
             media,
             start,
+            prefill_pieces(fixed, start, ids.len()),
             |_, a| observe(a),
             |x, left| {
                 let last = model.decode_logits_from_embeds(x, cache, left as i32)?;
@@ -453,12 +459,15 @@ impl Runtime {
 
     /// Serving and sequence scoring use the same ordered embedding slices.
     /// Consume a tile before another encoder pair can displace its buffers.
+    /// `pieces` covers `start..ids.len()` ([`prefill_pieces`]).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn for_each_tile(
         &self,
         model: &CausalLm,
         ids: &[i32],
         media: &[g::Media<'_>],
         start: usize,
+        pieces: Vec<Range<usize>>,
         mut observe: impl FnMut(&[f32], &Array) -> crate::Result<()>,
         mut consume: impl FnMut(&Array, usize) -> crate::Result<()>,
     ) -> crate::Result<()> {
@@ -484,10 +493,12 @@ impl Runtime {
         };
         let mut cursor = 0;
         let mut current = None;
-        for range in qwen4::prefill_pieces((ids.len() - start) as i32) {
+        for Range {
+            start: left,
+            end: right,
+        } in pieces
+        {
             crate::decode::cancel::check_prefill()?;
-            let left = start + range.start as usize;
-            let right = start + range.end as usize;
             let tokens = &ids[left..right];
             let mut features = Vec::new();
             while let Some(item) = media.get(cursor) {
@@ -711,49 +722,79 @@ pub(super) fn proof_geometry() -> LlmMemoryGeometry {
 mod tests {
     use super::*;
 
-    /// A grouped request must cut its prefill where a lone cold one does.
+    /// The cuts depend on the position alone, so a request that restores any cut runs the rest of
+    /// a cold request's pieces.
     #[test]
-    fn glimmer_group_prefill_splits_where_a_lone_request_snapshots() {
-        let ids: Vec<i32> = (0..100).collect();
+    fn glimmer_q8_prefill_restores_onto_the_pieces_of_a_cold_request() {
+        assert_eq!(prefill_pieces(true, 0, 128).len(), 1);
+        assert_eq!(prefill_pieces(true, 0, 176), [0..128, 128..176]);
+        assert_eq!(
+            prefill_pieces(true, 0, 1300),
+            [0..128, 128..512, 512..1024, 1024..1300]
+        );
+        for end in 1..2600 {
+            let cold = prefill_pieces(true, 0, end);
+            assert!(cold.iter().all(|p| !p.is_empty() && p.len() <= CUT));
+            for (i, piece) in cold.iter().enumerate() {
+                assert_eq!(last_cut(piece.start), piece.start);
+                assert_eq!(prefill_pieces(true, piece.start, end), cold[i..]);
+            }
+            // Free memory chooses the other builds' pieces, never these.
+            if end % 512 == 1 {
+                let _small = qwen4::SmallPieces::begin();
+                assert_eq!(prefill_pieces(true, 0, end), cold);
+            }
+        }
+        assert_eq!(
+            prefill_pieces(false, 10, 5010),
+            [10..2058, 2058..4106, 4106..5010]
+        );
+    }
+
+    #[test]
+    fn glimmer_q8_snapshots_end_on_cuts_outside_the_media() {
         let frame = ImageRef {
             width: 1,
             height: 1,
             pixels: vec![0; 3],
         };
-        let media = [g::Media {
+        let item = |tokens| g::Media {
             grid: g::Grid {
                 height: 1,
                 width: 1,
                 video: false,
             },
             frames: [&frame, &frame],
-            tokens: 20..60,
-        }];
-        let policy = PrefixCheckpointPolicy::default();
-        let splits = |media: &[g::Media<'_>], fused, end, budget| {
-            let candidates = BoundaryCandidates {
-                conversation_end: Some(end),
+            tokens,
+        };
+        let policy = PrefixCheckpointPolicy::auto();
+        let align = |policy, root, end, media: &[g::Media<'_>]| {
+            let mut c = BoundaryCandidates {
+                shared_root: root,
+                conversation_end: end,
                 ..Default::default()
             };
-            prefill_splits(&ids, media, fused, policy, candidates, budget, |b| {
-                Some(b.position as u64)
-            })
-            .unwrap()
+            align_to_cuts(&mut c, policy, media);
+            (c.shared_root, c.conversation_end)
         };
-        assert_eq!(splits(&[], false, 99, 1000), [99]);
-        // A draft or an adapter keys the whole prompt, but never inside an item.
-        assert_eq!(splits(&media, true, 99, 1000), [99]);
-        assert_eq!(splits(&media, true, 40, 1000), [0; 0]);
-        // Otherwise only the text before the first item is kept.
-        assert_eq!(splits(&media, false, 20, 1000), [20]);
-        // A snapshot over the budget is never taken, so nothing is cut for it.
-        assert_eq!(splits(&[], false, 99, 98), [0; 0]);
-
-        assert_eq!(segments(&[], 100).collect::<Vec<_>>(), [(0, 100)]);
+        assert_eq!(align(policy, None, Some(1500), &[]), (None, Some(1024)));
+        assert_eq!(align(policy, None, Some(175), &[]), (None, Some(128)));
+        assert_eq!(align(policy, None, Some(127), &[]), (None, None));
+        // Step back over items until a cut is outside all of them; an item's ends are outside.
+        let media = [item(400..900), item(1000..1600)];
+        assert_eq!(align(policy, None, Some(1700), &media), (None, Some(128)));
         assert_eq!(
-            segments(&[20, 99], 100).collect::<Vec<_>>(),
-            [(0, 20), (20, 99), (99, 100)]
+            align(policy, None, Some(1700), &[item(1536..1600)]),
+            (None, Some(1536))
         );
+        // Two boundaries that meet on one cut keep the protected root.
+        assert_eq!(align(policy, Some(600), Some(900), &[]), (Some(512), None));
+        assert_eq!(
+            align(policy, Some(600), Some(600), &[]),
+            (Some(512), Some(512))
+        );
+        let off = PrefixCheckpointPolicy::off();
+        assert_eq!(align(off, Some(600), Some(900), &[]).1, Some(512));
     }
 
     #[test]

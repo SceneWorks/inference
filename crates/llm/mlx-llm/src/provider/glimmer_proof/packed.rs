@@ -102,6 +102,7 @@ pub(in crate::provider) fn observe(
             &ids,
             &prompt.media,
             0,
+            glimmer::prefill_pieces(false, 0, ids.len()),
             |_, a| {
                 projected.extend(to_f32_host(a)?);
                 Ok(())

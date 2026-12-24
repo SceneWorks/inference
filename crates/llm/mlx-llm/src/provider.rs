@@ -6096,11 +6096,10 @@ impl LlamaProvider {
             prompt_ids: Vec<i32>,
             admitted_prompt: usize,
             multimodal: bool,
-            splits: Vec<usize>,
         }
-        // Where a group must repeat a lone request's bits, it also takes its prefill pieces.
-        let by_row = model.decodes_by_row();
-        let _small_pieces = (by_row && self.offload_policy.is_sequential())
+        // The price of the MLX Q8 build's fixed prefill pieces ([`glimmer::prefill_pieces`]).
+        let _small_pieces = model
+            .decodes_by_row()
             .then(crate::models::qwen35::qwen4::SmallPieces::begin);
         let mut results = Vec::new();
         let mut admitted: Vec<AdmittedCausalSlot<'_>> = Vec::new();
@@ -6124,15 +6123,11 @@ impl LlamaProvider {
                     };
                 let mut media = Vec::new();
                 let mut stream = None;
-                let mut splits = Vec::new();
                 let (prompt_ids, opens_thinking, admitted_prompt, vision_ws, multimodal) =
                     if let Some(runtime) = &self.glimmer {
                         runtime.check_source()?;
-                        let (chat, p) = glimmer::render(req, &self.tokenizer)?;
+                        let (_, p) = glimmer::render(req, &self.tokenizer)?;
                         let ids: Vec<i32> = p.ids.iter().map(|&id| id as i32).collect();
-                        if by_row {
-                            splits = self.glimmer_prefill_splits(req, &chat, &ids, &p.media)?;
-                        }
                         stream = Some(core_llm::glimmer::ReplyStream::new(
                             &self.tokenizer,
                             req,
@@ -6217,7 +6212,6 @@ impl LlamaProvider {
                     prompt_ids,
                     admitted_prompt,
                     multimodal,
-                    splits,
                 }))
             })();
             match prepared {
@@ -6315,7 +6309,7 @@ impl LlamaProvider {
                             if let Some(runtime) = &self.glimmer {
                                 let mut cache = m.new_cache();
                                 let logits = runtime
-                                    .prefill_split(m, &mut cache, &prompt_ids, &s.media, &s.splits)
+                                    .prefill(m, &mut cache, &prompt_ids, &s.media, 0)
                                     .map_err(
                                         crate::decode::continuous::CausalPrefillError::Backend,
                                     )?;
@@ -6570,11 +6564,7 @@ impl LlamaProvider {
             reply.kv_cache = kv_cache;
             reply.finish_reason = Some(finish);
             let prefill_forwards = if self.glimmer.is_some() {
-                glimmer::segments(&s.splits, prompt_len)
-                    .map(|(start, end)| {
-                        crate::models::qwen35::qwen4::prefill_pieces((end - start) as i32).count()
-                    })
-                    .sum::<usize>() as u64
+                glimmer::prefill_pieces(model.decodes_by_row(), 0, prompt_len).len() as u64
             } else {
                 u64::from(s.multimodal)
             };
@@ -8216,8 +8206,11 @@ impl LlamaProvider {
             ));
         }
         let _cancel = crate::decode::cancel::watch_prefill(&req.cancel);
-        let _small_pieces = (flags.small_pieces || self.offload_policy.is_sequential())
-            .then(crate::models::qwen35::qwen4::SmallPieces::begin);
+        // The MLX Q8 build prefills in the small pieces whatever memory is free.
+        let fixed_pieces = matches!(&self.model, Decoder::Causal(m) if m.decodes_by_row());
+        let _small_pieces =
+            (flags.small_pieces || fixed_pieces || self.offload_policy.is_sequential())
+                .then(crate::models::qwen35::qwen4::SmallPieces::begin);
         // The fused-primitive routes the whole request builds — the vision tower and a prefill
         // run outside the engine included — are what its report names (E3).
         let fused_start = crate::primitives::fused::fused_tally();
@@ -8594,7 +8587,7 @@ impl LlamaProvider {
             prompt_ids.len()
         };
         let boundary_candidates = if prefix_store {
-            let (cands, doc_unaligned) = self.boundary_candidates(
+            let (mut cands, doc_unaligned) = self.boundary_candidates(
                 messages,
                 req,
                 &prompt_ids,
@@ -8605,6 +8598,9 @@ impl LlamaProvider {
             );
             if doc_unaligned {
                 checkpoint_fallbacks.push(PREFIX_DOCUMENT_UNALIGNED.to_string());
+            }
+            if fixed_pieces {
+                glimmer::align_to_cuts(&mut cands, checkpoint_policy, glimmer_media);
             }
             cands
         } else {
@@ -8625,6 +8621,10 @@ impl LlamaProvider {
             },
             Decoder::Qwen35(_) => prefix.peek_match::<Qwen35Cache>(lookup_prompt, check_mtp),
         };
+        let mut near_tail = NearTailConfig::default();
+        if fixed_pieces {
+            near_tail.align = glimmer::CUT;
+        }
         let build_plan = |prefix: &PrefixCache, reused: usize, include_draft: bool| {
             let mut plan = core_llm::plan_prefix_boundaries_with_exact(
                 effective_prompt_len,
@@ -8632,7 +8632,7 @@ impl LlamaProvider {
                 reuse_mode,
                 checkpoint_policy,
                 boundary_candidates,
-                NearTailConfig::default(),
+                near_tail,
                 |pos| pos <= prefix_key.len() && prefix.contains_exact(&prefix_key[..pos]),
             );
             if fused {
@@ -8941,6 +8941,7 @@ impl LlamaProvider {
             // prefill and tiled vision attention (`SW-7429` / `OPT-2`).
             if matches!(error, CoreError::RequestResourceExhausted(_))
                 && !flags.small_pieces
+                && !fixed_pieces
                 && !self.offload_policy.is_sequential()
             {
                 drop(compressed_outcome);
@@ -10802,44 +10803,6 @@ impl LlamaProvider {
             cands.conversation_end = Some(start);
         }
         (cands, doc_unaligned)
-    }
-
-    /// Where a Glimmer request that runs alone, with nothing cached and memory to spare, splits its
-    /// prefill to snapshot a prefix. A prefill product's rounding depends on its row count, so a
-    /// request in a group splits at the same positions, though it stores nothing.
-    ///
-    /// This is the limit of the MLX Q8 guarantee: a group repeats the bits of a lone request that is
-    /// cold and not short of memory. A lone request cuts its prefill differently, and may round
-    /// differently, when it restores a cached prefix, when memory pressure drops a snapshot, or when
-    /// it falls back to pieces of 512 tokens to fit.
-    fn glimmer_prefill_splits(
-        &self,
-        req: &TextLlmRequest,
-        chat: &core_llm::glimmer::Chat,
-        prompt_ids: &[i32],
-        media: &[core_llm::glimmer::Media<'_>],
-    ) -> CoreResult<Vec<usize>> {
-        let budget = self.prefix.borrow().budget_bytes();
-        let fused =
-            (self.block_draft.is_some() || self.adapter_identity.is_some()) && !media.is_empty();
-        let media_start = media.first().filter(|_| !fused).map(|m| m.tokens.start);
-        if budget == 0 || media_start == Some(0) {
-            return Ok(Vec::new());
-        }
-        let policy = req.prefix_checkpoints_or(self.prefix_checkpoints_default);
-        let (candidates, _) = self.boundary_candidates(
-            &req.messages,
-            req,
-            prompt_ids,
-            policy,
-            Some(chat),
-            fused,
-            media_start,
-        );
-        glimmer::prefill_splits(prompt_ids, media, fused, policy, candidates, budget, |b| {
-            self.boundary_snapshot_bytes_for(b, false, false, media_start.is_some())
-        })
-        .ok_or_else(|| CoreError::InvalidRequest("prefix snapshot estimate overflow".into()))
     }
 
     fn causal_prefix_slice_bytes(&self, positions: usize) -> Option<u64> {

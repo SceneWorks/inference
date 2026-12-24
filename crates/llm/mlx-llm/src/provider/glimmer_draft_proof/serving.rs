@@ -474,6 +474,37 @@ fn prefix(
     )
 }
 
+/// A second turn gives the same tokens from the stored prefix as from an empty cache: plain, in a
+/// group and, with a draft, drafted. The prefix ends past the 2,047 keys of a local layer.
+fn second_turn(provider: &LlamaProvider, proof: &NativeProof, mode: Speculative) {
+    const STORED: i32 = 2048;
+    let mut first = request(&proof.reference, "window");
+    let mut next = first.clone();
+    provider.clear_prefix_cache();
+    let answer = observe(provider, &first, false).0;
+    next.messages.extend(answer.assistant_messages);
+    next.messages
+        .push(Message::user("Give the code for record 0001."));
+    let warm = run(provider, &next, false).0;
+    assert_eq!(warm["prefix_hit_tokens"], STORED);
+    let group = [next.clone(), request(&proof.reference, "short")];
+    let grouped = provider.generate_batch(&group, &mut |_, _| {});
+    provider.clear_prefix_cache();
+    let cold = run(provider, &next, false).0;
+    assert_eq!(cold["prefix_hit_tokens"], 0);
+    assert_eq!(warm["token_ids"], cold["token_ids"]);
+    assert_eq!(cold["text"], grouped[0].as_ref().unwrap().text);
+    if mode != Speculative::Off {
+        provider.clear_prefix_cache();
+        first.speculative = Some(mode);
+        next.speculative = Some(mode);
+        run(provider, &first, false);
+        let drafted = run(provider, &next, false).0;
+        assert_eq!(drafted["prefix_hit_tokens"], STORED);
+        assert_eq!(drafted["token_ids"], cold["token_ids"]);
+    }
+}
+
 fn fallback(provider: &LlamaProvider, proof: &NativeProof, mode: Speculative) -> Value {
     let mut req = request(&proof.reference, "short");
     req.speculative = Some(block(provider));
@@ -624,6 +655,9 @@ pub(super) fn generation(provider: &LlamaProvider, proof: &NativeProof) -> Value
         (mode != Speculative::Off).then_some(mode),
         (provider.glimmer_mode() == Some(g::source::Mode::MlxQ8)).then_some(alone),
     );
+    if provider.glimmer_mode() == Some(g::source::Mode::MlxQ8) {
+        second_turn(provider, proof, mode);
+    }
     let mut req = request(&proof.reference, "short");
     provider.clear_prefix_cache();
     let baseline = run(provider, &req, false).0;

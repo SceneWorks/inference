@@ -23,8 +23,8 @@
 //! That holds up to the rounding of MLX's batched kernels. MLX Q8 Glimmer promises exact bits, so
 //! [`generate_batch`] runs it through [`continuous`](crate::decode::continuous): each prompt
 //! prefills alone in one piece, no row is padded, and every decode row takes the kernels of a
-//! one-row step. The bits are those of a lone run whose prefill is not cut, so not of one that
-//! restored a prefix or stopped to snapshot one.
+//! one-row step. The bits are those of a lone [`generate`](crate::decode::generate). The
+//! provider cuts every prefill at fixed positions instead, for a lone request as for a group.
 //!
 //! ## Scope
 //! This is *synchronous* dynamic batching: a batch decodes in lockstep to completion, with
