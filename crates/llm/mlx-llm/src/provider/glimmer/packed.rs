@@ -401,10 +401,14 @@ mod tests {
             kv: Kv::Int4,
         };
         let block = core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH as usize + 1;
+        // K and V of two heads, decoded through four FP32 copies.
+        let tile = [2, g::KV_HEADS, g::int4::KV_TILE, g::HEAD_DIM, 4, 4];
+        let tile = tile.into_iter().product::<usize>() as u64;
+        let bytes = |rows| workspace(serving, rows, 2048).unwrap();
         for rows in 1..block {
-            let bytes = |rows| workspace(serving, rows, 2048).unwrap();
-            assert!(bytes(rows) < bytes(rows + 1));
+            assert!(bytes(rows + 1) - bytes(rows) > tile);
         }
+        assert!(bytes(block + 1) - bytes(block) < tile);
         assert_eq!(
             cost(W4A8, Kv::Int4) - cost(W4A16, Kv::Int4),
             cost(W4A8, Kv::Bf16) - base

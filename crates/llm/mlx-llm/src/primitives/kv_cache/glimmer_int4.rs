@@ -162,6 +162,8 @@ impl GlimmerPackedKv {
         if rows.is_empty() || rows.end > self.positions() || rows.len() > KV_TILE {
             return Err(Error::Msg("invalid Glimmer global KV tile".into()));
         }
+        #[cfg(test)]
+        DECODED.with_borrow_mut(|d| d.push(rows.clone()));
         let range = rows.start as i32..rows.end as i32;
         let codes = self
             .codes
@@ -191,10 +193,16 @@ impl GlimmerPackedKv {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// The key tiles decoded on this thread.
+    static DECODED: std::cell::RefCell<Vec<Range<usize>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::super::{
         testing::{host, on_cpu},
-        KvCache,
+        KvCache, PackedAttentionMask,
     };
     use super::*;
 
@@ -291,6 +299,33 @@ mod tests {
                 ContiguousKvCache::glimmer_int4_bytes(cfg, 2, 2049)?,
                 2 * (39 * 2048 * 1024 + 13 * 2304 * 320)
             );
+            Ok(())
+        })
+    }
+
+    /// Each row of a block decodes the keys of its own step. Only tiles that
+    /// several rows see whole are shared.
+    #[test]
+    fn packed_attention_gives_each_row_of_a_block_the_keys_of_its_step() -> Result<()> {
+        on_cpu(|| {
+            let zeros = |heads: i32, n: i32| {
+                Array::zeros::<half::bf16>(&[1, heads, n, HEAD_DIM as i32]).unwrap()
+            };
+            for (by_row, tiles) in [
+                (true, vec![0..255, 0..256, 256..257]),
+                (false, vec![0..256, 256..257]),
+            ] {
+                let mut cache = ContiguousKvCache::glimmer_int4(fixture())?;
+                cache.append_glimmer_global(3, &zeros(2, 254), &zeros(2, 254))?;
+                DECODED.take();
+                let (q, kv) = (zeros(core_llm::glimmer::NUM_HEADS as i32, 3), zeros(2, 3));
+                let causal = PackedAttentionMask::Causal;
+                let out = cache
+                    .glimmer_attention(3, &q, &kv, &kv, causal, None, by_row, 1., false)?
+                    .expect("a global layer");
+                assert_eq!(out.shape(), q.shape());
+                assert_eq!(DECODED.take(), tiles, "by_row {by_row}");
+            }
             Ok(())
         })
     }
