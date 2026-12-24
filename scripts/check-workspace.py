@@ -244,6 +244,8 @@ PRODUCTION_ENV_READS = frozenset({
     # and with_stage, whose source-owned recipe checks exact UUID/index mapping.
     "MODEL_PROOF_COMPARISON_STAGE", "MODEL_PROOF_COMPARISON_BINDING", "SCENEWORKS_GPU_ID",
     "MODEL_PROOF_IRIS_FROZEN_CACHE_DIR", "BESPOKE_RUNTIME_DIR",
+    # Glimmer proof children; compiled only with cfg(all(test, feature = "model-inference-proof")).
+    "GLIMMER_QUANT_NATIVE_PLAN", "GLIMMER_QUANT_NATIVE_OUTPUT", "MLX_ENABLE_TF32",
     # H3's explicit fallback validation routes; inert outside test/model-inference-proof builds.
     "SCENEWORKS_H3_ATTENTION_ROUTE", "SCENEWORKS_H3_VEDA_FORCE_DENSE",
     # Subprocess capture markers set by a parent test harness for its own child.
