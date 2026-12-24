@@ -4,6 +4,7 @@ import hashlib
 import io
 import zipfile
 import json
+import os
 from pathlib import Path
 import subprocess
 import struct
@@ -21,6 +22,8 @@ from scripts.ci import glimmer_quant_reference as oracle
 from scripts.ci import glimmer_quant_history as history
 from scripts.check_model_inference_policy import automatic_jobs
 from scripts.media_campaign_supervisor import canonical, load_policy, runtime_guarded_admission
+
+PLAN_CHILD = 'GLIMMER_PLAN_IMPORT_CHECK'
 
 
 class NativeQuantTests(unittest.TestCase):
@@ -127,7 +130,7 @@ class NativeQuantTests(unittest.TestCase):
                       dict(policy='glimmer-quant-native-mlx-nax-q8-resident-v3', build='mlx_q8', mode='native-bf16kv')):
             with self.assertRaises(ValueError):
                 self.document(dict(local, **patch))
-        steps = yaml.safe_load((ctrl.ROOT / ctrl.WORKFLOW).read_text())['jobs']['native']['steps']
+        steps = yaml.safe_load((ctrl.ROOT / ctrl.WORKFLOW).read_text(encoding='utf-8'))['jobs']['native']['steps']
         cleanup = steps[-1]
         self.assertIn('--cleanup', cleanup['run'])
         self.assertIn("needs.plan.outputs.local_snapshot == 'true'", cleanup['if'])
@@ -152,7 +155,7 @@ class NativeQuantTests(unittest.TestCase):
                 ctrl.verify_child(doc, None, None, None, None, None)
             with self.assertRaisesRegex(ValueError, 'cannot qualify'):
                 ctrl.verify_directory(None, doc, None, None, 1, 1)
-        workflow = yaml.safe_load((ctrl.ROOT / ctrl.WORKFLOW).read_text())
+        workflow = yaml.safe_load((ctrl.ROOT / ctrl.WORKFLOW).read_text(encoding='utf-8'))
         publish = [s for s in workflow['jobs']['native']['steps'] if s.get('name', '').startswith('Publish')]
         self.assertEqual([s['if'] for s in publish], [
             "success() && needs.plan.outputs.softmax == 'true'",
@@ -476,7 +479,7 @@ class NativeQuantTests(unittest.TestCase):
             root.mkdir()
             owner = ctrl.PrivateRows(root, ctrl.mlx_projection)
             file = root / 'runtime.json'
-            file.write_text('{}')
+            file.write_text('{}', encoding='utf-8')
             with (mock.patch.object(ctrl, 'guarded', side_effect=lambda cmd, *a, **kw: cmd(None)),
                   mock.patch.object(ctrl, 'verify_supervision')):
                 owner.supervise(plan, ['proof'], None, work, {}, 'body')
@@ -530,7 +533,7 @@ class NativeQuantTests(unittest.TestCase):
             root.mkdir()
             owner = ctrl.PrivateRows(root, ctrl.mlx_projection)
             file = root / 'runtime.json'
-            file.write_text('{}')
+            file.write_text('{}', encoding='utf-8')
             (root / 'foreign').touch()
             with self.assertRaises(ValueError):
                 owner.discard()
@@ -734,7 +737,7 @@ class NativeQuantTests(unittest.TestCase):
             ctrl.verify_directory(None, doc, None, None, 1, 1)
         with self.assertRaisesRegex(ValueError, 'cannot qualify'):
             ctrl.verify_child(doc, None, None, None, None, None)
-        workflow = (ctrl.ROOT / ctrl.WORKFLOW).read_text()
+        workflow = (ctrl.ROOT / ctrl.WORKFLOW).read_text(encoding='utf-8')
         self.assertIn(f"'glimmer-w8a16-components' if '{comp.SCRIPT}' in plan['native_files'] "
                       "else 'glimmer-nvfp4-components'", workflow)
         self.assertIn(comp.metrics.SCRIPT, comp.SOURCES)
@@ -757,7 +760,7 @@ class NativeQuantTests(unittest.TestCase):
             root = Path(tmp)
             folder = root / 'window.current'
             folder.mkdir()
-            (root / 'runtime.json').write_text('{}')
+            (root / 'runtime.json').write_text('{}', encoding='utf-8')
             encoded = struct.pack('<16I', *comp.CHUNKS) * comp.TEXT_LAYERS
             chunks = folder / 'chunks.u32le'
             chunks.write_bytes(encoded)
@@ -895,7 +898,7 @@ class NativeQuantTests(unittest.TestCase):
                 ws.verify_handle(dict(state, **{key:bad}))
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(ws, 'inventory', return_value={'stock.x': 4}):
             root = Path(tmp)
-            (root / 'runtime.json').write_text('{}')
+            (root / 'runtime.json').write_text('{}', encoding='utf-8')
             (root / 'window.current').mkdir()
             for case in ws.CASES:
                 (root / f'{case}.handle.json').write_bytes(canonical(state))
@@ -1371,7 +1374,7 @@ class NativeQuantTests(unittest.TestCase):
                                     policy='glimmer-quant-native-gpu1-v1', offload_policy='resident'), self.source)
 
     def test_separate_route_and_unchanged_independent_oracle_route(self):
-        text = (ctrl.ROOT / ctrl.CALLER).read_text()
+        text = (ctrl.ROOT / ctrl.CALLER).read_text(encoding='utf-8')
         before = subprocess.check_output(['git','show','a4e510aa24d74e8b14cc9a9db7ab29c5624908ef:'+ctrl.CALLER], cwd=ctrl.ROOT, text=True)
         self.assertEqual(oracle.caller_route_fragment(before), oracle.caller_route_fragment(text))
         self.assertIn(ctrl.SELECTION, ctrl.caller_fragment(text)['profile'])
@@ -1381,7 +1384,7 @@ class NativeQuantTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ctrl.caller_fragment(modified)
         caller = yaml.safe_load(text)
-        workflow = yaml.safe_load((ctrl.ROOT / ctrl.WORKFLOW).read_text())
+        workflow = yaml.safe_load((ctrl.ROOT / ctrl.WORKFLOW).read_text(encoding='utf-8'))
         self.assertEqual(set(workflow[True]), {'workflow_call'})
         self.assertLessEqual(len(caller[True]['workflow_dispatch']['inputs']),25)
         selected = automatic_jobs(caller, 'workflow_dispatch', {'inputs.profile': {ctrl.SELECTION}})
@@ -1397,7 +1400,7 @@ class NativeQuantTests(unittest.TestCase):
         for step in executions:
             self.assertEqual(step['env']['MODEL_PROOF_RUNNER_ENVIRONMENT'], '${{ runner.environment }}')
         self.assertTrue(all(job['if']=="github.event_name == 'workflow_dispatch'" for job in workflow['jobs'].values()))
-        generic = json.loads((ctrl.ROOT / 'scripts/ci/model-inference-proofs.json').read_text())
+        generic = json.loads((ctrl.ROOT / 'scripts/ci/model-inference-proofs.json').read_text(encoding='utf-8'))
         registered = {row['fqn'] for row in ctrl.registry()}
         self.assertFalse(registered.intersection(row['fqn'] for row in generic))
 
@@ -1419,8 +1422,14 @@ class NativeQuantTests(unittest.TestCase):
             self.assertEqual(result['native_files'][ctrl.snapshots.SUPPLEMENT],ctrl.snapshots.SUPPLEMENT_SHA256)
             self.assertEqual(result['native_files'][ctrl.artifact.HISTORY],ctrl.digest(ctrl.ROOT / ctrl.artifact.HISTORY))
             self.assertEqual(result['policy'],ctrl.MLX_POLICY)
-        for name in ('torch','numpy','safetensors','mlx'):
-            self.assertNotIn(name,sys.modules)
+        if PLAN_CHILD in os.environ:
+            for name in ('torch','numpy','safetensors','mlx'):
+                self.assertNotIn(name,sys.modules)
+            return
+        # Another test module may load numpy into this process, so the import check needs its own.
+        subprocess.run([sys.executable,'-m','unittest',
+                        'scripts.tests.test_glimmer_quant_native.NativeQuantTests.'+self._testMethodName],
+                       cwd=ctrl.ROOT,env=os.environ|{PLAN_CHILD:'1'},check=True,capture_output=True)
 
     def runtime(self, doc):
         request, model = doc['request'], doc['model']

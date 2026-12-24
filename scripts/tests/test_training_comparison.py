@@ -381,6 +381,7 @@ class ComparisonContract(unittest.TestCase):
             (destination/'00000/body.stdout.log').write_text(text if not fail_first else '',encoding='utf-8')
             return 1 if fail_first else 0
         with tempfile.TemporaryDirectory() as directory:
+            directory = str(Path(directory).resolve())
             root=Path(directory)/'proof'
             clock=iter(float(x) for x in range(100,1000,2))
             with patch.dict(os.environ,{'RUNNER_TEMP':directory}), \
@@ -420,6 +421,7 @@ class ComparisonContract(unittest.TestCase):
             raise ValueError('MOCK stage stops after the switch')
 
         with tempfile.TemporaryDirectory() as directory:
+            directory = str(Path(directory).resolve())
             root = Path(directory) / 'proof'
             runtime_parent = Path(directory) / 'runtime'
             runtime_parent.mkdir()
@@ -449,6 +451,7 @@ class ComparisonContract(unittest.TestCase):
                    'cards': [{'uuid': uuid, 'index': index, 'refusal': '1 MiB free < 93 GiB required'}
                              for uuid, index in resources.REGISTERED_CUDA_CARDS.items()]}
         with tempfile.TemporaryDirectory() as directory:
+            directory = str(Path(directory).resolve())
             root = Path(directory) / 'proof'
             with patch.dict(os.environ, {'RUNNER_TEMP': directory}), \
                     patch.object(proof, 'repository_identity', return_value={'revision': 'f' * 40}), \
@@ -566,6 +569,7 @@ class ComparisonContract(unittest.TestCase):
 
     def test_iris_cache_directory_is_same_owned_scope_all_stages(self):
         with tempfile.TemporaryDirectory() as directory:
+            directory = str(Path(directory).resolve())
             parent=Path(directory)/'runtime';parent.mkdir()
             row=self.row('iris-restoration')
             marker=parent/'.sc-26850-owned-runtime';marker.write_text(proof.identity(row)+'\n',encoding='utf-8')

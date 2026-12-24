@@ -370,9 +370,7 @@ def download(coordinate, root):
             raise ValueError("unexpected retained archive contents")
         for entry in entries:
             # Only the standalone BF16 proof has the runner's evidence below proof/.
-            (root / entry.filename).parent.mkdir(parents=True, exist_ok=True)
-            with archive.open(entry) as data, (root / entry.filename).open("xb") as output:
-                shutil.copyfileobj(data, output)
+            archive.extract(entry, root)
         foreign = sorted(set(archive.namelist()) - {entry.filename for entry in entries})
     return kind, conclusion == "success", foreign
 

@@ -29,7 +29,7 @@ class ForwardComparisonTests(unittest.TestCase):
         self.assertNotIn(forward.TEACHER, stock['native_files'])
         self.assertEqual(doc['policy'], stock['policy'])
         self.assertIsNone(doc['draw'])
-        workflow = (ctrl.ROOT / ctrl.WORKFLOW).read_text()
+        workflow = (ctrl.ROOT / ctrl.WORKFLOW).read_text(encoding='utf-8')
         self.assertIn("if: runner.os == 'Windows' && fromJSON(inputs.request).mode == 'forward-diagnostic'", workflow)
         self.assertIn('--require-hashes --python "%VENV%\\Scripts\\python.exe" -r '+forward.SOURCES[3], workflow)
 
@@ -243,7 +243,7 @@ class ForwardComparisonTests(unittest.TestCase):
             context = dict(source='a'*40, manifest=ctrl.digest(ref/'manifest.json'), forward_diagnostic=True)
             child = dict(schema='native-glimmer-training-v1', mode='numerical', source=context['source'],
                          manifest=context['manifest'], details={'native':a.sha(b'abcd')})
-            (out/'receipt.json').write_text(json.dumps(child))
+            (out/'receipt.json').write_text(json.dumps(child), encoding='utf-8')
             summary = dict(matrix_rows=145, failed_rows=forward.FAILURES.copy(), ratios=[[0,0,0,0,0]]*145)
             def check():
                 return forward.stock(out, context, ref, ctrl.rms.RECEIPT, lambda *args, **kwargs:summary)

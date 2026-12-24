@@ -62,7 +62,7 @@ class DedicatedProofCoverage(unittest.TestCase):
             rows = policy.coverage_rows(root, ordinary)
             self.assertEqual(len(ordinary), 1)
             self.assertEqual(rows[1:], json.loads((folder / file).read_bytes())['proofs'])
-            (folder / file).write_text('{}')
+            (folder / file).write_text('{}', encoding='utf-8')
             with self.assertRaises(ValueError):
                 policy.coverage_rows(root, ordinary)
 

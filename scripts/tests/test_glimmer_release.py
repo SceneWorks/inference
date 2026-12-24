@@ -100,7 +100,7 @@ class GlimmerReleaseTests(unittest.TestCase):
                     controller.prepare(SimpleNamespace(output=root, runtime_source=ROOT, tag=None, family="glimmer",
                                                        backend=backend, proof_mode="final", preflight=True))
                 plan = json.loads((root / "plan.json").read_bytes())
-                manifest = tomllib.loads((root / "consumer/Cargo.toml").read_text())
+                manifest = tomllib.loads((root / "consumer/Cargo.toml").read_text(encoding="utf-8"))
                 self.assertEqual(manifest["dependencies"]["runtime"],
                                  {"package": bundle, "git": controller.ORIGIN, "tag": plan["runtime"]["tag"],
                                   "default-features": False})
@@ -118,7 +118,7 @@ class GlimmerReleaseTests(unittest.TestCase):
 
     def test_manual_only_workflow_passes_sealed_plan_and_family(self):
         import yaml
-        workflow = yaml.safe_load((ROOT / controller.WORKFLOW).read_text())
+        workflow = yaml.safe_load((ROOT / controller.WORKFLOW).read_text(encoding="utf-8"))
         trigger = workflow.get("on", workflow.get(True))
         self.assertEqual(list(trigger), ["workflow_dispatch"])
         selection = trigger["workflow_dispatch"]["inputs"]["family"]
@@ -222,7 +222,7 @@ class GlimmerReleaseTests(unittest.TestCase):
                 patch.object(gate, "combination_receipt") as paired:
             path = Path(folder) / "candidate.json"
             def verify():
-                path.write_text(json.dumps(self.document | {"qualifications": [target]}))
+                path.write_text(json.dumps(self.document | {"qualifications": [target]}), encoding="utf-8")
                 return gate.verify_candidate(SHA, path)
             self.assertEqual(verify(), {"source": source, "candidate_sha256": release.file_sha(path),
                                         "verified_rows": [target]})
@@ -250,7 +250,7 @@ class GlimmerReleaseTests(unittest.TestCase):
                 patch.object(gate, "native_receipt") as native, patch.object(gate, "combination_receipt"):
             path = Path(folder) / "candidate.json"
             def verify(rows, **changes):
-                path.write_text(json.dumps(dict(self.document, qualifications=rows, **changes)))
+                path.write_text(json.dumps(dict(self.document, qualifications=rows, **changes)), encoding="utf-8")
                 return gate.verify_candidate(SHA, path)
             for changes in (dict(base_manifest_sha256="0"*64), dict(schema_version=True), dict(adapters={})):
                 with self.assertRaisesRegex(ValueError, "inventory"):
@@ -504,7 +504,7 @@ class GlimmerReleaseTests(unittest.TestCase):
                 assets = [dict(name=p.name, bytes=p.stat().st_size, sha256=release.file_sha(p),
                                kind="source-tar-gzip" if p == archive else "metadata") for p in bundle.glob("runtime-*")
                           if p.name != "runtime-manifest.json"]
-                (bundle / "SHA256SUMS").write_text("".join(f"{a['sha256']}  {a['name']}\n" for a in assets))
+                (bundle / "SHA256SUMS").write_text("".join(f"{a['sha256']}  {a['name']}\n" for a in assets), encoding="utf-8")
                 controller.write_json(bundle / "runtime-manifest.json",
                                       dict(release=dict(tag=TAG, revision=SHA, dirty=False), artifacts=assets))
                 with patch.object(controller, "unpack_ci_bundle", return_value={}):

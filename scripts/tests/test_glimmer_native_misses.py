@@ -56,7 +56,7 @@ class Forward(unittest.TestCase):
         child = dict(schema="glimmer-quant-native-child-v1", request=self.document["request"], source=self.document["source"],
                      model={}, proof={}, plan_sha256=self.plan_sha, **self.bindings, rows=rows, runtime={}, generation={},
                      inputs=dict(short=dict(input_ids=[1], position_ids=[0, 1], media_ranges=[])))
-        (self.output / "native.json").write_text(json.dumps(child))
+        (self.output / "native.json").write_text(json.dumps(child), encoding="utf-8")
         return self.verify(limits)
 
     def verify(self, limits=None):
@@ -130,15 +130,15 @@ class Forward(unittest.TestCase):
             self.verify()
         self.assertFalse(hasattr(caught.exception, "limit_misses"))
         self.run_native()
-        child = json.loads((self.output / "native.json").read_text())
+        child = json.loads((self.output / "native.json").read_text(encoding="utf-8"))
         child["rows"]["short.tap37.native.f32le"]["shape"] = [3, 2]
-        (self.output / "native.json").write_text(json.dumps(child))
+        (self.output / "native.json").write_text(json.dumps(child), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "hash or exact shape"):
             self.verify()
 
     def test_retained_rows_can_only_be_reported_under_v2(self):
         folder = self.retained()
-        record = json.loads((folder / "misses.json").read_text())
+        record = json.loads((folder / "misses.json").read_text(encoding="utf-8"))
         self.assertIs(record["accepted"], False)
         self.assertEqual(set(record["files"]), {"plan.json", "rows/native.json", "rows/short.tap37.native.f32le",
                                                 "rows/short.logits.native.f32le"})
@@ -153,10 +153,10 @@ class Forward(unittest.TestCase):
         folder = self.root / "accepted"
         shutil.copytree(self.output, folder / "rows")
         (folder / "plan.json").write_bytes(misses.canonical(self.document))
-        (folder / "body.stdout.log").write_text("log")
+        (folder / "body.stdout.log").write_text("log", encoding="utf-8")
         files = {path.relative_to(folder).as_posix(): misses.quant.file_digest(path) for path in folder.rglob("*") if path.is_file()}
         (folder / "receipt.json").write_text(json.dumps(dict(accepted=True, source=self.document["source"], run_id=7, run_attempt=1,
-                                                             request=self.document["request"], files=files)))
+                                                             request=self.document["request"], files=files)), encoding="utf-8")
         return folder
 
     def test_accepted_rows_can_be_regraded(self):
@@ -165,12 +165,12 @@ class Forward(unittest.TestCase):
             report = self.regrade(folder, scale)
             self.assertEqual((report["missed"]["v1"], bool(report["missed"]["v2"]), report["run_accepted"]), (0, bool(count), True))
         record = folder / "receipt.json"
-        original = record.read_text()
+        original = record.read_text(encoding="utf-8")
         for change in (dict(accepted=False), dict(run_id=8), dict(files={})):
-            record.write_text(json.dumps(json.loads(original) | change))
+            record.write_text(json.dumps(json.loads(original) | change), encoding="utf-8")
             with self.subTest(change=change), self.assertRaises(ValueError):
                 misses.verify_retained(folder, COORDINATE)
-        record.write_text(original)
+        record.write_text(original, encoding="utf-8")
         (folder / "rows/short.tap37.native.f32le").write_bytes(pack([4., 3., 0., 4., 1., 0.]))
         with self.assertRaisesRegex(ValueError, "bytes changed"):
             misses.verify_retained(folder, COORDINATE)
@@ -190,34 +190,34 @@ class Forward(unittest.TestCase):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "another source, run"):
                 misses.verify_retained(folder, COORDINATE | change)
         path, record = folder / "rows/short.tap37.native.f32le", folder / "misses.json"
-        raw, original = path.read_bytes(), record.read_text()
+        raw, original = path.read_bytes(), record.read_text(encoding="utf-8")
         path.write_bytes(pack([4., 1., 0., 4., 1., 0.]))
         with self.assertRaisesRegex(ValueError, "bytes changed"):
             misses.verify_retained(folder, COORDINATE)
         # Resealing the outer record does not match the child receipt.
         value = json.loads(original)
         value["files"]["rows/" + path.name] = misses.quant.file_digest(path)
-        record.write_text(json.dumps(value))
+        record.write_text(json.dumps(value), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "hash or shape"):
             misses.verify_retained(folder, COORDINATE)
         path.write_bytes(raw)
         value = json.loads(original)
         value["misses"].pop()
-        record.write_text(json.dumps(value))
+        record.write_text(json.dumps(value), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "do not follow"):
             self.regrade(folder, 1.)
         value["accepted"] = True
-        record.write_text(json.dumps(value))
+        record.write_text(json.dumps(value), encoding="utf-8")
         with self.assertRaises(ValueError):
             misses.verify_retained(folder, COORDINATE)
-        record.write_text(original)
+        record.write_text(original, encoding="utf-8")
         path.unlink()
         with self.assertRaises(ValueError):
             misses.verify_retained(folder, COORDINATE)
 
     def test_the_artifact_is_fetched_only_from_its_exact_failed_run(self):
         retained, accepted, head = self.retained(), self.accepted(), self.document["source"]["revision"]
-        (retained / "body.stderr.log").write_text("log")
+        (retained / "body.stderr.log").write_text("log", encoding="utf-8")
         run = dict(id=7, run_attempt=1, head_sha=head, event="workflow_dispatch", path=misses.variants_controller().CALLER,
                    status="completed", conclusion="failure", head_repository=dict(full_name="SceneWorks/inference"))
         meta = dict(id=9, expired=False, workflow_run=dict(id=7, head_sha=head), digest="sha256:" + "b" * 64,
@@ -258,7 +258,7 @@ class Forward(unittest.TestCase):
     def test_oversized_rows_keep_the_table_and_say_so(self):
         with patch.dict(misses.MAX_BYTES, {"glimmer-quant-native": 8}):
             folder = self.retained()
-        record = json.loads((folder / "misses.json").read_text())
+        record = json.loads((folder / "misses.json").read_text(encoding="utf-8"))
         self.assertIs(record["rows"]["retained"], False)
         self.assertTrue(record["misses"])
         self.assertFalse((folder / "rows").exists())

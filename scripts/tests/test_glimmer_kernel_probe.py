@@ -221,16 +221,16 @@ class KernelProbe(unittest.TestCase):
         child.update(request=req, rows={}, generation=generation(NVFP4), plan_sha256=sha)
         child.update(copy.deepcopy(changed))
         (folder/'rows').mkdir()
-        (folder/'rows/native.json').write_text(json.dumps(child))
+        (folder/'rows/native.json').write_text(json.dumps(child), encoding='utf-8')
         for name in g.BASE_OUTPUTS-{'plan.json', 'rows/native.json'}:
-            (folder/name).write_text('')
+            (folder/name).write_text('', encoding='utf-8')
         with mock.patch('builtins.print'):
             probe.seal(folder, document, 7, 1, bindings=bindings, plan_sha=sha)
 
     def test_seal_writes_only_an_unaccepted_diagnostic(self):
         with tempfile.TemporaryDirectory() as d:
             self.sealed(Path(d))
-            report = json.loads((Path(d)/'diagnostic.json').read_text())
+            report = json.loads((Path(d)/'diagnostic.json').read_text(encoding='utf-8'))
             self.assertEqual((report['schema'], report['accepted'], report['result']['accepted']), (probe.SCHEMA, False, False))
             self.assertFalse((Path(d)/'receipt.json').exists())
         for change in (dict(rows={'x.f32le': {}}), dict(source={}), dict(inputs={'short': {}}), dict(extra=1), dict(plan_sha256='0'*64)):

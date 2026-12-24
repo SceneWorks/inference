@@ -72,7 +72,7 @@ class Protocol(unittest.TestCase):
             self.assertNotIn(name, (*oracle.CLOSURE, *ctrl.variants.CLOSURE))
 
     def test_native_capture_uses_the_same_cases_spans_and_layers(self):
-        text = (ctrl.ROOT / CAPTURE).read_text()
+        text = (ctrl.ROOT / CAPTURE).read_text(encoding='utf-8')
         rust = {name: (int(total), tuple((int(a), int(b)) for a, b in re.findall(r'\((\d+), (\d+)\)', spans)))
                 for name, total, spans in re.findall(r'\(\s*"(\w+)",\s*(\d+),\s*&\[(.*?)\],?\s*\)', text, re.S)}
         self.assertEqual(rust, {name: (spans[-1][1], spans) for name, spans in steps.SPANS.items()})
@@ -90,7 +90,7 @@ class Protocol(unittest.TestCase):
         with (tempfile.TemporaryDirectory() as tmp, mock.patch.object(steps, 'SPANS', spans),
               mock.patch.object(steps.artifact, 'cases', return_value=[case])):
             root = Path(tmp)
-            (root / 'native.json').write_text(json.dumps(native))
+            (root / 'native.json').write_text(json.dumps(native), encoding='utf-8')
             (root / 'steps').mkdir()
             for name, size in steps.sizes(True).items():
                 (root / 'steps' / name).write_bytes(bytes(size))
@@ -200,8 +200,8 @@ class Protocol(unittest.TestCase):
     @unittest.skipUnless(all(importlib.util.find_spec(name) for name in ("torch", "numpy", "safetensors")), "needs PyTorch")
     def test_synthetic_arithmetic_in_its_own_process(self):
         # Other modules check that their imports do not load PyTorch into this process.
-        result = subprocess.run([sys.executable, '-m', 'unittest', __name__ + '.Synthetic'], cwd=ctrl.ROOT,
-                                env=os.environ | {SYNTHETIC: '1'}, capture_output=True, text=True)
+        result = subprocess.run([sys.executable, '-m', 'unittest', 'scripts.tests.test_glimmer_w4a8_steps.Synthetic'], cwd=ctrl.ROOT,
+                                env=os.environ | {SYNTHETIC: '1'}, capture_output=True, text=True, encoding='utf-8')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn('skipped', result.stderr)
 
