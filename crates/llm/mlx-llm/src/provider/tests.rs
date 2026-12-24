@@ -7749,18 +7749,71 @@ fn resident_quantization_follows_the_affine_bit_width() {
     );
 }
 
-/// SW-7690: the width of MLX's vector kernel does not bound a target that verifies row by row. Its
-/// step scratch is priced for the longest block, which holds the anchor too.
+/// SW-7690: a target that verifies row by row takes every depth up to the largest by request. A
+/// deeper request runs at the largest and says so. The recommended depth and `auto` stay at one.
 #[test]
 fn a_target_that_verifies_by_row_takes_the_dense_draft_range() {
-    use core_llm::ResidentQuantization as R;
+    use core_llm::{BlockDraftFormat, ResidentQuantization as R, Speculative};
     let most = core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH;
-    for resident in [R::Bits(8), R::Unknown] {
-        assert_eq!(block_verify_bound(1, resident, true), most);
-        assert_eq!(block_verify_bound(1, resident, false), 1);
-    }
-    assert_eq!(block_verify_bound(1, R::Dense, false), most);
+    let raw = serde_json::from_str(include_str!(
+        "../../../../contracts/core-llm/src/glimmer/config.json"
+    ))
+    .unwrap();
+    let cfg = ModelConfig::from_json(&raw).unwrap();
+    let mut other = descriptor_for(&cfg).capabilities;
+    let lookup = other.speculative.clone();
+    raise_verify_bound(&mut other, false);
+    assert_eq!(other.speculative, lookup);
+
+    let mut caps = other.clone();
+    raise_verify_bound(&mut caps, true);
+    assert_eq!(core_llm::verify_depth_bound(&caps), most);
+    // The step scratch is priced for the longest block, which holds the anchor too.
     assert!(u64::from(most) < mlx_layers::glimmer_q8::STEP_ROWS);
+    for (depth, runs) in [(1, 1), (2, 2), (6, 6), (most, most), (most + 1, most)] {
+        let ask = Speculative::proposer(SpeculativeProposer::PromptLookup, depth);
+        let out = core_llm::resolve_speculative(ask, &caps);
+        assert_eq!(
+            out.plan,
+            SpeculativePlan::Run {
+                proposer: SpeculativeProposer::PromptLookup,
+                depth: runs
+            }
+        );
+        let clamped = format!("depth {depth} clamped to {runs}");
+        assert_eq!(
+            out.fallback.is_some_and(|f| f.contains(&clamped)),
+            depth > most
+        );
+    }
+
+    for (resident, dense) in [(R::Dense, true), (R::Bits(8), false)] {
+        let mut caps = caps.clone();
+        let block = core_llm::measured_block_draft_capabilities(
+            most,
+            15,
+            recommended_depths(),
+            core_llm::DecodeBackend::Mlx,
+            core_llm::BlockDraftFamily::Glimmer,
+            BlockDraftFormat::DFlash2,
+            resident,
+        );
+        caps.speculative.push(block);
+        let mut plan = core_llm::resolve_auto_candidates(&caps, Default::default());
+        hold_auto_depth(&mut plan, 1, dense);
+        let lookup = plan.candidate(ProposerKind::PromptLookup).unwrap();
+        assert_eq!((lookup.recommended_depth, lookup.max_depth), (1, 1));
+        let draft = plan.candidate(ProposerKind::BlockDraft).unwrap();
+        assert_eq!(
+            (draft.recommended_depth, draft.max_depth),
+            if dense {
+                (block.recommended_depth, most)
+            } else {
+                (1, 1)
+            }
+        );
+        assert_eq!(plan.candidate(ProposerKind::None).unwrap().max_depth, 0);
+    }
 }
 
 /// SW-7200: the provider looks `auto`'s block-draft decision up by the resident draft's own format

@@ -508,6 +508,41 @@ fn second_turn(provider: &LlamaProvider, proof: &NativeProof, mode: Speculative)
     }
 }
 
+/// Each proposer at its largest depth, and prompt lookup asked for one draft more, gives the tokens
+/// of plain decoding. The `window` prompt holds the record that the answer repeats.
+fn largest_depth(provider: &LlamaProvider, proof: &NativeProof, mode: Speculative) {
+    let mut req = request(&proof.reference, "window");
+    provider.clear_prefix_cache();
+    let plain = run(provider, &req, false).0;
+    let most = core_llm::verify_depth_bound(&provider.descriptor.capabilities);
+    assert_eq!(most, core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH);
+    for depth in [most, most + 1] {
+        provider.clear_prefix_cache();
+        req.speculative = Some(Speculative::proposer(
+            SpeculativeProposer::PromptLookup,
+            depth,
+        ));
+        let (out, observed, _, _) = observe(provider, &req, false);
+        let report = out.decode.as_ref().unwrap();
+        println!(
+            "prompt lookup depth {depth}: {} verified, {} of {} drafts kept",
+            report.verify_steps, report.accepted_tokens, report.proposed_tokens
+        );
+        assert_eq!(plain["token_ids"], json!(observed.tokens));
+        assert_eq!(report.proposer, ProposerKind::PromptLookup);
+        assert_eq!(report.draft_tokens, Some(most));
+        assert!(report.proposed_tokens > 0 && report.verify_steps > 0);
+        let clamped = report.fallbacks.iter().any(|f| f.contains("clamped"));
+        assert_eq!(clamped, depth > most, "{:?}", report.fallbacks);
+    }
+    if mode != Speculative::Off {
+        provider.clear_prefix_cache();
+        req.speculative = Some(Speculative::proposer(SpeculativeProposer::BlockDraft, most));
+        let drafted = run(provider, &req, false).0;
+        assert_eq!(drafted["token_ids"], plain["token_ids"]);
+    }
+}
+
 fn fallback(provider: &LlamaProvider, proof: &NativeProof, mode: Speculative) -> Value {
     let mut req = request(&proof.reference, "short");
     req.speculative = Some(block(provider));
@@ -660,6 +695,7 @@ pub(super) fn generation(provider: &LlamaProvider, proof: &NativeProof) -> Value
     );
     if decodes_by_row(provider) {
         second_turn(provider, proof, mode);
+        largest_depth(provider, proof, mode);
     }
     let mut req = request(&proof.reference, "short");
     provider.clear_prefix_cache();

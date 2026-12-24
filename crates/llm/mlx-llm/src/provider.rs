@@ -2683,15 +2683,27 @@ impl LlamaProvider {
                 },
             },
         };
+        let depths = self.draft_model_depths();
         let (draft, report) = core_llm::settle_draft(
             source,
             outcome,
             &mut self.descriptor.capabilities,
             &mut self.load_report.fallbacks,
-            recommended_depths(),
+            &depths,
         );
         self.draft = draft;
         self.load_report.draft = Some(report);
+    }
+
+    /// The backend's depths, with a draft model at one draft where a block is verified row by row:
+    /// that was the most such a target ran, and a deeper block costs it a step per row.
+    fn draft_model_depths(&self) -> core_llm::RecommendedDepths {
+        let by_row = matches!(&self.model, Decoder::Causal(m) if m.decodes_by_row());
+        let depths = *recommended_depths();
+        core_llm::RecommendedDepths {
+            draft_model: if by_row { 1 } else { depths.draft_model },
+            ..depths
+        }
     }
 
     fn has_gemma4_assistant(&self) -> bool {
@@ -3209,6 +3221,7 @@ impl LlamaProvider {
             if stream_layers {
                 descriptor.capabilities.supports_lora_adapter = false;
             }
+            raise_verify_bound(&mut descriptor.capabilities, m.decodes_by_row());
             let m = m.with_weights_identity(snapshot_weights_identity(dir));
             (Decoder::Causal(Box::new(m)), descriptor)
         };
@@ -8038,11 +8051,12 @@ impl LlamaProvider {
         draft_max: u32,
     ) -> core_llm::ProposerCapabilities {
         let resident = self.model.resident_quantization();
-        let verify_bound = block_verify_bound(
-            core_llm::verify_depth_bound(&self.descriptor.capabilities),
-            resident,
-            matches!(&self.model, Decoder::Causal(m) if m.decodes_by_row()),
-        );
+        let base_bound = core_llm::verify_depth_bound(&self.descriptor.capabilities);
+        let verify_bound = if resident == core_llm::ResidentQuantization::Dense {
+            base_bound.max(core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH)
+        } else {
+            base_bound
+        };
         core_llm::measured_block_draft_capabilities(
             verify_bound,
             draft_max,
@@ -8150,6 +8164,14 @@ impl LlamaProvider {
             .any(|c| c.proposer == ProposerKind::None)
         {
             plan.candidates.push(core_llm::AutoCandidate::plain());
+        }
+        if let Decoder::Causal(m) = &self.model {
+            if m.decodes_by_row() {
+                let measured = speculative_max_depth(causal_attention_geometries(m.config()));
+                let dense =
+                    self.model.resident_quantization() == core_llm::ResidentQuantization::Dense;
+                hold_auto_depth(&mut plan, measured, dense);
+            }
         }
         let Some(limit) = flags.depth_limit else {
             return plan;
@@ -11871,14 +11893,33 @@ fn resident_quantization(quantized: bool, bits: Option<i32>) -> core_llm::Reside
     }
 }
 
-/// The most drafts a verified block may hold. `base` is the width of MLX's vector attention kernel
-/// ([`speculative_max_depth`]). It does not bind a dense target, nor one that computes the attention
-/// of each block row by itself (`by_row`). A slower depth is the caller's choice.
-fn block_verify_bound(base: u32, resident: core_llm::ResidentQuantization, by_row: bool) -> u32 {
-    if by_row || resident == core_llm::ResidentQuantization::Dense {
-        base.max(core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH)
-    } else {
-        base
+/// `auto` on a target with a raised verify bound ([`raise_verify_bound`]) keeps to the depths it
+/// had before: up to `measured`, or the whole range for a block draft beside a `dense` target.
+/// Deeper blocks are priced and run only for a request that names its depth.
+fn hold_auto_depth(plan: &mut core_llm::AutoSpeculativePlan, measured: u32, dense: bool) {
+    for c in &mut plan.candidates {
+        let whole = dense && c.proposer == ProposerKind::BlockDraft;
+        if c.proposer != ProposerKind::None && !whole {
+            c.max_depth = c.max_depth.min(measured);
+            c.recommended_depth = c.recommended_depth.min(c.max_depth);
+        }
+    }
+}
+
+/// Raise the verify bound of a target that computes each verified row by itself
+/// ([`CausalLm::decodes_by_row`]). The width of MLX's vector attention kernel
+/// ([`speculative_max_depth`]) does not bind it, so every proposer may verify as many drafts as a
+/// dense target. The recommended depth stays: a slower depth is the caller's choice.
+fn raise_verify_bound(capabilities: &mut TextLlmCapabilities, by_row: bool) {
+    if !by_row {
+        return;
+    }
+    for c in &mut capabilities.speculative {
+        if c.proposer == SpeculativeProposer::PromptLookup {
+            c.max_depth = c
+                .max_depth
+                .max(core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH);
+        }
     }
 }
 
