@@ -143,10 +143,12 @@ impl BufferRelease {
     }
 }
 
-/// Proof only, not to be merged: a benchmark process prints what MLX and the process hold just
-/// before each release, and its replies do not end at a stop token.
+/// Proof only, not to be merged. The benchmark sets this before it loads its model: then the process
+/// prints what it and MLX hold just before each release, and replies do not end at a stop token.
+pub static RELEASE_PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub(crate) fn release_probe() -> bool {
-    std::env::var_os("SPECULATIVE_BENCH_OUTPUT").is_some()
+    RELEASE_PROBE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub(super) enum LaneStep {
