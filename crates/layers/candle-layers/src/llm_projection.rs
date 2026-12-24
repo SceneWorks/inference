@@ -1129,6 +1129,15 @@ pub struct CheckpointProjection {
     dims: (usize, usize),
 }
 
+/// Which products a forward multiplies its weights with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Products {
+    /// [`Projection::forward`], whose rounding can depend on the row count.
+    Ordinary,
+    /// [`Projection::forward_fixed_order`]: every row keeps its one-row bits.
+    FixedOrder,
+}
+
 /// A linear projection weight, dense, adapted, or quantized.
 pub enum Projection {
     /// A dense `[out, in]` weight wrapped in a Candle linear.
@@ -1989,6 +1998,48 @@ impl Projection {
         }
     }
 
+    /// `x @ weightᵀ` whose rows keep the bits of the same product over one row.
+    ///
+    /// [`Self::forward`] multiplies a dense weight through cuBLAS, which rounds in an order that
+    /// depends on the row count. Here a dense weight goes through
+    /// [`candle_quant_kernels::block_gemv`]. A checkpoint-native operator is called with at most
+    /// [`MAX_ROWS`](candle_quant_kernels::block_gemv::MAX_ROWS) rows; the Glimmer W8A16 operator
+    /// runs its fixed-order product for these. Other representations are refused.
+    pub fn forward_fixed_order(&self, x: &Tensor) -> Result<Tensor> {
+        use candle_quant_kernels::block_gemv;
+        match self {
+            Projection::Dense(l) if l.bias().is_none() => {
+                Ok(__model_proof_output!(block_gemv::dense(l.weight(), x))?)
+            }
+            Projection::Checkpoint(p, _) => {
+                let (out, input) = p.dims;
+                let mut shape = x.dims().to_vec();
+                if shape.pop() != Some(input) || x.elem_count() == 0 {
+                    return Err(Error::Unsupported(format!(
+                        "a fixed-order product needs rows of width {input}, got {:?}",
+                        x.dims()
+                    )));
+                }
+                shape.push(out);
+                let rows = x.elem_count() / input;
+                let x = x.reshape((1, rows, input))?;
+                let blocks = (0..rows)
+                    .step_by(block_gemv::MAX_ROWS)
+                    .map(|first| {
+                        let count = block_gemv::MAX_ROWS.min(rows - first);
+                        let x = x.narrow(1, first, count)?.contiguous()?;
+                        __model_proof_output!(p.layer.forward(&x))
+                    })
+                    .collect::<candle_core::Result<Vec<_>>>()?;
+                Ok(Tensor::cat(&blocks, 1)?.reshape(shape)?)
+            }
+            other => Err(Error::Unsupported(format!(
+                "no fixed-order product for a {:?} projection",
+                other.kind()
+            ))),
+        }
+    }
+
     /// Weight-preserving upcasting forward: casts a dense weight/bias or dequantizes a `QTensor`
     /// to `x.dtype()` per matmul without doubling resident weight memory. When `x.dtype()` already
     /// matches a dense weight's dtype, runs [`Self::forward`] with zero extra copies.
@@ -2233,6 +2284,18 @@ impl KvProjection {
         }
     }
 
+    /// [`Self::forward`] with [`Projection::forward_fixed_order`] products.
+    pub fn forward_fixed_order(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
+        let k = self.k.forward_fixed_order(x)?;
+        match &self.v {
+            Some(v) => {
+                let v = v.forward_fixed_order(x)?;
+                Ok((k, v))
+            }
+            None => Ok((k.clone(), k)),
+        }
+    }
+
     /// Weight-preserving upcasting form of [`Self::forward`].
     pub fn forward_upcast(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
         let k = self.k.forward_upcast(x)?;
@@ -2273,6 +2336,77 @@ impl KvProjection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A native operator that notes the rows of each call and copies its input.
+    struct RowLog(std::sync::Arc<std::sync::Mutex<Vec<usize>>>);
+    impl candle_nn::linear::NativeLinearWeight for RowLog {
+        fn forward(&self, x: &Tensor, _: Option<&Tensor>) -> candle_core::Result<Tensor> {
+            assert!(x.is_contiguous());
+            self.0.lock().unwrap().push(x.elem_count() / 8);
+            x.copy()
+        }
+        fn dense_weight(&self) -> candle_core::Result<Tensor> {
+            unreachable!()
+        }
+        fn format_id(&self) -> &'static str {
+            W8A16_FORMAT
+        }
+        fn resident_bytes(&self) -> u64 {
+            0
+        }
+        fn dims(&self) -> (usize, usize) {
+            (8, 8)
+        }
+        fn device(&self) -> &Device {
+            &Device::Cpu
+        }
+    }
+
+    #[test]
+    fn fixed_order_products_split_native_rows_and_refuse_other_weights() -> Result<()> {
+        let calls = std::sync::Arc::default();
+        let native = Projection::from_native(Linear::from_native(
+            std::sync::Arc::new(RowLog(std::sync::Arc::clone(&calls))),
+            None,
+        ))?;
+        for (dims, expected) in [
+            ([1, 1, 8], &[1][..]),
+            ([1, 8, 8], &[8]),
+            ([1, 21, 8], &[8, 8, 5]),
+            ([3, 5, 8], &[8, 7]),
+        ] {
+            let count = dims.iter().product::<usize>();
+            let x = Tensor::arange(0f32, count as f32, &Device::Cpu)?.reshape(&dims)?;
+            let y = native.forward_fixed_order(&x)?;
+            assert_eq!(y.to_vec3::<f32>()?, x.to_vec3::<f32>()?, "{dims:?}");
+            assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), expected);
+        }
+        let x = Tensor::ones((1, 2, 8), DType::F32, &Device::Cpu)?;
+        assert!(native.forward_fixed_order(&x.narrow(2, 0, 4)?).is_err());
+
+        // A dense weight goes to the fixed-order kernel with all its rows.
+        let weight = Tensor::arange(0f32, 24., &Device::Cpu)?.reshape((3, 8))?;
+        let dense = Projection::Dense(Linear::new(weight.clone(), None));
+        let y = dense.forward_fixed_order(&x)?;
+        let expected = candle_quant_kernels::block_gemv::dense(&weight, &x)?;
+        assert_eq!(y.to_vec3::<f32>()?, expected.to_vec3::<f32>()?);
+        let pair =
+            KvProjection::separate(dense, Projection::Dense(Linear::new((&weight * 2.)?, None)));
+        let (k, v) = pair.forward_fixed_order(&x)?;
+        assert_eq!(k.to_vec3::<f32>()?, expected.to_vec3::<f32>()?);
+        assert_eq!(v.to_vec3::<f32>()?, (expected * 2.)?.to_vec3::<f32>()?);
+
+        // The kernel has no bias term and no dequantizer for other formats.
+        let bias = Tensor::ones(3, DType::F32, &Device::Cpu)?;
+        let biased = Projection::Dense(Linear::new(weight, Some(bias)));
+        assert!(biased.forward_fixed_order(&x).is_err());
+        let wide = Tensor::ones((3, 32), DType::F32, &Device::Cpu)?;
+        let packed = QuantizedLinear::quantize_onto(&wide, GgmlDType::Q8_0, None, &Device::Cpu)?;
+        let packed = Projection::Quantized(packed);
+        let x = Tensor::ones((1, 2, 32), DType::F32, &Device::Cpu)?;
+        assert!(packed.forward_fixed_order(&x).is_err());
+        Ok(())
+    }
 
     #[test]
     fn quant_spec_and_in_dim_dtype_selection_contract() {

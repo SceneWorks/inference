@@ -313,8 +313,9 @@ fn check_stream(out: &TextLlmOutput, stream: &[CoreEvent]) {
 }
 
 /// Keep the same lane order, padding and reductions when testing whether
-/// adding the explicit single changes any Off lane. Across B=3 and B=1
-/// even greedy CUDA reductions can flip a near-tie (decode/batch.rs).
+/// adding the explicit single changes any Off lane. BF16 and W8A16 waves also
+/// promise the bits of the single request (decode/batch.rs). The other modes
+/// multiply all lanes at once, which can flip a near-tie between B=3 and B=1.
 /// Glimmer always reasons and applies the schema only to the final answer.
 fn check_off_lane(
     mixed: (&TextLlmOutput, &[CoreEvent]),
@@ -431,6 +432,9 @@ fn mixed_batch(provider: &LlamaProvider, proof: &NativeProof) -> Option<Value> {
         .adapter_identity
         .as_ref()
         .map(|id| id.adapter_digest.as_str());
+    // These modes promise a wave the tokens of the single request.
+    let fixed_order =
+        matches!(&provider.model, Decoder::Causal(m) if m.decodes_waves_in_fixed_order());
     let mut unavailable = None;
     for (i, ((row, mut req), stream)) in rows.into_iter().zip(requests).zip(streams).enumerate() {
         let row = row.unwrap();
@@ -498,6 +502,10 @@ fn mixed_batch(provider: &LlamaProvider, proof: &NativeProof) -> Option<Value> {
             assert_eq!(prompt, &seen.prompt);
             assert_eq!(tokens.len(), out.usage.generated_tokens as usize);
             check_off_lane((&out, &stream), (&plain.output, &plain_streams[i]), &cold);
+            if fixed_order {
+                assert_eq!(tokens, &seen.tokens, "wave tokens of request {i}");
+                assert_eq!(stream, events, "wave stream of request {i}");
+            }
             continue;
         }
         // Explicit BlockDraft always goes through a single decode.
@@ -540,13 +548,26 @@ fn mixed_batch(provider: &LlamaProvider, proof: &NativeProof) -> Option<Value> {
 }
 
 fn generate(provider: &LlamaProvider, req: &TextLlmRequest, draft: bool) -> (Value, Capture) {
+    generate_observed(provider, req, draft, false)
+}
+
+/// `logits` keeps the target row that predicted each token in [`Capture::decisions`].
+fn generate_observed(
+    provider: &LlamaProvider,
+    req: &TextLlmRequest,
+    draft: bool,
+    logits: bool,
+) -> (Value, Capture) {
     let mut req = req.clone();
     req.speculative = Some(selected(draft));
     let mut done = 0;
     provider.synchronize_before_release().unwrap();
     let start = std::time::Instant::now();
     let (output, seen) = capture(|| {
-        update(|c| c.sampled = req.sampling.temperature > 0.);
+        update(|c| {
+            c.sampled = req.sampling.temperature > 0.;
+            c.logits = logits;
+        });
         provider
             .generate(&req, &mut |event| {
                 if matches!(event, CoreEvent::Done { .. }) {
@@ -648,7 +669,7 @@ fn sampled(provider: &LlamaProvider, model: &CausalLm, proof: &NativeProof, shor
     let mut cache = model
         .new_static_cache(prompt.len() + req.max_new_tokens as usize)
         .unwrap();
-    let split = core_llm::prefix::render_prefix_boundary(
+    let mut split = core_llm::prefix::render_prefix_boundary(
         &g::Chat::for_request(&req).unwrap(),
         &provider.tokenizer,
         &req.messages,
@@ -657,9 +678,14 @@ fn sampled(provider: &LlamaProvider, model: &CausalLm, proof: &NativeProof, shor
         None,
     )
     .unwrap();
-    model
-        .forward_step(&mut cache, StepRequest::last(&prompt[..split]).as_prefill())
-        .unwrap();
+    if model.decodes_waves_in_fixed_order() {
+        split = split / GLIMMER_BLOCK * GLIMMER_BLOCK;
+    }
+    if split > 0 {
+        model
+            .forward_step(&mut cache, StepRequest::last(&prompt[..split]).as_prefill())
+            .unwrap();
+    }
     let mut history = prompt.clone();
     let mut values = Vec::with_capacity(n * g::VOCAB_SIZE);
     let mut baseline_rows = Vec::with_capacity(n);
@@ -709,6 +735,82 @@ fn sampled(provider: &LlamaProvider, model: &CausalLm, proof: &NativeProof, shor
         "decision_rows":&observed.decision_rows[..n],"baseline_rows":baseline_rows})
 }
 
+/// The second turn of a chat, with an image after its cached text, repeats the tokens and
+/// target logits of an empty prefix cache: whether the first turn or the second one drafts,
+/// and in a wave. Only the modes with snapshots between whole tiles promise that.
+fn second_turn(proof: &NativeProof, provider: &LlamaProvider, model: &CausalLm) -> Option<Value> {
+    if !model.decodes_waves_in_fixed_order() {
+        return None;
+    }
+    let case = |name| request(proof.reference.case(name).unwrap());
+    let mut first = case("window");
+    first.max_new_tokens = 16;
+    let mut second = first.clone();
+    second.max_new_tokens = 1024;
+    let mut image = case("image").messages;
+    image[0].content[1] = case("short").messages[0].content[0].clone();
+    second.messages.push(Message::assistant("OK"));
+    second.messages.append(&mut image);
+
+    let plain = [(None, false), (Some(false), false)];
+    let drafted = [
+        (None, true),
+        (Some(false), true),
+        (Some(true), false),
+        (Some(true), true),
+    ];
+    let drafted = &drafted[..if provider.block_draft.is_some() { 4 } else { 0 }];
+    let mut runs = Vec::new();
+    let mut cold: Option<Capture> = None;
+    let mut reused = 0;
+    for &(before, draft) in plain.iter().chain(drafted) {
+        provider.clear_prefix_cache();
+        if let Some(draft) = before {
+            generate(provider, &first, draft);
+        }
+        let (run, mut seen) = generate_observed(provider, &second, draft, true);
+        // The reply can end inside an accepted block.
+        seen.decisions.truncate(seen.tokens.len() * g::VOCAB_SIZE);
+        let hits = run["prefix_hit_tokens"].as_u64().unwrap() as usize;
+        match (before, draft) {
+            // A drafted turn cannot continue a snapshot without draft state.
+            (None, _) | (Some(false), true) => assert_eq!(hits, 0),
+            (Some(false), false) => reused = hits,
+            (Some(true), _) => assert_eq!(hits, reused),
+        }
+        if draft {
+            let (target, context, _) = seen.restored;
+            assert_eq!((target as usize, context as usize), (hits, hits));
+        }
+        let what = format!("second turn drafts {draft} after {before:?}");
+        if let Some(cold) = &cold {
+            assert_eq!(seen.prompt, cold.prompt);
+            assert_eq!(seen.tokens, cold.tokens, "{what}");
+            let bits = |c: &Capture| c.decisions.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert!(bits(&seen) == bits(cold), "logits: {what}");
+        }
+        let first = before.map(|draft| if draft { "draft" } else { "plain" });
+        runs.push(json!({"first":first,"second":run,"restored":draft.then_some(seen.restored)}));
+        cold.get_or_insert(seen);
+    }
+    assert!(reused > 0 && reused % GLIMMER_BLOCK == 0, "{reused}");
+    let cold = cold.unwrap();
+    provider.clear_prefix_cache();
+    generate(provider, &first, false);
+    let (outputs, wave) = capture(|| {
+        let wave = [second, case("short")];
+        provider.generate_batch_with_execution_report(&wave, &mut |_, _| {})
+    });
+    assert!(outputs.iter().all(Result::is_ok));
+    assert_eq!(wave.batch.len(), 2);
+    let (prompt, tokens) = &wave.batch[0];
+    assert_eq!(prompt, &cold.prompt);
+    assert_eq!(tokens, &cold.tokens, "second turn in a wave");
+    Some(
+        json!({"case":"window","runs":runs,"wave_token_ids":tokens,"wave_prompt_token_ids":prompt}),
+    )
+}
+
 fn generation(proof: &NativeProof, provider: &LlamaProvider, model: &CausalLm) -> Value {
     let draft = provider.block_draft.is_some();
     let case = |name| proof.reference.case(name).unwrap();
@@ -752,21 +854,30 @@ fn generation(proof: &NativeProof, provider: &LlamaProvider, model: &CausalLm) -
         greedy.push(json!({"case":name,"baseline":baseline,"selected":selected}));
     }
     let sampled = sampled(provider, model, proof, case("short"));
+    let second_turn = second_turn(proof, provider, model);
     provider.clear_prefix_cache();
     let req = request(case("image"));
     let (cold, original) = generate(provider, &req, draft);
     let (warm, restored) = generate(provider, &req, draft);
-    assert!(warm["prefix_hit_tokens"].as_u64().unwrap() > 0);
+    let hits = warm["prefix_hit_tokens"].as_u64().unwrap();
+    if second_turn.is_some() {
+        // The key ends with the image delimiter, which no snapshot includes.
+        let text = restored.prefix_key.len() - 1;
+        assert_eq!(hits as usize, text / GLIMMER_BLOCK * GLIMMER_BLOCK);
+    } else {
+        assert!(hits > 0);
+    }
     if draft {
         assert!(!rollback.is_null(), "no rejected proposal");
         assert_eq!(restored.restored.0, restored.restored.1);
-        assert_eq!(
-            restored.restored.0 as u64,
-            warm["prefix_hit_tokens"].as_u64().unwrap()
-        );
-        rollback["restored_target_end"] = json!(restored.restored.0);
-        rollback["restored_draft_end"] = json!(restored.restored.1);
-        rollback["restored_draft_rows"] = json!(restored.restored.2);
+        assert_eq!(restored.restored.0 as u64, hits);
+        let ends = match &second_turn {
+            Some(turns) => turns["runs"][5]["restored"].clone(),
+            None => json!(restored.restored),
+        };
+        rollback["restored_target_end"] = ends[0].clone();
+        rollback["restored_draft_end"] = ends[1].clone();
+        rollback["restored_draft_rows"] = ends[2].clone();
     }
     let active = &restored.adapter_key;
     let other = active.is_none().then(|| {
@@ -859,8 +970,12 @@ fn generation(proof: &NativeProof, provider: &LlamaProvider, model: &CausalLm) -
         unavailable.expect("missing explicit block_draft control")
     };
     let (baseline, selected, _) = paired(provider, &short, draft);
-    json!({"greedy":greedy,"sampled":sampled,"prefix":prefix,"rollback":rollback,"cancellation":cancellation,
-        "fallback":fallback,"speed":{"baseline":baseline,"selected":selected}})
+    let mut record = json!({"greedy":greedy,"sampled":sampled,"prefix":prefix,"rollback":rollback,"cancellation":cancellation,
+        "fallback":fallback,"speed":{"baseline":baseline,"selected":selected}});
+    if let Some(turns) = second_turn {
+        record["second_turn"] = turns;
+    }
+    record
 }
 
 pub(super) fn run(selection: &str) {

@@ -1075,17 +1075,7 @@ impl LlamaProvider {
         // on Qwen-VL multimodal prompts. Image-at-index-0, Gemma 4 multimodal, and the Reference
         // loop bypass it and say so.
         let raw_pre_vision_len = if glimmer_media {
-            // Never key a visual state by placeholder IDs. Stop before the
-            // first image/video delimiter, including any frame timestamp.
-            prompt_ids
-                .iter()
-                .position(|&id| {
-                    matches!(
-                        id as u32,
-                        core_llm::glimmer::IMAGE_START | core_llm::glimmer::VIDEO_START
-                    )
-                })
-                .unwrap_or(0)
+            glimmer::pre_vision_len(&prompt_ids)
         } else if multimodal && !gemma4_mm_request && route != DecodeRoute::Reference {
             self.vision.as_ref().map_or(0, |v| {
                 let split = core_llm::pre_vision_split_point(
@@ -1159,6 +1149,8 @@ impl LlamaProvider {
         } else {
             prompt_ids.len()
         };
+        let fixed_order =
+            matches!(&self.model, Decoder::Causal(m) if m.decodes_waves_in_fixed_order());
         let boundary_candidates = if prefix_store {
             let (mut cands, mut doc_unaligned) =
                 self.resolve_boundary_candidates(messages, req, &prompt_ids, checkpoint_policy);
@@ -1174,7 +1166,11 @@ impl LlamaProvider {
             if doc_unaligned {
                 checkpoint_fallbacks.push(PREFIX_DOCUMENT_UNALIGNED.to_string());
             }
-            cands
+            if fixed_order {
+                glimmer::tile_boundaries(cands)
+            } else {
+                cands
+            }
         } else {
             BoundaryCandidates::default()
         };
@@ -1194,6 +1190,11 @@ impl LlamaProvider {
             Decoder::Causal(_) => PrefixReuse::AnyPrefix,
             Decoder::Qwen35(_) => PrefixReuse::WholeEntry,
         };
+        let near_tail = if fixed_order {
+            glimmer::TILE_NEAR_TAIL
+        } else {
+            NearTailConfig::default()
+        };
         let build_plan = |prefix: &PrefixCache, reused: usize, include_draft: bool| {
             let plan = core_llm::plan_prefix_boundaries_with_exact(
                 effective_prompt_len,
@@ -1201,7 +1202,7 @@ impl LlamaProvider {
                 reuse_mode,
                 checkpoint_policy,
                 boundary_candidates,
-                NearTailConfig::default(),
+                near_tail,
                 |pos| {
                     pos <= prefix_key.len()
                         && prefix.contains_exact_for_adapter(adapter_key, &prefix_key[..pos])
@@ -4322,13 +4323,20 @@ impl LlamaProvider {
             vision_ws: u64,
             assistant_plan: Option<(u32, bool)>,
         }
-        struct PreparedSlot {
+        struct PreparedSlot<'a> {
             orig_index: usize,
             opens_thinking: bool,
             multimodal: bool,
             expanded_ids: Vec<i32>,
-            embeds: Tensor,
-            block_ids: Vec<i32>,
+            input: SlotInput<'a>,
+        }
+        enum SlotInput<'a> {
+            /// A Glimmer prompt that prefills through its single-request path.
+            Alone(std::sync::Arc<core_llm::glimmer::Prompt<'a>>),
+            Padded {
+                embeds: Tensor,
+                block_ids: Vec<i32>,
+            },
         }
         let available = match request_available_memory_for_devices(&self.model.all_devices()) {
             Ok(bytes) => bytes,
@@ -4340,6 +4348,7 @@ impl LlamaProvider {
             }
         };
         let max_context = self.descriptor.capabilities.max_context_tokens;
+        let fixed_order = model.decodes_waves_in_fixed_order();
 
         // Stage 1: cheap pre-flight validation + pure integer geometry ONLY.
         // Never invoke the 27-block ViT encoder before batch admission guarantees `>= 2` rows.
@@ -4533,15 +4542,24 @@ impl LlamaProvider {
                 .filter_map(|c| c.assistant_plan.map(|(d, _)| d))
                 .min()
                 .unwrap_or(1) as usize;
-            let mut admitted: Vec<PreparedSlot> = Vec::with_capacity(uncancelled_cands.len());
+            let mut admitted: Vec<PreparedSlot<'req>> = Vec::with_capacity(uncancelled_cands.len());
             for cand in uncancelled_cands {
                 let req = &reqs[cand.orig_index];
-                let prepared = (|| -> CoreResult<PreparedSlot> {
+                let prepared = (|| -> CoreResult<PreparedSlot<'req>> {
                     if req.cancel.is_cancelled() {
                         return Err(CoreError::Canceled);
                     }
                     let _progress = req.install_progress();
                     let (expanded_ids, embeds, block_ids) = if let Some(p) = &cand.glimmer {
+                        if fixed_order {
+                            return Ok(PreparedSlot {
+                                orig_index: cand.orig_index,
+                                opens_thinking: cand.opens_thinking,
+                                multimodal: cand.has_media,
+                                expanded_ids: cand.prompt_ids,
+                                input: SlotInput::Alone(p.clone()),
+                            });
+                        }
                         let row = self.glimmer_embeds(model, p, req)?;
                         (cand.prompt_ids, row, vec![-1; p.ids.len()])
                     } else if cand.has_media {
@@ -4569,8 +4587,7 @@ impl LlamaProvider {
                         opens_thinking: cand.opens_thinking,
                         multimodal: cand.has_media,
                         expanded_ids,
-                        embeds,
-                        block_ids,
+                        input: SlotInput::Padded { embeds, block_ids },
                     })
                 })();
                 match prepared {
@@ -4643,24 +4660,36 @@ impl LlamaProvider {
                 .iter()
                 .map(|slot| reqs[slot.orig_index].cancel.clone())
                 .collect();
-            let batch: Vec<crate::decode::EmbedsBatchRequest> = admitted
+            let lanes: Vec<crate::decode::BatchRequest> = admitted
                 .iter()
                 .zip(&resolved_seeds)
                 .map(|(slot, &seed)| {
                     let req = &reqs[slot.orig_index];
-                    crate::decode::EmbedsBatchRequest {
-                        request: crate::decode::BatchRequest {
-                            prompt_ids: slot.expanded_ids.clone(),
-                            sampling: SamplingParams::from(&req.sampling),
-                            seed: Some(seed),
-                            max_new_tokens: req.max_new_tokens as usize,
-                            stop_tokens: self.stop_tokens.clone(),
-                        },
-                        embeds: slot.embeds.clone(),
-                        block_ids: slot.block_ids.clone(),
+                    crate::decode::BatchRequest {
+                        prompt_ids: slot.expanded_ids.clone(),
+                        sampling: SamplingParams::from(&req.sampling),
+                        seed: Some(seed),
+                        max_new_tokens: req.max_new_tokens as usize,
+                        stop_tokens: self.stop_tokens.clone(),
                     }
                 })
                 .collect();
+            let batch: Vec<crate::decode::EmbedsBatchRequest> = admitted
+                .iter()
+                .zip(&lanes)
+                .filter_map(|(slot, request)| match &slot.input {
+                    SlotInput::Alone(_) => None,
+                    SlotInput::Padded { embeds, block_ids } => {
+                        Some(crate::decode::EmbedsBatchRequest {
+                            request: request.clone(),
+                            embeds: embeds.clone(),
+                            block_ids: block_ids.clone(),
+                        })
+                    }
+                })
+                .collect();
+            // A sequence whose own prefill fails leaves the others alone.
+            let mut failed: Vec<Option<CoreError>> = admitted.iter().map(|_| None).collect();
             let request_span = RequestSpan::begin();
             let _progress = core_llm::install_generation_batch_progress(
                 admitted
@@ -4694,20 +4723,43 @@ impl LlamaProvider {
                     )
                 })
             } else {
-                crate::decode::batch::generate_controlled_batch(
-                    model,
-                    &batch,
-                    &cancels,
-                    &crate::decode::CancelFlag::new(),
-                    &mut |b, event| {
-                        if let StreamEvent::Token { id, step } = event {
-                            let index = admitted[b].orig_index;
-                            pipelines[b]
-                                .push(id as u32, step, &halts[b], &mut |e| on_event(index, e));
-                        }
-                    },
-                    &mut controls,
-                )
+                let cancel = crate::decode::CancelFlag::new();
+                let mut events = |b: usize, event| {
+                    if let StreamEvent::Token { id, step } = event {
+                        let index = admitted[b].orig_index;
+                        pipelines[b].push(id as u32, step, &halts[b], &mut |e| on_event(index, e));
+                    }
+                };
+                if fixed_order {
+                    let prompts: Vec<_> = admitted
+                        .iter()
+                        .map(|slot| match &slot.input {
+                            SlotInput::Alone(prompt) => &**prompt,
+                            SlotInput::Padded { .. } => {
+                                unreachable!("a fixed-order wave holds prompts")
+                            }
+                        })
+                        .collect();
+                    self.glimmer_wave_prefill(
+                        model,
+                        &lanes,
+                        &prompts,
+                        &mut failed,
+                        (&cancels, &cancel),
+                    )
+                    .and_then(|wave| {
+                        wave.decode(model, &cancels, &cancel, &mut events, &mut controls)
+                    })
+                } else {
+                    crate::decode::batch::generate_controlled_batch(
+                        model,
+                        &batch,
+                        &cancels,
+                        &cancel,
+                        &mut events,
+                        &mut controls,
+                    )
+                }
                 .map(|outcome| (outcome, None))
             };
             let (outcome, spec_stats) = match decoded {
@@ -4724,10 +4776,10 @@ impl LlamaProvider {
             if is_glimmer {
                 crate::glimmer_witness::update(|c| {
                     assert!(c.batch.is_empty());
-                    c.batch = batch
+                    c.batch = lanes
                         .iter()
                         .zip(&outcome.outputs)
-                        .map(|(lane, out)| (lane.request.prompt_ids.clone(), out.tokens.clone()))
+                        .map(|(lane, out)| (lane.prompt_ids.clone(), out.tokens.clone()))
                         .collect();
                 });
             }
@@ -4751,7 +4803,7 @@ impl LlamaProvider {
                     fallbacks: fallback_msg.clone().into_iter().collect(),
                 })
                 .collect();
-            results.extend(self.finish_causal_batch_outputs(
+            let finished = self.finish_causal_batch_outputs(
                 reqs,
                 &slots,
                 if run_with_assistant {
@@ -4771,7 +4823,13 @@ impl LlamaProvider {
                 fused_path,
                 nvfp4_path,
                 on_event,
-            ));
+            );
+            results.extend(
+                finished
+                    .into_iter()
+                    .zip(failed)
+                    .map(|((index, result), failed)| (index, failed.map_or(result, Err))),
+            );
         }
         results
     }

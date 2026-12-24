@@ -222,9 +222,11 @@ pub fn sdpa_gqa_causal(
     sdpa_gqa(queries, keys, values, scale, AttnMask::Causal)
 }
 
-// Direct division missed the frozen NVFP4 and W8A16 text fidelity limits.
-// Use Candle's FP32 reciprocal normalization for those builds in ordinary
-// decode and candidate verification, regardless of global KV format.
+// The normalization of `sdpa_gqa_f32`. Direct division missed the frozen NVFP4 and
+// W8A16 text fidelity limits, so those builds multiply by Candle's FP32 reciprocal
+// here: NVFP4 in prefill, decode and verification, regardless of global KV format,
+// and W8A16 in prefill. W8A16 and BF16 decode and verify through the decode-attention
+// kernel instead, which divides the summed values by the summed weights once.
 fn glimmer_text_direct_softmax(mode: GlimmerMode) -> bool {
     !matches!(mode, GlimmerMode::Nvfp4 { .. } | GlimmerMode::CandleQ8W8A16)
 }

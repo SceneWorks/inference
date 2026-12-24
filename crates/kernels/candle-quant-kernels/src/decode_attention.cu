@@ -9,8 +9,10 @@
 // the cache CAPACITY, never on how full the cache is.
 //
 // DETERMINISM CONTRACT (decode attention). The result depends only on the operands and the fixed
-// key chunking (`DECODE_ATTN_CHUNK` keys per chunk, aligned to absolute key positions, so the
-// capacity never changes it): every reduction runs in an order fixed by the code —
+// key chunking (`DECODE_ATTN_CHUNK` keys per chunk, aligned to the sequence's own key positions, so
+// neither the capacity, the column `first` of the buffers' first row nor left padding changes it):
+// every reduction runs in an order fixed by the code, over one query's own visible keys. A query's
+// result is therefore the same alone, beside other queries of a step and in a batch —
 //   * per-key dot product: lane `l` owns the key elements `d` with `(d / W) % 32 == l` (`W` the
 //     16-byte vector width: 8 bf16 or 4 f32), fma'd in ascending `d`; then a fixed xor-shuffle
 //     tree, read from lane 0. A 16-byte load and the scalar fallback (an unaligned buffer, or a
@@ -142,21 +144,30 @@ __device__ __forceinline__ void load_pair(const bf16_t* row, int d, int n, bool 
     }
 }
 
-// The visible key range [lo, hi) of query `i` of a step starting at `start`: causal (keys up to
-// and including the query's own position), clipped to the capacity, and — with `window > 0` —
-// no further back than `window - 1` positions.
-__device__ __forceinline__ void visible_range(unsigned int start, int i, int cap, int window,
-                                              int* lo, int* hi) {
+// The visible key columns [lo, hi) of query `i` of a step starting at column `start`: causal (keys
+// up to and including the query's own column), clipped to the `cap` columns held from `first` on,
+// not before the sequence's own first column `pad`, and — with `window > 0` — no further back than
+// `window - 1` columns.
+__device__ __forceinline__ void visible_range(unsigned int start, int i, int first, int cap,
+                                              int pad, int window, int* lo, int* hi) {
     int pos = (int)start + i;
     int h = pos + 1;
-    if (h > cap) h = cap;
-    int l = 0;
-    if (window > 0) {
-        l = pos - window + 1;
-        if (l < 0) l = 0;
-    }
+    if (h > first + cap) h = first + cap;
+    int l = first > pad ? first : pad;
+    if (window > 0 && pos - window + 1 > l) l = pos - window + 1;
     *lo = l;
     *hi = h;
+}
+
+// Sequence `b` of a left-padded batch starts at column `pads[b]`; without padding a column is an
+// absolute position (`pads` is null).
+__device__ __forceinline__ int left_pad(const unsigned int* pads, int b) {
+    return pads ? (int)pads[b] : 0;
+}
+
+// The key chunk, counted from the sequence's own position 0, of its first held key.
+__device__ __forceinline__ int first_chunk(int first, int pad) {
+    return first > pad ? (first - pad) / DECODE_ATTN_CHUNK : 0;
 }
 
 // The value pass's key slices for value width `dv`: a thread owns one pair of value elements, so
@@ -199,15 +210,16 @@ __device__ __forceinline__ float block_tree(float* red, float v, bool is_max) {
 // launch with one query head per block.
 //
 // q:   [B, H, M, dk]        k: [B, Hkv, cap, dk]      v: [B, Hkv, cap, dv]   (all contiguous)
+// Row 0 of k and v holds column `first`; chunk 0 is the one with the sequence's first held key.
 // Dynamic shared memory: tile·(max(dk, S·dv) + DECODE_ATTN_CHUNK) floats — the query rows (the
 // value pass reuses that region for its per-slice sums) and the chunk's scores.
 // ---------------------------------------------------------------------------------------------
 template <typename T>
 __device__ void decode_attn_partial(const T* q, const T* k, const T* v,
-                                    const unsigned int* start, float* ws, int heads,
-                                    int kv_heads, int queries, int cap, int dk, int dv,
-                                    float scale, float softcap, int window, int n_chunks,
-                                    int tile) {
+                                    const unsigned int* start, const unsigned int* pads,
+                                    float* ws, int heads, int kv_heads, int queries, int first,
+                                    int cap, int dk, int dv, float scale, float softcap,
+                                    int window, int n_chunks, int tile) {
     extern __shared__ float smem[];
     const int slices = value_slices(dv);
     const int region = tile * (dk > slices * dv ? dk : slices * dv);
@@ -230,8 +242,9 @@ __device__ void decode_attn_partial(const T* q, const T* k, const T* v,
     const int lane = tid % 32;
 
     int lo, hi;
-    visible_range(start[0], i, cap, window, &lo, &hi);
-    const int k0 = c * DECODE_ATTN_CHUNK;
+    const int pad = left_pad(pads, b);
+    visible_range(start[0], i, first, cap, pad, window, &lo, &hi);
+    const int k0 = (first_chunk(first, pad) + c) * DECODE_ATTN_CHUNK + pad;
     int k1 = k0 + DECODE_ATTN_CHUNK;
     if (k1 > hi) k1 = hi;
     const int ks = k0 > lo ? k0 : lo;
@@ -248,6 +261,7 @@ __device__ void decode_attn_partial(const T* q, const T* k, const T* v,
 
     const T* kbase = k + ((size_t)b * kv_heads + kvh) * (size_t)cap * dk;
     const T* vbase = v + ((size_t)b * kv_heads + kvh) * (size_t)cap * dv;
+    const int r0 = k0 - first;  // the chunk's first buffer row (negative before the buffer)
 
     // Score pass: warp `w` scores the chunk offsets w, w + WARPS, ... — a round loads
     // DECODE_ATTN_KEY_UNROLL whole key rows (lane-owned 16-byte vectors) before any fma.
@@ -267,7 +281,7 @@ __device__ void decode_attn_partial(const T* q, const T* k, const T* v,
             for (int u = 0; u < DECODE_ATTN_KEY_UNROLL; ++u) {
                 const int t = t0 + u * DECODE_ATTN_WARPS;
                 // A key past the chunk's visible range loads as zeros and is never stored.
-                const int row = t < a1 ? k0 + t : k0 + a0;
+                const int row = r0 + (t < a1 ? t : a0);
                 load_key_vec(kbase + (size_t)row * dk, t < a1 ? d0 : dk, dk, kvec, kv[u]);
             }
 #pragma unroll
@@ -361,7 +375,7 @@ __device__ void decode_attn_partial(const T* q, const T* k, const T* v,
 #pragma unroll
                 for (int u = 0; u < DECODE_ATTN_VALUE_UNROLL; ++u) {
                     const int t = t0 + u < j1 ? t0 + u : j0;  // past the slice: a harmless reload
-                    load_pair(vbase + (size_t)(k0 + t) * dv, d, dv, vvec, vv[u]);
+                    load_pair(vbase + (size_t)(r0 + t) * dv, d, dv, vvec, vv[u]);
                 }
 #pragma unroll
                 for (int u = 0; u < DECODE_ATTN_VALUE_UNROLL; ++u) {
@@ -407,21 +421,23 @@ __device__ void decode_attn_partial(const T* q, const T* k, const T* v,
 // out: [B, H, M, dv]
 // ---------------------------------------------------------------------------------------------
 template <typename T>
-__device__ void decode_attn_combine(const float* ws, const unsigned int* start, T* out,
-                                    int heads, int queries, int cap, int dv, int window,
-                                    int n_chunks) {
+__device__ void decode_attn_combine(const float* ws, const unsigned int* start,
+                                    const unsigned int* pads, T* out, int heads, int queries,
+                                    int first, int cap, int dv, int window, int n_chunks) {
     __shared__ float e_s[DECODE_ATTN_COMBINE_TILE];
     __shared__ float l_s[DECODE_ATTN_COMBINE_TILE];
     __shared__ float red[DECODE_ATTN_THREADS];
     const int h = blockIdx.x;
-    const int bm = blockIdx.y;
+    const int bm = blockIdx.y;  // b·M + i
+    const int b = bm / queries;
     const int i = bm % queries;
     const int tid = threadIdx.x;
 
     int lo, hi;
-    visible_range(start[0], i, cap, window, &lo, &hi);
-    const int c_lo = lo / DECODE_ATTN_CHUNK;
-    const int c_hi = (hi - 1) / DECODE_ATTN_CHUNK;
+    const int pad = left_pad(pads, b);
+    visible_range(start[0], i, first, cap, pad, window, &lo, &hi);
+    const int c_lo = (lo - pad) / DECODE_ATTN_CHUNK - first_chunk(first, pad);
+    const int c_hi = (hi - 1 - pad) / DECODE_ATTN_CHUNK - first_chunk(first, pad);
     const size_t stride = (size_t)(2 + dv);
     const float* wbase = ws + ((size_t)bm * heads + h) * n_chunks * stride;
 
@@ -463,8 +479,7 @@ __device__ void decode_attn_combine(const float* ws, const unsigned int* start, 
         }
         __syncthreads();
     }
-    // `bm = b·M + i` and out is [B, H, M, dv]: re-index to (b, h, i).
-    const int b = bm / queries;
+    // out is [B, H, M, dv]: re-index to (b, h, i).
     T* orow = out + (((size_t)b * heads + h) * queries + i) * (size_t)dv;
 #pragma unroll
     for (int r = 0; r < DECODE_ATTN_COMBINE_DIMS; ++r) {
@@ -475,16 +490,18 @@ __device__ void decode_attn_combine(const float* ws, const unsigned int* start, 
 
 #define DECODE_ATTN_ENTRY(SUFFIX, T)                                                              \
     extern "C" __global__ void decode_attn_partial_##SUFFIX(                                     \
-        const T* q, const T* k, const T* v, const unsigned int* start, float* ws, int heads,     \
-        int kv_heads, int queries, int cap, int dk, int dv, float scale, float softcap,          \
-        int window, int n_chunks, int tile) {                                                    \
-        decode_attn_partial<T>(q, k, v, start, ws, heads, kv_heads, queries, cap, dk, dv, scale, \
-                               softcap, window, n_chunks, tile);                                  \
+        const T* q, const T* k, const T* v, const unsigned int* start,                           \
+        const unsigned int* pads, float* ws, int heads, int kv_heads, int queries, int first,    \
+        int cap, int dk, int dv, float scale, float softcap, int window, int n_chunks,           \
+        int tile) {                                                                              \
+        decode_attn_partial<T>(q, k, v, start, pads, ws, heads, kv_heads, queries, first, cap,   \
+                               dk, dv, scale, softcap, window, n_chunks, tile);                   \
     }                                                                                            \
     extern "C" __global__ void decode_attn_combine_##SUFFIX(                                     \
-        const float* ws, const unsigned int* start, T* out, int heads, int queries, int cap,     \
-        int dv, int window, int n_chunks) {                                                      \
-        decode_attn_combine<T>(ws, start, out, heads, queries, cap, dv, window, n_chunks);       \
+        const float* ws, const unsigned int* start, const unsigned int* pads, T* out,            \
+        int heads, int queries, int first, int cap, int dv, int window, int n_chunks) {          \
+        decode_attn_combine<T>(ws, start, pads, out, heads, queries, first, cap, dv, window,     \
+                               n_chunks);                                                         \
     }
 
 DECODE_ATTN_ENTRY(f32, float)

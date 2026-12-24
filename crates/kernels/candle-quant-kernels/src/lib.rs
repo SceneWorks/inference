@@ -73,6 +73,7 @@ pub mod act_quant;
 pub mod adaln;
 pub mod adaln_chain;
 pub mod block_draft_kernels;
+pub mod block_gemv;
 pub mod convrot;
 pub mod convrot_int8;
 pub mod cublaslt;
@@ -137,7 +138,7 @@ pub use cublaslt::{
 #[cfg(feature = "cuda")]
 pub use cublaslt::{CublasLt, DevNvfp4};
 pub use decode_attention::{
-    check_decode_attention, decode_attention, decode_attention_reference,
+    check_decode_attention, decode_attention, decode_attention_from, decode_attention_reference,
     decode_attention_workspace_bytes, read_slot, read_slot_scaled, write_rows_at, DecodeAttnPlan,
     DecodeAttnSpec, DECODE_ATTENTION_SRC, DECODE_ATTN_CHUNK, DECODE_ATTN_MAX_HEAD_DIM,
 };
@@ -222,6 +223,7 @@ pub const NVRTC_SOURCES: &[KernelSource] = &[
     GDN_TREE_KERNELS_SRC,
     glimmer_rms::GLIMMER_RMS_SRC,
     glimmer_softmax::SOURCE,
+    block_gemv::SOURCE,
     MOE_GEMV_SRC,
     yue2_stable_conv::YUE2_STABLE_CONV_SRC,
     veda_int8::SOURCE,

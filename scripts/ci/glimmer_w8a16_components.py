@@ -30,7 +30,7 @@ SOURCES = (*shared.SOURCES, *workspace.SOURCES, SCRIPT, blas.SCRIPT, metrics.SCR
            'crates/llm/candle-llm/src/primitives/kv_cache.rs',
            'crates/llm/candle-llm/src/primitives/rope.rs',
            'crates/kernels/candle-quant-kernels/src/glimmer_rms.cu',
-           'crates/kernels/candle-quant-kernels/src/moe_gemv.cu',
+           *(f'crates/kernels/candle-quant-kernels/src/{name}.{kind}' for name in ('block_gemv', 'decode_attention') for kind in ('cu', 'rs')),
            'crates/llm/candle-llm/src/models/llama/glimmer_sigmoid.rs',
            'crates/media/candle-gen/vendor/candle-core/src/cuda_backend/mod.rs',
            'crates/media/candle-gen/vendor/candle-core/src/cuda_backend/device.rs',

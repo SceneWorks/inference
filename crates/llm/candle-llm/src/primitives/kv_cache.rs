@@ -475,6 +475,9 @@ pub struct StaticKvCache {
     /// Positions written so far, per layer (all layers advance in lockstep on the decode path).
     len: Vec<usize>,
     capacity: usize,
+    /// Rows of left padding before the first position, which no view returns
+    /// ([`Self::lane`]).
+    pad: usize,
     retention: Option<Retention>,
 }
 
@@ -560,6 +563,7 @@ impl StaticKvCache {
             len: vec![0; num_layers],
             retention: None,
             capacity,
+            pad: 0,
         })
     }
 
@@ -642,6 +646,40 @@ impl StaticKvCache {
         Ok(())
     }
 
+    /// An empty cache of one sequence that writes this cache's batch row `row` in place, from
+    /// position `pad` on.
+    pub(super) fn lane(&self, row: usize, pad: usize) -> Result<Self> {
+        let view = |buffers: &[Tensor]| -> Result<Vec<Tensor>> {
+            buffers.iter().map(|t| Ok(t.narrow(0, row, 1)?)).collect()
+        };
+        Ok(Self {
+            k: view(&self.k)?,
+            v: view(&self.v)?,
+            len: vec![pad; self.len.len()],
+            capacity: self.capacity,
+            pad,
+            retention: self
+                .retention
+                .clone()
+                .map(|r| Retention { first: pad, ..r }),
+        })
+    }
+
+    /// Account for `end` positions that [`Self::lane`] views have written.
+    pub(super) fn lanes_written(&mut self, end: usize) -> Result<()> {
+        if end > self.capacity {
+            return Err(Error::KvCapacityExceeded {
+                requested: end,
+                capacity: self.capacity,
+            });
+        }
+        if let Some(r) = self.retention.as_mut() {
+            r.first = end.saturating_sub(self.k[0].dim(SEQ_AXIS)?);
+        }
+        self.len.fill(end);
+        Ok(())
+    }
+
     /// Positions the buffers can hold.
     pub fn capacity(&self) -> usize {
         self.capacity
@@ -659,7 +697,7 @@ impl StaticKvCache {
     /// offset, head_dim]` — a [`Tensor::narrow`], no copy. An unwritten layer yields zero-length
     /// views.
     pub fn views(&self, layer: usize) -> Result<(Tensor, Tensor)> {
-        let first = self.retention.as_ref().map_or(0, |r| r.first);
+        let first = self.retention.as_ref().map_or(self.pad, |r| r.first);
         let n = self.len[layer] - first;
         let read = |buf: &Tensor| -> Result<Tensor> {
             let cap = buf.dim(SEQ_AXIS)?;
@@ -790,6 +828,7 @@ impl StaticKvCache {
             len: self.len.clone(),
             retention: self.retention.clone(),
             capacity: self.capacity,
+            pad: self.pad,
         })
     }
 }
