@@ -1,4 +1,4 @@
-//! Timing diagnosis of the MLX Q8 target and its draft. It accepts nothing: it reports raw wall
+//! Timing diagnosis of the MLX Q8 or BF16 target and its draft. It accepts nothing: it reports raw wall
 //! times and whether each block kept the logits of lone steps.
 use super::super::record::speed as record;
 use super::*;
@@ -11,6 +11,7 @@ use mlx_rs::ops::indexing::TryIndexOp;
 use record::{CASES, DEPTHS, ROWS, SAMPLES, STEPS};
 
 pub(in super::super) const POLICY: &str = "glimmer-draft-native-mlx-q8-speed-cv-v1";
+pub(in super::super) const BF16_POLICY: &str = "glimmer-draft-native-mlx-bf16-speed-cv-v1";
 
 fn ns(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_nanos()).unwrap()
@@ -304,8 +305,13 @@ pub(in super::super) fn diagnostic(provider: &LlamaProvider, proof: &NativeProof
     record::publish("draft", &json!(drafted));
     drop((cache, hidden));
     mlx_rs::memory::clear_cache();
-    let long = proof.reference.case("long").unwrap();
-    let ids: Vec<i32> = long.input_ids.iter().map(|&id| id as i32).collect();
-    let kept = held(provider, &target, &ids);
+    // Only Q8 has a check between its steps.
+    let kept = if provider.glimmer_mode() == Some(Mode::MlxQ8) {
+        let long = proof.reference.case("long").unwrap();
+        let ids: Vec<i32> = long.input_ids.iter().map(|&id| id as i32).collect();
+        held(provider, &target, &ids)
+    } else {
+        Vec::new()
+    };
     record::generation(steps, drafted, kept, served(provider, proof))
 }

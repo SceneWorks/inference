@@ -1,11 +1,16 @@
-"""Nonqualifying timing of the MLX Q8 Glimmer target and draft, sealed by glimmer_kernel_probe.
+"""Nonqualifying timing of the MLX Q8 or BF16 Glimmer target and draft, sealed by glimmer_kernel_probe.
 
 It has no limits, always records accepted=false, and cannot be read as a proof.
 """
 import statistics
 
 POLICY = 'glimmer-draft-native-mlx-q8-speed-cv-v1'
+BF16_POLICY = 'glimmer-draft-native-mlx-bf16-speed-cv-v1'
 GUARD = 'glimmer-quant-native-mlx-nax-cv-validation-q8-resident-v3'
+# The BF16 route takes the memory limit of the BF16 draft proof (glimmer_native.policy_for).
+BF16_GUARD = 'glimmer-quant-native-mlx-nax-cv-validation-v1'
+# Build and vision placement of each policy. The decoder is resident in both.
+BUILDS = {POLICY: ('mlx_q8', 'resident'), BF16_POLICY: ('bf16', 'sequential')}
 # The guard's own labels also match a second Mac. Times are only comparable on the Mac of the earlier runs.
 LABELS = ('nax',)
 SAMPLES, STEPS = 15, 12
@@ -28,9 +33,10 @@ SOURCES = ('scripts/ci/glimmer_kernel_probe.py', 'scripts/ci/glimmer_mlx_speed_p
 STRINGS = {'build', 'mode', 'repo', 'revision', 'config_sha256', 'device', 'local_kv', 'global_kv', 'activation', 'layer_residency',
            'offload_policy', 'draft_precision', 'draft_sha256', 'draft_revision'}
 INTEGERS = {'load_required_bytes', 'working_room_bytes', 'peak_allocated_bytes'}
-# This route loads no adapter and measures no settled BF16 footprint.
-NULLS = {'settled_load_footprint_bytes', 'bf16_transfer', 'adapter_transfer_refusal', 'adapter_digest', 'adapter_origin',
+# This route loads no adapter. Only BF16 measures its settled footprint after the load.
+NULLS = {'bf16_transfer', 'adapter_transfer_refusal', 'adapter_digest', 'adapter_origin',
          'adapter_base_revision'}
+BF16_NOTE = 'held is empty: BF16 has no check between its steps.'
 NOTES = ('Decoding time is the whole request less the one that stops after its first token, with the same stored prefix.',
          'held.grown_mb is the most that MLX held before a step beyond the start of the run; limit_mb is what the check allows.',
          'held compares changing row counts with and without the check: the time between them is the whole cost of the releases.',
@@ -38,9 +44,10 @@ NOTES = ('Decoding time is the whole request less the one that stops after its f
 
 
 def route(kind, request):
+    build, vision = BUILDS.get(request['policy'], BUILDS[POLICY])
     if (kind != 'draft' or request['backend'] != 'mlx'
-            or (request['build'], request['mode'], request['draft_tier']) != ('mlx_q8', 'native-bf16kv', 'bf16')
-            or (request['layer_residency'], request['offload_policy']) != ('resident', 'resident')
+            or (request['build'], request['mode'], request['draft_tier']) != (build, 'native-bf16kv', 'bf16')
+            or (request['layer_residency'], request['offload_policy']) != ('resident', vision)
             or any(request[k] is not None for k in ('adapter_origin', 'adapter_digest', 'adapter_reference', 'adapted_bf16_reference'))):
         raise ValueError('the Glimmer kernel probe requires its exact resident draft build without an adapter')
     return dict(samples=SAMPLES, steps=STEPS, rows=list(ROWS), cases=list(CASES), depths=list(DEPTHS))
@@ -48,7 +55,11 @@ def route(kind, request):
 
 def verify_runtime(runtime):
     from scripts.ci.glimmer_kernel_probe import exact
-    exact(runtime, STRINGS | INTEGERS | NULLS | {'supports_lora_adapter'}, 'MLX runtime')
+    from scripts.ci.glimmer_native import BF16_DRAFT_SETTLED_MAX
+    exact(runtime, STRINGS | INTEGERS | NULLS | {'supports_lora_adapter', 'settled_load_footprint_bytes'}, 'MLX runtime')
+    settled = runtime['settled_load_footprint_bytes']
+    if (type(settled) is not int or not 0 < settled <= BF16_DRAFT_SETTLED_MAX) if runtime['build'] == 'bf16' else settled is not None:
+        raise ValueError('wrong speed probe settled footprint')
     if (any(type(runtime[key]) is not str for key in STRINGS) or any(type(runtime[key]) is not int for key in INTEGERS)
             or any(runtime[key] is not None for key in NULLS) or runtime['supports_lora_adapter'] is not False):
         raise ValueError('wrong speed probe runtime value')
@@ -147,4 +158,8 @@ def summarize(request, generation):
         raise ValueError('wrong speed probe measurements')
     draft = [dict(name=first['name'], rows=count(first['rows'], 1), ms=round(times(first['ns'], 1), 3)),
              *(dict(name=d['name'], rows=d['rows'], ms=round(times(d['ns'], SAMPLES), 3)) for d in rest)]
-    return dict(accepted=False, steps=read_steps(generation['steps']), draft=draft, held=read_held(generation['held']), served=read_served(generation['served']), notes=NOTES)
+    bf16 = request['policy'] == BF16_POLICY
+    if bf16 and generation['held'] != []:
+        raise ValueError('wrong speed probe memory runs')
+    return dict(accepted=False, steps=read_steps(generation['steps']), draft=draft, held=[] if bf16 else read_held(generation['held']),
+                served=read_served(generation['served']), notes=(*NOTES, BF16_NOTE) if bf16 else NOTES)

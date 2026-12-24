@@ -72,8 +72,9 @@ SOURCES = ('scripts/ci/glimmer_kernel_probe.py', 'scripts/ci/glimmer_nvfp4_draft
            'crates/kernels/candle-quant-kernels/src/moe_gemv.cu', 'crates/kernels/candle-quant-kernels/src/moe_gemv.rs')
 
 
-# The probes of the MLX Q8 build.
-MLX = {probe.POLICY: probe for probe in (mlx_speed, mlx_exact)}
+# The probes of the MLX builds, and the registered guard of each.
+MLX = {mlx_speed.POLICY: mlx_speed, mlx_speed.BF16_POLICY: mlx_speed, mlx_exact.POLICY: mlx_exact}
+MLX_GUARDS = {mlx_speed.POLICY: mlx_speed.GUARD, mlx_speed.BF16_POLICY: mlx_speed.BF16_GUARD, mlx_exact.POLICY: mlx_exact.GUARD}
 
 
 def route(kind, request):
@@ -91,7 +92,7 @@ def route(kind, request):
 
 
 def guard_policy(policy):
-    return MLX[policy].GUARD if policy in MLX else f'glimmer-quant-native-gpu{POLICIES[policy][0]}-v1'
+    return MLX_GUARDS[policy] if policy in MLX else f'glimmer-quant-native-gpu{POLICIES[policy][0]}-v1'
 
 
 def extra_labels(policy):

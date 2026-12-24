@@ -154,7 +154,11 @@ fn run(selection: &str) {
     let parity = proof.plan.get("mlx_q8_parity").is_some();
     let probe = proof.plan.get("kernel_probe").is_some();
     let compares = req["policy"] == serving::exact::POLICY;
-    assert_eq!(probe, compares || req["policy"] == serving::speed::POLICY);
+    let times_bf16 = req["policy"] == serving::speed::BF16_POLICY;
+    assert_eq!(
+        probe,
+        compares || times_bf16 || req["policy"] == serving::speed::POLICY
+    );
     let mut estimate = runtime.admission.unwrap().required_bytes;
     let mut settled = None;
     if let Some(verified) = draft {
@@ -229,8 +233,9 @@ fn run(selection: &str) {
         q8_parity::diagnostic(&provider, &proof);
         None
     } else if probe {
-        assert!(draft.is_some() && adapter.is_none() && mode == Mode::MlxQ8);
-        assert!(!layers.is_sequential() && !vision.is_sequential());
+        assert!(draft.is_some() && adapter.is_none() && !layers.is_sequential());
+        assert_eq!(mode, if times_bf16 { Mode::Bf16 } else { Mode::MlxQ8 });
+        assert_eq!(vision.is_sequential(), times_bf16);
         Some(if compares {
             serving::exact::diagnostic(&provider, &proof)
         } else {

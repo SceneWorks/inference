@@ -22,6 +22,10 @@ def request():
                 adapter_origin=None, adapter_digest=None, adapter_reference=None, adapted_bf16_reference=None)
 
 
+def bf16_request():
+    return dict(request(), policy=speed.BF16_POLICY, build='bf16', offload_policy='sequential')
+
+
 RECORD = g.ROOT/'crates/llm/testdata/glimmer/speed_probe_record.json'
 BINDINGS = dict(base_receipt_sha256='a'*64, draft_reference_receipt_sha256='b'*64)
 
@@ -65,6 +69,31 @@ class SpeedProbe(unittest.TestCase):
                 probe.route('draft', dict(request(), **change))
         with self.assertRaisesRegex(ValueError, 'kernel probe requires'):
             probe.route('adapter', request())
+
+    def test_bf16_route_uses_the_limit_and_mac_of_its_draft_proof(self):
+        proof = dict(bf16_request(), policy='glimmer-draft-native-mlx-nax-cv-validation-bf16-draft-v1')
+        _, limit, labels = g.exact_request('draft', proof, fixtures.SOURCE)
+        _, guard, runner = g.exact_request('draft', bf16_request(), fixtures.SOURCE)
+        self.assertEqual((guard, runner), (limit, [*labels, 'nax']))
+        self.assertEqual(guard['childFootprintCapBytes'], 85 << 30)
+        for change in (dict(build='mlx_q8'), dict(offload_policy='resident'), dict(layer_residency='sequential')):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'kernel probe requires'):
+                probe.route('draft', dict(bf16_request(), **change))
+
+    def test_bf16_result_has_a_settled_footprint_and_no_step_check(self):
+        value = dict(generation(), held=[])
+        result = probe.summarize(bf16_request(), value)
+        self.assertEqual((result['accepted'], result['held'], result['notes'][-1]), (False, [], speed.BF16_NOTE))
+        self.assertEqual(result['served'], probe.summarize(request(), generation())['served'])
+        with self.assertRaises(ValueError):
+            probe.summarize(bf16_request(), generation())
+        with self.assertRaises(ValueError):
+            probe.summarize(request(), value)
+        runtime = dict(record()['runtime'], build='bf16', settled_load_footprint_bytes=g.BF16_DRAFT_SETTLED_MAX)
+        speed.verify_runtime(runtime)
+        for change in (None, 0, g.BF16_DRAFT_SETTLED_MAX+1):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'settled'):
+                speed.verify_runtime(dict(runtime, settled_load_footprint_bytes=change))
 
     def test_every_qualification_reader_refuses_the_probe(self):
         for document in ({probe.FIELD: probe.route('draft', request()), 'request': dict(request(), policy='other')}, dict(request=request())):
