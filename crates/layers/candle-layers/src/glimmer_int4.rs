@@ -89,6 +89,21 @@ pub fn activation_witness(x: &Tensor) -> Result<(Tensor, Tensor)> {
     quantize_activation(x)
 }
 
+/// Module name, integer codes in F32 and F16 scale of one W4A8 projection.
+#[cfg(feature = "model-inference-proof")]
+pub type W4A8Witness = fn(&str, &Tensor, &Tensor);
+
+#[cfg(feature = "model-inference-proof")]
+thread_local! {
+    static W4A8: std::cell::Cell<Option<W4A8Witness>> = const { std::cell::Cell::new(None) };
+}
+
+/// Observe the codes and scale that each W4A8 projection multiplies.
+#[cfg(feature = "model-inference-proof")]
+pub fn w4a8_witness(witness: Option<W4A8Witness>) {
+    W4A8.with(|slot| assert_ne!(slot.replace(witness).is_some(), witness.is_some()));
+}
+
 // Explicit numerical proof scope only. A normal packed operand has no
 // activation override, and W4A8 and the vision operands never use this scope.
 #[cfg(feature = "model-inference-proof")]
@@ -239,6 +254,10 @@ impl NativeLinearWeight for Packed {
         let widen = false;
         let (x, scale) = if self.matrix.dynamic_input() {
             let (codes, scale) = quantize_activation(&x)?;
+            #[cfg(feature = "model-inference-proof")]
+            if let Some(observe) = W4A8.with(std::cell::Cell::get) {
+                observe(&self.module, &codes, &scale);
+            }
             (codes, Some(scale.to_dtype(DType::F32)?))
         } else if bias.is_some() || widen {
             // Match the vision addmm epilogue: one BF16 round after bias.

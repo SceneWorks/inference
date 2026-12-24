@@ -1,4 +1,4 @@
-"""Manual W4A8 diagnostic. Never writes a qualifying proof or changes frozen equations."""
+"""Manual W4A8 diagnostic and own-input step check. Never writes a whole-model proof or changes frozen equations."""
 from __future__ import annotations
 
 import hashlib
@@ -22,9 +22,14 @@ SCHEMA = 'glimmer-w4a8-components-v1'
 SCRIPT = 'scripts/ci/glimmer_w4a8_components.py'
 SOURCES = (SCRIPT, '.github/requirements/real-weights-sensenova-loop-reference-windows-x64-py312.txt',
            'crates/layers/candle-layers/src/glimmer_int4.rs', 'crates/llm/candle-llm/src/models/llama.rs',
-           'crates/llm/candle-llm/src/models/llama/glimmer_components.rs')
+           'crates/llm/candle-llm/src/models/llama/glimmer_components.rs',
+           'crates/llm/candle-llm/src/models/llama/glimmer_components/steps.rs',
+           'scripts/ci/glimmer_w4a8_steps.py', 'crates/llm/testdata/glimmer/quant_native.md')
 POLICIES = {'glimmer-w4a8-components-gpu0-v1': oracle.policy_for(oracle.POLICY_ID),
             'glimmer-w4a8-components-gpu1-v1': oracle.policy_for(oracle.GPU1_POLICY_ID)}
+STEP_POLICIES = {'glimmer-w4a8-steps-gpu0-v1': oracle.policy_for(oracle.POLICY_ID),
+                 'glimmer-w4a8-steps-gpu1-v1': oracle.policy_for(oracle.GPU1_POLICY_ID)}
+POLICIES |= STEP_POLICIES
 CASES = ('short', 'tool', 'image')
 ARMS = ('current', 'rsqrt')
 WIDTHS = dict(input=6656, norm=6656, scale=1, codes=6656, q=4096, k=256, v=256,
@@ -44,11 +49,17 @@ def selected(request):
     return request['policy'] in POLICIES
 
 
+def step_check():
+    from scripts.ci import glimmer_w4a8_steps
+    return glimmer_w4a8_steps
+
+
 def validate_request(request):
+    modes = ('w4a8-bf16kv', 'w4a8-q4kv') if request['policy'] in STEP_POLICIES else ('w4a8-bf16kv',)
     if (not selected(request) or request['backend'] != 'candle-cuda' or request['build'] != 'int4'
-            or request['mode'] != 'w4a8-bf16kv' or request['layer_residency'] != 'resident'
+            or request['mode'] not in modes or request['layer_residency'] != 'resident'
             or request['offload_policy'] != 'resident'):
-        raise ValueError('component diagnostic requires exact resident Candle INT4 W4A8 BF16KV')
+        raise ValueError('component diagnostic requires an exact resident Candle INT4 W4A8 mode')
 
 
 def cases():
@@ -57,6 +68,9 @@ def cases():
 
 
 def verify_scratch(root):
+    # Only the step check runs the ordinary proof body, which writes native.json.
+    if (root / 'native.json').exists():
+        return step_check().verify_scratch(root)
     expected = {'runtime.json'}
     for name, case in cases().items():
         n = len(case['position_ids'])
@@ -77,6 +91,8 @@ def verify_scratch(root):
 
 
 def verify_report(plan, report, plan_sha, quant_root):
+    if plan['request']['policy'] in STEP_POLICIES:
+        return step_check().verify_report(plan, report, plan_sha)
     validate_request(plan['request'])
     if (report.get('schema') != SCHEMA or report.get('accepted') is not False
             or report.get('plan_sha256') != plan_sha or report.get('torch') != '2.11.0+cu130'
@@ -278,6 +294,8 @@ def main(plan_path, snapshot, quant_root, scratch, report_path):
         plan_path, snapshot, scratch, POLICIES, validate_request, verify_scratch,
     )
     request = plan['request']
+    if request['policy'] in STEP_POLICIES:
+        return step_check().main(plan, plan_sha, q, uuid, checkpoint, scratch, report_path)
     torch = q.torch
     cfg, weights, scalars, _, _ = checkpoint
     cfg['text_config']['layer_types'] = cfg['text_config']['layer_types'][:2]

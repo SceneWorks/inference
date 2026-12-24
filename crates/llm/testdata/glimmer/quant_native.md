@@ -231,6 +231,140 @@ historical v1 receipt remains replayable from its exact source. Both arms publis
 metrics and hashes. Full target and matching-draft qualification continues under the original
 native gates.
 
+## Candle W4A8 step check on identical inputs
+
+The whole-model limits for the four W4A8 references do not reliably catch RoPE
+inverse frequencies rounded to BF16. For the base modes the BF16/FP32 pair limits
+refuse that defect on 1 of 44 matrices. For the adapter modes they refuse it on
+none, and its worst result is 0.888 of the limit. The limits from eight
+accumulation orders refuse it on none. This check adds a test of each decoder step
+on the inputs that the native step itself received. It changes no whole-model
+limit, sealed reference or earlier verdict, and does not replace the whole-model
+proof.
+
+This method was written after the existing W4A8 whole-model results, including the
+missed RoPE defect, were known. No run of this check had been made. Every limit
+below comes from the arithmetic, not from an observed native error. A change to a
+bound, case, layer or control after a run needs a recorded reason and a new run.
+
+### Procedure
+
+The policies `glimmer-w4a8-steps-gpu0-v1` and `glimmer-w4a8-steps-gpu1-v1` accept
+resident Candle CUDA INT4 `w4a8-bf16kv` and `w4a8-q4kv`. The native test runs its
+ordinary seven frozen cases, with ordinary prefill chunks and one-token forced
+steps, and copies operands without changing them. The guarded PyTorch process then
+checks them. Layer 49 is a whole-model tap: its captured predictor rows must equal
+the ordinary tap byte for byte.
+
+| Case | Checked positions (end excluded) |
+| --- | --- |
+| short | 0-32, 129-161 |
+| window | 2032-2064, 2335-2367 |
+| long | 8192-8224, 16368-16400, 17135-17167 |
+| image | 132-164 |
+| video | 149-181 |
+| tool | 697-729 |
+| schema | 183-215 |
+
+The layers are 0 and 49 (local attention, window 2048, RoPE) and 3 and 51 (global
+attention, no RoPE, Q4 KV in `w4a8-q4kv`). Rotated keys and values are saved for
+every earlier row, so attention uses the real history. Q4 KV codes, scales and
+offsets are checked for every row of layers 3 and 51.
+
+### Exact steps
+
+These must be equal to the sealed quantizer on the native input:
+
+- the activation codes and scale that each of the eight projections multiplied;
+- the packed KV codes, scales and offsets of the global layers.
+
+### Floating-point steps
+
+Each step is evaluated in FP64 on the native BF16 inputs, giving `y` and a bound
+`B` on the error of the FP32 calculation. The native BF16 value `a` passes only if
+`bf16(y-B) <= a <= bf16(y+B)`, where `bf16` rounds once, ties to even. With
+`u = 2^-24` and `g(n) = nu/(1-nu)`:
+
+| Step | Bound |
+| --- | --- |
+| projection, `K` inputs | `scale * (g(K+2) * sum(abs(code*weight)) + K*2^-126)` |
+| RMSNorm, `n` inputs | relative `(1-g(n+3))^(-1/2) * (1+4u) * (1+u)^3 - 1` |
+| query scale | relative `g(2)`, then its own BF16 rounding before RoPE |
+| RoPE | `(abs(a)+abs(b))*t + g(2)*(size + (abs(a)+abs(b))*t)`; `size` sums the absolute products and `t = angle*((1+8u)*(1+u)^2/(1-8u)-1) + 4u` |
+| attention | score error `g(130)*sum(abs(q*k))/sqrt(128)`, carried through the exponential, each product, both sums over `N` keys (`g(2N+4)`) and the division; tiled Q4 KV adds `ceil(N/256)` exponential rescales |
+| gate, SiLU gate | relative `4u + g(3)` on the activation, its BF16 rounding, then the product |
+| residual, layer output | `u*abs(y)` |
+
+These bounds hold for any summation order. `4u` and `8u` are 2 and 4 ULP, the
+maximum errors that NVIDIA documents for CUDA `expf`, `sinf`, `cosf`, `rsqrtf` (2)
+and `powf` (4). NVIDIA states that those figures come from extensive but not
+exhaustive tests and are not guaranteed.
+
+Q4 KV attention reads K and V decoded from the captured native bytes. The
+unmodified sealed equations also run on the same inputs and must pass the same
+bounds. That detects an error in the FP64 equations.
+
+### Controls
+
+Each control is a sealed step with one defect, evaluated on the same native inputs
+in the same process. A control must have at least one refused value in every case,
+layer and position range where it applies, for each step it changes. The run fails
+if even one of those places refuses none.
+
+- RoPE inverse frequencies rounded to BF16: queries and keys of layers 0 and 49.
+- Q4 KV omitted: attention of layers 3 and 51 in `w4a8-q4kv`.
+- Activation codes truncated, not rounded: all eight projections.
+- Activation scale divided by 128, not 127: all eight projections.
+
+Rounding halves away from zero is not a control. It differs only on exact ties,
+which a captured row need not contain. The Rust quantizer unit test covers it.
+
+### Offline separation
+
+`scripts/tests/test_glimmer_w4a8_steps.py` was run on random operands before any
+model run, with PyTorch 2.9.1 on a CPU, real head and key sizes and 512-wide hidden
+rows. The bounds refused no value of the sealed FP32 arithmetic. The table gives
+the share of values refused for the RoPE control (lower of query and key).
+
+| Positions | Refused |
+| --- | --- |
+| 0-32 | 15.8% |
+| 129-161 | 31.6% |
+| 132-164 | 32.0% |
+| 149-181 | 32.5% |
+| 183-215 | 34.0% |
+| 697-729 | 43.1% |
+| 2032-2064 | 50.8% |
+| 2335-2367 | 52.2% |
+| 8192-8224 | 60.4% |
+| 16368-16400 | 64.8% |
+| 17135-17167 | 65.0% |
+
+Omitted Q4 KV was refused on 96.0% to 98.7% of attention values. Truncated codes
+were refused on 45.8% to 50.1% of codes and the wrong scale on every row. Random
+operands do not predict the shares on real activations.
+
+### Not covered
+
+- The other 48 decoder layers. They run the same code with other weights.
+- Embedding, final norm, output head and vision tower.
+- Positions outside the table, except keys, values and Q4 KV bytes as inputs.
+- Batches, padding, verifier and draft paths, and sequential residency.
+- The decoded Q4 KV tensors, which are checked only through attention.
+- The adapted W4A8 modes. Their LoRA residual enters between a projection and its
+  captured output, and their proof uses another controller. They share the
+  quantizer, RoPE, Q4 KV and attention code that this check covers, and the adapter
+  reference checks the adapter products on their own inputs.
+
+### Dispatch and result
+
+Use the ordinary request with one of the two policies, `build: int4`, the W4A8 mode,
+both residencies `resident`, and the sealed quantized reference of the same mode.
+Omit `limits_reference`. `diagnostic.json` holds the result in `comparison`, whose
+`accepted` is true only if all steps pass and every control is refused. Otherwise
+the job fails. The outer `accepted` stays false because this check alone cannot
+qualify the model. No release check reads this result.
+
 ## Candle W8A16 window diagnostic
 
 Select `glimmer-w8a16-components-gpu1-v3` on the manual native route with

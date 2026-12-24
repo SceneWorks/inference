@@ -1,0 +1,457 @@
+"""Check each captured W4A8 decoder step against the reference step on the same inputs (SW-7687).
+
+The method, its coverage and its limits are in crates/llm/testdata/glimmer/quant_native.md.
+"""
+from __future__ import annotations
+
+import json
+import math
+import sys
+
+from scripts.ci import glimmer_quant_reference_artifact as artifact
+from scripts.ci import glimmer_w4a8_components as components
+from scripts.ci.model_inference_proofs import linked
+from scripts.media_campaign_supervisor import canonical
+
+SCHEMA = 'glimmer-w4a8-steps-v1'
+LAYERS = (0, 3, 49, 51)
+TAP = 49  # Also a whole-model tap: binds the captured rows to the ordinary output.
+SPANS = {'short': ((0, 32), (129, 161)), 'window': ((2032, 2064), (2335, 2367)),
+         'long': ((8192, 8224), (16368, 16400), (17135, 17167)), 'image': ((132, 164),),
+         'video': ((149, 181),), 'tool': ((697, 729),), 'schema': ((183, 215),)}
+WIDTHS = {key: width for key, width in components.WIDTHS.items() if key not in ('codes', 'scale')}
+HISTORY = ('k_rope', 'v')
+PACK = {'kv_codes': 256, 'kv_meta': 64}  # Bytes per token.
+INPUT = {key: before for key, (_, before) in components.PROJECTIONS.items()}
+KV_TILE = 256
+
+U = 2.**-24
+TINY = 2.**-126
+# Documented maximum errors of CUDA expf, sinf, cosf and rsqrtf (2 ULP) and powf
+# (4 ULP). One ULP is at most 2U relative.
+MATH, POW = 4*U, 8*U
+
+
+def gamma(n):
+    return n*U/(1-n*U)
+
+
+def layer_global(layer):
+    return layer % 4 == 3
+
+
+def sizes(q4):
+    """Every captured file and its byte length."""
+    files = {}
+    for name, case in frozen().items():
+        total, rows = len(case['position_ids']), sum(b-a for a, b in SPANS[name])
+        for layer in LAYERS:
+            stem = f'{name}.{layer}.'
+            files.update({stem+key: 2*width*(total if key in HISTORY else rows) for key, width in WIDTHS.items()})
+            for key, before in INPUT.items():
+                files.update({f'{stem}{key}.codes': 2*WIDTHS[before]*rows, f'{stem}{key}.scale': 2*rows})
+            if q4 and layer_global(layer):
+                files.update({stem+key: size*total for key, size in PACK.items()})
+    return files
+
+
+def frozen():
+    cases = {case['name']: case for case in artifact.cases()}
+    if list(cases) != list(SPANS) or any(len(case['position_ids']) != SPANS[name][-1][1] for name, case in cases.items()):
+        raise ValueError('W4A8 step cases differ from the frozen inputs')
+    return cases
+
+
+def verify_scratch(root):
+    native, folder = artifact.read_json(root / 'native.json'), root / 'steps'
+    mode = native['request']['mode']
+    if mode not in ('w4a8-bf16kv', 'w4a8-q4kv') or linked(folder) or not folder.is_dir():
+        raise ValueError('wrong W4A8 step capture')
+    expected = sizes(mode.endswith('-q4kv'))
+    if {path.name for path in folder.iterdir()} != set(expected):
+        raise ValueError('incomplete or unexpected W4A8 step capture')
+    for name, size in expected.items():
+        path = folder / name
+        if linked(path) or not path.is_file() or path.stat().st_nlink != 1 or path.stat().st_size != size:
+            raise ValueError('linked or wrong-sized W4A8 step: ' + name)
+    # The controller checks this identity record for every component policy.
+    runtime = root / 'runtime.json'
+    if not runtime.exists():
+        runtime.write_bytes(canonical(native['runtime']))
+    elif artifact.read_json(runtime) != native['runtime']:
+        raise ValueError('W4A8 step runtime record changed')
+
+
+def verify_binding(plan, plan_sha, root):
+    """The capture belongs to this plan and to the ordinary whole-model rows beside it."""
+    native = artifact.read_json(root / 'native.json')
+    if (native['plan_sha256'] != plan_sha or native['request'] != plan['request']
+            or set(native['inputs']) != set(SPANS)):
+        raise ValueError('W4A8 step capture belongs to another plan')
+    for name, case in frozen().items():
+        observed = native['inputs'][name]
+        if any(observed[key] != case[key] for key in ('input_ids', 'position_ids')):
+            raise ValueError('W4A8 step capture used other inputs')
+        tail = (1 + len(case['forced_ids'])) * WIDTHS['tap'] * 2
+        saved = (root / 'steps' / f'{name}.{TAP}.tap').read_bytes()[-tail:]
+        whole = (root / f'{name}.tap{TAP}.native.f32le').read_bytes()
+        # BF16 is the high half of its little-endian FP32 value.
+        if (len(whole) != 2*tail or any(whole[::4]) or any(whole[1::4])
+                or whole[2::4] != saved[::2] or whole[3::4] != saved[1::2]):
+            raise ValueError('captured steps are not from the whole-model output: ' + name)
+
+
+def bf16(torch, value):
+    """Round FP64 once to BF16, ties to even. The result stays FP64."""
+    _, exponent = torch.frexp(value)
+    exponent = (exponent - 8).clamp_min(-133)
+    return torch.ldexp(torch.ldexp(value, -exponent).round(), exponent)
+
+
+def refused(torch, actual, limit):
+    """True where no FP32 result inside the bound rounds to this BF16 value."""
+    exact, bound = limit
+    actual = actual.double().reshape(exact.shape)
+    return ~((actual >= bf16(torch, exact-bound)) & (actual <= bf16(torch, exact+bound)))
+
+
+def differs(torch, actual, target):
+    return ~(actual.double().reshape(target.shape) == target.double())
+
+
+def rms_limit(torch, x, eps, weight=None):
+    x = x.double()
+    n = x.shape[-1]
+    exact = x * (x.square().mean(-1, keepdim=True) + eps).rsqrt()
+    if weight is not None:
+        exact = exact * (weight.double() + 1)
+    # n-1 adds, the mean factor and its product, epsilon and its add. Three more roundings follow.
+    relative = (1-gamma(n+3))**-.5 * (1+MATH) * (1+U)**3 - 1
+    return exact, exact.abs()*relative
+
+
+def projection_limit(torch, ref, name, codes, scale):
+    """The accumulated codes times stored weights, then one scale product."""
+    codes, scale = codes.double(), scale.double()
+    n, k = ref.dense[name + '.weight'][1]
+    exact, bound = [], []
+    for first in range(0, n, 1024):
+        weight = ref.matrix(name, slice(first, min(n, first+1024))).double().T
+        exact.append(codes @ weight * scale)
+        bound.append((codes.abs() @ weight.abs() * gamma(k+2) + k*TINY) * scale)
+    return torch.cat(exact, 1), torch.cat(bound, 1)
+
+
+def rope_limit(torch, x, rows, theta):
+    """x is [rows, heads, width]. The angle error grows with the position."""
+    a, b = x.double().chunk(2, -1)
+    half = a.shape[-1]
+    lane = torch.arange(half, dtype=torch.float64, device=x.device)
+    angle = (rows.double()[:, None] * theta ** (-lane/half))[:, None]
+    # Power, reciprocal and position product, then the sine or cosine itself.
+    turn = angle * ((1+POW)*(1+U)**2/(1-POW) - 1) + MATH
+    cos, sin = angle.cos(), angle.sin()
+    exact = torch.cat((a*cos - b*sin, b*cos + a*sin), -1)
+    size = torch.cat(((a*cos).abs() + (b*sin).abs(), (b*cos).abs() + (a*sin).abs()), -1)
+    moved = ((a.abs() + b.abs()) * turn).repeat(1, 1, 2)
+    return exact, moved + gamma(2)*(size + moved)
+
+
+def attention_limit(torch, q, k, v, start, window, tiled):
+    """Softmax attention of consecutive query rows at start over every legal earlier key."""
+    rows, heads, dim = q.shape
+    first = max(0, start+1-window) if window else 0
+    kv, stop = k.shape[1], start+rows
+    q = q.double().reshape(rows, kv, heads//kv, dim).transpose(0, 1).reshape(kv, -1, dim)
+    k, v = (t[first:stop].double().transpose(0, 1) for t in (k, v))
+    delta = torch.arange(start, stop, device=q.device)[:, None] - torch.arange(first, stop, device=q.device)
+    blocked = (delta < 0) | (delta >= window if window else False)
+    blocked = blocked[:, None].expand(-1, heads//kv, -1).reshape(1, -1, stop-first)
+    scores = (q @ k.transpose(1, 2) * dim**-.5).masked_fill(blocked, -math.inf)
+    error = q.abs() @ k.abs().transpose(1, 2) * dim**-.5 * gamma(dim+2)
+    error = error.masked_fill(blocked, 0).amax(-1, keepdim=True)
+    below = scores.amax(-1, keepdim=True) - scores
+    weights = (-below).exp()
+    keys = stop-first
+    # A tiled sum rescales the older mass and values once per later tile.
+    steps = math.ceil(keys/KV_TILE) if tiled else 0
+    each = torch.expm1(error + U*(below.masked_fill(blocked, 0) + 2*error) + (steps+1)*(MATH + 2*U))
+    each = (1+each)*(1+gamma(2*keys+4)) - 1
+    mass = weights.sum(-1, keepdim=True)
+    exact = weights @ v / mass
+    shift = (weights*each).sum(-1, keepdim=True) / mass
+    # Terms below the FP32 range may be flushed. The largest weight is one.
+    lost = keys*TINY*v.abs().amax(1, keepdim=True)
+    bound = ((weights*each) @ v.abs() / mass + exact.abs()*shift + lost) / (1-shift)
+
+    def order(t):
+        return t.reshape(kv, rows, heads//kv, dim).transpose(0, 1).reshape(rows, heads*dim)
+    return order(exact), order(bound)
+
+
+def gated_limit(torch, x, other, silu):
+    """Sigmoid or SiLU in FP32, one BF16 rounding, then the exact product of two BF16 values."""
+    x, other = x.double(), other.double()
+    value = x.sigmoid() * (x if silu else 1)
+    bound = value.abs()*(MATH + gamma(3))
+    # Below here the sigmoid leaves the normal FP32 range and may be flushed to zero.
+    bound = torch.where(x < math.log(TINY), value.abs(), bound)
+    low, high = bf16(torch, value-bound), bf16(torch, value+bound)
+    return other*(low+high)/2, other.abs()*(high-low)/2
+
+
+def sum_limit(a, b):
+    exact = a.double() + b.double()
+    return exact, exact.abs()*U
+
+
+def unpack(q, x):
+    """The K and V that attention reads: [tokens, heads, 128] each, from the stored bytes."""
+    codes = q.unpack4(x['kv_codes']).reshape(-1, 32)
+    meta = x['kv_meta'].reshape(-1, 2).float()
+    joined = ((codes.float() + meta[:, 1:]) * meta[:, :1]).bfloat16().reshape(-1, 2, 256)
+    return joined[..., :128], joined[..., 128:]
+
+
+def limits(q, ref, x, layer, start, key, value):
+    """The exact value and error bound of every floating-point step, on the captured inputs."""
+    torch, cfg = q.torch, ref.text
+    prefix = f'model.language_model.layers.{layer}.'
+    rows = torch.arange(start, start+len(x['input']), device=x['input'].device)
+
+    def heads(t):
+        return t.reshape(len(rows), -1, cfg['head_dim'])
+
+    result = {}
+    for before, after, name in components.RMS:
+        eps = cfg['post_norm_eps' if after.startswith('post_') else 'rms_norm_eps']
+        weight = ref.weight(prefix + name + '.weight') if name else None
+        result[after] = rms_limit(torch, x[before] if name else heads(x[before]), eps, weight)
+    for name, (module, _) in components.PROJECTIONS.items():
+        result[name] = projection_limit(torch, ref, prefix + module, x[name + '.codes'], x[name + '.scale'])
+    # The query scale has its own BF16 rounding and is not captured. Its FP32 product has two roundings.
+    scaled = x['q_norm'].double() * cfg['qk_scale_factor']
+    theta = cfg['layer_rope_theta'][layer]
+    if theta:
+        low, high = (bf16(torch, scaled*(1+sign*gamma(2))) for sign in (-1, 1))
+        exact, bound = rope_limit(torch, heads((low+high)/2), rows, theta)
+        # Zero unless a query sits on a BF16 rounding boundary.
+        spread = heads((high-low).abs()/2)
+        a, b = spread.chunk(2, -1)
+        result['q_rope'] = exact, bound + (a+b).repeat(1, 1, 2)
+        result['k_rope'] = rope_limit(torch, heads(x['k_norm']), rows, theta)
+    else:
+        result['q_rope'] = scaled, scaled.abs()*gamma(2)
+        result['k_rope'] = x['k_norm'].double(), torch.zeros_like(x['k_norm'], dtype=torch.float64)
+    window = cfg['sliding_window'] if theta else None
+    result['attention'] = attention_limit(torch, heads(x['q_rope']), key, value, start, window, 'kv_codes' in x)
+    result['o_in'] = gated_limit(torch, x['gate'], x['attention'], False)
+    result['down_in'] = gated_limit(torch, x['mlp_gate'], x['up'], True)
+    result['residual'] = sum_limit(x['input'], x['post_attn'])
+    result['tap'] = sum_limit(x['residual'], x['post_ff'])
+    return result
+
+
+def sealed_attention(q, ref, x, layer, start, key, value):
+    """The sealed reference attention for the captured query rows only."""
+    torch, cfg = q.torch, ref.text
+    window = cfg['sliding_window'] if cfg['layer_types'][layer] == 'sliding_attention' else None
+    query = x['q_rope'].reshape(len(x['q_rope']), -1, cfg['head_dim'])
+    stop = start+len(query)
+    first = max(0, start+1-window) if window else 0
+    full = torch.zeros((stop-first, *query.shape[1:]), dtype=query.dtype, device=query.device)
+    full[start-first:] = query
+    positions = torch.arange(first, stop, device=query.device)
+    return q.causal_attention(full, key[first:stop], value[first:stop], positions, window)[start-first:]
+
+
+def rounded_rope(q, ref, x, layer, start):
+    """The sealed rotation with inverse frequencies rounded to BF16, as in glimmer_variants_model.py."""
+    torch, cfg = q.torch, ref.text
+    query, key = (x[name].reshape(len(x[name]), -1, cfg['head_dim']) for name in ('q_norm', 'k_norm'))
+    one = torch.ones(1, device=query.device)
+    inverse = q.frequencies(one, cfg['head_dim'], cfg['layer_rope_theta'][layer])[0].bfloat16()
+    angles = torch.outer(torch.arange(start, start+len(query), device=query.device).float(), inverse.float())
+    return dict(q_rope=q.neox(query*cfg['qk_scale_factor'], angles), k_rope=q.neox(key, angles))
+
+
+def wrong_activations(torch, x):
+    """The quantizer with truncated codes, and with 128 in place of 127."""
+    x = x.float()
+    peak = x.abs().amax(-1, keepdim=True)
+    scale = (peak/127).clamp_min(2.**-24).half()
+    other = (peak/128).clamp_min(2.**-24).half()
+    return {'codes-truncated': ((x/scale.float()).clamp(-127, 127).trunc(), scale),
+            'scale-128': ((x/other.float()).round().clamp(-127, 127), other)}
+
+
+def tally(bad):
+    return [int(bad.sum()), bad.numel()]
+
+
+def check_span(q, ref, x, layer, start, history):
+    """x holds the captured span rows; history holds every K and V row up to its end."""
+    torch = q.torch
+    packed = 'kv_codes' in x
+    key, value = unpack(q, x) if packed else history
+    bounds = limits(q, ref, x, layer, start, key, value)
+    rows = list(range(start, start+len(x['input'])))
+    # Every floating-point step of the unmodified sealed equations must also pass.
+    sealed = components.replay(q, ref, x, dict(position_ids=rows), layer, w4a8=False)
+    sealed['attention'] = sealed_attention(q, ref, x, layer, start, key, value)
+    if set(bounds) != set(sealed) or set(bounds) != set(WIDTHS) - {'input'}:
+        raise ValueError('W4A8 step check does not cover every captured step')
+    native = {step: tally(refused(torch, x[step], limit)) for step, limit in bounds.items()}
+    reference = {step: tally(refused(torch, sealed[step], limit)) for step, limit in bounds.items()}
+    controls = {}
+    for name, before in INPUT.items():
+        codes, scale = q.per_token_int8(x[before])
+        for part, target in (('codes', codes), ('scale', scale)):
+            native[f'{name}.{part}'] = tally(differs(torch, x[f'{name}.{part}'], target))
+        for control, (wrong, other) in wrong_activations(torch, x[before]).items():
+            controls[f'{control}.{name}'] = tally(differs(torch, wrong, codes) | differs(torch, other, scale))
+    if ref.text['layer_rope_theta'][layer]:
+        for step, wrong in rounded_rope(q, ref, x, layer, start).items():
+            controls[f'rope-bf16.{step}'] = tally(refused(torch, wrong, bounds[step]))
+    if packed:
+        wrong = sealed_attention(q, ref, x, layer, start, *history)
+        controls['kv-unquantized.attention'] = tally(refused(torch, wrong, bounds['attention']))
+    return dict(native=native, reference=reference, controls=controls)
+
+
+def check_pack(q, x, key, value):
+    """Q4 codes, scales and offsets of every global K and V row."""
+    torch = q.torch
+    joined = torch.cat((key, value), -1)
+    codes, scale, offset = q.fractional_quant(joined, 32)
+    meta = x['kv_meta'].reshape(-1, 2)
+    return dict(kv_codes=tally(differs(torch, q.unpack4(x['kv_codes']).reshape(-1, 32), codes)),
+                kv_scale=tally(differs(torch, meta[:, :1], scale)), kv_offset=tally(differs(torch, meta[:, 1:], offset)))
+
+
+def load(q, folder, name, layer, q4):
+    torch = q.torch
+
+    def read(key, dtype, width):
+        data = bytearray((folder / f'{name}.{layer}.{key}').read_bytes())
+        return torch.frombuffer(data, dtype=dtype).reshape(-1, width).to(q.DEVICE)
+
+    x = {key: read(key, torch.bfloat16, width) for key, width in WIDTHS.items()}
+    for key, before in INPUT.items():
+        x[key + '.codes'] = read(key + '.codes', torch.bfloat16, WIDTHS[before])
+        x[key + '.scale'] = read(key + '.scale', torch.float16, 1)
+    if q4 and layer_global(layer):
+        x.update(kv_codes=read('kv_codes', torch.uint8, 256), kv_meta=read('kv_meta', torch.float16, 32))
+    return x
+
+
+def check_layer(q, ref, x, layer, spans):
+    """One case and layer. K, V and their packed bytes hold every row, other steps only the spans."""
+    history = tuple(x[key].reshape(len(x[key]), -1, 128) for key in HISTORY)
+    result, saved = dict(spans={}), 0
+    for start, stop in spans:
+        part = {key: value[start:stop] if key in HISTORY else value if key in PACK
+                else value[saved:saved+stop-start] for key, value in x.items()}
+        result['spans'][f'{start}-{stop}'] = check_span(q, ref, part, layer, start, history)
+        saved += stop-start
+    if 'kv_codes' in x:
+        result['pack'] = check_pack(q, x, *history)
+    return result
+
+
+def expected_counts(q4):
+    """Every step and control that must have run, with its number of values."""
+    result = {}
+    for name, spans in SPANS.items():
+        result[name] = {}
+        for layer in LAYERS:
+            packed, blocks = q4 and layer_global(layer), {}
+            for start, stop in spans:
+                n = stop-start
+                steps = {key: n*width for key, width in WIDTHS.items() if key != 'input'}
+                exact = {f'{key}.{part}': n*(WIDTHS[before] if part == 'codes' else 1)
+                         for key, before in INPUT.items() for part in ('codes', 'scale')}
+                controls = {f'{control}.{key}': n*WIDTHS[before] for key, before in INPUT.items()
+                            for control in ('codes-truncated', 'scale-128')}
+                if not layer_global(layer):
+                    controls.update({f'rope-bf16.{key}': steps[key] for key in ('q_rope', 'k_rope')})
+                if packed:
+                    controls['kv-unquantized.attention'] = steps['attention']
+                blocks[f'{start}-{stop}'] = dict(native=steps | exact, reference=steps, controls=controls)
+            result[name][str(layer)] = dict(spans=blocks)
+            if packed:
+                total = spans[-1][1]
+                result[name][str(layer)]['pack'] = dict(kv_codes=total*512, kv_scale=total*16, kv_offset=total*16)
+    return result
+
+
+def failures(cases, q4):
+    """Every refused native or reference step and every control that was not refused."""
+    found = []
+
+    def table(label, rows, counts, control=False):
+        if set(rows) != set(counts):
+            raise ValueError('W4A8 step report is incomplete: ' + label)
+        for step, row in rows.items():
+            if (not isinstance(row, list) or [type(value) for value in row] != [int, int] or row[1] != counts[step]
+                    or not 0 <= row[0] <= row[1]):
+                raise ValueError(f'W4A8 step report has a wrong count: {label} {step}')
+            if (row[0] == 0) if control else (row[0] != 0):
+                found.append(f'{label} {step}: {row[0]} of {row[1]} values refused')
+
+    expected = expected_counts(q4)
+    if set(cases) != set(expected):
+        raise ValueError('W4A8 step report lacks a case')
+    for name, layers in expected.items():
+        if set(cases[name]) != set(layers):
+            raise ValueError('W4A8 step report lacks a layer')
+        for layer, counts in layers.items():
+            actual = cases[name][layer]
+            if set(actual) != set(counts) or set(actual['spans']) != set(counts['spans']):
+                raise ValueError('W4A8 step report lacks a span')
+            for span, groups in counts['spans'].items():
+                if set(actual['spans'][span]) != set(groups):
+                    raise ValueError('W4A8 step report lacks a group')
+                for group, steps in groups.items():
+                    table(f'{group} {name} layer {layer} rows {span}', actual['spans'][span][group], steps, group == 'controls')
+            if 'pack' in counts:
+                table(f'native {name} layer {layer} pack', actual['pack'], counts['pack'])
+    return found
+
+
+def verify_report(plan, report, plan_sha):
+    components.validate_request(plan['request'])
+    fields = dict(schema=SCHEMA, accepted=True, plan_sha256=plan_sha, torch='2.11.0+cu130',
+                  device_uuid=plan['policy']['cudaDeviceUuid'], mode=plan['request']['mode'])
+    memory = ('peak_allocated_bytes', 'peak_reserved_bytes')
+    if (set(report) != {*fields, *memory, 'cases'} or report['accepted'] is not True
+            or any(report[key] != value for key, value in fields.items())
+            or any(type(report[key]) is not int for key in memory)
+            or not 0 < report[memory[0]] <= report[memory[1]] <= plan['policy']['childGpuCapBytes']):
+        raise ValueError('wrong W4A8 step report identity')
+    found = failures(report['cases'], report['mode'].endswith('-q4kv'))
+    if found:
+        raise ValueError('W4A8 step check failed: ' + found[0])
+
+
+def main(plan, plan_sha, q, uuid, checkpoint, scratch, report_path):
+    torch, mode = q.torch, plan['request']['mode']
+    verify_binding(plan, plan_sha, scratch)
+    cfg, weights, scalars, _, _ = checkpoint
+    text = cfg['text_config']
+    if any((text['layer_types'][i] == 'full_attention') != layer_global(i)
+           or bool(text['layer_rope_theta'][i]) == layer_global(i) for i in LAYERS):
+        raise ValueError('W4A8 step layers have another attention kind')
+    ref = q.QuantReference(cfg, weights, torch.bfloat16, 'int4', mode, scalars)
+    q4, cases = mode.endswith('-q4kv'), {}
+    with torch.inference_mode():
+        for name, spans in SPANS.items():
+            cases[name] = {str(layer): check_layer(q, ref, load(q, scratch / 'steps', name, layer, q4), layer, spans)
+                           for layer in LAYERS}
+    found = failures(cases, q4)
+    if found:
+        print(json.dumps(dict(accepted=False, schema=SCHEMA, failures=len(found), first=found[:100])), file=sys.stderr, flush=True)
+        raise ValueError('W4A8 step check failed: ' + found[0])
+    report_path.write_bytes(canonical(dict(
+        schema=SCHEMA, accepted=True, plan_sha256=plan_sha, device_uuid=uuid, mode=mode, torch=str(torch.__version__),
+        peak_allocated_bytes=torch.cuda.max_memory_allocated(), peak_reserved_bytes=torch.cuda.max_memory_reserved(), cases=cases)))
