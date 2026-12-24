@@ -21,7 +21,7 @@ import tempfile
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.ci import glimmer_native as controller, glimmer_native_misses as misses, glimmer_pass_rules as rules
-from scripts.ci import glimmer_pass_rules_artifact as sealed, glimmer_pass_rules_native as native
+from scripts.ci import glimmer_pass_rules_artifact as sealed, glimmer_pass_rules_build as build, glimmer_pass_rules_native as native
 from scripts.ci import glimmer_pass_rules_outcomes as outcomes
 from scripts.ci import glimmer_quant_reference_artifact as quant, glimmer_reference_artifact as bf16
 from scripts.ci import glimmer_second_inputs as inputs, glimmer_training_artifact as training
@@ -208,7 +208,7 @@ def grade_run(entry, work, head, which, draft_snapshot=None):
                                              None if archived else draft_snapshot, bound)
     native.recheck(bound)
     return dict(request=request, graded=graded, was_accepted=record["accepted"] and not native.requested_limits(request),
-                sealed_at={name: item.get("completed_at") for name, item in bound.items()})
+                sealed_at={name: item.get("completed_at") for name, item in bound.items()}, build_inputs=record.get("build_inputs"))
 
 
 def started_at(coordinate):
@@ -237,7 +237,7 @@ def may_confirm(first):
     return blocked
 
 
-def confirmation(first, second=None, *, first_binary, second_binary=None, campaign_valid=None, sealed_before_run=None,
+def confirmation(first, second=None, *, first_build, second_build=None, campaign_valid=None, sealed_before_run=None,
                  attempts=1, permission=True):
     """The published status of a refused build after section 10.2. A refusal stands unless every condition holds."""
     blocked = may_confirm(first)
@@ -249,8 +249,7 @@ def confirmation(first, second=None, *, first_binary, second_binary=None, campai
         return dict(status="refused, may be confirmed once", reasons=[])
     if attempts != 1:
         blocked.append("a build and backend has one confirmation")
-    if first_binary != second_binary or not first_binary:
-        blocked.append("the binary changed")
+    blocked += build.differences(first_build, second_build)
     if campaign_valid is not True:
         blocked.append("the second campaign failed its own validation")
     if sealed_before_run is not True:
@@ -286,7 +285,7 @@ def confirm(group, item, first, second, permission):
         if native.groups(run["request"]).get(name) != group or not run["graded"][name]["refused"]:
             continue
         if not second:
-            found.append(confirmation(run["graded"][name], first_binary=run["binary"], permission=allowed))
+            found.append(confirmation(run["graded"][name], first_build=run["build_inputs"], permission=allowed))
             continue
         for other in second:
             valid = other["graded"] is not None
@@ -295,7 +294,7 @@ def confirm(group, item, first, second, permission):
             result = (next((item for item in other["graded"].values() if item["refused"]), other["graded"][name])
                       if valid else run["graded"][name])
             found.append(confirmation(
-                run["graded"][name], result, first_binary=run["binary"], second_binary=other["binary"], campaign_valid=valid,
+                run["graded"][name], result, first_build=run["build_inputs"], second_build=other["build_inputs"], campaign_valid=valid,
                 sealed_before_run=valid and instant(other["sealed_at"][name]) < instant(other["started_at"]),
                 attempts=len(second), permission=allowed))
     status = ("refused" if any(outcome["status"] == "refused" for outcome in found) else found[0]["status"])
@@ -361,7 +360,7 @@ def grade(output, draft_snapshot=None):
     for section, which in (("runs", "first"), ("confirmations", "second")):
         for entry in value[section]:
             coordinate = entry["retained"]
-            run = dict(run_id=coordinate["run_id"], retained=coordinate, binary=entry["executable_sha256"], graded=None,
+            run = dict(run_id=coordinate["run_id"], retained=coordinate, binary=entry["executable_sha256"], build_inputs=None, graded=None,
                        started_at=started_at(coordinate))
             with tempfile.TemporaryDirectory() as temporary:
                 try:

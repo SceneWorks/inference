@@ -21,7 +21,7 @@ from scripts.ci import glimmer_reference_history as history, glimmer_training_rm
 from scripts.ci import glimmer_training_forward as forward, glimmer_training_fp32 as fp32
 from scripts.ci import glimmer_training_reference as oracle, model_inference_proofs as native
 from scripts.ci import glimmer_native_misses as misses, glimmer_variants_artifact as variants
-from scripts.ci import glimmer_pass_rules_native as pass_rules
+from scripts.ci import glimmer_pass_rules_build as build, glimmer_pass_rules_native as pass_rules
 from scripts.ci.glimmer_quant_reference import mapping_block
 from scripts.ci.model_proof_inputs import assess_inputs, validate_contract
 from scripts.ci.model_proof_resources import metadata_policy_payload
@@ -776,6 +776,7 @@ def execute(doc):
         env.pop(key, None)
     env.update(RUSTC_WRAPPER='', CARGO_BUILD_JOBS='4', CUDA_DEVICE_ORDER='PCI_BUS_ID',
                CUBLAS_WORKSPACE_CONFIG=':4096:8', NVIDIA_TF32_OVERRIDE='0', CANDLE_LLM_CUDA_STREAM='own')
+    build.prepare(request, env)
     tools = native.verified_toolchain(env, root=ROOT)
     preparation = native.prepare_build(proof, env)
     write(work / 'toolchain.json', dict(tools=tools, preparation=preparation))
@@ -788,6 +789,7 @@ def execute(doc):
             or not binary.is_file() or not binary.resolve().is_relative_to(slot)):
         raise ValueError('unverified test compiler output')
     binary_sha = digest(binary)
+    build_inputs = build.record(request, native.command(proof, True), tools, discovery.read_text(encoding='utf-8'), ROOT, env)
     env.update(MODEL_INFERENCE_CASE_FQN=proof['fqn'], GLIMMER_BF16_DIR=str(snapshot),
                GLIMMER_TRAINING_MODE='numerical' if diagnostic else request['mode'], GLIMMER_TRAINING_OUTPUT_DIR=str(child),
                GLIMMER_TRAINING_CONTEXT=json.dumps(context), GLIMMER_TRAINING_REFERENCE_DIR=str(reference))
@@ -843,7 +845,8 @@ def execute(doc):
             # Only the numerical case has a miss table. Its tensors come from the published
             # synthetic job, never from prompts, draws or served adapters.
             temp = Path(os.environ['RUNNER_TEMP'])
-            misses.retain(error, temp / f'{NAME}-diagnostic-{run}-{attempt}', rows, doc, run, attempt, executable_sha256=binary_sha)
+            misses.retain(error, temp / f'{NAME}-diagnostic-{run}-{attempt}', rows, doc, run, attempt, executable_sha256=binary_sha,
+                          build_inputs=build_inputs)
             raise
         phase('reader-binding')
         verify_readers(doc, inputs, snapshot, reference, context['manifest'], child, result)

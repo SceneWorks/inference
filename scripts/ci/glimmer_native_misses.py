@@ -198,7 +198,7 @@ def files_of(root):
     return result
 
 
-def retain(error, folder, rows, document, run, attempt, *, executable_sha256=None, packet=None):
+def retain(error, folder, rows, document, run, attempt, *, executable_sha256=None, packet=None, build_inputs=None):
     """Write the miss table and the verified raw rows of one rejected run. Never masks the rejection.
 
     A run recorded for the v3 pass rules is retained the same way. Its table is empty because nobody graded it.
@@ -220,6 +220,8 @@ def retain(error, folder, rows, document, run, attempt, *, executable_sha256=Non
             generation=quant.read_json(entries["rows/native.json"])["generation"])
         if executable_sha256 is not None:
             details["executable_sha256"] = executable_sha256
+        if build_inputs is not None:
+            details["build_inputs"] = build_inputs
         if getattr(error, "recorded_only", False):
             details["recorded_only"] = True
         if hasattr(error, "pass_rules"):

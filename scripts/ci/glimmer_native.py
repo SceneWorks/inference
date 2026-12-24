@@ -38,6 +38,7 @@ from scripts.ci import glimmer_quant_native as quant_native, glimmer_quant_refer
 from scripts.ci import glimmer_quant_reference_artifact as quant_art, glimmer_reference_artifact as bf16_art
 from scripts.ci import glimmer_reference_history as history, glimmer_softmax_components as softmax
 from scripts.ci import glimmer_native_misses as misses, glimmer_pass_rules_native as pass_rules
+from scripts.ci import glimmer_pass_rules_build as build
 from scripts.ci import glimmer_variants_artifact as variants, model_inference_proofs as native
 from scripts.ci.model_proof_inputs import assess_inputs, validate_contract
 from scripts.ci.model_proof_resources import metadata_policy_payload
@@ -1286,7 +1287,7 @@ def execute(kind,document):
     child=(work if image_only or body_only or same_only or q8_only else out)/'rows';child.mkdir()
     diagnostic=root/f'{prefix}-diagnostic-{run}-{attempt}'/'unaccepted.json'
     diagnostics={'same_input_scratch_retained':True} if same_only else {}
-    executable_sha=None
+    executable_sha=build_inputs=None
     try:
         prior=parity.check_prior(request) if parity.active(document) else None
         previous=components.authenticate_prior(request) if components.FIELD in document else None
@@ -1312,6 +1313,7 @@ def execute(kind,document):
         env=offline_environment()
         if q8_previous is not None and ('MLX_METAL_GPU_ARCH' in env or 'MLX_METAL_NO_NAX' in env):
             raise ValueError('unsupported Metal architecture override for Q8 geometry diagnostic')
+        build.prepare(request,env)
         toolchain=native.verified_toolchain(env,root=ROOT)
         preparation=native.prepare_build(proof,env)
         env.pop('MODEL_INFERENCE_CASE_FQN',None)
@@ -1336,6 +1338,7 @@ def execute(kind,document):
         if not executable.is_absolute() or not executable.is_file() or not executable.resolve(strict=True).is_relative_to(slot):
             raise ValueError('native executable outside selected dev-host build slot')
         executable_sha=digest(executable)
+        build_inputs=build.record(request,discovery_argv,toolchain,(out/'discovery.stdout.log').read_text(encoding='utf-8'),ROOT,env)
         env.update(MODEL_INFERENCE_CASE_FQN=proof['fqn'],GLIMMER_NATIVE_PLAN=str(plan_path),GLIMMER_NATIVE_MODEL=str(model),
                    GLIMMER_NATIVE_OUTPUT=str(child),GLIMMER_NATIVE_PLAN_SHA256=plan_sha,GLIMMER_NATIVE_BINDINGS=canonical(bindings).decode().strip(),
                    GLIMMER_NATIVE_REFERENCE=str(roots[kind+'_reference']))
@@ -1461,7 +1464,7 @@ def execute(kind,document):
             quant_native.copy_diagnostics(work,out,diagnostic.parent,policy)
         packet=out/'selector-codebooks.json'
         misses.retain(error,diagnostic.parent,child,document,run,attempt,executable_sha256=executable_sha,
-                      packet=packet if packet.exists() else None)
+                      packet=packet if packet.exists() else None,build_inputs=build_inputs)
         raise
 
 

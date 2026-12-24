@@ -29,6 +29,7 @@ from scripts.media_campaign_supervisor import canonical
 
 FIELD = "pass_rules"
 SOURCES = tuple(f"scripts/ci/{name}.py" for name in (*sealed.MODULES, "glimmer_pass_rules_native", "glimmer_pass_rules_outcomes",
+                                                     "glimmer_pass_rules_build",
                                                      "glimmer_native_misses",
                                                      "glimmer_training_fp32", "glimmer_variants_artifact"))
 TRAINING = "glimmer-native-training"

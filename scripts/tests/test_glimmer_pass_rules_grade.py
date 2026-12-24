@@ -11,7 +11,8 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from scripts.ci import glimmer_pass_rules as rules, glimmer_pass_rules_grade as grader, glimmer_pass_rules_native as native
+from scripts.ci import glimmer_pass_rules as rules, glimmer_pass_rules_build as build, glimmer_pass_rules_grade as grader
+from scripts.ci import glimmer_pass_rules_native as native
 from scripts.ci import glimmer_pass_rules_outcomes as outcomes, glimmer_second_inputs as inputs
 from scripts.tests.test_glimmer_native import COORD, SOURCE, request as native_request
 from scripts.tests.test_glimmer_pass_rules import frozen, info, measured
@@ -27,6 +28,11 @@ def entry(run_id):
 def native_list(*runs, confirmations=(), **changes):
     return dict(dict(schema=grader.SCHEMA, source_sha=SOURCE, second_inputs=grader.SECOND_INPUTS, runs=[entry(run) for run in runs],
                      incomplete={}, confirmations=[entry(run) for run in confirmations]), **changes)
+
+
+def inputs_of_build(**changes):
+    empty = dict(toolchain={}, environment={}, prebuilt={}, reused=[])
+    return {**{key: empty.get(key, "same") for key in build.KEYS}, **changes}
 
 
 EXCUSED = dict(retained=dict(COORD, run_id=4), reason="the job was cancelled")
@@ -45,7 +51,7 @@ def run(run_id, graded=None, *, request=None, binary="e" * 64, accepted=False, *
     graded = graded or result()
     if "comparison" in graded:
         graded = dict(draft=graded)
-    return dict(dict(run_id=run_id, request=request, binary=binary, was_accepted=accepted, started_at=STARTED,
+    return dict(dict(run_id=run_id, request=request, binary=binary, build_inputs=inputs_of_build(), was_accepted=accepted, started_at=STARTED,
                      graded=graded, sealed_at=dict(draft=SEALED, adapter=SEALED)), **changes)
 
 
@@ -206,18 +212,32 @@ class OpenRun(unittest.TestCase):
                 grader.grade_run(entry(1), Path("x"), SOURCE, which)
 
 
+    def test_a_graded_run_carries_its_build_inputs(self):
+        opened = (dict(kind=native.TRAINING, accepted=False, build_inputs=inputs_of_build()), dict(request=training_request()), {})
+        with tempfile.TemporaryDirectory() as temporary:
+            rows = Path(temporary) / "retained/rows"
+            rows.mkdir(parents=True)
+            for name in native.TRAINING_FILES:
+                (rows / name).touch()
+            with patch.object(grader, "open_run", return_value=opened), patch.object(grader.subprocess, "run"), \
+                    patch.object(native, "bind_or_name", return_value={}), patch.object(native, "invalid", return_value=True), \
+                    patch.object(native, "not_graded", return_value={}), patch.object(native, "recheck"):
+                value = grader.grade_run(dict(entry(1), limits=dict(training=COORD)), Path(temporary), SOURCE, "first")
+        self.assertEqual(value["build_inputs"], inputs_of_build())
+
+
 class Confirmation(unittest.TestCase):
     def result(self, value=6., others=None, **changes):
         comparison = rules.grade("draft", frozen(), dict(a=measured(1.), b=measured(value)), **changes)
         return dict(comparison=comparison, others=others or dict(candidates=False))
 
     def confirm(self, first=None, second=None, **changes):
-        value = dict(first_binary="x", second_binary="x", campaign_valid=True, sealed_before_run=True)
+        value = dict(first_build=inputs_of_build(), second_build=inputs_of_build(), campaign_valid=True, sealed_before_run=True)
         return grader.confirmation(first or self.result(), second or self.result(1.), **{**value, **changes})["status"]
 
     def test_one_clean_confirmation(self):
         self.assertEqual(self.confirm(), "refused, then confirmed")
-        self.assertEqual(grader.confirmation(self.result(), first_binary="x")["status"], "refused, may be confirmed once")
+        self.assertEqual(grader.confirmation(self.result(), first_build=None)["status"], "refused, may be confirmed once")
 
     def test_the_factor_is_inclusive(self):
         self.assertEqual(grader.may_confirm(self.result(7.5)), [])
@@ -233,7 +253,7 @@ class Confirmation(unittest.TestCase):
         self.assertTrue(any("exact unit" in reason for reason in grader.may_confirm(dict(comparison=changed, others={}))))
 
     def test_every_other_condition_is_needed(self):
-        for changes in (dict(second_binary="y"), dict(second_binary=None), dict(campaign_valid=False), dict(sealed_before_run=False),
+        for changes in (dict(second_build=inputs_of_build(sources="other")), dict(second_build=None), dict(first_build=None), dict(campaign_valid=False), dict(sealed_before_run=False),
                         dict(attempts=2), dict(permission=False), dict(second=self.result(5.1)),
                         dict(second=self.result(1., dict(candidates=True)))):
             self.assertEqual(self.confirm(**changes), "refused", changes)
@@ -434,12 +454,16 @@ class Outcome(unittest.TestCase):
         self.assertEqual(self.status([run(1, result(6., others=dict(check="bad")))], [run(9)])[self.GROUP]["status"], "refused")
         # One of two refusals beyond the factor keeps the build refused.
         self.assertEqual(self.status([*near, run(2, result(7.6))], [run(9)])[self.GROUP]["status"], "refused")
-        for second in ([run(9, result(5.1))], [run(9, binary="f" * 64)], [run(9), run(10)], [run(9, started_at=SEALED)],
+        for second in ([run(9, result(5.1))], [run(9, build_inputs=inputs_of_build(units="other"))], [run(9), run(10)], [run(9, started_at=SEALED)],
                        [dict(run(9), graded=None, sealed_at=None)],
                        [run(9, dict(draft=result(), adapter=result(8., "adapter")))]):
             self.assertEqual(self.status(near, second)[self.GROUP]["status"], "refused", second)
-        unknown = [run(1, result(6.), binary=None)]
-        self.assertEqual(self.status(unknown, [run(9, binary=None)])[self.GROUP]["status"], "refused")
+        unknown = [run(1, result(6.), build_inputs=None)]
+        self.assertEqual(self.status(unknown, [run(9, build_inputs=None)])[self.GROUP]["status"], "refused")
+
+    def test_another_binary_from_the_same_inputs_can_confirm(self):
+        first, second = [run(1, result(6.))], [run(9, binary="f" * 64)]
+        self.assertEqual(self.status(first, second)[self.GROUP]["status"], "refused, then confirmed")
 
     def test_a_confirmation_needs_a_refused_build(self):
         for second in (run(9), run(9, request=native_request("draft", "mlx", "bf16", "native-bf16kv", with_adapter=False))):

@@ -39,6 +39,14 @@ maximum 0.20, cosine distance 0.005, KL, JS, NLL).
 - **The rules widen some current limits.** Section 8 says which and by how much.
 - An independent reviewer asked for changes to the first version of this document
   (commit `efb222dd6`). This version contains them. The reviewer used reference data only.
+- **Amendment 1, 2026-12-24.** It changes one condition of section 10.2 (b) and nothing else. The first locked version
+  (SHA-256 `0ab83bc3b51f43731158e1e678ce11d5dc24082a2b99220d86def50db7f333da`) said: "The binary is unchanged, proved
+  by its hash." Every job builds in its own folder and that path is compiled into the binary, so equal hashes cannot
+  be expected from two builds of the same source. The condition now compares what went into the build.
+  The coordinator decided this before any limit campaign had run and before any native result had been graded with these
+  rules. Only rehearsals had been started, and they compute no score. No formula, unit, seed, control, limit or ceiling
+  changed, and neither did the permission for the second training input. A file cannot contain its own hash, so the new
+  one is in `scripts/tests/test_glimmer_pass_rules.py` and in the message of the commit that made this change.
 
 ## 2. Words used here
 
@@ -689,7 +697,10 @@ There are two ways to close a refusal:
 - Every exceeded score is at most `1.5 * T`.
 - The refusal comes only from scores that have a `T`. A failed FP32 half, `check_math`, `verify_witnesses`, dtype record, RoPE table, candidate check, selector check or
   exact unit cannot be confirmed, because sampling noise in `T` cannot explain it. Only (a) closes it.
-- The binary is unchanged, proved by its hash. It must therefore accept the second input from the start.
+- The build inputs are unchanged, proved by hashes of: every source file that the test binary compiles (crate, vendor and Cargo source trees, build
+  scripts, kernels and included data), `Cargo.lock`, the toolchain and compiler versions including CUDA or Metal, features, profile, target, and
+  build-relevant environment variables. The binary hashes of both runs are still recorded and published. A run whose build inputs cannot be shown
+  equal fails the confirmation. The binary must therefore accept the second input from the start.
 - The second input has its own S, V0, A, B, D and controls, with the same `n`, ceilings and conditions as section 9. Its limits are sealed before the
   native confirmation run starts. The inputs and seeds are committed before any grading, so running this reference campaign only when it is needed leaves nothing to choose.
 - **Every** score passes on the second input, not only the one that was exceeded. Training must pass both halves.

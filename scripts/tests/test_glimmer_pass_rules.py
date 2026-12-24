@@ -12,7 +12,8 @@ sys.path.insert(0, str(ROOT))
 from scripts.ci import glimmer_pass_rules as rules, glimmer_pass_rules_units as units
 from scripts.ci import glimmer_second_inputs as inputs, glimmer_training_contract as contract
 
-DOCUMENT_SHA256 = "0ab83bc3b51f43731158e1e678ce11d5dc24082a2b99220d86def50db7f333da"
+# Amendment 1 changed only the binary condition of section 10.2. The first locked version was 0ab83bc3b51f43731158e1e678ce11d5dc24082a2b99220d86def50db7f333da.
+DOCUMENT_SHA256 = "8c444f7c9ad2dc6db8fbf43a409590de42473790ded3c843dca5974a0b91b483"
 INF = math.inf
 
 
