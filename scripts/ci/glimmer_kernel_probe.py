@@ -91,6 +91,8 @@ PACKED_NOTES = ('Products are those of the loaded model in layer 0, on the route
                 'tile_positions counts the values of a row that change with its place among 16 rows, for each place. All zero means '
                 'that a W4A4 row does not depend on its place or its neighbours.',
                 'packed_against_decoded compares the attention over the packed cache with the BF16 attention over its decoded rows.',
+                'INT4 decode steps, drafter blocks and prompts read their weights through one function, so a wrong weight value would change '
+                'all of them alike and not show here. The CUDA test kernels_repeat_the_reference_bits compares those values with the host.',
                 'Not tested here: adapters, grouped requests and left-padded caches, warm prefix caches, the local attention of these '
                 'modes, neighbours that are NaN or infinite, layers other than 0, and the v, attention gate and MLP up products.')
 FIXED = ('fixed_order_1_row', 'fixed_order_1_row_4_calls', 'fixed_order_4_rows')
