@@ -143,6 +143,11 @@ fn glimmer_verify_keys(
 // sequence of a wave, through products and an attention whose rows cannot affect each
 // other's bits. Prompts keep their own products, so each sequence of a wave prefills
 // alone, with the row counts of its single request (`decode::batch::PrefilledWave`).
+//
+// The W4A4 products of NVFP4 are the exception to "by construction". They run in cuBLASLt, whose
+// order is not ours to fix. Their launches always have 16 rows, padded with zeros, and a row kept
+// its bits at each of the 16 places beside any neighbours in the GPU probe (`tile_positions` all
+// zero, run 51650171823). That is a measurement of one cuBLASLt version, not a proof for others.
 fn glimmer_products() -> Products {
     // The arithmetic diagnostics read and replace the ordinary products and attention.
     #[cfg(feature = "model-inference-proof")]
@@ -8330,6 +8335,7 @@ pub(crate) mod tests {
     /// included, is asked for all rows at once, at most eight per launch, in every mode. A
     /// prompt keeps the ordinary products.
     #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
     fn glimmer_continuations_multiply_every_matrix_once_per_eight_rows() -> Result<()> {
         let calls = Calls::default();
         let mut model = glimmer_recorder(&calls, 1)?;
@@ -8355,6 +8361,9 @@ pub(crate) mod tests {
             assert_eq!(run(4, false)?, [4], "{mode:?} block");
             assert_eq!(run(9, false)?, [8, 1], "{mode:?} nine rows");
         }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED models::llama::tests::glimmer_continuations_multiply_every_matrix_once_per_eight_rows");
         Ok(())
     }
 
@@ -8377,6 +8386,7 @@ pub(crate) mod tests {
     /// request, and attends in every tile and decode step with the bits of that request's
     /// [`CausalLm::forward_step`]. A decode product takes at most eight sequences.
     #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
     fn glimmer_waves_run_each_sequence_like_its_own_request() -> Result<()> {
         use crate::decode::batch::{
             generate_batch, generate_embeds_batch, BatchRequest, EmbedsBatchRequest, LanePrompts,
@@ -8656,6 +8666,9 @@ pub(crate) mod tests {
             let refused = refused.expect_err("refused padding").to_string();
             assert!(refused.contains("a wave step needs"), "{pads:?}: {refused}");
         }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED models::llama::tests::glimmer_waves_run_each_sequence_like_its_own_request");
         Ok(())
     }
 
@@ -8669,6 +8682,7 @@ pub(crate) mod tests {
     /// A canceled request stops a drafted block inside its layers and takes back every
     /// row. An ordinary token still finishes, as in the other modes.
     #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
     fn a_canceled_glimmer_block_stops_in_its_layer_and_restores_the_cache() -> Result<()> {
         use crate::decode::cancel::{cancel_scope, CancelFlag};
         let calls = Calls::default();
@@ -8693,6 +8707,9 @@ pub(crate) mod tests {
         drop(scope);
         model.forward_step(&mut cache, StepRequest::all(&[1; 4]))?;
         assert_eq!(DecodeCache::len(&cache), 14);
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED models::llama::tests::a_canceled_glimmer_block_stops_in_its_layer_and_restores_the_cache");
         Ok(())
     }
 
@@ -8836,6 +8853,7 @@ pub(crate) mod tests {
     /// A continuation over a packed cache takes the fixed-order products and attention, which
     /// refuses a cache that does not end at the block. A prompt takes neither.
     #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
     fn glimmer_packed_layers_continue_in_fixed_order() -> Result<()> {
         let (base, rows, hidden) = (20, 9, 8);
         let calls = Calls::default();
@@ -8873,6 +8891,9 @@ pub(crate) mod tests {
         assert_eq!(run(fixed(base))?, [8, 1]);
         assert_eq!(run(StepAttention::Reference)?, [rows]);
         assert!(run(fixed(base + 1)).is_err());
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED models::llama::tests::glimmer_packed_layers_continue_in_fixed_order");
         Ok(())
     }
 

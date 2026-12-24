@@ -324371,5 +324371,209 @@
       "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests.rs::provider::glimmer::tests::glimmer_synthetic_waves_match_single_requests",
       "requirements": []
     }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "models::llama::tests::glimmer_continuations_multiply_every_matrix_once_per_eight_rows",
+    "source": "crates/llm/candle-llm/src/models/llama.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/models/llama.rs::models::llama::tests::glimmer_continuations_multiply_every_matrix_once_per_eight_rows; source setup helpers=glimmer_recorder,recorder_layer; source-bound asset/control facts below",
+    "configuration_source": "crates/llm/candle-llm/src/models/llama.rs::models::llama::tests::glimmer_continuations_multiply_every_matrix_once_per_eight_rows",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/models/llama.rs::models::llama::tests::glimmer_continuations_multiply_every_matrix_once_per_eight_rows",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "models::llama::tests::glimmer_waves_run_each_sequence_like_its_own_request",
+    "source": "crates/llm/candle-llm/src/models/llama.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/models/llama.rs::models::llama::tests::glimmer_waves_run_each_sequence_like_its_own_request; source setup helpers=glimmer_recorder,recorder_layer; source-bound asset/control facts below",
+    "configuration_source": "crates/llm/candle-llm/src/models/llama.rs::models::llama::tests::glimmer_waves_run_each_sequence_like_its_own_request",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/models/llama.rs::models::llama::tests::glimmer_waves_run_each_sequence_like_its_own_request",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "models::llama::tests::a_canceled_glimmer_block_stops_in_its_layer_and_restores_the_cache",
+    "source": "crates/llm/candle-llm/src/models/llama.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/models/llama.rs::models::llama::tests::a_canceled_glimmer_block_stops_in_its_layer_and_restores_the_cache; source setup helpers=glimmer_recorder,recorder_layer; source-bound asset/control facts below",
+    "configuration_source": "crates/llm/candle-llm/src/models/llama.rs::models::llama::tests::a_canceled_glimmer_block_stops_in_its_layer_and_restores_the_cache",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/models/llama.rs::models::llama::tests::a_canceled_glimmer_block_stops_in_its_layer_and_restores_the_cache",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "models::llama::tests::glimmer_packed_layers_continue_in_fixed_order",
+    "source": "crates/llm/candle-llm/src/models/llama.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/models/llama.rs::models::llama::tests::glimmer_packed_layers_continue_in_fixed_order; source setup helpers=recorder_layer,glimmer_int4_fixture; source-bound asset/control facts below",
+    "configuration_source": "crates/llm/candle-llm/src/models/llama.rs::models::llama::tests::glimmer_packed_layers_continue_in_fixed_order",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/models/llama.rs::models::llama::tests::glimmer_packed_layers_continue_in_fixed_order",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "provider::glimmer::tests::glimmer_prefill_leaves_the_draft_context_of_a_prefill_without_skips",
+    "source": "crates/llm/candle-llm/src/provider/glimmer/tests.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/provider/glimmer/tests.rs::provider::glimmer::tests::glimmer_prefill_leaves_the_draft_context_of_a_prefill_without_skips; source setup helpers=recorder_target,position_tower,context_recorder_draft; source-bound asset/control facts below",
+    "configuration_source": "crates/llm/candle-llm/src/provider/glimmer/tests.rs::provider::glimmer::tests::glimmer_prefill_leaves_the_draft_context_of_a_prefill_without_skips",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests.rs::provider::glimmer::tests::glimmer_prefill_leaves_the_draft_context_of_a_prefill_without_skips",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "provider::glimmer::tests::glimmer_tiles_do_not_depend_on_the_prefix_cache",
+    "source": "crates/llm/candle-llm/src/provider/glimmer/tests.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/provider/glimmer/tests.rs::provider::glimmer::tests::glimmer_tiles_do_not_depend_on_the_prefix_cache; source setup helpers=glimmer_recorder,position_tower,context_recorder_draft; source-bound asset/control facts below",
+    "configuration_source": "crates/llm/candle-llm/src/provider/glimmer/tests.rs::provider::glimmer::tests::glimmer_tiles_do_not_depend_on_the_prefix_cache",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests.rs::provider::glimmer::tests::glimmer_tiles_do_not_depend_on_the_prefix_cache",
+      "requirements": []
+    }
   }
 ]

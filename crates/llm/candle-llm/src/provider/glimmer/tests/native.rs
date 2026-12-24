@@ -313,10 +313,10 @@ fn check_stream(out: &TextLlmOutput, stream: &[CoreEvent]) {
 }
 
 /// Keep the same lane order, padding and reductions when testing whether
-/// adding the explicit single changes any Off lane. BF16 and W8A16 waves also
-/// promise the bits of the single request (decode/batch.rs). The other modes
-/// multiply all lanes at once, which can flip a near-tie between B=3 and B=1.
-/// Glimmer always reasons and applies the schema only to the final answer.
+/// adding the explicit single changes any Off lane. Every mode also promises
+/// the bits of the single request (decode/batch.rs); the caller compares those
+/// tokens and events. Glimmer always reasons and applies the schema only to the
+/// final answer.
 fn check_off_lane(
     mixed: (&TextLlmOutput, &[CoreEvent]),
     plain: (&TextLlmOutput, &[CoreEvent]),

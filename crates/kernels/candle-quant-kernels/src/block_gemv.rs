@@ -265,8 +265,9 @@ pub fn quantize_rows(x: &Tensor) -> Result<(Tensor, Tensor)> {
                 let largest = row.iter().fold(0f32, |m, v| m.max(v.abs()));
                 let scale = f16::from_f32((largest / 127.).max(MIN_ACTIVATION_SCALE)).to_f32();
                 scales.push(scale);
+                // Adding zero turns -0 into the +0 of the kernel.
                 codes.extend(row.iter().map(|v| {
-                    half::bf16::from_f32((v / scale).round_ties_even().clamp(-127., 127.))
+                    half::bf16::from_f32((v / scale).round_ties_even().clamp(-127., 127.) + 0.)
                 }));
             }
             Ok((
@@ -939,13 +940,19 @@ mod tests {
         };
         // Scales 1, the F16 below 2^-24 and its own maximum. The largest value lies far away.
         let mut first = row([0.5, 1.5, 2.5, -0.5, -1.5, 126.]);
+        first[6] = bf16::from_f32(-0.25);
         first[299] = bf16::from_f32(-127.);
         let tiny = row([0., 1e-9, -1e-9, 0., 0., 0.]);
         let third = row([1., -1., 0.5, 0.25, 0., 0.]);
         let x = Tensor::from_vec([first, tiny, third].concat(), (3, 300), dev)?;
         let (codes, scales) = quantize_rows(&x)?;
         let codes = codes.to_dtype(DType::F32)?.to_vec2::<f32>()?;
-        assert_eq!(codes[0][..6], [0., 2., 2., 0., -2., 126.]);
+        assert_eq!(codes[0][..7], [0., 2., 2., 0., -2., 126., 0.]);
+        // `==` does not tell -0 from the kernel's +0.
+        assert!(codes
+            .iter()
+            .flatten()
+            .all(|v| *v != 0. || v.is_sign_positive()));
         assert_eq!(codes[0][299], -127.);
         assert_eq!(codes[1], vec![0.; 300]);
         assert_eq!(codes[2][..4], [127., -127., 64., 32.]);

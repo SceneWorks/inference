@@ -365,15 +365,16 @@ pub(super) fn request_bytes(
 }
 
 /// A conservative upper bound on one live block. Folded GQA clamps the
-/// score tile independently of context. Its mask is built on the host in f32,
-/// then cast; count four f32 score-sized buffers for mask, scores and softmax.
+/// score tile independently of context. Its mask is built in f32, then
+/// cast; count four f32 score-sized buffers for mask, scores and softmax.
 /// Only a wrapped local K/V view needs reassembly. Charge the residual and
 /// FP32 norm temporaries beside gate/up, attention, logits, and vision even
 /// though these operations execute serially.
 ///
-/// Continuations need less than this: their weight products use
-/// no scratch, a LoRA residual stays within the factors' own per-row workspace,
-/// and [`attention_bytes`] covers their attention.
+/// Continuations need less than this: beside their output, their weight products hold at most
+/// one copy of their input, as eight-bit activation codes or padded to 16 rows. A LoRA residual
+/// stays within the factors' own per-row workspace, and [`attention_bytes`] or
+/// [`packed_step_bytes`] covers their attention.
 fn row_bytes(model: &CausalLm, route: DecodeRoute, prompt: usize, max_new: u32) -> Option<u64> {
     let step = route.drafts() as usize + 1;
     let total = prompt
@@ -565,8 +566,7 @@ pub(super) fn pre_vision_len(ids: &[i32]) -> usize {
         .unwrap_or(0)
 }
 
-/// Near-tail snapshots of the modes whose snapshots stay on the tile grid
-/// ([`tile_boundaries`]).
+/// Near-tail snapshots, which stay on the tile grid ([`tile_boundaries`]).
 pub(super) const TILE_NEAR_TAIL: NearTailConfig = NearTailConfig {
     min_span: 256,
     margin: 64,
@@ -618,9 +618,9 @@ fn draft_read_at(planned: &[PlannedBoundary], first: usize, end: usize, prompt: 
 /// Text before the first media item ends its tiles at multiples of [`GLIMMER_BLOCK`] and at
 /// that item. Every later media item or run of text starts a tile of its own and is cut every
 /// [`GLIMMER_BLOCK`] rows from there. No snapshot lies past the start of the first item, so
-/// every prefill computes those rows itself. In the modes of [`tile_boundaries`] the tiles
-/// therefore depend on the prompt alone. In the others, a captured or restored boundary also
-/// ends one.
+/// every prefill computes those rows itself. A captured or restored boundary also ends a tile,
+/// but [`tile_boundaries`] puts all of them where one ends already, so the tiles depend on the
+/// prompt alone.
 struct Tiles<'a> {
     ids: &'a [i32],
     /// The items not yet reached.

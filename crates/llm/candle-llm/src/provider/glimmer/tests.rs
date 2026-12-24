@@ -142,6 +142,7 @@ fn glimmer_prefill_skips_only_the_draft_rows_nothing_reads() {
 /// operands hold no weights: skipping leaves every state read from the draft
 /// context as it is when each tile is appended.
 #[test]
+#[ignore = "model inference; explicit model-proof workflow"]
 fn glimmer_prefill_leaves_the_draft_context_of_a_prefill_without_skips() {
     use crate::models::{block_draft::tests as fixture, llama, BlockDraftContext};
     let cpu = &candle_core::Device::Cpu;
@@ -295,6 +296,9 @@ fn glimmer_prefill_leaves_the_draft_context_of_a_prefill_without_skips() {
         }
         assert!(same(&live, &full), "commit after {ends:?}");
     }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::glimmer_prefill_leaves_the_draft_context_of_a_prefill_without_skips");
 }
 
 /// Snapshots stay between whole tiles, and none that a multi-turn chat relies on is lost.
@@ -420,6 +424,7 @@ fn restore(ids: &[i32], snapshot: Boundary, cache: &mut StepKvCache) -> usize {
 /// snapshots, continues any of them or feeds a draft. That holds for every tile after an
 /// image too.
 #[test]
+#[ignore = "model inference; explicit model-proof workflow"]
 fn glimmer_tiles_do_not_depend_on_the_prefix_cache() {
     use crate::models::block_draft::{tests as fixture, BlockDraftContext};
     use crate::models::llama::tests as llama;
@@ -497,6 +502,9 @@ fn glimmer_tiles_do_not_depend_on_the_prefix_cache() {
             assert_eq!(tiles, sizes[at / GLIMMER_BLOCK..], "{prompt} from {at}");
         }
     }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::glimmer_tiles_do_not_depend_on_the_prefix_cache");
 }
 
 /// On a small model of random weights in the BF16 mode, computed in FP32 because the CPU has

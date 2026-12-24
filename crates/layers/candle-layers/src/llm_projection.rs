@@ -2003,8 +2003,13 @@ impl Projection {
     /// [`Self::forward`] multiplies a dense weight through cuBLAS, which rounds in an order that
     /// depends on the row count. Here a dense weight goes through
     /// [`candle_quant_kernels::block_gemv`]. A checkpoint-native operator is called with at most
-    /// [`MAX_ROWS`](candle_quant_kernels::block_gemv::MAX_ROWS) rows; the Glimmer W8A16 operator
-    /// runs its fixed-order product for these. Other representations are refused.
+    /// [`MAX_ROWS`](candle_quant_kernels::block_gemv::MAX_ROWS) rows, for which the Glimmer
+    /// operators keep each row's bits. Other representations are refused.
+    ///
+    /// The W4A4 operator of Glimmer NVFP4 runs in cuBLASLt, whose order nothing here fixes. It
+    /// pads every launch to 16 rows. That a row's bits then depend neither on its place nor on its
+    /// neighbours was measured (`tile_positions` all zero in probe run 51650171823), and is not
+    /// proved for another cuBLASLt version.
     pub fn forward_fixed_order(&self, x: &Tensor) -> Result<Tensor> {
         use candle_quant_kernels::block_gemv;
         match self {

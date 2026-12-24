@@ -42,7 +42,7 @@ PRODUCTS = {'self_attn.q_proj': (4096, 6656), 'self_attn.gate_proj': (4096, 6656
 COVERAGE_NOTE = ('A tested layer 0 matrix stands for other products and layers only by shape and storage; their own weights were not '
                  'multiplied. W8A16 dense products are measured with its cuBLAS workspace, not taken from the BF16 run. Adapter '
                  'factors and attention operands are generated, and draft model products are not tested. NVFP4 packs every listed '
-                 'product and verifies them in one batch, so its run tests none.')
+                 'product, so its run tests none here; the packed probe tests them.')
 FOUR_READS_NOTE = ('This kernel reads the whole matrix once per row, four times here. It does not measure a kernel that reads the '
                    'weights once per block.')
 BOUNDS_NOTE = ('Derived, not measured: a fixed-order kernel reading the weights once per four-row block. Best is the measured one-row '
@@ -79,7 +79,9 @@ PACKED_NOTES = ('Products are those of the loaded model in layer 0, on the route
                 'prompt_tile holds the product of a prompt tile, here of 16 rows. It may round differently from a decode step.',
                 'tile_positions counts the values of a row that change with its place among 16 rows, for each place. All zero means '
                 'that a W4A4 row does not depend on its place or its neighbours.',
-                'packed_against_decoded compares the attention over the packed cache with the BF16 attention over its decoded rows.')
+                'packed_against_decoded compares the attention over the packed cache with the BF16 attention over its decoded rows.',
+                'Not tested here: adapters, grouped requests and left-padded caches, warm prefix caches, the local attention of these '
+                'modes, neighbours that are NaN or infinite, layers other than 0, and the v, attention gate and MLP up products.')
 FIXED = ('fixed_order_1_row', 'fixed_order_1_row_4_calls', 'fixed_order_4_rows')
 SHARED_COMPARISONS = {'shared_read_1_row_repeated'} | {f'shared_read_{rows}_rows' for rows in SHARED_ROWS[1:]} | {
     f'shared_read_{rows}_rows_{neighbours}_{position}' for rows in SHARED_ROWS[1:] for neighbours in NEIGHBOURS
