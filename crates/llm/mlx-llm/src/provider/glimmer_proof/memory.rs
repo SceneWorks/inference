@@ -86,10 +86,10 @@ pub(super) fn check_profiles(
             "mlx_q8",
             Variant::MlxQ8,
             dense.len() + affine,
-            70_847_131_512,
+            70_847_459_192,
             66,
         ),
-        ("int4", Variant::Int4, int4.len(), 45_808_538_696, 56),
+        ("int4", Variant::Int4, int4.len(), 45_808_866_376, 56),
     ] {
         let files = manifest["builds"]
             .as_array()
@@ -147,9 +147,9 @@ pub(super) fn check_profiles(
             let retained =
                 plan.payload_bytes() + crate::primitives::weights::MATERIALIZE_PACE_SLACK_BYTES;
             let serving = load + retained + views + workspace + capture + draft_request;
-            assert_eq!(draft_request, 761_569_024);
-            assert_eq!(serving, 88_886_317_000);
-            assert_eq!(serving + factors, 90_563_600_328);
+            assert_eq!(draft_request, 761_896_704);
+            assert_eq!(serving, 88_886_644_680);
+            assert_eq!(serving + factors, 90_563_928_008);
             let after_load = tower + views + workspace + capture + draft_request + factors;
             assert_eq!((85_u64 << 30) - after_load, BF16_DRAFT_SETTLED_MAX);
             assert!(loading.max(serving + factors) <= 85 << 30);
@@ -243,7 +243,7 @@ pub(super) fn check_profiles(
             )
             .unwrap();
             let staged_peak = peak - load + staged_load;
-            assert_eq!(staged_peak, 35_914_497_912);
+            assert_eq!(staged_peak, 35_914_825_592);
             assert!(staged_peak <= 34 << 30);
         }
     }

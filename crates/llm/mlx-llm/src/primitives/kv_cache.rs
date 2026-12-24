@@ -372,7 +372,7 @@ impl LayerSlot {
 
 /// The capacity of a local layer that holds `len` rows: whole blocks up to its `width`, so a window
 /// that fills does not leave a buffer of every size behind.
-fn window_room(len: i32, width: i32, block: i32) -> i32 {
+pub(crate) fn window_room(len: i32, width: i32, block: i32) -> i32 {
     ((len + block - 1) / block * block).min(width).max(len)
 }
 

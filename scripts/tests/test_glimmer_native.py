@@ -156,10 +156,10 @@ class NativeGlimmerMetadata(unittest.TestCase):
         runtime=dict(draft_revision='a',draft_sha256='b',draft_precision='bf16',adapter_digest=value['adapter_digest'],
                      adapter_origin='bf16',adapter_base_revision='c',bf16_transfer='qualified',adapter_transfer_refusal=None)
         with mock.patch.object(controller.quant_native,'verify_runtime'):
-            for observed in (None,False,0,-1,63_252_522_177):
+            for observed in (None,False,0,-1,63_252_194_497):
                 with self.assertRaisesRegex(ValueError,'verified room'):
                     controller.verify_runtime(doc,dict(runtime,settled_load_footprint_bytes=observed),runs)
-            controller.verify_runtime(doc,dict(runtime,settled_load_footprint_bytes=63_252_522_176),runs)
+            controller.verify_runtime(doc,dict(runtime,settled_load_footprint_bytes=63_252_194_496),runs)
         proof=(controller.ROOT/'crates/llm/mlx-llm/src/provider/glimmer_proof.rs').read_text(encoding='utf-8')
         limit,=re.findall(r'BF16_DRAFT_SETTLED_MAX: u64 = ([0-9_]+);',proof)
         self.assertEqual(int(limit),controller.BF16_DRAFT_SETTLED_MAX)

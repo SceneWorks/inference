@@ -1,6 +1,11 @@
 use super::*;
+use core_llm::glimmer::{
+    int4::Execution::W4A16,
+    source::{Kv, Mode},
+};
 
-const PIECE: u64 = PAGE;
+/// Metal allocates whole pages.
+const PIECE: u64 = 16 << 10;
 
 /// MLX's buffer cache: an array takes the smallest freed buffer that is large enough and not more
 /// than twice the size or two pages larger. Otherwise it takes new memory.
@@ -12,6 +17,8 @@ struct Cache {
     peak: u64,
     /// The local K/V of 39 layers.
     windows: Vec<u64>,
+    /// The K/V of the draft's context.
+    draft: Vec<u64>,
 }
 
 impl Cache {
@@ -77,6 +84,108 @@ impl Cache {
         self.free(live);
     }
 
+    /// An INT4 step decodes one weight tile and one tile of global keys after the other and waits for
+    /// each. That frees a tile's buffers but leaves them in the cache, and tiles differ in size.
+    fn int4_step(&mut self, kv: Kv, rows: u64, keys: u64, window: u64) {
+        for (columns, products) in [
+            (6656, vec![19968, 4096, 256, core_llm::glimmer::VOCAB_SIZE]),
+            (19968, vec![6656]),
+            (4096, vec![6656]),
+        ] {
+            self.weight_tiles(columns, &products);
+        }
+        // One whole tile, then those that the rows of the block end in. A row decodes the part of a
+        // tile that its own step has; rows that see the whole tile share one decoding.
+        let cached = keys - rows;
+        let last = [cached, keys - 1].map(|key| key / KEYS * KEYS);
+        let firsts = std::collections::BTreeSet::from([0, last[0], last[1]]);
+        for first in firsts.into_iter().filter(|_| kv == Kv::Int4) {
+            let seen: Vec<_> = (cached + 1..=keys)
+                .filter(|&end| end > first)
+                .map(|end| (end - first).min(KEYS))
+                .collect();
+            let mut decoded = seen.clone();
+            decoded.dedup();
+            let mut live = Vec::new();
+            for keys in decoded {
+                // K and V: codes, scales, FP32 steps and BF16 values, then both widened.
+                for bytes in [512, 1024, 1024, 1024, 1024, 512, 1024, 1024] {
+                    live.push(self.alloc(bytes * keys));
+                }
+            }
+            for keys in seen {
+                // Scores, masked and normalized, and the weights that multiply V.
+                for _ in 0..5 {
+                    live.push(self.alloc(128 * keys));
+                }
+            }
+            self.free(live);
+        }
+        self.bf16_step(rows, keys, window);
+    }
+
+    /// The tiles of matrices with `columns` columns. MLX frees the arrays of a tile together, when
+    /// its command buffer completes. The bytes are those of an array per weight: the codes as FP32
+    /// bytes and two arrays that split them, both halves joined, the BF16 weights and their FP32
+    /// copy. The other operations write into their operand.
+    fn weight_tiles(&mut self, columns: usize, products: &[usize]) {
+        let stride = (4 << 20) / columns;
+        for &n in products {
+            for rows in [stride.min(n), n % stride] {
+                let live = [2, 2, 2, 4, 2, 4]
+                    .map(|bytes| self.alloc((bytes * rows * columns) as u64))
+                    .to_vec();
+                self.free(live);
+            }
+        }
+    }
+
+    /// The draft appends `fed` rows to its context of then `context` rows and proposes `depth`
+    /// drafts from its whole block. The old context is alive until the new one is computed.
+    fn propose(&mut self, fed: u64, context: u64, depth: u64, room: [u64; 2], tiles: bool) {
+        if tiles {
+            for (columns, products) in [
+                (33280, vec![6656]),
+                (6656, vec![1024, 4096, 1664, 19968]),
+                (4096, vec![6656]),
+                (19968, vec![6656]),
+            ] {
+                self.weight_tiles(columns, &products);
+            }
+        }
+        let mut live = vec![self.alloc(2 * 33280 * fed)];
+        for bytes in [2, 4, 2] {
+            live.push(self.alloc(bytes * 6656 * fed));
+        }
+        for _ in 0..5 {
+            for bytes in [2, 4, 4, 2, 2] {
+                live.push(self.alloc(bytes * 1024 * fed));
+            }
+        }
+        let new: Vec<_> = (0..10).map(|_| self.alloc(2048 * room[0])).collect();
+        live.append(&mut self.draft);
+        self.draft = new;
+        live.extend(
+            (0..10)
+                .map(|_| self.alloc(2048 * room[1]))
+                .collect::<Vec<_>>(),
+        );
+        for _ in 0..5 {
+            // Queries, keys, values, both convolutions, attention, MLP, sums and norms.
+            for (bytes, width) in [(12, 4096), (12, 1024), (2, 1024), (12, 1664)]
+                .into_iter()
+                .chain([(4, 4096), (6, 19968), (24, 6656), (2, 6656)])
+            {
+                live.push(self.alloc(bytes * width * DRAFT_BLOCK));
+            }
+        }
+        for bytes in [2, 4, 4, 4, 4] {
+            live.push(self.alloc(bytes * depth * core_llm::glimmer::VOCAB_SIZE as u64));
+        }
+        self.free(live);
+        assert!(context <= room[0] && context + DRAFT_BLOCK <= room[1]);
+    }
+
     fn others(&mut self, rows: u64, keys: u64, window: u64, live: &mut Vec<u64>) {
         for _ in 0..11 {
             for width in [6656, 19968, 19968, 19968, 6656, 4096, 256, 256, 4096, 6656] {
@@ -112,6 +221,30 @@ impl Cache {
     }
 }
 
+/// The rows of a proposed block, whatever its depth, and the context rows it sees.
+const DRAFT_BLOCK: u64 = 16;
+const DRAFT_CONTEXT: u64 = WINDOW - 1;
+
+/// The room of the draft's context K/V and of the K/V a block joins to them, by blocks of `block`.
+fn draft_room(rows: u64, block: u64) -> [u64; 2] {
+    [0, DRAFT_BLOCK].map(|t| (rows + t).next_multiple_of(block).min(DRAFT_CONTEXT + t))
+}
+
+/// The official draft of a target.
+fn draft_plan(int4: bool) -> core_llm::glimmer::draft::DraftPlan {
+    use core_llm::adapter::glimmer::Variant;
+    use core_llm::glimmer::draft::{DraftPlan, DraftTier};
+    let (target, tier, raw) = if int4 {
+        let raw = include_str!("../../../../../contracts/core-llm/src/glimmer/draft/int4.json");
+        (Variant::Int4, DraftTier::Int4, raw)
+    } else {
+        let raw = include_str!("../../../../../contracts/core-llm/src/glimmer/draft/bf16.json");
+        (Variant::Bf16, DraftTier::Bf16, raw)
+    };
+    let raw = serde_json::from_str(raw).unwrap();
+    DraftPlan::new(target, core_llm::DecodeBackend::Mlx, tier, &raw).unwrap()
+}
+
 /// What the price holds for the local K/V in use.
 fn windows_in_use(end: u64) -> u64 {
     39 * 1024 * end.next_multiple_of(KEYS).min(WINDOW)
@@ -127,7 +260,7 @@ fn run(
     [periodic, check]: [bool; 2],
 ) -> (u64, u64, usize) {
     let width = *rows.iter().max().unwrap() as u32 - 1;
-    let prices = crate::provider::glimmer::test_step_prices(prompt, new, width);
+    let prices = crate::provider::glimmer::test_step_prices(prompt, new, width, None);
     let _held = StepMemory::begin(prices);
     let mut cache = Cache::default();
     let end = prompt as u64 + u64::from(new);
@@ -193,7 +326,9 @@ fn cached_sizes_stay_inside_the_price() {
 #[test]
 fn growing_local_windows_fit_the_bf16_price() {
     for (rows, block, fits) in [(1, KEYS, true), (4, KEYS, true), (1, 1, false)] {
-        let price = crate::provider::glimmer::test_bf16_step_price(20, 2_048, rows as u32 - 1);
+        let mode = core_llm::glimmer::source::Mode::Bf16;
+        let width = rows as u32 - 1;
+        let price = crate::provider::glimmer::test_step_price(mode, 20, 2_048, width, None);
         let mut cache = Cache::default();
         cache.windows(20, block);
         let mut release = crate::decode::BufferRelease::new();
@@ -209,6 +344,104 @@ fn growing_local_windows_fit_the_bf16_price() {
     }
 }
 
+/// Drafted steps of a 20-token prompt. `kept` says how many tokens each verified block keeps.
+/// Returns the peak, the price and, on MLX Q8, the releases that its check asked for.
+fn drafted(
+    mode: Mode,
+    new: u32,
+    rows: &[u64],
+    kept: impl Fn(u64) -> u64,
+    block: u64,
+) -> (u64, u64, usize) {
+    let int4 = matches!(mode, Mode::Int4 { .. });
+    let plan = draft_plan(int4);
+    let width = *rows.iter().max().unwrap() as u32 - 1;
+    let end = 20 + u64::from(new);
+    let prices = crate::provider::glimmer::test_step_prices(20, new, width, Some(&plan));
+    let held = (mode == Mode::MlxQ8).then(|| StepMemory::begin(prices));
+    let price = match held {
+        Some(_) => prices.limit + windows_in_use(end),
+        None => crate::provider::glimmer::test_step_price(mode, 20, new, width, Some(&plan)),
+    };
+    let mut cache = Cache::default();
+    cache.windows(20, KEYS);
+    let mut release = crate::decode::BufferRelease::new();
+    release.count(1);
+    let (mut keys, mut fed) = (20, 20);
+    for &rows in rows.iter().cycle() {
+        if keys + rows > end {
+            break;
+        }
+        let context = keys.min(DRAFT_CONTEXT);
+        let room = draft_room(context, block);
+        let ((), asked) = recorded(|| {
+            before_draft_keys(room[0], room[1]).unwrap();
+            before_draft_rows(DRAFT_BLOCK).unwrap();
+        });
+        if !asked.is_empty() {
+            cache.clear();
+        }
+        cache.propose(fed, context, rows - 1, room, int4);
+        let ((), asked) = recorded(|| before_step(rows, &[keys + rows]).unwrap());
+        if !asked.is_empty() {
+            cache.clear();
+        }
+        match mode {
+            Mode::MlxQ8 => cache.step(rows, keys + rows, WHOLE),
+            Mode::Bf16 => cache.bf16_step(rows, keys + rows, KEYS),
+            Mode::Int4 { kv, .. } => cache.int4_step(kv, rows, keys + rows, KEYS),
+            _ => unreachable!("not an MLX build"),
+        }
+        fed = kept(rows);
+        keys += fed;
+        if keys > WINDOW {
+            // A full window is cut back to its kept rows.
+            cache.windows(keys, KEYS);
+        }
+        if release.count(fed as usize) {
+            cache.clear();
+        }
+    }
+    (cache.peak, price, StepMemory::releases())
+}
+
+/// The draft's context grows with every step too. BF16 and INT4 have only the periodic release.
+/// Without room for whole blocks, the K/V of the draft pass their price.
+#[test]
+fn drafted_steps_stay_inside_the_price() {
+    // W4A8 costs the same steps and has the larger price.
+    let int4 = [Kv::Int4, Kv::Bf16].map(|kv| Mode::Int4 {
+        activation: W4A16,
+        kv,
+    });
+    let modes = [Mode::Bf16, Mode::MlxQ8].into_iter().chain(int4);
+    for mode in modes {
+        for new in [2_048, 4_096] {
+            for (name, rows) in [
+                ("1", &[2][..]),
+                ("3", &[4]),
+                ("12", &[13]),
+                ("changing", CHANGING),
+            ] {
+                for (keeps, all) in [("all", true), ("one", false)] {
+                    let kept = |rows| if all { rows } else { 1 };
+                    let (peak, price, releases) = drafted(mode, new, rows, kept, KEYS);
+                    println!(
+                        "{mode:?} 20 + {new}, depth {name}, keeps {keeps}: {} of {} MB, {releases} releases",
+                        peak / 1_000_000, price / 1_000_000
+                    );
+                    assert!(peak <= price, "{mode:?} {new} {name} {keeps}");
+                }
+            }
+            if mode != Mode::MlxQ8 {
+                let (peak, price, _) = drafted(mode, new, CHANGING, |rows| rows, 1);
+                println!("{} MB without blocks", peak / 1_000_000);
+                assert!(peak > price, "{mode:?} {new}");
+            }
+        }
+    }
+}
+
 /// Widening to whole key blocks removes most of the growth between two periodic releases.
 #[test]
 fn whole_key_blocks_leave_fewer_sizes_behind() {
@@ -221,7 +454,7 @@ fn whole_key_blocks_leave_fewer_sizes_behind() {
 /// A step releases before it brings a new size, never because it repeats one.
 #[test]
 fn a_release_needs_a_new_size() {
-    let prices = crate::provider::glimmer::test_step_prices(126_976, 4_096, 12);
+    let prices = crate::provider::glimmer::test_step_prices(126_976, 4_096, 12, None);
     let _held = StepMemory::begin(prices);
     let step = |rows, keys: &[u64]| recorded(|| before_step(rows, keys).unwrap()).1.len();
     for _ in 0..100 {
@@ -238,7 +471,7 @@ fn a_release_needs_a_new_size() {
 /// A step counts the new copy of every local K/V and three FP32 copies of its logits.
 #[test]
 fn local_windows_and_logits_are_counted() {
-    let mut prices = crate::provider::glimmer::test_step_prices(20, 4_096, 3);
+    let mut prices = crate::provider::glimmer::test_step_prices(20, 4_096, 3, None);
     prices.limit = u64::MAX;
     let _held = StepMemory::begin(prices);
     let mut rest = Vec::new();
@@ -268,14 +501,15 @@ fn local_windows_and_logits_are_counted() {
 /// The draft's context grows too.
 #[test]
 fn a_growing_draft_context_is_counted() {
-    let mut prices = crate::provider::glimmer::test_step_prices(20, 2_048, 1);
+    let mut prices = crate::provider::glimmer::test_step_prices(20, 2_048, 1, None);
     prices.draft_key = 8 << 10;
     prices.draft_row = 1 << 20;
     prices.limit = 64 << 20;
     let _held = StepMemory::begin(prices);
     let releases = (20..2_000)
         .filter(|&rows| {
-            let (out, asked) = recorded(|| before_draft_keys(rows, 2_048));
+            let [context, joined] = draft_room(rows, KEYS);
+            let (out, asked) = recorded(|| before_draft_keys(context, joined));
             out.unwrap();
             !asked.is_empty()
         })
@@ -294,7 +528,7 @@ fn every_step_of_the_model_asks_first() {
     mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
         let model = crate::provider::tests::synthetic_causal_model(8, 1, 2, 1, 4);
         let model = lazy_model(model).unwrap();
-        let mut prices = crate::provider::glimmer::test_step_prices(20, 64, 3);
+        let mut prices = crate::provider::glimmer::test_step_prices(20, 64, 3, None);
         // Nothing fits beside another size.
         prices.limit = 1;
         let _held = StepMemory::begin(prices);

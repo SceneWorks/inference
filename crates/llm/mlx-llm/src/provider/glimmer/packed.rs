@@ -224,9 +224,10 @@ pub(in crate::provider) fn workspace(mode: Mode, active: usize, keys: u64) -> Op
             mlx_layers::attention::grouped_fp32_workspace(rows, keys, heads, kv_heads, dim)?,
         ]);
     }
-    // Unlike an MLX Q8 step, an INT4 step waits for every weight tile and every
-    // K/V tile it decodes, so one layer is alive at a time and the largest
-    // block costs less than a prefill piece of as many rows.
+    // An INT4 step waits for every weight tile and every K/V tile it decodes, so the tiles of one
+    // layer are alive at a time. Waiting frees a tile's buffers but leaves them in MLX's cache until
+    // the periodic release. Tiles that repeat their size reuse them, and those of the last keys grow
+    // with the reply. `drafted_steps_stay_inside_the_price` counts both.
     let Mode::Int4 { activation, kv } = mode else {
         return Some(0);
     };

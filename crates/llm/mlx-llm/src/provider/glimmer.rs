@@ -787,11 +787,13 @@ pub(super) fn step_prices(
     if let Some(plan) = draft {
         (draft_row, draft_key) = plan.step_bytes()?;
         draft_row = draft_row.checked_add(checked_product([geometry.vocab_size, 16])?)?;
-        // The draft's price holds two copies of its whole context and its largest block.
+        // The draft's price holds three copies of its whole context, one of them with a block's
+        // rows, and its largest block.
         let most = u64::from(new.min(plan.config().max_depth())) + 1;
+        let keys = 3 * plan.config().context_rows()? as u64 + plan.config().block_size as u64;
         limit = checked_sum([
             limit,
-            checked_product([plan.config().context_rows()? as u64, draft_key])?,
+            checked_product([keys, draft_key])?,
             checked_product([most, draft_row])?,
         ])?;
     }
@@ -902,28 +904,47 @@ pub(crate) fn test_step_prices(
     prompt: usize,
     new: u32,
     width: u32,
+    draft: Option<&g::draft::DraftPlan>,
 ) -> crate::decode::step_memory::Prices {
     let raw = serde_json::from_str(include_str!(
         "../../../../contracts/core-llm/src/glimmer/config.json"
     ))
     .unwrap();
     let cfg = ModelConfig::from_json(&raw).unwrap();
-    step_prices(&cfg, prompt, new, proof_geometry(), width, None, None).unwrap()
+    step_prices(&cfg, prompt, new, proof_geometry(), width, None, draft).unwrap()
 }
 
-/// The BF16 price of a text request beside its global K/V and the driver's share.
+/// The price of a BF16 or INT4 text request beside its global K/V and the driver's share. With a
+/// `draft`, as [`LlamaProvider::speculative_request_bytes`] adds it.
 #[cfg(test)]
-pub(crate) fn test_bf16_step_price(prompt: usize, new: u32, width: u32) -> u64 {
+pub(crate) fn test_step_price(
+    mode: g::source::Mode,
+    prompt: usize,
+    new: u32,
+    width: u32,
+    draft: Option<&g::draft::DraftPlan>,
+) -> u64 {
     let raw = serde_json::from_str(include_str!(
         "../../../../contracts/core-llm/src/glimmer/config.json"
     ))
     .unwrap();
     let cfg = ModelConfig::from_json(&raw).unwrap();
-    let price = request_bytes(&cfg, prompt, new, proof_geometry(), 0, width, None).unwrap();
     let total = prompt as u64 + u64::from(new);
+    let rows = prefill_rows(prompt, width);
+    let scratch = packed::workspace(mode, rows, total + u64::from(width)).unwrap();
+    let price = request_bytes(&cfg, prompt, new, proof_geometry(), 0, width, None).unwrap();
     let globals = kv_bytes(&cfg, total, 2, None).unwrap()
         - packed::window_bytes(total.min(g::SLIDING_WINDOW as u64)).unwrap();
-    price - globals - MLX_REQUEST_WAKE_BYTES
+    // What the outgrown global K/V take less than in BF16.
+    let retired = |mode| retired_bytes(&cfg, total, mode).unwrap();
+    let smaller = retired(g::source::Mode::Bf16) - retired(mode);
+    let drafted = draft.map_or(0, |plan| {
+        let taps = prompt.min(g::SLIDING_WINDOW) * plan.config().tap_width() * 2 * 2;
+        let head = plan.config().block_size * g::VOCAB_SIZE * 16;
+        let own = crate::models::BlockDraft::glimmer_request_bytes(plan, new).unwrap();
+        own + (taps + head) as u64
+    });
+    price + scratch + drafted - smaller - globals - MLX_REQUEST_WAKE_BYTES
 }
 
 #[cfg(test)]
