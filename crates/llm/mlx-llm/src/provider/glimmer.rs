@@ -479,7 +479,12 @@ impl Runtime {
                 Ok(())
             },
         )?;
-        logits.ok_or_else(|| crate::Error::Msg("empty Glimmer prefill suffix".into()))
+        let logits =
+            logits.ok_or_else(|| crate::Error::Msg("empty Glimmer prefill suffix".into()))?;
+        if fixed {
+            end_prefill(&[&logits])?;
+        }
+        Ok(logits)
     }
 
     /// Serving and sequence scoring use the same ordered embedding slices.
@@ -566,6 +571,38 @@ impl Runtime {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum EndPrefill {
+    Evaluate(usize),
+    Wait,
+    Release,
+}
+
+/// Return the last piece's scratch to the system before the first step runs. [`request_bytes`]
+/// prices the two apart. MLX keeps freed buffers, and a step can rarely reuse a piece's.
+///
+/// `kept` is all that the caller still reads from the piece. Its evaluation alone is not enough:
+/// it can return before Metal's completion handler has freed the last command buffer's arrays.
+fn end_prefill(kept: &[&Array]) -> crate::Result<()> {
+    let policy = MlxExecPolicy::new();
+    for part in [
+        EndPrefill::Evaluate(kept.len()),
+        EndPrefill::Wait,
+        EndPrefill::Release,
+    ] {
+        #[cfg(test)]
+        if tests::recorded(part) {
+            continue;
+        }
+        match part {
+            EndPrefill::Evaluate(_) => policy.materialize_all(kept.iter().copied())?,
+            EndPrefill::Wait => policy.synchronize()?,
+            EndPrefill::Release => mlx_rs::memory::clear_cache(),
+        }
+    }
+    Ok(())
 }
 
 impl ConstraintMask for g::Mask<'_> {
@@ -687,7 +724,7 @@ pub(super) fn request_bytes(
         return Some(prefill);
     }
     // Its steps only submit their work, so they hold several layers' scratch,
-    // but none of the prefill's.
+    // but none of the prefill's: `end_prefill` returns that first.
     let step = step_bytes(cfg, total, geometry, width, glimmer)?;
     Some(prefill.max(step))
 }
@@ -792,6 +829,63 @@ pub(super) fn proof_geometry() -> LlmMemoryGeometry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        static ENDS: std::cell::RefCell<Option<Vec<EndPrefill>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// While a test records, the end of a prefill computes and releases nothing.
+    pub(super) fn recorded(part: EndPrefill) -> bool {
+        ENDS.with_borrow_mut(|ends| ends.as_mut().map(|e| e.push(part)).is_some())
+    }
+
+    /// Nothing is computed. A prefill's last piece ends with one release, after everything that
+    /// is read later (the logits, and the draft's rows) is evaluated and the device is idle.
+    #[test]
+    fn glimmer_q8_prefill_returns_its_scratch_before_the_first_step() {
+        use crate::models::{dflash2::tests as tiny, llama::glimmer_row_choice::lazy_model};
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let model = crate::provider::tests::synthetic_causal_model(8, 1, 2, 1, 4);
+            let model = lazy_model(model).unwrap();
+            let runtime = Runtime::tiny_staged();
+            let ends = |run: &dyn Fn()| {
+                ENDS.set(Some(Vec::new()));
+                run();
+                ENDS.take().unwrap()
+            };
+            let ids = [1; 5];
+            let plain = ends(&|| {
+                let mut cache = model.new_cache();
+                runtime.prefill(&model, &mut cache, &ids, &[], 0).unwrap();
+            });
+            let released = |kept| {
+                [
+                    EndPrefill::Evaluate(kept),
+                    EndPrefill::Wait,
+                    EndPrefill::Release,
+                ]
+            };
+            assert_eq!(plain, released(1));
+
+            let mut config = tiny::tiny_config();
+            config.target_layer_ids = vec![0];
+            let draft = crate::models::BlockDraft::DFlash2(tiny::tiny_draft_with(config, None));
+            let drafted = ends(&|| {
+                let mut cache = ContiguousKvCache::new(1);
+                let mut prefill = draft::Prefill {
+                    draft: &draft,
+                    context: draft.new_context(0),
+                    captured: Vec::new(),
+                    retain: false,
+                };
+                let out = prefill
+                    .segment(&runtime, &model, &mut cache, &ids, &[], 0..ids.len())
+                    .unwrap();
+                assert_eq!(out.hidden.unwrap().shape()[1], 5);
+            });
+            assert_eq!(drafted, released(2));
+        });
+    }
 
     /// The cuts depend on the position alone, so a request that restores any cut runs the rest of
     /// a cold request's pieces.

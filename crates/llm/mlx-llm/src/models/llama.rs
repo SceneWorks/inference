@@ -2926,6 +2926,10 @@ impl CausalLm {
     /// Whether a decode step gives a sequence the same bits alone and in a group (the BF16 and MLX
     /// Q8 builds of Glimmer).
     pub(crate) fn decodes_by_row(&self) -> bool {
+        #[cfg(test)]
+        if glimmer_row_choice::is_lazy_model(self) {
+            return true;
+        }
         glimmer_decodes_by_row(self.glimmer_kernels())
     }
 
