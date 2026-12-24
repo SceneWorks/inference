@@ -222,6 +222,43 @@ impl StepKvCache {
         })
     }
 
+    /// An empty cache of one sequence that writes batch row `row` of this static cache in
+    /// place, `pad` positions in. It is the cache of a request decoding alone: its positions
+    /// count from the first token, and it returns no padding.
+    pub(crate) fn lane(&self, row: usize, pad: usize) -> Result<Self> {
+        let (Backing::Static(layers), None, None) =
+            (&self.backing, &self.positions, &self.glimmer_packed)
+        else {
+            return Err(Error::Msg(
+                "a sequence's own view needs an unpacked static cache with host positions".into(),
+            ));
+        };
+        let delta = i32::try_from(pad).map_err(|_| Error::Msg("KV padding overflow".into()))?;
+        Ok(Self {
+            backing: Backing::Static(
+                layers
+                    .iter()
+                    .map(|l| l.as_ref().map(|l| l.lane(row, pad)).transpose())
+                    .collect::<Result<_>>()?,
+            ),
+            glimmer_packed: None,
+            rope_delta: -delta,
+            bytes_per_position: self.bytes_per_position,
+            positions: None,
+        })
+    }
+
+    /// Take over the `end` positions that every [`Self::lane`] has written.
+    pub(crate) fn lanes_written(&mut self, end: usize) -> Result<()> {
+        let Backing::Static(layers) = &mut self.backing else {
+            return Err(Error::Msg("only a static cache has lanes".into()));
+        };
+        layers
+            .iter_mut()
+            .flatten()
+            .try_for_each(|l| l.lanes_written(end))
+    }
+
     /// This static cache staging its step positions on the device (sc-24441): the decoder writes
     /// K/V through [`KvCache::update_indexed`] at the staged start and attends with the
     /// length-aware decode attention, so a step reads no host-side position and the cache backs a
@@ -826,6 +863,57 @@ mod tests {
             layers: vec![shape(2, 4, 4), shape(1, 8, 8), shape(3, 6, 4), None],
             dtype: DType::F32,
         }
+    }
+
+    #[test]
+    fn a_lane_fills_its_own_row_of_the_wave_as_a_cache_of_its_own() {
+        let mut layout = layout();
+        layout.layers.truncate(2);
+        layout.layers[0].as_mut().unwrap().retention = Some((5, 3));
+        let shapes = [(2, 4), (1, 8)];
+        let first_head = |t: &Tensor| {
+            let t = t.narrow(1, 0, 1).unwrap().narrow(3, 0, 1).unwrap();
+            t.flatten_all().unwrap().to_vec1::<f32>().unwrap()
+        };
+        let mut wave = StepKvCache::preallocated_batched(&layout, 2, 12).unwrap();
+        // Twelve tokens, then eight behind four columns of padding.
+        for (row, tokens) in [(0, 12), (1, 8)] {
+            let mut lane = wave.lane(row, 12 - tokens).unwrap();
+            let mut own = StepKvCache::preallocated(&layout, tokens).unwrap();
+            for token in 0..tokens {
+                for (layer, (heads, width)) in shapes.into_iter().enumerate() {
+                    let value = (100 * (row + 1) + token) as f64;
+                    let t = Tensor::ones((1, heads, 1, width), DType::F32, &Device::Cpu).unwrap();
+                    let t = (t * value).unwrap();
+                    let (k, v) = lane.update(layer, &t, &t).unwrap();
+                    let (own_k, own_v) = own.update(layer, &t, &t).unwrap();
+                    assert_eq!(first_head(&k), first_head(&own_k));
+                    assert_eq!(first_head(&v), first_head(&own_v));
+                }
+                // The next token's position ignores the padding.
+                assert_eq!(lane.offset() + lane.rope_delta(), token as i32 + 1);
+            }
+        }
+        wave.lanes_written(12).unwrap();
+        assert_eq!((wave.offset(), wave.batch_size()), (12, 2));
+        // The local layer keeps its last seven columns.
+        for (layer, first) in [(0, 5), (1, 0)] {
+            let (k, v) = wave.layer_kv(layer).unwrap().unwrap();
+            let want = (0..2).flat_map(|row| {
+                (first..12).map(move |c| match (row, c) {
+                    (1, 0..4) => 0.,
+                    (1, _) => (200 + c - 4) as f32,
+                    _ => (100 + c) as f32,
+                })
+            });
+            let want = want.collect::<Vec<_>>();
+            assert_eq!((first_head(&k), first_head(&v)), (want.clone(), want));
+        }
+        assert!(matches!(
+            wave.lanes_written(13),
+            Err(Error::KvCapacityExceeded { .. })
+        ));
+        assert!(StepKvCache::growing(&layout).lane(0, 0).is_err());
     }
 
     #[test]

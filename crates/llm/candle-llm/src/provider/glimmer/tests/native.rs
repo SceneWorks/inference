@@ -313,8 +313,9 @@ fn check_stream(out: &TextLlmOutput, stream: &[CoreEvent]) {
 }
 
 /// Keep the same lane order, padding and reductions when testing whether
-/// adding the explicit single changes any Off lane. Across B=3 and B=1
-/// the prefill reductions on CUDA can flip a near-tie (decode/batch.rs).
+/// adding the explicit single changes any Off lane. BF16 and W8A16 waves also
+/// promise the bits of the single request (decode/batch.rs). The other modes
+/// multiply all lanes at once, which can flip a near-tie between B=3 and B=1.
 /// Glimmer always reasons and applies the schema only to the final answer.
 fn check_off_lane(
     mixed: (&TextLlmOutput, &[CoreEvent]),
@@ -431,6 +432,9 @@ fn mixed_batch(provider: &LlamaProvider, proof: &NativeProof) -> Option<Value> {
         .adapter_identity
         .as_ref()
         .map(|id| id.adapter_digest.as_str());
+    // These modes promise a wave the tokens of the single request.
+    let fixed_order =
+        matches!(&provider.model, Decoder::Causal(m) if m.decodes_waves_in_fixed_order());
     let mut unavailable = None;
     for (i, ((row, mut req), stream)) in rows.into_iter().zip(requests).zip(streams).enumerate() {
         let row = row.unwrap();
@@ -498,6 +502,10 @@ fn mixed_batch(provider: &LlamaProvider, proof: &NativeProof) -> Option<Value> {
             assert_eq!(prompt, &seen.prompt);
             assert_eq!(tokens.len(), out.usage.generated_tokens as usize);
             check_off_lane((&out, &stream), (&plain.output, &plain_streams[i]), &cold);
+            if fixed_order {
+                assert_eq!(tokens, &seen.tokens, "wave tokens of request {i}");
+                assert_eq!(stream, events, "wave stream of request {i}");
+            }
             continue;
         }
         // Explicit BlockDraft always goes through a single decode.

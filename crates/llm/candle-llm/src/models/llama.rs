@@ -139,8 +139,8 @@ fn glimmer_verify_keys(
 // GEMM, so a block verified that way does not repeat one-token decoding. BF16 and
 // W8A16 therefore run every continuation, one token, a block or one token of each
 // sequence of a wave, through products and an attention whose rows cannot affect each
-// other's bits. Prompts keep cuBLAS, so a wave's prefill can still leave other cached
-// values, and with them other text, than the same prompt alone.
+// other's bits. Prompts keep cuBLAS, so each sequence of a wave prefills alone, with the
+// row counts of its single request (`decode::batch::generate_batch_prefilled_alone`).
 //
 // The other modes keep the products they were accepted with and are not proven
 // row-invariant. INT4 multiplies all rows by each decoded weight tile in one GEMM
@@ -4725,8 +4725,7 @@ impl CausalLm {
     /// decoding ([`Self::decodes_waves_in_fixed_order`]).
     ///
     /// Given the same cached keys and values, a sequence gets the bits of its own step outside
-    /// the wave. The wave's prefill does not promise that: it multiplies all sequences at once
-    /// through cuBLAS and attends over the padded width.
+    /// the wave. Prefilling each sequence alone gives it the same keys and values.
     pub(crate) fn decode_logits_left_padded(
         &self,
         input_ids: &Tensor,
@@ -8119,7 +8118,7 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    type Calls = std::sync::Arc<std::sync::Mutex<Vec<(&'static str, usize)>>>;
+    pub(crate) type Calls = std::sync::Arc<std::sync::Mutex<Vec<(&'static str, usize)>>>;
 
     /// An operand without weights: it notes the row count each product was asked
     /// for and returns zeros.
@@ -8225,7 +8224,7 @@ pub(crate) mod tests {
     }
 
     /// The row counts each of a Glimmer layer's products was asked for, and the head's.
-    fn recorded_rows(calls: &Calls) -> Vec<(&'static str, Vec<usize>)> {
+    pub(crate) fn recorded_rows(calls: &Calls) -> Vec<(&'static str, Vec<usize>)> {
         let calls = std::mem::take(&mut *calls.lock().unwrap());
         ["q", "k", "v", "gate", "o", "mlp_gate", "up", "down", "head"]
             .into_iter()
@@ -8277,7 +8276,7 @@ pub(crate) mod tests {
     }
 
     /// A Glimmer model of one [`recorder_layer`] and a recorded head.
-    fn glimmer_recorder(calls: &Calls) -> Result<CausalLm> {
+    pub(crate) fn glimmer_recorder(calls: &Calls) -> Result<CausalLm> {
         let mut model = recorder_target(32, 1)?;
         model.cfg.architecture = Architecture::Glimmer;
         model.stack = Stack::Resident(vec![recorder_layer([4, 2, 16, 64, 96], calls)?]);
@@ -8290,11 +8289,12 @@ pub(crate) mod tests {
         Ok(model)
     }
 
-    /// Every sequence of a left-padded wave of ten attends in its decode steps with the
-    /// bits of a single request's [`CausalLm::forward_step`], and each product takes at most eight
-    /// sequences. The other modes keep one product over the whole wave.
+    /// Every sequence of a left-padded wave of ten prefills with the products of its single
+    /// request, and attends in every tile and decode step with the bits of that request's
+    /// [`CausalLm::forward_step`]. A decode product takes at most eight sequences. The other
+    /// modes keep one product over the whole wave.
     #[test]
-    fn glimmer_waves_decode_each_sequence_like_its_own_steps() -> Result<()> {
+    fn glimmer_waves_run_each_sequence_like_its_own_request() -> Result<()> {
         use crate::decode::batch::{generate_embeds_batch, BatchRequest, EmbedsBatchRequest};
         type Seen = std::sync::Arc<std::sync::Mutex<Vec<Vec<Vec<f32>>>>>;
         /// `q`, `k` and `v` copy their input, so that they differ by token. `o` notes what the
@@ -8339,6 +8339,7 @@ pub(crate) mod tests {
             "layer_types": ["sliding_attention", "full_attention"],
         });
         model.cfg.num_layers = 2;
+        model.cfg.max_position_embeddings = 640;
         model.cfg.uniform_sliding = core_llm::model_config::UniformSlidingAttention::from_json(
             &schedule,
             Architecture::Glimmer,
@@ -8362,11 +8363,12 @@ pub(crate) mod tests {
         });
         model.stack = Stack::Resident(layers.collect::<Result<_>>()?);
 
-        // Prompts of 3 to 111 tokens, so padding crosses a key chunk. Sequences also
-        // retire after different numbers of tokens.
+        // Prompts of 3 to 99 tokens, so padding crosses a key chunk, and one of three tiles,
+        // which wraps the local layer's cache. Sequences also retire after different numbers
+        // of tokens.
         let requests = (0..10)
             .map(|i| {
-                let tokens = 3 + 12 * i;
+                let tokens = if i == 9 { 600 } else { 3 + 12 * i };
                 let prompt: Vec<_> = (0..tokens).map(|j| ((7 * j + i) % 32) as i32).collect();
                 let ids = Tensor::from_iter(prompt.iter().map(|&id| id as u32), &Device::Cpu)?;
                 Ok(EmbedsBatchRequest {
@@ -8382,24 +8384,40 @@ pub(crate) mod tests {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let prefill = |model: &CausalLm, request: &EmbedsBatchRequest| -> Result<_> {
+            let mut cache = model.new_static_cache_batched(1, 640)?;
+            let prompt = StepRequest::last(&request.request.prompt_ids).as_prefill();
+            model.forward_step(&mut cache, prompt)?;
+            Ok(cache)
+        };
         // The tokens, what each layer attended to in every step, and the head's calls.
         let run = |model: &CausalLm| -> Result<_> {
+            // The prefills of the single requests, one after the other.
+            for request in &requests {
+                prefill(model, request)?;
+            }
+            let alone = recorded_rows(&calls);
+            let attended = std::mem::take(&mut *seen.lock().unwrap());
+
             let cancel = crate::decode::CancelFlag::new();
             let outputs = generate_embeds_batch(model, &requests, &cancel, &mut |_, _| {})?;
-            // The first call of every product is the prefill.
             let mut products = recorded_rows(&calls);
+            for ((name, rows), (_, alone)) in products.iter_mut().zip(&alone) {
+                assert!(rows.starts_with(alone), "{name}: {rows:?} after {alone:?}");
+                rows.drain(..alone.len());
+            }
             let head = products.pop().unwrap().1;
             for (name, mut rows) in products.into_iter().filter(|(_, rows)| !rows.is_empty()) {
                 // Each of the two layers multiplies as the head does.
-                let mut twice = [&head[1..], &head[1..]].concat();
-                rows.drain(..2);
+                let mut twice = [&head[..], &head[..]].concat();
                 rows.sort();
                 twice.sort();
                 assert_eq!(rows, twice, "{name}");
             }
-            let seen = std::mem::take(&mut *seen.lock().unwrap()).concat();
-            let prompt = requests.iter().map(|r| r.block_ids.len()).max().unwrap();
-            let mut at = 2 * requests.len() * prompt;
+            let seen = std::mem::take(&mut *seen.lock().unwrap());
+            assert!(seen.starts_with(&attended), "another prefill");
+            let seen = seen.concat();
+            let mut at = attended.concat().len();
             let mut steps = vec![Vec::new(); 2];
             for step in 1.. {
                 let live = |r: &&EmbedsBatchRequest| r.request.max_new_tokens > step;
@@ -8413,7 +8431,7 @@ pub(crate) mod tests {
                 }
             }
             assert_eq!(at, seen.len());
-            Ok((outputs, steps, head[1..].to_vec()))
+            Ok((outputs, steps, head))
         };
         for mode in [GlimmerMode::Bf16, GlimmerMode::CandleQ8W8A16] {
             model.glimmer.as_mut().unwrap().1 = mode;
@@ -8421,12 +8439,7 @@ pub(crate) mod tests {
             // Two steps of ten sequences, then one of the five that remain.
             assert_eq!(rows, [8, 2, 8, 2, 5], "{mode:?}");
             for (i, request) in requests.iter().enumerate() {
-                let mut cache = model.new_static_cache_batched(1, 128)?;
-                let prompt = StepRequest {
-                    prefill: true,
-                    ..StepRequest::all(&request.request.prompt_ids)
-                };
-                model.forward_step(&mut cache, prompt)?;
+                let mut cache = prefill(&model, request)?;
                 seen.lock().unwrap().clear();
                 let fed = &outputs[i].tokens;
                 assert_eq!(fed.len(), request.request.max_new_tokens);
@@ -8445,11 +8458,52 @@ pub(crate) mod tests {
             }
             calls.lock().unwrap().clear();
         }
+        // A sequence canceled during its prefill leaves the next one alone.
+        model.glimmer.as_mut().unwrap().1 = GlimmerMode::Bf16;
+        let pair: Vec<_> = [9, 4].map(|i| requests[i].request.clone()).into();
+        let flags = [(); 2].map(|()| crate::decode::CancelFlag::new());
+        let cancel = crate::decode::CancelFlag::new();
+        let canceled = crate::decode::batch::generate_batch_prefilled_alone(
+            &model,
+            &pair,
+            &mut |i, cache| {
+                if i == 0 {
+                    flags[0].cancel();
+                }
+                let prompt = StepRequest::last(&pair[i].prompt_ids).as_prefill();
+                Ok(Some(model.forward_step(cache, prompt)?.logits))
+            },
+            &flags,
+            &cancel,
+            &mut |_, _| {},
+            &mut [],
+        )?;
+        let [first, second] = &canceled.outputs[..] else {
+            unreachable!("two sequences")
+        };
+        assert_eq!(first.finish_reason, crate::decode::FinishReason::Cancelled);
+        assert!(first.tokens.is_empty());
+        assert_eq!(second.tokens.len(), pair[1].max_new_tokens);
+        // The canceled one ran no layer to its end. The other prefills 51 rows in both,
+        // then takes two steps.
+        let (name, rows) = recorded_rows(&calls).remove(5);
+        assert_eq!((name, &rows[..]), ("mlp_gate", &[51, 51, 1, 1, 1, 1][..]));
+        seen.lock().unwrap().clear();
+
         model.glimmer.as_mut().unwrap().1 = GlimmerMode::Nvfp4 {
             kv: GlimmerKv::Bf16,
         };
-        // One `[sequences, 1, width]` product per step.
-        assert_eq!(run(&model)?.2, [1; 3]);
+        // One `[sequences, rows, width]` product per padded tile, then per step.
+        let cancel = crate::decode::CancelFlag::new();
+        generate_embeds_batch(&model, &requests, &cancel, &mut |_, _| {})?;
+        for (name, rows) in recorded_rows(&calls) {
+            let expected: &[usize] = match name {
+                "head" => &[1; 6],
+                "mlp_gate" => &[256, 256, 256, 256, 88, 88, 1, 1, 1, 1, 1, 1],
+                _ => continue,
+            };
+            assert_eq!(rows, expected, "{name}");
+        }
 
         // A sequence must start before the column its token lands in.
         let mut cache = model.new_static_cache_batched(2, 8)?;

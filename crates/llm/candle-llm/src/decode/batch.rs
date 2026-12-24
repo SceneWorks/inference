@@ -21,11 +21,10 @@
 //! GPU results differ at sub-ULP — enough to occasionally flip a greedy near-tie; that is numerical,
 //! not a logic error.)
 //!
-//! Glimmer BF16 and W8A16 remove that difference from the decode steps, not from the prefill
-//! (`CausalLm::decode_logits_left_padded`). Given the same cached keys and values, every later
-//! token has the bits of batch-1 decoding, whichever sequences join or retire. The prefill still
-//! runs all prompts at once on cuBLAS, so its first token and cached values can differ from
-//! batch 1, and the text can then differ too.
+//! Glimmer BF16 and W8A16 do not have that difference. Each sequence prefills alone, through the
+//! single-request path and straight into its row of the wave cache
+//! (`generate_batch_prefilled_alone`). The decode steps then give it the bits of batch-1 decoding
+//! whichever sequences join or retire (`CausalLm::decode_logits_left_padded`).
 //!
 //! ## Scope
 //! This is *synchronous* dynamic batching: a batch decodes in lockstep to completion, with
@@ -45,6 +44,7 @@ use crate::error::{Error, Result};
 use crate::models::CausalLm;
 use crate::primitives::kv_cache::KvCache;
 use crate::primitives::sampler::{sample, SamplingParams, SplitMix64};
+use crate::primitives::StepKvCache;
 
 /// The pad token id stuffed into the left-pad region. Any in-vocabulary id works — the attention mask
 /// blocks these positions and their outputs are never read — so `0` is a safe choice.
@@ -139,31 +139,7 @@ pub fn generate_batch(
     let dtype = model.compute_dtype();
     let max_prompt = requests.iter().map(|r| r.prompt_ids.len()).max().unwrap() as i32;
 
-    // Admit every request; SeqId(i) lines up with request index i.
-    let mut sched = Scheduler::new();
-    let seq_ids: Vec<SeqId> = requests
-        .iter()
-        .map(|r| {
-            sched.admit(SeqSpec::new(
-                r.prompt_ids.clone(),
-                r.max_new_tokens,
-                r.stop_tokens.clone(),
-            ))
-        })
-        .collect();
-
-    let lanes: Vec<Lane> = requests
-        .iter()
-        .enumerate()
-        .map(|(ri, r)| Lane {
-            seq: seq_ids[ri],
-            pad_len: max_prompt - r.prompt_ids.len() as i32,
-            rng: SplitMix64::new(r.seed.unwrap_or_else(default_seed)),
-            params: r.sampling.for_prompt(r.prompt_ids.len()),
-            history: r.prompt_ids.clone(),
-            next_token: 0,
-        })
-        .collect();
+    let (mut sched, lanes) = admit_lanes(&requests.iter().collect::<Vec<_>>(), max_prompt as usize);
 
     let mut cache: Box<dyn KvCache> = Box::new(model.new_cache());
 
@@ -178,10 +154,9 @@ pub fn generate_batch(
     Ok(finish_batch_from_prefill(
         model,
         &mut sched,
-        seq_ids,
         lanes,
         cache,
-        &logits,
+        &logit_rows(&logits)?,
         &[],
         cancel,
         on_event,
@@ -218,6 +193,94 @@ pub fn generate_embeds_batch_with_cancels(
 pub(crate) struct LaneControl<'a> {
     pub halt: &'a std::cell::Cell<bool>,
     pub mask: Option<&'a mut dyn crate::decode::ConstraintMask>,
+}
+
+/// Admit every request, `SeqId(i)` for request `i`, and left-pad its lane to `max_prompt`.
+fn admit_lanes(requests: &[&BatchRequest], max_prompt: usize) -> (Scheduler, Vec<Lane>) {
+    let mut sched = Scheduler::new();
+    let lanes = requests
+        .iter()
+        .map(|r| Lane {
+            seq: sched.admit(SeqSpec::new(
+                r.prompt_ids.clone(),
+                r.max_new_tokens,
+                r.stop_tokens.clone(),
+            )),
+            pad_len: (max_prompt - r.prompt_ids.len()) as i32,
+            rng: SplitMix64::new(r.seed.unwrap_or_else(default_seed)),
+            params: r.sampling.for_prompt(r.prompt_ids.len()),
+            history: r.prompt_ids.clone(),
+            next_token: 0,
+        })
+        .collect();
+    (sched, lanes)
+}
+
+/// Decode a wave whose sequences each prefill alone, for the modes in
+/// [`CausalLm::decodes_waves_in_fixed_order`].
+///
+/// `prefill` runs request `i`'s single-request prefill on an empty one-sequence cache and
+/// returns its last logits `[1, vocab]`, or `None` if only that sequence ends there. The cache
+/// is the sequence's own part of the wave cache, so nothing is copied and no second cache
+/// exists. A canceled request skips its prefill, and `cancels[i]` can stop it between layers.
+pub(crate) fn generate_batch_prefilled_alone(
+    model: &CausalLm,
+    requests: &[BatchRequest],
+    prefill: &mut dyn FnMut(usize, &mut StepKvCache) -> Result<Option<Tensor>>,
+    cancels: &[CancelFlag],
+    cancel: &CancelFlag,
+    on_event: &mut dyn FnMut(usize, StreamEvent),
+    controls: &mut [LaneControl<'_>],
+) -> Result<BatchedEmbedsOutcome> {
+    let refs: Vec<_> = requests.iter().collect();
+    let width = refs.iter().map(|r| r.prompt_ids.len()).max().unwrap_or(0);
+    let budget = refs.iter().map(|r| r.max_new_tokens).max().unwrap_or(0);
+    let (mut sched, lanes) = admit_lanes(&refs, width);
+    let mut cache = model.new_static_cache_batched(requests.len(), width + budget)?;
+    let mut logits = Vec::with_capacity(lanes.len());
+    for (i, lane) in lanes.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(Error::Canceled);
+        }
+        let flag = cancels.get(i).unwrap_or(cancel);
+        if flag.is_cancelled() {
+            logits.push(None);
+            continue;
+        }
+        let _scope = crate::decode::cancel::cancel_scope(flag);
+        let mut own = cache.lane(i, lane.pad_len as usize)?;
+        let last = match prefill(i, &mut own) {
+            // Its own cancellation ends only this sequence.
+            Err(Error::Canceled) if flag.is_cancelled() && !cancel.is_cancelled() => None,
+            last => last?,
+        };
+        if last.is_some() && own.offset() as usize != width {
+            return Err(Error::Msg(format!(
+                "sequence {i} of a wave prefilled to column {} of {width}",
+                own.offset()
+            )));
+        }
+        logits.push(last);
+    }
+    cache.lanes_written(width)?;
+    finish_batch_from_prefill(
+        model,
+        &mut sched,
+        lanes,
+        Box::new(cache),
+        &logits,
+        cancels,
+        cancel,
+        on_event,
+        controls,
+    )
+}
+
+/// One last-logits row `[1, vocab]` per sequence of a batched prefill.
+fn logit_rows(logits: &Tensor) -> Result<Vec<Option<Tensor>>> {
+    (0..logits.dim(0)?)
+        .map(|row| Ok(Some(logits.narrow(0, row, 1)?)))
+        .collect()
 }
 
 pub(crate) fn generate_controlled_batch(
@@ -272,31 +335,23 @@ pub(crate) fn generate_controlled_batch(
         .unwrap() as i32;
     let mp = max_prompt as usize;
     let hidden = requests[0].embeds.dim(1)?;
-
-    let mut sched = Scheduler::new();
-    let seq_ids: Vec<SeqId> = requests
-        .iter()
-        .map(|r| {
-            sched.admit(SeqSpec::new(
-                r.request.prompt_ids.clone(),
-                r.request.max_new_tokens,
-                r.request.stop_tokens.clone(),
-            ))
-        })
-        .collect();
-
-    let lanes: Vec<Lane> = requests
-        .iter()
-        .enumerate()
-        .map(|(ri, r)| Lane {
-            seq: seq_ids[ri],
-            pad_len: max_prompt - r.request.prompt_ids.len() as i32,
-            rng: SplitMix64::new(r.request.seed.unwrap_or_else(default_seed)),
-            params: r.request.sampling.for_prompt(r.request.prompt_ids.len()),
-            history: r.request.prompt_ids.clone(),
-            next_token: 0,
-        })
-        .collect();
+    let batch_refs: Vec<BatchRequest> = requests.iter().map(|r| r.request.clone()).collect();
+    if model.decodes_waves_in_fixed_order() {
+        // The prefill of a single request that brings its own embeddings.
+        return generate_batch_prefilled_alone(
+            model,
+            &batch_refs,
+            &mut |i, cache| {
+                let embeds = requests[i].embeds.unsqueeze(0)?;
+                Ok(Some(model.step_prefill_from_embeds(&embeds, cache)?))
+            },
+            cancels,
+            cancel,
+            on_event,
+            controls,
+        );
+    }
+    let (mut sched, lanes) = admit_lanes(&batch_refs.iter().collect::<Vec<_>>(), mp);
 
     if model.config().architecture == core_llm::model_config::Architecture::Glimmer {
         let capacity = mp
@@ -363,10 +418,9 @@ pub(crate) fn generate_controlled_batch(
         let mut outcome = finish_batch_from_prefill(
             model,
             &mut sched,
-            seq_ids,
             lanes,
             Box::new(cache),
-            &last.unwrap(),
+            &logit_rows(&last.unwrap())?,
             cancels,
             cancel,
             on_event,
@@ -379,7 +433,6 @@ pub(crate) fn generate_controlled_batch(
 
     // Build padded [B, mp, hidden] embeddings, per-row RoPE positions, full causal mask, and
     // Gemma 4 sliding bidirectional vision mask.
-    let batch_refs: Vec<BatchRequest> = requests.iter().map(|r| r.request.clone()).collect();
     let (_ids, positions, mask_h) = build_prefill(&batch_refs, max_prompt);
     let mut padded_rows = Vec::with_capacity(n);
     let mut pad_lens = Vec::with_capacity(n);
@@ -412,7 +465,15 @@ pub(crate) fn generate_controlled_batch(
     )?;
 
     finish_batch_from_prefill(
-        model, &mut sched, seq_ids, lanes, cache, &logits, cancels, cancel, on_event, controls,
+        model,
+        &mut sched,
+        lanes,
+        cache,
+        &logit_rows(&logits)?,
+        cancels,
+        cancel,
+        on_event,
+        controls,
     )
 }
 
@@ -420,16 +481,16 @@ pub(crate) fn generate_controlled_batch(
 fn finish_batch_from_prefill(
     model: &CausalLm,
     sched: &mut Scheduler,
-    seq_ids: Vec<SeqId>,
     lanes: Vec<Lane>,
     mut cache: Box<dyn KvCache>,
-    logits: &Tensor,
+    logits: &[Option<Tensor>],
     cancels: &[CancelFlag],
     cancel: &CancelFlag,
     on_event: &mut dyn FnMut(usize, StreamEvent),
     controls: &mut [LaneControl<'_>],
 ) -> Result<BatchedEmbedsOutcome> {
     let n = lanes.len();
+    let seq_ids: Vec<SeqId> = lanes.iter().map(|l| l.seq).collect();
     let device = model.device().clone();
     let dtype = model.compute_dtype();
     let prefill_forwards = vec![1u64; n];
@@ -438,8 +499,11 @@ fn finish_batch_from_prefill(
     // Sample the first token per sequence; keep the lanes that did not immediately retire.
     let mut active: Vec<Lane> = Vec::new();
     let mut keep: Vec<i32> = Vec::new();
-    for (ri, mut lane) in lanes.into_iter().enumerate() {
-        if cancel.is_cancelled() || cancels.get(ri).is_some_and(CancelFlag::is_cancelled) {
+    for ((ri, mut lane), row) in lanes.into_iter().enumerate().zip(logits) {
+        let row = row.as_ref().filter(|_| {
+            !cancel.is_cancelled() && !cancels.get(ri).is_some_and(CancelFlag::is_cancelled)
+        });
+        let Some(row) = row else {
             on_event(
                 ri,
                 StreamEvent::Done {
@@ -448,7 +512,7 @@ fn finish_batch_from_prefill(
                 },
             );
             continue;
-        }
+        };
         if !sched.is_active(lane.seq) {
             // Zero-budget sequence: admitted already finished, never generates.
             on_event(
@@ -460,7 +524,7 @@ fn finish_batch_from_prefill(
             );
             continue;
         }
-        let tok = sample_row(logits, ri, &mut lane, controls)?;
+        let tok = sample_row(row, 0, &mut lane, controls)?;
         if matches!(
             apply_token(sched, &mut lane, tok, on_event),
             LaneStep::Continue

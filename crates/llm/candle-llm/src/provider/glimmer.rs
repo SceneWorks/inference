@@ -460,6 +460,7 @@ impl LlamaProvider {
             .saturating_add(((elements + 4 * scores) * 4) as u64))
     }
 
+    /// Prefill the whole prompt without the tile splits of the prefix cache.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn glimmer_prefill(
         &self,
@@ -469,6 +470,33 @@ impl LlamaProvider {
         ids: &[i32],
         prompt: &g::Prompt<'_>,
         planned: &[PlannedBoundary],
+        want_hidden: bool,
+        draft: Option<&mut BlockDraftProposer<'_>>,
+    ) -> CoreResult<PrefixPrefill> {
+        self.glimmer_prefill_split(
+            model,
+            cache,
+            restored,
+            ids,
+            prompt,
+            (planned, &[]),
+            want_hidden,
+            draft,
+        )
+    }
+
+    /// The prefill of one request, alone or in a wave: tiles of at most [`GLIMMER_BLOCK`]
+    /// rows that also end at each media range, at each boundary `planned` captures and at
+    /// each of `splits` ([`cold_splits`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn glimmer_prefill_split(
+        &self,
+        model: &CausalLm,
+        cache: &mut StepKvCache,
+        restored: PrefixRestoreOutcome,
+        ids: &[i32],
+        prompt: &g::Prompt<'_>,
+        (planned, splits): (&[PlannedBoundary], &[usize]),
         want_hidden: bool,
         mut draft: Option<&mut BlockDraftProposer<'_>>,
     ) -> CoreResult<PrefixPrefill> {
@@ -505,7 +533,7 @@ impl LlamaProvider {
             ids,
             &prompt.media,
             vision.as_deref(),
-            planned,
+            (planned, splits),
             want_hidden,
             None,
             draft,
@@ -531,6 +559,39 @@ impl LlamaProvider {
     }
 }
 
+/// The length of the text before the first image or video delimiter, including any
+/// frame timestamp. The prefix cache never keys a visual state by placeholder IDs.
+pub(super) fn pre_vision_len(ids: &[i32]) -> usize {
+    ids.iter()
+        .position(|&id| matches!(id as u32, g::IMAGE_START | g::VIDEO_START))
+        .unwrap_or(0)
+}
+
+/// Where a prefill that reuses no cached prefix ends its tiles for the prefix cache.
+///
+/// cuBLAS rounds by row count, so a tile split changes bits. A request therefore splits
+/// here even when memory admission drops the snapshot, or when it joins a wave, which
+/// neither reads nor fills the prefix cache.
+pub(super) fn cold_splits(
+    prompt_len: usize,
+    policy: core_llm::PrefixCheckpointPolicy,
+    candidates: BoundaryCandidates,
+) -> Vec<usize> {
+    core_llm::plan_prefix_boundaries_with_exact(
+        prompt_len,
+        0,
+        PrefixReuse::WholeEntry,
+        policy,
+        candidates,
+        NearTailConfig::default(),
+        |_| false,
+    )
+    .captures
+    .iter()
+    .map(|b| b.position)
+    .collect()
+}
+
 /// The first position at or after `end` where the draft context is read: the
 /// next boundary [`prefill`] captures (none past `first`, the first media
 /// token), else the end of the prompt.
@@ -551,7 +612,7 @@ pub(crate) fn prefill(
     ids: &[i32],
     media: &[g::Media<'_>],
     vision: Option<&crate::models::glimmer_vision::Vision>,
-    planned: &[PlannedBoundary],
+    (planned, splits): (&[PlannedBoundary], &[usize]),
     want_hidden: bool,
     mut projections: Option<&mut Vec<Tensor>>,
     mut draft: Option<&mut BlockDraftProposer<'_>>,
@@ -619,8 +680,9 @@ pub(crate) fn prefill(
         } else {
             let end = planned
                 .iter()
-                .filter(|p| p.position > cursor && p.position <= first)
                 .map(|p| p.position)
+                .chain(splits.iter().copied())
+                .filter(|&p| p > cursor && p <= first)
                 .min()
                 .unwrap_or(ids.len())
                 .min(next.peek().map_or(ids.len(), |m| m.tokens.start));
@@ -722,8 +784,45 @@ impl RewindableConstraintMask for g::Mask<'_> {
 }
 
 impl LlamaProvider {
-    /// A packed row for the embedded batch and per-position inspection APIs.
-    /// The ordinary single-request prefill never needs this full row.
+    /// The prefill of `req` in a wave: the one it runs alone on an empty prefix cache.
+    /// Returns its last logits.
+    pub(super) fn glimmer_lane_prefill(
+        &self,
+        model: &CausalLm,
+        cache: &mut StepKvCache,
+        ids: &[i32],
+        prompt: &g::Prompt<'_>,
+        req: &TextLlmRequest,
+    ) -> CoreResult<Tensor> {
+        let pre_vision = (!prompt.media.is_empty()).then(|| pre_vision_len(ids));
+        let splits = if self.prefix_cache_budget() == 0 || pre_vision == Some(0) {
+            Vec::new()
+        } else {
+            let policy = req.prefix_checkpoints_or(self.prefix_checkpoints_default);
+            let (candidates, _) =
+                self.prefix_candidates(&req.messages, req, ids, policy, pre_vision);
+            cold_splits(pre_vision.map_or(ids.len(), |n| n + 1), policy, candidates)
+        };
+        let restored = PrefixRestoreOutcome {
+            restored: None,
+            proposer_skipped_longer: false,
+            restore_time: Duration::ZERO,
+        };
+        let prefilled = self.glimmer_prefill_split(
+            model,
+            cache,
+            restored,
+            ids,
+            prompt,
+            (&[], &splits),
+            false,
+            None,
+        )?;
+        Ok(prefilled.logits)
+    }
+
+    /// A packed row for the padded wave of the modes that multiply all sequences at once and
+    /// for the per-position inspection APIs. No other prefill needs this full row.
     pub(super) fn glimmer_embeds(
         &self,
         model: &CausalLm,
@@ -782,7 +881,9 @@ impl LlamaProvider {
     }
 }
 
-/// Left-padding uses the largest prompt and budget for every lane. Keep
+/// Left-padding uses the largest prompt and budget for every lane. BF16 and
+/// W8A16 need less than this: they prefill one lane at a time, straight into
+/// the wave cache, with neither packed rows nor masks. The other modes keep
 /// packed rows until the scheduler returns. Compaction replaces a single
 /// K or V buffer at a time. The largest such buffer is a global layer.
 pub(super) fn batch_bytes(
