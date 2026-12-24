@@ -56,6 +56,10 @@ pub(in crate::provider) trait TargetProof {
     }
     fn row(&self, case: &Case, key: &str, values: &[f32]);
     fn chunks(&self, _case: &Case, _chunks: &[usize]) {}
+    /// Whether the prefill takes the fixed cuts of `glimmer::prefill_pieces`, as serving does.
+    fn served_cuts(&self, model: &CausalLm) -> bool {
+        model.decodes_by_row()
+    }
 }
 
 impl TargetProof for NativeProof {
@@ -102,7 +106,7 @@ pub(in crate::provider) fn observe(
             &ids,
             &prompt.media,
             0,
-            glimmer::prefill_pieces(false, 0, ids.len()),
+            glimmer::prefill_pieces(proof.served_cuts(model), 0, ids.len()),
             |_, a| {
                 projected.extend(to_f32_host(a)?);
                 Ok(())
@@ -343,6 +347,11 @@ impl TargetProof for DiagnosticArm<'_> {
 
     fn chunks(&self, _: &Case, chunks: &[usize]) {
         assert_eq!(chunks, self.chunks);
+    }
+
+    /// These arms repeat an earlier run, whose prefill had no fixed cuts.
+    fn served_cuts(&self, _: &CausalLm) -> bool {
+        false
     }
 
     fn row(&self, case: &Case, key: &str, values: &[f32]) {

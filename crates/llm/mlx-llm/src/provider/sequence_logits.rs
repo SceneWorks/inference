@@ -200,7 +200,7 @@ impl LlamaProvider {
                 &ids,
                 &prompt.media,
                 0,
-                super::glimmer::prefill_pieces(false, 0, ids.len()),
+                super::glimmer::prefill_pieces(model.decodes_by_row(), 0, ids.len()),
                 |patches, projected| {
                     pixels.extend_from_slice(patches);
                     image_features.extend(to_f32_host(projected)?);
