@@ -384,13 +384,15 @@ impl NativeProof {
         self.finish_child(runtime, generation)
     }
 
-    /// The MLX Q8 or BF16 speed diagnosis publishes only wall times and counts.
+    /// The MLX Q8, BF16 or INT4 speed diagnosis publishes only wall times and counts.
     #[allow(dead_code)]
     pub fn finish_speed(&self, runtime: Value, generation: Value) -> Result<()> {
         require(
             self.request["backend"] == "mlx"
                 && self.request["selection"] == "glimmer-draft-native"
-                && (self.request["build"] == "mlx_q8" || self.request["build"] == "bf16")
+                && ["mlx_q8", "bf16", "int4"]
+                    .iter()
+                    .any(|b| self.request["build"] == *b)
                 && self.plan["kernel_probe"].is_object()
                 && generation["accepted"] == false
                 && self.inputs.borrow().is_empty()

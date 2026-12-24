@@ -1,4 +1,4 @@
-//! Timing diagnosis of the MLX Q8 or BF16 target and its draft. It accepts nothing: it reports raw wall
+//! Timing diagnosis of the MLX Q8, BF16 or INT4 target and its draft. It accepts nothing: it reports raw wall
 //! times and whether each block kept the logits of lone steps.
 use super::super::record::speed as record;
 use super::*;
@@ -12,6 +12,7 @@ use record::{CASES, DEPTHS, ROWS, SAMPLES, STEPS};
 
 pub(in super::super) const POLICY: &str = "glimmer-draft-native-mlx-q8-speed-cv-v1";
 pub(in super::super) const BF16_POLICY: &str = "glimmer-draft-native-mlx-bf16-speed-cv-v1";
+pub(in super::super) const INT4_POLICY: &str = "glimmer-draft-native-mlx-int4-speed-cv-v1";
 
 fn ns(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_nanos()).unwrap()

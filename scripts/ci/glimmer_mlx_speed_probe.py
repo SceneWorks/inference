@@ -1,4 +1,4 @@
-"""Nonqualifying timing of the MLX Q8 or BF16 Glimmer target and draft, sealed by glimmer_kernel_probe.
+"""Nonqualifying timing of the MLX Q8, BF16 or INT4 Glimmer target and draft, sealed by glimmer_kernel_probe.
 
 It has no limits, always records accepted=false, and cannot be read as a proof.
 """
@@ -6,11 +6,15 @@ import statistics
 
 POLICY = 'glimmer-draft-native-mlx-q8-speed-cv-v1'
 BF16_POLICY = 'glimmer-draft-native-mlx-bf16-speed-cv-v1'
+INT4_POLICY = 'glimmer-draft-native-mlx-int4-speed-cv-v1'
 GUARD = 'glimmer-quant-native-mlx-nax-cv-validation-q8-resident-v3'
 # The BF16 route takes the memory limit of the BF16 draft proof (glimmer_native.policy_for).
 BF16_GUARD = 'glimmer-quant-native-mlx-nax-cv-validation-v1'
-# Build and vision placement of each policy. The decoder is resident in both.
-BUILDS = {POLICY: ('mlx_q8', 'resident'), BF16_POLICY: ('bf16', 'sequential')}
+# The limit of the INT4 draft proofs.
+INT4_GUARD = 'glimmer-quant-native-mlx-nax-cv-validation-packed-resident-v1'
+# Build, modes, draft and vision placement of each policy. The decoder is always resident.
+BUILDS = {POLICY: ('mlx_q8', ('native-bf16kv',), 'bf16', 'resident'), BF16_POLICY: ('bf16', ('native-bf16kv',), 'bf16', 'sequential'),
+          INT4_POLICY: ('int4', ('w4a8-q4kv', 'w4a8-bf16kv', 'w4a16-q4kv', 'w4a16-bf16kv'), 'int4', 'resident')}
 # The guard's own labels also match a second Mac. Times are only comparable on the Mac of the earlier runs.
 LABELS = ('nax',)
 SAMPLES, STEPS = 15, 12
@@ -28,6 +32,7 @@ REQUESTS = tuple((case, kind, depth) for case in CASES for depth in DEPTHS
                  for kind in (('fill', 'first', 'whole') if depth <= 1 else ('first', 'whole')))
 SOURCES = ('scripts/ci/glimmer_kernel_probe.py', 'scripts/ci/glimmer_mlx_speed_probe.py',
            'crates/layers/mlx-layers/src/block_gemv.rs', 'crates/layers/mlx-layers/src/glimmer_q8.rs',
+           'crates/layers/mlx-layers/src/glimmer_int4.rs', 'crates/llm/mlx-llm/src/primitives/kv_cache/glimmer_attention.rs',
            'crates/layers/mlx-layers/src/attention.rs', 'crates/llm/mlx-llm/src/decode/step_memory.rs',
            'crates/llm/mlx-llm/src/decode/mod.rs', 'crates/llm/mlx-llm/src/models/block_draft.rs',
            'crates/llm/mlx-llm/src/provider/glimmer_proof/record.rs',
@@ -40,7 +45,7 @@ INTEGERS = {'load_required_bytes', 'working_room_bytes', 'peak_allocated_bytes'}
 # This route loads no adapter. Only BF16 measures its settled footprint after the load.
 NULLS = {'bf16_transfer', 'adapter_transfer_refusal', 'adapter_digest', 'adapter_origin',
          'adapter_base_revision'}
-BF16_NOTE = 'held is empty: BF16 has no check between its steps.'
+UNCHECKED_NOTE = 'held is empty: only MLX Q8 has a check between its steps.'
 NOTES = ('Decoding time is the whole request less the one that stops after its first token, with the same stored prefix.',
          'held.grown_mb is the most that MLX held before a step beyond the start of the run; limit_mb is what the check allows.',
          'held compares changing row counts with and without the check: the time between them is the whole cost of the releases.',
@@ -49,9 +54,9 @@ NOTES = ('Decoding time is the whole request less the one that stops after its f
 
 
 def route(kind, request):
-    build, vision = BUILDS.get(request['policy'], BUILDS[POLICY])
+    build, modes, draft, vision = BUILDS.get(request['policy'], BUILDS[POLICY])
     if (kind != 'draft' or request['backend'] != 'mlx'
-            or (request['build'], request['mode'], request['draft_tier']) != (build, 'native-bf16kv', 'bf16')
+            or (request['build'], request['draft_tier']) != (build, draft) or request['mode'] not in modes
             or (request['layer_residency'], request['offload_policy']) != ('resident', vision)
             or any(request[k] is not None for k in ('adapter_origin', 'adapter_digest', 'adapter_reference', 'adapted_bf16_reference'))):
         raise ValueError('the Glimmer kernel probe requires its exact resident draft build without an adapter')
@@ -181,8 +186,8 @@ def summarize(request, generation):
         raise ValueError('wrong speed probe measurements')
     draft = [dict(name=first['name'], rows=count(first['rows'], 1), ms=round(times(first['ns'], 1), 3)),
              *(dict(name=d['name'], rows=d['rows'], ms=round(times(d['ns'], SAMPLES), 3)) for d in rest)]
-    bf16 = request['policy'] == BF16_POLICY
-    if bf16 and generation['held'] != []:
+    unchecked = request['policy'] != POLICY
+    if unchecked and generation['held'] != []:
         raise ValueError('wrong speed probe memory runs')
-    return dict(accepted=False, steps=read_steps(generation['steps']), draft=draft, held=[] if bf16 else read_held(generation['held']),
-                footprint=read_footprint(generation['footprint']), served=read_served(generation['served']), notes=(*NOTES, BF16_NOTE) if bf16 else NOTES)
+    return dict(accepted=False, steps=read_steps(generation['steps']), draft=draft, held=[] if unchecked else read_held(generation['held']),
+                footprint=read_footprint(generation['footprint']), served=read_served(generation['served']), notes=(*NOTES, UNCHECKED_NOTE) if unchecked else NOTES)

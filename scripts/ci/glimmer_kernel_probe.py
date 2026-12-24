@@ -73,8 +73,9 @@ SOURCES = ('scripts/ci/glimmer_kernel_probe.py', 'scripts/ci/glimmer_nvfp4_draft
 
 
 # The probes of the MLX builds, and the registered guard of each.
-MLX = {mlx_speed.POLICY: mlx_speed, mlx_speed.BF16_POLICY: mlx_speed, mlx_exact.POLICY: mlx_exact}
-MLX_GUARDS = {mlx_speed.POLICY: mlx_speed.GUARD, mlx_speed.BF16_POLICY: mlx_speed.BF16_GUARD, mlx_exact.POLICY: mlx_exact.GUARD}
+MLX = {**{policy: mlx_speed for policy in mlx_speed.BUILDS}, mlx_exact.POLICY: mlx_exact}
+MLX_GUARDS = {mlx_speed.POLICY: mlx_speed.GUARD, mlx_speed.BF16_POLICY: mlx_speed.BF16_GUARD, mlx_speed.INT4_POLICY: mlx_speed.INT4_GUARD,
+              mlx_exact.POLICY: mlx_exact.GUARD}
 
 
 def route(kind, request):

@@ -155,9 +155,10 @@ fn run(selection: &str) {
     let probe = proof.plan.get("kernel_probe").is_some();
     let compares = req["policy"] == serving::exact::POLICY;
     let times_bf16 = req["policy"] == serving::speed::BF16_POLICY;
+    let times_int4 = req["policy"] == serving::speed::INT4_POLICY;
     assert_eq!(
         probe,
-        compares || times_bf16 || req["policy"] == serving::speed::POLICY
+        compares || times_bf16 || times_int4 || req["policy"] == serving::speed::POLICY
     );
     let mut estimate = runtime.admission.unwrap().required_bytes;
     let mut settled = None;
@@ -234,7 +235,11 @@ fn run(selection: &str) {
         None
     } else if probe {
         assert!(draft.is_some() && adapter.is_none() && !layers.is_sequential());
-        assert_eq!(mode, if times_bf16 { Mode::Bf16 } else { Mode::MlxQ8 });
+        assert!(match mode {
+            Mode::Bf16 => times_bf16,
+            Mode::Int4 { .. } => times_int4,
+            mode => mode == Mode::MlxQ8 && !times_bf16 && !times_int4,
+        });
         assert_eq!(vision.is_sequential(), times_bf16);
         Some(if compares {
             serving::exact::diagnostic(&provider, &proof)

@@ -26,6 +26,10 @@ def bf16_request():
     return dict(request(), policy=speed.BF16_POLICY, build='bf16', offload_policy='sequential')
 
 
+def int4_request(mode='w4a8-q4kv'):
+    return dict(request(), policy=speed.INT4_POLICY, build='int4', mode=mode, draft_tier='int4')
+
+
 RECORD = g.ROOT/'crates/llm/testdata/glimmer/speed_probe_record.json'
 BINDINGS = dict(base_receipt_sha256='a'*64, draft_reference_receipt_sha256='b'*64)
 
@@ -83,7 +87,7 @@ class SpeedProbe(unittest.TestCase):
     def test_bf16_result_has_a_settled_footprint_and_no_step_check(self):
         value = dict(generation(), held=[])
         result = probe.summarize(bf16_request(), value)
-        self.assertEqual((result['accepted'], result['held'], result['notes'][-1]), (False, [], speed.BF16_NOTE))
+        self.assertEqual((result['accepted'], result['held'], result['notes'][-1]), (False, [], speed.UNCHECKED_NOTE))
         self.assertEqual(result['served'], probe.summarize(request(), generation())['served'])
         with self.assertRaises(ValueError):
             probe.summarize(bf16_request(), generation())
@@ -94,6 +98,27 @@ class SpeedProbe(unittest.TestCase):
         for change in (None, 0, g.BF16_DRAFT_SETTLED_MAX+1):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'settled'):
                 speed.verify_runtime(dict(runtime, settled_load_footprint_bytes=change))
+
+    def test_int4_route_uses_the_limit_of_its_draft_proof_in_every_mode(self):
+        for mode in ('w4a8-q4kv', 'w4a8-bf16kv', 'w4a16-q4kv', 'w4a16-bf16kv'):
+            with self.subTest(mode=mode):
+                proof = dict(int4_request(mode), policy='glimmer-draft-native-mlx-nax-cv-validation-packed-resident-v1')
+                _, limit, labels = g.exact_request('draft', proof, fixtures.SOURCE)
+                _, guard, runner = g.exact_request('draft', int4_request(mode), fixtures.SOURCE)
+                self.assertEqual((guard, runner), (limit, [*labels, 'nax']))
+        self.assertEqual(guard['childFootprintCapBytes'], 56 << 30)
+        for change in (dict(build='mlx_q8'), dict(mode='native-bf16kv'), dict(draft_tier='bf16'), dict(offload_policy='sequential')):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'kernel probe requires'):
+                probe.route('draft', dict(int4_request(), **change))
+
+    def test_int4_result_has_no_step_check_and_no_settled_footprint(self):
+        result = probe.summarize(int4_request(), dict(generation(), held=[]))
+        self.assertEqual((result['accepted'], result['held'], result['notes'][-1]), (False, [], speed.UNCHECKED_NOTE))
+        with self.assertRaises(ValueError):
+            probe.summarize(int4_request(), generation())
+        speed.verify_runtime(dict(record()['runtime'], build='int4'))
+        with self.assertRaisesRegex(ValueError, 'settled'):
+            speed.verify_runtime(dict(record()['runtime'], build='int4', settled_load_footprint_bytes=1))
 
     def test_every_qualification_reader_refuses_the_probe(self):
         for document in ({probe.FIELD: probe.route('draft', request()), 'request': dict(request(), policy='other')}, dict(request=request())):
