@@ -383,18 +383,23 @@ fn glimmer_bf16_step_against_the_batched_route() -> Result<()> {
     Ok(())
 }
 
-/// Manual only. The INT4 build as it serves: W4A8 products and packed K/V in the global layers. It
-/// needs about 3 GB and no files.
+/// Manual only. W4A8 products with packed global K/V, as INT4 serves, and W4A16 products with BF16
+/// K/V. Together they cover both products, for the layers and the head, and both K/V formats of the
+/// four INT4 builds. It needs about 3 GB and no files.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn glimmer_int4_step_against_the_batched_route() -> Result<()> {
-    let activation = glimmer::int4::Execution::W4A8;
-    let kv = glimmer::source::Kv::Int4;
-    let mode = glimmer::source::Mode::Int4 { activation, kv };
-    compare("int4 w4a8-q4kv", mode, |noise, shape| {
-        let packed = int4(activation, shape, |shape, dtype| noise.next(shape, dtype))?;
-        Ok(Weight::Int4(packed))
-    })?;
+    use glimmer::{int4::Execution, source::Kv};
+    for (name, activation, kv) in [
+        ("int4 w4a8-q4kv", Execution::W4A8, Kv::Int4),
+        ("int4 w4a16-bf16kv", Execution::W4A16, Kv::Bf16),
+    ] {
+        let mode = glimmer::source::Mode::Int4 { activation, kv };
+        compare(name, mode, |noise, shape| {
+            let packed = int4(activation, shape, |shape, dtype| noise.next(shape, dtype))?;
+            Ok(Weight::Int4(packed))
+        })?;
+    }
     println!(
         "\nMODEL_INFERENCE_BODY_COMPLETED models::llama::glimmer_row_choice::step_probe::glimmer_int4_step_against_the_batched_route"
     );

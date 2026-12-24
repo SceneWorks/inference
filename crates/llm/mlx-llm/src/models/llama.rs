@@ -6635,6 +6635,53 @@ mod tests {
         })
     }
 
+    /// The products are recorders; the CPU reads a few keys of zeros. The rows of a block decode the
+    /// keys of their own steps, so the tiles show whether the packed attention got the choice.
+    #[test]
+    fn glimmer_int4_global_attention_takes_the_row_choice_of_its_layer() -> Result<()> {
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let (heads, kv_heads) = (glimmer::NUM_HEADS as i32, glimmer::KV_HEADS as i32);
+            let dim = glimmer::HEAD_DIM as i32;
+            let layer = glimmer_row_choice::lazy_layer_of(
+                glimmer::source::Mode::Int4 {
+                    activation: glimmer::int4::Execution::W4A8,
+                    kv: glimmer::source::Kv::Int4,
+                },
+                [heads, kv_heads, dim],
+            )?;
+            let Attention::Gqa(attention) = &layer.attn else {
+                unreachable!()
+            };
+            let unread = Array::ones::<f32>(&[1])?;
+            let x = Array::zeros::<half::bf16>(&[1, 3, 8])?;
+            for (narrowing, tiles) in [
+                (MaskNarrowing::CausalByRow, vec![0..255, 0..256, 256..257]),
+                (MaskNarrowing::Causal, vec![0..256, 256..257]),
+            ] {
+                let mut cache = ContiguousKvCache::glimmer_int4_windows(vec![None]);
+                let prompt = Array::zeros::<half::bf16>(&[1, kv_heads, 254, dim])?;
+                cache.append_glimmer_global(0, &prompt, &prompt)?;
+                ContiguousKvCache::take_decoded_tiles();
+                let (out, _) = glimmer_row_choice::record(|| {
+                    attention.forward(
+                        &x,
+                        &unread,
+                        &unread,
+                        AttnMask::Causal,
+                        narrowing,
+                        Some(&mut cache),
+                        0,
+                        &mut SharedKv::default(),
+                    )
+                });
+                assert_eq!(out?.shape(), x.shape());
+                let decoded = ContiguousKvCache::take_decoded_tiles();
+                assert_eq!(decoded, tiles, "{narrowing:?}");
+            }
+            Ok(())
+        })
+    }
+
     /// The CPU computes two small products of zeros, a step's and a block's. Inside a piece nothing
     /// is computed: the prefill product refuses more rows than a piece can have, which a step's
     /// product would take.

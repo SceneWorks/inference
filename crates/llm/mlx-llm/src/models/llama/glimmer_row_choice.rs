@@ -102,6 +102,15 @@ pub(super) fn layer(
 /// A layer whose operands are unevaluated zeros: two heads of width 4, one K/V
 /// head, hidden width 8 and MLP width 16.
 pub(super) fn lazy_layer(mode: glimmer::source::Mode) -> Result<LlamaLayer> {
+    lazy_layer_of(mode, [2, 1, 4])
+}
+
+/// [`lazy_layer`] with these heads, K/V heads and head width.
+pub(super) fn lazy_layer_of(
+    mode: glimmer::source::Mode,
+    [heads, kv_heads, dim]: [i32; 3],
+) -> Result<LlamaLayer> {
+    let [q, kv] = [heads * dim, kv_heads * dim];
     let op = |out: i32, input: i32| -> Result<Projection> {
         Ok(Projection::Dense {
             weight: Array::zeros::<half::bf16>(&[out, input])?,
@@ -109,16 +118,16 @@ pub(super) fn lazy_layer(mode: glimmer::source::Mode) -> Result<LlamaLayer> {
         })
     };
     let projections = [
-        op(8, 8)?,
-        op(4, 8)?,
-        op(4, 8)?,
-        op(8, 8)?,
-        op(8, 8)?,
+        op(q, 8)?,
+        op(kv, 8)?,
+        op(kv, 8)?,
+        op(q, 8)?,
+        op(8, q)?,
         op(16, 8)?,
         op(16, 8)?,
         op(8, 16)?,
     ];
-    layer(Some(mode), projections, [2, 1, 4, 8], None)
+    layer(Some(mode), projections, [heads, kv_heads, dim, 8], None)
 }
 
 /// `model` with an MLX Q8 [`lazy_layer`] as its only layer.

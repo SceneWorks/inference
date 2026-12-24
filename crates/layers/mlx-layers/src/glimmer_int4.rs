@@ -149,7 +149,7 @@ impl Packed {
     }
 
     /// Synthetic operands: codes `[n, k / 2]`, FP16 scales and offsets `[n, k / 256]`.
-    #[cfg(feature = "model-inference-proof")]
+    #[cfg(any(test, feature = "model-inference-proof"))]
     pub fn synthetic(
         execution: core_llm::glimmer::int4::Execution,
         [codes, scales, offsets]: [Array; 3],
@@ -355,10 +355,11 @@ mod tests {
     }
 
     /// On the CPU both routes multiply one row alike, so the fixed-order route
-    /// must keep the codes, the FP32 sums and the token scales.
-    #[cfg(feature = "model-inference-proof")]
+    /// must keep the codes, the FP32 sums and the token scales. The
+    /// count of fixed-order products tells the two apart.
     #[test]
     fn rows_repeat_the_product_of_one_row() -> Result<()> {
+        use crate::block_gemv::DENSE_CALLS;
         use core_llm::glimmer::int4::Execution;
         mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
             let codes: Vec<u8> = (0..3 * 256u32).map(|i| (i * 37 % 251) as u8).collect();
@@ -378,10 +379,13 @@ mod tests {
                         table([-7.5, -6.1, -8.2, -7.9, -3.3, -9.4])?,
                     ],
                 );
+                DENSE_CALLS.set(0);
                 let rows = packed.forward_rows(&x)?;
+                assert_eq!(DENSE_CALLS.get(), 1, "one weight tile");
                 assert_eq!(rows.shape(), [2, 2, 3]);
                 let alone = crate::glimmer_q8::each_row(&x, |_, row| packed.forward(row))?;
                 assert_eq!(bits(&rows), bits(&alone));
+                assert_eq!(DENSE_CALLS.get(), 1, "the other route takes none");
                 assert!(packed.forward_rows(&x.reshape(&[4, 512])?).is_err());
             }
             Ok(())

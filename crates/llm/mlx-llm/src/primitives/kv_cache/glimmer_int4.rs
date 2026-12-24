@@ -36,12 +36,18 @@ impl ContiguousKvCache {
         Ok(cache)
     }
 
-    /// Packed global layers at chosen places, for a proof of a few layers.
-    #[cfg(all(test, feature = "model-inference-proof"))]
+    /// Packed global layers at chosen places, for tests of a few layers.
+    #[cfg(test)]
     pub(crate) fn glimmer_int4_windows(windows: Vec<Option<i32>>) -> Self {
         let mut cache = Self::with_windows(windows);
         cache.glimmer_int4 = true;
         cache
+    }
+
+    /// The key tiles decoded on this thread since the last call.
+    #[cfg(test)]
+    pub(crate) fn take_decoded_tiles() -> Vec<Range<usize>> {
+        DECODED.take()
     }
 
     pub fn is_glimmer_int4(&self) -> bool {
@@ -318,14 +324,18 @@ mod tests {
             ] {
                 let mut cache = ContiguousKvCache::glimmer_int4(fixture())?;
                 cache.append_glimmer_global(3, &zeros(2, 254), &zeros(2, 254))?;
-                DECODED.take();
+                ContiguousKvCache::take_decoded_tiles();
                 let (q, kv) = (zeros(core_llm::glimmer::NUM_HEADS as i32, 3), zeros(2, 3));
                 let causal = PackedAttentionMask::Causal;
                 let out = cache
                     .glimmer_attention(3, &q, &kv, &kv, causal, None, by_row, 1., false)?
                     .expect("a global layer");
                 assert_eq!(out.shape(), q.shape());
-                assert_eq!(DECODED.take(), tiles, "by_row {by_row}");
+                assert_eq!(
+                    ContiguousKvCache::take_decoded_tiles(),
+                    tiles,
+                    "by_row {by_row}"
+                );
             }
             Ok(())
         })

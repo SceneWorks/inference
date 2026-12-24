@@ -141,8 +141,16 @@ pub fn dense_rows(weight: &Array, x: &Array) -> Result<Array> {
     dense_rows_as(weight, x, x.dtype())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The [`dense_rows_as`] products of this thread.
+    pub(crate) static DENSE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// [`dense_rows`] rounded to `dtype`: that of `x`, or FP32 for the sums themselves.
 pub(crate) fn dense_rows_as(weight: &Array, x: &Array, dtype: Dtype) -> Result<Array> {
+    #[cfg(test)]
+    DENSE_CALLS.set(DENSE_CALLS.get() + 1);
     if crate::prism::stream_is_gpu(&Stream::task_local_or_default()) {
         product(Matrix::Dense(weight), x, TILE, dtype)
     } else {
