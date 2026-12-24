@@ -221,7 +221,7 @@ class KernelProbe(unittest.TestCase):
             product_order=lambda v: v['requests']['products'].reverse(),
             product_absent=lambda v: v['requests']['products'].pop(),
             shape=lambda v: product(v).update(rows=6656),
-            weight=lambda v: product(v).update(weight_bytes=0),
+            weight=lambda v: (product(v).update(weight_bytes=0), [t.update(weight_bytes_read=0) for t in product(v)['timings'].values()]),
             reads=lambda v: product(v)['timings']['4_rows'].update(weight_bytes_read=4*77),
             position=lambda v: product(v)['comparisons'].pop('8_rows_large_7'),
             place=lambda v: product(v)['comparisons'].pop('tile_zeros_15'),
