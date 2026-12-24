@@ -925,9 +925,34 @@ pub(in crate::provider) fn verify_q8_rounding() -> crate::Result<()> {
             }
         }
     }
+    verify_widened_blocks()?;
     crate::models::llama::glimmer_row_choice::verify()?;
     verify_q8_rows()?;
     println!("Glimmer Q8 packed projection, FP32 grouped attention and mask rounding verified");
+    Ok(())
+}
+
+/// A step reads its keys from a block of 256. It must repeat the products over K/V of exactly its
+/// width, on both sides of the block and of the 4,096 key kernels.
+fn verify_widened_blocks() -> crate::Result<()> {
+    use mlx_layers::attention::{AttentionOp, AttnMask};
+    let [heads, kv, dim] = [32, 2, 128];
+    let normal = |shape: &[i32]| -> crate::Result<Array> {
+        Ok(mlx_rs::random::normal::<f32>(shape, None, None, None)?.as_dtype(Dtype::Bfloat16)?)
+    };
+    for width in [1, 255, 256, 257, 2047, 2049, 4095, 4097, 19_211] {
+        let q = normal(&[1, heads, 1, dim])?;
+        let [k, v] = [normal(&[1, kv, width, dim])?, normal(&[1, kv, width, dim])?];
+        let mask = AttnMask::Causal;
+        let step = AttentionOp::attend_grouped_fp32(&q, &k, &v, 0.0884, mask, true, || Ok(()))?;
+        let exact = AttentionOp::attend_gemv_fp32_post_scale_bhsd(
+            &q.reshape(&[1, kv, heads / kv, dim])?,
+            &k.as_dtype(Dtype::Float32)?,
+            &v.as_dtype(Dtype::Float32)?,
+            0.0884,
+        )?;
+        assert_eq!(to_f32_host(&step)?, to_f32_host(&exact)?, "{width} keys");
+    }
     Ok(())
 }
 

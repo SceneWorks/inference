@@ -373,6 +373,19 @@ impl DraftPlan {
             .checked_add(packed_tile_scratch)
     }
 
+    /// Of [`Self::request_bytes`], what a proposed row takes, and what a context row takes in the
+    /// two copies of the K/V.
+    pub fn step_bytes(&self) -> Option<(u64, u64)> {
+        let cfg = &self.config;
+        let q = (cfg.num_attention_heads * cfg.head_dim) as u64;
+        let kv = (cfg.num_key_value_heads * cfg.head_dim) as u64;
+        let seen = cfg.context_rows()? as u64 + u64::from(cfg.max_depth()) + 1;
+        let scores = seen.checked_mul(cfg.num_attention_heads as u64 * 16)?;
+        let activations =
+            cfg.hidden_size as u64 * 16 + q * 8 + kv * 8 + cfg.intermediate_size as u64 * 8;
+        Some((scores + activations, kv * 8 * cfg.num_hidden_layers as u64))
+    }
+
     fn validate_index(&self, index: &Value) -> Result<()> {
         let weights = index["weight_map"]
             .as_object()

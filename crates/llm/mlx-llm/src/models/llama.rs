@@ -2919,6 +2919,16 @@ impl CausalLm {
         row_narrowing(self.glimmer_kernels(), cache.offset(), embeds.shape())
     }
 
+    /// Keep the buffers that decode steps leave behind inside the request's price. A prefill piece
+    /// has its own price and release.
+    fn before_step(&self, rows: i32, cached: impl IntoIterator<Item = i32>) -> Result<()> {
+        if PrefillPiece::active() || !self.decodes_by_row() {
+            return Ok(());
+        }
+        let keys: Vec<_> = cached.into_iter().map(|n| (n + rows) as u64).collect();
+        crate::decode::step_memory::before_step(rows as u64, &keys)
+    }
+
     fn glimmer_kernels(&self) -> Option<glimmer::source::Mode> {
         self.glimmer_plan.as_deref().map(|plan| plan.mode())
     }
@@ -3078,6 +3088,7 @@ impl CausalLm {
                 positions.len()
             )));
         }
+        self.before_step(s, caches.iter().map(|c| c.offset()))?;
         let ropes = self.stack_rope_at(positions, b, s)?;
         let mut h = self.embed(input_ids)?;
         match &self.stack {
@@ -3703,6 +3714,7 @@ impl CausalLm {
         taps: Option<(&[usize], Option<usize>)>,
     ) -> Result<(Array, Option<Array>)> {
         self.check_glimmer_cache(cache)?;
+        self.before_step(input_embeds.shape()[1], [cache.offset()])?;
         let mut h = input_embeds.clone();
         if let Some(sink) = collect.as_deref_mut() {
             sink.push(h.clone());

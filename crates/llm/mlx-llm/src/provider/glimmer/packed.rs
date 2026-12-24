@@ -172,6 +172,24 @@ pub(in crate::provider) fn step_workspace(rows: u64, keys: u64) -> Option<u64> {
     ])
 }
 
+/// `[widened, outgrown, rest]`: the widened K/V of [`step_workspace`], the global K/V that a cache
+/// frees when it grows to `keys`, and the rest of the workspace.
+pub(in crate::provider) fn step_parts(rows: u64, keys: u64) -> Option<[u64; 3]> {
+    let [kv_heads, dim] = [g::KV_HEADS, g::HEAD_DIM].map(|n| n as u64);
+    let layers = MLX_EVAL_BUFFER_WINDOW;
+    let global = layers.div_ceil(GLOBAL_EVERY);
+    let window = keys.min((g::SLIDING_WINDOW as u64).checked_add(rows)?);
+    let widened = |keys| mlx_layers::attention::grouped_fp32_key_bytes(keys, kv_heads, dim);
+    let widened = checked_sum([
+        checked_product([global, widened(keys)?])?,
+        checked_product([layers - global, widened(window)?])?,
+    ])?;
+    let rest = step_workspace(rows, keys)?.checked_sub(widened)?;
+    let globals = (g::NUM_LAYERS as u64).div_ceil(GLOBAL_EVERY);
+    let outgrown = checked_product([globals, 2, 2, kv_heads, dim, keys])?;
+    Some([widened, outgrown, rest])
+}
+
 /// Price the peak bounded weight tile, activation conversion and online
 /// attention intermediates in addition to the ordinary BF16 decoder. On MLX Q8
 /// this is a prefill piece's; [`step_workspace`] prices a step.

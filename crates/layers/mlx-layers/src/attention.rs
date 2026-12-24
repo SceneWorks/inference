@@ -25,7 +25,7 @@ use mlx_rs::fast::{scaled_dot_product_attention, ScaledDotProductAttentionMask};
 use mlx_rs::ops::indexing::TryIndexOp;
 use mlx_rs::ops::{
     add, broadcast_to, concatenate_axis, divide, exp, gt, logaddexp, logical_and, matmul, max_axes,
-    maximum, multiply, sigmoid, softmax_axis, subtract, sum_axes, tanh, which,
+    maximum, multiply, pad, sigmoid, softmax_axis, subtract, sum_axes, tanh, which,
 };
 use mlx_rs::{Array, Dtype};
 
@@ -239,6 +239,9 @@ pub fn vector_verify_rows(hq: i32, hkv: i32, qd: i32, vd: i32) -> i32 {
 // Bound one FP32 score plane to 8 MiB, except for a single wider
 // query. The grouped teacher processes at most 128 queries together.
 const GROUPED_SCORE_PLANE: u64 = 8 << 20;
+/// A step widens K/V to a multiple of this many keys. MLX reuses a freed buffer only if it is at
+/// least as large, so K/V that grow with every token would leave a buffer behind for each page.
+pub const GROUPED_KEY_BLOCK: u64 = 256;
 fn grouped_query_rows(heads: u64, width: u64) -> u64 {
     let row = heads.saturating_mul(width).saturating_mul(4);
     (GROUPED_SCORE_PLANE / row.max(1)).clamp(1, 128)
@@ -262,6 +265,17 @@ fn grouped_tiles(rows: i32, heads: u64, width: u64, by_row: bool) -> Vec<Vec<(i3
         .collect()
 }
 
+/// The K/V part of [`grouped_fp32_workspace`]: FP32 K/V and a contiguous copy, or a step's BF16 and
+/// FP32 K/V over whole key blocks if those are larger.
+pub fn grouped_fp32_key_bytes(width: u64, kv: u64, dim: u64) -> Option<u64> {
+    let row = kv.checked_mul(dim)?;
+    let blocks = width
+        .div_ceil(GROUPED_KEY_BLOCK)
+        .checked_mul(GROUPED_KEY_BLOCK)?;
+    let copied = width.checked_mul(row)?.checked_mul(4 * 4)?;
+    Some(copied.max(blocks.checked_mul(row)?.checked_mul(3 * 4)?))
+}
+
 /// Per sequence. Include mask, raw/scaled/masked scores, softmax and a
 /// contiguous layout copy, plus K/V and query/result casts and layouts.
 /// Round the plane budget up to a whole row for very long contexts.
@@ -269,10 +283,7 @@ pub fn grouped_fp32_workspace(rows: u64, width: u64, heads: u64, kv: u64, dim: u
     let tile = rows.min(128);
     let plane = width.checked_mul(heads)?.checked_mul(4)?;
     let scores = plane.checked_mul(tile)?.min(GROUPED_SCORE_PLANE.max(plane));
-    let cache = width
-        .checked_mul(kv)?
-        .checked_mul(dim)?
-        .checked_mul(4 * 4)?;
+    let cache = grouped_fp32_key_bytes(width, kv, dim)?;
     let queries = tile
         .checked_mul(heads)?
         .checked_mul(dim)?
@@ -1716,10 +1727,21 @@ impl AttentionOp {
             return Err(Error::Msg("invalid grouped FP32 attention operands".into()));
         }
         let groups = h / kv;
-        let (keys, values) = (
-            &keys.as_dtype(Dtype::Float32)?,
-            &values.as_dtype(Dtype::Float32)?,
-        );
+        let one_by_one = by_row || rows == 1;
+        // Each row reads a slice of the widened block, as the rows of a verified block always have.
+        let spare = match one_by_one {
+            true => (width as u64).next_multiple_of(GROUPED_KEY_BLOCK) as i32 - width,
+            false => 0,
+        };
+        let widen = |a: &Array| -> Result<Array> {
+            if spare == 0 {
+                return Ok(a.as_dtype(Dtype::Float32)?);
+            }
+            let edges = [(0, 0), (0, 0), (0, spare), (0, 0)];
+            let block = pad(a, &edges, None, None)?.as_dtype(Dtype::Float32)?;
+            Ok(block.try_index((.., .., ..width, ..))?)
+        };
+        let (keys, values) = (&widen(keys)?, &widen(values)?);
         let attend = |(start, end): (i32, i32)| -> Result<Array> {
             with_llm_tile(queries, keys, values, mask, start, end, |q, k, v, m| {
                 let r = end - start;
@@ -1752,7 +1774,7 @@ impl AttentionOp {
             Ok(concatenate_axis(&rows.iter().collect::<Vec<_>>(), 2)?)
         };
         let tiles = grouped_tiles(rows, batch as u64 * h as u64, width as u64, by_row);
-        let step = (by_row || rows == 1) && tiles.len() == 1;
+        let step = one_by_one && tiles.len() == 1;
         let mut pieces = Vec::new();
         for group in tiles {
             check()?;

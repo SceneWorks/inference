@@ -693,6 +693,13 @@ impl ContextWriter<'_> {
             crate::provider::glimmer_draft_proof::context_layer(i, &k, &rotated, &v);
             let k = rotated.transpose_axes(&[0, 2, 1, 3])?;
             let v = v.transpose_axes(&[0, 2, 1, 3])?;
+            if i == 0 && glimmer_arithmetic(cfg) {
+                let rows = ctx.rows() + fed + cfg.max_depth() as i32 + 1;
+                crate::decode::step_memory::before_draft_keys(
+                    rows as u64,
+                    2 * (kv * cfg.head_dim) as u64,
+                )?;
+            }
             let (k, v) = match ctx.layer(i) {
                 Some((old_k, old_v)) => (
                     concatenate_axis(&[old_k, &k], 2)?,

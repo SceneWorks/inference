@@ -599,7 +599,10 @@ fn end_prefill(kept: &[&Array]) -> crate::Result<()> {
         match part {
             EndPrefill::Evaluate(_) => policy.materialize_all(kept.iter().copied())?,
             EndPrefill::Wait => policy.synchronize()?,
-            EndPrefill::Release => mlx_rs::memory::clear_cache(),
+            EndPrefill::Release => {
+                mlx_rs::memory::clear_cache();
+                crate::decode::step_memory::forget();
+            }
         }
     }
     Ok(())
@@ -714,10 +717,7 @@ pub(super) fn request_bytes(
     let mode = glimmer.map_or(g::source::Mode::Bf16, Runtime::mode);
     let total = (prompt as u64).checked_add(new as u64)?;
     let keys = total.checked_add(width as u64)?;
-    // A verified block can hold more rows than a short prompt.
-    let active = prompt
-        .min(qwen4::prefill_tokens() as usize)
-        .max(width as usize + 1);
+    let active = prefill_rows(prompt, width);
     let packed = packed::workspace(mode, active, keys)?;
     let prefill = phase_bytes(cfg, total, active, geometry, vision, width, glimmer, packed)?;
     if mode != g::source::Mode::MlxQ8 {
@@ -727,6 +727,13 @@ pub(super) fn request_bytes(
     // but none of the prefill's: `end_prefill` returns that first.
     let step = step_bytes(cfg, total, geometry, width, glimmer)?;
     Some(prefill.max(step))
+}
+
+/// A verified block can hold more rows than a short prompt.
+fn prefill_rows(prompt: usize, width: u32) -> usize {
+    prompt
+        .min(qwen4::prefill_tokens() as usize)
+        .max(width as usize + 1)
 }
 
 /// The MLX Q8 request while it decodes steps of `width + 1` rows.
@@ -740,6 +747,70 @@ pub(super) fn step_bytes(
     let rows = width as usize + 1;
     let packed = packed::step_workspace(rows as u64, total.checked_add(width as u64)?)?;
     phase_bytes(cfg, total, rows, geometry, 0, width, glimmer, packed)
+}
+
+/// What the steps of an MLX Q8 request may leave in MLX's cache beside the rest of its price, for
+/// [`StepMemory`](crate::decode::step_memory::StepMemory). `draft` is the plan of the block draft
+/// that proposes for it.
+pub(super) fn step_prices(
+    cfg: &ModelConfig,
+    prompt: usize,
+    new: u32,
+    geometry: LlmMemoryGeometry,
+    width: u32,
+    glimmer: Option<&Runtime>,
+    draft: Option<&core_llm::glimmer::draft::DraftPlan>,
+) -> Option<crate::decode::step_memory::Prices> {
+    let mode = g::source::Mode::MlxQ8;
+    let total = (prompt as u64).checked_add(new as u64)?;
+    let keys = total.checked_add(width as u64)?;
+    let rows = width as u64 + 1;
+    let active = prefill_rows(prompt, width);
+    let packed = packed::workspace(mode, active, keys)?;
+    let prefill = phase_bytes(cfg, total, active, geometry, 0, width, glimmer, packed)?;
+    let step = step_bytes(cfg, total, geometry, width, glimmer)?;
+    let of_rows = |n| phase_bytes(cfg, total, n, geometry, 0, width, None, 0);
+    let mut row = of_rows(2)?.checked_sub(of_rows(1)?)?;
+    if let Some(m) = glimmer.and_then(|r| r.adapter_memory) {
+        row = row.checked_add(m.workspace_bytes(MLX_EVAL_BUFFER_WINDOW as usize).ok()?)?;
+    }
+    let mut limit = checked_sum([
+        prefill.saturating_sub(step),
+        packed::step_workspace(rows, keys)?,
+        retired_bytes(cfg, total, mode)?,
+        checked_product([rows, row])?,
+    ])?;
+    let [mut draft_row, mut draft_key] = [0; 2];
+    if let Some(plan) = draft {
+        (draft_row, draft_key) = plan.step_bytes()?;
+        draft_row = draft_row.checked_add(checked_product([geometry.vocab_size, 16])?)?;
+        // The draft's price holds two copies of its whole context and its largest block.
+        let most = u64::from(new.min(plan.config().max_depth())) + 1;
+        limit = checked_sum([
+            limit,
+            checked_product([plan.config().context_rows()? as u64, draft_key])?,
+            checked_product([most, draft_row])?,
+        ])?;
+    }
+    Some(crate::decode::step_memory::Prices {
+        limit,
+        row,
+        draft_row,
+        draft_key,
+        step: packed::step_parts,
+    })
+}
+
+/// The global K/V that the layers of one window outgrow together.
+fn retired_bytes(cfg: &ModelConfig, total: u64, mode: g::source::Mode) -> Option<u64> {
+    let global = (0..cfg.num_layers)
+        .filter(|&i| cfg.layer_sliding_window(i).is_none())
+        .count() as u64;
+    checked_product([
+        global.min(MLX_EVAL_BUFFER_WINDOW),
+        mode.kv(g::Attention::Global).row_bytes() as u64,
+        round_up(total, crate::primitives::kv_cache::KV_BLOCK_TOKENS as u64)?,
+    ])
 }
 
 /// A request of `total` positions while one forward holds `active` rows and
@@ -781,13 +852,11 @@ fn phase_bytes(
         geometry.head_dim,
         geometry.element_bytes,
     ])?;
-    let capacity = round_up(total, crate::primitives::kv_cache::KV_BLOCK_TOKENS as u64)?;
     let global = (0..cfg.num_layers)
         .filter(|&i| cfg.layer_sliding_window(i).is_none())
         .count() as u64;
     let mode = glimmer.map_or(g::source::Mode::Bf16, Runtime::mode);
-    let global_row = mode.kv(g::Attention::Global).row_bytes() as u64;
-    let retired = checked_product([global.min(MLX_EVAL_BUFFER_WINDOW), global_row, capacity])?;
+    let retired = retired_bytes(cfg, total, mode)?;
     let local = checked_product([
         cfg.num_layers as u64 - global,
         row,
@@ -812,6 +881,20 @@ fn phase_bytes(
         adapter,
         packed,
     ])
+}
+
+#[cfg(test)]
+pub(crate) fn test_step_prices(
+    prompt: usize,
+    new: u32,
+    width: u32,
+) -> crate::decode::step_memory::Prices {
+    let raw = serde_json::from_str(include_str!(
+        "../../../../contracts/core-llm/src/glimmer/config.json"
+    ))
+    .unwrap();
+    let cfg = ModelConfig::from_json(&raw).unwrap();
+    step_prices(&cfg, prompt, new, proof_geometry(), width, None, None).unwrap()
 }
 
 #[cfg(test)]
