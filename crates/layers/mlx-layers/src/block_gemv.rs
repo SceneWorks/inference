@@ -7,8 +7,8 @@
 //! on how many rows share the launch or on what they hold (see the row contract in
 //! `block_gemv.metal`).
 //!
-//! No model uses these products yet: the probe in `block_gemv/tests.rs` measures them against the
-//! current routes first.
+//! No model uses these products yet: the probe in `block_gemv/tests/probe.rs` measures them against
+//! the current routes first.
 
 use std::cell::OnceCell;
 use std::thread::LocalKey;
@@ -100,6 +100,9 @@ fn geometry(matrix: Matrix<'_>, x: &Array) -> Result<(i32, i32, i32)> {
                     && q.weight.dtype() == Dtype::Uint32
                     && q.weight.shape() == [n, k / 4]
                     && k % GROUP_SIZE == 0
+                    // MLX binds an input of fewer than 8 elements in another address space than
+                    // the kernel's. The words and `x` are always longer.
+                    && q.scales.size() >= 8
                     && table(&q.scales)
                     && table(&q.biases),
             )

@@ -1,5 +1,6 @@
 //! Fixed-order products against the current routes, at Glimmer's shapes with seeded weights. The
-//! bits are asserted. The times are printed for a decision and have no limit here.
+//! bits are asserted. The times and the errors against FP64 sums are printed for a decision: they
+//! have no limit here, so a pass says nothing about them.
 use super::*;
 use crate::glimmer_q8::{decoder_projection, each_row};
 use crate::Projection;
@@ -365,7 +366,8 @@ fn check_piece(name: &str, weight: &Weight, seed: &mut u64) -> Result<()> {
 }
 
 /// Errors against sums taken in FP64, in which every product is exact: 64 outputs of 8 rows in a
-/// full piece, with zero points like a real checkpoint's (codes spread about zero).
+/// full piece, with zero points like a real checkpoint's (codes spread about zero). The errors are
+/// reported, not enforced.
 fn check_error(seed: &mut u64) -> Result<()> {
     let (n, k, rows) = (19_968, 6656, 8);
     let mut q = affine_noise(seed, n, k)?;
@@ -444,8 +446,8 @@ fn check_error(seed: &mut u64) -> Result<()> {
                 .filter(|(v, e)| **v != bf16::from_f64(**e).to_f32())
                 .count();
             println!(
-                "block_gemv error {kind} {route}: rms={:.3e} largest={:.3e} after BF16 rms={:.3e} \
-                 (all over the rms output); {wrong} of {} not the nearest BF16",
+                "block_gemv error (reported, not enforced) {kind} {route}: rms={:.3e} \
+                 largest={:.3e} after BF16 rms={:.3e} (all over the rms output); {wrong} of {} not the nearest BF16",
                 error(&sums) / size,
                 largest / size,
                 error(&rounded) / size,
@@ -528,6 +530,7 @@ fn glimmer_block_products_against_current_routes() -> Result<()> {
     );
     for build in ["mlx_q8", "bf16"] {
         let packed = build == "mlx_q8";
+        mlx_rs::memory::reset_peak_memory();
         let load = |seed: &mut u64, mut shape: (&'static str, i32, i32, bool)| {
             shape.3 &= packed;
             Weight::new(seed, shape)

@@ -220,6 +220,8 @@ fn block_products_refuse_other_operands() -> Result<()> {
     affine(&packed, &x)?;
     packed.bias = Some(bf(&[4])?);
     assert!(affine(&packed, &x).is_err());
+    // Six scales, which MLX would bind in an address space the kernel does not take.
+    assert!(affine(&affine_noise(&mut 0, 3, 64)?, &x).is_err());
     packed.bias = None;
     packed.group_size = 64;
     assert!(affine(&packed, &x).is_err());

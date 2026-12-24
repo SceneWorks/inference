@@ -1,15 +1,18 @@
 // Fixed-order matrix products for blocks of activation rows (SW-7683).
 //
-// ROW CONTRACT, shared with `candle-quant-kernels/src/block_gemv.cu`. A SIMD group multiplies a block
-// of activation rows by its outputs' weights and reads each weight once. A result depends only on its
-// own activation row and its own weights:
+// ROW CONTRACT. A SIMD group multiplies a block of activation rows by its outputs' weights and reads
+// each weight once. A result depends only on its own activation row and its own weights:
 //   * each (output, activation row) pair has its own FP32 accumulator;
 //   * the lane that adds an element is fixed by the element's index, never by the row count:
 //     lane = (index / 8) % 32, in ascending index order;
-//   * every step is an explicit `fma`, which rounds once, and the lanes join through one fixed
+//   * each product joins its sum through an explicit `fma`, which rounds once. The sum of eight `x`
+//     that a bias multiplies takes plain additions in index order. The lanes join through one fixed
 //     xor-shuffle tree of additions;
 //   * the FP32 sum rounds once to BF16.
 // The rows `S` and the outputs `O` of a SIMD group only change how many accumulators a thread holds.
+//
+// The CUDA block kernel keeps the same kind of contract, but its Q8 lanes take 32 elements at a time
+// and its Q8 format differs. The Q8 bits of the two backends do not match.
 //
 // Fast math could reorder these sums. MLX compiles custom kernels in safe mode today; the pragmas
 // keep that choice here.
