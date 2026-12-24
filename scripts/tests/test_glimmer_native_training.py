@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import yaml
 
-from scripts.ci import glimmer_native_training as ctrl
+from scripts.ci import glimmer_native_training as ctrl, glimmer_pass_rules_outcomes as outcomes
 from scripts.check_model_inference_policy import automatic_jobs
 
 
@@ -464,7 +464,10 @@ class NativeTrainingTests(unittest.TestCase):
         self.assertEqual(set(workflow[True]),{'workflow_call'})
         self.assertTrue(all(job['if']=="github.event_name == 'workflow_dispatch'" for job in workflow['jobs'].values()))
         uploads = [step for step in workflow['jobs']['native']['steps'] if 'actions/upload-artifact' in step.get('uses','')]
-        self.assertEqual(len(uploads),3)
+        self.assertEqual(len(uploads),4)
+        # A v3 refusal keeps one name, so that every later run of the same build finds it.
+        self.assertEqual((uploads[3]['if'], uploads[3]['with']['name']), ('failure()', outcomes.ARTIFACT))
+        self.assertIn('/'+outcomes.ARTIFACT+'-${{ github.run_id }}-${{ github.run_attempt }}/'+outcomes.FILE, uploads[3]['with']['path'])
         self.assertEqual((uploads[1]['if'], uploads[1]['with']['path']),
                          ('failure()', '${{ runner.temp }}/glimmer-native-training-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}'))
         failure = uploads[2]

@@ -128,7 +128,8 @@ def role_set(role):
 def published(kind, mode="", which="first"):
     """Outputs whose raw rows are published (section 7). Only hashes and errors exist for the others."""
     if which == REHEARSAL:
-        return "s", "v0", f"a-{seeds(kind, 'a', which)[0]}"
+        # One output of a set and one control, so that a verifier recomputes every kind of entry.
+        return "s", "v0", f"a-{seeds(kind, 'a', which)[0]}", f"control-{next(iter(controls(kind, mode)))}"
     first = {f"{name}-{seed}" for name in sets(kind) for seed in seeds(kind, name, which)[:PUBLISHED_PER_SET]}
     return tuple(role for role in roles(kind, mode, which)
                  if role_set(role) in ("s", "v0", "control") or role.removesuffix("-fp32") in first)

@@ -262,6 +262,14 @@ class Campaign(unittest.TestCase):
         report = self.verify()["report"]
         self.assertIn("a-1005", report["heads"]["w4a16"]["verdict"]["conditions"]["limits"]["failures"][0])
 
+    def test_missing_old_limits_fail_an_otherwise_valid_rule(self):
+        with patch.object(art, "verdict", wraps=art.verdict) as called:
+            self.run_campaign()
+        arguments = called.call_args_list[0].args
+        self.assertIs(art.verdict(*arguments[:4])["valid"], True)
+        value = art.verdict(*arguments[:4], ["v-3 is refused"])
+        self.assertEqual((value["valid"], value["conditions"]["limits"]["failures"]), (False, ["v-3 is refused"]))
+
     def test_the_old_rule_can_fail_condition_3(self):
         self.wild = {"control-window": 0.}
         self.old = lambda head, roles: {role: "over" if role == "control-window" else None for role in roles}
@@ -442,7 +450,7 @@ class Campaign(unittest.TestCase):
         value = json.loads((self.out / "rehearsal.json").read_text(encoding="utf-8"))
         self.assertEqual(value["roles"], list(rules.child_roles("draft", "all", "first", True)))
         self.assertEqual((value["campaign_outputs"], value["projected_campaign_seconds"]), (289, 578))
-        self.assertEqual({path.name for path in self.rows().iterdir()}, {"a-9101"})
+        self.assertEqual({path.name for path in self.rows().iterdir()}, {"a-9101", "control-" + next(iter(rules.controls("draft")))})
         report = self.verify()["report"]
         self.assertIs(report["rehearsal"], True)
         self.assertTrue(report["outcome"].startswith("RULE FAILED"))
