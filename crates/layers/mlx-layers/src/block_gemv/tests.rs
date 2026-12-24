@@ -17,7 +17,7 @@ fn lanes_sum(mut lanes: [f32; 32]) -> f32 {
 }
 
 /// The kernel's arithmetic for one row `x`, element for element, in the bits of each output.
-pub(super) fn reference(matrix: Matrix<'_>, x: &[bf16]) -> Vec<u16> {
+fn reference(matrix: Matrix<'_>, x: &[bf16]) -> Vec<u16> {
     let host = |a: &Array| a.as_slice::<bf16>().to_vec();
     let k = x.len();
     let run = |n: usize, add: &dyn Fn(f32, usize, &[bf16]) -> f32| {

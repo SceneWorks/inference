@@ -8,25 +8,25 @@ use std::time::Instant;
 
 /// `(name, outputs, inputs, packed in the Q8 build)`, in the order a layer runs them.
 const LAYER: [(&str, i32, i32, bool); 8] = [
-    ("q", 512, 512, true),
-    ("k", 16, 512, true),
-    ("v", 16, 512, true),
-    ("gate", 512, 512, true),
-    ("o", 512, 512, false),
-    ("mlp gate", 1536, 512, true),
-    ("up", 1536, 512, true),
-    ("down", 512, 1536, false),
+    ("q", 4096, 6656, true),
+    ("k", 256, 6656, true),
+    ("v", 256, 6656, true),
+    ("gate", 4096, 6656, true),
+    ("o", 6656, 4096, false),
+    ("mlp gate", 19_968, 6656, true),
+    ("up", 19_968, 6656, true),
+    ("down", 6656, 19_968, false),
 ];
-const HEAD: (&str, i32, i32, bool) = ("head", 1024, 512, true);
+const HEAD: (&str, i32, i32, bool) = ("head", 202_048, 6656, true);
 const LAYERS: i32 = 52;
 /// Resident layers. Together they are far larger than the GPU's cache, so a chain over them reads
 /// its weights from memory as a real step does.
 const LOADED: usize = 2;
-const SAMPLES: usize = 1;
+const SAMPLES: usize = 15;
 const BF16: Dtype = Dtype::Bfloat16;
 /// The longest piece of a prompt, and shorter ones: the first two, and short last ones.
-const PIECE: i32 = 16;
-const PIECES: [i32; 6] = [1, 3, 5, 8, 12, PIECE];
+const PIECE: i32 = 512;
+const PIECES: [i32; 6] = [1, 28, 57, 128, 384, PIECE];
 
 const fn tile(rows: i32, outputs: i32) -> Tile {
     Tile { rows, outputs }
@@ -193,7 +193,7 @@ fn times(
 ) -> Result<Vec<f64>> {
     let rows = x.shape()[1] as usize;
     let bytes: usize = weights.iter().map(|(w, _)| w.bytes()).sum();
-    let passes = (1usize << 18).div_ceil(bytes * rows.min(8)).min(32);
+    let passes = (1usize << 30).div_ceil(bytes * rows.min(8)).min(32);
     let mut seconds = vec![Vec::new(); routes.len()];
     for sample in 0..=samples {
         for (route, seconds) in routes.iter().zip(&mut seconds) {
@@ -317,7 +317,7 @@ fn check_piece(name: &str, weight: &Weight, seed: &mut u64) -> Result<()> {
     let k = weight.width();
     let x = row_noise(seed, PIECE, k)?;
     let full = product(weight.matrix(), &x, TILE, BF16)?;
-    for row in [0, 7, PIECE - 1] {
+    for row in [0, 127, PIECE - 1] {
         let lone = product(
             weight.matrix(),
             &x.try_index((row..row + 1, ..))?,
@@ -367,7 +367,7 @@ fn check_piece(name: &str, weight: &Weight, seed: &mut u64) -> Result<()> {
 /// Errors against sums taken in FP64, in which every product is exact: 64 outputs of 8 rows in a
 /// full piece, with zero points like a real checkpoint's (codes spread about zero).
 fn check_error(seed: &mut u64) -> Result<()> {
-    let (n, k, rows) = (1536, 512, 8);
+    let (n, k, rows) = (19_968, 6656, 8);
     let mut q = affine_noise(seed, n, k)?;
     q.scales = q.scales.abs()?;
     q.biases = q
@@ -518,9 +518,6 @@ fn time_layers(
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn glimmer_block_products_against_current_routes() -> Result<()> {
-    mlx_rs::with_new_default_stream(Stream::cpu(), body)
-}
-fn body() -> Result<()> {
     let mut seed = 0;
     let host = std::process::Command::new("/usr/sbin/sysctl")
         .args(["-n", "hw.model", "machdep.cpu.brand_string", "hw.memsize"])
@@ -549,7 +546,7 @@ fn body() -> Result<()> {
         check_rows("head", &head, &mut seed)?;
 
         for rows in [1, 2, 4, 8] {
-            let x = noise(&mut seed, [rows, 1536], 1.)?.reshape(&[1, rows, -1])?;
+            let x = noise(&mut seed, [rows, 19_968], 1.)?.reshape(&[1, rows, -1])?;
             // What a step runs today comes first.
             let mut routes = match packed {
                 true => vec![Route::ByRow, Route::ByRowUnsynced],
@@ -566,8 +563,8 @@ fn body() -> Result<()> {
         if packed {
             check_error(&mut seed)?;
             mlx_rs::memory::clear_cache();
-            for rows in [8, PIECE] {
-                let x = noise(&mut seed, [rows, 1536], 1.)?.reshape(&[1, rows, -1])?;
+            for rows in [128, PIECE] {
+                let x = noise(&mut seed, [rows, 19_968], 1.)?.reshape(&[1, rows, -1])?;
                 let mut routes = vec![
                     Route::ByRow,
                     Route::ByRowUnsynced,
@@ -577,7 +574,7 @@ fn body() -> Result<()> {
                 routes.extend(PIECE_TILES.map(Route::Block));
                 routes.push(Route::Links);
                 let is_packed = |w: &Weight| matches!(w, Weight::Packed(..));
-                let piece = time_layers("mlx_q8 piece", &routes, &layers, is_packed, &x, 1)?;
+                let piece = time_layers("mlx_q8 piece", &routes, &layers, is_packed, &x, 5)?;
                 report("mlx_q8 piece packed products", &routes, &piece, rows);
                 // A prompt already runs these two in MLX's batched kernel.
                 let routes = [
@@ -586,7 +583,7 @@ fn body() -> Result<()> {
                     Route::Links,
                 ];
                 let dense = |w: &Weight| !is_packed(w);
-                let piece = time_layers("mlx_q8 piece", &routes, &layers, dense, &x, 1)?;
+                let piece = time_layers("mlx_q8 piece", &routes, &layers, dense, &x, 5)?;
                 report("mlx_q8 piece dense products", &routes, &piece, rows);
             }
         }

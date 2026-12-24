@@ -120,17 +120,7 @@ fn geometry(matrix: Matrix<'_>, x: &Array) -> Result<(i32, i32, i32)> {
 fn product(matrix: Matrix<'_>, x: &Array, tile: Tile, dtype: Dtype) -> Result<Array> {
     let (n, k, rows) = geometry(matrix, x)?;
     let stream = Stream::task_local_or_default();
-    let shape0 = x.shape().to_vec();
     if !crate::prism::stream_is_gpu(&stream) {
-        let x = x.reshape(&[-1, k])?;
-        let x = mlx_rs::ops::add(&x, Array::from_slice(&[half::bf16::ZERO], &[1]))?.reshape(&[-1])?;
-        x.eval()?;
-        let mut out = Vec::new();
-        for r in x.as_slice::<half::bf16>().chunks_exact(k as usize) {
-            out.extend(tests::reference(matrix, r).into_iter().map(half::bf16::from_bits));
-        }
-        let _ = tile;
-        if !out.is_empty() { let mut shape = shape0; *shape.last_mut().unwrap() = n; return Ok(Array::from_slice(&out, &shape).as_dtype(dtype)?); }
         return Err(Error::Unsupported(
             "fixed-order product: needs a Metal stream".into(),
         ));
