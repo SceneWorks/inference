@@ -49,6 +49,8 @@ pub mod error;
 pub mod gguf;
 #[cfg(all(test, feature = "model-inference-proof"))]
 mod glimmer_parity;
+#[cfg(all(test, feature = "model-inference-proof"))]
+mod glimmer_phases;
 #[cfg(test)]
 mod glimmer_witness;
 pub mod image;

@@ -447,6 +447,22 @@ impl NativeProof {
         self.finish_child(runtime, generation)
     }
 
+    /// The kernel probe publishes counts and times only. Its plan field and
+    /// controller refuse every qualification reader.
+    #[allow(dead_code)]
+    pub fn finish_kernel_probe(&self, runtime: Value, generation: Value) -> Result<()> {
+        require(
+            self.request["backend"] == "candle-cuda"
+                && self.request["selection"] == "glimmer-draft-native"
+                && self.plan["kernel_probe"].is_object()
+                && generation["accepted"] == false
+                && self.inputs.borrow().is_empty()
+                && self.rows.borrow().is_empty(),
+            "wrong nonqualifying Glimmer kernel probe",
+        )?;
+        self.finish_child(runtime, generation)
+    }
+
     fn finish_child(&self, runtime: Value, generation: Value) -> Result<()> {
         let receipt = json!({"schema":format!("{}-child-v1",self.request["selection"].as_str().ok_or("missing selection")?),
             "request":self.request,"source":self.plan["source"],"proof":self.plan["proof"],"model":self.plan["model"],

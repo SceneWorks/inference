@@ -5497,6 +5497,8 @@ impl CausalLm {
     /// giving logits `[batch, n, vocab]`. `n` is `1` for the last-position forward, `seq` for the
     /// all-positions one.
     fn project_logits(&self, h: &Tensor) -> Result<Tensor> {
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let _phase = crate::glimmer_phases::scope(crate::glimmer_phases::Phase::Head);
         let norm = self.require_norm()?;
         let lm_head = self.require_lm_head()?;
         let normed = self.final_norm(h, norm)?;
@@ -6853,6 +6855,8 @@ impl LlamaAttention {
     }
 
     fn proj_forward(&self, p: &Projection, x: &Tensor) -> Result<Tensor> {
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let _phase = crate::glimmer_phases::scope(crate::glimmer_phases::Phase::Projections);
         if self.upcast {
             p.forward_upcast(x)
         } else {
@@ -6861,6 +6865,8 @@ impl LlamaAttention {
     }
 
     fn kv_forward(&self, kv: &KvProjection, x: &Tensor) -> Result<(Tensor, Tensor)> {
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let _phase = crate::glimmer_phases::scope(crate::glimmer_phases::Phase::Projections);
         if self.upcast {
             kv.forward_upcast(x)
         } else {
@@ -7065,6 +7071,8 @@ impl LlamaAttention {
         narrowing: MaskNarrowing,
         mode: GlimmerMode,
     ) -> Result<Tensor> {
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let _phase = crate::glimmer_phases::scope(crate::glimmer_phases::Phase::Attention);
         let mut mask_buf = None;
         let mask = self.layer_mask(mask, narrowing, q, k.dim(2)?, &mut mask_buf)?;
         if let AttnMask::SlidingCausal { window } = mask {
@@ -7231,6 +7239,10 @@ impl LlamaAttention {
                         // project() returned normalized NoPE keys and raw projected values.
                         let kv = cache.append_glimmer_global(state.layer_idx, &k, &v)?;
                         let attend = |query: &Tensor, keys| -> Result<Tensor> {
+                            #[cfg(all(test, feature = "model-inference-proof"))]
+                            let _phase = crate::glimmer_phases::scope(
+                                crate::glimmer_phases::Phase::Attention,
+                            );
                             Ok(candle_layers::attention::AttentionOp::attend_llm_gqa_tiled(
                                 query,
                                 self.num_kv_heads,
@@ -7774,6 +7786,8 @@ impl LlamaMlp {
     }
 
     fn proj_forward(&self, p: &Projection, x: &Tensor) -> Result<Tensor> {
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let _phase = crate::glimmer_phases::scope(crate::glimmer_phases::Phase::Projections);
         if self.upcast {
             p.forward_upcast(x)
         } else {

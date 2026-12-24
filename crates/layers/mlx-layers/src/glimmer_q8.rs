@@ -250,7 +250,7 @@ mod tests {
                 })
             };
             let packed = || -> Result<QuantizedLinear> {
-                QuantizedLinear::from_stored(
+                Ok(QuantizedLinear::from_stored(
                     Array::zeros::<u32>(&[n, k / 4])?,
                     bf(&[n, k / GROUP_SIZE])?,
                     bf(&[n, k / GROUP_SIZE])?,
@@ -258,7 +258,7 @@ mod tests {
                     8,
                     None,
                     Dtype::Bfloat16,
-                )
+                )?)
             };
             let adapted = |mut a: AdaptableLinear| -> Result<Projection> {
                 a.push_peft_lora_fp32(

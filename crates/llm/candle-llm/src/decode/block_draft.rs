@@ -610,6 +610,8 @@ impl<'d> BlockDraftProposer<'d> {
     /// Append the target rows `rows` `[1, n, tap_width]` for RoPE positions `first..`, skipping
     /// any the context already holds.
     fn append_from(&mut self, rows: &Tensor, first: i32) -> Result<()> {
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let _phase = crate::glimmer_phases::scope(crate::glimmer_phases::Phase::DraftContext);
         let draft = self.draft;
         let first = first - self.rope_delta;
         let context = self.context_mut()?;
@@ -622,6 +624,8 @@ impl<'d> BlockDraftProposer<'d> {
     /// One draft block forward for the step `ctx`: stores each scored row's candidates and the
     /// score table, and returns the vocabulary width the rows are drawn over.
     fn run_draft(&mut self, ctx: &ProposeContext<'_>) -> Result<usize> {
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let _phase = crate::glimmer_phases::scope(crate::glimmer_phases::Phase::DraftForward);
         // The anchor's sequence position. Every step the target ran — `auto`'s plain probe
         // included — committed its row, so the context ends exactly there.
         let position = ctx.position - self.rope_delta;
@@ -629,6 +633,8 @@ impl<'d> BlockDraftProposer<'d> {
         let cfg = draft.config();
         let depth = ctx.max_drafts.min(cfg.block_size - 1);
         let len = block_len(draft.causal(), cfg.block_size, depth, ctx.budget_drafts);
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        crate::glimmer_phases::draft_block(len);
         let mut block = vec![ctx.cur];
         block.resize(len, cfg.mask_token_id as i32);
         let embeds = target.embed_host(&block)?;
@@ -655,11 +661,15 @@ impl<'d> BlockDraftProposer<'d> {
     /// the second and the third run of a DFlash2 block length in a request read one number each on
     /// CUDA: a graph of the step is recorded then, and compared with the eager step.
     fn run_draft_device(&mut self, ctx: &ProposeContext<'_>) -> Result<Tensor> {
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let _phase = crate::glimmer_phases::scope(crate::glimmer_phases::Phase::DraftForward);
         let position = ctx.position - self.rope_delta;
         let (draft, target) = (self.draft, self.target);
         let cfg = draft.config();
         let depth = ctx.max_drafts.min(cfg.block_size - 1);
         let len = block_len(draft.causal(), cfg.block_size, depth, ctx.budget_drafts);
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        crate::glimmer_phases::draft_block(len);
         let mut block = vec![ctx.cur];
         block.resize(len, cfg.mask_token_id as i32);
         let embeds = target.embed_device(&block, ctx.cur_ids, cfg.mask_token_id as u32, len)?;

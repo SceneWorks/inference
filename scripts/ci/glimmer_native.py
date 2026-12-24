@@ -32,6 +32,7 @@ from scripts.ci import glimmer_w8a16_adapter as w8_adapter
 from scripts.ci import glimmer_nvfp4_draft_same_input as draft_same
 from scripts.ci import glimmer_mlx_q8_parity as mlx_parity
 from scripts.ci import glimmer_nvfp4_draft_components as components
+from scripts.ci import glimmer_kernel_probe as kernel_probe
 from scripts.ci import glimmer_nvfp4_draft_parity as parity
 from scripts.ci import glimmer_quant_native as quant_native, glimmer_quant_reference as quant_ctrl
 from scripts.ci import glimmer_quant_reference_artifact as quant_art, glimmer_reference_artifact as bf16_art
@@ -121,6 +122,9 @@ def policy_for(kind, request):
         raise ValueError('native Glimmer policy must bind the selected profile and physical device')
     if parity.route(kind,request) is not None:
         key=f"glimmer-quant-native-gpu{parity.POLICIES[value]['card']}-v1"
+        return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
+    if kernel_probe.route(kind,request) is not None:
+        key=f'glimmer-quant-native-gpu{kernel_probe.POLICIES[value][0]}-v1'
         return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
     if components.route(kind,request) is not None:
         key=f'glimmer-quant-native-gpu{components.card(request)}-v1'
@@ -301,6 +305,10 @@ def plan(kind,request,source,*,replay=False):
     if parity_case is not None:
         bound[parity.field(request)]=parity_case
         common.extend(parity.SOURCES)
+    probe=kernel_probe.route(kind,request)
+    if probe is not None:
+        bound[kernel_probe.FIELD]=probe
+        common.extend(kernel_probe.SOURCES)
     component_case=components.route(kind,request)
     if component_case is not None:
         bound[components.FIELD]=component_case
@@ -1071,6 +1079,7 @@ def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_sna
         raise ValueError('softmax diagnostics cannot qualify an adapter')
     if document['request']['policy']==image.POLICY:
         raise ValueError('image diagnostics cannot qualify an adapter')
+    kernel_probe.refuse(document)
     if parity.active(document):
         raise ValueError('CUDA draft parity diagnostics cannot qualify a native proof')
     if components.FIELD in document:
@@ -1297,6 +1306,12 @@ def execute(kind,document):
         verify_source_bytes(document,paths)
         if reference_binding(document,roots)!=bindings or plan(kind,request,source)!=document or digest(executable)!=executable_sha:
             raise ValueError('native source, compiled test or paired reference changed during execution')
+        if kernel_probe.active(document):
+            kernel_probe.seal(out,document,run,attempt,bindings=bindings,plan_sha=plan_sha,paths=paths,compiled=compiled,
+                              executable_sha256=executable_sha,toolchain=toolchain,build_preparation=preparation,
+                              discovery=discovery,discovery_argv=discovery_argv,supervision=supervision,body_argv=argv,
+                              execution=execution,input_assessment=inputs)
+            return
         if prior is not None:
             parity.seal(out,document,roots,run,attempt,prior=prior,bindings=bindings,plan_sha=plan_sha,paths=paths,
                         compiled=compiled,executable_sha256=executable_sha,toolchain=toolchain,build_preparation=preparation,
@@ -1415,6 +1430,7 @@ def replay_execution(out,document,receipt):
 
 def verify_directory(kind,out,document,roots,run,attempt,limits=None):
     variants.require_bound(document['request'],limits)
+    kernel_probe.refuse(document)
     if parity.active(document):
         raise ValueError('CUDA draft parity diagnostics cannot qualify a native proof')
     if components.FIELD in document:
@@ -1500,6 +1516,7 @@ def fetch_verified_receipt(kind,coordinate,out):
         sealed_plan=json.loads(archive.read('plan.json'))
         request=sealed_plan['request']
         document=plan(actual_kind,request,source,replay=True)
+        kernel_probe.refuse(document)
         if parity.active(document):
             raise ValueError('CUDA draft parity diagnostic cannot be replayed as a qualification')
         if components.FIELD in document:
