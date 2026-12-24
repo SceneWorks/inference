@@ -9,6 +9,7 @@ import math
 import shutil
 import statistics
 
+from scripts.ci import glimmer_mlx_exact_probe as mlx_exact
 from scripts.ci import glimmer_mlx_speed_probe as mlx_speed
 from scripts.ci import glimmer_nvfp4_draft_parity as parity
 from scripts.ci import glimmer_quant_reference_artifact as raw
@@ -71,9 +72,13 @@ SOURCES = ('scripts/ci/glimmer_kernel_probe.py', 'scripts/ci/glimmer_nvfp4_draft
            'crates/kernels/candle-quant-kernels/src/moe_gemv.cu', 'crates/kernels/candle-quant-kernels/src/moe_gemv.rs')
 
 
+# The probes of the MLX Q8 build.
+MLX = {probe.POLICY: probe for probe in (mlx_speed, mlx_exact)}
+
+
 def route(kind, request):
-    if request['policy'] == mlx_speed.POLICY:
-        return mlx_speed.route(kind, request)
+    if request['policy'] in MLX:
+        return MLX[request['policy']].route(kind, request)
     if request['policy'] not in POLICIES:
         return None
     _, build, mode, tier, matrices = POLICIES[request['policy']]
@@ -86,19 +91,19 @@ def route(kind, request):
 
 
 def guard_policy(policy):
-    return mlx_speed.GUARD if policy == mlx_speed.POLICY else f'glimmer-quant-native-gpu{POLICIES[policy][0]}-v1'
+    return MLX[policy].GUARD if policy in MLX else f'glimmer-quant-native-gpu{POLICIES[policy][0]}-v1'
 
 
 def extra_labels(policy):
-    return mlx_speed.LABELS if policy == mlx_speed.POLICY else ()
+    return MLX[policy].LABELS if policy in MLX else ()
 
 
 def sources(policy):
-    return mlx_speed.SOURCES if policy == mlx_speed.POLICY else SOURCES
+    return MLX[policy].SOURCES if policy in MLX else SOURCES
 
 
 def active(document):
-    return FIELD in document or document.get('request', {}).get('policy') in (*POLICIES, mlx_speed.POLICY)
+    return FIELD in document or document.get('request', {}).get('policy') in (*POLICIES, *MLX)
 
 
 def refuse(document):
@@ -226,8 +231,8 @@ def read_case(result, case):
 
 def summarize(request, generation):
     """Check every measured value and reduce it. This never decides anything."""
-    if request['policy'] == mlx_speed.POLICY:
-        return mlx_speed.summarize(request, generation)
+    if request['policy'] in MLX:
+        return MLX[request['policy']].summarize(request, generation)
     plan = route('draft', request)
     exact(generation, ('accepted', 'one_matrix', 'requests'), 'generation')
     one = generation['one_matrix']
@@ -258,7 +263,7 @@ def verify_child(document, child, bindings, plan_sha):
     if any(child[k] != value for k, value in expected.items()):
         raise ValueError('kernel probe child source, reference or scope changed')
     runtime = child['runtime']
-    if request['policy'] == mlx_speed.POLICY:
+    if request['policy'] in MLX:
         mlx_speed.verify_runtime(runtime)
     else:
         parity.exact_keys(runtime, parity.RUNTIME_STRINGS | parity.RUNTIME_INTEGERS-{'parity_extra_bytes'} | parity.RUNTIME_NULLS, 'kernel probe runtime')

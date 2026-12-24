@@ -103,35 +103,48 @@ pub(crate) fn selector(hidden: &Array) {
     active(|c| c.save("selector_hidden".into(), hidden, hidden.shape()[0] as usize));
 }
 
+/// The frozen draft cases: name, context end, block rows and anchor.
+pub(super) const CASES: [(&str, usize, usize, i32); 3] = [
+    ("short", 11, 16, 2391),
+    ("budget", 37, 5, 51),
+    ("window", 2060, 16, 200008),
+];
+
+pub(super) fn start(end: usize) -> usize {
+    end.saturating_sub(g::SLIDING_WINDOW - 1)
+}
+
+/// The frozen target rows before `end`.
+pub(super) fn taps(block: &BlockDraft, end: usize) -> Array {
+    let layers = [1, 13, 25, 37, 49];
+    let start = start(end);
+    let mut taps = Vec::with_capacity((end - start) * layers.len() * g::HIDDEN_SIZE);
+    for p in start..end {
+        for layer in layers {
+            for f in 0..g::HIDDEN_SIZE {
+                taps.push(
+                    (((17 * p + 31 * layer + 13 * f + p * f % 97) % 257) as f32 - 128.) / 128.,
+                );
+            }
+        }
+    }
+    Array::from_slice(
+        &taps,
+        &[1, (end - start) as i32, block.config().tap_width() as i32],
+    )
+    .as_dtype(Dtype::Bfloat16)
+    .unwrap()
+}
+
 pub(super) fn draft(proof: &NativeProof, model: &CausalLm, block: &BlockDraft) {
     let BlockDraft::DFlash2(draft) = block else {
         panic!("expected DFlash2")
     };
     let layers = [1, 13, 25, 37, 49];
     assert_eq!(block.config().target_layer_ids, layers);
-    for (name, end, len, anchor) in [
-        ("short", 11usize, 16usize, 2391),
-        ("budget", 37, 5, 51),
-        ("window", 2060, 16, 200008),
-    ] {
-        let start = end.saturating_sub(g::SLIDING_WINDOW - 1);
-        let mut taps = Vec::with_capacity((end - start) * layers.len() * g::HIDDEN_SIZE);
-        for p in start..end {
-            for layer in layers {
-                for f in 0..g::HIDDEN_SIZE {
-                    taps.push(
-                        (((17 * p + 31 * layer + 13 * f + p * f % 97) % 257) as f32 - 128.) / 128.,
-                    );
-                }
-            }
-        }
-        let x = Array::from_slice(
-            &taps,
-            &[1, (end - start) as i32, block.config().tap_width() as i32],
-        )
-        .as_dtype(Dtype::Bfloat16)
-        .unwrap();
-        drop(taps);
+    for (name, end, len, anchor) in CASES {
+        let start = start(end);
+        let x = taps(block, end);
         let mut ctx = block.new_context(start as i32);
         begin();
         block.append_context(&mut ctx, &x).unwrap();

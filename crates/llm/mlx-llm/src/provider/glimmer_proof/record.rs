@@ -130,6 +130,120 @@ pub(in crate::provider) mod speed {
     }
 }
 
+/// The product probe's schedule and fields.
+pub(in crate::provider) mod exact {
+    use super::*;
+
+    pub const CASES: [&str; 3] = ["short", "budget", "window"];
+    pub const FOOTPRINT: [(&str, bool); 2] = [("checked", true), ("unchecked", false)];
+
+    /// The draft's products in the order in which it computes them.
+    pub fn names() -> Vec<String> {
+        let mut names = vec!["fc".into()];
+        for i in 0..5 {
+            names.extend(["k", "v"].map(|n| format!("layer{i}_context_{n}")));
+        }
+        for i in 0..5 {
+            let block = [
+                "attn_kernel",
+                "q",
+                "k",
+                "v",
+                "o",
+                "mlp_kernel",
+                "gate",
+                "up",
+                "down",
+            ];
+            names.extend(block.map(|n| format!("layer{i}_{n}")));
+        }
+        names
+    }
+
+    /// Values that are not the exact value rounded once, and the errors' squares and sum.
+    #[derive(Default)]
+    pub struct Line {
+        pub other: u64,
+        pub squares: f64,
+        pub sum: f64,
+    }
+
+    pub fn product(
+        (case, name): (&str, &str),
+        [ran, rows, values]: [usize; 3],
+        lines: &[(&str, Line)],
+    ) -> Value {
+        let line = |l: &Line| json!({"other":l.other,"squares":l.squares,"sum":l.sum});
+        let lines: serde_json::Map<_, _> = lines
+            .iter()
+            .map(|(name, l)| (name.to_string(), line(l)))
+            .collect();
+        json!({"case":case,"name":name,"ran":ran,"rows":rows,"values":values,"lines":lines})
+    }
+
+    /// `start` and each sample hold what MLX holds and the process footprint, in bytes.
+    pub fn footprint(
+        name: &str,
+        start: [u64; 2],
+        limit: u64,
+        releases: usize,
+        samples: &[[u64; 3]],
+    ) -> Value {
+        json!({"name":name,"start":start,"limit_bytes":limit,"releases":releases,"samples":samples})
+    }
+
+    pub fn generation(products: Vec<Value>, footprint: Vec<Value>) -> Value {
+        json!({"accepted":false,"products":products,"footprint":footprint})
+    }
+}
+
+/// The product probe's result with invented numbers, for the controller's test.
+#[test]
+fn the_product_probe_result_matches_the_controller_fixture() {
+    use exact::*;
+    let mut products = Vec::new();
+    for case in CASES {
+        for name in names() {
+            let of = |other, squares| Line {
+                other,
+                squares,
+                sum: 0.25,
+            };
+            let mut lines = vec![
+                ("mlx", of(40, 4.)),
+                ("fp32", of(10, 1.21)),
+                ("once", of(0, 1.)),
+            ];
+            if name == "fc" || name.ends_with("_context_v") {
+                lines.extend([
+                    ("mlx_kept", of(20, 2.25)),
+                    ("reference_kept", of(4, 1.)),
+                    ("once_kept", of(0, 1.)),
+                ]);
+            }
+            products.push(product((case, &name), [16, 16, 16_000], &lines));
+        }
+    }
+    let samples: Vec<_> = (1..=8)
+        .map(|i| [256 * i, (50 << 30) + (i << 26), (60 << 30) + (i << 26)])
+        .collect();
+    let runs = FOOTPRINT.map(|(name, checked)| {
+        let (limit, releases) = if checked { (400 << 20, 3) } else { (0, 0) };
+        footprint(name, [50 << 30, 60 << 30], limit, releases, &samples)
+    });
+    let made = generation(products, runs.to_vec());
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../testdata/glimmer/exact_probe_generation.json");
+    let fixture: Option<Value> = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    assert!(
+        Some(&made) == fixture.as_ref(),
+        "the product probe writes another result than {}; if that is intended, replace it with\n{made}",
+        path.display()
+    );
+}
+
 /// The complete child record of the speed probe with invented times.
 /// `scripts/tests/test_glimmer_mlx_speed_probe.py` seals the same file.
 #[test]
