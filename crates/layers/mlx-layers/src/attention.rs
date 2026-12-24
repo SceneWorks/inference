@@ -244,6 +244,24 @@ fn grouped_query_rows(heads: u64, width: u64) -> u64 {
     (GROUPED_SCORE_PLANE / row.max(1)).clamp(1, 128)
 }
 
+/// Query tiles `[start, end)`. `by_row` makes each row its own tile, whose key
+/// slice is then exactly the one an ordinary one-token step reads.
+fn grouped_tiles(
+    rows: i32,
+    heads: u64,
+    width: u64,
+    by_row: bool,
+) -> impl Iterator<Item = (i32, i32)> {
+    let tile = if by_row {
+        1
+    } else {
+        grouped_query_rows(heads, width) as i32
+    };
+    (0..rows)
+        .step_by(tile as usize)
+        .map(move |start| (start, start.saturating_add(tile).min(rows)))
+}
+
 /// Per sequence. Include mask, raw/scaled/masked scores, softmax and a
 /// contiguous layout copy, plus K/V and query/result casts and layouts.
 /// Round the plane budget up to a whole row for very long contexts.
@@ -1658,12 +1676,19 @@ impl AttentionOp {
     /// stays in FP32 through the V product. Never expand KV across groups.
     /// Reuse the fused route's aligned prefix, sliding and explicit mask
     /// slices. Materialize before the next tile to bound widened scratch.
+    ///
+    /// The V dot sums over the key slice in blocks of 32, softmax changes kernel
+    /// above 4096 keys, and the QK GEMV changes its threadgroup layout at 4096
+    /// keys, so a row's rounding can depend on which slice its tile shares.
+    /// `by_row` gives each query the slice of a one-token step.
+    #[allow(clippy::too_many_arguments)]
     pub fn attend_grouped_fp32(
         queries: &Array,
         keys: &Array,
         values: &Array,
         scale: f32,
         mask: AttnMask<'_>,
+        by_row: bool,
         check: impl Fn() -> Result<()>,
     ) -> Result<Array> {
         let (h, kv) = validate_gqa_head_counts(queries, keys, values, "grouped FP32 attention")?;
@@ -1688,11 +1713,9 @@ impl AttentionOp {
             return Err(Error::Msg("invalid grouped FP32 attention operands".into()));
         }
         let groups = h / kv;
-        let tile = grouped_query_rows(batch as u64 * h as u64, width as u64) as i32;
         let mut pieces = Vec::new();
-        for start in (0..rows).step_by(tile as usize) {
+        for (start, end) in grouped_tiles(rows, batch as u64 * h as u64, width as u64, by_row) {
             check()?;
-            let end = start.saturating_add(tile).min(rows);
             let out = with_llm_tile(queries, keys, values, mask, start, end, |q, k, v, m| {
                 let r = end - start;
                 let n = k.shape()[2];
@@ -2335,6 +2358,36 @@ mod tests {
             }
         }
         assert!(grouped_fp32_workspace(128, u64::MAX, 32, 2, 128).is_none());
+    }
+
+    /// Absolute keys each row reads: a verified block must repeat the slices of
+    /// ordinary one-token steps, inside and beyond the local window.
+    #[test]
+    fn grouped_fp32_verified_rows_read_their_one_token_keys() {
+        let window = 2048;
+        let retained = |base: i32| base.min(window - 1);
+        for base in [1, 336, 2046, 2047, 4095, 17_161] {
+            for rows in [2, 4] {
+                let width = (retained(base) + rows) as u64;
+                let tiles: Vec<_> = grouped_tiles(rows, 32, width, true).collect();
+                assert_eq!(tiles, (0..rows).map(|i| (i, i + 1)).collect::<Vec<_>>());
+                for (c0, c1) in tiles {
+                    let origin = base - retained(base);
+                    let (_, start, end) = sliding_tile_keys(retained(base), c0, c1, window);
+                    let pos = base + c0;
+                    let (_, one, last) = sliding_tile_keys(retained(pos), 0, 1, window);
+                    let first = pos - retained(pos);
+                    assert_eq!(
+                        (origin + start, origin + end),
+                        (first + one, first + last),
+                        "base={base} row={c0}"
+                    );
+                }
+                // Sharing one tile would show earlier rows later keys.
+                let shared: Vec<_> = grouped_tiles(rows, 32, width, false).collect();
+                assert_eq!(shared, [(0, rows)]);
+            }
+        }
     }
 
     #[test]
