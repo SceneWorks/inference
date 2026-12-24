@@ -571,11 +571,12 @@ fn q8_components(
     }
 }
 
-/// A verified two-row block must repeat two one-token steps bit for bit. Dense
-/// operands have the real `o` and `down` shapes; every operand is seeded noise.
-/// The printed count shows how far the batched products are from those steps.
+/// A verified two-row block, and a group of two, three or four sequences, must
+/// repeat its one-token steps bit for bit. Dense operands have the real `o` and
+/// `down` shapes; every operand is seeded noise. The printed count shows how
+/// far the batched products are from those steps.
 fn verify_q8_rows() -> crate::Result<()> {
-    use crate::models::llama::{head_logits, MaskNarrowing};
+    use crate::models::llama::{glimmer_row_choice, head_logits, MaskNarrowing};
     use mlx_layers::{
         attention::{AttentionOp, AttnMask},
         glimmer_q8::{decoder_projection, one_row},
@@ -591,11 +592,11 @@ fn verify_q8_rows() -> crate::Result<()> {
         x.eval()?;
         Ok(x)
     };
-    let check = |name: &str, block: &Array, steps: [Array; 2], batched: &Array, axis: i32| {
+    let check = |name: &str, block: &Array, steps: &[Array], batched: &Array, axis: i32| {
         let bits = |a: &Array| -> crate::Result<Vec<u32>> {
             Ok(to_f32_host(a)?.iter().map(|x| x.to_bits()).collect())
         };
-        let steps = concatenate_axis(&[&steps[0], &steps[1]], axis)?;
+        let steps = concatenate_axis(&steps.iter().collect::<Vec<_>>(), axis)?;
         assert_eq!(block.shape(), steps.shape(), "{name}");
         let (block, steps, batched) = (bits(block)?, bits(&steps)?, bits(batched)?);
         let differ = |a: &[u32]| a.iter().zip(&steps).filter(|(a, b)| a != b).count();
@@ -612,11 +613,14 @@ fn verify_q8_rows() -> crate::Result<()> {
     let hidden = g::HIDDEN_SIZE as i32;
     let (heads, inter) = (4096, 19_968);
     let dense = |n: i32, k: i32| noise(&[n, k], BF16);
-    let words: Vec<u32> = (0..(heads * hidden / 4) as u32)
-        .map(|i| i.wrapping_mul(0x9e37_79b1) ^ (i >> 7))
-        .collect();
-    let words = Array::from_slice(&words, &[heads, hidden / 4]);
-    let (scales, biases) = (dense(heads, hidden / 32)?, dense(heads, hidden / 32)?);
+    let affine = |n: i32| -> crate::Result<[Array; 3]> {
+        let words: Vec<u32> = (0..(n * hidden / 4) as u32)
+            .map(|i| i.wrapping_mul(0x9e37_79b1) ^ (i >> 7))
+            .collect();
+        let words = Array::from_slice(&words, &[n, hidden / 4]);
+        Ok([words, dense(n, hidden / 32)?, dense(n, hidden / 32)?])
+    };
+    let [words, scales, biases] = affine(heads)?;
     let lora = |mut base: AdaptableLinear, n: i32, k: i32| -> crate::Result<Projection> {
         base.push_peft_lora_fp32(
             noise(&[k, 16], Dtype::Float32)?,
@@ -626,6 +630,7 @@ fn verify_q8_rows() -> crate::Result<()> {
         Ok(Projection::Adapted(Box::new(base)))
     };
     let bare = |weight| Projection::Dense { weight, bias: None };
+    let sequences = |x: &Array, range: std::ops::Range<i32>| x.try_index((range, .., ..));
     for (name, p, k) in [
         ("o", bare(dense(hidden, heads)?), heads),
         ("down", bare(dense(hidden, inter)?), inter),
@@ -662,10 +667,24 @@ fn verify_q8_rows() -> crate::Result<()> {
         check(
             name,
             &decoder_projection(&p, &x, true)?,
-            [step(0)?, step(1)?],
+            &[step(0)?, step(1)?],
             &decoder_projection(&p, &x, false)?,
             1,
         )?;
+        let x = noise(&[4, 1, k], BF16)?;
+        let steps = (0..4)
+            .map(|i| Ok(decoder_projection(&p, &sequences(&x, i..i + 1)?, false)?))
+            .collect::<crate::Result<Vec<_>>>()?;
+        for group in 2..=4 {
+            let x = sequences(&x, 0..group)?;
+            check(
+                &format!("{name}, group of {group}"),
+                &decoder_projection(&p, &x, true)?,
+                &steps[..group as usize],
+                &decoder_projection(&p, &x, false)?,
+                0,
+            )?;
+        }
     }
 
     let head = Projection::Quantized(QuantizedLinear::from_stored(
@@ -675,13 +694,27 @@ fn verify_q8_rows() -> crate::Result<()> {
     check(
         "head",
         &head_logits(&x, MaskNarrowing::CausalByRow, |x| head.forward(x))?,
-        [
+        &[
             head.forward(&one_row(&x, 0)?)?,
             head.forward(&one_row(&x, 1)?)?,
         ],
         &head.forward(&x)?,
         1,
     )?;
+    let x = noise(&[4, 1, hidden], BF16)?;
+    let steps = (0..4)
+        .map(|i| head.forward(&sequences(&x, i..i + 1)?))
+        .collect::<crate::Result<Vec<_>>>()?;
+    for group in 2..=4 {
+        let x = sequences(&x, 0..group)?;
+        check(
+            &format!("head, group of {group}"),
+            &head_logits(&x, MaskNarrowing::CausalByRow, |x| head.forward(x))?,
+            &steps[..group as usize],
+            &head.forward(&x)?,
+            0,
+        )?;
+    }
 
     // A full local window, whose later row drops one key, and a global prefix
     // that crosses the 4096-key kernels between its two rows.
@@ -710,11 +743,62 @@ fn verify_q8_rows() -> crate::Result<()> {
         check(
             name,
             &attend(&q, &k, &v, true)?,
-            [step(0)?, step(1)?],
+            &[step(0)?, step(1)?],
             &attend(&q, &k, &v, false)?,
             2,
         )?;
     }
+    mlx_rs::memory::clear_cache();
+
+    // Every projection of a full-size layer: q, k, v, gate, o, MLP gate, up, down.
+    let kv = (g::KV_HEADS * g::HEAD_DIM) as i32;
+    let packed = |n| Ok((n, hidden, affine(n)?.to_vec()));
+    let plain = |k| Ok((hidden, k, vec![dense(hidden, k)?]));
+    let operands: Vec<crate::Result<(i32, i32, Vec<Array>)>> = vec![
+        packed(heads),
+        packed(kv),
+        packed(kv),
+        packed(heads),
+        plain(heads),
+        packed(inter),
+        packed(inter),
+        plain(inter),
+    ];
+    let operands = operands.into_iter().collect::<crate::Result<Vec<_>>>()?;
+    for adapted in [false, true] {
+        for local in [true, false] {
+            let projections = operands
+                .iter()
+                .map(|(n, k, operand)| -> crate::Result<Projection> {
+                    let operand = operand.clone();
+                    Ok(match (<[Array; 3]>::try_from(operand), adapted) {
+                        (Ok([w, s, b]), true) => {
+                            let base = AdaptableLinear::from_quantized_parts(w, s, b, None, 32, 8);
+                            lora(base, *n, *k)?
+                        }
+                        (Ok([w, s, b]), false) => {
+                            let q = QuantizedLinear::from_stored(w, s, b, 32, 8, None, BF16)?;
+                            Projection::Quantized(q)
+                        }
+                        (Err(w), true) => lora(AdaptableLinear::dense(w[0].clone(), None), *n, *k)?,
+                        (Err(w), false) => bare(w[0].clone()),
+                    })
+                })
+                .collect::<crate::Result<Vec<_>>>()?;
+            let name = format!(
+                "{} layer{}",
+                if local { "local" } else { "global" },
+                if adapted { " with LoRA" } else { "" }
+            );
+            glimmer_row_choice::compare_group(
+                &name,
+                projections.try_into().expect("eight projections"),
+                local,
+                |shape| noise(shape, BF16),
+            )?;
+        }
+    }
+    drop(operands);
     mlx_rs::memory::clear_cache();
     Ok(())
 }

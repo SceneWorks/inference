@@ -20,6 +20,10 @@
 //! masked pad keys never contribute — the per-row logits equal the batch-1 logits, hence identical
 //! sampling.
 //!
+//! That holds up to the rounding of MLX's batched kernels. MLX Q8 Glimmer promises exact bits, so
+//! [`generate_batch`] runs it through [`continuous`](crate::decode::continuous): each prompt
+//! prefills alone, no row is padded, and every decode row takes the kernels of a one-row step.
+//!
 //! ## Scope
 //! This is *synchronous* dynamic batching: a batch decodes in lockstep to completion, with
 //! retirement. *Iteration-level* continuous batching — admitting a new request into a running batch
@@ -38,6 +42,7 @@ use crate::decode::{record_lane_token, BufferRelease, LaneStep};
 use crate::error::{Error, Result};
 use crate::models::CausalLm;
 use crate::primitives::kv_cache::ContiguousKvCache;
+use crate::primitives::nn::input_ids;
 use crate::primitives::sampler::{draw_token, SamplingParams, SplitMix64};
 
 /// The pad token id stuffed into the left-pad region. Any in-vocabulary id works — the attention
@@ -91,6 +96,57 @@ pub fn generate_batch(
     generate_batch_with_observer(model, requests, cancel, on_event, None)
 }
 
+/// [`generate_batch`] over a cache per sequence, for a model whose rows must not depend on the
+/// group. Padding would shift a row's key blocks, and a shared prefill its product kernels.
+fn generate_unpadded(
+    model: &CausalLm,
+    requests: &[BatchRequest],
+    cancel: &CancelFlag,
+    on_event: &mut dyn FnMut(usize, StreamEvent),
+) -> Result<Vec<GenerationOutput>> {
+    use crate::decode::continuous::{
+        generate_continuous_causal_slots, CausalContinuousSlot, CausalPrefillError,
+        PrefilledCausalSlot,
+    };
+    let slots = requests
+        .iter()
+        .map(|request| {
+            let ids = request.prompt_ids.clone();
+            CausalContinuousSlot {
+                request: request.clone(),
+                prompt_len: ids.len(),
+                cancel: cancel.clone(),
+                prefill: Box::new(move |model, _| {
+                    let mut cache = model.make_cache();
+                    let logits = model
+                        .decode_logits(&input_ids(&ids), cache.as_mut(), 0)
+                        .map_err(CausalPrefillError::Backend)?;
+                    Ok(PrefilledCausalSlot {
+                        cache,
+                        logits,
+                        history: ids,
+                    })
+                }),
+                constraint: None,
+                should_stop: None,
+            }
+        })
+        .collect();
+    let config = crate::decode::ContinuousConfig {
+        max_batch: requests.len(),
+        exactness: crate::decode::BatchExactness::Throughput,
+        ..Default::default()
+    };
+    generate_continuous_causal_slots(model, slots, &config, cancel, on_event)?
+        .into_iter()
+        .map(|slot| match slot {
+            Ok(slot) => Ok(slot.output),
+            Err(CausalPrefillError::Backend(error)) => Err(error),
+            Err(CausalPrefillError::Core(error)) => Err(Error::Msg(error.to_string())),
+        })
+        .collect()
+}
+
 /// Campaign-only observer variant of [`generate_batch`].  The observer follows the actual batched
 /// prefill/decode path; it is never installed for ordinary scheduling.
 #[allow(clippy::too_many_arguments)]
@@ -113,6 +169,10 @@ pub(crate) fn generate_batch_with_observer(
     }
     if cancel.is_cancelled() {
         return Err(Error::Canceled); // typed pre-inference cancel
+    }
+    // An observer watches the padded pass itself, which is not exact for such a model.
+    if observer.is_none() && model.decodes_by_row() {
+        return generate_unpadded(model, requests, cancel, on_event);
     }
 
     let n = requests.len();

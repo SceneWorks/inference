@@ -144,15 +144,22 @@ pub fn decoder_affine(q: &QuantizedLinear, x: &Array) -> Result<Array> {
     Ok(concatenate_axis(&pieces.iter().collect::<Vec<_>>(), 0)?.reshape(&shape)?)
 }
 
-/// Run `step` once per sequence row and join its `[b, 1, ..]` outputs in order.
+/// Run `step` once for each `[1, 1, k]` row of `[b, s, k]` and restore the
+/// leading shape, whether the rows are one sequence's tokens or one token of
+/// each sequence in a group. `step` also gets the flat row index.
 pub fn each_row<E: From<mlx_rs::error::Exception>>(
-    rows: i32,
-    step: impl FnMut(i32) -> std::result::Result<Array, E>,
+    x: &Array,
+    mut step: impl FnMut(i32, &Array) -> std::result::Result<Array, E>,
 ) -> std::result::Result<Array, E> {
-    let parts = (0..rows)
-        .map(step)
+    let [b, s, k] = *x.shape() else {
+        return Err(mlx_rs::error::Exception::custom("expected [batch, rows, width]").into());
+    };
+    let flat = x.reshape(&[1, b * s, k])?;
+    let parts = (0..b * s)
+        .map(|i| step(i, &flat.try_index((.., i..i + 1, ..))?))
         .collect::<std::result::Result<Vec<_>, E>>()?;
-    Ok(concatenate_axis(&parts.iter().collect::<Vec<_>>(), 1)?)
+    let out = concatenate_axis(&parts.iter().collect::<Vec<_>>(), 1)?;
+    Ok(out.reshape(&[b, s, -1])?)
 }
 
 /// Row `row` of `[b, s, k]`, shaped as an ordinary one-token step's input.
@@ -185,7 +192,8 @@ impl Product<'_> {
 /// dense attention output and MLP down matrices still use ordinary BF16.
 ///
 /// MLX sends a one-row dense product to GEMV and a longer one to GEMM (NAX on
-/// Apple M5), which round differently. `by_row` gives every row of `x` the
+/// Apple M5), which round differently. It also folds a `[b, 1, k]` batch into
+/// `b` rows of one GEMM. `by_row` gives every row of `x`, in either layout, the
 /// product of an ordinary one-token step; prefill keeps its GEMM.
 pub fn decoder_projection(p: &Projection, x: &Array, by_row: bool) -> Result<Array> {
     route(p, x, by_row, |product, x| product.run(x))
@@ -197,13 +205,9 @@ fn route(
     by_row: bool,
     run: impl Fn(Product<'_>, &Array) -> Result<Array>,
 ) -> Result<Array> {
-    let rows = || match *x.shape() {
-        [_, rows, _] => Ok(rows),
-        _ => Err(crate::Error::from("expected Glimmer Q8 sequence rows")),
-    };
     let dense = || {
         if by_row {
-            each_row(rows()?, |i| run(Product::Dense(p), &one_row(x, i)?))
+            each_row(x, |_, x| run(Product::Dense(p), x))
         } else {
             run(Product::Dense(p), x)
         }
@@ -215,9 +219,8 @@ fn route(
                 let q = QuantizedLinear::from_mlx_quantized(q);
                 let base = run(Product::Packed(&q), x)?;
                 if by_row {
-                    each_row(rows()?, |i| {
-                        run(Product::Residual(a, one_row(&base, i)?), &one_row(x, i)?)
-                    })
+                    let base = base.reshape(&[1, -1, *base.shape().last().unwrap()])?;
+                    each_row(x, |i, x| run(Product::Residual(a, one_row(&base, i)?), x))
                 } else {
                     run(Product::Residual(a, base), x)
                 }
@@ -239,9 +242,9 @@ mod tests {
     /// Lazy operands only: `run` notes the rows of every product and returns
     /// unevaluated zeros.
     #[test]
-    fn glimmer_q8_verified_rows_take_one_row_products() -> Result<()> {
+    fn glimmer_q8_block_and_group_rows_take_one_row_products() -> Result<()> {
         with_new_default_stream(Stream::cpu(), || {
-            let (n, k, rows) = (8, 512, 3);
+            let (n, k) = (8, 512);
             let bf = |shape: &[i32]| Array::zeros::<bf16>(shape);
             let dense = || -> Result<Projection> {
                 Ok(Projection::Dense {
@@ -273,43 +276,47 @@ mod tests {
                 q.weight, q.scales, q.biases, None, GROUP_SIZE, 8,
             ))?;
             let adapted_dense = adapted(AdaptableLinear::dense(bf(&[n, k])?, None))?;
-            let x = bf(&[1, rows, k])?;
-            let block = |name| vec![(name, rows)];
-            let single = |name| vec![(name, 1); rows as usize];
-            for (p, by_row, expected) in [
-                (&dense()?, false, block("dense")),
-                (&dense()?, true, single("dense")),
-                (&adapted_dense, false, block("dense")),
-                (&adapted_dense, true, single("dense")),
-                // The packed kernel is already one-row for any block.
-                (&Projection::Quantized(packed()?), true, block("packed")),
-                (
-                    &adapted_packed,
-                    false,
-                    [block("packed"), block("residual")].concat(),
-                ),
-                (
-                    &adapted_packed,
-                    true,
-                    [block("packed"), single("residual")].concat(),
-                ),
-            ] {
-                let seen = std::cell::RefCell::new(Vec::new());
-                let y = route(p, &x, by_row, |product, x| {
-                    let rows = x.shape()[1];
-                    let name = match product {
-                        Product::Packed(_) => "packed",
-                        Product::Residual(_, base) => {
-                            assert_eq!(base.shape(), [1, rows, n]);
-                            "residual"
-                        }
-                        Product::Dense(_) => "dense",
-                    };
-                    seen.borrow_mut().push((name, rows));
-                    Ok(bf(&[1, rows, n])?)
-                })?;
-                assert_eq!(y.shape(), [1, rows, n]);
-                assert_eq!(seen.into_inner(), expected, "by_row={by_row}");
+            // One sequence's verified block, then groups of one-token steps.
+            for [b, s] in [[1, 3], [2, 1], [3, 1], [4, 1]] {
+                let x = bf(&[b, s, k])?;
+                let rows = b * s;
+                let block = |name| vec![(name, [b, s])];
+                let single = |name| vec![(name, [1, 1]); rows as usize];
+                for (p, by_row, expected) in [
+                    (&dense()?, false, block("dense")),
+                    (&dense()?, true, single("dense")),
+                    (&adapted_dense, false, block("dense")),
+                    (&adapted_dense, true, single("dense")),
+                    // The packed kernel is already one-row for any layout.
+                    (&Projection::Quantized(packed()?), true, block("packed")),
+                    (
+                        &adapted_packed,
+                        false,
+                        [block("packed"), block("residual")].concat(),
+                    ),
+                    (
+                        &adapted_packed,
+                        true,
+                        [block("packed"), single("residual")].concat(),
+                    ),
+                ] {
+                    let seen = std::cell::RefCell::new(Vec::new());
+                    let y = route(p, &x, by_row, |product, x| {
+                        let lead = [x.shape()[0], x.shape()[1]];
+                        let name = match product {
+                            Product::Packed(_) => "packed",
+                            Product::Residual(_, base) => {
+                                assert_eq!(base.shape(), [lead[0], lead[1], n]);
+                                "residual"
+                            }
+                            Product::Dense(_) => "dense",
+                        };
+                        seen.borrow_mut().push((name, lead));
+                        Ok(bf(&[lead[0], lead[1], n])?)
+                    })?;
+                    assert_eq!(y.shape(), [b, s, n]);
+                    assert_eq!(seen.into_inner(), expected, "[{b}, {s}] by_row={by_row}");
+                }
             }
             Ok(())
         })

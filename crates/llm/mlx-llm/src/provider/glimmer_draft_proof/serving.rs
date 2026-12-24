@@ -614,10 +614,13 @@ pub(super) fn generation(provider: &LlamaProvider, proof: &NativeProof) -> Value
     };
     let fallback = fallback(provider, proof, mode);
     let cancellation = cancel(provider, proof, mode);
+    let video = greedy.iter().find(|row| row["case"] == "video").unwrap();
+    let video = video["baseline"]["text"].as_str().unwrap();
     media_batch_with(
         provider,
         &proof.reference,
         (mode != Speculative::Off).then_some(mode),
+        (provider.glimmer_mode() == Some(g::source::Mode::MlxQ8)).then_some(video),
     );
     let mut req = request(&proof.reference, "short");
     provider.clear_prefix_cache();

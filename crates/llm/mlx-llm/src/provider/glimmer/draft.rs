@@ -163,6 +163,18 @@ impl Pair {
 /// token and eight words for a full SHA256 over the overwritten IDs and the
 /// exact image/video inputs. Only boundaries after this header can be stored.
 pub(in crate::provider) const MEDIA_HEADER: usize = 9;
+/// Drop the snapshots a fused prompt cannot key: inside the header or a media run.
+pub(in crate::provider) fn retain_outside_media(
+    captures: &mut Vec<core_llm::PlannedBoundary>,
+    media: &[g::Media<'_>],
+) {
+    captures.retain(|b| {
+        b.position >= MEDIA_HEADER
+            && !media
+                .iter()
+                .any(|m| m.tokens.start < b.position && b.position < m.tokens.end)
+    });
+}
 pub(in crate::provider) fn media_key(
     ids: &[i32],
     media: &[g::Media<'_>],

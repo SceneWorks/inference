@@ -1,5 +1,6 @@
-//! Proof-only: follow a verified block's row choice through one layer. Every
-//! product is replaced by unevaluated zeros while [`record`] runs.
+//! Proof-only: follow the row choice of a verified block and of a group's step
+//! through one layer, every product replaced by unevaluated zeros while
+//! [`record`] runs. [`compare_group`] then computes one layer at full size.
 use super::*;
 use std::cell::RefCell;
 
@@ -33,70 +34,87 @@ fn record<T>(f: impl FnOnce() -> T) -> (T, Vec<bool>) {
     (out, SEEN.take().unwrap())
 }
 
+/// A Q8 layer over `[q, k, v, attention gate, o, MLP gate, up, down]`.
+fn layer(
+    [q, k, v, attention_gate, o, gate, up, down]: [Projection; 8],
+    [heads, num_kv_heads, head_dim, hidden]: [i32; 4],
+    sliding_window: Option<i32>,
+) -> Result<LlamaLayer> {
+    let mode = Some(glimmer::source::Mode::MlxQ8);
+    let unit = Array::ones::<f32>(&[hidden])?;
+    Ok(LlamaLayer {
+        input_ln: unit.clone(),
+        post_ln: unit.clone(),
+        pre_ff_ln: Some(unit.clone()),
+        post_ff_ln: Some(unit),
+        attn: Attention::Gqa(LlamaAttention {
+            qkv: QkvWeights::Separate {
+                q,
+                kv: Some(KvProjection::separate(k, v)),
+            },
+            glimmer_gate: Some(Box::new(attention_gate)),
+            glimmer_mode: mode,
+            glimmer_training: false,
+            o,
+            q_norm: None,
+            k_norm: None,
+            v_norm: false,
+            num_heads: heads,
+            num_kv_heads,
+            head_dim,
+            scale: 1. / (head_dim as f32).sqrt(),
+            eps: 1e-5,
+            softcap: None,
+            rope_interleaved: false,
+            sliding_window,
+            bidirectional_sliding: false,
+            kind: LayerAttentionType::Full,
+            stores_kv: false,
+            upcast: false,
+        }),
+        ffn: Ffn::Dense(LlamaMlp {
+            glimmer_mode: mode,
+            gate_up: GateUp::Separate { gate, up },
+            down,
+            activation: DenseActivation::SiluFp32,
+            upcast: false,
+        }),
+        eps: 1e-5,
+        post_eps: 1e-5,
+        layer_scalar: None,
+        rope_slot: RopeSlot::Primary,
+    })
+}
+
 /// Every product is a recorder and nothing is evaluated: this follows the
 /// row choice from the layer entry to its eight projections and attention.
 pub(crate) fn verify() -> Result<()> {
     mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
         let (heads, head_dim, hidden, inter) = (2, 4, 8, 16);
-        let mode = Some(glimmer::source::Mode::MlxQ8);
         let op = |out: i32, input: i32| -> Result<Projection> {
             Ok(Projection::Dense {
                 weight: Array::zeros::<half::bf16>(&[out, input])?,
                 bias: None,
             })
         };
-        let unit = Array::ones::<f32>(&[hidden])?;
-        let layer = LlamaLayer {
-            input_ln: unit.clone(),
-            post_ln: unit.clone(),
-            pre_ff_ln: Some(unit.clone()),
-            post_ff_ln: Some(unit.clone()),
-            attn: Attention::Gqa(LlamaAttention {
-                qkv: QkvWeights::Separate {
-                    q: op(heads * head_dim, hidden)?,
-                    kv: Some(KvProjection::separate(
-                        op(head_dim, hidden)?,
-                        op(head_dim, hidden)?,
-                    )),
-                },
-                glimmer_gate: Some(Box::new(op(heads * head_dim, hidden)?)),
-                glimmer_mode: mode,
-                glimmer_training: false,
-                o: op(hidden, heads * head_dim)?,
-                q_norm: None,
-                k_norm: None,
-                v_norm: false,
-                num_heads: heads,
-                num_kv_heads: 1,
-                head_dim,
-                scale: 1.,
-                eps: 1e-5,
-                softcap: None,
-                rope_interleaved: false,
-                sliding_window: None,
-                bidirectional_sliding: false,
-                kind: LayerAttentionType::Full,
-                stores_kv: false,
-                upcast: false,
-            }),
-            ffn: Ffn::Dense(LlamaMlp {
-                glimmer_mode: mode,
-                gate_up: GateUp::Separate {
-                    gate: op(inter, hidden)?,
-                    up: op(inter, hidden)?,
-                },
-                down: op(hidden, inter)?,
-                activation: DenseActivation::SiluFp32,
-                upcast: false,
-            }),
-            eps: 1e-5,
-            post_eps: 1e-5,
-            layer_scalar: None,
-            rope_slot: RopeSlot::Primary,
-        };
+        let layer = layer(
+            [
+                op(heads * head_dim, hidden)?,
+                op(head_dim, hidden)?,
+                op(head_dim, hidden)?,
+                op(heads * head_dim, hidden)?,
+                op(hidden, heads * head_dim)?,
+                op(inter, hidden)?,
+                op(inter, hidden)?,
+                op(hidden, inter)?,
+            ],
+            [heads, 1, head_dim, hidden],
+            None,
+        )?;
         let x = Array::zeros::<half::bf16>(&[1, 2, hidden])?;
         // A global layer applies no RoPE, so the tables stay unread.
-        let ropes = RopeTables::uniform(unit.clone(), unit);
+        let unread = Array::ones::<f32>(&[hidden])?;
+        let ropes = RopeTables::uniform(unread.clone(), unread);
         for (narrowing, by_row) in [
             (MaskNarrowing::Causal, false),
             (MaskNarrowing::CausalByRow, true),
@@ -115,6 +133,96 @@ pub(crate) fn verify() -> Result<()> {
             assert_eq!(out?.shape(), x.shape());
             assert_eq!(seen, [by_row; 9]);
         }
+        // One token of each sequence: eight projections, then attention once
+        // per sequence. A lone sequence is the ordinary step.
+        for group in 1..=4 {
+            let x = Array::zeros::<half::bf16>(&[group, 1, hidden])?;
+            let mut caches: Vec<_> = (0..group).map(|_| ContiguousKvCache::new(1)).collect();
+            let mut caches: Vec<_> = caches.iter_mut().map(|c| c as &mut dyn KvCache).collect();
+            let (out, seen) = record(|| layer.forward_per_seq(&x, &ropes, &mut caches, 0));
+            assert_eq!(out?.shape(), x.shape());
+            assert_eq!(seen, vec![group > 1; 8 + group as usize]);
+        }
         Ok(())
     })
+}
+
+/// Compute a full-size local or global layer for groups of two, three and four
+/// sequences whose caches hold different numbers of keys, on both sides of the
+/// 2,047 and 4,096 key kernels. Each must repeat its own ordinary step.
+pub(crate) fn compare_group(
+    name: &str,
+    projections: [Projection; 8],
+    local: bool,
+    noise: impl Fn(&[i32]) -> Result<Array>,
+) -> Result<()> {
+    use mlx_rs::ops::indexing::TryIndexOp as _;
+    let dims = [
+        glimmer::NUM_HEADS as i32,
+        glimmer::KV_HEADS as i32,
+        glimmer::HEAD_DIM as i32,
+        glimmer::HIDDEN_SIZE as i32,
+    ];
+    let window = local.then_some(glimmer::SLIDING_WINDOW as i32);
+    let layer = layer(projections, dims, window)?;
+    let rope = Rope::glimmer(dims[2], glimmer::ROPE_THETA as f32)?;
+    let cached = if local {
+        [2047, 9, 2046, 3000]
+    } else {
+        [4096, 2047, 4095, 9]
+    };
+    let x = noise(&[4, 1, dims[3]])?;
+    let kv = cached
+        .iter()
+        .map(|&n| Ok((noise(&[1, 2, n, dims[2]])?, noise(&[1, 2, n, dims[2]])?)))
+        .collect::<Result<Vec<_>>>()?;
+    let cache = |i: usize| -> Result<ContiguousKvCache> {
+        let mut cache = ContiguousKvCache::with_windows(vec![window]);
+        cache.update(0, &kv[i].0, &kv[i].1)?;
+        Ok(cache)
+    };
+    let bits = |a: &Array| -> Result<Vec<u32>> {
+        let a = a.as_dtype(Dtype::Float32)?;
+        a.eval()?;
+        Ok(a.as_slice::<f32>().iter().map(|x| x.to_bits()).collect())
+    };
+    let steps = (0..4)
+        .map(|i| {
+            let (cos, sin) = rope.cos_sin(1, cached[i], Dtype::Float32)?;
+            let out = layer.forward(
+                &x.try_index((i as i32..i as i32 + 1, .., ..))?,
+                &RopeTables::uniform(cos, sin),
+                AttnMask::Causal,
+                MaskNarrowing::Causal,
+                Some(&mut cache(i)?),
+                0,
+                &mut SharedKv::default(),
+            )?;
+            bits(&out)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert!(steps
+        .iter()
+        .flatten()
+        .all(|x| f32::from_bits(*x).is_finite()));
+    for group in 2..=4 {
+        let (cos, sin) = rope.cos_sin_at(&cached[..group], Dtype::Float32)?;
+        let shape = [group as i32, 1, dims[2]];
+        let ropes = RopeTables::uniform(cos.reshape(&shape)?, sin.reshape(&shape)?);
+        let mut caches = (0..group).map(cache).collect::<Result<Vec<_>>>()?;
+        let mut caches: Vec<_> = caches.iter_mut().map(|c| c as &mut dyn KvCache).collect();
+        let out = layer.forward_per_seq(
+            &x.try_index((..group as i32, .., ..))?,
+            &ropes,
+            &mut caches,
+            0,
+        )?;
+        for (i, row) in bits(&out)?.chunks_exact(dims[3] as usize).enumerate() {
+            assert_eq!(caches[i].offset(), cached[i] + 1);
+            let differ = row.iter().zip(&steps[i]).filter(|(a, b)| a != b).count();
+            assert_eq!(differ, 0, "{name}: sequence {i} of {group} left its step");
+        }
+    }
+    println!("Glimmer Q8 {name}: groups of 2, 3 and 4 repeat their lone steps");
+    Ok(())
 }

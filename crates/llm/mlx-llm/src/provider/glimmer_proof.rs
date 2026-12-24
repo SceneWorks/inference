@@ -533,13 +533,22 @@ fn verify_scoring(
 }
 
 pub(super) fn media_batch(provider: &LlamaProvider, reference: &Reference) {
-    media_batch_with(provider, reference, None);
+    // Only MLX Q8 promises a group the text of a lone request.
+    let video =
+        (provider.glimmer_mode() == Some(core_llm::glimmer::source::Mode::MlxQ8)).then(|| {
+            provider.clear_prefix_cache();
+            generate(provider, &request(reference, "video")).text
+        });
+    media_batch_with(provider, reference, None, video.as_deref());
 }
 
+/// `video` is the text of the video request run alone, where the build promises
+/// the group the same text.
 pub(super) fn media_batch_with(
     provider: &LlamaProvider,
     reference: &Reference,
     block: Option<Speculative>,
+    video: Option<&str>,
 ) {
     let mut batch = vec![
         request(reference, "image"),
@@ -554,6 +563,9 @@ pub(super) fn media_batch_with(
     let mut events: Vec<_> = batch.iter().map(|_| Vec::new()).collect();
     let results = provider.generate_batch(&batch, &mut |i, e| events[i].push(e));
     assert_eq!(results.len(), batch.len());
+    if let Some(alone) = video {
+        assert_eq!(results[1].as_ref().unwrap().text, alone);
+    }
     if block.is_some() {
         let plain = results[1].as_ref().unwrap();
         let speculative = results[3].as_ref().unwrap();

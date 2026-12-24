@@ -15,6 +15,60 @@ use core_llm::adapter::glimmer::{validate_adapter_load, verify_base, Adapter, Ba
 use core_llm::adapter::AdapterIdentity;
 use std::path::PathBuf;
 
+/// Where a lone cold request cuts its prefill to snapshot a prefix within `budget` bytes, given
+/// each snapshot's size. `None` when a size overflows.
+pub(super) fn prefill_splits(
+    ids: &[i32],
+    media: &[g::Media<'_>],
+    fused: bool,
+    policy: PrefixCheckpointPolicy,
+    candidates: BoundaryCandidates,
+    budget: u64,
+    bytes: impl Fn(PlannedBoundary) -> Option<u64>,
+) -> Option<Vec<usize>> {
+    let keyed = match media.first().filter(|_| !fused) {
+        Some(m) => m.tokens.start + 1,
+        None => ids.len(),
+    };
+    let reuse = PrefixReuse::WholeEntry;
+    let near_tail = NearTailConfig::default();
+    let mut plan = core_llm::plan_prefix_boundaries_with_exact(
+        keyed,
+        0,
+        reuse,
+        policy,
+        candidates,
+        near_tail,
+        |_| false,
+    );
+    if fused {
+        draft::retain_outside_media(&mut plan.captures, media);
+    }
+    let items = plan
+        .captures
+        .iter()
+        .map(|&b| Some((b, bytes(b)?)))
+        .collect::<Option<Vec<_>>>()?;
+    // An empty store applies the budget rules of a cold request and no others.
+    let context = PrefixPlannedContext {
+        prompt: Some(ids),
+        adapter_key: None,
+        keep_match: None,
+        promote_reused: None,
+        conversation_reuse: Some(reuse),
+        conversation_lasts: candidates.conversation_lasts,
+    };
+    let admitted =
+        core_llm::PrefixStore::<()>::new(budget).admit_planned_with(0, &items, u64::MAX, context);
+    Some(admitted.kept.into_iter().map(|b| b.position).collect())
+}
+
+/// The `(start, end)` prefill segments of `len` tokens cut at ascending `splits`.
+pub(super) fn segments(splits: &[usize], len: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let ends = splits.iter().copied().chain([len]);
+    std::iter::once(0).chain(splits.iter().copied()).zip(ends)
+}
+
 /// Keep the exact request renderer beside its expanded prompt for the
 /// prefix planner and policy identity, including on dated replay.
 pub(super) fn render<'a>(
@@ -347,6 +401,24 @@ impl Runtime {
         self.prefill_with(model, cache, ids, media, start, |_| Ok(()))
     }
 
+    /// A cold [`Self::prefill`] in one forward pass per segment between `splits`.
+    pub(super) fn prefill_split(
+        &self,
+        model: &CausalLm,
+        cache: &mut dyn KvCache,
+        ids: &[i32],
+        media: &[g::Media<'_>],
+        splits: &[usize],
+    ) -> crate::Result<Array> {
+        let mut logits = None;
+        for (start, end) in segments(splits, ids.len()) {
+            let last = self.prefill(model, cache, &ids[..end], media, start)?;
+            MlxExecPolicy::new().materialize(&last)?;
+            logits = Some(last);
+        }
+        logits.ok_or_else(|| crate::Error::Msg("empty Glimmer prefill".into()))
+    }
+
     pub(super) fn prefill_with(
         &self,
         model: &CausalLm,
@@ -638,6 +710,51 @@ pub(super) fn proof_geometry() -> LlmMemoryGeometry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A grouped request must cut its prefill where a lone cold one does.
+    #[test]
+    fn glimmer_group_prefill_splits_where_a_lone_request_snapshots() {
+        let ids: Vec<i32> = (0..100).collect();
+        let frame = ImageRef {
+            width: 1,
+            height: 1,
+            pixels: vec![0; 3],
+        };
+        let media = [g::Media {
+            grid: g::Grid {
+                height: 1,
+                width: 1,
+                video: false,
+            },
+            frames: [&frame, &frame],
+            tokens: 20..60,
+        }];
+        let policy = PrefixCheckpointPolicy::default();
+        let splits = |media: &[g::Media<'_>], fused, end, budget| {
+            let candidates = BoundaryCandidates {
+                conversation_end: Some(end),
+                ..Default::default()
+            };
+            prefill_splits(&ids, media, fused, policy, candidates, budget, |b| {
+                Some(b.position as u64)
+            })
+            .unwrap()
+        };
+        assert_eq!(splits(&[], false, 99, 1000), [99]);
+        // A draft or an adapter keys the whole prompt, but never inside an item.
+        assert_eq!(splits(&media, true, 99, 1000), [99]);
+        assert_eq!(splits(&media, true, 40, 1000), [0; 0]);
+        // Otherwise only the text before the first item is kept.
+        assert_eq!(splits(&media, false, 20, 1000), [20]);
+        // A snapshot over the budget is never taken, so nothing is cut for it.
+        assert_eq!(splits(&[], false, 99, 98), [0; 0]);
+
+        assert_eq!(segments(&[], 100).collect::<Vec<_>>(), [(0, 100)]);
+        assert_eq!(
+            segments(&[20, 99], 100).collect::<Vec<_>>(),
+            [(0, 20), (20, 99), (99, 100)]
+        );
+    }
 
     #[test]
     fn glimmer_serving_and_scoring_render_exact_schema_ids_after_the_clock_changes() {

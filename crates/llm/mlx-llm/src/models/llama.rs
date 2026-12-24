@@ -407,23 +407,25 @@ pub(crate) enum MaskNarrowing {
     Bidirectional,
     /// Caller owns the complete explicit mask (do not inject a causal sliding triangle).
     Explicit,
-    /// [`Self::Causal`] over a verified block of drafted tokens whose every row takes the products
-    /// of an ordinary one-token step (see [`verify_narrowing`]).
+    /// [`Self::Causal`] over a verified block of drafted tokens, or one token of each sequence in a
+    /// group, whose every row takes the products of an ordinary one-token step (see [`row_narrowing`]).
     CausalByRow,
 }
 
-/// How an all-logits pass over `[batch, rows, ..]` treats its rows after `cached` positions.
+/// How a pass over `[batch, rows, ..]` treats its rows after `cached` positions.
 ///
-/// Several rows after cached history are a verified draft. MLX chooses a kernel, and with it a
-/// rounding order, from the row count, so on MLX Q8 every such row must take the kernels of
-/// ordinary decode, or its K/V and its greedy token drift from it. A cold pass stays batched, and
-/// so do the other modes, which have the same exposure.
-fn verify_narrowing(
-    mode: Option<glimmer::source::Mode>,
-    cached: i32,
-    shape: &[i32],
-) -> MaskNarrowing {
-    if strict_glimmer_q8(mode) && cached > 0 && matches!(shape, [1, rows, ..] if *rows > 1) {
+/// Several rows after cached history are a verified draft, and one row of each of several sequences
+/// is a group's decode step. MLX chooses a kernel, and with it a rounding order, from the row count
+/// (it folds a batch into rows), so on MLX Q8 every such row must take the kernels of ordinary
+/// decode, or its K/V and its greedy token drift from it. A cold pass stays batched, and so do the
+/// other modes, which have the same exposure.
+fn row_narrowing(mode: Option<glimmer::source::Mode>, cached: i32, shape: &[i32]) -> MaskNarrowing {
+    let by_row = match *shape {
+        [1, rows, ..] => cached > 0 && rows > 1,
+        [_, 1, ..] => true,
+        _ => false,
+    };
+    if by_row && strict_glimmer_q8(mode) {
         MaskNarrowing::CausalByRow
     } else {
         MaskNarrowing::Causal
@@ -2885,8 +2887,16 @@ impl CausalLm {
     }
 
     fn verify_narrowing(&self, cache: &dyn KvCache, embeds: &Array) -> MaskNarrowing {
-        let mode = self.glimmer_plan.as_deref().map(|plan| plan.mode());
-        verify_narrowing(mode, cache.offset(), embeds.shape())
+        row_narrowing(self.glimmer_kernels(), cache.offset(), embeds.shape())
+    }
+
+    fn glimmer_kernels(&self) -> Option<glimmer::source::Mode> {
+        self.glimmer_plan.as_deref().map(|plan| plan.mode())
+    }
+
+    /// Whether a decode step gives a sequence the same bits alone and in a group (MLX Q8 Glimmer).
+    pub(crate) fn decodes_by_row(&self) -> bool {
+        strict_glimmer_q8(self.glimmer_kernels())
     }
 
     /// Verify a candidate tree in one forward (feature SW-F328): `input_ids` `[1, rows]` are the
@@ -3030,6 +3040,20 @@ impl CausalLm {
                 "decode_logits_per_seq: {} positions for a {b}x{s} step",
                 positions.len()
             )));
+        }
+        if b > 1 && s > 1 && self.decodes_by_row() {
+            // Several tokens at once are a prefill piece, whose products depend on the row count.
+            use mlx_rs::ops::indexing::TryIndexOp as _;
+            let rows = caches
+                .chunks_mut(1)
+                .zip(positions.chunks(s as usize))
+                .zip(0..b)
+                .map(|((cache, positions), i)| {
+                    let ids = input_ids.try_index((i..i + 1, ..))?;
+                    self.decode_logits_per_seq_dyn(&ids, cache, positions)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(concatenate_axis(&rows.iter().collect::<Vec<_>>(), 0)?);
         }
         let ropes = self.stack_rope_at(positions, b, s)?;
         let mut h = self.embed(input_ids)?;
@@ -3913,7 +3937,7 @@ impl CausalLm {
 
     /// Final RMSNorm + `lm_head` (+ Gemma-2 logit soft-cap) over hidden states `[batch, n, hidden]`.
     fn project_hidden_and_logits(&self, h: &Array) -> Result<(Array, Array)> {
-        self.project_rows(h, MaskNarrowing::Causal)
+        self.project_rows(h, row_narrowing(self.glimmer_kernels(), 0, h.shape()))
     }
 
     /// [`Self::project_hidden_and_logits`] with one head product per row of a
@@ -3954,17 +3978,17 @@ impl CausalLm {
     }
 }
 
-/// Head products of `normed` `[batch, rows, hidden]`, one row at a time for a verified block.
+/// Head products of `normed` `[batch, rows, hidden]`, one row at a time for a verified block or a
+/// group's decode step.
 pub(crate) fn head_logits(
     normed: &Array,
     narrowing: MaskNarrowing,
     project: impl Fn(&Array) -> Result<Array>,
 ) -> Result<Array> {
-    use mlx_layers::glimmer_q8::{each_row, one_row};
     if narrowing != MaskNarrowing::CausalByRow {
         return project(normed);
     }
-    each_row(normed.shape()[1], |row| project(&one_row(normed, row)?))
+    mlx_layers::glimmer_q8::each_row(normed, |_, row| project(row))
 }
 
 /// Resolve `(weight_dtype, compute_dtype)` from [`ComputePrecision`].
@@ -4627,11 +4651,16 @@ impl LlamaLayer {
         layer_idx: usize,
     ) -> Result<Array> {
         let (cos, sin) = ropes.get(self.rope_slot);
+        let mode = match &self.attn {
+            Attention::Gqa(a) => a.glimmer_mode,
+            Attention::Mla(_) => None,
+        };
+        let by_row = row_narrowing(mode, 0, x.shape()) == MaskNarrowing::CausalByRow;
         let normed = self.block_norm(x, &self.input_ln, self.eps)?;
         let attn = self
             .attn
-            .forward_per_seq(&normed, cos, sin, caches, layer_idx)?;
-        let (out, _) = self.combine_ffn_inner(x, &attn, false, false)?;
+            .forward_per_seq(&normed, cos, sin, caches, layer_idx, by_row)?;
+        let (out, _) = self.combine_ffn_inner(x, &attn, by_row, false)?;
         Ok(out)
     }
 
@@ -4824,9 +4853,10 @@ impl Attention {
         sin: &Array,
         caches: &mut [&mut dyn KvCache],
         layer_idx: usize,
+        by_row: bool,
     ) -> Result<Array> {
         match self {
-            Attention::Gqa(a) => a.forward_per_seq(x, cos, sin, caches, layer_idx),
+            Attention::Gqa(a) => a.forward_per_seq(x, cos, sin, caches, layer_idx, by_row),
             Attention::Mla(_) => Err(Error::Msg(
                 "continuous-batching Throughput mode is not supported for MLA (DeepSeek-V2); use the \
                  Exact mode"
@@ -5346,8 +5376,9 @@ impl LlamaAttention {
         sin: &Array,
         caches: &mut [&mut dyn KvCache],
         layer_idx: usize,
+        by_row: bool,
     ) -> Result<Array> {
-        let (q, kv_opt) = self.project_qkv(x, cos, sin, false)?;
+        let (q, kv_opt) = self.project_qkv(x, cos, sin, by_row)?;
         let (k, v) = kv_opt.ok_or_else(|| {
             Error::Msg(
                 "continuous-batching Throughput mode is not supported for Gemma 4's KV-sharing \
@@ -5439,7 +5470,7 @@ impl LlamaAttention {
                 qi.dtype(),
                 &mut buf,
             )?;
-            outs[i] = Some(self.attend(&qi, &k_all, &v_all, mask, false)?);
+            outs[i] = Some(self.attend(&qi, &k_all, &v_all, mask, by_row)?);
         }
         let outs = outs
             .into_iter()
@@ -5447,7 +5478,7 @@ impl LlamaAttention {
             .collect::<Result<Vec<_>>>()?;
         let refs: Vec<&Array> = outs.iter().collect();
         let out = concatenate_axis(&refs, 0)?; // [b, heads, s, head_dim]
-        self.output(&out, x, false)
+        self.output(&out, x, by_row)
     }
 }
 
@@ -6419,19 +6450,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn glimmer_verified_blocks_take_their_row_choice_from_the_mode() {
+    fn glimmer_blocks_and_groups_take_their_row_choice_from_the_mode() {
         use glimmer::{
             int4::Execution::{W4A16, W4A8},
             source::{Kv, Mode},
         };
         let q8 = Some(Mode::MlxQ8);
         let choice = |mode, cached, shape: &[i32]| {
-            verify_narrowing(mode, cached, shape) == MaskNarrowing::CausalByRow
+            row_narrowing(mode, cached, shape) == MaskNarrowing::CausalByRow
         };
         for rows in [2, 4] {
             assert!(choice(q8, 1, &[1, rows, 8]));
         }
-        // An ordinary step, a cold pass and a batch are not verified drafts.
+        for group in [2, 3, 4] {
+            assert!(choice(q8, 0, &[group, 1, 8]));
+        }
+        // An ordinary step, a cold pass and a batched prefill keep their products.
         assert!(!choice(q8, 9, &[1, 1, 8]));
         assert!(!choice(q8, 0, &[1, 2, 8]));
         assert!(!choice(q8, 9, &[2, 2, 8]));
@@ -6443,24 +6477,28 @@ mod tests {
         }
         for mode in others {
             assert!(!choice(mode, 9, &[1, 2, 8]), "{mode:?}");
+            assert!(!choice(mode, 9, &[2, 1, 8]), "{mode:?}");
         }
     }
 
     #[test]
-    fn glimmer_verified_head_projects_one_row_at_a_time() -> Result<()> {
+    fn glimmer_block_and_group_heads_project_one_row_at_a_time() -> Result<()> {
         mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
-            let h = Array::zeros::<half::bf16>(&[1, 3, 8])?;
-            for (narrowing, expected) in [
-                (MaskNarrowing::Causal, vec![3]),
-                (MaskNarrowing::CausalByRow, vec![1; 3]),
-            ] {
-                let seen = std::cell::RefCell::new(Vec::new());
-                let logits = head_logits(&h, narrowing, |x| {
-                    seen.borrow_mut().push(x.shape()[1]);
-                    Ok(Array::zeros::<half::bf16>(&[1, x.shape()[1], 5])?)
-                })?;
-                assert_eq!(logits.shape(), [1, 3, 5]);
-                assert_eq!(seen.into_inner(), expected);
+            for [b, s] in [[1, 3], [3, 1]] {
+                let h = Array::zeros::<half::bf16>(&[b, s, 8])?;
+                for (narrowing, expected) in [
+                    (MaskNarrowing::Causal, vec![[b, s]]),
+                    (MaskNarrowing::CausalByRow, vec![[1, 1]; 3]),
+                ] {
+                    let seen = std::cell::RefCell::new(Vec::new());
+                    let logits = head_logits(&h, narrowing, |x| {
+                        let lead = [x.shape()[0], x.shape()[1]];
+                        seen.borrow_mut().push(lead);
+                        Ok(Array::zeros::<half::bf16>(&[lead[0], lead[1], 5])?)
+                    })?;
+                    assert_eq!(logits.shape(), [b, s, 5]);
+                    assert_eq!(seen.into_inner(), expected);
+                }
             }
             Ok(())
         })
