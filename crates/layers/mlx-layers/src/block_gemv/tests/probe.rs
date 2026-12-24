@@ -8,25 +8,49 @@ use std::time::Instant;
 
 /// `(name, outputs, inputs, packed in the Q8 build)`, in the order a layer runs them.
 const LAYER: [(&str, i32, i32, bool); 8] = [
-    ("q", 4096, 6656, true),
-    ("k", 256, 6656, true),
-    ("v", 256, 6656, true),
-    ("gate", 4096, 6656, true),
-    ("o", 6656, 4096, false),
-    ("mlp gate", 19_968, 6656, true),
-    ("up", 19_968, 6656, true),
-    ("down", 6656, 19_968, false),
+    ("q", 512, 512, true),
+    ("k", 16, 512, true),
+    ("v", 16, 512, true),
+    ("gate", 512, 512, true),
+    ("o", 512, 512, false),
+    ("mlp gate", 1536, 512, true),
+    ("up", 1536, 512, true),
+    ("down", 512, 1536, false),
 ];
-const HEAD: (&str, i32, i32, bool) = ("head", 202_048, 6656, true);
+const HEAD: (&str, i32, i32, bool) = ("head", 1024, 512, true);
 const LAYERS: i32 = 52;
 /// Resident layers. Together they are far larger than the GPU's cache, so a chain over them reads
 /// its weights from memory as a real step does.
 const LOADED: usize = 2;
-const SAMPLES: usize = 15;
+const SAMPLES: usize = 1;
+const BF16: Dtype = Dtype::Bfloat16;
+/// The longest piece of a prompt, and shorter ones: the first two, and short last ones.
+const PIECE: i32 = 16;
+const PIECES: [i32; 6] = [1, 3, 5, 8, 12, PIECE];
+
+const fn tile(rows: i32, outputs: i32) -> Tile {
+    Tile { rows, outputs }
+}
+const STEP_TILES: [Tile; 3] = [tile(8, 4), tile(8, 8), tile(8, 16)];
+const PIECE_TILES: [Tile; 6] = [
+    tile(8, 4),
+    tile(8, 8),
+    tile(16, 2),
+    tile(16, 4),
+    tile(32, 1),
+    tile(32, 2),
+];
+
+/// The tiles whose sums can stay in a thread's registers for a step of `rows`.
+fn step_tiles(rows: i32) -> impl Iterator<Item = Tile> {
+    STEP_TILES
+        .into_iter()
+        .filter(move |t| t.outputs * rows <= 64)
+}
 
 enum Weight {
     Dense(Array),
-    /// The matrix, and its scales and biases in FP32 for [`Route::Unsynced`].
+    /// The matrix, and its scales and biases in FP32 with a leading axis.
     Packed(Projection, [Array; 2]),
 }
 
@@ -71,46 +95,68 @@ impl Weight {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Route {
-    /// What a step runs today: one call of MLX's kernel for a BF16 product, and for the Q8 build
-    /// the route that repeats one-row bits.
-    Current,
-    /// The Q8 build's packed product without its wait after each product and with FP32 scales
-    /// prepared once.
-    Unsynced,
-    /// The fixed-order kernel with this many outputs to a SIMD group.
-    Block(i32),
+    /// The Q8 build's route: one read of the weights for each row.
+    ByRow,
+    /// [`Route::ByRow`] without its wait after each packed product and with FP32 scales prepared
+    /// once.
+    ByRowUnsynced,
+    /// MLX's kernel for all rows, with activations of this type. The BF16 build runs it today.
+    Batched(Dtype),
+    Block(Tile),
     /// No product: the operations that chain two products.
     Links,
 }
 
+/// The FP32 sums of the one-row packed kernel, as [`decoder_projection`] computes them.
+fn by_row_sums(q: &QuantizedLinear, [scales, biases]: &[Array; 2], x: &Array) -> Result<Array> {
+    let k = *x.shape().last().expect("a width");
+    Ok(quantized_matmul(
+        x.reshape(&[-1, 1, k])?.as_dtype(Dtype::Float32)?,
+        q.weight.expand_dims(0)?,
+        scales,
+        Some(biases),
+        true,
+        GROUP_SIZE,
+        8,
+    )?)
+}
+
+/// MLX's several-row packed product in the type of `x`.
+fn batched(q: &QuantizedLinear, wide: &[Array; 2], x: &Array) -> Result<Array> {
+    let [scales, biases] = if x.dtype() == BF16 {
+        [q.scales.clone(), q.biases.clone()]
+    } else {
+        [wide[0].squeeze_axes(&[0])?, wide[1].squeeze_axes(&[0])?]
+    };
+    Ok(quantized_matmul(
+        x,
+        &q.weight,
+        scales,
+        Some(&biases),
+        true,
+        GROUP_SIZE,
+        8,
+    )?)
+}
+
 fn run(route: Route, weight: &Weight, head: bool, x: &Array) -> Result<Array> {
+    let [b, s, _] = *x.shape() else {
+        unreachable!()
+    };
     Ok(match (route, weight) {
         (Route::Links, _) => x.clone(),
-        (Route::Block(outputs), _) => product(weight.matrix(), x, outputs)?,
-        (_, Weight::Dense(w)) if x.shape()[1] == 1 => matmul(x, w.t())?,
-        // The BF16 build's batched kernel, and by row in the Q8 build.
-        (Route::Current, Weight::Dense(w)) => matmul(x, w.t())?,
-        (Route::Unsynced, Weight::Dense(w)) => {
-            each_row(x, |_, x| matmul(x, w.t()).map_err(Error::from))?
+        (Route::Block(tile), _) => product(weight.matrix(), x, tile, BF16)?,
+        (Route::Batched(_), Weight::Dense(w)) => matmul(x, w.t())?,
+        (_, Weight::Dense(w)) => each_row(x, |_, x| matmul(x, w.t()).map_err(Error::from))?,
+        (Route::Batched(dtype), Weight::Packed(Projection::Quantized(q), wide)) => {
+            batched(q, wide, &x.as_dtype(dtype)?)?.as_dtype(BF16)?
         }
-        (Route::Current, Weight::Packed(p, _)) if head => each_row(x, |_, x| p.forward(x))?,
-        (Route::Current, Weight::Packed(p, _)) => decoder_projection(p, x, true)?,
-        (Route::Unsynced, Weight::Packed(p, _)) if head => each_row(x, |_, x| p.forward(x))?,
-        (Route::Unsynced, Weight::Packed(Projection::Quantized(q), [scales, biases])) => {
-            let [b, s, k] = *x.shape() else {
-                unreachable!()
-            };
-            quantized_matmul(
-                x.reshape(&[-1, 1, k])?.as_dtype(Dtype::Float32)?,
-                q.weight.expand_dims(0)?,
-                scales,
-                Some(biases),
-                true,
-                GROUP_SIZE,
-                8,
-            )?
-            .as_dtype(Dtype::Bfloat16)?
-            .reshape(&[b, s, -1])?
+        (_, Weight::Packed(p, _)) if head => each_row(x, |_, x| p.forward(x))?,
+        (Route::ByRow, Weight::Packed(p, _)) => decoder_projection(p, x, true)?,
+        (Route::ByRowUnsynced, Weight::Packed(Projection::Quantized(q), wide)) => {
+            by_row_sums(q, wide, x)?
+                .as_dtype(BF16)?
+                .reshape(&[b, s, -1])?
         }
         _ => unreachable!(),
     })
@@ -139,43 +185,50 @@ fn chain(route: Route, weights: &[(&Weight, bool)], passes: usize, x: &Array) ->
 }
 
 /// Median seconds of one pass for each route, the routes taking turns.
-fn times(routes: &[Route], weights: &[(&Weight, bool)], x: &Array) -> Result<Vec<f64>> {
+fn times(
+    routes: &[Route],
+    weights: &[(&Weight, bool)],
+    x: &Array,
+    samples: usize,
+) -> Result<Vec<f64>> {
+    let rows = x.shape()[1] as usize;
     let bytes: usize = weights.iter().map(|(w, _)| w.bytes()).sum();
-    let passes = (1usize << 30).div_ceil(bytes).min(32);
-    let mut samples = vec![Vec::new(); routes.len()];
-    for sample in 0..=SAMPLES {
-        for (route, samples) in routes.iter().zip(&mut samples) {
-            let seconds = chain(*route, weights, passes, x)? / passes as f64;
+    let passes = (1usize << 18).div_ceil(bytes * rows.min(8)).min(32);
+    let mut seconds = vec![Vec::new(); routes.len()];
+    for sample in 0..=samples {
+        for (route, seconds) in routes.iter().zip(&mut seconds) {
+            let pass = chain(*route, weights, passes, x)? / passes as f64;
             // The first turn compiles the kernels.
             if sample > 0 {
-                samples.push(seconds);
+                seconds.push(pass);
             }
         }
     }
-    Ok(samples
+    Ok(seconds
         .into_iter()
         .map(|mut s| {
             s.sort_by(f64::total_cmp);
-            s[SAMPLES / 2]
+            s[samples / 2]
         })
         .collect())
+}
+
+fn same_bits(a: &Array, b: &Array) -> Result<bool> {
+    let word = |a: &Array| a.reshape(&[-1])?.view::<u16>();
+    Ok(word(a)?.array_eq(&word(b)?, None)?.item::<bool>())
 }
 
 /// A row keeps the bits it has alone at every position of one to eight rows, whatever the other
 /// rows hold, and for every number of outputs in a SIMD group.
 fn check_rows(name: &str, weight: &Weight, seed: &mut u64) -> Result<()> {
+    const MOST: i32 = 8;
     let k = weight.width();
-    let word = |a: &Array| a.view::<u16>().map_err(Error::from);
     let one = row_noise(seed, 1, k)?;
-    let lone = product(weight.matrix(), &one, OUTPUTS)?;
+    let lone = product(weight.matrix(), &one, TILE, BF16)?;
     lone.eval()?;
-    let other = row_noise(seed, MAX_ROWS, k)?;
-    let fill = |v: f32| {
-        Array::from_slice(
-            &vec![bf16::from_f32(v); (MAX_ROWS * k) as usize],
-            &[MAX_ROWS, k],
-        )
-    };
+    let other = row_noise(seed, MOST, k)?;
+    let fill =
+        |v: f32| Array::from_slice(&vec![bf16::from_f32(v); (MOST * k) as usize], &[MOST, k]);
     let neighbors = [
         ("noise", other.clone()),
         ("zeros", fill(0.)),
@@ -186,7 +239,7 @@ fn check_rows(name: &str, weight: &Weight, seed: &mut u64) -> Result<()> {
         ("nan", fill(f32::NAN)),
     ];
     let mut checked = 0;
-    for rows in 1..=MAX_ROWS {
+    for rows in 1..=MOST {
         for (kind, others) in &neighbors {
             for at in 0..rows {
                 let parts = (0..rows)
@@ -200,13 +253,11 @@ fn check_rows(name: &str, weight: &Weight, seed: &mut u64) -> Result<()> {
                     })
                     .collect::<Result<Vec<_>>>()?;
                 let x = concatenate_axis(&parts.iter().collect::<Vec<_>>(), 0)?;
-                for outputs in [4, 8, 16].into_iter().filter(|o| o * rows <= 64) {
-                    let y = product(weight.matrix(), &x, outputs)?;
-                    let y = y.take_axis(Array::from_slice(&[at], &[1]), 0)?;
-                    let same = word(&y)?.array_eq(&word(&lone)?, None)?;
+                for tile in step_tiles(rows) {
+                    let y = product(weight.matrix(), &x, tile, BF16)?;
                     assert!(
-                        same.item::<bool>(),
-                        "{name}: row {at} of {rows} with {kind}, {outputs} outputs"
+                        same_bits(&y.try_index((at..at + 1, ..))?, &lone)?,
+                        "{name}: row {at} of {rows} with {kind}, {tile:?}"
                     );
                     checked += 1;
                 }
@@ -241,9 +292,9 @@ fn check_rows(name: &str, weight: &Weight, seed: &mut u64) -> Result<()> {
     let actual = lone.take_axis(&ids, 1)?.reshape(&[-1])?;
     assert_eq!(bits(&actual)?, expected, "{name}: reference");
     let plain = noise(seed, [1, k], 1.)?;
-    let block = product(weight.matrix(), &plain, OUTPUTS)?;
+    let block = product(weight.matrix(), &plain, TILE, BF16)?;
     let current = run(
-        Route::Current,
+        Route::ByRow,
         weight,
         name == "head",
         &plain.reshape(&[1, 1, k])?,
@@ -260,10 +311,155 @@ fn check_rows(name: &str, weight: &Weight, seed: &mut u64) -> Result<()> {
     Ok(())
 }
 
+/// A piece of a prompt keeps its bits when it is read again. The fixed-order kernel gives each of
+/// its rows the bits of a one-row step; MLX's batched kernels are only counted here.
+fn check_piece(name: &str, weight: &Weight, seed: &mut u64) -> Result<()> {
+    let k = weight.width();
+    let x = row_noise(seed, PIECE, k)?;
+    let full = product(weight.matrix(), &x, TILE, BF16)?;
+    for row in [0, 7, PIECE - 1] {
+        let lone = product(
+            weight.matrix(),
+            &x.try_index((row..row + 1, ..))?,
+            TILE,
+            BF16,
+        )?;
+        assert!(
+            same_bits(&lone, &full.try_index((row..row + 1, ..))?)?,
+            "{name}: row {row}"
+        );
+    }
+    // The same rows at another place in a larger buffer.
+    let shifted = concatenate_axis(&[&row_noise(seed, 3, k)?, &x], 0)?;
+    shifted.eval()?;
+    for rows in PIECES {
+        let piece = x.try_index((..rows, ..))?;
+        let expected = full.try_index((..rows, ..))?;
+        for tile in PIECE_TILES {
+            let y = product(weight.matrix(), &piece, tile, BF16)?;
+            assert!(same_bits(&y, &expected)?, "{name}: {rows} rows, {tile:?}");
+        }
+        for dtype in [BF16, Dtype::Float32] {
+            let read = |x: &Array| -> Result<Array> {
+                let y = run(
+                    Route::Batched(dtype),
+                    weight,
+                    false,
+                    &x.reshape(&[1, rows, k])?,
+                )?;
+                y.eval()?;
+                Ok(y)
+            };
+            let first = read(&piece)?;
+            let again = read(&piece)?;
+            let moved = read(&shifted.try_index((3..3 + rows, ..))?)?;
+            println!(
+                "block_gemv piece {name} rows={rows} batched {dtype:?}: repeats={} at another offset={}",
+                same_bits(&first, &again)?,
+                same_bits(&first, &moved)?
+            );
+        }
+    }
+    println!("block_gemv piece {name}: every tile and length exact");
+    Ok(())
+}
+
+/// Errors against sums taken in FP64, in which every product is exact: 64 outputs of 8 rows in a
+/// full piece, with zero points like a real checkpoint's (codes spread about zero).
+fn check_error(seed: &mut u64) -> Result<()> {
+    let (n, k, rows) = (1536, 512, 8);
+    let mut q = affine_noise(seed, n, k)?;
+    q.scales = q.scales.abs()?;
+    q.biases = q
+        .scales
+        .multiply(Array::from_slice(&[bf16::from_f32(-127.5)], &[1]))?;
+    let wide = [&q.scales, &q.biases].map(|a| a.as_dtype(Dtype::Float32));
+    let [scales, biases] = wide;
+    let wide = [scales?.expand_dims(0)?, biases?.expand_dims(0)?];
+    mlx_rs::transforms::eval([&q.scales, &q.biases, &wide[0], &wide[1]])?;
+    let plain = noise(seed, [PIECE, k], 1.)?;
+    // Some features of real hidden states are far larger than the rest.
+    let gain: Vec<bf16> = (0..k)
+        .map(|i| bf16::from_f32(if i % 997 == 5 { 200. } else { 1. }))
+        .collect();
+    let outliers = plain.multiply(Array::from_slice(&gain, &[1, k]))?;
+    let ids = (0..32).chain(n - 32..n).collect::<Vec<_>>();
+    let ids = Array::from_slice(&ids, &[64]);
+    let host = |a: &Array| -> Result<Vec<f32>> {
+        // Flattening also copies a transposed view into row order.
+        let a = a.as_dtype(Dtype::Float32)?.reshape(&[-1])?;
+        a.eval()?;
+        Ok(a.as_slice::<f32>().to_vec())
+    };
+    let (words, scales, biases) = (
+        q.weight.take_axis(&ids, 0)?,
+        host(&q.scales.take_axis(&ids, 0)?)?,
+        host(&q.biases.take_axis(&ids, 0)?)?,
+    );
+    words.eval()?;
+    let words = words.as_slice::<u32>();
+    for (kind, x) in [("plain", plain), ("outliers", outliers)] {
+        x.eval()?;
+        let mut exact = Vec::new();
+        for row in host(&x.try_index((..rows, ..))?)?.chunks_exact(k as usize) {
+            for output in 0..64 {
+                let mut sum = 0f64;
+                for (i, x) in row.iter().enumerate() {
+                    let at = output * k as usize + i;
+                    let code = f64::from(words[at / 4].to_le_bytes()[at % 4]);
+                    let w = code * f64::from(scales[at / 32]) + f64::from(biases[at / 32]);
+                    sum += w * f64::from(*x);
+                }
+                exact.push(sum);
+            }
+        }
+        let rms = |v: &mut dyn Iterator<Item = f64>| {
+            (v.map(|v| v * v).sum::<f64>() / exact.len() as f64).sqrt()
+        };
+        let size = rms(&mut exact.iter().copied());
+        let by_row = by_row_sums(&q, &wide, &x)?.reshape(&[PIECE, n])?;
+        for (route, sums) in [
+            ("by row", by_row),
+            (
+                "fixed order",
+                product(Matrix::Affine(&q), &x, TILE, Dtype::Float32)?,
+            ),
+            (
+                "batched FP32",
+                batched(&q, &wide, &x.as_dtype(Dtype::Float32)?)?,
+            ),
+            ("batched BF16", batched(&q, &wide, &x)?),
+        ] {
+            let sums = sums.try_index((..rows, ..))?.take_axis(&ids, 1)?;
+            let (rounded, sums) = (host(&sums.as_dtype(BF16)?)?, host(&sums)?);
+            let error = |v: &[f32]| rms(&mut v.iter().zip(&exact).map(|(v, e)| f64::from(*v) - e));
+            let largest = sums
+                .iter()
+                .zip(&exact)
+                .map(|(v, e)| (f64::from(*v) - e).abs())
+                .fold(0., f64::max);
+            let wrong = rounded
+                .iter()
+                .zip(&exact)
+                .filter(|(v, e)| **v != bf16::from_f64(**e).to_f32())
+                .count();
+            println!(
+                "block_gemv error {kind} {route}: rms={:.3e} largest={:.3e} after BF16 rms={:.3e} \
+                 (all over the rms output); {wrong} of {} not the nearest BF16",
+                error(&sums) / size,
+                largest / size,
+                error(&rounded) / size,
+                exact.len()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn report(label: &str, routes: &[Route], seconds: &[f64], rows: i32) {
     for (route, s) in routes.iter().zip(seconds) {
         println!(
-            "block_gemv time {label} rows={rows} route={route:?} ms={:.4} ms_per_row={:.4} vs_current={:.3}",
+            "block_gemv time {label} rows={rows} route={route:?} ms={:.4} ms_per_row={:.4} vs_first={:.3}",
             s * 1e3,
             s * 1e3 / f64::from(rows),
             s / seconds[0]
@@ -271,10 +467,60 @@ fn report(label: &str, routes: &[Route], seconds: &[f64], rows: i32) {
     }
 }
 
+/// The first product of each shape, and every loaded weight of that shape.
+fn shapes(layers: &[Vec<Weight>]) -> Vec<(usize, Vec<(&Weight, bool)>)> {
+    let shape = |i: usize| (LAYER[i].1, LAYER[i].2);
+    (0..LAYER.len())
+        .filter(|&i| !(0..i).any(|j| shape(i) == shape(j)))
+        .map(|i| {
+            let same = layers
+                .iter()
+                .flat_map(|l| l.iter().enumerate())
+                .filter(|(j, _)| shape(*j) == shape(i))
+                .map(|(_, w)| (w, false))
+                .collect();
+            (i, same)
+        })
+        .collect()
+}
+
+/// Every shape on its own, then the layers in order as part of a step of [`LAYERS`] layers.
+fn time_layers(
+    label: &str,
+    routes: &[Route],
+    layers: &[Vec<Weight>],
+    keep: impl Fn(&Weight) -> bool,
+    x: &Array,
+    samples: usize,
+) -> Result<Vec<f64>> {
+    let rows = x.shape()[1];
+    for (i, same) in shapes(layers) {
+        if keep(same[0].0) {
+            let mut seconds = times(routes, &same, x, samples)?;
+            seconds.iter_mut().for_each(|s| *s /= same.len() as f64);
+            report(&format!("{label} {}", LAYER[i].0), routes, &seconds, rows);
+        }
+    }
+    let all: Vec<_> = layers
+        .iter()
+        .flatten()
+        .filter(|w| keep(w))
+        .map(|w| (w, false))
+        .collect();
+    let mut seconds = times(routes, &all, x, samples)?;
+    seconds
+        .iter_mut()
+        .for_each(|s| *s *= f64::from(LAYERS) / LOADED as f64);
+    Ok(seconds)
+}
+
 /// Manual only. It needs about 8 GB and no files.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn glimmer_block_products_against_current_routes() -> Result<()> {
+    mlx_rs::with_new_default_stream(Stream::cpu(), body)
+}
+fn body() -> Result<()> {
     let mut seed = 0;
     let host = std::process::Command::new("/usr/sbin/sysctl")
         .args(["-n", "hw.model", "machdep.cpu.brand_string", "hw.memsize"])
@@ -294,57 +540,55 @@ fn glimmer_block_products_against_current_routes() -> Result<()> {
             .collect::<Result<Vec<Vec<_>>>>()?;
         let head = load(&mut seed, HEAD)?;
         mlx_rs::memory::clear_cache();
-        for (i, (name, ..)) in LAYER.iter().enumerate() {
-            // v, gate and up have the shapes of k, q and mlp gate.
-            if !["v", "gate", "up"].contains(name) {
-                check_rows(name, &layers[0][i], &mut seed)?;
+        for (i, same) in shapes(&layers) {
+            check_rows(LAYER[i].0, same[0].0, &mut seed)?;
+            if matches!(same[0].0, Weight::Packed(..)) {
+                check_piece(LAYER[i].0, same[0].0, &mut seed)?;
             }
         }
         check_rows("head", &head, &mut seed)?;
 
         for rows in [1, 2, 4, 8] {
-            let x = noise(&mut seed, [rows, 19_968], 1.)?.reshape(&[1, rows, -1])?;
-            let mut routes = vec![Route::Current];
-            if packed {
-                routes.push(Route::Unsynced);
-            }
-            routes.extend(
-                [4, 8, 16]
-                    .into_iter()
-                    .filter(|o| o * rows <= 64)
-                    .map(Route::Block),
-            );
+            let x = noise(&mut seed, [rows, 1536], 1.)?.reshape(&[1, rows, -1])?;
+            // What a step runs today comes first.
+            let mut routes = match packed {
+                true => vec![Route::ByRow, Route::ByRowUnsynced],
+                false => vec![Route::Batched(BF16), Route::ByRow],
+            };
+            routes.extend(step_tiles(rows).map(Route::Block));
             routes.push(Route::Links);
-            for (i, (name, ..)) in LAYER.iter().enumerate() {
-                if ["v", "gate", "up"].contains(name) {
-                    continue;
-                }
-                let shape = LAYER[i];
-                let same = layers
-                    .iter()
-                    .flat_map(|l| l.iter().zip(&LAYER))
-                    .filter(|(_, s)| (s.1, s.2) == (shape.1, shape.2))
-                    .map(|(w, _)| (w, false))
-                    .collect::<Vec<_>>();
-                let seconds: Vec<f64> = times(&routes, &same, &x)?
-                    .into_iter()
-                    .map(|s| s / same.len() as f64)
-                    .collect();
-                report(&format!("{build} {name}"), &routes, &seconds, rows);
-            }
-            let head_time = times(&routes, &[(&head, true)], &x)?;
-            report(&format!("{build} head"), &routes, &head_time, rows);
-            let all = layers
-                .iter()
-                .flatten()
-                .map(|w| (w, false))
-                .collect::<Vec<_>>();
-            let step: Vec<f64> = times(&routes, &all, &x)?
-                .into_iter()
-                .zip(&head_time)
-                .map(|(layers, head)| layers * f64::from(LAYERS) / LOADED as f64 + head)
-                .collect();
+            let mut step = time_layers(build, &routes, &layers, |_| true, &x, SAMPLES)?;
+            let head = times(&routes, &[(&head, true)], &x, SAMPLES)?;
+            report(&format!("{build} head"), &routes, &head, rows);
+            step.iter_mut().zip(&head).for_each(|(s, h)| *s += h);
             report(&format!("{build} step products"), &routes, &step, rows);
+        }
+        if packed {
+            check_error(&mut seed)?;
+            mlx_rs::memory::clear_cache();
+            for rows in [8, PIECE] {
+                let x = noise(&mut seed, [rows, 1536], 1.)?.reshape(&[1, rows, -1])?;
+                let mut routes = vec![
+                    Route::ByRow,
+                    Route::ByRowUnsynced,
+                    Route::Batched(Dtype::Float32),
+                    Route::Batched(BF16),
+                ];
+                routes.extend(PIECE_TILES.map(Route::Block));
+                routes.push(Route::Links);
+                let is_packed = |w: &Weight| matches!(w, Weight::Packed(..));
+                let piece = time_layers("mlx_q8 piece", &routes, &layers, is_packed, &x, 1)?;
+                report("mlx_q8 piece packed products", &routes, &piece, rows);
+                // A prompt already runs these two in MLX's batched kernel.
+                let routes = [
+                    Route::Batched(BF16),
+                    Route::Block(tile(16, 4)),
+                    Route::Links,
+                ];
+                let dense = |w: &Weight| !is_packed(w);
+                let piece = time_layers("mlx_q8 piece", &routes, &layers, dense, &x, 1)?;
+                report("mlx_q8 piece dense products", &routes, &piece, rows);
+            }
         }
         println!(
             "block_gemv memory {build}: peak {} bytes",

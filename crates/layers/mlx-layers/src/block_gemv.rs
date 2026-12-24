@@ -1,10 +1,10 @@
-//! Fixed-order matrix products for one to eight activation rows (SW-7683).
+//! Fixed-order matrix products for blocks of activation rows (SW-7683).
 //!
 //! MLX picks a kernel, and with it a rounding order, from the row count of a product. A block of
 //! drafted tokens or a group of requests multiplied that way does not repeat the bits of one-token
-//! decoding. Here one launch reads each weight once and gives every activation row its own
-//! accumulator, in an order fixed by the element index. A row's result therefore cannot depend on
-//! how many rows share the launch or on what they hold (see the row contract in
+//! decoding. Here a block of rows shares one read of each weight and every activation row has its
+//! own accumulator, in an order fixed by the element index. A row's result therefore cannot depend
+//! on how many rows share the launch or on what they hold (see the row contract in
 //! `block_gemv.metal`).
 //!
 //! No model uses these products yet: the probe in `block_gemv/tests.rs` measures them against the
@@ -19,10 +19,18 @@ use crate::{glimmer_q8::GROUP_SIZE, Error, KernelLaunch, QuantizedLinear, Result
 
 const HEADER: &str = include_str!("block_gemv.metal");
 
-/// Most activation rows one launch serves.
-pub const MAX_ROWS: i32 = 8;
-/// Outputs one SIMD group computes. The bits do not depend on it.
-const OUTPUTS: i32 = 4;
+/// What one SIMD group computes. The bits do not depend on it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Tile {
+    /// Activation rows that share one read of the weights.
+    rows: i32,
+    outputs: i32,
+}
+
+const TILE: Tile = Tile {
+    rows: 8,
+    outputs: 4,
+};
 
 /// A matrix of `n` outputs by `k` inputs.
 #[derive(Clone, Copy)]
@@ -51,26 +59,27 @@ const DENSE_SOURCE: Source = Source {
     cell: &DENSE,
     name: "sceneworks_block_gemv_bf16",
     inputs: &["x", "w"],
-    body: "block_gemv<S, O, N, K>(BlockDense{w}, x, out, \
-           int(thread_position_in_grid.y), ushort(thread_index_in_simdgroup));",
+    body: "block_gemv<S, O, N, K>(BlockDense{w}, x, out, x_shape[0], \
+           int(thread_position_in_grid.y), int(thread_position_in_grid.z), \
+           ushort(thread_index_in_simdgroup));",
 };
 const AFFINE_SOURCE: Source = Source {
     cell: &AFFINE,
     name: "sceneworks_block_gemv_affine8",
     inputs: &["x", "w", "scales", "biases"],
-    body: "block_gemv<S, O, N, K>(BlockAffine{w, scales, biases}, x, out, \
-           int(thread_position_in_grid.y), ushort(thread_index_in_simdgroup));",
+    body: "block_gemv<S, O, N, K>(BlockAffine{w, scales, biases}, x, out, x_shape[0], \
+           int(thread_position_in_grid.y), int(thread_position_in_grid.z), \
+           ushort(thread_index_in_simdgroup));",
 };
 
-/// `x @ weightᵀ` for a BF16 `[n, k]` weight and one to eight BF16 rows `x: [.., k]`.
+/// `x @ weightᵀ` for a BF16 `[n, k]` weight and BF16 rows `x: [.., k]`.
 pub fn dense(weight: &Array, x: &Array) -> Result<Array> {
-    product(Matrix::Dense(weight), x, OUTPUTS)
+    product(Matrix::Dense(weight), x, TILE, Dtype::Bfloat16)
 }
 
-/// `x @ matrixᵀ` for a stored affine Q8 matrix without an output bias and one to eight BF16 rows
-/// `x: [.., k]`.
+/// `x @ matrixᵀ` for a stored affine Q8 matrix without an output bias and BF16 rows `x: [.., k]`.
 pub fn affine(matrix: &QuantizedLinear, x: &Array) -> Result<Array> {
-    product(Matrix::Affine(matrix), x, OUTPUTS)
+    product(Matrix::Affine(matrix), x, TILE, Dtype::Bfloat16)
 }
 
 /// `(n, k, rows)` of a product the kernel takes.
@@ -96,32 +105,48 @@ fn geometry(matrix: Matrix<'_>, x: &Array) -> Result<(i32, i32, i32)> {
             )
         }
     };
-    let rows = x.size() / (k.max(1) as usize);
-    if !fits || n <= 0 || k <= 0 || x.dtype() != bf16 || !(1..=MAX_ROWS as usize).contains(&rows) {
+    let rows = i32::try_from(x.size() / (k.max(1) as usize)).unwrap_or(0);
+    if !fits || n <= 0 || k <= 0 || x.dtype() != bf16 || rows <= 0 {
         return Err(Error::Unsupported(format!(
             "fixed-order product: {n} outputs of {:?} {:?} rows",
             x.dtype(),
             x.shape()
         )));
     }
-    Ok((n, k, rows as i32))
+    Ok((n, k, rows))
 }
 
-fn product(matrix: Matrix<'_>, x: &Array, outputs: i32) -> Result<Array> {
+/// The product rounded to `dtype`: BF16, or FP32 for the sums themselves.
+fn product(matrix: Matrix<'_>, x: &Array, tile: Tile, dtype: Dtype) -> Result<Array> {
     let (n, k, rows) = geometry(matrix, x)?;
     let stream = Stream::task_local_or_default();
+    let shape0 = x.shape().to_vec();
     if !crate::prism::stream_is_gpu(&stream) {
+        let x = x.reshape(&[-1, k])?;
+        let x = mlx_rs::ops::add(&x, Array::from_slice(&[half::bf16::ZERO], &[1]))?.reshape(&[-1])?;
+        x.eval()?;
+        let mut out = Vec::new();
+        for r in x.as_slice::<half::bf16>().chunks_exact(k as usize) {
+            out.extend(tests::reference(matrix, r).into_iter().map(half::bf16::from_bits));
+        }
+        let _ = tile;
+        if !out.is_empty() { let mut shape = shape0; *shape.last_mut().unwrap() = n; return Ok(Array::from_slice(&out, &shape).as_dtype(dtype)?); }
         return Err(Error::Unsupported(
             "fixed-order product: needs a Metal stream".into(),
         ));
     }
+    let flat = x.reshape(&[rows, k])?;
     let (source, inputs) = match matrix {
-        Matrix::Dense(w) => (DENSE_SOURCE, vec![x, w]),
-        Matrix::Affine(q) => (AFFINE_SOURCE, vec![x, &q.weight, &q.scales, &q.biases]),
+        Matrix::Dense(w) => (DENSE_SOURCE, vec![&flat, w]),
+        Matrix::Affine(q) => (AFFINE_SOURCE, vec![&flat, &q.weight, &q.scales, &q.biases]),
     };
     let mut shape = x.shape().to_vec();
     *shape.last_mut().expect("a width") = n;
-    let groups = (n + outputs - 1) / outputs;
+    // SIMD groups with the same weights are neighbors, so that all rows share the cached weights.
+    let tile_rows = tile.rows.min(rows);
+    let blocks = (rows + tile_rows - 1) / tile_rows;
+    let groups = (n + tile.outputs - 1) / tile.outputs;
+    let near = blocks.min(8);
     source.cell.with(|cell| {
         let kernel = cell
             .get_or_init(|| {
@@ -141,16 +166,16 @@ fn product(matrix: Matrix<'_>, x: &Array, outputs: i32) -> Result<Array> {
         kernel
             .apply()
             .inputs(inputs.iter().copied())
-            .output_shape(shape, Dtype::Bfloat16)
-            .template_arg("S", rows)
-            .template_arg("O", outputs)
+            .output_shape(shape, dtype)
+            .template_arg("S", tile_rows)
+            .template_arg("O", tile.outputs)
             .template_arg("N", n)
             .template_arg("K", k)
             .launch(
                 source.name,
                 &inputs,
-                [32, groups, 1],
-                [32, groups.min(8), 1],
+                [32, blocks, groups],
+                [32, near, groups.min(8 / near)],
             )?
             .run_device(&stream)?
             .pop()

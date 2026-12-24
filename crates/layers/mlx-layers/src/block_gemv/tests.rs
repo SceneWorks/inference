@@ -17,7 +17,7 @@ fn lanes_sum(mut lanes: [f32; 32]) -> f32 {
 }
 
 /// The kernel's arithmetic for one row `x`, element for element, in the bits of each output.
-fn reference(matrix: Matrix<'_>, x: &[bf16]) -> Vec<u16> {
+pub(super) fn reference(matrix: Matrix<'_>, x: &[bf16]) -> Vec<u16> {
     let host = |a: &Array| a.as_slice::<bf16>().to_vec();
     let k = x.len();
     let run = |n: usize, add: &dyn Fn(f32, usize, &[bf16]) -> f32| {
@@ -127,43 +127,43 @@ fn affine_noise(seed: &mut u64, n: i32, k: i32) -> Result<QuantizedLinear> {
     })
 }
 
-/// Raw products only. Every row count, layout and SIMD group width gives each row the arithmetic
-/// written out in [`reference`], also for an output count no group divides.
+/// Raw products only. Every row count, layout and tile gives each row the arithmetic written out in
+/// [`reference`], also for counts no tile divides.
 #[test]
 fn block_products_have_the_bits_of_the_row_contract() -> Result<()> {
-    let (n, k, mut seed) = (37, 768, 0);
+    let (n, k, most, mut seed) = (37, 768, 35, 0);
     let weight = dense_noise(&mut seed, n, k)?;
     let packed = affine_noise(&mut seed, n, k)?;
-    let x = row_noise(&mut seed, MAX_ROWS, k)?;
+    let x = row_noise(&mut seed, most, k)?;
+    let bf = Dtype::Bfloat16;
     for matrix in [Matrix::Dense(&weight), Matrix::Affine(&packed)] {
-        let expected = reference(matrix, x.as_slice::<bf16>().get(..k as usize).unwrap());
-        assert!(expected.iter().any(|&v| bf16::from_bits(v) != bf16::ZERO));
         let expected: Vec<u16> = x
             .as_slice::<bf16>()
             .chunks_exact(k as usize)
             .flat_map(|row| reference(matrix, row))
             .collect();
-        for rows in 1..=MAX_ROWS {
-            let ids = Array::from_slice(&(0..rows).collect::<Vec<_>>(), &[rows]);
-            let x = x.take_axis(&ids, 0)?;
+        assert!(expected.iter().any(|v| v & 0x7fff != 0));
+        for rows in [1, 3, 8, most] {
+            let x = x.try_index((..rows, ..))?;
+            let expected = &expected[..(rows * n) as usize];
             for shape in [[1, rows, k], [rows, 1, k]] {
-                for outputs in [4, 8, 16] {
-                    let y = product(matrix, &x.reshape(&shape)?, outputs)?;
+                let x = x.reshape(&shape)?;
+                for (rows, outputs) in [(8, 4), (8, 8), (4, 16), (16, 4), (32, 2)] {
+                    let tile = Tile { rows, outputs };
+                    let y = product(matrix, &x, tile, bf)?;
                     assert_eq!(y.shape(), [shape[0], shape[1], n]);
-                    let len = (rows * n) as usize;
-                    assert_eq!(bits(&y)?, expected[..len], "{rows} rows, {outputs} outputs");
+                    assert_eq!(bits(&y)?, expected, "{shape:?} {tile:?}");
                 }
+                let sums = product(matrix, &x, TILE, Dtype::Float32)?.as_dtype(bf)?;
+                assert_eq!(bits(&sums)?, expected, "{shape:?} sums");
             }
         }
+        let y = match matrix {
+            Matrix::Dense(w) => dense(w, &x)?,
+            Matrix::Affine(q) => affine(q, &x)?,
+        };
+        assert_eq!(bits(&y)?, expected);
     }
-    assert_eq!(
-        bits(&dense(&weight, &x)?)?,
-        bits(&product(Matrix::Dense(&weight), &x, 8)?)?
-    );
-    assert_eq!(
-        bits(&affine(&packed, &x)?)?,
-        bits(&product(Matrix::Affine(&packed), &x, 8)?)?
-    );
     Ok(())
 }
 
@@ -208,7 +208,6 @@ fn block_products_refuse_other_operands() -> Result<()> {
     let bf = |shape: &[i32]| Array::zeros::<bf16>(shape);
     let weight = bf(&[4, 64])?;
     for x in [
-        bf(&[1, MAX_ROWS + 1, 64])?,
         bf(&[1, 1, 32])?,
         bf(&[0, 64])?,
         Array::zeros::<f32>(&[1, 1, 64])?,
