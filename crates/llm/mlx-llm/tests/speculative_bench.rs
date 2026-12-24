@@ -42,6 +42,7 @@ fn switches() -> Vec<(&'static str, serde_json::Value)> {
 #[test]
 #[ignore = "needs a snapshot via SPECULATIVE_BENCH_SNAPSHOT and an output path via SPECULATIVE_BENCH_OUTPUT"]
 fn speculative_bench_writes_the_baseline_document() {
+    mlx_llm::decode::RELEASE_PROBE.store(true, std::sync::atomic::Ordering::Relaxed);
     // SW-7200: the MLX allocator's bytes in use and its own high-water mark, reset before each
     // measured repeat.
     let used = || Some(mlx_rs::memory::get_active_memory() as u64);
