@@ -6,6 +6,8 @@ use glimmer_native::{plain_reason, NativeProof};
 use serde_json::json;
 
 #[cfg(feature = "model-inference-proof")]
+mod kernel_probe;
+#[cfg(feature = "model-inference-proof")]
 mod parity;
 
 pub(super) enum Rows<'a> {
@@ -887,7 +889,13 @@ pub(super) fn run(selection: &str) {
         let parity_diagnostic = proof.plan.get("nvfp4_draft_parity").is_some()
             || proof.plan.get("w8a16_draft_parity").is_some()
             || components_diagnostic;
+        let kernel_probe = proof.plan.get("kernel_probe").is_some();
         assert!(!parity_diagnostic || !softmax_diagnostic(&proof));
+        if kernel_probe {
+            assert_eq!(selection, "glimmer-draft-native");
+            #[cfg(feature = "model-inference-proof")]
+            kernel_probe::validate(&proof);
+        }
         assert!(!body_diagnostic || (!parity_diagnostic && !softmax_diagnostic(&proof)));
         #[cfg(not(feature = "model-inference-proof"))]
         assert!(
@@ -895,6 +903,7 @@ pub(super) fn run(selection: &str) {
                 && !body_diagnostic
                 && !same_input_diagnostic
                 && !arithmetic_diagnostic
+                && !kernel_probe
         );
         if arithmetic_diagnostic {
             assert!(
@@ -1044,6 +1053,8 @@ pub(super) fn run(selection: &str) {
             provider.synchronize_before_release().unwrap();
             provider.glimmer_base().unwrap().ensure_unchanged().unwrap();
         }
+        #[cfg(feature = "model-inference-proof")]
+        let one_matrix = kernel_probe.then(|| kernel_probe::one_matrix(&proof));
         let provider = LlamaProvider::load_glimmer(&spec, requested).unwrap();
         let Decoder::Causal(model) = &provider.model else {
             panic!("expected causal decoder")
@@ -1089,7 +1100,7 @@ pub(super) fn run(selection: &str) {
         let draft = provider.block_draft.as_ref().map(|b| {
             let id = b.model.glimmer_identity().unwrap();
             assert_eq!(id.target, base.variant());
-            if !parity_diagnostic {
+            if !parity_diagnostic && !kernel_probe {
                 let stock = draft_rows(&proof, &b.model, model, same_input_diagnostic, DraftArithmetic::Stock);
                 if arithmetic_diagnostic {
                     assert_eq!(id.tier, DraftTier::Nvfp4);
@@ -1125,6 +1136,14 @@ pub(super) fn run(selection: &str) {
             }
             #[cfg(not(feature = "model-inference-proof"))]
             unreachable!("dedicated parity diagnostic requires model-inference-proof")
+        } else if kernel_probe {
+            #[cfg(feature = "model-inference-proof")]
+            {
+                let requests = kernel_probe::requests(&proof, &provider, model.device());
+                Some(json!({"accepted":false,"one_matrix":one_matrix,"requests":requests}))
+            }
+            #[cfg(not(feature = "model-inference-proof"))]
+            unreachable!("the kernel probe requires model-inference-proof")
         } else {
             target_rows(&proof, &provider, model);
             (!softmax_diagnostic(&proof)).then(|| generation(&proof, &provider, model))
@@ -1224,6 +1243,12 @@ pub(super) fn run(selection: &str) {
             } else {
                 proof.finish_parity(runtime, generation.unwrap()).unwrap();
             }
+        } else if kernel_probe {
+            let draft = provider.block_draft.as_ref().unwrap();
+            draft.glimmer.as_ref().unwrap().ensure_unchanged().unwrap();
+            proof
+                .finish_kernel_probe(runtime, generation.unwrap())
+                .unwrap();
         } else if let Some(generation) = generation {
             proof.finish(runtime, generation).unwrap();
         } else {

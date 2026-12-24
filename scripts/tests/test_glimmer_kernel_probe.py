@@ -1,0 +1,220 @@
+"""Routing, refusal and result reading of the nonqualifying Glimmer kernel probe. No model or GPU."""
+import copy
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from scripts.ci import glimmer_kernel_probe as probe, glimmer_native as g
+from scripts.media_campaign_supervisor import canonical
+from scripts.tests import test_glimmer_nvfp4_draft_parity as fixtures
+
+BF16, W8A16, NVFP4 = probe.POLICIES
+
+
+def request(policy=BF16):
+    _, build, mode, tier, _ = probe.POLICIES[policy]
+    return dict(fixtures.request(), policy=policy, build=build, mode=mode, draft_tier=tier,
+                base_reference=fixtures.p.BF16 if build == 'bf16' else dict(fixtures.p.BF16, artifact_id=2))
+
+
+def matrix(key, build):
+    rows, columns = probe.WIDTHS[key]
+    dense = build == 'bf16'
+    size = rows*columns*2 if dense else rows*columns//32*34
+    names, reads = (probe.DENSE_COMPARISONS, probe.DENSE_READS) if dense else (probe.Q8_COMPARISONS, probe.Q8_READS)
+    return dict(tensor=key, dtype='BF16' if dense else 'U8', rows=rows, columns=columns, weight_bytes=size,
+                comparisons={name: dict(values=16*rows, differing=3, max_abs=.5, max_ulps=2, expected_rms=1.) for name in names},
+                timings={name: dict(samples=41, median_ns=100*n, min_ns=90, max_ns=900, weight_bytes_read=n*size)
+                         for name, n in reads.items()})
+
+
+def clock(total, split, **extra):
+    phases = {name: total//8 for name in probe.PHASES} if split else None
+    return dict(total_ns=total, tiles=0, phases=phases, **extra)
+
+
+def generation(policy=BF16):
+    _, build, *_, keys = probe.POLICIES[policy]
+    requests = []
+    for case in probe.CASES:
+        runs = []
+        for draft in (False, True):
+            for split in (False, True):
+                # The middle block has the median time. The short last block must not count.
+                steps = ([clock(t, split, rows=4, accepted=3) for t in (900, 400, 300)]+[clock(8, split, rows=2, accepted=0)]
+                         if draft else [clock(t, split, rows=1, accepted=0) for t in (100, 80, 160)])
+                runs.append(dict(draft=draft, clock=dict(split=split, prefill=clock(800, split), steps=steps), prompt_tokens=9,
+                                 generated_tokens=5, proposed_tokens=4, accepted_tokens=3, elapsed_ns=5000))
+        requests.append(dict(case=case['case'], same_tokens=True, runs=runs))
+    environment = dict(cublas_version=120900, gpu='test', compute_capability=[12, 0])
+    return dict(accepted=False, one_matrix=dict(environment=environment, matrices=[matrix(key, build) for key in keys]), requests=requests)
+
+
+class KernelProbe(unittest.TestCase):
+    def test_exact_routes_use_one_guarded_card_and_refuse_other_requests(self):
+        for policy in probe.POLICIES:
+            req = request(policy)
+            _, guard, runner = g.exact_request('draft', req, fixtures.SOURCE)
+            self.assertEqual(g.quant_native.REGISTERED_CUDA_CARDS[guard['cudaDeviceUuid']], 1)
+            self.assertEqual(set(runner), {'self-hosted', 'windows', 'cuda', 'real-weights'})
+            for change in (dict(mode='other'), dict(build='int4'), dict(draft_tier='int4'), dict(backend='mlx'),
+                           dict(layer_residency='sequential'), dict(offload_policy='sequential'), dict(adapter_origin='bf16'),
+                           dict(adapter_digest='x'), dict(adapter_reference=fixtures.p.BF16),
+                           dict(adapted_bf16_reference=fixtures.p.BF16)):
+                with self.subTest(policy=policy, change=change), self.assertRaisesRegex(ValueError, 'kernel probe requires'):
+                    probe.route('draft', dict(req, **change))
+            with self.assertRaisesRegex(ValueError, 'kernel probe requires'):
+                probe.route('adapter', req)
+        self.assertIsNone(probe.route('draft', dict(request(), policy='glimmer-draft-native-gpu1-v1')))
+
+    def test_every_qualification_reader_refuses_the_probe(self):
+        req = request()
+        for document in ({probe.FIELD: probe.route('draft', req), 'request': dict(req, policy='other')}, dict(request=req)):
+            with self.assertRaisesRegex(ValueError, 'kernel probe cannot qualify'):
+                g.verify_child('draft', document, None, None, None, None, None)
+            with self.assertRaisesRegex(ValueError, 'kernel probe cannot qualify'):
+                g.verify_directory('draft', None, document, None, 1, 1)
+
+    def test_a_published_probe_cannot_be_fetched_as_a_receipt(self):
+        import io
+        import zipfile
+        source = fixtures.SOURCE
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, 'w') as archive:
+            archive.writestr('plan.json', json.dumps(dict(request=request())))
+            for name in ('rows/native.json', 'receipt.json'):
+                archive.writestr(name, '{}')
+        data = stream.getvalue()
+        coordinate = dict(source_sha=source, run_id=1, run_attempt=1, artifact_id=2, artifact_sha256=hashlib.sha256(data).hexdigest())
+        run = dict(id=1, run_attempt=1, head_sha=source, event='workflow_dispatch', path=g.CALLER, status='completed',
+                   conclusion='success', head_repository=dict(full_name='SceneWorks/inference'))
+        meta = dict(id=2, expired=False, name=f'glimmer-draft-{source}-1-1', digest='sha256:'+coordinate['artifact_sha256'],
+                    workflow_run=dict(id=1, head_sha=source))
+        with (mock.patch.object(g, 'git', return_value=source), mock.patch.object(g.native, 'repository_identity'),
+              mock.patch.object(g.adapter_ctrl, 'verify_ancestor'), mock.patch.object(g.bf16_art, 'api', side_effect=[run, meta]),
+              mock.patch.object(g, 'archive_bytes', return_value=data),
+              mock.patch.object(g, 'plan', return_value=dict(request=request()))):
+            with self.assertRaisesRegex(ValueError, 'kernel probe cannot qualify'):
+                g.fetch_verified_receipt('draft', coordinate, Path('unused'))
+
+    def test_summary_uses_medians_of_whole_blocks_and_nominal_weight_reads(self):
+        for policy in probe.POLICIES:
+            result = probe.summarize(request(policy), generation(policy))
+            self.assertIs(result['accepted'], False)
+            self.assertEqual([m['tensor'] for m in result['matrices']], probe.POLICIES[policy][4])
+            for case in result['requests']:
+                self.assertEqual(case['block_in_plain_tokens'], 4)
+                self.assertEqual((case['draft']['step']['steps'], case['plain']['step']['steps']), (3, 3))
+                self.assertIsNone(case['draft']['step']['phases'])
+                self.assertEqual(case['draft_split']['step']['phases']['lm_head'], 50)
+        one = probe.summarize(request(), generation())['matrices'][0]['timings']
+        size = 2*6656*19968
+        self.assertEqual(one['cublas_4_rows']['weight_gb_per_second'], size/100)
+        self.assertEqual(one['cublas_1_row_4_calls']['weight_gb_per_second'], 4*size/400)
+
+    def test_a_run_without_a_whole_block_has_no_ratio(self):
+        value = generation()
+        for run in value['requests'][1]['runs'][2:]:
+            run['clock']['steps'] = run['clock']['steps'][3:]
+        case = probe.summarize(request(), value)['requests'][1]
+        self.assertIsNone(case['draft']['step'])
+        self.assertIsNone(case['block_in_plain_tokens'])
+
+    def test_wrong_measurements_refuse(self):
+        def matrices(v): return v['one_matrix']['matrices']
+        def first(v): return matrices(v)[0]
+        def runs(v): return v['requests'][0]['runs']
+        changes = dict(
+            accepted=lambda v: v.update(accepted=True),
+            extra=lambda v: v.update(text='private'),
+            version=lambda v: v['one_matrix']['environment'].update(cublas_version=0),
+            capability=lambda v: v['one_matrix']['environment'].update(compute_capability=[12]),
+            order=lambda v: matrices(v).reverse(),
+            absent=lambda v: matrices(v).pop(),
+            weight=lambda v: first(v).update(weight_bytes=1),
+            comparison=lambda v: first(v)['comparisons'].pop('padded_large_3_against_1_row'),
+            values=lambda v: first(v)['comparisons']['cublas_4_rows'].update(values=17*19968),
+            differing=lambda v: first(v)['comparisons']['cublas_4_rows'].update(differing=16*19968+1),
+            equal=lambda v: first(v)['comparisons']['cublas_4_rows'].update(differing=0),
+            distance=lambda v: first(v)['comparisons']['cublas_4_rows'].update(max_abs=0.),
+            nonfinite=lambda v: first(v)['comparisons']['cublas_4_rows'].update(max_abs=float('inf')),
+            timing=lambda v: first(v)['timings'].pop('batched_4_by_1_row'),
+            samples=lambda v: first(v)['timings']['cublas_1_row'].update(samples=1),
+            median=lambda v: first(v)['timings']['cublas_1_row'].update(median_ns=901),
+            reads=lambda v: first(v)['timings']['cublas_1_row'].update(weight_bytes_read=1),
+            case=lambda v: v['requests'].reverse(),
+            run_order=lambda v: runs(v).reverse(),
+            run_draft=lambda v: runs(v)[0].update(draft=True),
+            run_absent=lambda v: runs(v).pop(),
+            tokens=lambda v: runs(v)[0].update(generated_tokens=49),
+            accepted_tokens=lambda v: runs(v)[2].update(accepted_tokens=5),
+            plain_block=lambda v: runs(v)[0]['clock']['steps'][0].update(rows=2),
+            step_accepted=lambda v: runs(v)[2]['clock']['steps'][0].update(accepted=4),
+            phases_absent=lambda v: runs(v)[1]['clock']['steps'][0].update(phases=None),
+            phases_foreign=lambda v: runs(v)[0]['clock']['steps'][0].update(phases={}),
+            phase_sum=lambda v: runs(v)[1]['clock']['prefill']['phases'].update(attention=801),
+        )
+        for name, change in changes.items():
+            value = generation()
+            change(value)
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                probe.summarize(request(), value)
+        # Gate and up have equal shapes, so only the name tells them apart.
+        value = generation(W8A16)
+        matrices(value).reverse()
+        with self.assertRaisesRegex(ValueError, 'wrong kernel probe matrix'):
+            probe.summarize(request(W8A16), value)
+
+    def sealed(self, folder, **changed):
+        document, bindings, child = fixtures.child_fixture(folder, fixtures.FIRST)
+        for path in folder.iterdir():
+            path.unlink()
+        req = request(NVFP4)
+        document.pop(fixtures.p.FIELD)
+        document.update({probe.FIELD: probe.route('draft', req), 'request': req})
+        child['runtime'].pop('parity_extra_bytes')
+        child['runtime'].update(global_kv='nvfp4', mode=req['mode'])
+        (folder/'plan.json').write_bytes(canonical(document))
+        sha = fixtures.digest(folder/'plan.json')
+        child.update(request=req, rows={}, generation=generation(NVFP4), plan_sha256=sha)
+        child.update(copy.deepcopy(changed))
+        (folder/'rows').mkdir()
+        (folder/'rows/native.json').write_text(json.dumps(child))
+        for name in g.BASE_OUTPUTS-{'plan.json', 'rows/native.json'}:
+            (folder/name).write_text('')
+        with mock.patch('builtins.print'):
+            probe.seal(folder, document, 7, 1, bindings=bindings, plan_sha=sha)
+
+    def test_seal_writes_only_an_unaccepted_diagnostic(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.sealed(Path(d))
+            report = json.loads((Path(d)/'diagnostic.json').read_text())
+            self.assertEqual((report['schema'], report['accepted'], report['result']['accepted']), (probe.SCHEMA, False, False))
+            self.assertFalse((Path(d)/'receipt.json').exists())
+        for change in (dict(rows={'x.f32le': {}}), dict(source={}), dict(inputs={'short': {}}), dict(extra=1), dict(plan_sha256='0'*64)):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as d:
+                with self.assertRaises(ValueError):
+                    self.sealed(Path(d), **change)
+                self.assertFalse((Path(d)/'diagnostic.json').exists())
+
+    def test_the_native_body_uses_the_same_plan_and_measurement_names(self):
+        text = (g.ROOT/'crates/llm/candle-llm/src/provider/glimmer/tests/native/kernel_probe.rs').read_text(encoding='utf-8')
+        self.assertIn(f'const SAMPLES: usize = {probe.SAMPLES};', text)
+        self.assertIn(f'const BLOCK: usize = {probe.BLOCK};', text)
+        for case in probe.CASES:
+            self.assertIn(f'("{case["case"]}", {case["max_new_tokens"]})', text)
+        for key in probe.WIDTHS:
+            self.assertIn(f'"{key}"', text)
+        for name in {*probe.DENSE_READS, *probe.DENSE_COMPARISONS}:
+            if not name.startswith('padded_'):
+                self.assertIn(f'"{name}"', text)
+        clock_text = (g.ROOT/'crates/llm/candle-llm/src/glimmer_phases.rs').read_text(encoding='utf-8')
+        for name in probe.PHASES:
+            self.assertIn(f'    "{name}",\n', clock_text)
+
+
+if __name__ == '__main__':
+    unittest.main()

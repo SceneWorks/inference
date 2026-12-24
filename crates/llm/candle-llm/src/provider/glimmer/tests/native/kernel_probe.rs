@@ -1,0 +1,468 @@
+//! Nonqualifying kernel probe (SW-7682). It asks which way of verifying a
+//! four-row block keeps the exact bits of one-row decoding, and where the time
+//! of a block goes. It reports counts and times and never judges them.
+use super::*;
+use crate::glimmer_phases;
+use candle_core::Module;
+use candle_quant_kernels::moe_gemv::{IndexedExperts, MoeRows};
+use half::bf16;
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+    sync::Arc,
+    time::Instant,
+};
+
+const BLOCK: usize = 4;
+/// Four blocks of distinct inputs.
+const INPUTS: usize = 4 * BLOCK;
+const WARMUP: usize = 5;
+const SAMPLES: usize = 41;
+const CASES: [(&str, u32); 2] = [("short", 48), ("long", 12)];
+const NEIGHBOURS: [&str; 3] = ["zeros", "other", "large"];
+
+/// The matrices of a build whose one-matrix test applies. The NVFP4 build
+/// packs all of them, so it only runs the timed requests.
+fn matrices(build: &str) -> &'static [&'static str] {
+    match build {
+        "bf16" => &[
+            "model.language_model.layers.0.mlp.gate_proj.weight",
+            "model.language_model.layers.0.mlp.down_proj.weight",
+            "lm_head.weight",
+        ],
+        "candle_q8" => &[
+            "model.language_model.layers.0.mlp.gate_proj.weight",
+            "model.language_model.layers.0.mlp.up_proj.weight",
+        ],
+        "nvfp4" => &[],
+        other => panic!("unexpected kernel probe build {other}"),
+    }
+}
+
+pub(super) fn validate(proof: &NativeProof) {
+    let build = proof.request["build"].as_str().unwrap();
+    assert!(proof.draft_path.is_some() && proof.adapter_path.is_none());
+    assert_eq!(proof.request["layer_residency"], "resident");
+    assert_eq!(proof.request["offload_policy"], "resident");
+    let cases = CASES.map(|(name, tokens)| json!({"case":name,"max_new_tokens":tokens}));
+    assert_eq!(
+        proof.plan["kernel_probe"],
+        json!({"matrices":matrices(build),"cases":cases,"samples":SAMPLES,"inputs":INPUTS})
+    );
+}
+
+#[cfg(feature = "cuda")]
+fn environment(device: &Device) -> Value {
+    use candle_core::cuda::cudarc::cublas::sys;
+    let Device::Cuda(cuda) = device else {
+        panic!("expected CUDA")
+    };
+    let blas = cuda.cublas_handle();
+    let mut version = 0;
+    // SAFETY: the live handle writes one int.
+    unsafe { sys::cublasGetVersion_v2(*blas.handle(), &mut version) }
+        .result()
+        .unwrap();
+    let stream = cuda.cuda_stream();
+    let (major, minor) = candle_quant_kernels::device_compute_cap(cuda).unwrap();
+    json!({"cublas_version":version,"gpu":stream.context().name().unwrap(),
+        "compute_capability":[major, minor]})
+}
+
+#[cfg(not(feature = "cuda"))]
+fn environment(_: &Device) -> Value {
+    panic!("the kernel probe requires CUDA")
+}
+
+/// Read one tensor's bytes. The provider's own readers stay the only recorded
+/// model inputs of the proof.
+fn stored(root: &Path, key: &str) -> (String, Vec<usize>, Vec<u8>) {
+    for entry in std::fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|ext| ext != "safetensors") {
+            continue;
+        }
+        let mut file = File::open(&path).unwrap();
+        let mut size = [0; 8];
+        file.read_exact(&mut size).unwrap();
+        let size = u64::from_le_bytes(size);
+        let mut header = vec![0; size as usize];
+        file.read_exact(&mut header).unwrap();
+        let header: Value = serde_json::from_slice(&header).unwrap();
+        let Some(tensor) = header.get(key) else {
+            continue;
+        };
+        let shape: Vec<usize> = serde_json::from_value(tensor["shape"].clone()).unwrap();
+        let [start, end]: [u64; 2] =
+            serde_json::from_value(tensor["data_offsets"].clone()).unwrap();
+        file.seek(SeekFrom::Start(8 + size + start)).unwrap();
+        let mut bytes = vec![0; (end - start) as usize];
+        file.read_exact(&mut bytes).unwrap();
+        return (tensor["dtype"].as_str().unwrap().into(), shape, bytes);
+    }
+    panic!("missing stored Glimmer tensor {key}")
+}
+
+/// Fixed-seed standard normal values (SplitMix64 and Box-Muller).
+struct Normal(u64);
+
+impl Normal {
+    fn uniform(&mut self) -> f64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    fn sample(&mut self) -> f32 {
+        let radius = (-2. * (1. - self.uniform()).ln()).sqrt();
+        (radius * (std::f64::consts::TAU * self.uniform()).cos()) as f32
+    }
+}
+
+/// Hidden rows are RMS-normalized, so unit normal values have their scale.
+/// The down projection reads `silu(gate) * up`.
+fn inputs(k: usize, device: &Device) -> Tensor {
+    let mut normal = Normal(7682);
+    let values = (0..INPUTS * k)
+        .map(|_| {
+            let x = normal.sample();
+            bf16::from_f32(if k == g::INTERMEDIATE_SIZE {
+                x / (1. + (-x).exp()) * normal.sample()
+            } else {
+                x
+            })
+        })
+        .collect::<Vec<_>>();
+    Tensor::from_vec(values, (INPUTS, k), device).unwrap()
+}
+
+fn host(t: &Tensor) -> Vec<bf16> {
+    t.flatten_all().unwrap().to_vec1().unwrap()
+}
+
+#[derive(Default)]
+struct Difference {
+    values: usize,
+    differing: usize,
+    max_abs: f32,
+    max_ulps: i32,
+    squares: f64,
+}
+
+impl Difference {
+    fn add(&mut self, actual: &[bf16], expected: &[bf16]) {
+        assert_eq!(actual.len(), expected.len());
+        // Adjacent BF16 values, negative ones included, are one step apart.
+        let step = |x: bf16| {
+            let magnitude = i32::from(x.to_bits() & 0x7fff);
+            if x.is_sign_negative() {
+                -magnitude
+            } else {
+                magnitude
+            }
+        };
+        for (&a, &b) in actual.iter().zip(expected) {
+            assert!(a.is_finite() && b.is_finite());
+            self.differing += usize::from(a.to_bits() != b.to_bits());
+            self.max_abs = self.max_abs.max((a.to_f32() - b.to_f32()).abs());
+            self.max_ulps = self.max_ulps.max((step(a) - step(b)).abs());
+            self.squares += f64::from(b.to_f32()).powi(2);
+        }
+        self.values += actual.len();
+    }
+
+    fn json(&self) -> Value {
+        json!({"values":self.values,"differing":self.differing,"max_abs":self.max_abs,
+            "max_ulps":self.max_ulps,"expected_rms":(self.squares / self.values as f64).sqrt()})
+    }
+}
+
+/// `expected` holds one output per input row.
+fn compare(expected: &[Vec<bf16>], mut run: impl FnMut(usize) -> Tensor, rows: usize) -> Value {
+    let mut difference = Difference::default();
+    for first in (0..INPUTS).step_by(rows) {
+        difference.add(&host(&run(first)), &expected[first..first + rows].concat());
+    }
+    difference.json()
+}
+
+fn time(device: &Device, bytes_read: usize, mut run: impl FnMut() -> Vec<Tensor>) -> Value {
+    let mut samples = Vec::with_capacity(SAMPLES);
+    for i in 0..WARMUP + SAMPLES {
+        device.synchronize().unwrap();
+        let start = Instant::now();
+        let output = run();
+        device.synchronize().unwrap();
+        let elapsed = start.elapsed().as_nanos() as u64;
+        drop(output);
+        if i >= WARMUP {
+            samples.push(elapsed);
+        }
+    }
+    samples.sort_unstable();
+    json!({"samples":SAMPLES,"median_ns":samples[SAMPLES / 2],"min_ns":samples[0],
+        "max_ns":samples[SAMPLES - 1],"weight_bytes_read":bytes_read})
+}
+
+fn rows(x: &Tensor, first: usize, count: usize) -> Tensor {
+    x.narrow(0, first, count).unwrap()
+}
+
+fn dense(device: &Device, w: &Tensor) -> (Value, Value) {
+    let (n, k) = w.dims2().unwrap();
+    let bytes = 2 * n * k;
+    let x = inputs(k, device);
+    let zeros = Tensor::zeros((INPUTS, k), DType::BF16, device).unwrap();
+    let large = (&x * 1e4).unwrap();
+    // The model's own dense projection.
+    let linear = candle_nn::Linear::new(w.clone(), None);
+    let cublas = |x: &Tensor| linear.forward(&x.unsqueeze(0).unwrap()).unwrap();
+    let one: Vec<_> = (0..INPUTS)
+        .map(|row| host(&cublas(&rows(&x, row, 1))))
+        .collect();
+    let mut compared = serde_json::Map::new();
+    let mut timed = serde_json::Map::new();
+    compared.insert(
+        "cublas_1_row_repeated".into(),
+        compare(&one, |row| cublas(&rows(&x, row, 1)), 1),
+    );
+    compared.insert(
+        "cublas_4_rows".into(),
+        compare(&one, |first| cublas(&rows(&x, first, BLOCK)), BLOCK),
+    );
+    timed.insert(
+        "cublas_1_row".into(),
+        time(device, bytes, || vec![cublas(&rows(&x, 0, 1))]),
+    );
+    timed.insert(
+        "cublas_1_row_4_calls".into(),
+        time(device, BLOCK * bytes, || {
+            (0..BLOCK).map(|row| cublas(&rows(&x, row, 1))).collect()
+        }),
+    );
+    timed.insert(
+        "cublas_4_rows".into(),
+        time(device, bytes, || vec![cublas(&rows(&x, 0, BLOCK))]),
+    );
+
+    // One real row in a four-row product, by position and neighbours.
+    let padded = |row: usize, position: usize, neighbours: &str| {
+        let source = match neighbours {
+            "zeros" => &zeros,
+            "other" => &x,
+            "large" => &large,
+            other => panic!("unexpected neighbours {other}"),
+        };
+        let block: Vec<_> = (0..BLOCK)
+            .map(|i| {
+                if i == position {
+                    rows(&x, row, 1)
+                } else {
+                    rows(source, (row + BLOCK + i) % INPUTS, 1)
+                }
+            })
+            .collect();
+        let out = cublas(&Tensor::cat(&block, 0).unwrap());
+        out.narrow(1, position, 1).unwrap()
+    };
+    let fixed: Vec<_> = (0..INPUTS)
+        .map(|row| host(&padded(row, 0, "zeros")))
+        .collect();
+    for neighbours in NEIGHBOURS {
+        for position in 0..BLOCK {
+            let run = |row| padded(row, position, neighbours);
+            compared.insert(
+                format!("padded_{neighbours}_{position}_against_1_row"),
+                compare(&one, run, 1),
+            );
+            compared.insert(
+                format!("padded_{neighbours}_{position}_against_padded_zeros_0"),
+                compare(&fixed, run, 1),
+            );
+        }
+    }
+    let pad = rows(&zeros, 0, BLOCK - 1);
+    timed.insert(
+        "cublas_padded_to_4_rows".into(),
+        time(device, bytes, || {
+            let block = Tensor::cat(&[&rows(&x, 0, 1), &pad], 0).unwrap();
+            vec![cublas(&block)]
+        }),
+    );
+
+    // The fixed-order kernel, one task per row.
+    let experts = IndexedExperts::dense(&w.unsqueeze(0).unwrap()).unwrap();
+    let ids = Tensor::zeros((BLOCK, 1), DType::U32, device).unwrap();
+    let fixed_order = |x: &Tensor| {
+        let ids = rows(&ids, 0, x.dim(0).unwrap());
+        experts.forward(x, &ids, MoeRows::PerToken).unwrap()
+    };
+    fixed_order_cases(device, bytes, &x, fixed_order, &mut compared, &mut timed);
+    compared.insert(
+        "fixed_order_1_row_against_cublas_1_row".into(),
+        compare(&one, |row| fixed_order(&rows(&x, row, 1)), 1),
+    );
+    drop(experts);
+
+    // NVIDIA documents that a batch stride must not be zero, so each batch
+    // entry gets its own copy of the matrix.
+    let copies = Tensor::stack(&[w; BLOCK], 0).unwrap();
+    let batched = |first: usize| {
+        rows(&x, first, BLOCK)
+            .unsqueeze(1)
+            .unwrap()
+            .matmul(&copies.t().unwrap())
+            .unwrap()
+    };
+    compared.insert("batched_4_by_1_row".into(), compare(&one, batched, BLOCK));
+    timed.insert(
+        "batched_4_by_1_row".into(),
+        time(device, BLOCK * bytes, || vec![batched(0)]),
+    );
+    (compared.into(), timed.into())
+}
+
+fn fixed_order_cases(
+    device: &Device,
+    bytes: usize,
+    x: &Tensor,
+    run: impl Fn(&Tensor) -> Tensor,
+    compared: &mut serde_json::Map<String, Value>,
+    timed: &mut serde_json::Map<String, Value>,
+) {
+    let one: Vec<_> = (0..INPUTS)
+        .map(|row| host(&run(&rows(x, row, 1))))
+        .collect();
+    compared.insert(
+        "fixed_order_1_row_repeated".into(),
+        compare(&one, |row| run(&rows(x, row, 1)), 1),
+    );
+    compared.insert(
+        "fixed_order_4_rows".into(),
+        compare(&one, |first| run(&rows(x, first, BLOCK)), BLOCK),
+    );
+    timed.insert(
+        "fixed_order_1_row".into(),
+        time(device, bytes, || vec![run(&rows(x, 0, 1))]),
+    );
+    timed.insert(
+        "fixed_order_1_row_4_calls".into(),
+        time(device, BLOCK * bytes, || {
+            (0..BLOCK).map(|row| run(&rows(x, row, 1))).collect()
+        }),
+    );
+    timed.insert(
+        "fixed_order_4_rows".into(),
+        time(device, BLOCK * bytes, || vec![run(&rows(x, 0, BLOCK))]),
+    );
+}
+
+/// The same calls as `candle_layers::glimmer_q8` for at most eight rows.
+fn q8(device: &Device, blocks: &Tensor, bytes: usize) -> (Value, Value) {
+    let matrix = Arc::new(candle_layers::from_ggml_block_tensor(blocks, device).unwrap());
+    let experts = IndexedExperts::ggml(std::slice::from_ref(&matrix), true).unwrap();
+    let ids = Tensor::zeros((BLOCK, 1), DType::U32, device).unwrap();
+    let run = |x: &Tensor| {
+        let ids = rows(&ids, 0, x.dim(0).unwrap());
+        experts
+            .forward(&x.to_dtype(DType::F32).unwrap(), &ids, MoeRows::PerToken)
+            .unwrap()
+            .to_dtype(DType::BF16)
+            .unwrap()
+    };
+    let x = inputs(g::HIDDEN_SIZE, device);
+    let (mut compared, mut timed) = Default::default();
+    fixed_order_cases(device, bytes, &x, run, &mut compared, &mut timed);
+    (Value::Object(compared), Value::Object(timed))
+}
+
+/// Runs before the model loads and holds one matrix at a time.
+pub(super) fn one_matrix(proof: &NativeProof) -> Value {
+    let build = proof.request["build"].as_str().unwrap();
+    let mut device = crate::device::select_glimmer_device().unwrap();
+    assert!(device.is_cuda());
+    if build == "candle_q8" {
+        crate::device::install_w8a16_workspace(&mut device).unwrap();
+    }
+    let environment = environment(&device);
+    let mut results = Vec::new();
+    for &key in matrices(build) {
+        let (dtype, shape, bytes) = stored(&proof.model_path, key);
+        let (n, k) = match key.rsplit('.').nth(1).unwrap() {
+            "gate_proj" | "up_proj" => (g::INTERMEDIATE_SIZE, g::HIDDEN_SIZE),
+            "down_proj" => (g::HIDDEN_SIZE, g::INTERMEDIATE_SIZE),
+            "lm_head" => (g::VOCAB_SIZE, g::HIDDEN_SIZE),
+            other => panic!("unexpected matrix {other}"),
+        };
+        let size = bytes.len();
+        let (comparisons, timings) = if build == "bf16" {
+            assert_eq!((dtype.as_str(), shape.as_slice()), ("BF16", &[n, k][..]));
+            let w = Tensor::from_raw_buffer(&bytes, DType::BF16, &shape, &device).unwrap();
+            drop(bytes);
+            dense(&device, &w)
+        } else {
+            assert_eq!(
+                (dtype.as_str(), shape.as_slice()),
+                ("U8", &[n, k / 32, 34][..])
+            );
+            let blocks = Tensor::from_raw_buffer(&bytes, DType::U8, &shape, &Device::Cpu).unwrap();
+            drop(bytes);
+            q8(&device, &blocks, size)
+        };
+        let result = json!({"tensor":key,"dtype":dtype,"rows":n,"columns":k,"weight_bytes":size,
+            "comparisons":comparisons,"timings":timings});
+        // Keep each finished matrix in the log if a later part fails.
+        println!("GLIMMER_KERNEL_PROBE {result}");
+        results.push(result);
+        device.synchronize().unwrap();
+    }
+    json!({"environment":environment,"matrices":results})
+}
+
+/// The same cold greedy requests with and without the draft, each once with a
+/// device wait at every phase change and once without.
+pub(super) fn requests(proof: &NativeProof, provider: &LlamaProvider, device: &Device) -> Value {
+    let cold = |req: &TextLlmRequest, draft: bool, split: bool| {
+        provider.clear_prefix_cache();
+        let ((report, _), clock) =
+            glimmer_phases::capture(device, split, || generate(provider, req, draft));
+        assert_eq!(report["prefix_hit_tokens"], 0);
+        (report, clock)
+    };
+    let mut cases = Vec::new();
+    for (name, tokens) in CASES {
+        let mut req = request(proof.reference.case(name).unwrap());
+        req.max_new_tokens = tokens;
+        // Compile and warm both paths first.
+        for draft in [false, true] {
+            cold(&req, draft, false);
+        }
+        let mut runs = Vec::new();
+        let mut texts = Vec::new();
+        for draft in [false, true] {
+            for split in [false, true] {
+                let (report, clock) = cold(&req, draft, split);
+                let mut run = json!({"draft":draft,"clock":clock});
+                for key in [
+                    "prompt_tokens",
+                    "generated_tokens",
+                    "proposed_tokens",
+                    "accepted_tokens",
+                    "elapsed_ns",
+                ] {
+                    run[key] = report[key].clone();
+                }
+                runs.push(run);
+                texts.push(report["token_ids"].clone());
+            }
+        }
+        let same = texts.iter().all(|ids| ids == &texts[0]);
+        let result = json!({"case":name,"same_tokens":same,"runs":runs});
+        println!("GLIMMER_KERNEL_PROBE {result}");
+        cases.push(result);
+    }
+    json!(cases)
+}

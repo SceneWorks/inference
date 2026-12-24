@@ -1302,6 +1302,8 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
         assert!(plain_greedy && sampler.is_none() && constraint.is_none());
         crate::glimmer_parity::initial(cache, &logits, first, &history)?;
     }
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    crate::glimmer_phases::first_token();
     #[cfg(test)]
     crate::glimmer_witness::decisions(
         &logits,
@@ -1379,6 +1381,8 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             && kind != ProposerKind::PromptLookup;
         let use_primary =
             !demoted && !probing && step_plan.proposer == kind && kind != ProposerKind::None;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        crate::glimmer_phases::step_start();
         let step_started = clock.as_ref().map(|c| c.now());
         let step_syncs = host_sync_count();
         let step_graphs = graph_tally();
@@ -1790,6 +1794,8 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             //    its one row is the caller's draw.
             let sync_clock = clock.as_ref().map(|c| c.now());
             let timed = event("wait for the step and choose", 1 + num_drafts);
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            let phase = crate::glimmer_phases::scope(crate::glimmer_phases::Phase::Readback);
             let (draft_ids, committed, accepted) = match sampler.as_deref_mut() {
                 Some(sampler) => {
                     let n = out.logits.dim(1)?;
@@ -1816,6 +1822,8 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                     constraint.as_deref_mut(),
                 )?,
             };
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            drop(phase);
             drop(timed);
             sync_ns = elapsed_ns(sync_clock);
             if let (Some(c), Some(checkpoint)) = (constraint.as_mut(), constraint_checkpoint) {
@@ -1970,6 +1978,8 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             accepted,
             kind == ProposerKind::BlockDraft,
         )?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        crate::glimmer_phases::step_end(1 + num_drafts, accepted);
         record_phase_step(
             &mut stats.phase_timings,
             verify_ns,

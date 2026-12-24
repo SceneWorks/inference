@@ -432,6 +432,8 @@ impl GlimmerPackedKv<'_> {
         if rows.is_empty() || rows.end > self.positions() || rows.len() > KV_TILE {
             return Err(Error::Msg("invalid Glimmer global KV tile".into()));
         }
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let _phase = crate::glimmer_phases::scope(crate::glimmer_phases::Phase::KvTiles);
         let (batch, heads, _, _) = self.codes.dims4()?;
         let codes = self.codes.narrow(2, rows.start, rows.len())?;
         let meta = self.metadata.narrow(2, rows.start, rows.len())?;
