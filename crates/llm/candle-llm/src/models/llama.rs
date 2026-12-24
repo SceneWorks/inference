@@ -2143,6 +2143,24 @@ impl CausalLm {
         self.glimmer.map_or(GlimmerMode::Bf16, |(_, mode)| mode)
     }
 
+    /// The first decoder layer's query, key, output, gate and down products and the head: one
+    /// per shape and format. The kernel probe multiplies them alone.
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    pub(crate) fn glimmer_probe_products(&self) -> [&Projection; 6] {
+        let (Stack::Resident(layers), Some(head)) = (&self.stack, &self.lm_head) else {
+            panic!("the kernel probe needs resident layers and their head")
+        };
+        let (Attention::Gqa(attention), Ffn::Dense(mlp)) = (&layers[0].attn, &layers[0].ffn) else {
+            panic!("the kernel probe needs Glimmer layers")
+        };
+        let (QkvWeights::Separate(q, Some(kv)), GateUp::Separate(gate, _)) =
+            (&attention.qkv, &mlp.gate_up)
+        else {
+            panic!("the kernel probe needs separate projections")
+        };
+        [q, kv.key(), &attention.o, gate, &mlp.down, &head.projection]
+    }
+
     pub(crate) fn packed_glimmer_cache(&self) -> Option<glimmer::Config> {
         self.glimmer
             .filter(|(_, mode)| mode.kv(glimmer::Attention::Global) != GlimmerKv::Bf16)

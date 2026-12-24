@@ -16,6 +16,8 @@ use std::{
     time::Instant,
 };
 
+mod packed;
+
 const BLOCK: usize = 4;
 /// Four blocks of distinct inputs.
 const INPUTS: usize = 4 * BLOCK;
@@ -80,6 +82,9 @@ pub(super) fn validate(proof: &NativeProof) {
     assert_eq!(proof.request["layer_residency"], "resident");
     assert_eq!(proof.request["offload_policy"], "resident");
     let cases = CASES.map(|(name, tokens)| json!({"case":name,"max_new_tokens":tokens}));
+    if packed::selected(proof) {
+        return packed::validate(proof, json!(cases));
+    }
     let caches = caches(build).iter().map(|(name, ..)| name);
     assert_eq!(
         proof.plan["kernel_probe"],
@@ -664,11 +669,15 @@ fn q8(device: &Device, blocks: &Tensor, bytes: usize) -> (Value, Value) {
     (Value::Object(compared), Value::Object(timed))
 }
 
-/// Runs before the model loads and holds one matrix at a time.
+/// Runs before the model loads and holds one matrix at a time. The packed probe measures
+/// the loaded model instead.
 pub(super) fn one_matrix(proof: &NativeProof) -> Value {
     let build = proof.request["build"].as_str().unwrap();
     let mut device = crate::device::select_glimmer_device().unwrap();
     assert!(device.is_cuda());
+    if packed::selected(proof) {
+        return json!({"environment":environment(&device)});
+    }
     if build == "candle_q8" {
         crate::device::install_w8a16_workspace(&mut device).unwrap();
     }
@@ -725,9 +734,21 @@ pub(super) fn one_matrix(proof: &NativeProof) -> Value {
     json!({"environment":environment,"matrices":results,"attention":attentions})
 }
 
+pub(super) fn requests(proof: &NativeProof, provider: &LlamaProvider, device: &Device) -> Value {
+    if !packed::selected(proof) {
+        return cold_requests(proof, provider, device);
+    }
+    let Decoder::Causal(model) = &provider.model else {
+        panic!("expected causal decoder")
+    };
+    let (products, attention) = packed::measure(proof, model, device);
+    let cases = cold_requests(proof, provider, device);
+    json!({"products":products,"attention":attention,"cases":cases})
+}
+
 /// The same cold greedy requests with and without the draft, each once with a
 /// device wait at every phase change and once without.
-pub(super) fn requests(proof: &NativeProof, provider: &LlamaProvider, device: &Device) -> Value {
+fn cold_requests(proof: &NativeProof, provider: &LlamaProvider, device: &Device) -> Value {
     let cold = |req: &TextLlmRequest, draft: bool, split: bool| {
         provider.clear_prefix_cache();
         let ((report, _), clock) =

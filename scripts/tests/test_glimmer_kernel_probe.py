@@ -79,14 +79,42 @@ def generation(policy=BF16):
         environment=environment, matrices=[matrix(key, build) for key in keys], attention=[attention(*cache) for cache in caches.items()]))
 
 
+PACKED = list(probe.PACKED_POLICIES)
+
+
+def packed_request(policy):
+    _, build, mode, tier = probe.PACKED_POLICIES[policy]
+    return dict(fixtures.request(), policy=policy, build=build, mode=mode, draft_tier=tier, base_reference=dict(fixtures.p.BF16, artifact_id=2))
+
+
+def packed_generation(policy):
+    """The packed probe's measurements, with every row equal but the numbered exceptions of a test."""
+    def same(values): return dict(values=values, differing=0, max_abs=0., max_ulps=0, expected_rms=1.)
+    products = []
+    for name, (rows, columns) in probe.PACKED_PRODUCTS.items():
+        tiled = policy == PACKED[2] and name.startswith('mlp_')
+        comparisons = {**{f'{n}_rows': same(inputs*rows) for n, inputs in BLOCKS.items()},
+                       **{f'{n}_rows_{kind}_{at}': same(16*rows) for n in BLOCKS for kind in probe.NEIGHBOURS for at in range(n)},
+                       **{f'tile_{kind}_{at}': same(16*rows) for kind in probe.NEIGHBOURS for at in range(16) if tiled}, 'prompt_tile': compared(16*rows)}
+        products.append(dict(product=name, rows=rows, columns=columns, weight_bytes=77, comparisons=comparisons,
+                             timings={**{f'{n}_rows': timed(100+n, 77) for n in BLOCKS}, 'prompt_tile': timed(400, 77)}))
+    caches = [dict(cache=name, held=held, comparisons={**{f'{n}_rows_{kind}': same(n*4096) for n in BLOCKS for kind in ('other', 'large')},
+                                                       '1_row_against_decoded_rows': same(8*4096), '1_row_against_ordinary': compared(8*4096)},
+                   timings={**{f'{kind}_{n}_rows': timed(base*n, 0) for kind, base in (('packed', 100), ('decoded', 90)) for n in BLOCKS},
+                            'ordinary_1_row': timed(700, 0)}) for name, held in (('global_short', 600), ('global_long', 17161))]
+    value = generation(NVFP4)
+    return dict(value, one_matrix=dict(environment=value['one_matrix']['environment']),
+                requests=dict(products=products, attention=caches, cases=value['requests']))
+
+
 class KernelProbe(unittest.TestCase):
     def test_exact_routes_use_one_guarded_card_and_refuse_other_requests(self):
-        for policy in probe.POLICIES:
-            req = request(policy)
+        for req in (*map(request, probe.POLICIES), *map(packed_request, PACKED)):
+            policy = req['policy']
             _, guard, runner = g.exact_request('draft', req, fixtures.SOURCE)
             self.assertEqual(g.quant_native.REGISTERED_CUDA_CARDS[guard['cudaDeviceUuid']], 1)
             self.assertEqual(set(runner), {'self-hosted', 'windows', 'cuda', 'real-weights'})
-            for change in (dict(mode='other'), dict(build='int4'), dict(draft_tier='int4'), dict(backend='mlx'),
+            for change in (dict(mode='other'), dict(build='mlx_q8'), dict(draft_tier='other'), dict(backend='mlx'),
                            dict(layer_residency='sequential'), dict(offload_policy='sequential'), dict(adapter_origin='bf16'),
                            dict(adapter_digest='x'), dict(adapter_reference=fixtures.p.BF16),
                            dict(adapted_bf16_reference=fixtures.p.BF16)):
@@ -161,6 +189,76 @@ class KernelProbe(unittest.TestCase):
                          [(name, 36, 700, {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 8: 8}) for name in ('global_short', 'local_wrapped', 'global_long')])
         self.assertEqual([a['against_ordinary']['differing'] for a in result['attention']], [90]*3)
         self.assertEqual(probe.summarize(request(NVFP4), generation(NVFP4))['attention'], [])
+
+    def test_the_packed_probe_reports_every_place_and_row_that_changes(self):
+        for policy in PACKED:
+            value = packed_generation(policy)
+            products, caches = value['requests']['products'], value['requests']['attention']
+            products[3]['comparisons']['8_rows_large_7'].update(differing=2)
+            caches[1]['comparisons']['4_rows_other'].update(differing=3)
+            caches[1]['comparisons']['1_row_against_decoded_rows'].update(differing=4)
+            if policy == PACKED[2]:
+                for kind in probe.NEIGHBOURS:
+                    products[4]['comparisons'][f'tile_{kind}_15'].update(differing=5)
+            result = probe.summarize(packed_request(policy), value)
+            self.assertIs(result['accepted'], False)
+            self.assertEqual([p['decode']['rows_differing'] for p in result['products']], [0, 0, 0, 2, 0, 0])
+            self.assertEqual([p['tile_positions'] for p in result['products']],
+                             [[], [], [], [0]*16, [0]*15+[15], []] if policy == PACKED[2] else [[]]*6)
+            self.assertEqual(result['products'][0]['decode']['median_ns'], {n: 100+n for n in BLOCKS})
+            self.assertEqual((result['products'][0]['prompt_tile']['median_ns'], result['products'][0]['prompt_tile']['differing']), (400, 3))
+            self.assertEqual([(a['cache'], a['rows_differing'], a['packed_against_decoded'], a['ordinary_1_row_ns']) for a in result['attention']],
+                             [('global_short', 0, 0, 700), ('global_long', 3, 4, 700)])
+            self.assertEqual((result['attention'][0]['median_ns'][4], result['attention'][0]['decoded_ns'][4]), (400, 360))
+            self.assertEqual([case['block_in_plain_tokens'] for case in result['requests']], [4, 4])
+
+    def test_wrong_packed_measurements_refuse(self):
+        def product(v): return v['requests']['products'][3]
+        def cache(v): return v['requests']['attention'][0]
+        changes = dict(
+            matrices=lambda v: v['one_matrix'].update(matrices=[]),
+            extra=lambda v: v['requests'].update(text='private'),
+            product_order=lambda v: v['requests']['products'].reverse(),
+            product_absent=lambda v: v['requests']['products'].pop(),
+            shape=lambda v: product(v).update(rows=6656),
+            weight=lambda v: product(v).update(weight_bytes=0),
+            reads=lambda v: product(v)['timings']['4_rows'].update(weight_bytes_read=4*77),
+            position=lambda v: product(v)['comparisons'].pop('8_rows_large_7'),
+            place=lambda v: product(v)['comparisons'].pop('tile_zeros_15'),
+            values=lambda v: product(v)['comparisons']['3_rows'].update(values=16*19968),
+            prompt=lambda v: product(v)['comparisons'].pop('prompt_tile'),
+            timing=lambda v: product(v)['timings'].pop('prompt_tile'),
+            cache_order=lambda v: v['requests']['attention'].reverse(),
+            cache_absent=lambda v: v['requests']['attention'].pop(),
+            cache_values=lambda v: cache(v)['comparisons']['8_rows_large'].update(values=4096),
+            cache_decoded=lambda v: cache(v)['comparisons'].pop('1_row_against_decoded_rows'),
+            cache_timing=lambda v: cache(v)['timings'].pop('decoded_4_rows'),
+            case_absent=lambda v: v['requests']['cases'].pop(),
+        )
+        for name, change in changes.items():
+            value = packed_generation(PACKED[2])
+            change(value)
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                probe.summarize(packed_request(PACKED[2]), value)
+        # Only the W4A4 products have places in a tile, and the policies do not share results.
+        with self.assertRaises(ValueError):
+            probe.summarize(packed_request(PACKED[0]), packed_generation(PACKED[2]))
+        with self.assertRaises(ValueError):
+            probe.summarize(packed_request(PACKED[0]), generation(NVFP4))
+
+    def test_the_packed_native_body_uses_the_same_plan(self):
+        text = (g.ROOT/'crates/llm/candle-llm/src/provider/glimmer/tests/native/kernel_probe/packed.rs').read_text(encoding='utf-8')
+        def listed(source): return [part.strip().strip('"') for part in source.replace('\n', ' ').split(',') if part.strip()]
+        self.assertEqual(listed(text.split('const PRODUCTS: [&str; 6] = [', 1)[1].split(']', 1)[0]), list(probe.PACKED_PRODUCTS))
+        self.assertIn(f'const TILE: usize = {probe.TILE};', text)
+        for build, names in probe.TILE_PRODUCTS.items():
+            self.assertEqual(listed(text.split(f'"{build}" => &[', 1)[1].split(']', 1)[0]), names)
+        for name, held in probe.PACKED_CACHES.items():
+            self.assertRegex(text.replace('_', ''), rf'\("{name}", {held}\)'.replace('_', ''))
+        for name in ('{count}_rows_{neighbours}_{position}', 'tile_{neighbours}_{position}', 'packed_{count}_rows', 'decoded_{count}_rows', '{count}_rows_{neighbours}'):
+            self.assertIn(f'format!("{name}")', text)
+        for name in ('prompt_tile', '1_row_against_decoded_rows', '1_row_against_ordinary', 'ordinary_1_row'):
+            self.assertIn(f'"{name}"', text)
 
     def test_every_decoder_product_has_a_tested_shape_and_gaps_are_named(self):
         # The products of a decoder step in models/llama.rs, written out independently.
