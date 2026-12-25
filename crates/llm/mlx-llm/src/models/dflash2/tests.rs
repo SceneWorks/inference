@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::models::dspine::tests::TINY_VOCAB;
+use crate::models::BlockDraft;
 use crate::primitives::sampler::{SplitMix64, TokenRng};
 
 /// A DFlash2 config shaped like `Qwen3.8-27B-DFlash2` at toy size over the tiny target: two
@@ -588,6 +589,7 @@ impl Arithmetic {
         x: &Array,
         ctx: (&Array, &Array),
         rope: (&Array, &Array),
+        mask: AttnMask<'_>,
     ) -> Array {
         use crate::models::block_draft::rotate;
         let rotated = |p, norm| {
@@ -603,7 +605,7 @@ impl Arithmetic {
         let k = concatenate_axis(&[ctx.0, &k], 2).unwrap();
         let v = concatenate_axis(&[ctx.1, &v], 2).unwrap();
         let scale = (cfg.head_dim as f32).powf(-0.5);
-        let y = crate::primitives::attention::sdpa(&q, &k, &v, scale, AttnMask::None).unwrap();
+        let y = crate::primitives::attention::sdpa(&q, &k, &v, scale, mask).unwrap();
         let y = y.transpose_axes(&[0, 2, 1, 3]).unwrap();
         let y = y.reshape(&[1, x.shape()[1], -1]).unwrap();
         layer.o_proj.forward(&y).unwrap()
@@ -615,8 +617,21 @@ impl Arithmetic {
         layer.down_proj.forward(&(self.gated)(&gate, &up)).unwrap()
     }
 
-    /// The whole block forward of `draft` over an unmasked context.
+    /// The whole block forward of `draft` over the context's live rows.
     fn block(&self, draft: &DFlash2Draft, ctx: &BlockDraftContext, embeds: &Array) -> Array {
+        let layers = 0..draft.layers.len();
+        let rows = layers.flat_map(|i| <[Array; 2]>::from(ctx.layer(i).unwrap().unwrap()));
+        self.block_over(draft, ctx, &rows.collect::<Vec<_>>(), embeds)
+    }
+
+    /// [`Self::block`] over `rows`, the keys then values of each layer.
+    fn block_over(
+        &self,
+        draft: &DFlash2Draft,
+        ctx: &BlockDraftContext,
+        rows: &[Array],
+        embeds: &Array,
+    ) -> Array {
         let cfg = &draft.cfg;
         let t = embeds.shape()[1];
         let rope = draft
@@ -637,13 +652,14 @@ impl Arithmetic {
             };
             run(&inner(&run(x, 0)), 1)
         };
+        let mask = draft.mask(ctx, t).unwrap();
         let mut x = bf16(embeds).unwrap();
         for (i, l) in draft.layers.iter().enumerate() {
             let y = (self.norm)(&x, &l.body.input_layernorm);
             let y = conv(&l.attention_conv, &y, &|h| {
-                let (k, v) = ctx.layer(i).unwrap().unwrap();
-                let context = (&k, &v);
-                self.attend(cfg, &l.body, h, context, (&rope.0, &rope.1))
+                let context = (&rows[2 * i], &rows[2 * i + 1]);
+                let mask = mask.as_ref().map_or(AttnMask::None, AttnMask::Additive);
+                self.attend(cfg, &l.body, h, context, (&rope.0, &rope.1), mask)
             });
             x = add(&x, &y).unwrap();
             let y = (self.norm)(&x, &l.body.post_attention_layernorm);
@@ -656,36 +672,62 @@ impl Arithmetic {
     }
 }
 
-/// The context after steps of several sizes holds the last rows of each step's own K/V, and a block
-/// reads it as if it had no room.
-fn a_growing_context_keeps_its_bits(mut draft: DFlash2Draft, own: &Arithmetic) {
-    draft.cfg.sliding_window = Some(601);
+/// The context after steps of several sizes holds the last rows of each step's own K/V: while it
+/// grows, once its window is full, and after a stored prefix is restored. A block leaves it alone,
+/// so rejected drafts have nothing to undo. `block` compares a block over it with one over the
+/// exact rows, which it gets as keys then values of each layer.
+fn a_growing_context_keeps_its_bits(
+    draft: &BlockDraft,
+    block: &dyn Fn(&BlockDraftContext, &[Array]),
+) {
+    let cfg = draft.config();
+    let live = |c: &BlockDraftContext| -> Vec<Array> {
+        (0..cfg.num_hidden_layers)
+            .flat_map(|i| <[Array; 2]>::from(c.layer(i).unwrap().unwrap()))
+            .collect()
+    };
     let mut ctx = BlockDraftContext::new(0);
     let mut fed: Vec<Vec<Array>> = Vec::new();
-    for (i, rows) in [200, 13, 1, 60, 230, 7, 13, 150].into_iter().enumerate() {
-        let taps = rows_of(10 + i as u64, rows, draft.cfg.tap_width());
+    for (step, rows) in [200, 13, 1, 60, 230, 7, 13, 150, 5].into_iter().enumerate() {
+        let taps = rows_of(10 + step as u64, rows, cfg.tap_width());
         let mut alone = BlockDraftContext::new(ctx.next_position());
         draft.append_context(&mut alone, &taps).unwrap();
-        let live = |c: &BlockDraftContext| -> Vec<Array> {
-            (0..draft.layers.len())
-                .flat_map(|i| <[Array; 2]>::from(c.layer(i).unwrap().unwrap()))
-                .collect()
-        };
         fed.push(live(&alone));
         draft.append_context(&mut ctx, &taps).unwrap();
-        for (i, got) in live(&ctx).iter().enumerate() {
-            let parts: Vec<_> = fed.iter().map(|f| &f[i]).collect();
-            let all = concatenate_axis(&parts, 2).unwrap();
-            let want = rows_from(&all, all.shape()[2] - ctx.rows(), 2).unwrap();
-            assert!(bits(got) == bits(&want), "array {i} at {} rows", ctx.rows());
-        }
-        if ctx.rows() < 590 {
-            let embeds = rows_of(2, 5, draft.cfg.hidden_size);
-            let got = bits(&draft.block(&ctx, &embeds).unwrap());
-            assert!(got == bits(&own.block(&draft, &ctx, &embeds)));
+        let all: i32 = ctx.next_position();
+        assert_eq!(
+            ctx.rows(),
+            cfg.context_rows().map_or(all, |k| all.min(k as i32))
+        );
+        let want: Vec<_> = (0..2 * cfg.num_hidden_layers)
+            .map(|i| {
+                let parts: Vec<_> = fed.iter().map(|f| &f[i]).collect();
+                let all = concatenate_axis(&parts, 2).unwrap();
+                rows_from(&all, all.shape()[2] - ctx.rows(), 2).unwrap()
+            })
+            .collect();
+        let check = |c: &BlockDraftContext, state: &str| {
+            assert_eq!(c.next_position(), all);
+            for (i, (got, want)) in live(c).iter().zip(&want).enumerate() {
+                assert!(
+                    bits(got) == bits(want),
+                    "{state}: array {i} at {} rows",
+                    c.rows()
+                );
+            }
+        };
+        check(&ctx, "live");
+        block(&ctx, &want);
+        check(&ctx, "after a block");
+        // A stored prefix holds the exact rows. The later steps go on from it.
+        let stored = draft.snapshot_context(&ctx).unwrap();
+        assert_eq!(stored.rows() as i32, ctx.rows());
+        if step % 2 == 0 {
+            ctx = draft.restore_context(&stored).unwrap();
+            check(&ctx, "restored");
+            block(&ctx, &want);
         }
     }
-    assert_eq!(ctx.rows(), 600);
 }
 
 /// A tiny DFlash2 draft with learned-looking norms: unit norms would hide the second rounding.
@@ -749,37 +791,53 @@ fn a_glimmer_draft_asks_before_its_arrays_change_size() {
     });
 }
 
-/// SW-7690: the K/V of a Glimmer draft change size once per 256 rows and then stay at the window's.
-/// An array for every length would leave each smaller one in MLX's cache. Other drafts are priced
-/// by their exact rows. Nothing is computed.
+/// SW-7690: the K/V of a draft change size once per 256 rows and then stay at the window's, if it has
+/// one. An array for every length would leave each smaller one in MLX's cache. Nothing is computed.
 #[test]
-fn a_glimmer_draft_context_grows_by_whole_blocks() {
+fn a_draft_context_grows_by_whole_blocks() {
     use crate::models::block_draft::join_block;
-    use core_llm::BlockDraftFamily::{Glimmer, Qwen35};
+    use core_llm::BlockDraftFamily::{Gemma4, Glimmer, Qwen35};
     mlx_rs::with_new_default_stream(Stream::cpu(), || {
-        for (family, rounds) in [(Glimmer, true), (Qwen35, false)] {
+        let window = Some(601);
+        let mut dspine = crate::models::dspine::tests::tiny_config();
+        dspine.sliding_window = window;
+        let dspine = crate::models::dspine::tests::tiny_draft_with(dspine, None);
+        let mut drafts = vec![(BlockDraft::DSpine(dspine), window)];
+        for (family, window) in [
+            (Glimmer, window),
+            (Gemma4, window),
+            (Qwen35, window),
+            (Qwen35, None),
+        ] {
             let mut draft = arithmetic_draft(Some(family));
-            draft.cfg.sliding_window = Some(601);
+            draft.cfg.sliding_window = window;
+            drafts.push((BlockDraft::DFlash2(draft), window));
+        }
+        for (draft, window) in drafts {
+            let cfg = draft.config();
             let mut ctx = BlockDraftContext::new(0);
             let [mut context, mut joined] = [(); 2].map(|()| std::collections::BTreeSet::new());
             let mut fed = 0;
             for rows in [20, 1, 13, 2, 7, 4].into_iter().cycle().take(120) {
-                let taps = rows_of(1, rows, draft.cfg.tap_width());
+                let taps = rows_of(1, rows, cfg.tap_width());
                 draft.append_context(&mut ctx, &taps).unwrap();
                 fed += rows;
-                assert_eq!((ctx.rows(), ctx.next_position()), (fed.min(600), fed));
+                let kept = window.map_or(fed, |w| fed.min(w as i32 - 1));
+                assert_eq!((ctx.rows(), ctx.next_position()), (kept, fed));
                 context.extend(ctx.arrays().map(|a| a.shape()[2]));
                 let (k, _) = ctx.layer(0).unwrap().unwrap();
                 assert_eq!(k.shape()[2], ctx.rows());
                 let block = Array::zeros::<f32>(&[1, 1, 6, k.shape()[3]]).unwrap();
-                joined.insert(join_block(&draft.cfg, k, block).unwrap().shape()[2]);
+                joined.insert(join_block(cfg, k, block).unwrap().shape()[2]);
             }
-            if rounds {
-                assert_eq!(Vec::from_iter(context), [256, 512, 600]);
-                assert_eq!(Vec::from_iter(joined), [256, 512, 606]);
-            } else {
-                assert!(context.len() > 50 && joined.len() > 50);
-            }
+            assert_eq!(fed, 940);
+            let last = window.map_or([768, 768], |_| [600, 606]);
+            let sizes = |last: i32| match window {
+                Some(_) => vec![256, 512, last],
+                None => vec![256, 512, last, 1024],
+            };
+            assert_eq!(Vec::from_iter(context), sizes(last[0]));
+            assert_eq!(Vec::from_iter(joined), sizes(last[1]));
         }
     });
 }
@@ -834,7 +892,20 @@ fn only_a_glimmer_dflash2_draft_rounds_its_arithmetic_once() {
                     "{family:?}"
                 );
             }
-            a_growing_context_keeps_its_bits(arithmetic_draft(family), own);
+            for (window, causal) in [(Some(601), false), (None, false), (Some(601), true)] {
+                let mut draft = arithmetic_draft(family);
+                draft.cfg.sliding_window = window;
+                draft.causal = causal;
+                let draft = BlockDraft::DFlash2(draft);
+                a_growing_context_keeps_its_bits(&draft, &|ctx, rows| {
+                    let BlockDraft::DFlash2(d) = &draft else {
+                        unreachable!()
+                    };
+                    let embeds = rows_of(2, 5, d.cfg.hidden_size);
+                    let got = bits(&d.block(ctx, &embeds).unwrap());
+                    assert!(got == bits(&own.block_over(d, ctx, rows, &embeds)));
+                });
+            }
             for l in &draft.layers {
                 for conv in [&l.attention_conv, &l.mlp_conv] {
                     let before = decode_kernels::testing::asked();
@@ -896,11 +967,32 @@ fn a_dspine_draft_keeps_the_stock_layer_arithmetic() {
         let got = layer
             .attend(&cfg, &x, Some(own), &cos, &sin, AttnMask::None)
             .unwrap();
-        let stock = STOCK.attend(&cfg, &layer, &x, ctx, (&cos, &sin));
+        let stock = STOCK.attend(&cfg, &layer, &x, ctx, (&cos, &sin), AttnMask::None);
         assert_eq!(bits(&got), bits(&stock));
         let got = layer.mlp(&cfg, &x).unwrap();
         assert_eq!(bits(&got), bits(&STOCK.mlp(&layer, &x)));
         assert_ne!(bits(&got), bits(&ROUNDS_ONCE.mlp(&layer, &x)));
+        for window in [Some(601), None] {
+            let mut cfg = cfg.clone();
+            cfg.sliding_window = window;
+            let draft = BlockDraft::DSpine(dspine::tiny_draft_with(cfg.clone(), None));
+            a_growing_context_keeps_its_bits(&draft, &|ctx, rows| {
+                let (cos, sin) = rope
+                    .cos_sin(4, ctx.next_position(), draft_rope_dtype(&cfg))
+                    .unwrap();
+                let mask = match window {
+                    Some(w) if ctx.rows() + 4 > w as i32 => {
+                        AttnMask::SlidingCausal { window: w as i32 }
+                    }
+                    _ => AttnMask::Causal,
+                };
+                let own = ctx.layer(1).unwrap();
+                let got = layer.attend(&cfg, &x, own, &cos, &sin, mask).unwrap();
+                let rows = (&rows[2], &rows[3]);
+                let want = STOCK.attend(&cfg, &layer, &x, rows, (&cos, &sin), mask);
+                assert!(bits(&got) == bits(&want));
+            });
+        }
         crate::model_inference_device::record_model_inference_device();
     });
     println!("MODEL_INFERENCE_BODY_COMPLETED models::dflash2::tests::a_dspine_draft_keeps_the_stock_layer_arithmetic");
