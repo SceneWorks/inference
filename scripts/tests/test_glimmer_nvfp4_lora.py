@@ -37,6 +37,8 @@ def passing():
                 names = tables.ROUNDING[:2] if key == 'head' else tables.rounding_controls(adapter, int(place.split()[1]), key)
                 result['rounding'][key] = dict(permitted=total//20, expected=total/250, factor=.3, native=1, reference=0,
                                                controls=dict.fromkeys(names, total//4))
+            if 'moved' in counts:
+                result['moved'] = {name: [1, total] for name, total in counts['moved'].items()}
             result.update({name: [counts[name]]*2 for name in ('spread', 'focus') if name in counts})
             report[adapter][place] = result
     return report
@@ -151,7 +153,7 @@ class Tables(unittest.TestCase):
         place = 'short 26 156-161'
         for change in (lambda r: r['native'].pop('tap'), lambda r: r['native']['tap'].__setitem__(1, 7), lambda r: r['controls'].popitem(),
                        lambda r: r['rounding'].pop('q'), lambda r: r['rounding']['q'].update(expected=1e9), lambda r: r.pop('spread'),
-                       lambda r: r.pop('focus'), lambda r: r['rounding']['q'].update(factor=0.), lambda r: r['rounding']['q'].pop('factor'),
+                       lambda r: r.pop('focus'), lambda r: r['moved'].popitem(), lambda r: r['moved']['a-tf32.q'].__setitem__(1, 7), lambda r: r['rounding']['q'].update(factor=0.), lambda r: r['rounding']['q'].pop('factor'),
                        lambda r: r['native']['tap'].__setitem__(0, True), lambda r: r['rounding']['q']['controls'].popitem()):
             with self.assertRaisesRegex(ValueError, 'layer check'):
                 self.edited('full', place, change)
@@ -220,29 +222,42 @@ class Tables(unittest.TestCase):
             for place in ('short 4 153-156', 'short 9 156-161'):
                 report['full'][place] = row = deepcopy(report['full'][place])
                 row['focus'][0] = 7
+                row['moved']['a-tf32.down'][0] = row['moved']['a-bf16.down'][0] = 0
                 row['controls']['a-tf32.down'][0] = 0
             row['rounding']['q'].update(factor=1.)
         found, exempt = self.verdict(change)
-        self.assertEqual((found, len(exempt)), ([], 2*3 + 2 + 1))
+        self.assertEqual((found, len(exempt)), ([], 2*3 + 4 + 1))
         counts = tables.exemptions(exempt)
         places = 2*tables.DECODER_LAYERS
         self.assertEqual(counts['full'], {
-            **{name: [2 if name in tables.FOCUS else 0, places] for name in tables.SPREAD},
-            'a-bf16': [0, 8*places], 'a-tf32': [2, 8*places], 'sum-bf16': [1, 8*places + 2], 'partial-bf16': [0, 8*places + 2]})
-        self.assertEqual({name: row for name, row in counts['fixture'].items() if row[0]}, {})
+            **{name: [places-2, 2, 0] if name in tables.FOCUS else [places, 0, 0] for name in tables.SPREAD},
+            'a-bf16': [8*places-2, 2, 0], 'a-tf32': [8*places-2, 0, 2], 'sum-bf16': [8*places+1, 1, 0], 'partial-bf16': [8*places+2, 0, 0]})
+        self.assertFalse(any(row[1] or row[2] for row in counts['fixture'].values()))
         self.assertIn('extra-adapter', counts['fixture'])
-        self.assertIn(f'| full | a-tf32 | 2 | {8*places} |', controller.summary(request(), found, exempt))
+        self.assertIn(f'| full | a-tf32 | {8*places-2} | 0 | 2 |', controller.summary(request(), found, exempt))
 
-    def test_a_rounded_factor_needs_one_place_of_each_projection_and_row_group(self):
-        def zero(report, control, keep):
-            for name, row in report['full'].items():
-                if control in row['controls'] and name not in keep:
-                    report['full'][name] = row = deepcopy(row)
-                    row['controls'][control][0] = 0
+    def test_only_the_movement_of_h_exempts_a_rounded_factor(self):
+        place = 'short 4 153-156'
         for control in ('a-tf32.down', 'a-bf16.down'):
-            self.assertEqual(self.verdict(lambda r: zero(r, control, ('short 4 153-156', 'short 9 156-161')))[0], [])
-            self.assertEqual(len(self.verdict(lambda r: zero(r, control, ('short 4 153-156',)))[0]), 1)
-        self.assertEqual(len(self.verdict(lambda r: zero(r, 'factors-bf16.down', ('short 4 153-156', 'short 9 156-161')))[0]), 102)
+            def put(row, far, refused):
+                row['moved'][control][0], row['controls'][control][0] = far, refused
+            # One value beyond both bounds: the place must refuse, and a count of 0 fails the run.
+            self.assertEqual(self.edited('full', place, lambda r: put(r, 1, 0)), ([f'accepted full {place} {control}: 0 of 19968'], []))
+            self.assertEqual(self.edited('full', place, lambda r: put(r, 1, 5)), ([], []))
+            # No such value: the place is exempt whatever the count is.
+            for refused, end in ((0, 'accepted'), (5, 'refused anyway')):
+                self.assertEqual(self.edited('full', place, lambda r: put(r, 0, refused)), ([], [f'full {place} {control}: {refused} of 19968, {end}']))
+
+            def still(report, keep, refused):
+                for name, row in report['full'].items():
+                    if control in row['controls'] and name not in keep:
+                        report['full'][name] = row = deepcopy(row)
+                        put(row, 0, refused)
+            keep = place, 'short 9 156-161'
+            self.assertEqual(self.verdict(lambda r: still(r, keep, 5))[0], [])
+            for refused in (0, 5):
+                self.assertEqual(self.verdict(lambda r: still(r, keep[:1], refused))[0], [f'no required place: full {control} one-token rows'])
+        self.assertEqual(len(self.edited('full', place, lambda r: r['controls']['factors-bf16.down'].__setitem__(0, 0))[0]), 1)
 
 
 def request(**change):
@@ -539,6 +554,24 @@ class Synthetic(unittest.TestCase):
             self.assertEqual(check.not_fp32(torch, h)[0], 0)
             self.assertEqual(check.not_fp32(torch, h.bfloat16().float())[0], h.numel())
         self.assertEqual(check.not_fp32(torch, torch.zeros(4, 4))[0], 0)
+
+    def test_the_movement_of_h_uses_both_bounds_and_forces_a_refusal(self):
+        torch, check = self.torch, self.check
+        # One input, one rank: the bound of h is 9*u*sqrt(2)*(abs(y) + norm(p)) = 18*sqrt(2)*u*y, so 1.52e-6 for y = 1.
+        x, a = torch.ones(1, 1).bfloat16(), torch.ones(1, 1)
+        for wrong, far in ((1 + 2.9e-6, 0), (1 + 3.2e-6, 1), (1 - 3.2e-6, 1)):
+            self.assertEqual(check.moved(torch, x, a, torch.full((1, 1), wrong)), [far, 1])
+        random, seen = torch.Generator().manual_seed(3), {name: set() for name in tables.RARE}
+        for _ in range(60):
+            a = (torch.rand((2, 19968), generator=random)*2 - 1)*tables.AMPLITUDE
+            b = (torch.rand((4, 2), generator=random)*2 - 1)*tables.AMPLITUDE
+            x = torch.randn((3, 19968), generator=random).bfloat16()
+            for name, wrong in check.rounded_a(torch, a).items():
+                far = check.moved(torch, x, a, wrong)[0]
+                seen[name].add(far > 0)
+                if far:
+                    self.assertTrue(check.outside(x.float() @ wrong.T, check.h_limit(torch, x, a)).any())
+        self.assertEqual(seen, {'a-bf16': {True}, 'a-tf32': {True, False}})
 
     def test_attention_accepts_flushed_weights_and_counts_spread_queries(self):
         torch, check = self.torch, self.check

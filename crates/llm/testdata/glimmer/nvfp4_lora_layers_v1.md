@@ -335,7 +335,7 @@ A plain exchange of `A` and `B` has the wrong shape and must be refused when the
 
 **Exempt places.** Some defects can leave a correct-looking result for a reason that lies in the operands. The exemption is computed from `y`, `p`, the queries and the keys, never from the
 result of the broken version. The same conditions apply to native operands. The receipt lists every exempt place with its counts. The receipt and the job summary also give, for each adapter and each
-broken version below, the number of exempt places and the number of all its places, so a reader sees where it was not required.
+broken version below, three numbers: the places that must refuse it, the exempt places that refused it anyway, and the exempt places that accepted it.
 
 - `sum-bf16` is required where the permitted share is below 20% **and** below half of the share that the factor alone predicts. For the predicted share, take each of the 128 BF16 mantissas, spread the sums evenly over the values
   that round to it, multiply by the factor, and count how often rounding first gives another BF16 result. It is 24% or more for 96% of all factors, 5.8% at 1.0003, 4.9% at 1.9995, and 0 at a power of two. Random sums matched the formula within 2 percentage points.
@@ -343,9 +343,12 @@ broken version below, the number of exempt places and the number of all its plac
 - `partial-bf16` and `extra-adapter` are required where the permitted share is below 50%. Partial sums changed 69% of the values without cancellation and 99% with strong cancellation.
 - `scores-bf16`, `running-bf16` and `mass-bf16` are required where at least 8 queries weigh two or more effective keys.
 - `weights-bf16`, `tiles-bf16` and `numerator-bf16` are required where at least 8 queries weigh 2 to 64 effective keys.
-- `a-bf16` and `a-tf32` are not required in every place: with three rows and rank 2, their error can stay below the bound by chance. The report lists the places that accept them. `factors-bf16` stays required everywhere.
+- `a-bf16` and `a-tf32` are required in every place where the rounded factor `A'` moves at least one value of `h` far enough: `abs(x*A' - x*A) > L(A) + L(A')`. Both products are FP64, and `L` is the bound of `h` in section 4 for each factor,
+  so the right side is twice the bound for practical purposes. **Assumption:** FP32 arithmetic adds at most one bound, as section 4 assumes for every correct `h`. The broken `h` then lies more than `L(A)` from `x*A`, and the check must refuse it.
+  With three rows and rank 2 every movement can be smaller by chance. On random operands of the real shapes this exempted 252 of 2,400 places for `a-tf32` and none of 2,400 for `a-bf16`; 238 of the 252 refused it anyway, and no place that had to refuse
+  accepted. `factors-bf16` stays required everywhere.
 
-For each of these versions, **at least one place must be required** (for `a-bf16` and `a-tf32`: must refuse it) in each adapter, for each row group, and for each projection or attention kind (local or global) where it applies.
+For each of these versions, **at least one place must be required** in each adapter, for each row group, and for each projection or attention kind (local or global) where it applies.
 If not, the run fails. No other broken version has an exemption: the reviewer's question whether others need one was checked for each row of the tables.
 
 Offline results on random operands of the real widths and rank 2: scale `alpha/r`, factors of another layer, only `B` of another layer, reversed rank rows, doubled residual, BF16 residual, BF16

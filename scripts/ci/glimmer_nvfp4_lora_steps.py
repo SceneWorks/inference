@@ -109,6 +109,20 @@ def h_limit(torch, x, a):
     return exact, LAMBDA*U*math.sqrt(2*k)*(exact.abs() + norm) + k*TINY
 
 
+def rounded_a(torch, a):
+    """A as each of the two versions that round only A has it."""
+    return {'a-bf16': a.bfloat16().float(), 'a-tf32': reduced(torch, a)}
+
+
+def moved(torch, x, a, wrong):
+    """How many values of h the wrong A moves by more than its own bound plus the bound of the right A.
+
+    The FP64 products decide. FP32 arithmetic adds at most one bound, so the broken version leaves the bound at each of these.
+    """
+    (exact, limit), (other, own) = h_limit(torch, x, a), h_limit(torch, x, wrong)
+    return tally((other - exact).abs() > limit + own)
+
+
 def residual_limit(h, b, scale):
     wide, factor_ = h.double(), b.double().T
     return wide @ factor_ * scale, (wide.abs() @ factor_.abs())*abs(scale)*gamma(b.shape[1]+2) + TINY
@@ -178,13 +192,13 @@ def broken_adapters(torch, q, slots, adapter, layer, key, x, packed):
         'b-from-other-layer': lambda: branch(x, a, slots[tables.far(layer), key][1], scale),
         'ranks-reversed': lambda: branch(x, a.flip(0), b, scale),
         'factors-bf16': lambda: branch(x, short(a), short(b), scale),
-        'a-bf16': lambda: branch(x, short(a), b, scale),
+        'a-bf16': lambda: branch(x, rounded_a(torch, a)['a-bf16'], b, scale),
         'b-bf16': lambda: branch(x, a, short(b), scale),
-        'a-tf32': lambda: branch(x, reduced(torch, a), b, scale)}
+        'a-tf32': lambda: branch(x, rounded_a(torch, a)['a-tf32'], b, scale)}
     return {name: makers[name]() for name in tables.adapter_controls(adapter, layer, key)}
 
 
-def check_adapter(torch, q, slots, adapter, layer, key, x, packed, native, reference, controls):
+def check_adapter(torch, q, slots, adapter, layer, key, x, packed, native, reference, controls, movement):
     slot = slots[layer, key]
     source, base = x[tables.INPUT[key]], x[key+'.base']
     h, residual = branch(source, *slot)
@@ -199,6 +213,8 @@ def check_adapter(torch, q, slots, adapter, layer, key, x, packed, native, refer
     reference.update(tests(h, residual, (base.float() + residual).bfloat16()))
     for name, wrong in broken_adapters(torch, q, slots, adapter, layer, key, source, packed).items():
         controls[f'{name}.{key}'] = judge(torch, source, slot, *wrong)
+        if name in tables.RARE:
+            movement[f'{name}.{key}'] = moved(torch, source, slot[0], rounded_a(torch, slot[0])[name])
 
 
 # Section 5: attention
@@ -294,7 +310,7 @@ def check_span(q, ref, slots, adapter, x, layer, start, history):
     if window:
         for key, wrong in steps.rounded_rope(q, ref, x, layer, start).items():
             controls[f'rope-bf16.{key}'] = tally(refused(torch, wrong, bounds[key]))
-    counts, adapted = {}, tables.targets(adapter)
+    counts, movement, adapted = {}, {}, tables.targets(adapter)
     for key, module in tables.MODULES.items():
         name, packed = prefix + module, None
         scale = factor(ref, name, key in tables.PACKED)
@@ -322,8 +338,8 @@ def check_span(q, ref, slots, adapter, x, layer, start, history):
             wrong['extra-adapter'] = (sealed[key].float() + extra).bfloat16()
         counts[key] = rounding(torch, limit, norm, operand.shape[1], scale, base, sealed[key], wrong)
         if (layer, key) in adapted:
-            check_adapter(torch, q, slots, adapter, layer, key, x, packed, native, reference, controls)
-    return dict(native=native, reference=reference, controls=controls, rounding=counts, **spread)
+            check_adapter(torch, q, slots, adapter, layer, key, x, packed, native, reference, controls, movement)
+    return dict(native=native, reference=reference, controls=controls, rounding=counts, moved=movement, **spread)
 
 
 def check_head(q, ref, x):

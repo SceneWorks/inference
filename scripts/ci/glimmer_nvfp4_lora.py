@@ -42,7 +42,7 @@ SPREAD_KEYS, SPREAD_QUERIES = 2, 8
 FOCUS_KEYS = 64  # Section 5: above this many effective keys, one BF16 rounding stays below the score error.
 FOCUS = ('weights-bf16', 'tiles-bf16', 'numerator-bf16')
 SPREAD = ('scores-bf16', 'running-bf16', 'mass-bf16', *FOCUS)
-RARE = ('a-bf16', 'a-tf32')  # Required once for each projection and row group.
+RARE = ('a-bf16', 'a-tf32')  # Required where rounding A moves h beyond its bounds.
 EXTRA = 1, 'down'  # A target without an adapter in the fixture.
 SKIP = 26, 'down'
 
@@ -226,7 +226,7 @@ def adapter_controls(adapter, layer, key):
 
 def place_counts(adapter, name, layer, start, stop):
     """Every step and control of one place, with its number of values."""
-    rows, adapted = stop-start, targets(adapter)
+    rows, adapted, moved = stop-start, targets(adapter), {}
     native = {key: rows*width for key, width in WIDTHS.items() if key != 'input' and key not in MODULES}
     reference = dict(native)
     controls = {f'{control}.attention': native['attention'] for control in ('one-head', *SPREAD)}
@@ -249,8 +249,10 @@ def place_counts(adapter, name, layer, start, stop):
             native.update(tests)
             native[key+'.route'] = rows*outputs
             reference.update(tests)
-            controls.update({f'{control}.{key}': rows*outputs for control in adapter_controls(adapter, layer, key)})
-    return dict(native=native, reference=reference, controls=controls,
+            names = adapter_controls(adapter, layer, key)
+            controls.update({f'{control}.{key}': rows*outputs for control in names})
+            moved.update({f'{control}.{key}': rows*rank for control in names if control in RARE})
+    return dict(native=native, reference=reference, controls=controls, moved=moved,
                 rounding={key: rows*shape_of(key)[0] for key in MODULES},
                 **dict.fromkeys(('spread', 'focus'), rows*WIDTHS['attention']//128))
 
@@ -345,22 +347,28 @@ def group_of(place, prompts):
     return 'one-token rows' if first >= prompts[name] else 'prompt rows'
 
 
+REFUSED = ', refused anyway'
+
+
 def exemptions(exempt):
-    """{adapter: {broken version: [exempt places, all places]}} for every version that section 7 may exempt."""
+    """{adapter: {broken version: [places that must refuse, exempt places that refused anyway, exempt places that did not]}}
+    for every version that section 7 may exempt."""
     result = {}
     for adapter in ADAPTERS:
-        rows = result[adapter] = {name: [0, 0] for name in (*SPREAD, *RARE, *ROUNDING)}
+        rows = result[adapter] = {name: [0, 0, 0] for name in (*SPREAD, *RARE, *ROUNDING)}
         for place, counts in expected(adapter).items():
             names = [name.split('.')[0] for name in counts['controls']]
             for key in counts['rounding']:
                 names += ROUNDING[:2] if key == 'head' else rounding_controls(adapter, int(place.split()[1]), key)
             for name in names:
                 if name in rows:
-                    rows[name][1] += 1
+                    rows[name][0] += 1
     for line in exempt:
         adapter, label = line.split()[0], line.rsplit(': ', 1)[0]
-        result[adapter][label.split()[-1].split('.')[0]][0] += 1
-    return {adapter: {name: row for name, row in rows.items() if row[1]} for adapter, rows in result.items()}
+        row = result[adapter][label.split()[-1].split('.')[0]]
+        row[0] -= 1
+        row[1 if line.endswith(REFUSED) else 2] += 1
+    return {adapter: {name: row for name, row in rows.items() if any(row)} for adapter, rows in result.items()}
 
 
 def verdict(report):
@@ -380,11 +388,13 @@ def verdict(report):
         if not isinstance(rows, dict) or set(rows) != set(counts):
             fail('incomplete report: ' + label)
 
-    def at_least_one(kind, required, label):
+    def judged(kind, required, refused, label):
+        """`required` comes from the operands, never from the result of the broken version. Each kind needs one required place."""
         needed[kind] = needed.get(kind, False) or required
         if not required:
-            exempt.append(label)
-        return required
+            exempt.append(label + (REFUSED if refused else ', accepted'))
+        elif not refused:
+            found.append('accepted ' + label)
 
     for adapter, places in report.items():
         wanted = expected(adapter)
@@ -401,21 +411,18 @@ def verdict(report):
             enough = {name: tally(result[name], counts[name], f'{where} {name}') >= SPREAD_QUERIES
                       for name in ('spread', 'focus') if name in counts}
             same(result['controls'], counts['controls'], where)
+            same(result.get('moved', {}), counts.get('moved', {}), where)
             for control, total in counts['controls'].items():
                 bad, kind = tally(result['controls'][control], total, f'{where} {control}'), control.split('.')[0]
                 label = f'{where} {control}: {bad} of {total}'
                 if adapter != 'probe' and kind in SPREAD:
                     layer = 'global' if steps.layer_global(int(place.split()[1])) else 'local'
-                    if not at_least_one((adapter, control, layer, group_of(place, prompts)),
-                                        enough['focus' if kind in FOCUS else 'spread'], label):
-                        continue
-                if kind in RARE:
-                    # A weaker requirement: at least one place for each projection and row group.
-                    needed[adapter, control, group_of(place, prompts)] = needed.get((adapter, control, group_of(place, prompts)), False) or bad > 0
-                    if not bad:
-                        exempt.append(label)
-                    continue
-                if not bad:
+                    judged((adapter, control, layer, group_of(place, prompts)),
+                           enough['focus' if kind in FOCUS else 'spread'], bad > 0, label)
+                elif kind in RARE:
+                    far = tally(result['moved'][control], counts['moved'][control], f'{where} {control}')
+                    judged((adapter, control, group_of(place, prompts)), far > 0, bad > 0, label)
+                elif not bad:
                     found.append(f'accepted {label}')
             same(result['rounding'], counts['rounding'], where)
             for key, total in counts['rounding'].items():
@@ -438,7 +445,6 @@ def verdict(report):
                     # The rounded sum must be expected to change at least twice as many values as are permitted.
                     limit = min(SUM_LIMIT, factor_share(row['factor'])/2) if control == 'sum-bf16' else PARTIAL_LIMIT
                     kind = (adapter, control, key, group_of(place, prompts))
-                    if at_least_one(kind, row['permitted'] < limit*total, text) and count <= row['permitted']:
-                        found.append('accepted ' + text)
+                    judged(kind, row['permitted'] < limit*total, count > row['permitted'], text)
     found += [f"no required place: {' '.join(kind)}" for kind, seen in sorted(needed.items()) if not seen]
     return found, exempt

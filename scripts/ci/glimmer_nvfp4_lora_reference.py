@@ -162,9 +162,9 @@ def blockers(request, found):
 def summary(request, found, exempt):
     title = 'REHEARSAL on random weights' if request['rehearsal'] else 'Reference run'
     lines = [f"## {title}: {'rejected' if blockers(request, found) else 'passed'}", '', f'{len(found)} failures, {len(exempt)} exempt places.', '']
-    lines += ['| Adapter | Broken version | Exempt places | All places |', '| --- | --- | --- | --- |']
-    lines += [f'| {adapter} | {name} | {free} | {total} |'
-              for adapter, rows in tables.exemptions(exempt).items() for name, (free, total) in rows.items()]
+    lines += ['| Adapter | Broken version | Places that must refuse | Exempt, refused anyway | Exempt, accepted |', '| --- | --- | --- | --- | --- |']
+    lines += [f"| {adapter} | {name} | {' | '.join(map(str, row))} |"
+              for adapter, rows in tables.exemptions(exempt).items() for name, row in rows.items()]
     return '\n'.join([*lines, '', *(f'- {line}' for line in found[:50]), ''])
 
 
