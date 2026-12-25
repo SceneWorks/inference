@@ -153,7 +153,7 @@ pub(crate) mod lone_rsqrt {
             .reshape(&[-1])?
             .split(x.size() as i32, 0)?
             .iter()
-            .map(|x| mlx_rs::ops::rsqrt(x))
+            .map(mlx_rs::ops::rsqrt)
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let one = one.iter().collect::<Vec<_>>();
         Ok(mlx_rs::ops::concatenate_axis(&one, 0)?.reshape(x.shape())?)
