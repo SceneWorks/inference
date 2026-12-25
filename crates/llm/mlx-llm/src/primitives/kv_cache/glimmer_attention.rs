@@ -219,8 +219,20 @@ fn launches(cached: usize, queries: usize) -> (Vec<std::ops::Range<i32>>, usize)
 impl GlimmerPackedKv {
     /// Each row over the keys of its ordinary one-row step, in the kernel that reads them in place.
     fn attend_in_place(&self, q: &Array, offset: i32, scale: f32, dtype: Dtype) -> Result<Array> {
-        let (batch, n) = (q.shape()[0], q.shape()[2]);
-        let (parts, most) = launches(offset as usize, n as usize);
+        let launches = launches(offset as usize, q.shape()[2] as usize);
+        self.attend_parts(q, offset, scale, dtype, launches)
+    }
+
+    /// [`Self::attend_in_place`] in the given launches, at most `most` of them unfinished.
+    fn attend_parts(
+        &self,
+        q: &Array,
+        offset: i32,
+        scale: f32,
+        dtype: Dtype,
+        (parts, most): (Vec<std::ops::Range<i32>>, usize),
+    ) -> Result<Array> {
+        let batch = q.shape()[0];
         let mut sequences = Vec::new();
         let mut waiting = 0;
         for i in 0..batch {

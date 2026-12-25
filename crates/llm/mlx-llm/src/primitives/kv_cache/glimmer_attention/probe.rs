@@ -42,7 +42,8 @@ fn attend(
         .expect("a global layer"))
 }
 
-/// A lone row, a block, a retry after rejected drafts, a stored prefix, a cache that grew in pieces and
+/// A lone row, a block, a block in two launches, a retry after all or some drafts were rejected, a stored
+/// prefix, a cache that grew in pieces and
 /// a batch of equal lengths give a row the same bits, on both sides of every part, tile, storage block
 /// and window.
 pub(crate) fn check_rows(noise: Noise<'_>, counts: &[i32]) -> Result<()> {
@@ -94,11 +95,45 @@ pub(crate) fn check_rows(noise: Noise<'_>, counts: &[i32]) -> Result<()> {
                 "block",
             )?;
         }
+        // The CPU has no kernel.
+        if kernel::available() {
+            // Ordinary blocks split only after more than 300,000 keys. The second launch waits here.
+            let packed = filled(0, i32::MAX)?.append_glimmer_global(0, &rows0[0], &rows0[1])?;
+            let parts = (vec![0..6, 6..MOST], 1);
+            let out = packed.attend_parts(&q0, cached, SCALE, q0.dtype(), parts)?;
+            same(&out, 0, "block in two launches")?;
+        }
         let mut cache = filled(0, 512)?;
         cache.begin_speculation()?;
         attend(&mut cache, &q0, &wrong, 0..MOST)?.eval()?;
         cache.truncate(cached)?;
         same(&attend(&mut cache, &q0, &rows0, 0..1)?, 0, "retry")?;
+        // The block that keeps five of its rows, then a row and a block in the place of the others.
+        const KEPT: i32 = 5;
+        let mut cache = filled(0, 512)?;
+        cache.begin_speculation()?;
+        let drafted = |right: &Array, wrong: &Array| {
+            let right = right.try_index((.., .., ..KEPT, ..))?;
+            concatenate_axis(&[right, wrong.try_index((.., .., KEPT.., ..))?], 2)
+        };
+        let block = [
+            drafted(&rows0[0], &wrong[0])?,
+            drafted(&rows0[1], &wrong[1])?,
+        ];
+        let out = attend(&mut cache, &q0, &block, 0..MOST)?;
+        same(&out.try_index((.., .., ..KEPT, ..))?, 0, "kept rows")?;
+        cache.truncate(cached + KEPT)?;
+        let next = KEPT + 1;
+        same(
+            &attend(&mut cache, &q0, &rows0, KEPT..next)?,
+            KEPT,
+            "row after a partial retry",
+        )?;
+        same(
+            &attend(&mut cache, &q0, &rows0, next..MOST)?,
+            next,
+            "block after a partial retry",
+        )?;
         if cached > 0 {
             let mut warm = filled(0, 512)?.prefix(cached)?;
             same(&attend(&mut warm, &q0, &rows0, 0..1)?, 0, "stored prefix")?;
@@ -145,6 +180,9 @@ impl Errors {
     }
 }
 
+/// Key counts whose errors [`check_accuracy`] only prints.
+const PRINTED: [i32; 2] = [16, 64];
+
 /// THE RULE, fixed before the first Metal run. Both routes give their FP32 quotients for the same
 /// queries over the same stored K/V, and each is compared with the attention in FP64 over the unpacked
 /// BF16 values. The kernel passes if
@@ -154,10 +192,17 @@ impl Errors {
 ///   * its largest error over all counts is no larger than that of the operations, for each kind;
 ///   * its BF16 result is its FP32 quotient rounded once.
 ///
-/// The number of BF16 results that differ from the rounded FP64 value is printed for both.
+/// The number of BF16 results that differ from the rounded FP64 value is printed for both. So are the
+/// errors at the key counts of [`PRINTED`], which enter no line of the rule.
 pub(crate) fn check_accuracy(noise: Noise<'_>, counts: &[i32]) -> Result<()> {
     const ROWS: i32 = 4;
-    for (kind, spread) in [("flat", 1f32), ("sharp", 8.)] {
+    // The printed counts come last, so the others keep their values.
+    for (kind, spread, counts, ruled) in [
+        ("flat", 1f32, counts, true),
+        ("sharp", 8., counts, true),
+        ("flat", 1., &PRINTED, false),
+        ("sharp", 8., &PRINTED, false),
+    ] {
         let mut all = [Errors::default(); 2];
         for &keys in counts {
             let rows = ROWS.min(keys);
@@ -204,11 +249,14 @@ pub(crate) fn check_accuracy(noise: Noise<'_>, counts: &[i32]) -> Result<()> {
                 errors[0].largest, errors[1].largest, errors[0].misrounded, errors[1].misrounded
             );
             assert!(
-                keys < 127 || now <= before,
+                !ruled || keys < 127 || now <= before,
                 "{kind}: a larger error after {keys} keys"
             );
             all[0].join(errors[0]);
             all[1].join(errors[1]);
+        }
+        if !ruled {
+            continue;
         }
         assert!(
             all[0].largest <= all[1].largest,

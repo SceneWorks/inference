@@ -37,6 +37,7 @@ pub mod prism;
 pub mod qkv;
 pub mod quant;
 pub mod rope;
+pub mod simd_width;
 pub mod strict_training;
 #[cfg(test)]
 mod test_device;

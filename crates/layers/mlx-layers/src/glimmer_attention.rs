@@ -27,9 +27,10 @@ const _: () = assert!(NUM_HEADS == 32 && KV_HEADS == 2 && HEAD_DIM == 128 && KV_
 pub const ROW_BYTES: usize = NUM_HEADS * PARTS * STATE * size_of::<f32>();
 
 /// The pairs of a row and a key that one launch may take. By operation count that is below 0.1 s on an M5
-/// Max and 0.4 s on a base chip. MLX ends a command buffer once its inputs pass 40 Mi or 50 Mi elements,
-/// by the chip's class. A view of 160 Ki tokens passes both, so launches near this limit do not share a
-/// buffer, and those of fewer tokens are short.
+/// Max and 0.4 s on a base chip. MLX ends a command buffer once its inputs pass 40 Mi elements on a base
+/// or Pro chip and 50 Mi on a Max or Ultra chip. A token of the view counts as 288 elements, so the view
+/// alone passes them from about 146 Ki and 182 Ki tokens. Launches near this limit read more than that
+/// and do not share a buffer. Those of fewer tokens can, and are short.
 const LAUNCH_PAIRS: usize = 4 << 20;
 
 type KernelCell = OnceCell<std::result::Result<MetalKernel, String>>;

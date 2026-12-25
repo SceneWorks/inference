@@ -573,6 +573,7 @@ fn glimmer_int4_step_against_the_batched_route() -> Result<()> {
     check_norms(&mut noise, Mode::Bf16, "bf16 build")?;
     // MLX Q8 and the four INT4 builds share one norm.
     check_norms(&mut noise, Mode::MlxQ8, "q8 and int4 builds")?;
+    mlx_layers::simd_width::check_simd_width()?;
     mlx_layers::glimmer_int4::check_unpacking()?;
     println!("glimmer_step int4: unpacking of the language, vision and K/V formats exact");
     let mut rows = |shape: &[i32]| noise.next(shape, Dtype::Bfloat16);
