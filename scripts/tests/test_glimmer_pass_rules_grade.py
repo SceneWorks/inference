@@ -11,6 +11,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+from scripts.ci import glimmer_app_build as app_build
 from scripts.ci import glimmer_pass_rules as rules, glimmer_pass_rules_build as build, glimmer_pass_rules_grade as grader
 from scripts.ci import glimmer_pass_rules_native as native
 from scripts.ci import glimmer_pass_rules_outcomes as outcomes, glimmer_second_inputs as inputs
@@ -464,6 +465,27 @@ class Outcome(unittest.TestCase):
     def test_another_binary_from_the_same_inputs_can_confirm(self):
         first, second = [run(1, result(6.))], [run(9, binary="f" * 64)]
         self.assertEqual(self.status(first, second)[self.GROUP]["status"], "refused, then confirmed")
+
+    def test_a_confirmation_runs_the_kernels_of_the_refused_run(self):
+        own = native_request("adapter", "mlx", "mlx_q8", "native-bf16kv", with_draft=False)
+        older = dict(own, policy=app_build.OLDER_ADAPTER_POLICY)
+        self.assertEqual(native.groups(own), native.groups(older))
+        group = native.groups(own)["adapter"]
+
+        def status(refused, second):
+            first = [run(1, dict(adapter=result(6., "adapter")), request=refused)]
+            return self.status(first, [run(9, dict(adapter=result(1., "adapter")), request=second)])[group]
+
+        for request in (own, older):
+            self.assertEqual(status(request, request)["status"], "refused, then confirmed")
+        for refused, second in ((own, older), (older, own)):
+            value = status(refused, second)
+            self.assertEqual(value["status"], "refused")
+            self.assertEqual(value["confirmation"]["reasons"], [grader.OTHER_KERNELS])
+        # Both kinds share the refusal, and an accepted run of the other kind does not change that.
+        accepted = run(2, dict(adapter=result(1., "adapter")), request=own)
+        value = self.status([run(1, dict(adapter=result(6., "adapter")), request=older), accepted])[group]
+        self.assertEqual(value["status"], "refused, may be confirmed once")
 
     def test_a_confirmation_needs_a_refused_build(self):
         for second in (run(9), run(9, request=native_request("draft", "mlx", "bf16", "native-bf16kv", with_adapter=False))):
