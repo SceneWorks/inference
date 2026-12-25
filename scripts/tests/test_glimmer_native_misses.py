@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts.ci import glimmer_native_misses as misses, glimmer_quant_native as quant_native, glimmer_variants_artifact as art
+from scripts.ci import glimmer_native, glimmer_native_misses as misses, glimmer_quant_native as quant_native, glimmer_variants_artifact as art
 
 SOURCE = "a" * 40
 COORDINATE = dict(source_sha=SOURCE, run_id=7, run_attempt=1, artifact_id=9, artifact_sha256="b" * 64)
@@ -364,6 +364,71 @@ class StepChecked(Tiny, unittest.TestCase):
         path.write_text(json.dumps(receipt | dict(accepted=True)), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "not an accepted"):
             self.regrade(folder, 2.)
+
+
+class DraftingTarget(Tiny, unittest.TestCase):
+    """The plain target inside a drafting proof. Only the two Candle W4A8 modes record its v1 misses."""
+    MISSED = dict(tap37=[4., 2.5, 0., 4., 1., 3.])
+
+    def target(self, backend, build, mode, adapter=None, **changed):
+        request = dict(backend=backend, build=build, mode=mode, draft_tier=build, adapter_origin=adapter, selection="glimmer-draft-native",
+                       source_sha="c" * 40)
+        self.document = dict(self.document, request=request, adapter=None)
+        for key, shape in SHAPES.items():
+            (self.output / f"target.short.{key}.native.f32le").write_bytes(pack(changed.get(key, self.primary[key])))
+        return glimmer_native.target_comparison(self.document, self.output, dict(base_reference=self.sealed, bf16_reference=self.bf16))
+
+    def test_the_two_candle_modes_record_the_miss_like_the_generation_proof(self):
+        for mode in ("w4a8-q4kv", "w4a8-bf16kv"):
+            result = self.target("candle-cuda", "int4", mode, **self.MISSED)
+            self.assertEqual([(e["matrix"], e["row"], e["value"]) for e in result["whole_model_misses"] if e["metric"] == "max_abs"],
+                             [("tap37", 0, 1.5), ("tap37", 1, 3.)])
+            self.assertEqual(self.target("candle-cuda", "int4", mode)["whole_model_misses"], [])
+            with self.assertRaisesRegex(ValueError, "nonfinite"):
+                self.target("candle-cuda", "int4", mode, tap37=[4., 2.5, 0., 4., 1., math.nan])
+            with self.assertRaisesRegex(ValueError, "top ID 1 is 3.0 below"):
+                self.target("candle-cuda", "int4", mode, logits=[1., 4., 0.])
+
+    def test_no_other_route_reaches_the_step_rule(self):
+        others = [("mlx", "int4", "w4a8-q4kv"), ("mlx", "int4", "w4a8-bf16kv"), ("candle-cuda", "int4", "w4a16-q4kv"),
+                  ("candle-cuda", "int4", "w4a16-bf16kv"), ("candle-cuda", "nvfp4", "mixed-nvfp4kv"), ("candle-cuda", "nvfp4", "mixed-bf16kv"),
+                  ("candle-cuda", "candle_q8", "w8a16-bf16kv"), ("mlx", "mlx_q8", "native-bf16kv")]
+        for backend, build, mode in others:
+            with self.subTest(backend=backend, mode=mode):
+                with self.assertRaisesRegex(ValueError, "short.tap37 native row 0: max_abs 1.5 > 1.0"):
+                    self.target(backend, build, mode, **self.MISSED)
+                self.assertNotIn("whole_model_misses", self.target(backend, build, mode))
+        for backend in ("mlx", "candle-cuda"):
+            with patch.object(glimmer_native, "verify_bf16_rows", side_effect=ValueError("BF16 limit")), self.assertRaisesRegex(ValueError, "BF16 limit"):
+                self.target(backend, "bf16", "native-bf16kv", **self.MISSED)
+        # A combined proof keeps its limits.
+        with self.assertRaisesRegex(ValueError, "max_abs 1.5 > 1.0"):
+            self.target("candle-cuda", "int4", "w4a8-q4kv", "int4", **self.MISSED)
+
+    def test_a_pending_drafting_proof_is_regraded_with_its_draft_limits(self):
+        misses_found = self.target("candle-cuda", "int4", "w4a8-q4kv", **self.MISSED)["whole_model_misses"]
+        folder = self.root / "drafted"
+        (folder / "rows").mkdir(parents=True)
+        (folder / "plan.json").write_bytes(misses.canonical(self.document))
+        (folder / "rows/native.json").write_text(json.dumps(dict(generation={})), encoding="utf-8")
+        receipt = dict(accepted=False, whole_model_limits=quant_native.WHOLE_MODEL, source=self.document["source"], run_id=7, run_attempt=1,
+                       request=self.document["request"], files={}, result=dict(target=dict(whole_model_misses=misses_found)))
+        fixed = [dict(misses_found[0], matrix="draft.block_hidden", limits=dict(fixed=1.), rejected_by=["fixed"])]
+
+        def regrade(table, **changed):
+            (folder / "receipt.json").write_text(json.dumps(receipt | changed), encoding="utf-8")
+            record = misses.accepted_record(folder)
+            with patch.object(misses, "verify_retained", return_value=(record, self.document, None)):
+                return misses.regrade(folder, COORDINATE, lambda: table, dict(receipt_sha256="d" * 64))
+        self.assertIs(regrade(misses_found)["run_accepted"], False)
+        with self.assertRaisesRegex(ValueError, "do not follow"):
+            regrade([])
+        with self.assertRaisesRegex(ValueError, "does not follow"):  # A draft miss is not a whole-model miss.
+            regrade(misses_found + fixed)
+        with patch.object(misses, "pass_rules_decided", return_value=True):
+            regrade(misses_found + fixed)
+        with self.assertRaisesRegex(ValueError, "not an accepted"):
+            regrade(misses_found, accepted=True)
 
 
 class FixedLimits(unittest.TestCase):

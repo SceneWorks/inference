@@ -202,7 +202,14 @@ def exact_request(kind, request, source):
             adapter_ctrl.validate_coordinate(request['adapted_bf16_reference'])
         elif request['adapted_bf16_reference'] is not None:
             raise ValueError('adapted BF16 reference applies to same-origin derived Q8 only')
+    if step_checked(request) and variants.FIELD in request:
+        raise ValueError('the W4A8 step check replaces the whole-model limits of the plain target, so it takes no v2 limits')
     return proof,policy,runner
+
+
+def step_checked(request):
+    """The step check grades the plain target of these drafting proofs, as in the generation proof. An adapted target keeps its limits."""
+    return quant_native.step_checked(request) and request['adapter_origin'] is None
 
 
 def caller_fragment(kind,text):
@@ -340,6 +347,8 @@ def plan(kind,request,source,*,replay=False):
         common.extend(w8_adapter.SOURCES)
     if request['policy']==softmax.ADAPTER:
         common.extend(softmax.SOURCES)
+    if step_checked(request):
+        common.extend(misses.SOURCES)
     route=None if set(bound)==qualified and request['policy'] not in (image.POLICY,softmax.ADAPTER) else request['policy']
     variants.requested(request,route)
     pass_rules.requested(request,route)
@@ -553,7 +562,8 @@ def target_comparison(document,output,roots,*,diagnostics=None,rows=None,binding
             elif request['build']=='bf16':
                 record[key]=verify_bf16_rows(path,roots['bf16_reference'],case,key,shape)
             else:
-                record[key]=quant_art.verify_native_rows(path,roots['base_reference'],case,key,shape,roots['bf16_reference'])
+                verify=quant_native.recorded_rows if step_checked(request) else quant_art.verify_native_rows
+                record[key]=verify(path,roots['base_reference'],case,key,shape,roots['bf16_reference'])
                 if record[key]['bf16_fidelity'] is None:
                     del record[key]['bf16_fidelity']
         results.append(record)
@@ -590,6 +600,8 @@ def target_comparison(document,output,roots,*,diagnostics=None,rows=None,binding
     fidelity=None if request['build']=='bf16' else quant_art.fidelity_decision(request['build'],results)
     if request['build'].endswith('_q8') and fidelity['passed'] is not True:
         raise ValueError('native unadapted Q8 fidelity failed')
+    if step_checked(request):
+        rejected['whole_model_misses']=quant_native.whole_model_misses(document,output,roots['base_reference'],roots['bf16_reference'],'target.')
     return dict(cases=results,bf16_fidelity_decision=fidelity,**rejected)
 
 
@@ -1289,6 +1301,9 @@ def acceptance(kind,document,result,run,attempt,execution):
                adapter_digest=request['adapter_digest'],base_revision=model['revision'],base_config_sha256=model['sha256']['config.json'],
                draft_revision=draft['revision'] if draft else None,device=execution['actual_devices'][0],
                body_completed=execution['body_completed']==1,target_parity=True,cache_isolation=True)
+    if step_checked(request):
+        # Only the release check can show target parity, with an accepted step receipt beside this one.
+        value.update(quant_native.acceptance(request),target_parity=False)
     if draft is not None:
         value.update(draft_parity=result['draft'] is not None,rollback=result['generation']['rollback'] is not None)
     if adapter is not None:
@@ -1490,7 +1505,7 @@ def execute(kind,document):
                      input_assessment=inputs,result=result,files=files,**named)
         write(out/'receipt.json',receipt)
         verify_directory(kind,out,document,roots,run,attempt,limits,v3)
-        print(json.dumps(dict(accepted=True,source=source,profile=prefix,run_id=run,run_attempt=attempt,backend=backend,build=request['build'],mode=request['mode'])))
+        print(json.dumps(dict(accepted=receipt['accepted'],source=source,profile=prefix,run_id=run,run_attempt=attempt,backend=backend,build=request['build'],mode=request['mode'])))
     except Exception as error:
         (out/'receipt.json').unlink(missing_ok=True)
         if same_only and not diagnostics['same_input_scratch_retained'] and child.exists():

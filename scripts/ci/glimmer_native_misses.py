@@ -2,8 +2,8 @@
 """List every limit miss of a rejected native proof, keep its raw rows, and regrade them later (SW-7687).
 
 Regrading also reads the raw rows of an accepted proof. Nothing here accepts or rejects a run.
-The frozen verifiers decide first; this module only explains or reports. The Candle W4A8 proof
-also refuses the vision entries of its table (glimmer_quant_native.py).
+The frozen verifiers decide first; this module only explains or reports. The Candle W4A8 proofs
+also refuse the vision entries of its table (glimmer_quant_native.py).
 """
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ from scripts.ci.sensenova_loop_assets import write
 from scripts.media_campaign_supervisor import canonical
 
 SCHEMA = "glimmer-native-misses-v1"
-# What the Candle W4A8 proof grades with.
+# What the Candle W4A8 proofs grade with.
 SOURCES = ("scripts/ci/glimmer_native_misses.py", "scripts/ci/glimmer_variants_artifact.py")
 MIB = 1024**2
 # Raw rows plus the child receipt of one rejected run.
@@ -279,12 +279,13 @@ def accepted_record(root):
     receipt = quant.read_json(root / "receipt.json")
     kind = receipt["request"]["selection"]
     replaced = "whole_model_limits" in receipt
+    result = receipt["result"]["target"] if replaced and kind == "glimmer-draft-native" else receipt.get("result")
     if receipt["accepted"] is not (not replaced) or kind not in ACCEPTED:
         raise ValueError("this receipt is not an accepted native proof with raw rows")
     files = {name: sha for name, sha in receipt["files"].items() if name in ("plan.json", PACKET) or name.startswith("rows/")}
     return dict(schema=SCHEMA, accepted=True, kind=kind, source_sha=receipt["source"]["revision"], run_id=receipt["run_id"],
                 run_attempt=receipt["run_attempt"], failure=None,
-                misses=receipt["result"]["whole_model_misses"] if replaced else None, rows=dict(retained=True), files=files,
+                misses=result["whole_model_misses"] if replaced else None, rows=dict(retained=True), files=files,
                 executable_sha256=receipt.get("executable_sha256"),
                 generation=quant.read_json(root / "rows/native.json")["generation"])
 
@@ -342,10 +343,12 @@ def regrade(root, coordinate, collect, bound):
     table = collect()
     pending = record["accepted"] and record["misses"] is not None
     if pending or not record["accepted"] and not record.get("recorded_only"):
-        if not quant.equivalent(rejections(record["misses"]), rejections(table)):
+        # A completed proof lists its whole-model misses. The draft limits decided it like any other.
+        found = [entry for entry in table if "fixed" not in entry["limits"]] if pending else table
+        if not quant.equivalent(rejections(record["misses"]), rejections(found)):
             raise ValueError("the recorded misses do not follow from the retained rows")
-    elif record["accepted"] and (missed(table, "fixed") and not pass_rules_decided(document)
-                                 or variants.FIELD not in document["request"] and missed(table, "v1")):
+    if record["accepted"] and (missed(table, "fixed") and not pass_rules_decided(document)
+                               or not pending and variants.FIELD not in document["request"] and missed(table, "v1")):
         # Only a proof that named v2 limits can be accepted with a v1 miss.
         raise ValueError("the accepted proof does not follow from its retained rows")
     return dict(schema="glimmer-native-regrade-v1", report_only=True, run_accepted=record["accepted"] and not pending, retained=coordinate,

@@ -324959,5 +324959,40 @@
       "source_identity": "crates/llm/candle-llm/src/models/llama/glimmer_rms.rs::models::llama::glimmer_rms::tests::glimmer_heads_match_the_separate_operations_on_cuda",
       "requirements": []
     }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "models::llama::tests::glimmer_fp64::glimmer_attention_keeps_fp32_sums_on_cuda",
+    "source": "crates/llm/candle-llm/src/models/llama/tests/glimmer_fp64.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/models/llama/tests/glimmer_fp64.rs::models::llama::tests::glimmer_fp64::glimmer_attention_keeps_fp32_sums_on_cuda; source setup helpers=recorder_layer,glimmer_int4_fixture,Normal,fp64_rows,beyond,worst,compare; seeded normal BF16 Q of 32 heads and K and V of 2 heads after 17,161 earlier keys, a prompt piece of 256 rows, a verified block of 8 rows and one row, with flat and peaked softmax weights, over BF16 K/V, packed Q4 K/V and the 2,048-key window of a local layer, also in a wrapped ring, against FP64 sums whose limit must refuse BF16 partial sums and BF16 weights",
+    "configuration_source": "crates/llm/candle-llm/src/models/llama/tests/glimmer_fp64.rs::models::llama::tests::glimmer_fp64::glimmer_attention_keeps_fp32_sums_on_cuda",
+    "required_environment": [],
+    "device_witness": "Successful BF16 attention output on the CUDA device before it is compared with the FP64 sums",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/models/llama/tests/glimmer_fp64.rs::models::llama::tests::glimmer_fp64::glimmer_attention_keeps_fp32_sums_on_cuda",
+      "requirements": []
+    }
   }
 ]

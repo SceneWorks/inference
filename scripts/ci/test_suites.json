@@ -907,6 +907,21 @@
       "package": "candle-llm",
       "kind": "lib",
       "target": "candle_llm",
+      "test": "models::llama::tests::glimmer_fp64::glimmer_attention_keeps_fp32_sums_on_cuda",
+      "source": "crates/llm/candle-llm/src/models/llama/tests/glimmer_fp64.rs",
+      "reason": "CUDA Glimmer W4A8 attention at 17,161 keys against FP64 sums, over BF16 and packed Q4 K/V. new_cuda_for_test()?; no skip.",
+      "platforms": [
+        "linux",
+        "win32"
+      ],
+      "features": [
+        "cuda"
+      ]
+    },
+    {
+      "package": "candle-llm",
+      "kind": "lib",
+      "target": "candle_llm",
       "test": "primitives::attention::tests::gqa_causal_matches_repeat_kv_sdpa_on_cuda_bf16_27b_shape",
       "source": "crates/llm/candle-llm/src/primitives/attention.rs",
       "reason": "CUDA-only numerical attention sweep at 24 query/4 KV heads x 256 dim, four decode/verify/prefill contexts, narrowed static cache versus repeat_kv/eager oracle. cfg(cuda), new_cuda_for_test().expect; no skip.",
