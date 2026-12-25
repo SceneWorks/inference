@@ -661,6 +661,9 @@ mod tests {
 
     #[test]
     fn unpacking_on_metal_repeats_the_operations() -> Result<()> {
+        if crate::test_device::without_metal() {
+            return Ok(());
+        }
         check_unpacking()
     }
 
