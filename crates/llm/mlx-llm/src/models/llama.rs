@@ -51,6 +51,7 @@ use core_llm::glimmer;
 use core_llm::{
     CancelFlag, ComputePrecision, EncoderLoadOptions, TapCombine, TapMaskMode, TapPolicy, TapSlot,
 };
+use mlx_layers::exec_policy::Unfinished;
 use mlx_rs::ops::{add, broadcast_to, concatenate_axis, multiply, split_sections, stack_axis};
 use mlx_rs::{Array, Dtype};
 
@@ -413,32 +414,72 @@ pub(crate) enum MaskNarrowing {
 }
 
 thread_local! {
-    static PREFILL_PIECE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PREFILL_PIECE: std::cell::RefCell<Option<Unfinished>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// While it lives, the target passes of this thread are one piece of a prompt that Glimmer's
 /// runtime cut by position. On MLX Q8 their packed products take MLX's kernel for several rows.
 /// Only the runtime can say so: a piece of one token has the shape of a decode step.
+///
+/// It also holds the packed products that the piece has submitted and not waited for.
 pub(crate) struct PrefillPiece {
-    before: bool,
+    before: Option<Unfinished>,
 }
 
 impl PrefillPiece {
     pub(crate) fn begin() -> Self {
         Self {
-            before: PREFILL_PIECE.replace(true),
+            before: PREFILL_PIECE.replace(Some(Unfinished::new(products_ahead()))),
         }
     }
 
     fn active() -> bool {
-        PREFILL_PIECE.get()
+        PREFILL_PIECE.with_borrow(Option::is_some)
+    }
+
+    /// One product of the piece.
+    fn project(p: &Projection, x: &Array) -> Result<Array> {
+        PREFILL_PIECE.with_borrow_mut(|unfinished| {
+            let unfinished = unfinished
+                .as_mut()
+                .ok_or_else(|| Error::Msg("a prefill product outside a prefill piece".into()))?;
+            Ok(mlx_layers::glimmer_q8::prefill_projection(
+                p, x, unfinished,
+            )?)
+        })
     }
 }
 
 impl Drop for PrefillPiece {
     fn drop(&mut self) {
-        PREFILL_PIECE.set(self.before);
+        PREFILL_PIECE.set(self.before.take());
     }
+}
+
+#[cfg(not(all(test, feature = "model-inference-proof")))]
+fn products_ahead() -> usize {
+    mlx_layers::glimmer_q8::PRODUCTS_AHEAD
+}
+
+#[cfg(all(test, feature = "model-inference-proof"))]
+thread_local! {
+    static PRODUCTS_AHEAD: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(mlx_layers::glimmer_q8::PRODUCTS_AHEAD) };
+}
+
+#[cfg(all(test, feature = "model-inference-proof"))]
+fn products_ahead() -> usize {
+    PRODUCTS_AHEAD.get()
+}
+
+/// Run `f` with that many unfinished products in the pieces of a prompt, for the timing probe only.
+#[cfg(all(test, feature = "model-inference-proof"))]
+pub(crate) fn with_products_ahead<T>(ahead: usize, f: impl FnOnce() -> T) -> T {
+    let before = PRODUCTS_AHEAD.replace(ahead);
+    let result = f();
+    PRODUCTS_AHEAD.set(before);
+    result
 }
 
 /// One embedded piece of a prefill and its first position.
@@ -5182,7 +5223,7 @@ pub(crate) fn with_layers_ahead<T>(choice: Option<LayersAheadChoice>, f: impl Fn
 }
 
 /// Submits the layers of an INT4 forward as they are built.
-struct LayersAhead(Option<mlx_layers::exec_policy::Unfinished>);
+struct LayersAhead(Option<Unfinished>);
 
 impl LayersAhead {
     fn new(mode: Option<glimmer::source::Mode>, x: &Array) -> Self {
@@ -5245,7 +5286,7 @@ fn project(
                     "a Glimmer block or group ran inside a prefill piece".into(),
                 ))
             }
-            (true, false) => mlx_layers::glimmer_q8::prefill_projection(p, x)?,
+            (true, false) => PrefillPiece::project(p, x)?,
             (false, _) => mlx_layers::glimmer_q8::decoder_projection(p, x)?,
         });
     }
@@ -5282,9 +5323,7 @@ impl LlamaAttention {
             // A piece of a prompt is cut by position, so every prefill of it has the same rows. A row
             // of a decode step has none, and a row count would not tell the two apart.
             return Ok(if PrefillPiece::active() {
-                mlx_layers::proof_timing::phase("attention", &[q, k, v], || {
-                    AttentionOp::attend_prompt(q, k, v, self.scale, mask, check)
-                })?
+                AttentionOp::attend_prompt(q, k, v, self.scale, mask, check)?
             } else {
                 AttentionOp::attend_grouped_fp32(q, k, v, self.scale, mask, by_row, check)?
             });

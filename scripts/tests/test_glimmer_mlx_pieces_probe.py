@@ -1,4 +1,4 @@
-"""Routing, refusal and result reading of the nonqualifying MLX Q8 prompt piece timing. No model or GPU."""
+"""Routing, refusal and result reading of the nonqualifying MLX Q8 long request timing. No model or GPU."""
 import copy
 import unittest
 
@@ -11,12 +11,7 @@ def request():
 
 
 def generation():
-    sample = [900_000, 1_000_000, 700_000, 5000, 400]
-    arms = [dict(arm=arm, samples=[sample]*pieces.TURNS, peak_bytes=100_000_000, equal=True) for arm in pieces.ARMS]
-    phases = [{'head': [1, [0, 0], [2_000_000, 1_500_000]], 'widen': [313, [0, 0], [20_000_000, 10_000_000]]}]*pieces.TURNS
-    ends = [0, 128, *range(512, pieces.PROMPT, 512), pieces.PROMPT]
-    return dict(accepted=False, served_ns=50_000_000_000, fill=[[a, b-a, sample, 1000] for a, b in zip(ends, ends[1:])],
-                pieces=[dict(start=start, rows=rows, arms=arms, phases=phases) for start, rows in pieces.PIECES])
+    return dict(accepted=False, requests=[[a, 30_000_000_000+n*1_000_000_000, 900_000_000] for n, a in enumerate(pieces.AHEAD)])
 
 
 class PiecesProbe(unittest.TestCase):
@@ -38,14 +33,12 @@ class PiecesProbe(unittest.TestCase):
         doc = dict(speed_tests.document(), request=request(), **{probe.FIELD: probe.route('draft', request())})
         child = speed_tests.native_record(doc, 'c'*64, lambda child: child.update(generation=generation()))
         result = probe.verify_child(doc, child, speed_tests.BINDINGS, 'c'*64)
-        piece = result['pieces'][0]
-        self.assertEqual((result['accepted'], result['fill_ms'], piece['arms']['present']['idle_ms']), (False, 35.0, 0.3))
-        self.assertEqual(piece['phases']['widen'], dict(calls=313, own_ms=20, own_gpu_ms=10, before_ms=0, before_gpu_ms=0))
+        self.assertEqual((result['accepted'], result['one_ahead']['seconds'], result['each_waits']['median_seconds']),
+                         (False, [32.0, 33.0, 36.0], 34.0))
 
     def test_wrong_measurements_refuse(self):
-        for path, value in ((('accepted',), True), (('served_ns',), 0), (('fill', 1, 0), 0), (('fill', 0, 2, 0), 2_000_000),
-                            (('pieces', 0, 'start'), 0), (('pieces', 0, 'arms', 0, 'arm'), 'x'), (('pieces', 0, 'arms', 0, 'equal'), 1),
-                            (('pieces', 0, 'arms', 0, 'samples'), []), (('pieces', 1, 'phases'), [])):
+        for path, value in ((('accepted',), True), (('requests',), []), (('requests', 0, 0), 0), (('requests', 1, 1), 0),
+                            (('requests', 1, 2), 0), (('requests', 1), [0, 1])):
             result = copy.deepcopy(generation())
             target = result
             for key in path[:-1]:

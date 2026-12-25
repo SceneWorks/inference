@@ -1790,8 +1790,8 @@ impl AttentionOp {
     }
 
     /// The attention of one piece of a Glimmer Q8 prompt, cut by position. Its rounding is that of
-    /// [`Self::attend_grouped_fp32`]: FP32 sums on every Mac and one BF16 rounding, without a wait and
-    /// without widened copies. A row's bits depend on its piece, so a caller that needs the bits of a
+    /// [`Self::attend_grouped_fp32`]: FP32 sums on every Mac and one BF16 rounding, without
+    /// widened copies. A row's bits depend on its piece, so a caller that needs the bits of a
     /// lone step takes the grouped route. It takes less memory than [`grouped_fp32_workspace`], which
     /// still prices a piece.
     ///
@@ -1812,18 +1812,41 @@ impl AttentionOp {
         if window <= 0 || queries.shape()[0] != 1 || !crate::prompt_attention::available() {
             return Self::attend_grouped_fp32(queries, keys, values, scale, mask, false, check);
         }
-        check()?;
+        if values.shape() != keys.shape() {
+            return Err("invalid prompt attention shapes".into());
+        }
         // The keys start with the first one that a row of the piece sees, so older keys that a cache
         // still holds cannot move the blocks of keys.
         let (rows, width) = (queries.shape()[2], keys.shape()[2]);
         let start = (width.saturating_sub(rows) + 1)
             .saturating_sub(window)
             .max(0);
-        let seen = |a: &Array| match start {
-            0 => Ok(a.clone()),
-            _ => a.try_index((.., .., start.., ..)),
-        };
-        crate::prompt_attention::attention(queries, &seen(keys)?, &seen(values)?, scale, window)
+        // A launch of whole blocks of rows repeats the bits those rows have in one launch: their first
+        // key stays where it is, and they never see the keys left out after their last one.
+        let step = crate::prompt_attention::launch_rows(width - start);
+        let mut unfinished = crate::exec_policy::Unfinished::new(1);
+        let mut pieces = Vec::new();
+        for first in (0..rows).step_by(step as usize) {
+            check()?;
+            let end = first.saturating_add(step).min(rows);
+            let tokens = start..width - (rows - end);
+            let out = crate::prompt_attention::attention(
+                &queries.try_index((.., .., first..end, ..))?,
+                &keys.try_index((.., .., tokens.clone(), ..))?,
+                &values.try_index((.., .., tokens, ..))?,
+                scale,
+                window,
+            )?;
+            if step < rows {
+                // Each has a command buffer of its own, and a cancelled prompt stops between them.
+                unfinished.submit([&out], &out)?;
+            }
+            pieces.push(out);
+        }
+        if pieces.len() == 1 {
+            return Ok(pieces.remove(0));
+        }
+        Ok(concatenate_axis(&pieces.iter().collect::<Vec<_>>(), 2)?)
     }
 
     /// Kernel-aware LLM attention over `[B, H, Sq, D]` with native GQA and prefill tiling
