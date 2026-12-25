@@ -370,11 +370,14 @@ def observed_endpoint(directory, plan, endpoint):
         demand(record["memory"] == {"source": "mlx_allocator", "peak": "backend_high_water"} and
                len(record["memory_requests"]) == 1, "missing native MLX memory readings")
         admission = [record["memory_requests"][0]["admission_told_bytes"]]
+        pool = {}
     else:
         demand(record["memory"] == {"source": "cuda_allocators_in_use", "peak": "backend_high_water"} and
                record["admission_told_bytes"][0] == cap and len(record["admission_told_bytes"]) == 2,
                "missing native CUDA memory readings")
         admission = record["admission_told_bytes"][1:]
+        pool = {"conversation_pool_reserved_peak_bytes": number(record["last_request_pool_reserved_bytes_peak"],
+                                                                "request pool peak", integer=True, positive=True)}
     demand(len(admission) == 1 and type(admission[0]) is int and 0 < admission[0] <= cap,
            "missing request-time operational memory scope")
     # Use the existing observed-memory schema names but this fixture's own request budget.
@@ -393,7 +396,7 @@ def observed_endpoint(directory, plan, endpoint):
     files = {str(path.relative_to(directory.parent)).replace("\\", "/"): sha256(path) for path in
              (directory / f"{name}.json" for name in ("request", "scenario", "run", "record", "policy"))}
     return {"evidence": "measured", "mode": request["mode"], "settled": settled, "committed": committed,
-            "memory": memory | {"load_estimate": record["load_estimate"], "load_estimate_evidence": "estimated", "load_admission_cap_bytes": record["load_admission_cap_bytes"],
+            "memory": memory | pool | {"load_estimate": record["load_estimate"], "load_estimate_evidence": "estimated", "load_admission_cap_bytes": record["load_admission_cap_bytes"],
                                 "physical_admission_cap_bytes": record["physical_admission_cap_bytes"],
                                 "requests_available_bytes": admission, "source": record["memory"],
                                 "whole_process_guard": run["supervision"]},

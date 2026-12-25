@@ -132,7 +132,7 @@ class GlimmerMemoryTests(unittest.TestCase):
                 "load_seconds": 1, "memory": {"source": "cuda_allocators_in_use" if cuda else "mlx_allocator", "peak": "backend_high_water"}}
             if cuda:
                 record.update(glimmer_cuda_device={"ordinal": 0, "uuid": uuid, "visibility": uuid, "compute_capability": [12, 0]},
-                              admission_told_bytes=[cap, cap-100])
+                              admission_told_bytes=[cap, cap-100], last_request_pool_reserved_bytes_peak=150)
             else:
                 record.update(metal_device={"active_stream": "mlx-metal"},
                               mlx_switches=dict.fromkeys(("gdn", "pipelining", "device_sampler", "fused_rotation"), True),
@@ -182,6 +182,8 @@ class GlimmerMemoryTests(unittest.TestCase):
                 self.fake_pair(directory, backend, adapted=False, draft=False)
                 receipt = memory.verify_pair(directory)
                 self.assertEqual(receipt["endpoints"]["resident"]["evidence"], "measured")
+                self.assertEqual(receipt["endpoints"]["optimized"]["memory"].get("conversation_pool_reserved_peak_bytes"),
+                                 150 if backend == "candle-cuda" else None)
                 run_path = directory / "optimized/run.json"
                 original = memory.load(run_path)
                 mutations = [lambda r: r["supervision"].update(device_claim={}),
@@ -207,6 +209,11 @@ class GlimmerMemoryTests(unittest.TestCase):
                     changed["glimmer_cuda_device"]["ordinal"] = 1
                     memory.dump(record_path, changed)
                     with self.assertRaises(ValueError):
+                        memory.verify_pair(directory)
+                    del changed["last_request_pool_reserved_bytes_peak"]
+                    changed["glimmer_cuda_device"]["ordinal"] = 0
+                    memory.dump(record_path, changed)
+                    with self.assertRaises(KeyError):
                         memory.verify_pair(directory)
                     memory.dump(record_path, original_record)
                 self.assertEqual(memory.verify_pair(directory), receipt)
