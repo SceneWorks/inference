@@ -48,7 +48,7 @@ pub(super) fn apply(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
 /// that it can differentiate, and a proof that captures their results keeps them too.
 pub(super) fn one_launch(operands: &[&Tensor]) -> bool {
     #[cfg(all(test, feature = "model-inference-proof"))]
-    if super::glimmer_components::separate_qk() {
+    if super::glimmer_components::separate_qk() || crate::glimmer_phases::separates_qk() {
         return false;
     }
     operands[0].device().is_cuda()

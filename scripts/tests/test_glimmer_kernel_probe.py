@@ -146,9 +146,42 @@ def pool_generation():
                 requests=dict(pool_cases=cases, exits=value['requests']['exits']))
 
 
+WORK = tuple(probe.WORK_POLICIES)
+
+
+def work_request(policy=WORK[0]):
+    _, build, mode, tier = probe.WORK_POLICIES[policy]
+    return dict(request(), policy=policy, build=build, mode=mode, draft_tier=tier,
+                base_reference=fixtures.p.BF16 if build == 'bf16' else dict(fixtures.p.BF16, artifact_id=2))
+
+
+def work_generation():
+    """A step takes 70 before, 62 with one launch each, 68 in place and 60 after, and 5 more after another kind."""
+    times = dict(before=70, one_launch=62, in_place=68, after=60)
+
+    def run(kind, number, draft):
+        steps, previous = [], None
+        for work in (probe.mixed_work(number) if kind == 'mixed' else [kind]*(12 if draft else probe.STEPS)):
+            separate, copied = probe.WORK[work]
+            steps.append(clock(times[work]+(5 if previous != work else 0), False, rows=4 if draft else 1, accepted=3 if draft else 0,
+                               draft_rows=16 if draft else 0, work=work, separate_qk=52*separate, copied_kv=52*copied))
+            previous = work
+        return dict(work=kind, round=number, draft=draft, prompt_tokens=300, prefix_hit_tokens=256, token_ids=[1, 2],
+                    clock=dict(split=False, prefill=clock(800, False), steps=steps))
+
+    plain = ('before', 'one_launch', 'mixed', 'in_place', 'after')
+    order = [('before', 0, True), ('after', 0, True), ('after', 1, True), ('before', 1, True)]
+    order += [(kind, number, False) for number in range(4) for kind in plain[number:]+plain[:number]]
+    logits = [dict(work=work, draft=draft, values=2*202048, differing=0)
+              for draft, works in ((False, times), (True, ('before', 'after'))) for work in works]
+    value = generation()
+    return dict(value, one_matrix=dict(environment=value['one_matrix']['environment']),
+                requests=[copy.deepcopy(dict(case=name, runs=[run(*one) for one in order], logits=logits)) for name in ('short', 'long')])
+
+
 class KernelProbe(unittest.TestCase):
     def test_exact_routes_use_one_guarded_card_and_refuse_other_requests(self):
-        for req in (*map(request, probe.POLICIES), *map(packed_request, PACKED), *map(pool_request, POOL)):
+        for req in (*map(request, probe.POLICIES), *map(packed_request, PACKED), *map(pool_request, POOL), *map(work_request, WORK)):
             policy = req['policy']
             _, guard, runner = g.exact_request('draft', req, fixtures.SOURCE)
             self.assertEqual(g.quant_native.REGISTERED_CUDA_CARDS[guard['cudaDeviceUuid']], 1)
@@ -431,6 +464,57 @@ class KernelProbe(unittest.TestCase):
         source = text.split('const POOL_CASES: ', 1)[1].split('= ', 1)[1].split(';', 1)[0].replace('&', '')
         self.assertEqual([dict(case=name, max_new_tokens=tokens) for name, tokens in ast.literal_eval(source)], probe.POOL_CASES)
         self.assertIn(f'const READING: usize = {probe.READING};', text)
+
+    def test_the_before_after_probe_reports_the_time_that_each_change_saves(self):
+        value = work_generation()
+        value['requests'][1]['logits'][3]['differing'] = 7
+        result = probe.summarize(work_request(), value)
+        self.assertIs(result['accepted'], False)
+        short, long = result['cases']
+        self.assertEqual((short['prompt_tokens'], short['prefix_hit_tokens'], short['same_tokens']), (300, [256], True))
+        self.assertEqual([row['differing'] for row in long['logits']], [0, 0, 0, 7, 0, 0])
+        rows = {(r['draft'], r['mixed'], r['place'], r['work']): (r['rows'], r['steps'], r['median_ns'], r['saved_ns']) for r in short['steps']}
+        for work, median in dict(before=70, one_launch=62, in_place=68, after=60).items():
+            self.assertEqual(rows[False, False, 'after_prefill', work], (1, 4, median+5, None))
+            self.assertEqual(rows[False, False, 'later', work], (1, 188, median, 70-median))
+            self.assertEqual(rows[False, True, 'after_prefill', work], (1, 1, median+5, None))
+            self.assertEqual(rows[False, True, 'first', work], (1, 7, median+5, None))
+            self.assertEqual(rows[False, True, 'later', work], (1, 40, median, 70-median))
+        self.assertEqual(rows[True, False, 'later', 'after'], (4, 22, 60, 10))
+        self.assertEqual(len(rows), 8+12+4)
+        value['requests'][0]['runs'][-1]['token_ids'] = [3]
+        self.assertIs(probe.summarize(work_request(), value)['cases'][0]['same_tokens'], False)
+
+    def test_wrong_before_after_measurements_refuse(self):
+        def runs(v): return v['requests'][0]['runs']
+        def step(v, run=4): return runs(v)[run]['clock']['steps'][3]
+        def logits(v): return v['requests'][0]['logits']
+        changes = (lambda v: v['requests'].pop(), lambda v: v['requests'].reverse(), lambda v: runs(v).pop(),
+                   lambda v: runs(v)[4].update(work='after'), lambda v: runs(v)[4].update(round=1), lambda v: runs(v)[4].update(draft=True),
+                   lambda v: runs(v)[4]['clock']['steps'].pop(), lambda v: runs(v)[4]['clock'].update(split=True),
+                   lambda v: runs(v)[4].update(prefix_hit_tokens=301), lambda v: step(v).update(work='after'),
+                   lambda v: step(v).update(separate_qk=0), lambda v: step(v).update(copied_kv=51), lambda v: step(v).update(rows=2),
+                   lambda v: step(v, 0).update(rows=0), lambda v: step(v).update(total_ns=0), lambda v: logits(v).pop(),
+                   lambda v: logits(v)[0].update(work='after'), lambda v: logits(v)[4].update(draft=False),
+                   lambda v: logits(v)[0].update(values=5), lambda v: logits(v)[0].update(differing=2*202048+1),
+                   lambda v: v['one_matrix'].update(matrices=[]))
+        for index, change in enumerate(changes):
+            value = work_generation()
+            change(value)
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                probe.summarize(work_request(), value)
+
+    def test_the_before_after_native_body_uses_the_same_plan(self):
+        self.assertEqual(probe.mixed_work(0)[::6], ['before', 'one_launch', 'in_place', 'after']*2)
+        self.assertEqual(probe.mixed_work(1)[::6], ['one_launch', 'before', 'after', 'in_place']*2)
+        crate = g.ROOT/'crates/llm/candle-llm/src'
+        text = (crate/'provider/glimmer/tests/native/kernel_probe/before_after.rs').read_text(encoding='utf-8')
+        def constant(name): return ast.literal_eval(text.split(f'const {name}: ', 1)[1].split('= ', 1)[1].split(';', 1)[0])
+        names = (crate/'glimmer_phases.rs').read_text(encoding='utf-8').split('[self as usize]', 1)[0].rsplit('["', 1)[1]
+        for policy in WORK:
+            self.assertEqual(probe.route('draft', work_request(policy)), dict(
+                work=ast.literal_eval('["'+names), cases=[name for name, _ in constant('PROMPTS')], steps=constant('STEPS'),
+                visit=constant('VISIT'), rounds=constant('ROUNDS'), draft_rounds=constant('DRAFT_ROUNDS')))
 
     def test_wrong_measurements_refuse(self):
         def matrices(v): return v['one_matrix']['matrices']

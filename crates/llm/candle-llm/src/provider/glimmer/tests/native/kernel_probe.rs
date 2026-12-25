@@ -16,6 +16,7 @@ use std::{
     time::Instant,
 };
 
+mod before_after;
 mod packed;
 mod pool_price;
 
@@ -84,6 +85,9 @@ pub(super) fn validate(proof: &NativeProof) {
     assert_eq!(proof.request["offload_policy"], "resident");
     if pool_price::selected(proof) {
         return pool_price::validate(proof);
+    }
+    if before_after::selected(proof) {
+        return before_after::validate(proof);
     }
     let cases = CASES.map(|(name, tokens)| json!({"case":name,"max_new_tokens":tokens}));
     if packed::selected(proof) {
@@ -768,7 +772,7 @@ pub(super) fn one_matrix(proof: &NativeProof) -> Value {
     let build = proof.request["build"].as_str().unwrap();
     let mut device = crate::device::select_glimmer_device().unwrap();
     assert!(device.is_cuda());
-    if packed::selected(proof) || pool_price::selected(proof) {
+    if packed::selected(proof) || pool_price::selected(proof) || before_after::selected(proof) {
         return json!({"environment":environment(&device)});
     }
     if build == "candle_q8" {
@@ -831,6 +835,9 @@ pub(super) fn requests(proof: &NativeProof, provider: &LlamaProvider, device: &D
     let Decoder::Causal(model) = &provider.model else {
         panic!("expected causal decoder")
     };
+    if before_after::selected(proof) {
+        return before_after::measure(proof, provider, device);
+    }
     if pool_price::selected(proof) {
         let cases = pool_price::measure(proof, provider, model, device);
         return json!({"pool_cases":cases,"exits":exits(proof, provider, device)});

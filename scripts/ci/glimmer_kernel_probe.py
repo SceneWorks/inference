@@ -14,7 +14,7 @@ from scripts.ci import model_inference_proofs as native
 from scripts.ci.sensenova_loop_assets import digest, write
 from scripts.media_campaign_supervisor import canonical
 
-SCHEMA = 'glimmer-kernel-probe-diagnostic-v8'
+SCHEMA = 'glimmer-kernel-probe-diagnostic-v9'
 FIELD = 'kernel_probe'
 SAMPLES = 41
 INPUTS = 16
@@ -85,6 +85,20 @@ POOL_POLICIES = {
     'glimmer-draft-native-pool-probe-w4a16-q4kv-gpu1-v1': (1, 'int4', 'w4a16-q4kv', 'int4'),
     'glimmer-draft-native-pool-probe-nvfp4kv-gpu1-v1': (1, 'nvfp4', 'mixed-nvfp4kv', 'nvfp4'),
 }
+# The before/after probe (SW-7689): one launch each for Q and K, and K and V read in place.
+WORK_POLICIES = {
+    'glimmer-draft-native-before-after-probe-bf16-gpu1-v1': (1, 'bf16', 'native-bf16kv', 'bf16'),
+    'glimmer-draft-native-before-after-probe-w4a8-q4kv-gpu1-v1': (1, 'int4', 'w4a8-q4kv', 'int4'),
+}
+# The kinds of work, and whether a layer of each does Q and K separately and copies K and V.
+WORK = dict(before=(True, True), one_launch=(False, True), in_place=(True, False), after=(False, False))
+WORK_CASES = ('short', 'long')
+STEPS, VISIT, ROUNDS, DRAFT_ROUNDS, LAYERS = 48, 6, 4, 2, 52
+WORK_NOTES = ('before is the work of commit e25d851de, run by the present program. one_launch and in_place have one of the two changes, and after has both.',
+              'A request does one kind of work, or, when mixed, visits all four for six steps each. first is a step after one of another kind, '
+              'later a step after one of its own kind, and after_prefill the first of a request. The native result keeps every step.',
+              'saved_ns is the median of the before steps less that of the kind, over later steps of the same requests, prompt and row count.',
+              'differing counts the logits of all tokens that change against a plain request with the work before, prompt included.')
 PACKED_PRODUCTS = {'q_proj': (4096, 6656), 'k_proj': (256, 6656), 'o_proj': (6656, 4096), 'mlp_gate': (19968, 6656),
                    'mlp_down': (6656, 19968), 'lm_head': (202048, 6656)}
 # The W4A4 products, whose launches always have whole tiles of rows.
@@ -132,20 +146,23 @@ REPORT_BYTES = 16*1024**2
 SOURCES = ('scripts/ci/glimmer_kernel_probe.py', 'scripts/ci/glimmer_nvfp4_draft_parity.py',
            'crates/llm/candle-llm/src/glimmer_phases.rs', 'crates/llm/candle-llm/src/provider/glimmer/tests/native.rs',
            'crates/llm/candle-llm/src/provider/glimmer/tests/native/kernel_probe.rs',
+           'crates/llm/candle-llm/src/provider/glimmer/tests/native/kernel_probe/before_after.rs',
            'crates/llm/candle-llm/src/provider/glimmer/tests/native/kernel_probe/packed.rs',
            'crates/llm/candle-llm/src/provider/glimmer/tests/native/kernel_probe/pool_price.rs',
            'crates/llm/candle-llm/src/modelopt/glimmer.rs', 'crates/layers/candle-layers/src/glimmer_int4.rs',
            'crates/layers/candle-layers/src/attention.rs',
            'crates/kernels/candle-quant-kernels/src/cuda_mempool.rs', 'crates/kernels/candle-quant-kernels/src/pool_retention.rs',
            'crates/llm/candle-llm/src/provider/glimmer.rs',
+           'crates/llm/candle-llm/src/models/llama.rs', 'crates/llm/candle-llm/src/models/llama/glimmer_rms.rs',
+           'crates/llm/candle-llm/src/primitives/kv_cache.rs', 'crates/llm/candle-llm/src/primitives/step_kv_cache.rs',
            'crates/kernels/candle-quant-kernels/src/nvfp4_gemv.cu', 'crates/kernels/candle-quant-kernels/src/nvfp4_weight.rs',
-           *(f'crates/kernels/candle-quant-kernels/src/{name}.{kind}' for name in ('moe_gemv', 'block_gemv', 'decode_attention')
+           *(f'crates/kernels/candle-quant-kernels/src/{name}.{kind}' for name in ('moe_gemv', 'block_gemv', 'decode_attention', 'glimmer_rms')
              for kind in ('cu', 'rs')))
 
 
 def placement(policy):
     """The card, build, mode and draft tier of a probe policy, or None."""
-    return POLICIES[policy][:4] if policy in POLICIES else (PACKED_POLICIES | POOL_POLICIES).get(policy)
+    return POLICIES[policy][:4] if policy in POLICIES else (PACKED_POLICIES | POOL_POLICIES | WORK_POLICIES).get(policy)
 
 
 def route(kind, request):
@@ -160,6 +177,8 @@ def route(kind, request):
         raise ValueError('the Glimmer kernel probe requires its exact resident draft build without an adapter')
     if request['policy'] in POOL_POLICIES:
         return dict(pool_cases=POOL_CASES)
+    if request['policy'] in WORK_POLICIES:
+        return dict(work=list(WORK), cases=list(WORK_CASES), steps=STEPS, visit=VISIT, rounds=ROUNDS, draft_rounds=DRAFT_ROUNDS)
     if request['policy'] in PACKED_POLICIES:
         return dict(products=list(PACKED_PRODUCTS), tile_products=TILE_PRODUCTS[build], cases=CASES, samples=SAMPLES, inputs=INPUTS,
                     shared_rows=SHARED_ROWS, tile=TILE, piece=PIECE, key_tiles=KEY_TILES, sweeps=SWEEPS, burst=BURST,
@@ -387,6 +406,56 @@ def read_pool_cases(values):
     return summary
 
 
+def mixed_work(number):
+    """The work of each step of a mixed request. Odd rounds visit the kinds backwards."""
+    return [list(WORK)[(step//VISIT*(3 if number % 2 else 1)+number) % 4] for step in range(STEPS)]
+
+
+def read_work_case(result, name):
+    """The step times of each kind of work by request, row count and place, and the logits that it changes."""
+    exact(result, ('case', 'runs', 'logits'), 'before/after case')
+    if result['case'] != name:
+        raise ValueError('wrong before/after case')
+    ends, kinds = ('before', 'after'), ('before', 'one_launch', 'mixed', 'in_place', 'after')
+    expected = [(ends[(at+number) % 2], number, True) for number in range(DRAFT_ROUNDS) for at in range(2)]
+    expected += [(kinds[(at+number) % 5], number, False) for number in range(ROUNDS) for at in range(5)]
+    groups, texts, reused = {}, [], []
+    for (kind, number, draft), run in zip(expected, result['runs'], strict=True):
+        exact(run, ('work', 'round', 'draft', 'prompt_tokens', 'prefix_hit_tokens', 'token_ids', 'clock'), 'before/after run')
+        exact(run['clock'], ('split', 'prefill', 'steps'), 'run clock')
+        steps = run['clock']['steps']
+        if [run['work'], run['round'], run['draft'], run['clock']['split']] != [kind, number, draft, False] or not draft and len(steps) != STEPS:
+            raise ValueError('wrong before/after run')
+        reused.append(count(run['prefix_hit_tokens'], 0, count(run['prompt_tokens'], 1)))
+        read_clock(run['clock']['prefill'], False)
+        plan, previous = mixed_work(number) if kind == 'mixed' else [kind]*STEPS, None
+        for work, step in zip(plan, steps):
+            read_clock(step, False, ('rows', 'accepted', 'draft_rows', 'work', 'separate_qk', 'copied_kv'))
+            rows = count(step['rows'], 1)
+            # One forward of all layers, in blocks too.
+            done = [count(step[part]) for part in ('separate_qk', 'copied_kv')]
+            if step['work'] != work or done != [LAYERS*part for part in WORK[work]] or not draft and rows != 1:
+                raise ValueError('a timed step did not do its own work')
+            place = 'after_prefill' if previous is None else 'later' if previous == work else 'first'
+            groups.setdefault((draft, kind == 'mixed', rows, place, work), []).append(step['total_ns'])
+            previous = work
+        texts.append(run['token_ids'])
+    steps = []
+    for (draft, mixed, rows, place, work), times in groups.items():
+        base = groups.get((draft, mixed, rows, place, 'before'))
+        saved = statistics.median(base)-statistics.median(times) if base and place == 'later' else None
+        steps.append(dict(draft=draft, mixed=mixed, rows=rows, place=place, work=work, steps=len(times), median_ns=statistics.median(times),
+                          min_ns=min(times), max_ns=max(times), saved_ns=saved))
+    logits = [dict(work=work, draft=draft) for draft, works in ((False, WORK), (True, ends)) for work in works]
+    for value, own in zip(result['logits'], logits, strict=True):
+        exact(value, ('work', 'draft', 'values', 'differing'), 'logits')
+        if dict(work=value['work'], draft=value['draft']) != own or count(value['values'], 1) % WIDTHS['lm_head.weight'][0]:
+            raise ValueError('wrong before/after logits')
+        count(value['differing'], 0, value['values'])
+    return dict(case=name, prompt_tokens=result['runs'][0]['prompt_tokens'], prefix_hit_tokens=sorted(set(reused)),
+                same_tokens=all(ids == texts[0] for ids in texts), logits=result['logits'], steps=steps)
+
+
 def read_case(result, case):
     exact(result, ('case', 'same_tokens', 'runs'), 'case')
     if result['case'] != case['case'] or type(result['same_tokens']) is not bool or not isinstance(result['runs'], list):
@@ -512,7 +581,8 @@ def summarize(request, generation):
     exact(generation, ('accepted', 'one_matrix', 'requests'), 'generation')
     one = generation['one_matrix']
     pool_probe = request['policy'] in POOL_POLICIES
-    exact(one, ('environment',) if packed_probe or pool_probe else ('environment', 'matrices', 'attention'), 'one matrix')
+    work_probe = request['policy'] in WORK_POLICIES
+    exact(one, ('environment',) if packed_probe or pool_probe or work_probe else ('environment', 'matrices', 'attention'), 'one matrix')
     environment = one['environment']
     exact(environment, ('cublas_version', 'gpu', 'compute_capability'), 'environment')
     count(environment['cublas_version'], 1)
@@ -521,6 +591,9 @@ def summarize(request, generation):
         raise ValueError('wrong kernel probe result')
     for part in environment['compute_capability']:
         count(part)
+    if work_probe:
+        return dict(accepted=False, environment=environment, notes=WORK_NOTES,
+                    cases=[read_work_case(result, name) for result, name in zip(generation['requests'], WORK_CASES, strict=True)])
     if pool_probe:
         exact(generation['requests'], ('pool_cases', 'exits'), 'pool probe')
         return dict(accepted=False, environment=environment, phase_notes=PHASE_NOTES,

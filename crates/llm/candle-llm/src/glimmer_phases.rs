@@ -35,9 +35,36 @@ const NAMES: [&str; 8] = [
     "readback",
 ];
 
+/// Which work of a decode step runs as it did before SW-7689 joined the launches of Q and K and
+/// read K and V in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Work {
+    /// Separate launches for Q and K, and copies of K and V.
+    Before,
+    /// One launch each for Q and K, and copies of K and V.
+    OneLaunch,
+    /// Separate launches for Q and K, and K and V in place.
+    InPlace,
+    After,
+}
+
+impl Work {
+    pub(crate) const ALL: [Self; 4] = [Self::Before, Self::OneLaunch, Self::InPlace, Self::After];
+
+    pub(crate) fn name(self) -> &'static str {
+        ["before", "one_launch", "in_place", "after"][self as usize]
+    }
+}
+
 struct Clock {
     device: Device,
     split: bool,
+    /// The work of the prompt and then of each decode step of [`capture_work`].
+    work: Vec<Work>,
+    /// Layers of the open step that normalized and rotated Q and K one operation at a time.
+    separate_qk: usize,
+    /// Layers of the open step that copied K and V.
+    copied_kv: usize,
     open: bool,
     started: Instant,
     last: Instant,
@@ -61,6 +88,8 @@ impl Clock {
         self.spent = Default::default();
         self.tiles = 0;
         self.draft_rows = 0;
+        self.separate_qk = 0;
+        self.copied_kv = 0;
         self.open = true;
         self.started = Instant::now();
         self.last = self.started;
@@ -121,6 +150,51 @@ fn with(f: impl FnOnce(&mut Clock)) {
 
 /// Time one request: from here to its first token, then every decode step.
 pub(crate) fn capture<T>(device: &Device, split: bool, run: impl FnOnce() -> T) -> (T, Value) {
+    record(device, split, Vec::new(), run)
+}
+
+/// An unsplit [`capture`] whose prompt and decode steps do the `work` of their place.
+pub(crate) fn capture_work<T>(
+    device: &Device,
+    work: Vec<Work>,
+    run: impl FnOnce() -> T,
+) -> (T, Value) {
+    record(device, false, work, run)
+}
+
+/// The work of the open prompt or decode step.
+fn work() -> Work {
+    ACTIVE.with_borrow(|active| {
+        let step = active
+            .as_ref()
+            .filter(|clock| clock.open)
+            .and_then(|clock| {
+                let at = clock.prefill.as_ref().map_or(0, |_| 1 + clock.steps.len());
+                clock.work.get(at).copied()
+            });
+        step.unwrap_or(Work::After)
+    })
+}
+
+pub(crate) fn separates_qk() -> bool {
+    matches!(work(), Work::Before | Work::InPlace)
+}
+
+/// A layer did the separate operations on Q and K.
+pub(crate) fn note_separate_qk() {
+    with(|clock| clock.separate_qk += 1);
+}
+
+/// Whether this layer copies K and V before a decode step's attention.
+pub(crate) fn copies_kv() -> bool {
+    let copies = matches!(work(), Work::Before | Work::OneLaunch);
+    if copies {
+        with(|clock| clock.copied_kv += 1);
+    }
+    copies
+}
+
+fn record<T>(device: &Device, split: bool, work: Vec<Work>, run: impl FnOnce() -> T) -> (T, Value) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -132,6 +206,9 @@ pub(crate) fn capture<T>(device: &Device, split: bool, run: impl FnOnce() -> T) 
     let mut clock = Clock {
         device: device.clone(),
         split,
+        work,
+        separate_qk: 0,
+        copied_kv: 0,
         open: false,
         started: now,
         last: now,
@@ -171,6 +248,11 @@ pub(crate) fn step_end(rows: usize, accepted: usize) {
         step["rows"] = json!(rows);
         step["accepted"] = json!(accepted);
         step["draft_rows"] = json!(clock.draft_rows);
+        if let Some(work) = clock.work.get(1 + clock.steps.len()) {
+            step["work"] = json!(work.name());
+            step["separate_qk"] = json!(clock.separate_qk);
+            step["copied_kv"] = json!(clock.copied_kv);
+        }
         clock.steps.push(step);
     });
 }
@@ -258,4 +340,36 @@ fn glimmer_phase_clock_charges_the_innermost_phase_and_keeps_draft_work_whole() 
         }
     }
     assert!(ACTIVE.with_borrow(Option::is_none));
+}
+
+#[test]
+fn glimmer_work_applies_to_its_own_step() {
+    let flags = || (separates_qk(), copies_kv());
+    assert_eq!(flags(), (false, false));
+    let ((), clock) = capture_work(&Device::Cpu, Work::ALL.to_vec(), || {
+        assert_eq!(flags(), (true, true), "the prompt");
+        first_token();
+        for expected in [(false, true), (true, false), (false, false), (false, false)] {
+            assert_eq!(flags(), (false, false), "between steps");
+            step_start();
+            assert_eq!(flags(), expected);
+            if expected.0 {
+                note_separate_qk();
+            }
+            step_end(1, 0);
+        }
+    });
+    assert_eq!(flags(), (false, false));
+    let steps = clock["steps"].as_array().unwrap();
+    for (step, (name, separate, copied)) in
+        steps
+            .iter()
+            .zip([("one_launch", 0, 1), ("in_place", 1, 0), ("after", 0, 0)])
+    {
+        assert_eq!(
+            (&step["work"], &step["separate_qk"], &step["copied_kv"]),
+            (&json!(name), &json!(separate), &json!(copied))
+        );
+    }
+    assert!(steps[3].get("work").is_none());
 }

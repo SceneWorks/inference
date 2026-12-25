@@ -6942,6 +6942,22 @@ fn glimmer_scale_query(normalized: &Tensor) -> Result<Tensor> {
         .to_dtype(normalized.dtype())?)
 }
 
+/// The copies that a decode step made of K and V before SW-7689: a wrapped ring in the order of its
+/// positions, and then the columns from `skipped` on. Only a probe makes them.
+#[cfg(all(test, feature = "model-inference-proof"))]
+fn ordered_copy(kv: &StoredKv, skipped: usize) -> Result<StoredKv> {
+    let HeldColumns { at, len } = kv.held;
+    let part = |buffer: &Tensor| -> Result<Tensor> {
+        let to_end = len.min(buffer.dim(2)? - at);
+        let mut held = buffer.narrow(2, at, to_end)?;
+        if to_end < len {
+            held = Tensor::cat(&[&held, &buffer.narrow(2, 0, len - to_end)?], 2)?;
+        }
+        Ok(held.narrow(2, skipped, len - skipped)?.contiguous()?)
+    };
+    StoredKv::whole(&part(&kv.keys)?, &part(&kv.values)?)
+}
+
 /// Normalize Q and K, scale Q and rotate both, one operation at a time. Training differentiates
 /// these, and `glimmer_rms::arrange` repeats their bits on CUDA.
 fn glimmer_separate_qk(
@@ -7169,6 +7185,8 @@ impl LlamaAttention {
             (q, k) = if glimmer_rms::one_launch(&[&q, &k, unit, cos, sin]) {
                 glimmer_rms::arrange(&q, &k, unit, tables, self.eps)?
             } else {
+                #[cfg(all(test, feature = "model-inference-proof"))]
+                crate::glimmer_phases::note_separate_qk();
                 glimmer_separate_qk(&q, &k, unit, tables, self.eps)?
             };
         } else {
@@ -7362,6 +7380,15 @@ impl LlamaAttention {
             softcap: None,
             window,
         };
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        if crate::glimmer_phases::copies_kv() {
+            let kv = ordered_copy(kv, skipped)?;
+            return self.launch_glimmer_fixed(q, &kv, starts, pads, |q, k, v, start, pads| {
+                candle_layers::attention::AttentionOp::attend_decode_from(
+                    q, k, v, start, first, pads, spec,
+                )
+            });
+        }
         self.launch_glimmer_fixed(q, kv, starts, pads, |q, k, v, start, pads| {
             candle_layers::attention::AttentionOp::attend_decode_stored(
                 q,
@@ -7397,10 +7424,17 @@ impl LlamaAttention {
             softcap: None,
             window: None,
         };
-        let held = kv.stored().held;
+        let stored = kv.stored();
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let copy = crate::glimmer_phases::copies_kv()
+            .then(|| ordered_copy(stored, 0))
+            .transpose()?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let stored = copy.as_ref().unwrap_or(stored);
+        let held = stored.held;
         self.launch_glimmer_fixed(
             q,
-            kv.stored(),
+            stored,
             starts,
             pads,
             |q, codes, metadata, start, pads| {
@@ -8805,6 +8839,21 @@ pub(crate) mod tests {
                     let starts = glimmer_attention_starts(base, rows, &Device::Cpu)?;
                     let wrapped = a.attend_glimmer_fixed(&q, &ring, base, &starts, None)?;
                     assert_eq!(bits(&wrapped)?, bits(&block)?, "row {at} of {size} first");
+                    // The probe's copies, as every step made them before.
+                    #[cfg(feature = "model-inference-proof")]
+                    {
+                        use crate::glimmer_phases as phases;
+                        let work = vec![phases::Work::Before; 2];
+                        let (copied, clock) = phases::capture_work(&Device::Cpu, work, || {
+                            phases::first_token();
+                            phases::step_start();
+                            let copied = a.attend_glimmer_fixed(&q, &ring, base, &starts, None);
+                            phases::step_end(rows, 0);
+                            copied
+                        });
+                        assert_eq!(bits(&copied?)?, bits(&block)?);
+                        assert_eq!(clock["steps"][0]["copied_kv"], 1);
+                    }
                 }
                 for row in 0..rows {
                     let at = base + row;
