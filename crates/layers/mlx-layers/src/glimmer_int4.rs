@@ -161,7 +161,7 @@ fn unpack_kernel(
 
 /// The tiles of a prefill's matrix that may be unfinished while the next one is built. A tile's
 /// weights take 16 MiB in FP32, and the price holds eight times that.
-const TILES_AHEAD: usize = 3;
+pub const TILES_AHEAD: usize = 3;
 
 fn decode(
     format: Format,

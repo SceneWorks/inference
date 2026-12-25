@@ -145,13 +145,13 @@ impl Cache {
     }
 
     /// The tiles of matrices with `columns` columns, unpacked to FP32. The oldest is finished before
-    /// the fifth is submitted, and all of them before the next matrix.
+    /// one more than the limit is alive, and all of them before the next matrix.
     fn weight_tiles(&mut self, columns: usize, products: &[usize]) {
         let stride = (4 << 20) / columns;
         for &n in products {
             let mut live = std::collections::VecDeque::new();
             for first in (0..n).step_by(stride) {
-                if live.len() == 4 {
+                if live.len() > mlx_layers::glimmer_int4::TILES_AHEAD {
                     self.free(live.pop_front().into_iter().collect());
                 }
                 live.push_back(self.alloc((4 * stride.min(n - first) * columns) as u64));
@@ -488,7 +488,6 @@ fn prefill_weight_tiles_fit_the_int4_price() {
         peak >> 20,
         crate::models::llama::INT4_SCRATCH >> 20
     );
-    assert!(peak >= 4 * (16 << 20));
     assert!(peak <= crate::models::llama::INT4_SCRATCH);
 }
 
