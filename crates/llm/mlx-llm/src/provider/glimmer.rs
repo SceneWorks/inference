@@ -1367,6 +1367,55 @@ mod tests {
         }
     }
 
+    /// The sums of a prompt piece's packed attention fit beside the weight tiles, which MLX may keep in
+    /// its cache.
+    #[test]
+    fn glimmer_int4_prompt_attention_fits_the_price() {
+        use g::int4::Execution::{W4A16, W4A8};
+        let raw = serde_json::from_str(include_str!(
+            "../../../../contracts/core-llm/src/glimmer/config.json"
+        ))
+        .unwrap();
+        let cfg = ModelConfig::from_json(&raw).unwrap();
+        for activation in [W4A8, W4A16] {
+            let mode = g::source::Mode::Int4 {
+                activation,
+                kv: g::source::Kv::Int4,
+            };
+            let mut least = (u64::MAX, 0);
+            for prompt in (1..=CUT).chain([8_576, 17_161, 51_456, g::MAX_POSITION_EMBEDDINGS - 1]) {
+                let (rows, total) = (prefill_rows(prompt, 0), prompt as u64 + 1);
+                let price = |layers, packed| {
+                    let geometry = LlmMemoryGeometry {
+                        layers,
+                        ..proof_geometry()
+                    };
+                    phase_bytes(&cfg, total, rows, geometry, 0, 0, None, packed).unwrap()
+                };
+                let full = price(
+                    g::NUM_LAYERS as u64,
+                    packed::workspace(mode, rows, total).unwrap(),
+                );
+                let sums = (1..=prompt.min(CUT))
+                    .map(|n| crate::primitives::kv_cache::in_place_bytes(prompt - n, n))
+                    .max()
+                    .unwrap();
+                let held = crate::models::llama::INT4_SCRATCH + sums as u64;
+                for taps in [0, 5] {
+                    let rows = prompt.min(streamed_rows(taps)) * 2 * g::HIDDEN_SIZE * (1 + taps);
+                    let need = price(2, held) + rows as u64;
+                    assert!(need <= full, "{prompt} {taps}: {need} > {full}");
+                    least = least.min((full - need, prompt));
+                }
+            }
+            println!(
+                "{activation:?}: {} MB free at {} tokens",
+                least.0 / 1_000_000,
+                least.1
+            );
+        }
+    }
+
     #[test]
     fn glimmer_q8_snapshots_end_on_cuts_outside_the_media() {
         let frame = ImageRef {

@@ -7,6 +7,8 @@ use crate::{
 use core_llm::{glimmer as g, Channel, Content, Sampling, Speculative};
 
 #[cfg(feature = "model-inference-proof")]
+mod attention;
+#[cfg(feature = "model-inference-proof")]
 #[path = "../../../test-support/glimmer_native.rs"]
 pub(super) mod glimmer_native;
 #[cfg(feature = "model-inference-proof")]

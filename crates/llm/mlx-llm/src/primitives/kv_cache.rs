@@ -26,7 +26,7 @@ pub(crate) use glimmer_attention::probe as glimmer_attention_probe;
 #[cfg(test)]
 pub(crate) use glimmer_attention::take_in_place;
 #[cfg(test)]
-pub(crate) use glimmer_attention::TILE_BYTES as GLIMMER_KEY_TILE_BYTES;
+pub(crate) use glimmer_attention::{in_place_bytes, TILE_BYTES as GLIMMER_KEY_TILE_BYTES};
 mod glimmer_int4;
 pub use glimmer_int4::GlimmerPackedKv;
 

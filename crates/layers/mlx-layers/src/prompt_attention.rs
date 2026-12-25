@@ -1,4 +1,4 @@
-//! The attention of a Glimmer Q8 prompt piece with FP32 sums on every Mac (SW-7690).
+//! The attention of a Glimmer prompt piece over BF16 K/V, with FP32 sums on every Mac (SW-7690).
 //!
 //! MLX's fused attention takes the neural accelerators of an M5, whose products keep less than FP32
 //! precision, and MLX offers no choice for one call. The kernel in `prompt_attention.metal` keeps the

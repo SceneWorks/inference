@@ -130,6 +130,29 @@ pub(super) fn lazy_layer_of(
     layer(Some(mode), projections, [heads, kv_heads, dim, 8], None)
 }
 
+/// The attention of a layer of `mode` over BF16 K/V, in a piece of a prompt or outside one.
+#[cfg(feature = "model-inference-proof")]
+pub(crate) fn attend(
+    mode: glimmer::source::Mode,
+    [q, k, v]: [&Array; 3],
+    window: Option<i32>,
+    scale: f32,
+    piece: bool,
+) -> Result<Array> {
+    let dims = [glimmer::NUM_HEADS, glimmer::KV_HEADS, glimmer::HEAD_DIM];
+    let mut layer = lazy_layer_of(mode, dims.map(|n| n as i32))?;
+    let Attention::Gqa(attention) = &mut layer.attn else {
+        unreachable!()
+    };
+    (attention.sliding_window, attention.scale) = (window, scale);
+    let (rows, keys) = (q.shape()[2], k.shape()[2]);
+    let mut buf = None;
+    let causal = (AttnMask::Causal, MaskNarrowing::Causal);
+    let mask = attention.windowed(causal.0, causal.1, rows, keys, q.dtype(), &mut buf)?;
+    let _piece = piece.then(PrefillPiece::begin);
+    attention.attend(q, k, v, mask, false)
+}
+
 /// `model` as the `mode` build, with a [`lazy_layer`] as its only layer.
 pub(crate) fn lazy_model(mut model: CausalLm, mode: glimmer::source::Mode) -> Result<CausalLm> {
     model.stack = Stack::Resident(vec![lazy_layer(mode)?]);

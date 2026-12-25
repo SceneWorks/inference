@@ -315,3 +315,76 @@ fn compare(
     }
     errors
 }
+
+/// A piece of a prompt whose earlier keys are in the cache, as [`ContiguousKvCache::glimmer_attention`]
+/// gets it from the model.
+pub(crate) struct Piece {
+    cache: ContiguousKvCache,
+    q: Array,
+    kv: [Array; 2],
+    cached: i32,
+    scale: f32,
+}
+
+impl Piece {
+    pub(crate) fn new(noise: Noise<'_>, rows: i32, keys: i32, scale: f32) -> Result<Self> {
+        let cached = keys - rows;
+        let mut cache = ContiguousKvCache::glimmer_int4_windows(vec![None]);
+        for first in (0..cached).step_by(1 << 16) {
+            let [k, v] = pair(noise, 1, (cached - first).min(1 << 16))?;
+            cache.append_glimmer_global(0, &k, &v)?;
+            mlx_rs::transforms::eval(cache.layers[0].iter().flat_map(|s| [&s.keys, &s.values]))?;
+            mlx_rs::memory::clear_cache();
+        }
+        Ok(Self {
+            cache,
+            q: noise(&[1, HEADS, rows, DIM])?,
+            kv: pair(noise, 1, rows)?,
+            cached,
+            scale,
+        })
+    }
+
+    /// Rows `range` after the keys before them.
+    fn rows(&mut self, range: std::ops::Range<i32>) -> Result<Array> {
+        self.cache.truncate(self.cached + range.start)?;
+        let cut = |x: &Array| x.try_index((.., .., range.clone(), ..));
+        let (q, k, v) = (cut(&self.q)?, cut(&self.kv[0])?, cut(&self.kv[1])?);
+        let causal = PackedAttentionMask::Causal;
+        Ok(self
+            .cache
+            .glimmer_attention(0, &q, &k, &v, causal, None, false, self.scale, false)?
+            .expect("a global layer"))
+    }
+
+    pub(crate) fn whole(&mut self) -> Result<Array> {
+        self.rows(0..self.q.shape()[2])
+    }
+
+    /// The last row as a step of its own, after a piece without it.
+    pub(crate) fn last_alone(&mut self) -> Result<Array> {
+        let last = self.q.shape()[2] - 1;
+        if last > 0 {
+            self.rows(0..last)?.eval()?;
+        }
+        self.rows(last..last + 1)
+    }
+
+    /// The queries, and the K and V that the cache holds, unpacked to BF16.
+    pub(crate) fn operands(&mut self) -> Result<[Array; 3]> {
+        self.cache.truncate(self.cached)?;
+        let packed = self
+            .cache
+            .append_glimmer_global(0, &self.kv[0], &self.kv[1])?;
+        let keys = self.cached as usize + self.q.shape()[2] as usize;
+        let mut stored = [Vec::new(), Vec::new()];
+        for first in (0..keys).step_by(KV_TILE) {
+            let (k, v) = packed.decode_tile(first..(first + KV_TILE).min(keys))?;
+            mlx_rs::transforms::eval([&k, &v])?;
+            stored[0].push(k);
+            stored[1].push(v);
+        }
+        let [k, v] = stored.map(|tiles| concatenate_axis(&tiles.iter().collect::<Vec<_>>(), 2));
+        Ok([self.q.clone(), k?, v?])
+    }
+}

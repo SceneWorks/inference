@@ -316792,6 +316792,41 @@
       "model-inference-proof"
     ],
     "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "provider::glimmer_proof::attention::glimmer_attention_kernels",
+    "deployment_target": "26.2",
+    "source": "crates/llm/mlx-llm/src/provider/glimmer_proof/attention.rs",
+    "fixture_identity": "seeded synthetic attention of prompt pieces in the BF16 and INT4 builds at Glimmer 1.5 30B head size, over BF16 and packed Q4 K/V up to the longest context, no files; vs FP64 sums whose limit must refuse MLX's fused attention on an M5, times beside those of the attention before it, on the Mac's own kernels and on those of three imitated older Macs; crates/llm/mlx-llm/src/provider/glimmer_proof/attention.rs::provider::glimmer_proof::attention::glimmer_attention_kernels",
+    "configuration_source": "crates/llm/mlx-llm/src/provider/glimmer_proof/attention.rs::provider::glimmer_proof::attention::glimmer_attention_kernels",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/provider/glimmer_proof/attention.rs::provider::glimmer_proof::attention::glimmer_attention_kernels",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_profile": "release"
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
     "fqn": "provider::glimmer_proof::packed::glimmer_q8_kernels",
     "deployment_target": "26.2",
     "source": "crates/llm/mlx-llm/src/provider/glimmer_proof/packed.rs",

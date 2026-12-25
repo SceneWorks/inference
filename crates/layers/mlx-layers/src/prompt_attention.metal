@@ -1,4 +1,4 @@
-// The attention of one piece of a Glimmer Q8 prompt, in full FP32 precision on every Mac (SW-7690).
+// The attention of one piece of a Glimmer prompt, in full FP32 precision on every Mac (SW-7690).
 //
 // This is the arithmetic and the order of MLX's `steel_attention` for 32 queries and 16 keys at a time
 // (mlx/backend/metal/kernels/steel/attn, Copyright 2024-25 Apple Inc., MIT). On an M5 MLX runs its

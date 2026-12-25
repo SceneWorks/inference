@@ -983,7 +983,7 @@ pub(in crate::provider) fn verify_q8_rounding() -> crate::Result<()> {
     Ok(())
 }
 
-fn seeded_normal(shape: &[i32], seed: u64) -> crate::Result<Array> {
+pub(super) fn seeded_normal(shape: &[i32], seed: u64) -> crate::Result<Array> {
     let key = mlx_rs::random::key(seed)?;
     Ok(mlx_rs::random::normal::<f32>(
         shape,
@@ -994,7 +994,7 @@ fn seeded_normal(shape: &[i32], seed: u64) -> crate::Result<Array> {
 }
 
 /// The longest context, whose last rows take a launch for each block of 32.
-const LONGEST: i32 = g::MAX_POSITION_EMBEDDINGS as i32;
+pub(super) const LONGEST: i32 = g::MAX_POSITION_EMBEDDINGS as i32;
 /// `(rows, keys, sliding window, launches)` of the prompt pieces checked on ordinary values.
 const PROMPT_PIECES: [(i32, i32, bool, u64); 7] = [
     (1, 129, false, 1),
@@ -1104,10 +1104,10 @@ fn verify_prompt_pieces() -> crate::Result<()> {
     Ok(())
 }
 
-const PROMPT_SCALE: f32 = 0.0884;
+pub(super) const PROMPT_SCALE: f32 = 0.0884;
 
 /// The FP64 attention of one row and head, and how far the kernel's FP32 result may be from each value.
-struct Fp64Row {
+pub(super) struct Fp64Row {
     head: i32,
     row: i32,
     exact: [f64; 128],
@@ -1133,7 +1133,7 @@ struct Fp64Row {
 ///
 /// The limit is 6 standard deviations. Relative to a row's RMS it is about 4e-6 at 129 keys, 2e-5 at
 /// 17,161 and 1.3e-4 at 1,048,576.
-fn fp64_rows(
+pub(super) fn fp64_rows(
     q: &Array,
     k: &Array,
     v: &Array,
@@ -1222,7 +1222,7 @@ fn fp64_rows(
 
 /// How far `out` is from the FP64 values beyond what its one rounding to BF16 explains, in units of the
 /// limit. The FP64 values that round to a BF16 value reach halfway to its two neighbours.
-fn beyond_fp64(rows: &[Fp64Row], out: &Array) -> crate::Result<f64> {
+pub(super) fn beyond_fp64(rows: &[Fp64Row], out: &Array) -> crate::Result<f64> {
     use half::bf16;
     use mlx_rs::ops::indexing::TryIndexOp as _;
     let mut worst = 0f64;
@@ -1333,17 +1333,18 @@ fn check_kernels(mode: Mode) {
 }
 
 /// The launches of the prompt kernel in [`super::restored_prefill`]. It runs every piece twice: all of
-/// them cold, then the prefix and the last one. Only the Q8 build takes the kernel, once for each layer
-/// of a piece while a launch holds a whole piece.
+/// them cold, then the prefix and the last one. Each layer with BF16 K/V takes the kernel once for a
+/// piece while a launch holds a whole piece.
 fn prompt_launches(mode: Mode, tokens: usize) -> u64 {
-    if mode != Mode::MlxQ8 {
-        return 0;
-    }
+    let layers = match mode.kv(g::Attention::Global) {
+        Kv::Int4 => g::NUM_LAYERS - g::NUM_LAYERS.div_ceil(4),
+        _ => g::NUM_LAYERS,
+    };
     assert!(
         tokens <= 16_384,
         "a piece of {tokens} tokens takes several launches"
     );
-    (2 * glimmer::prefill_pieces(true, 0, tokens).len() * g::NUM_LAYERS) as u64
+    (2 * glimmer::prefill_pieces(true, 0, tokens).len() * layers) as u64
 }
 
 pub(super) fn run() {

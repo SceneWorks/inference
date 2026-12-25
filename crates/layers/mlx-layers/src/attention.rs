@@ -1789,7 +1789,17 @@ impl AttentionOp {
         join(pieces)
     }
 
-    /// The attention of one piece of a Glimmer Q8 prompt, cut by position. Its rounding is that of
+    /// Whether [`Self::attend_prompt`] takes its own kernel here. The CPU, a group and an explicit mask
+    /// do not.
+    pub fn has_prompt_kernel(queries: &Array, mask: AttnMask<'_>) -> bool {
+        matches!(
+            mask,
+            AttnMask::Causal | AttnMask::SlidingCausal { window: 1.. }
+        ) && queries.shape()[0] == 1
+            && crate::prompt_attention::available()
+    }
+
+    /// The attention of one piece of a Glimmer prompt over BF16 K/V, cut by position. Its rounding is that of
     /// [`Self::attend_grouped_fp32`]: FP32 sums on every Mac and one BF16 rounding, without
     /// widened copies. A row's bits depend on its piece, so a caller that needs the bits of a
     /// lone step takes the grouped route. It takes less memory than [`grouped_fp32_workspace`], which
@@ -1804,14 +1814,13 @@ impl AttentionOp {
         mask: AttnMask<'_>,
         check: impl Fn() -> Result<()>,
     ) -> Result<Array> {
-        let window = match mask {
-            AttnMask::Causal => i32::MAX,
-            AttnMask::SlidingCausal { window } => window,
-            _ => 0,
-        };
-        if window <= 0 || queries.shape()[0] != 1 || !crate::prompt_attention::available() {
+        if !Self::has_prompt_kernel(queries, mask) {
             return Self::attend_grouped_fp32(queries, keys, values, scale, mask, false, check);
         }
+        let window = match mask {
+            AttnMask::SlidingCausal { window } => window,
+            _ => i32::MAX,
+        };
         if values.shape() != keys.shape() {
             return Err("invalid prompt attention shapes".into());
         }

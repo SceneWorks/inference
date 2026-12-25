@@ -1,8 +1,8 @@
 //! Glimmer's global attention over its packed Q4 K/V, read in place (SW-7683).
 //!
-//! Every query row of a decode step, a verified block or a group attends the keys of its own step in an
-//! order that only their count fixes (see the row contract in `glimmer_attention.metal`). So a row has
-//! the bits it has alone. A prompt's longer pieces keep the operations over unpacked key tiles.
+//! Every query row of a decode step, a verified block, a group or a piece of a prompt attends the keys
+//! of its own step in an order that only their count fixes (see the row contract in
+//! `glimmer_attention.metal`). So a row has the bits it has alone.
 
 use std::cell::OnceCell;
 use std::thread::LocalKey;

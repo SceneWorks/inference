@@ -5262,6 +5262,17 @@ impl LlamaAttention {
                 AttentionOp::attend_grouped_fp32(q, k, v, self.scale, mask, by_row, check)?
             });
         }
+        // MLX's fused attention has reduced products on an M5, for every piece of more than one row.
+        if PrefillPiece::active() && !by_row && fixed_order(self.product_mode()) {
+            use mlx_layers::attention::AttentionOp;
+            let mask = mask.to_layers();
+            if AttentionOp::has_prompt_kernel(q, mask) {
+                let check = || crate::decode::cancel::check_prefill().map_err(Into::into);
+                return Ok(AttentionOp::attend_prompt(
+                    q, k, v, self.scale, mask, check,
+                )?);
+            }
+        }
         let rows = q.shape()[2];
         if !by_row || rows == 1 {
             return sdpa_capped(q, k, v, self.scale, self.softcap, mask);
@@ -6818,8 +6829,8 @@ mod tests {
     }
 
     /// The products are recorders; the CPU reads a few keys of zeros. The rows of a block decode the
-    /// keys of their own steps, so the tiles show whether the packed attention got the choice. A lone
-    /// step, a block and a group choose the kernel that reads packed keys in place, a prompt does not.
+    /// keys of their own steps, so the tiles show whether the packed attention got the choice. All of
+    /// them choose the kernel that reads packed keys in place, which the CPU does not have.
     #[test]
     fn glimmer_int4_global_attention_takes_the_row_choice_of_its_layer() -> Result<()> {
         mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
@@ -6861,8 +6872,7 @@ mod tests {
                 assert_eq!(out?.shape(), x.shape());
                 let decoded = ContiguousKvCache::take_decoded_tiles();
                 assert_eq!(decoded, tiles, "{narrowing:?}");
-                let block = narrowing == MaskNarrowing::CausalByRow;
-                assert_eq!(crate::primitives::kv_cache::take_in_place(), [block]);
+                assert_eq!(crate::primitives::kv_cache::take_in_place(), [true]);
             }
             let ropes = RopeTables::uniform(unread.clone(), unread.clone());
             for group in 1..=3 {
