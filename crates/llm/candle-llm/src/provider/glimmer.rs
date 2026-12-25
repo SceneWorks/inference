@@ -870,21 +870,27 @@ fn run_tiles(
     }
     // While a later layer runs an earlier tile, the first layers have run past its end. So each
     // layer copies its part of a snapshot, and keeps its tapped rows, right after the tile.
-    // The tapped rows of all tiles share one buffer from before the first layer on. In tensors of
-    // their own they would keep the CUDA pool from reusing the memory that a layer frees.
-    let tapped = tapped_rows(&tiles, taps)?;
-    // The pool experiment also runs with them in tensors of their own.
+    // The snapshots, and one buffer for the tapped rows of all tiles, exist from before the first
+    // layer on. Made between the layers they would keep the CUDA pool from reusing the memory that
+    // a layer frees.
+    let started = std::time::Instant::now();
+    let mut rooms: Vec<_> = snapshots
+        .iter()
+        .map(|end| end.map(|end| cache.snapshot_room(end)).transpose())
+        .collect::<crate::Result<_>>()?;
+    *capture += started.elapsed();
+    #[cfg(not(test))]
+    let rows_apart = false;
+    // The pool experiment also runs with them in tensors of their own, and then without a buffer.
     #[cfg(test)]
     let rows_apart = crate::models::llama::ROWS_APART.get();
-    #[cfg(test)]
     let tapped = if rows_apart {
         vec![None; tiles.len()]
     } else {
-        tapped
+        tapped_rows(&tiles, taps)?
     };
     #[cfg(test)]
     let mut apart: Vec<Vec<Tensor>> = vec![Vec::new(); tiles.len()];
-    let mut copies: Vec<Vec<_>> = vec![Vec::new(); tiles.len()];
     let mut after = |layer: usize, t: usize, rows: &Tensor, cache: &StepKvCache| {
         if let (Some(tapped), Some(tap)) = (&tapped[t], taps[t].iter().position(|&l| l == layer)) {
             tapped.slice_set(rows, 2, tap * rows.dim(2)?)?;
@@ -893,9 +899,9 @@ fn run_tiles(
         if rows_apart && taps[t].contains(&layer) {
             apart[t].push(rows.clone());
         }
-        if let Some(end) = snapshots[t] {
+        if let Some(room) = &mut rooms[t] {
             let started = std::time::Instant::now();
-            copies[t].push(cache.snapshot_layer(layer, end)?);
+            cache.fill_snapshot_room(layer, &mut room[layer])?;
             *capture += started.elapsed();
         }
         Ok(())
@@ -916,13 +922,15 @@ fn run_tiles(
         let tapped = apart.into_iter().map(|rows| cat(rows).transpose());
         tapped.collect::<Result<_, _>>()?
     };
-    let kept = tapped.into_iter().zip(copies);
+    let kept = tapped.into_iter().zip(rooms);
     let mut done = Vec::with_capacity(hidden.len());
-    for (t, (hidden, (tapped, copies))) in hidden.into_iter().zip(kept).enumerate() {
+    for (t, (hidden, (tapped, room))) in hidden.into_iter().zip(kept).enumerate() {
         done.push(RanTile {
             hidden,
             taps: tapped.map(|rows| rows.force_contiguous()).transpose()?,
-            snapshot: snapshots[t].map(|end| cache.snapshot_of(copies, end)),
+            snapshot: room
+                .zip(snapshots[t])
+                .map(|(room, end)| cache.snapshot_of(room, end)),
         });
     }
     Ok(done)

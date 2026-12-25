@@ -210,8 +210,14 @@ class GlimmerMemoryTests(unittest.TestCase):
                     memory.dump(record_path, changed)
                     with self.assertRaises(ValueError):
                         memory.verify_pair(directory)
-                    del changed["last_request_pool_reserved_bytes_peak"]
                     changed["glimmer_cuda_device"]["ordinal"] = 0
+                    # A count whose reset failed, and more than the card may give.
+                    for peak in (None, 0, original_record["load_admission_cap_bytes"] + 1):
+                        changed["last_request_pool_reserved_bytes_peak"] = peak
+                        memory.dump(record_path, changed)
+                        with self.assertRaises(ValueError):
+                            memory.verify_pair(directory)
+                    del changed["last_request_pool_reserved_bytes_peak"]
                     memory.dump(record_path, changed)
                     with self.assertRaises(KeyError):
                         memory.verify_pair(directory)

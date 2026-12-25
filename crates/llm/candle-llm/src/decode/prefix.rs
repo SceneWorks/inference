@@ -332,7 +332,7 @@ fn restore_kv(cache: &mut dyn KvCache, entry: &PrefixEntry, len: usize) -> Resul
 /// The parts of [`PrefixSnapshot::snapshot`], for a prefill whose layers do not reach `len`
 /// together.
 impl StepKvCache {
-    /// A copy of the first `len` positions of `layer`, which has written exactly those.
+    /// A copy of the first `len` positions of `layer`.
     pub(crate) fn snapshot_layer(
         &self,
         layer: usize,
@@ -343,7 +343,7 @@ impl StepKvCache {
             .transpose()
     }
 
-    /// The snapshot at `len` from the [`Self::snapshot_layer`] of every layer.
+    /// The snapshot at `len` from a copy of every layer.
     pub(crate) fn snapshot_of(
         &self,
         layers: Vec<Option<(Tensor, Tensor)>>,
@@ -1459,6 +1459,15 @@ impl Boundary {
     /// Whether this boundary is protected from unprotected eviction.
     pub fn is_protected(&self) -> bool {
         self.protected
+    }
+
+    /// The decoder's stored K/V.
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) fn tensors_for_test(&self) -> impl Iterator<Item = &Tensor> {
+        let PrefixEntry::Kv { layers, .. } = &self.entry else {
+            panic!("expected K/V")
+        };
+        layers.iter().flatten().flat_map(|(k, v)| [k, v])
     }
 }
 

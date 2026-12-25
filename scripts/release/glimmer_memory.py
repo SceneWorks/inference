@@ -378,6 +378,7 @@ def observed_endpoint(directory, plan, endpoint):
         admission = record["admission_told_bytes"][1:]
         pool = {"conversation_pool_reserved_peak_bytes": number(record["last_request_pool_reserved_bytes_peak"],
                                                                 "request pool peak", integer=True, positive=True)}
+        demand(pool["conversation_pool_reserved_peak_bytes"] <= cap, "pool peak beyond the device cap")
     demand(len(admission) == 1 and type(admission[0]) is int and 0 < admission[0] <= cap,
            "missing request-time operational memory scope")
     # Use the existing observed-memory schema names but this fixture's own request budget.

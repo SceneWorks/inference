@@ -55,11 +55,12 @@ mod cuda_memory;
 mod high_water {
     use super::cuda_memory::{cuda_used_and_live_bytes, tensor_bytes};
     use candle_quant_kernels::cuda_mempool::MemPool;
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
     use std::sync::Once;
 
     static PEAK: AtomicU64 = AtomicU64::new(0);
     static USED_PEAK: AtomicU64 = AtomicU64::new(0);
+    static POOL_RESET: AtomicBool = AtomicBool::new(false);
 
     pub fn live() -> Option<u64> {
         USED_PEAK.fetch_max(cuda_used_and_live_bytes()?.0, Relaxed);
@@ -87,14 +88,17 @@ mod high_water {
 
     pub fn reset() {
         PEAK.store(0, Relaxed);
-        if let Some(pool) = MemPool::device_current(0) {
-            pool.reset_high_water();
-        }
+        let reset = MemPool::device_current(0).is_some_and(|pool| pool.reset_high_water());
+        POOL_RESET.store(reset, Relaxed);
     }
 
     /// The most the allocation pool held from the driver since the last [`reset`], freed memory
-    /// that it keeps included. The driver counts it, so no peak falls between two samples.
+    /// that it keeps included. The driver counts it, so no peak falls between two samples. `None`
+    /// when that reset failed, because the count then began earlier.
     pub fn pool_reserved() -> Option<u64> {
+        if !POOL_RESET.load(Relaxed) {
+            return None;
+        }
         MemPool::device_current(0)?.reserved_high()
     }
 
