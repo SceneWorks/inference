@@ -598,16 +598,32 @@ impl Runtime {
                 }
                 tiles.push((x, left));
             }
-            {
+            settled({
                 let _piece = crate::models::llama::PrefillPiece::begin();
-                consume(tiles, end)?;
-            }
+                consume(tiles, end)
+            })?;
             if end < ids.len() {
                 qwen4::between_pieces()?;
             }
         }
         Ok(())
     }
+}
+
+/// A pass that failed or was cancelled can leave a product and a launch of attention unfinished. MLX
+/// keeps the error of a command buffer until a wait on the stream reports it, and the next request of a
+/// group shares that stream. So wait here, for what little was submitted, and keep only the pass's own
+/// error.
+fn settled<T>(pass: crate::Result<T>) -> crate::Result<T> {
+    if pass.is_err() {
+        #[cfg(test)]
+        if tests::recorded(EndPrefill::Wait) {
+            return pass;
+        }
+        let stream = mlx_rs::Stream::task_local_or_default();
+        let _ = crate::primitives::synchronize_stream(&stream);
+    }
+    pass
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -634,7 +650,11 @@ pub(super) fn end_prefill(kept: &[&Array]) -> crate::Result<()> {
             continue;
         }
         match part {
-            EndPrefill::Evaluate(_) => policy.materialize_all(kept.iter().copied())?,
+            EndPrefill::Evaluate(_) => settled(
+                policy
+                    .materialize_all(kept.iter().copied())
+                    .map_err(Into::into),
+            )?,
             EndPrefill::Wait => policy.synchronize()?,
             EndPrefill::Release => {
                 mlx_rs::memory::clear_cache();
@@ -1004,6 +1024,14 @@ pub(crate) fn test_step_price(
     price + scratch + drafted - smaller - globals - MLX_REQUEST_WAKE_BYTES
 }
 
+/// The price of an MLX Q8 text prompt while it is read.
+#[cfg(all(test, feature = "model-inference-proof"))]
+pub(super) fn q8_prefill_bytes(cfg: &ModelConfig, prompt: usize) -> Option<u64> {
+    let (rows, total) = (prefill_rows(prompt, 0), prompt as u64 + 1);
+    let packed = packed::workspace(g::source::Mode::MlxQ8, rows, total)?;
+    phase_bytes(cfg, total, rows, proof_geometry(), 0, 0, None, packed)
+}
+
 #[cfg(test)]
 pub(super) use geometry as proof_geometry;
 
@@ -1365,6 +1393,169 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What the products of an MLX Q8 piece can add beside [`PRODUCTS_AHEAD`] unfinished ones, down to a
+    /// prompt of one token. Three of each size are counted: the one that is built, the unfinished one, and
+    /// one whose buffers Metal has not returned yet. Freed buffers stay in MLX's cache for the rest of the
+    /// piece, and a buffer serves only about its own size, so all sizes are counted together.
+    ///
+    /// The price has room for a window of unfinished layers and for the grouped attention. A piece needs
+    /// neither: it waits for the product before the last, and its attention reads K/V in place. A streamed
+    /// pass keeps its pieces' rows in the first room. The price also copies full local windows, and a short
+    /// prompt has only its own keys. One layer's activations, K/V and adapter work, and MLX's page
+    /// rounding, have their own bytes in `price(1, _)`.
+    ///
+    /// [`PRODUCTS_AHEAD`]: mlx_layers::glimmer_q8::PRODUCTS_AHEAD
+    #[test]
+    fn glimmer_q8_unfinished_products_fit_the_price() {
+        use mlx_layers::glimmer_q8::PRODUCTS_AHEAD;
+        let raw = serde_json::from_str(include_str!(
+            "../../../../contracts/core-llm/src/glimmer/config.json"
+        ))
+        .unwrap();
+        let cfg = ModelConfig::from_json(&raw).unwrap();
+        let mut runtime = Runtime::tiny_staged();
+        let sizes = [
+            g::INTERMEDIATE_SIZE,
+            g::NUM_HEADS * g::HEAD_DIM,
+            g::KV_HEADS * g::HEAD_DIM,
+        ];
+        for adapter in [None, Some(Memory::of_row(1000))] {
+            runtime.adapter_memory = adapter;
+            let mut least = (u64::MAX, 0);
+            for prompt in (1..=CUT).chain([8_576, 17_161, 51_456, g::MAX_POSITION_EMBEDDINGS - 1]) {
+                // The price counts more rows than a piece has.
+                let rows = prefill_rows(prompt, 0);
+                let piece = rows.min(CUT);
+                let price = |layers, packed| {
+                    let geometry = LlmMemoryGeometry {
+                        layers,
+                        ..proof_geometry()
+                    };
+                    let total = prompt as u64 + 1;
+                    phase_bytes(&cfg, total, rows, geometry, 0, 0, Some(&runtime), packed).unwrap()
+                };
+                let full = price(
+                    g::NUM_LAYERS as u64,
+                    packed::workspace(g::source::Mode::MlxQ8, rows, prompt as u64 + 1).unwrap(),
+                );
+                let scratch: u64 = sizes
+                    .iter()
+                    .map(|&n| {
+                        let one = packed::q8_product_bytes(piece as u64, n as u64).unwrap();
+                        (PRODUCTS_AHEAD as u64 + 2) * (one + (piece * n * 2) as u64)
+                    })
+                    .sum();
+                let window = |keys: usize| packed::window_bytes(keys as u64).unwrap();
+                let unused = window(g::SLIDING_WINDOW) - window(prompt.min(g::SLIDING_WINDOW));
+                for taps in [0, 5] {
+                    // The rows of a streamed pass. A resident one holds a single piece's.
+                    let held = prompt.min(streamed_rows(taps)) * 2 * g::HIDDEN_SIZE * (1 + taps);
+                    let need = price(1, scratch) + held as u64 - unused;
+                    assert!(need <= full, "{prompt} {taps}: {need} > {full}");
+                    least = least.min((full - need, prompt));
+                }
+            }
+            println!("{} MB free at {} tokens", least.0 / 1_000_000, least.1);
+        }
+    }
+
+    /// A cache whose request is cancelled between the K/V products of a layer and its attention.
+    struct Cancelling(ContiguousKvCache, Option<core_llm::CancelFlag>);
+
+    impl KvCache for Cancelling {
+        fn update(&mut self, i: usize, k: &Array, v: &Array) -> crate::Result<(Array, Array)> {
+            if let Some(cancel) = &self.1 {
+                cancel.cancel();
+            }
+            self.0.update(i, k, v)
+        }
+        fn offset(&self) -> i32 {
+            self.0.offset()
+        }
+        fn batch_size(&self) -> i32 {
+            self.0.batch_size()
+        }
+        fn num_layers(&self) -> usize {
+            self.0.num_layers()
+        }
+        fn retain_sequences(&mut self, keep: &[i32]) -> crate::Result<()> {
+            self.0.retain_sequences(keep)
+        }
+        fn truncate(&mut self, len: i32) -> crate::Result<()> {
+            self.0.truncate(len)
+        }
+        fn reset(&mut self) -> crate::Result<()> {
+            self.0.reset()
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    /// An MLX Q8 prompt that is cancelled at its first attention, after three submitted products, and one
+    /// whose product fails wait once for the stream and return their own error. The CPU computes a few
+    /// zeros. The other builds have the same wait. Here a pass stops after a submission, as between two
+    /// launches of attention (`a_prompt_piece_stops_between_two_launches`), which the CPU does not have.
+    #[test]
+    fn a_failed_glimmer_pass_waits_for_its_unfinished_work() {
+        use crate::models::llama::glimmer_row_choice::lazy_model;
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let model = crate::provider::tests::synthetic_causal_model(8, 1, 2, 1, 4);
+            let model = lazy_model(model, g::source::Mode::MlxQ8).unwrap();
+            let runtime = Runtime::tiny_staged();
+            let cancel = core_llm::CancelFlag::new();
+            let _watch = crate::decode::cancel::watch_prefill(&cancel);
+            for cancelled in [false, true] {
+                let flag = cancelled.then(|| cancel.clone());
+                let mut cache = Cancelling(model.new_cache(), flag);
+                ENDS.set(Some(Vec::new()));
+                let out = runtime.for_each_tile(
+                    &model,
+                    &[1; 5],
+                    &[],
+                    0,
+                    runtime.passes(&model, prefill_pieces(true, 0, 5), 0),
+                    |_, _| Ok(()),
+                    |mut tiles, _| {
+                        if !cancelled {
+                            // The first product refuses rows of another width.
+                            tiles[0].0 = Array::zeros::<half::bf16>(&[1, 5, 7])?;
+                        }
+                        model.decode_logits_from_tiles(tiles, &mut cache).map(drop)
+                    },
+                );
+                assert_eq!(ENDS.take().unwrap(), [EndPrefill::Wait]);
+                let error = out.unwrap_err();
+                assert_eq!(
+                    matches!(error, crate::Error::Canceled),
+                    cancelled,
+                    "{error}"
+                );
+                // The first attention had its keys already, or there was no product of them.
+                assert_eq!(cache.offset(), if cancelled { 5 } else { 0 });
+            }
+            let late = core_llm::CancelFlag::new();
+            let _watch = crate::decode::cancel::watch_prefill(&late);
+            let launch = Array::zeros::<f32>(&[4]).unwrap();
+            ENDS.set(Some(Vec::new()));
+            let out = runtime.for_each_tile(
+                &model,
+                &[1; 5],
+                &[],
+                0,
+                vec![prefill_pieces(true, 0, 5)],
+                |_, _| Ok(()),
+                |_, _| {
+                    mlx_rs::transforms::async_eval([&launch])?;
+                    late.cancel();
+                    crate::decode::cancel::check_prefill()
+                },
+            );
+            assert!(matches!(out, Err(crate::Error::Canceled)));
+            assert_eq!(ENDS.take().unwrap(), [EndPrefill::Wait]);
+        });
     }
 
     #[test]

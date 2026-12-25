@@ -1,6 +1,9 @@
 //! Bind an exact Glimmer Q8 source through MLX's existing access-tracked
 //! weight map, retaining the original words and BF16 affine parameters.
-use crate::{LinearBase, MlxWeightSource, Projection, QuantizedEmbedding, QuantizedLinear, Result};
+use crate::{
+    exec_policy::Unfinished, LinearBase, MlxWeightSource, Projection, QuantizedEmbedding,
+    QuantizedLinear, Result,
+};
 use core_llm::{
     adapter::glimmer::Variant,
     glimmer::q8::{Matrix, MLX_GROUP_SIZE},
@@ -71,6 +74,11 @@ fn bind(
     )))
 }
 
+/// The packed products of a prompt's piece that may be unfinished while the next one is built. One keeps
+/// the GPU busy: on an M5 Max a piece of 512 rows took 1,024 ms with one, 1,022 ms with two and 1,156 ms
+/// with none (run 51770253215). Each holds one matrix's FP32 tables and rows, which the price counts.
+pub const PRODUCTS_AHEAD: usize = 1;
+
 /// Most rows in one piece of a prompt. The provider's pieces are shorter.
 pub const VECTOR_ROWS: i32 = 2048;
 
@@ -107,7 +115,9 @@ fn operands(q: &QuantizedLinear, x: &Array) -> Result<(i32, i32)> {
 /// The product of one piece of a prompt, in MLX's kernel for that many rows.
 /// For BF16 operands that kernel would round every decoded weight to BF16, so
 /// the scales, biases and activations are widened. The packed words are decoded
-/// in thread memory. The wait keeps one matrix's worth of FP32 arrays alive.
+/// in thread memory. `unfinished` waits for the earlier products, so at most [`PRODUCTS_AHEAD`] of them
+/// are unfinished beside this one. Metal can return the FP32 arrays of the last finished one a little
+/// later, so those of three products can be alive.
 ///
 /// MLX chooses the kernel from the row count, which rounds the FP32 sum in
 /// another order. That is safe only because the pieces are cut by position:
@@ -124,7 +134,11 @@ fn operands(q: &QuantizedLinear, x: &Array) -> Result<(i32, i32)> {
 /// cannot change the route within a run: MLX reads it once in a process
 /// (`env::enable_tf32`). No prompt's K/V outlives the process, so plain,
 /// drafted, grouped and prefix-restored prefills always share one kernel.
-pub fn prefill_affine(q: &QuantizedLinear, x: &Array) -> Result<Array> {
+pub fn prefill_affine(
+    q: &QuantizedLinear,
+    x: &Array,
+    unfinished: &mut Unfinished,
+) -> Result<Array> {
     let (n, k) = operands(q, x)?;
     let mut shape = x.shape().to_vec();
     *shape.last_mut().unwrap() = n;
@@ -147,7 +161,7 @@ pub fn prefill_affine(q: &QuantizedLinear, x: &Array) -> Result<Array> {
         return Err("wrong Glimmer Q8 product precision or shape".into());
     }
     let out = y.as_dtype(Dtype::Bfloat16)?;
-    crate::exec_policy::materialize(&out)?;
+    unfinished.submit([&out], &out)?;
     Ok(out.reshape(&shape)?)
 }
 
@@ -198,12 +212,12 @@ pub fn decoder_projection(p: &Projection, x: &Array) -> Result<Array> {
 /// [`decoder_projection`] for one piece of a prompt, cut by position. Its packed products take
 /// [`prefill_affine`]; dense products take MLX's kernel for that many rows. The caller knows a
 /// piece; a row count does not tell a piece of one token from a decode step.
-pub fn prefill_projection(p: &Projection, x: &Array) -> Result<Array> {
+pub fn prefill_projection(p: &Projection, x: &Array, unfinished: &mut Unfinished) -> Result<Array> {
     match p {
-        Projection::Quantized(q) => prefill_affine(q, x),
+        Projection::Quantized(q) => prefill_affine(q, x, unfinished),
         Projection::Adapted(a) => match &a.base {
             LinearBase::Quantized(q) => {
-                let base = prefill_affine(&QuantizedLinear::from_mlx_quantized(q), x)?;
+                let base = prefill_affine(&QuantizedLinear::from_mlx_quantized(q), x, unfinished)?;
                 a.apply_adapters_with_scales(x, base, None)
             }
             LinearBase::Dense(_) => Ok(p.forward(x)?),
@@ -299,13 +313,59 @@ mod tests {
                 None,
                 Dtype::Bfloat16,
             )?;
-            assert!(prefill_affine(&q, &bf(&[1, VECTOR_ROWS + 1, 512])?).is_err());
+            let mut none = Unfinished::new(0);
+            let long = bf(&[1, VECTOR_ROWS + 1, 512])?;
+            assert!(prefill_affine(&q, &long, &mut none).is_err());
             let decode = Projection::Quantized(q.clone());
             for shape in [[1, 0, 512], [1, 1, 256]] {
                 let x = bf(&shape)?;
-                assert!(prefill_affine(&q, &x).is_err());
+                assert!(prefill_affine(&q, &x, &mut none).is_err());
                 assert!(decoder_projection(&decode, &x).is_err());
             }
+            Ok(())
+        })
+    }
+
+    /// Whether a piece waits for each product changes no bit of a chain of them.
+    #[test]
+    fn glimmer_q8_prefill_products_repeat_their_bits_while_others_are_unfinished() -> Result<()> {
+        with_new_default_stream(Stream::cpu(), || {
+            let k = 512;
+            let words: Vec<u32> = (0..k * k / 4)
+                .map(|i| (i as u32).wrapping_mul(0x0101_0307))
+                .collect();
+            let table = |scale: f32| {
+                let values: Vec<_> = (0..k * k / GROUP_SIZE)
+                    .map(|i| bf16::from_f32(scale * (1. + (i % 61) as f32 / 64.)))
+                    .collect();
+                Array::from_slice(&values, &[k, k / GROUP_SIZE])
+            };
+            let q = Projection::Quantized(QuantizedLinear::from_stored(
+                Array::from_slice(&words, &[k, k / 4]),
+                table(1e-4),
+                table(-0.0128),
+                GROUP_SIZE,
+                8,
+                None,
+                Dtype::Bfloat16,
+            )?);
+            let x: Vec<_> = (0..3 * k)
+                .map(|i| bf16::from_f32((i % 17) as f32 - 8.))
+                .collect();
+            let chain = |ahead| -> Result<Vec<bf16>> {
+                let mut unfinished = Unfinished::new(ahead);
+                let mut x = Array::from_slice(&x, &[1, 3, k]);
+                for _ in 0..4 {
+                    x = prefill_projection(&q, &x, &mut unfinished)?;
+                }
+                x.eval()?;
+                Ok(x.as_slice::<bf16>().to_vec())
+            };
+            let waited = chain(0)?;
+            assert!(
+                waited.iter().all(|v| v.is_finite()) && waited.iter().any(|v| *v != bf16::ZERO)
+            );
+            assert_eq!(chain(PRODUCTS_AHEAD)?, waited);
             Ok(())
         })
     }

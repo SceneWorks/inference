@@ -2,7 +2,7 @@
 //!
 //! Every query row of a decode step, a verified block or a group attends the keys of its own step in an
 //! order that only their count fixes (see the row contract in `glimmer_attention.metal`). So a row has
-//! the bits it has alone. A prompt's longer pieces keep the operations over unpacked key tiles.
+//! the bits it has alone. A prompt's pieces take [`crate::prompt_attention`].
 
 use std::cell::OnceCell;
 use std::thread::LocalKey;
@@ -26,8 +26,8 @@ const _: () = assert!(NUM_HEADS == 32 && KV_HEADS == 2 && HEAD_DIM == 128 && KV_
 /// What one row holds between the kernel's two launches.
 pub const ROW_BYTES: usize = NUM_HEADS * PARTS * STATE * size_of::<f32>();
 
-/// The pairs of a row and a key that one launch may take. By operation count that is below 0.1 s on an M5
-/// Max and 0.4 s on a base chip. MLX ends a command buffer once its inputs pass 40 Mi elements on a base
+/// The pairs of a row and a key that one launch may take. Estimated from the operation count, not measured,
+/// that is below 0.1 s on an M5 Max and 0.4 s on a base chip. MLX ends a command buffer once its inputs pass 40 Mi elements on a base
 /// or Pro chip and 50 Mi on a Max or Ultra chip. A token of the view counts as 288 elements, so the view
 /// alone passes them from about 146 Ki and 182 Ki tokens. Launches near this limit read more than that
 /// and do not share a buffer. Those of fewer tokens can, and are short.
@@ -45,8 +45,8 @@ thread_local! {
     static BY_TILES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Run `f` with the attention over unpacked key tiles that this kernel replaced. Only a proof that
-/// compares the two calls this.
+/// Run `f` with the attention that this kernel and [`crate::prompt_attention`] replaced: over unpacked key
+/// tiles for packed K/V, and MLX's fused one for BF16 K/V. Only a proof that compares them calls this.
 #[cfg(feature = "model-inference-proof")]
 pub fn by_tiles<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);

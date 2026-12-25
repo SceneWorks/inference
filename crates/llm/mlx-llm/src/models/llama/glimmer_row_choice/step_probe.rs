@@ -130,7 +130,7 @@ enum Shape {
     Block,
     /// One row for each sequence.
     Group,
-    /// A piece of a prompt, which takes MLX's batched products.
+    /// A piece of a prompt, which takes the batched products and the attention of a piece.
     Piece,
 }
 
@@ -217,6 +217,7 @@ impl Step {
             Shape::Piece => MaskNarrowing::Causal,
             _ => row_narrowing(self.mode, offsets[0], x.shape()),
         };
+        let _piece = (shape == Shape::Piece).then(PrefillPiece::begin);
         let mut ahead = LayersAhead::new(self.mode, x);
         let mut x = x.clone();
         for (i, window) in PATTERN.iter().enumerate() {

@@ -198,38 +198,40 @@ pub(in crate::provider) fn step_parts(rows: u64, keys: u64) -> Option<[u64; 4]> 
     Some([widened, outgrown, window, rest])
 }
 
+/// The scratch of one packed product with `n` outputs for a piece of `rows` rows of an MLX Q8 prefill.
+/// The existing decoder estimate owns the BF16 activations and KV.
+pub(super) fn q8_product_bytes(rows: u64, n: u64) -> Option<u64> {
+    let h = g::HIDDEN_SIZE as u64;
+    let table = checked_product([h / g::q8::MLX_GROUP_SIZE as u64, n, 2, 4])?;
+    let limit = mlx_layers::glimmer_q8::VECTOR_ROWS as u64;
+    let activations = checked_product([rows.min(limit), checked_sum([h, n])?, 4])?;
+    // Allow for flattening non-contiguous BF16 inputs and reassembling
+    // the narrowed outputs if a batch spans several vector windows.
+    let reshape = checked_product([rows, if rows > limit { h + n } else { h }, 2])?;
+    checked_sum([table, activations, reshape])
+}
+
 /// Price the peak bounded weight tile, activation conversion and online
 /// attention intermediates in addition to the ordinary BF16 decoder. On MLX Q8
 /// this is a prefill piece's; [`step_workspace`] prices a step.
 pub(in crate::provider) fn workspace(mode: Mode, active: usize, keys: u64) -> Option<u64> {
     if mode == Mode::MlxQ8 {
-        let h = g::HIDDEN_SIZE as u64;
-        let n = g::INTERMEDIATE_SIZE as u64;
-        // The MLP expansion has the largest output and group table. In a
-        // prefill each projection materializes its narrowed output before the
-        // next call. The existing decoder estimate owns the BF16 activations
-        // and KV.
-        let table = checked_product([h / g::q8::MLX_GROUP_SIZE as u64, n, 2, 4])?;
+        // The MLP expansion has the largest output and group table.
+        // A piece also leaves one product unfinished while it builds the next.
+        // `glimmer_q8_unfinished_products_fit_the_price` counts that one.
         let rows = active as u64;
-        let limit = mlx_layers::glimmer_q8::VECTOR_ROWS as u64;
-        let activations = checked_product([rows.min(limit), checked_sum([h, n])?, 4])?;
-        // Allow for flattening non-contiguous BF16 inputs and reassembling
-        // the narrowed outputs if a batch spans several vector windows.
-        let reshape = checked_product([rows, if rows > limit { h + n } else { h }, 2])?;
         let [heads, kv_heads, dim] = [g::NUM_HEADS, g::KV_HEADS, g::HEAD_DIM].map(|n| n as u64);
         return checked_sum([
-            table,
-            activations,
-            reshape,
+            q8_product_bytes(rows, g::INTERMEDIATE_SIZE as u64)?,
             mlx_layers::attention::grouped_fp32_workspace(rows, keys, heads, kv_heads, dim)?,
         ]);
     }
-    // A prefill waits for the weight tiles of a matrix before the next one. Its global attention can
-    // leave up to seven K/V tiles unfinished while it builds the next, and all of them fit the
-    // attention bytes below. So the tiles of one layer are alive at a time. A step reads the packed weights and
-    // K/V in place. It holds a few layers' rows and, for each row, two megabytes of attention sums. Waiting frees a tile's buffers but leaves them in MLX's cache until the
-    // periodic release. Tiles that repeat their size reuse them, and those of the last keys grow with
-    // the reply. `drafted_steps_stay_inside_the_price` counts both.
+    // A prefill waits for the weight tiles of a matrix before the next one, so the tiles of one layer are
+    // alive at a time. Its attention reads packed K/V in place and holds only its result. A padded batch
+    // unpacks K/V tiles, up to seven of them unfinished, inside the attention bytes below. A step holds a
+    // few layers' rows and, for each row, two megabytes of attention sums. Waiting frees a tile's buffers but leaves them in MLX's cache until the periodic
+    // release. Tiles that repeat their size reuse them, and those of the last keys grow with the reply.
+    // `drafted_steps_stay_inside_the_price` counts both.
     let Mode::Int4 { activation, kv } = mode else {
         return Some(0);
     };

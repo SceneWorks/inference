@@ -1,4 +1,5 @@
-//! The attention of a Glimmer Q8 prompt piece with FP32 sums on every Mac (SW-7690).
+//! The attention of a Glimmer prompt piece over BF16 or packed Q4 K/V, with FP32 sums on every Mac
+//! (SW-7690).
 //!
 //! MLX's fused attention takes the neural accelerators of an M5, whose products keep less than FP32
 //! precision, and MLX offers no choice for one call. The kernel in `prompt_attention.metal` keeps the
@@ -6,13 +7,14 @@
 //! [`crate::attention::AttentionOp::attend_prompt`].
 
 use std::cell::OnceCell;
+use std::thread::LocalKey;
 
+use core_llm::glimmer::int4::KV_METADATA;
 use mlx_rs::{fast::MetalKernel, Array, Dtype, Stream};
 
 use crate::{Error, KernelLaunch, Result};
 
 const HEADER: &str = include_str!("prompt_attention.metal");
-const NAME: &str = "sceneworks_prompt_attention";
 /// As in the kernel's source.
 const DIM: i32 = 128;
 const QUERIES: i32 = 32;
@@ -20,8 +22,9 @@ const QUERIES: i32 = 32;
 /// The pairs of a row and a key that one launch may take, unless a block of rows has more. A block alone
 /// passes it above 262,144 keys.
 ///
-/// Estimates for an M5 Max, in proportion to the 14.8 ms that 512 rows of 16,896 keys took there: 15 ms
-/// for a launch at the limit, and 60 ms for a block at 1,048,576 keys. The proof prints measured times.
+/// On an M5 Max (run 51774955232) 265 rows of 17,161 keys took 9.8 ms in one launch, and 512 rows of
+/// 17,408 keys 16 ms in two. A block at 1,048,576 keys took 142 ms. No slower chip was measured, and one
+/// with little memory cannot hold that many keys.
 const LAUNCH_PAIRS: usize = 8 << 20;
 
 #[cfg(feature = "model-inference-proof")]
@@ -56,20 +59,80 @@ pub(crate) fn launch_rows(keys: i32) -> i32 {
     blocks.clamp(1, (i32::MAX / QUERIES) as usize) as i32 * QUERIES
 }
 
+type KernelCell = OnceCell<std::result::Result<MetalKernel, String>>;
+
 thread_local! {
-    static KERNEL: OnceCell<std::result::Result<MetalKernel, String>> = const { OnceCell::new() };
+    static KERNEL: KernelCell = const { OnceCell::new() };
+    static PACKED: KernelCell = const { OnceCell::new() };
 }
 
-/// Whether [`attention`] runs here. The CPU has no such kernel.
+/// The stored K/V of a piece and of the tokens before it, `[1, K/V heads, tokens, ..]` each.
+#[derive(Clone, Copy)]
+pub(crate) enum Stored<'a> {
+    /// K and V in BF16, 128 elements wide.
+    Dense([&'a Array; 2]),
+    /// The codes of K and V, and the FP16 scale and offset of each 32 elements, as a Glimmer cache packs
+    /// them. The kernel unpacks them to the BF16 values that the cache would give.
+    Packed([&'a Array; 2]),
+}
+
+impl Stored<'_> {
+    pub(crate) fn arrays(&self) -> [&Array; 2] {
+        match *self {
+            Self::Dense(arrays) | Self::Packed(arrays) => arrays,
+        }
+    }
+
+    fn valid(&self, kv: i32, tokens: i32) -> bool {
+        let is =
+            |a: &Array, width, dtype| a.shape() == [1, kv, tokens, width] && a.dtype() == dtype;
+        match self {
+            Self::Dense(kv) => kv.iter().all(|a| is(a, DIM, Dtype::Bfloat16)),
+            Self::Packed([codes, table]) => {
+                is(codes, DIM, Dtype::Uint8) && is(table, KV_METADATA as i32, Dtype::Float16)
+            }
+        }
+    }
+
+    /// The kernel's cell, its name, the names of the two arrays and how its source holds them.
+    fn kernel(
+        &self,
+    ) -> (
+        &'static LocalKey<KernelCell>,
+        &'static str,
+        [&'static str; 2],
+        &'static str,
+    ) {
+        match self {
+            Self::Dense(_) => (
+                &KERNEL,
+                "sceneworks_prompt_attention",
+                ["k", "v"],
+                "PromptKeys{k, v, k_strides, v_strides}, scale, window, q_shape[1], k_shape[1], \
+                 q_shape[2], k_shape[2]",
+            ),
+            Self::Packed(_) => (
+                &PACKED,
+                "sceneworks_prompt_attention_q4",
+                ["codes", "metadata"],
+                "PackedPromptKeys{codes, metadata, codes_strides, metadata_strides}, scale, window, \
+                 q_shape[1], codes_shape[1], q_shape[2], codes_shape[2]",
+            ),
+        }
+    }
+}
+
+/// Whether [`attention`] runs here. The CPU has no such kernel, and a proof can ask for the attention
+/// before it.
 pub(crate) fn available() -> bool {
-    crate::prism::stream_is_gpu(&Stream::task_local_or_default())
+    crate::glimmer_attention::available()
 }
 
-/// The attention of BF16 queries `[1, heads, rows, 128]` over the BF16 K/V of `tokens` positions, each
-/// `[1, K/V heads, tokens, 128]`. The last row sees every position and each row before it one less, and
+/// The attention of BF16 queries `[1, heads, rows, 128]` over the K/V of `tokens` positions. The last row sees every position and each row before it one less, and
 /// a row sees at most `window` of them.
-pub(crate) fn attention(q: &Array, k: &Array, v: &Array, scale: f32, window: i32) -> Result<Array> {
-    let ([1, heads, rows, DIM], [1, kv, tokens, DIM]) = (q.shape(), k.shape()) else {
+pub(crate) fn attention(q: &Array, stored: Stored<'_>, scale: f32, window: i32) -> Result<Array> {
+    let [first, second] = stored.arrays();
+    let ([1, heads, rows, DIM], [1, kv, tokens, _]) = (q.shape(), first.shape()) else {
         return Err("invalid prompt attention shapes".into());
     };
     let (heads, rows, kv, tokens) = (*heads, *rows, *kv, *tokens);
@@ -79,26 +142,29 @@ pub(crate) fn attention(q: &Array, k: &Array, v: &Array, scale: f32, window: i32
         || heads <= 0
         || heads % kv != 0
         || window <= 0
-        || v.shape() != k.shape()
-        || [q, k, v].iter().any(|a| a.dtype() != Dtype::Bfloat16)
+        || q.dtype() != Dtype::Bfloat16
+        || !stored.valid(kv, tokens)
     {
         return Err("invalid prompt attention operands".into());
     }
     let (scale, window) = (Array::from_f32(scale), Array::from_int(window));
-    let inputs = [q, k, v, &scale, &window];
-    KERNEL.with(|cell| {
+    let inputs = [q, first, second, &scale, &window];
+    let (cell, name, [a, b], held) = stored.kernel();
+    cell.with(|cell| {
         let kernel = cell
             .get_or_init(|| {
-                MetalKernel::with_options(
-                    NAME,
-                    &["q", "k", "v", "scale", "window"],
-                    &["out"],
+                let source = format!(
                     "threadgroup bfloat16_t queries[QUERIES * DIM]; \
                      threadgroup bfloat16_t keys[KEYS * DIM]; \
-                     prompt_attention(q, q_strides, k, k_strides, v, v_strides, scale, window, \
-                     q_shape[1], k_shape[1], q_shape[2], k_shape[2], out, queries, keys, \
+                     prompt_attention(q, q_strides, {held}, out, queries, keys, \
                      int(threadgroup_position_in_grid.y), int(threadgroup_position_in_grid.z), \
-                     int(simdgroup_index_in_threadgroup), ushort(thread_index_in_simdgroup));",
+                     int(simdgroup_index_in_threadgroup), ushort(thread_index_in_simdgroup));"
+                );
+                MetalKernel::with_options(
+                    name,
+                    &["q", a, b, "scale", "window"],
+                    &["out"],
+                    &source,
                     HEADER,
                     false,
                     false,
@@ -106,7 +172,7 @@ pub(crate) fn attention(q: &Array, k: &Array, v: &Array, scale: f32, window: i32
                 .map_err(|e| e.to_string())
             })
             .as_ref()
-            .map_err(|e| Error::Msg(format!("{NAME}: {e}")))?;
+            .map_err(|e| Error::Msg(format!("{name}: {e}")))?;
         let blocks = (rows - 1) / QUERIES + 1;
         #[cfg(feature = "model-inference-proof")]
         LAUNCHES.set(LAUNCHES.get() + 1);
@@ -114,10 +180,10 @@ pub(crate) fn attention(q: &Array, k: &Array, v: &Array, scale: f32, window: i32
             .apply()
             .inputs(inputs)
             .output_shape(vec![1, heads, rows, DIM], Dtype::Bfloat16)
-            .launch(NAME, &inputs, [128, heads, blocks], [128, 1, 1])?
+            .launch(name, &inputs, [128, heads, blocks], [128, 1, 1])?
             .run_device(Stream::task_local_or_default())?
             .pop()
-            .ok_or_else(|| Error::Msg(format!("{NAME}: no output")))
+            .ok_or_else(|| Error::Msg(format!("{name}: no output")))
     })
 }
 
@@ -151,8 +217,9 @@ mod tests {
     fn operands_of_another_layout_are_refused() -> Result<()> {
         let bf = |shape: &[i32]| Array::zeros::<half::bf16>(shape);
         let (q, k) = (bf(&[1, 32, 4, 128])?, bf(&[1, 2, 9, 128])?);
-        let refused =
-            |q: &Array, k: &Array, v: &Array, window| attention(q, k, v, 1., window).is_err();
+        let refused = |q: &Array, k: &Array, v: &Array, window| {
+            attention(q, Stored::Dense([k, v]), 1., window).is_err()
+        };
         for shape in [
             [2, 32, 4, 128],
             [1, 32, 10, 128],
@@ -164,6 +231,15 @@ mod tests {
         assert!(refused(&q, &k, &bf(&[1, 2, 8, 128])?, 9));
         assert!(refused(&q, &k, &k, 0));
         assert!(refused(&q, &k, &k.as_dtype(Dtype::Float32)?, 9));
+        let codes = Array::zeros::<u8>(&[1, 2, 9, 128])?;
+        let table = Array::zeros::<half::f16>(&[1, 2, 9, 16])?;
+        for stored in [
+            [&table, &codes],
+            [&codes, &k],
+            [&codes, &Array::zeros::<half::f16>(&[1, 2, 8, 16])?],
+        ] {
+            assert!(attention(&q, Stored::Packed(stored), 1., 9).is_err());
+        }
         Ok(())
     }
 }

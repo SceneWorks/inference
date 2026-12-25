@@ -1,5 +1,5 @@
-//! Global Glimmer INT4 attention. One kernel reads the packed K/V of a decode step's rows in place. A
-//! longer piece of a prompt, a padded batch and the CPU visit each packed key tile in absolute
+//! Global Glimmer INT4 attention. One kernel reads the packed K/V of a decode step's rows in place, and
+//! another those of a piece of a prompt. A padded batch and the CPU visit each packed key tile in absolute
 //! order and merge its unnormalized probabilities into FP32 row sums.
 use super::{ContiguousKvCache, GlimmerPackedKv, PackedAttentionMask};
 use crate::error::{Error, Result};
@@ -74,7 +74,14 @@ impl ContiguousKvCache {
         let in_place = reads_in_place(by_row, queries, additive.is_some());
         #[cfg(test)]
         IN_PLACE.with_borrow_mut(|seen| seen.push(in_place));
-        if in_place && mlx_layers::glimmer_attention::available() {
+        // A piece of a prompt is cut by position, so every prefill of it has the same rows.
+        let piece = crate::models::llama::PrefillPiece::active() && !by_row && additive.is_none();
+        use mlx_layers::attention::{AttentionOp, AttnMask};
+        if piece && batch == 1 && AttentionOp::has_prompt_kernel(q, AttnMask::Causal) {
+            let check = || crate::decode::cancel::check_prefill().map_err(Into::into);
+            let stored = [&rows.codes, &rows.metadata];
+            Ok(AttentionOp::attend_prompt_q4(q, stored, scale, check)?)
+        } else if in_place && mlx_layers::glimmer_attention::available() {
             rows.attend_in_place(q, start, scale, q.dtype())
         } else if by_row {
             rows.attend_by_row(q, start, scale, q.dtype())
@@ -86,8 +93,8 @@ impl ContiguousKvCache {
 }
 
 /// Whether the rows of this pass take the kernel that reads packed K/V in place: a block or a group, and
-/// the one row of an ordinary step, which must have the same bits. A piece of a prompt has more rows,
-/// and a padded batch has a mask.
+/// the one row of an ordinary step, whose attention must have the same bits. A piece of a prompt takes the
+/// prompt kernel before this is asked, and a padded batch has a mask.
 fn reads_in_place(by_row: bool, queries: i32, masked: bool) -> bool {
     by_row || (queries == 1 && !masked)
 }
