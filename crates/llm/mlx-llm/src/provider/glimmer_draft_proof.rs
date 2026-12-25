@@ -168,6 +168,15 @@ fn run(selection: &str) {
     if let Some(verified) = draft {
         let block = &provider.block_draft.as_ref().unwrap().model;
         assert_eq!(block.glimmer_identity(), Some(verified.identity()));
+        // The loaded INT4 draft reads all its matrices in place for a block of 16 rows.
+        let BlockDraft::DFlash2(loaded) = block else {
+            panic!("expected the Glimmer DFlash2 draft")
+        };
+        let packed = match verified.plan().tier() {
+            DraftTier::Int4 => 36,
+            _ => 0,
+        };
+        assert_eq!(loaded.rows_in_place(), vec![16; packed]);
         let bytes = BlockDraft::glimmer_load_bytes(verified.plan()).unwrap();
         estimate += bytes;
         assert!(

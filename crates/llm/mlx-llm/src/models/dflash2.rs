@@ -580,6 +580,32 @@ impl DFlash2Draft {
         }
     }
 
+    /// The rows that each packed INT4 matrix reads in place, in no particular order.
+    #[cfg(test)]
+    pub(crate) fn rows_in_place(&self) -> Vec<usize> {
+        let bodies = self.layers.iter().map(|l| &l.body);
+        bodies
+            .flat_map(|b| {
+                [
+                    &b.q_proj,
+                    &b.k_proj,
+                    &b.v_proj,
+                    &b.o_proj,
+                    &b.gate_proj,
+                    &b.up_proj,
+                    &b.down_proj,
+                ]
+            })
+            .chain([&self.fc])
+            .filter_map(|p| match p {
+                Projection::Native(mlx_layers::NativeProjection::GlimmerInt4(p)) => {
+                    Some(p.rows_in_place())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Lightweight immutable identity fingerprint for prefix-cache isolation.
     pub(crate) fn identity(&self) -> &BlockDraftIdentity {
         self.identity.get_or_init(|| {

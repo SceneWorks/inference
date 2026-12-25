@@ -426,6 +426,9 @@ impl Packed {
     /// five additions, so a sum whose squared products add to `s` has the variance
     /// `(k / 64 + 5) s u^2 / 3` at most, with `u = 2^-24`. One chain over all `k` products would give
     /// about 5.7 times the deviation. The errors of the operations are only printed.
+    ///
+    /// The rule bounds the error. It does not verify the order of the sums: another order with errors
+    /// as small passes too. That a row alone and in a block has the same bits is checked apart.
     #[cfg(feature = "model-inference-proof")]
     pub fn check_sums(&self, x: &Array) -> Result<()> {
         let [n, k] = self.shape().map(|i| i as usize);

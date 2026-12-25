@@ -1000,11 +1000,7 @@ fn every_packed_matrix_is_read_in_place() -> Result<()> {
         *p = Projection::Native(NativeProjection::GlimmerInt4(Box::new(packed.clone())));
     }
     draft.read_in_place();
-    let rows = matrices(&mut draft).into_iter().map(|p| match p {
-        Projection::Native(NativeProjection::GlimmerInt4(p)) => p.rows_in_place(),
-        _ => 0,
-    });
-    assert_eq!(rows.collect::<Vec<_>>(), [draft_block(); 15]);
+    assert_eq!(draft.rows_in_place(), [draft_block(); 15]);
     Ok(())
 }
 
