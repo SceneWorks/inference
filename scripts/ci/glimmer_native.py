@@ -125,7 +125,7 @@ def policy_for(kind, request):
         key=f"glimmer-quant-native-gpu{parity.POLICIES[value]['card']}-v1"
         return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
     if kernel_probe.route(kind,request) is not None:
-        key=f'glimmer-quant-native-gpu{kernel_probe.POLICIES[value][0]}-v1'
+        key=f'glimmer-quant-native-gpu{kernel_probe.placement(value)[0]}-v1'
         return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
     if components.route(kind,request) is not None:
         key=f'glimmer-quant-native-gpu{components.card(request)}-v1'
@@ -776,6 +776,36 @@ def candle_lookup_key(ids):
     return ids[:first+1]
 
 
+def tiled_snapshots(document):
+    """Whether this mode keeps prefix snapshots only between whole tiles."""
+    return document['request']['backend']!='mlx'
+
+
+def verify_second_turn(document,turns):
+    """The second turn of a chat equals its run from an empty cache in every combination of drafting, and in a wave."""
+    if set(turns)!={'case','runs','wave_token_ids','wave_prompt_token_ids'} or turns['case']!='window':
+        raise ValueError('incomplete warm second turn record')
+    order=[(None,False),('plain',False)]
+    if document['draft'] is not None:
+        order+=[(None,True),('plain',True),('draft',False),('draft',True)]
+    if [entry['first'] for entry in turns['runs']]!=[first for first,_ in order]:
+        raise ValueError('second turn lacks a combination of drafted and plain turns')
+    runs=[verify_run(entry['second'],document,draft=draft) for entry,(_,draft) in zip(turns['runs'],order,strict=True)]
+    cold=runs[0];prompt=cold['prompt_token_ids'];hits=runs[1]['prefix_hit_tokens']
+    first,=[case['input_ids'] for case in quant_art.cases() if case['name']=='window']
+    if not 0<hits<=prefix_length(first,prompt) or hits%256 or 200080 not in prompt[hits:]:
+        raise ValueError('second turn did not continue a whole number of tiles before its image')
+    for entry,run,(before,draft) in zip(turns['runs'],runs,order,strict=True):
+        # A drafted turn cannot continue a snapshot without draft state.
+        reused=0 if before is None or before=='plain' and draft else hits
+        ends=[reused,reused,min(reused,draft_fmt.WINDOW-1)] if draft else None
+        if run['prefix_hit_tokens']!=reused or entry['restored']!=ends or not equal_greedy(run,cold):
+            raise ValueError(f'second turn drafted={draft} after {before} differs from an empty cache')
+    if turns['wave_token_ids']!=cold['token_ids'] or turns['wave_prompt_token_ids']!=prompt:
+        raise ValueError('second turn in a wave differs from its single request')
+    return hits
+
+
 def verify_prefix(document,prefix):
     fields={'case','cold','warm','fresh','foreign','foreign_fresh','cold_key','warm_key','fresh_key','foreign_key','foreign_fresh_key',
             'foreign_identity','foreign_max_hit_tokens','active_adapter_key','foreign_adapter_key','foreign_adapter_hit_tokens'}
@@ -801,9 +831,12 @@ def verify_prefix(document,prefix):
             raise ValueError('native pre-vision cache key does not match actual ordered rendered prefix')
     boundary=prefix_length(keys['cold'],keys['foreign'])
     active=prefix['active_adapter_key'];other=prefix['foreign_adapter_key']
+    hits=warm['prefix_hit_tokens']
+    # The key ends with the media delimiter, which no snapshot includes.
+    warm_hits=hits==(len(keys['warm'])-1)//256*256 if tiled_snapshots(document) else 0<hits<=len(keys['warm'])
     if (prefix['foreign_identity']!=key_hash(keys['foreign']) or type(prefix['foreign_max_hit_tokens']) is not int or prefix['foreign_max_hit_tokens']!=boundary
             or keys['cold']==keys['foreign'] or not 0<=foreign['prefix_hit_tokens']<=boundary<foreign['prompt_tokens']
-            or not 0<warm['prefix_hit_tokens']<=len(keys['warm']) or any(run['prefix_hit_tokens']!=0 for run in (cold,fresh,foreign_fresh))
+            or not warm_hits or any(run['prefix_hit_tokens']!=0 for run in (cold,fresh,foreign_fresh))
             or active!=document['request']['adapter_digest'] or other==active or not (other is None or isinstance(other,str) and other)
             or type(prefix['foreign_adapter_hit_tokens']) is not int or prefix['foreign_adapter_hit_tokens']!=0):
         raise ValueError('native cache reused unrelated source/media/adapter or supplied a false common prefix boundary')
@@ -922,7 +955,8 @@ def sampled_comparison(document,output,sampled):
 
 def verify_generation(document,output,generation):
     has_draft=document['draft'] is not None
-    if set(generation)!={'greedy','sampled','prefix','rollback','cancellation','fallback','speed'}:
+    tiled=tiled_snapshots(document)
+    if set(generation)!={'greedy','sampled','prefix','rollback','cancellation','fallback','speed'}|({'second_turn'} if tiled else set()):
         raise ValueError('incomplete native normal provider generation controls')
     records=generation['greedy']
     if [entry['case'] for entry in records]!=list(GREEDY_CASES):
@@ -947,6 +981,8 @@ def verify_generation(document,output,generation):
         raise ValueError('no actual accepted native draft token across mandatory normal requests')
     sampled=sampled_comparison(document,output,generation['sampled'])
     prefix_hits=verify_prefix(document,generation['prefix'])
+    if tiled:
+        prefix_hits=verify_second_turn(document,generation['second_turn'])
     rollback=generation['rollback']
     verify_rollback(document,rollback,records,prefix_hits)
     cancel=generation['cancellation']

@@ -400,6 +400,15 @@ pub(crate) fn active() -> bool {
     TRACE.with(|slot| slot.borrow().is_some())
 }
 
+/// Whether a capture records, or counts, the separate steps of Q and K.
+pub(super) fn separate_qk() -> bool {
+    #[cfg(feature = "cuda")]
+    if super::glimmer_training::forward::capturing() {
+        return true;
+    }
+    active() || steps::capturing() || crate::glimmer_parity::components::capturing()
+}
+
 pub(super) fn start(index: usize) {
     crate::glimmer_parity::components::start_layer(index);
     steps::start(index);

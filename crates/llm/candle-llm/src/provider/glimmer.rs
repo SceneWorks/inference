@@ -2,10 +2,30 @@
 //! expands media into absolute token ranges before admission; the decoder
 //! consumes those ranges one frame pair at a time, within the same KV cache.
 use super::*;
-use crate::decode::{PrefixPrefill, PrefixSnapshot, StepRequest};
+use crate::decode::batch::{BatchRequest, LanePrompts, PrefilledWave};
+use crate::decode::{PrefixPrefill, PrefixSnapshot};
 use crate::models::llama::GLIMMER_BLOCK;
 use core_llm::glimmer as g;
 use g::draft::{DraftPlan, DraftTier};
+
+/// Keep the memory that a request frees in the pool of a CUDA device until the returned value
+/// drops. The pool otherwise hands it back at every device wait, so that each decode step maps its
+/// buffers again. The request's price is expected to cover the kept memory. The kernel probe
+/// (`glimmer_kernel_probe.py`) compares the two.
+#[cfg(feature = "cuda")]
+pub(super) fn keep_pool(
+    device: &Device,
+) -> Option<candle_quant_kernels::cuda_mempool::PoolRetention> {
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    if crate::glimmer_phases::pool_released() {
+        return None;
+    }
+    candle_quant_kernels::cuda_mempool::retain(device)
+}
+#[cfg(not(feature = "cuda"))]
+pub(super) fn keep_pool(_: &Device) -> Option<()> {
+    None
+}
 
 /// Check release admission and draft geometry using only metadata, before
 /// validating adapter weights, opening a device or pricing a checkpoint.
@@ -121,13 +141,12 @@ impl LlamaProvider {
     }
 }
 
-/// Every resident v4 gate/up matrix owns its CUDA GGML padding, one
-/// device pointer and the decode indices. The streamed window is priced
-/// separately by wave_bytes at its larger dense BF16 bound.
+/// Every resident v4 gate/up matrix owns its CUDA GGML padding. The streamed
+/// window is priced separately by wave_bytes at its larger dense BF16 bound.
 fn w8a16_overhead(matrices: usize) -> u64 {
     let padding = ggml_device_bytes(0, candle_core::quantized::GgmlDType::Q8_0)
         .expect("fixed CUDA GGML row padding fits u64");
-    matrices as u64 * (padding + candle_layers::glimmer_q8::W8A16_AUX_BYTES)
+    matrices as u64 * padding
 }
 
 fn w8a16_resident_overhead(resident_matrices: usize) -> u64 {
@@ -365,31 +384,29 @@ pub(super) fn request_bytes(
 }
 
 /// A conservative upper bound on one live block. Folded GQA clamps the
-/// score tile independently of context. Its mask is built on the host in f32,
-/// then cast; count four f32 score-sized buffers for mask, scores and softmax.
+/// score tile independently of context. Its mask is built in f32, then
+/// cast; count four f32 score-sized buffers for mask, scores and softmax.
 /// Only a wrapped local K/V view needs reassembly. Charge the residual and
 /// FP32 norm temporaries beside gate/up, attention, logits, and vision even
 /// though these operations execute serially.
+///
+/// Continuations need less than this: beside their output, their weight products hold at most
+/// one copy of their input, as eight-bit activation codes or padded to 16 rows. A LoRA residual
+/// stays within the factors' own per-row workspace, and [`attention_bytes`] or
+/// [`packed_step_bytes`] covers their attention.
 fn row_bytes(model: &CausalLm, route: DecodeRoute, prompt: usize, max_new: u32) -> Option<u64> {
     let step = route.drafts() as usize + 1;
     let total = prompt
         .checked_add(max_new as usize)?
         .checked_add(step - 1)?;
     let rows = prompt.min(GLIMMER_BLOCK).max(step);
-    let keys = if model.packed_glimmer_cache().is_some() {
-        total.min(g::SLIDING_WINDOW - 1 + GLIMMER_BLOCK)
+    let attention = if model.packed_glimmer_cache().is_some() {
+        packed_attention_bytes(rows, step, total)?
     } else {
-        total
+        attention_bytes(rows, total, total)?
     };
-    let scores = (rows * g::NUM_HEADS)
-        .checked_mul(keys)?
-        .min((32 << 20).max(total.checked_mul(g::NUM_HEADS)?));
     let scratch = rows
         * (12 * g::HIDDEN_SIZE + 5 * g::INTERMEDIATE_SIZE + 6 * g::NUM_HEADS * g::HEAD_DIM)
-        // One layer's FP32 K and V, including a possible contiguous
-        // materialization of strided batched views.
-        + keys.checked_mul(4 * g::KV_HEADS * g::HEAD_DIM)?
-        + scores * 4
         + (step + 4) * g::VOCAB_SIZE;
     // The five post-layer rows coexist with their concatenation until the
     // current prefill tile is committed to the draft ring.
@@ -402,6 +419,7 @@ fn row_bytes(model: &CausalLm, route: DecodeRoute, prompt: usize, max_new: u32) 
     let bytes = model
         .static_kv_bytes(total)
         .checked_add(scratch.checked_mul(4)?)?
+        .checked_add(attention)?
         .checked_add(wrapped)?
         .checked_add(tapped)?;
     // Factors stay resident even as base layers stream. Only the largest
@@ -413,6 +431,40 @@ fn row_bytes(model: &CausalLm, route: DecodeRoute, prompt: usize, max_new: u32) 
                 .glimmer_lora_workspace_per_row
                 .checked_mul(rows as u64)?,
         )
+}
+
+/// One layer's attention over `keys` of `total` positions: FP32 K and V,
+/// including a possible contiguous materialization of strided batched views,
+/// and four score tiles.
+fn attention_bytes(rows: usize, keys: usize, total: usize) -> Option<usize> {
+    let scores = (rows * g::NUM_HEADS)
+        .checked_mul(keys)?
+        .min((32 << 20).max(total.checked_mul(g::NUM_HEADS)?));
+    keys.checked_mul(4 * g::KV_HEADS * g::HEAD_DIM)?
+        .checked_add(scores * 4)?
+        .checked_mul(4)
+}
+
+/// The larger of a prompt tile's attention, whose local layers see a window and whose global
+/// layers decode one tile at a time, and [`packed_step_bytes`].
+fn packed_attention_bytes(rows: usize, step: usize, total: usize) -> Option<usize> {
+    let keys = total.min(g::SLIDING_WINDOW - 1 + GLIMMER_BLOCK);
+    Some(attention_bytes(rows, keys, total)?.max(packed_step_bytes(step, total)?))
+}
+
+/// A continuation of `step` rows over a packed global cache of `total` positions holds the partial
+/// states of one launch. It reads the cache in place.
+fn packed_step_bytes(step: usize, total: usize) -> Option<usize> {
+    // Left padding moves a sequence's chunks by at most one.
+    let keys = total.checked_add(candle_quant_kernels::decode_attention::DECODE_ATTN_CHUNK - 1)?;
+    let rows = step.min(candle_quant_kernels::block_gemv::MAX_ROWS);
+    Some(candle_quant_kernels::decode_attention_workspace_bytes(
+        1,
+        g::NUM_HEADS,
+        rows,
+        keys,
+        g::HEAD_DIM,
+    ))
 }
 
 impl LlamaProvider {
@@ -451,6 +503,7 @@ impl LlamaProvider {
             .saturating_add(((elements + 4 * scores) * 4) as u64))
     }
 
+    /// The prefill of one request over its [`Tiles`], capturing `planned`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn glimmer_prefill(
         &self,
@@ -522,6 +575,49 @@ impl LlamaProvider {
     }
 }
 
+/// The length of the text before the first image or video delimiter, including any
+/// frame timestamp. The prefix cache never keys a visual state by placeholder IDs.
+pub(super) fn pre_vision_len(ids: &[i32]) -> usize {
+    ids.iter()
+        .position(|&id| matches!(id as u32, g::IMAGE_START | g::VIDEO_START))
+        .unwrap_or(0)
+}
+
+/// Near-tail snapshots, which stay on the tile grid ([`tile_boundaries`]).
+pub(super) const TILE_NEAR_TAIL: NearTailConfig = NearTailConfig {
+    min_span: 256,
+    margin: 64,
+    align: GLIMMER_BLOCK,
+    window: 128,
+};
+
+/// Move each prefix boundary down to a multiple of [`GLIMMER_BLOCK`], or drop it.
+///
+/// cuBLAS rounds by row count, so a prompt row's bits depend on the tile it is in. With
+/// snapshots only between whole tiles, a prefill ends its [`Tiles`] at the same positions
+/// whatever it captures or restores, and so does a wave, which neither reads nor fills the
+/// prefix cache. A prompt reads up to 255 more tokens again than with exact boundaries.
+pub(super) fn tile_boundaries(candidates: BoundaryCandidates) -> BoundaryCandidates {
+    let floor = |at: Option<usize>| {
+        at.map(|p| p / GLIMMER_BLOCK * GLIMMER_BLOCK)
+            .filter(|&p| p > 0)
+    };
+    let shared_root = floor(candidates.shared_root);
+    // The plan skips a shared root at the end of the conversation, as one of the only message.
+    // One that merely shares its tile is still the protected root of other conversations.
+    let conversation_end = floor(candidates.conversation_end).filter(|_| {
+        candidates.shared_root == candidates.conversation_end
+            || shared_root != floor(candidates.conversation_end)
+    });
+    BoundaryCandidates {
+        document: floor(candidates.document),
+        shared_root,
+        prev_message: floor(candidates.prev_message),
+        conversation_end,
+        conversation_lasts: candidates.conversation_lasts,
+    }
+}
+
 /// The first position at or after `end` where the draft context is read: the
 /// next boundary [`prefill`] captures (none past `first`, the first media
 /// token), else the end of the prompt.
@@ -534,11 +630,124 @@ fn draft_read_at(planned: &[PlannedBoundary], first: usize, end: usize, prompt: 
         .unwrap_or(prompt)
 }
 
+/// The tiles of one prompt, in order.
+///
+/// Text before the first media item ends its tiles at multiples of [`GLIMMER_BLOCK`] and at
+/// that item. Every later media item or run of text starts a tile of its own and is cut every
+/// [`GLIMMER_BLOCK`] rows from there. No snapshot lies past the start of the first item, so
+/// every prefill computes those rows itself. A captured or restored boundary also ends a tile,
+/// but [`tile_boundaries`] puts all of them where one ends already, so the tiles depend on the
+/// prompt alone.
+struct Tiles<'a> {
+    ids: &'a [i32],
+    /// The items not yet reached.
+    media: &'a [g::Media<'a>],
+    /// Start of the first item, else the end of the prompt.
+    first: usize,
+    cursor: usize,
+    /// Rows of the item that `cursor` is in, and that item's end.
+    features: Option<(Tensor, usize)>,
+}
+
+impl<'a> Tiles<'a> {
+    fn new(ids: &'a [i32], media: &'a [g::Media<'a>], cursor: usize) -> CoreResult<Self> {
+        let first = media.first().map_or(ids.len(), |m| m.tokens.start);
+        if cursor >= ids.len() || cursor > first {
+            return Err(CoreError::InvalidRequest(
+                "Glimmer invalid restored range".into(),
+            ));
+        }
+        Ok(Self {
+            ids,
+            media,
+            first,
+            cursor,
+            features: None,
+        })
+    }
+
+    /// Embeddings `[1, rows, hidden]` of the next tile, or `None` after the last. An item is
+    /// projected when its first tile is due, and its rows are kept until its last.
+    fn next(
+        &mut self,
+        model: &CausalLm,
+        vision: Option<&crate::models::glimmer_vision::Vision>,
+        planned: &[PlannedBoundary],
+        projections: Option<&mut Vec<Tensor>>,
+    ) -> CoreResult<Option<Tensor>> {
+        crate::decode::cancel::check_canceled().map_err(to_core)?;
+        let start = self.cursor;
+        if start == self.ids.len() {
+            return if self.media.is_empty() {
+                Ok(None)
+            } else {
+                Err(CoreError::InvalidRequest(
+                    "Glimmer media outside prompt".into(),
+                ))
+            };
+        }
+        if let Some((m, rest)) = self
+            .media
+            .split_first()
+            .filter(|(m, _)| self.features.is_none() && m.tokens.start == start)
+        {
+            let vision =
+                vision.ok_or_else(|| CoreError::Load("Glimmer missing perception tower".into()))?;
+            let features = vision.encode(m)?;
+            if m.tokens.is_empty()
+                || features.dims() != [m.tokens.len(), model.config().hidden_size as usize]
+                || m.tokens.end > self.ids.len()
+            {
+                return Err(CoreError::InvalidRequest(
+                    "Glimmer mismatched perception token count".into(),
+                ));
+            }
+            if let Some(rows) = projections {
+                rows.push(features.clone());
+            }
+            let features = features.unsqueeze(0).map_err(|e| to_core(e.into()))?;
+            self.features = Some((features, m.tokens.end));
+            self.media = rest;
+        }
+        if let Some((rows, end)) = &self.features {
+            let (left, end) = (end - start, *end);
+            let len = left.min(GLIMMER_BLOCK);
+            let tile = rows
+                .dim(1)
+                .and_then(|all| rows.narrow(1, all - left, len))
+                .map_err(|e| to_core(e.into()))?;
+            self.cursor += len;
+            if self.cursor == end {
+                self.features = None;
+            }
+            return Ok(Some(tile));
+        }
+        let end = planned
+            .iter()
+            .map(|p| p.position)
+            .filter(|&p| p > start && p <= self.first)
+            .chain([self.ids.len(), start + GLIMMER_BLOCK])
+            .chain(self.media.first().map(|m| m.tokens.start))
+            .min()
+            .unwrap_or(start);
+        if end <= start {
+            return Err(CoreError::InvalidRequest(
+                "Glimmer overlapping media ranges".into(),
+            ));
+        }
+        self.cursor = end;
+        crate::primitives::input_ids(&self.ids[start..end], model.device())
+            .and_then(|ids| model.embed(&ids))
+            .map(Some)
+            .map_err(to_core)
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn prefill(
     model: &CausalLm,
     cache: &mut StepKvCache,
-    mut cursor: usize,
+    cursor: usize,
     ids: &[i32],
     media: &[g::Media<'_>],
     vision: Option<&crate::models::glimmer_vision::Vision>,
@@ -552,104 +761,30 @@ pub(crate) fn prefill(
     let mut snapshots = Vec::new();
     let mut hidden = Vec::new();
     let mut last = None;
-    let mut next = media.iter().peekable();
-    let first = media.first().map_or(ids.len(), |m| m.tokens.start);
-    if cursor >= ids.len() || cursor > first {
-        return Err(CoreError::InvalidRequest(
-            "Glimmer invalid restored range".into(),
-        ));
-    }
-    while cursor < ids.len() {
-        crate::decode::cancel::check_canceled().map_err(to_core)?;
-        let (logits, h) = if let Some(m) = next.next_if(|m| m.tokens.start == cursor) {
-            let vis =
-                vision.ok_or_else(|| CoreError::Load("Glimmer missing perception tower".into()))?;
-            let features = vis.encode(m)?;
-            if m.tokens.is_empty()
-                || features.dims() != [m.tokens.len(), model.config().hidden_size as usize]
-                || m.tokens.end > ids.len()
-            {
-                return Err(CoreError::InvalidRequest(
-                    "Glimmer mismatched perception token count".into(),
-                ));
-            }
-            if let Some(rows) = projections.as_mut() {
-                rows.push(features.clone());
-            }
-            let embeds = features.unsqueeze(0).map_err(|e| to_core(e.into()))?;
-            if let Some(bd) = draft.as_mut() {
-                let mut logits = None;
-                for start in (0..m.tokens.len()).step_by(GLIMMER_BLOCK) {
-                    crate::decode::cancel::check_canceled().map_err(to_core)?;
-                    let len = GLIMMER_BLOCK.min(m.tokens.len() - start);
-                    let tile = embeds
-                        .narrow(1, start, len)
-                        .map_err(|e| to_core(e.into()))?;
-                    let (next_logits, taps) = model
-                        .prefill_tapped_tile(
-                            &tile,
-                            cache,
-                            bd.tap_layers(),
-                            cursor + len == ids.len(),
-                        )
-                        .map_err(to_core)?;
-                    let read_at = draft_read_at(planned, first, cursor + len, ids.len());
-                    bd.append_glimmer_tile(cursor, &taps, read_at)
-                        .map_err(to_core)?;
-                    cursor += len;
-                    logits = next_logits;
-                }
-                (logits, None)
-            } else {
-                cursor = m.tokens.end;
-                let (logits, h) = model
-                    .step_prefill_from_embeds_vision_with_hidden(&embeds, cache, None, want_hidden)
-                    .map_err(to_core)?;
-                (Some(logits), h)
-            }
+    let mut tiles = Tiles::new(ids, media, cursor)?;
+    let first = tiles.first;
+    let mut start = cursor;
+    while let Some(tile) = tiles.next(model, vision, planned, projections.as_deref_mut())? {
+        let cursor = tiles.cursor;
+        let done = cursor == ids.len();
+        if let Some(bd) = draft.as_mut() {
+            let (logits, taps) = model
+                .prefill_tapped_tile(&tile, cache, bd.tap_layers(), done)
+                .map_err(to_core)?;
+            let read_at = draft_read_at(planned, first, cursor, ids.len());
+            bd.append_glimmer_tile(start, &taps, read_at)
+                .map_err(to_core)?;
+            last = logits;
         } else {
-            let end = planned
-                .iter()
-                .filter(|p| p.position > cursor && p.position <= first)
-                .map(|p| p.position)
-                .min()
-                .unwrap_or(ids.len())
-                .min(next.peek().map_or(ids.len(), |m| m.tokens.start));
-            if end <= cursor {
-                return Err(CoreError::InvalidRequest(
-                    "Glimmer overlapping media ranges".into(),
-                ));
+            let h = model.prefill_tile(&tile, cache).map_err(to_core)?;
+            if done {
+                last = Some(model.last_position_logits(&h).map_err(to_core)?);
             }
-            if let Some(bd) = draft.as_mut() {
-                let end = end.min(cursor + GLIMMER_BLOCK);
-                let token_ids = crate::primitives::input_ids(&ids[cursor..end], model.device())
-                    .map_err(to_core)?;
-                let tile = model.embed(&token_ids).map_err(to_core)?;
-                let (logits, taps) = model
-                    .prefill_tapped_tile(&tile, cache, bd.tap_layers(), end == ids.len())
-                    .map_err(to_core)?;
-                let read_at = draft_read_at(planned, first, end, ids.len());
-                bd.append_glimmer_tile(cursor, &taps, read_at)
-                    .map_err(to_core)?;
-                cursor = end;
-                (logits, None)
-            } else {
-                let result = model
-                    .forward_step(
-                        cache,
-                        StepRequest::last(&ids[cursor..end])
-                            .with_hidden(want_hidden)
-                            .as_prefill(),
-                    )
-                    .map_err(to_core)?;
-                cursor = end;
-                (Some(result.logits), result.hidden)
+            if want_hidden {
+                hidden.push(h);
             }
-        };
-        last = logits;
-        if let Some(h) = h {
-            hidden.push(h);
         }
+        start = cursor;
         if let Some(p) = planned
             .iter()
             .find(|p| p.position == cursor && cursor <= first)
@@ -667,20 +802,13 @@ pub(crate) fn prefill(
             capture += started.elapsed();
         }
     }
-    if next.next().is_some() {
-        return Err(CoreError::InvalidRequest(
-            "Glimmer media outside prompt".into(),
-        ));
-    }
-    crate::decode::cancel::check_canceled().map_err(to_core)?;
-    let h = match hidden.len() {
-        0 => None,
-        1 => hidden.pop(),
-        _ => Some(Tensor::cat(&hidden, 1).map_err(|e| to_core(e.into()))?),
-    };
+    let hidden = (!hidden.is_empty())
+        .then(|| model.normed_hidden(&Tensor::cat(&hidden, 1)?))
+        .transpose()
+        .map_err(to_core)?;
     Ok((
         last.ok_or_else(|| CoreError::InvalidRequest("empty Glimmer prefill".into()))?,
-        h,
+        hidden,
         snapshots,
         capture,
     ))
@@ -712,9 +840,79 @@ impl RewindableConstraintMask for g::Mask<'_> {
     }
 }
 
+/// The prompts of a wave in [`LlamaProvider::glimmer_wave_prefill`].
+struct WavePrompts<'a> {
+    model: &'a CausalLm,
+    tiles: Vec<Tiles<'a>>,
+    /// The perception tower, read when a prompt with media first needs it.
+    vision:
+        &'a dyn Fn() -> CoreResult<Option<std::sync::Arc<crate::models::glimmer_vision::Vision>>>,
+    failed: &'a mut [Option<CoreError>],
+}
+
+impl LanePrompts for WavePrompts<'_> {
+    fn next_tile(&mut self, i: usize, _: usize) -> crate::Result<Option<Tensor>> {
+        let tiles = &mut self.tiles[i];
+        let vision = if tiles.first < tiles.ids.len() {
+            (self.vision)()
+        } else {
+            Ok(None)
+        };
+        match vision.and_then(|v| tiles.next(self.model, v.as_deref(), &[], None)) {
+            Ok(tile) => Ok(tile),
+            Err(error) => {
+                self.failed[i] = Some(error);
+                Ok(None)
+            }
+        }
+    }
+
+    fn end(&mut self, i: usize, error: crate::Error) -> crate::Result<()> {
+        self.failed[i] = Some(to_core(error));
+        Ok(())
+    }
+}
+
 impl LlamaProvider {
-    /// A packed row for the embedded batch and per-position inspection APIs.
-    /// The ordinary single-request prefill never needs this full row.
+    /// Prefill a wave with the [`Tiles`] of each request alone. `failed[i]` receives an error
+    /// that ends sequence `i` only.
+    pub(super) fn glimmer_wave_prefill(
+        &self,
+        model: &CausalLm,
+        lanes: &[BatchRequest],
+        prompts: &[&g::Prompt<'_>],
+        failed: &mut [Option<CoreError>],
+        (cancels, cancel): (&[crate::decode::CancelFlag], &crate::decode::CancelFlag),
+    ) -> crate::Result<PrefilledWave> {
+        let tower = self
+            .glimmer_vision
+            .as_ref()
+            .filter(|_| prompts.iter().any(|p| !p.media.is_empty()));
+        let guard = tower
+            .filter(|_| self.offload_policy.is_sequential() || model.is_sequential())
+            .map(|t| t.release_guard(model.device()));
+        core_llm::report_generation_phase(core_llm::GenerationPhase::Prefilling);
+        let mut wave = WavePrompts {
+            model,
+            tiles: lanes
+                .iter()
+                .zip(prompts)
+                .map(|(lane, p)| Tiles::new(&lane.prompt_ids, &p.media, 0))
+                .collect::<CoreResult<_>>()
+                .map_err(|e| crate::Error::Msg(e.to_string()))?,
+            vision: &|| tower.map(|t| t.get_glimmer()).transpose(),
+            failed,
+        };
+        let prefilled = PrefilledWave::new(model, lanes, &mut wave, cancels, cancel)?;
+        if let Some(guard) = guard {
+            guard
+                .finish()
+                .map_err(|e| crate::Error::Msg(e.to_string()))?;
+        }
+        Ok(prefilled)
+    }
+
+    /// A packed row for the per-position inspection APIs. No prefill needs this full row.
     pub(super) fn glimmer_embeds(
         &self,
         model: &CausalLm,
@@ -773,9 +971,12 @@ impl LlamaProvider {
     }
 }
 
-/// Left-padding uses the largest prompt and budget for every lane. Keep
-/// packed rows until the scheduler returns. Compaction replaces a single
-/// K or V buffer at a time. The largest such buffer is a global layer.
+/// Left-padding uses the largest prompt and budget for every lane. A wave needs
+/// less than this: it multiplies one lane's tile at a time, straight into the
+/// wave cache, without masks, and of the packed rows it holds only one tile and at
+/// most one media item per lane. The inspection APIs keep the full packed row.
+/// Compaction replaces a single K or V buffer at a time. The largest such buffer
+/// is a global layer.
 pub(super) fn batch_bytes(
     model: &CausalLm,
     prompt: usize,

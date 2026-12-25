@@ -558,6 +558,54 @@ class NativeGlimmerMetadata(unittest.TestCase):
                 else:bad['greedy'][0]['selected']['effective_depth']=1
                 with self.subTest(change=change),self.assertRaises(ValueError):controller.verify_generation(doc,root,bad)
 
+    def test_tiled_snapshots_need_a_warm_second_turn_equal_to_an_empty_cache(self):
+        first,image=({case['name']:case['input_ids'] for case in controller.quant_art.cases()}[name] for name in ('window','image'))
+        prompt=first[:2350]+image
+        for build,mode in (('bf16','native-bf16kv'),('candle_q8','w8a16-bf16kv'),('int4','w4a8-q4kv'),('nvfp4','mixed-nvfp4kv')):
+            doc=dict(request=request('draft','candle-cuda',build,mode,True,False),draft={},adapter=None)
+            order=((None,False,0),('plain',False,2304),(None,True,0),('plain',True,0),('draft',False,2304),('draft',True,2304))
+            tier=doc['request']['draft_tier'];precision=tier if tier=='bf16' else tier+'-w4a16'
+            def entry(before,draft,hits):
+                value=run(draft,hits,ids=prompt)
+                if draft:value['draft_precision']=precision
+                return dict(first=before,second=value,restored=[hits,hits,min(hits,2047)] if draft else None)
+            turns=dict(case='window',runs=[entry(*row) for row in order],wave_token_ids=[0,1],wave_prompt_token_ids=prompt)
+            self.assertEqual(controller.verify_second_turn(doc,turns),2304)
+            plain=dict(doc,draft=None)
+            self.assertEqual(controller.verify_second_turn(plain,dict(turns,runs=turns['runs'][:2])),2304)
+            for change in ('tokens','not_reused','off_grid','undrafted_state_reused','wrong_draft_state','missing_run','wave_tokens','wave_prompt','no_image'):
+                bad=copy.deepcopy(turns);rows=bad['runs']
+                if change=='tokens':rows[5]['second']['token_ids']=[1,0]
+                elif change=='not_reused':
+                    for row in rows:
+                        row['second']['prefix_hit_tokens']=0
+                        if row['restored']:row['restored']=[0,0,0]
+                elif change=='off_grid':
+                    for i in (1,4,5):rows[i]['second']['prefix_hit_tokens']=2300
+                    rows[5]['restored']=[2300,2300,2047]
+                elif change=='undrafted_state_reused':rows[3]['second']['prefix_hit_tokens']=2304;rows[3]['restored']=[2304,2304,2047]
+                elif change=='wrong_draft_state':rows[5]['restored'][1]-=256
+                elif change=='missing_run':rows.pop(3)
+                elif change=='wave_tokens':bad['wave_token_ids']=[1,0]
+                elif change=='wave_prompt':bad['wave_prompt_token_ids']=prompt[:-1]
+                else:
+                    for row in rows:row['second']['prompt_token_ids']=[0 if t==200080 else t for t in prompt]
+                    bad['wave_prompt_token_ids']=rows[0]['second']['prompt_token_ids']
+                with self.subTest(build=build,change=change),self.assertRaises(ValueError):controller.verify_second_turn(doc,bad)
+        # The image prompt has less than one tile of text, so its warm run reuses nothing.
+        key=controller.candle_lookup_key(image);changed=[image[0]+1,*image[1:]];foreign_key=controller.candle_lookup_key(changed)
+        def warm(hits,build,mode):
+            doc=dict(request=request('draft','candle-cuda',build,mode,False,False),draft=None,adapter=None)
+            value=dict(case='image',cold=run(ids=image),warm=run(hit=hits,ids=image),fresh=run(ids=image),foreign=run(ids=changed),foreign_fresh=run(ids=changed),
+                       cold_key=key,warm_key=key,fresh_key=key,foreign_key=foreign_key,foreign_fresh_key=foreign_key,foreign_identity=controller.key_hash(foreign_key),
+                       foreign_max_hit_tokens=0,active_adapter_key=None,foreign_adapter_key='foreign-adapter',foreign_adapter_hit_tokens=0)
+            return controller.verify_prefix(doc,value)
+        for build,mode in (('bf16','native-bf16kv'),('nvfp4','mixed-nvfp4kv')):
+            self.assertEqual(warm(0,build,mode),0)
+            with self.assertRaises(ValueError):warm(5,build,mode)
+        for backend in ('candle-cuda','mlx'):
+            self.assertEqual(controller.tiled_snapshots(dict(request=dict(backend=backend))),backend!='mlx')
+
     def test_archived_selector_rows_fail_closed(self):
         doc=dict(draft={'revision':'exact','sha256':{'model.safetensors':'c'*64}})
         bindings={'draft_reference_receipt_sha256':'d'*64}

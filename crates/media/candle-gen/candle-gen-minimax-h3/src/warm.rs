@@ -36,21 +36,16 @@ pub(crate) fn warm_set_fits(
         && admitted.is_none_or(|budget| need <= budget)
 }
 
-/// The device's free bytes as the CUDA driver reports them after pending work completes; `None`
-/// on any other device.
+/// The bytes this process can still allocate on a CUDA device once pending work completes, with
+/// what it freed and the pool still holds; `None` on any other device.
 pub(crate) fn device_free_bytes(device: &Device) -> Option<u64> {
     #[cfg(feature = "cuda")]
-    if let Ok(cuda) = device.as_cuda_device() {
+    if device.is_cuda() {
         candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
             &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
         )
         .ok()?;
-        return cuda
-            .cuda_stream()
-            .context()
-            .mem_get_info()
-            .ok()
-            .map(|(free, _total)| free as u64);
+        return candle_gen::cuda_mempool::device_memory(device).map(|memory| memory.usable);
     }
     let _ = device;
     None
