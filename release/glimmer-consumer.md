@@ -68,6 +68,9 @@ in the versioned companion before cutting the candidate.
   `receipt_sha256` is the digest of its `diagnostic.json`, and `request` is the
   exact step request. The gate requires the native proof's `source_sha`,
   `quant_reference` and `bf16_reference`, rebuilds the plan and replays the report.
+  It also requires `layer_residency` and `offload_policy` of the native request to be
+  `resident`, and every whole-model matrix of the two runs to have the same SHA-256
+  digest. Run both on the same card model. The receipts do not record that model.
   A missing, refused, repeated or foreign step receipt fails the gate. The array is
   not inside `proofs` because the runtime admission refuses unknown links there.
   The runtime does not read `step_proofs`. Only this gate enforces it. Omit the array

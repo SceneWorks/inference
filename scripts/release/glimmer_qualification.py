@@ -171,10 +171,18 @@ def native_receipt(link, row, build, source):
         limits = native.fetch_limits(plan, root / "limits", quant, bf16)
         digest = native.fetch(coordinate(link, packed=True), root / "native", plan, quant, bf16, limits)
         require(digest == link["receipt_sha256"], "replayed native receipt digest differs")
+        if native.step_checked(request):
+            # The replay above has recomputed these digests from the published matrices.
+            files = json.loads((root / "native/receipt.json").read_bytes())["files"]
+            return {name: files["rows/" + name] for name in native.components.step_check().row_names()}
 
 
-def step_receipt(link, build, source):
-    """The accepted step check that stands in for the whole-model limits of one Candle W4A8 mode."""
+def step_receipt(link, build, source, rows):
+    """The accepted step check that stands in for the whole-model limits of one Candle W4A8 mode.
+
+    Its own whole-model rows must equal those of the native proof. A step capture may take another
+    code path than production, and equal rows show that both paths give the same output.
+    """
     from scripts.ci import glimmer_quant_native as native
     request = link["request"]
     plan = native.plan_for_source(request, source)
@@ -189,6 +197,9 @@ def step_receipt(link, build, source):
                              source["revision"])
     native.verify_step_receipt(plan, receipt, link["run_id"], link["run_attempt"],
                                dict(quant_reference_receipt_sha256=quant, bf16_reference_receipt_sha256=bf16))
+    for name, digest in rows.items():
+        require(receipt["comparison"]["rows"][name] == digest,
+                f"the W4A8 step run and the native proof have different whole-model rows, first {name}")
 
 
 def combination_replay(kind, link):
@@ -296,6 +307,8 @@ def _select_steps(doc, rows):
         require(link["source_sha"] == proof["source_sha"], "the W4A8 step receipt has another source than the native proof")
         require(all(link["request"].get(key) == proof["request"].get(key) for key in ("quant_reference", "bf16_reference")),
                 "the W4A8 step receipt used other references than the native proof")
+        require(all(proof["request"].get(key) == "resident" for key in ("layer_residency", "offload_policy")),
+                "the W4A8 step check covers resident layers and vision only, so its native proof must be resident")
     ids = [link["artifact_id"] for link in steps.values()]
     require(len(set(ids)) == len(ids) and not set(ids) & set(used), "Glimmer artifact reused outside its verified scope")
     return steps
@@ -323,9 +336,9 @@ def _replay(result, builds, assistants, steps):
             if proof in verified:
                 continue
             if kind == "native":
-                native_receipt(link, row, builds[key], sources[link["source_sha"]])
+                rows = native_receipt(link, row, builds[key], sources[link["source_sha"]])
                 if scope in steps:
-                    step_receipt(steps[scope], builds[key], sources[link["source_sha"]])
+                    step_receipt(steps[scope], builds[key], sources[link["source_sha"]], rows)
             elif kind == "memory":
                 memory_receipt(link, row, builds[key], draft)
             else:
