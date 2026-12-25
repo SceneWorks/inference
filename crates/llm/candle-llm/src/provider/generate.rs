@@ -2537,6 +2537,9 @@ impl LlamaProvider {
                     (None, None) => {
                         // Text: prefill on top of the longest prefix the cross-turn cache
                         // restores (sc-24437), decode, then keep a copy of the request's KV.
+                        let admitted = required.saturating_add(snapshot_bytes);
+                        let request_error =
+                            |e| self.shortage_error(e, prompt_len, req.max_new_tokens, admitted);
                         sync_device(model.device()).map_err(|e| to_core(e.into()))?;
                         let capacity = prompt_ids.len().saturating_add(config.max_new_tokens);
                         let mut cache = model
@@ -2544,7 +2547,9 @@ impl LlamaProvider {
                                 capacity + tree_extra_positions(provisioned_drafts, tree_workspace),
                                 provisioned_drafts,
                             )
-                            .map_err(|e| self.request_error(e, prompt_len, req.max_new_tokens))?;
+                            .map_err(|e| {
+                                request_error(self.request_error(e, prompt_len, req.max_new_tokens))
+                            })?;
                         let restore_outcome = if prefix_on && prefix_route {
                             let block_draft_id = block.map(|b| b.model.identity());
                             if let Some(draft_id) = block_draft_id {
@@ -2556,7 +2561,7 @@ impl LlamaProvider {
                                         false,
                                         Some(draft_id),
                                     )
-                                    .map_err(to_core)?
+                                    .map_err(|e| request_error(to_core(e)))?
                             } else {
                                 self.prefix_cache()
                                     .restore_with_diagnostic_for_adapter(
@@ -2565,7 +2570,7 @@ impl LlamaProvider {
                                         lookup_prompt,
                                         false,
                                     )
-                                    .map_err(to_core)?
+                                    .map_err(|e| request_error(to_core(e)))?
                             }
                         } else {
                             PrefixRestoreOutcome {
@@ -2588,7 +2593,8 @@ impl LlamaProvider {
                                 &kept_boundaries,
                                 want_prefill_hidden,
                                 block_proposer.as_mut(),
-                            )?
+                            )
+                            .map_err(request_error)?
                         } else {
                             prefill_restored_with_plan(
                                 stepper,
@@ -2670,7 +2676,9 @@ impl LlamaProvider {
                             tree_rows,
                             adaptive_cfg.clone(),
                         )
-                        .map_err(|e| self.request_error(e, prompt_len, req.max_new_tokens))?;
+                        .map_err(|e| {
+                            request_error(self.request_error(e, prompt_len, req.max_new_tokens))
+                        })?;
                         sync_device(model.device()).map_err(|e| to_core(e.into()))?;
                         phase_prefill = prefill.unwrap_or_else(|| generation_started.elapsed());
                         phase_decode_started =
@@ -4539,6 +4547,7 @@ impl LlamaProvider {
             if uncancelled_cands.len() < 2 {
                 continue;
             }
+            let vision_ws = uncancelled_cands.iter().map(|c| c.vision_ws).max();
             let wave_drafts = uncancelled_cands
                 .iter()
                 .filter_map(|c| c.assistant_plan.map(|(d, _)| d))
@@ -4613,6 +4622,26 @@ impl LlamaProvider {
                 .collect();
             let is_glimmer = self.architecture == Architecture::Glimmer;
             let _pool = is_glimmer.then(|| glimmer::keep_pool(self.model.device()));
+            // The typed error of one request of a Glimmer wave whose memory was short.
+            let wave_error = |slot: &PreparedSlot<'_>, error| {
+                if !is_glimmer {
+                    return error;
+                }
+                let budget = |slot: &PreparedSlot<'_>| reqs[slot.orig_index].max_new_tokens;
+                let price = glimmer::batch_bytes(
+                    model,
+                    admitted
+                        .iter()
+                        .map(|s| s.expanded_ids.len())
+                        .max()
+                        .unwrap_or(0),
+                    admitted.iter().map(budget).max().unwrap_or(0),
+                    admitted.len(),
+                    vision_ws.unwrap_or(0),
+                );
+                let prompt = slot.expanded_ids.len();
+                self.shortage_error(error, prompt, budget(slot), price.unwrap_or(u64::MAX))
+            };
             let mut masks = Vec::new();
             if is_glimmer {
                 let initialized = admitted.iter().zip(&mut pipelines).try_for_each(
@@ -4766,7 +4795,7 @@ impl LlamaProvider {
                 Err(error) => {
                     let errors = embedded_lane_errors(to_core(error), &cancels);
                     for (slot, err) in admitted.iter().zip(errors) {
-                        results.push((slot.orig_index, Err(err)));
+                        results.push((slot.orig_index, Err(wave_error(slot, err))));
                     }
                     continue;
                 }
@@ -4823,12 +4852,11 @@ impl LlamaProvider {
                 nvfp4_path,
                 on_event,
             );
-            results.extend(
-                finished
-                    .into_iter()
-                    .zip(failed)
-                    .map(|((index, result), failed)| (index, failed.map_or(result, Err))),
-            );
+            results.extend(finished.into_iter().zip(admitted.iter().zip(failed)).map(
+                |((index, result), (slot, failed))| {
+                    (index, failed.map_or(result, |e| Err(wave_error(slot, e))))
+                },
+            ));
         }
         results
     }

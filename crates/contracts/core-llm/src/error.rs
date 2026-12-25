@@ -9,6 +9,11 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 /// Exact, backend-neutral evidence for request admission that failed before native allocation.
+///
+/// Candle also returns it for Glimmer with streamed layers when CUDA has no memory for an
+/// allocation of an admitted request, with the memory that is available after the failure. The
+/// client has received nothing if that happens in the prefill. If it happens while decoding,
+/// tokens may already have been sent, and a repeated request sends them again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequestResourceExhausted {
     /// Actual prompt tokens after template rendering and visual expansion.

@@ -325008,6 +325008,125 @@
     "package": "candle-llm",
     "target": "candle_llm",
     "target_kind": "lib",
+    "fqn": "provider::glimmer::tests::streamed::shortage::glimmer_streamed_requests_end_cleanly_without_memory",
+    "source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/shortage.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/shortage.rs::provider::glimmer::tests::streamed::shortage::glimmer_streamed_requests_end_cleanly_without_memory; source setup helpers=provider,answer,asked,stored_bits,interrupt::writes,synthetic,streamed; random FP32 weights of 4 layers, tokenizer subset, a simulated failed allocation in every K/V write in turn",
+    "configuration_source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/shortage.rs::provider::glimmer::tests::streamed::shortage::glimmer_streamed_requests_end_cleanly_without_memory",
+    "required_environment": [],
+    "device_witness": "Successful learned projection output on the CPU in every request that completes",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/shortage.rs::provider::glimmer::tests::streamed::shortage::glimmer_streamed_requests_end_cleanly_without_memory",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "provider::glimmer::tests::streamed::shortage::glimmer_streamed_requests_end_cleanly_in_a_full_pool_on_cuda",
+    "source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/shortage.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "The pinned BF16 build of Muse Glimmer 1.5 30B with streamed layers and its DFlash2 draft in a CUDA pool of 20 GiB. The test fills the pool during the prefill and while decoding, without and with the draft.",
+    "configuration_source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/shortage.rs::provider::glimmer::tests::streamed::shortage::glimmer_streamed_requests_end_cleanly_in_a_full_pool_on_cuda",
+    "required_environment": [
+      "GLIMMER_BF16_DIR",
+      "GLIMMER_BF16_DRAFT_DIR"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "GLIMMER_BF16_DIR",
+        "pin": "meta-models/Muse-Glimmer-1.5-30B@4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa"
+      },
+      {
+        "environment": "GLIMMER_BF16_DRAFT_DIR",
+        "pin": "meta-models/Muse-Glimmer-1.5-30B-assistant@f8417c127ef82fd30337acd210ea2a89c9f9f65c"
+      }
+    ],
+    "device_witness": "Learned projection output on the CUDA device in the requests that complete",
+    "output_contract": "Exactly one successful libtest summary and one late BODY. Six GLIMMER_SHORTAGE lines. A request that finds the pool full ends with RequestResourceExhausted and stores no prefix, and the next one has the bits of an undisturbed one.",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/shortage.rs::provider::glimmer::tests::streamed::shortage::glimmer_streamed_requests_end_cleanly_in_a_full_pool_on_cuda",
+      "requirements": [
+        {
+          "slot": "sealed-model-shards",
+          "role": "model-weights",
+          "readers": [
+            "candle-llm::models::block_draft::BlockDraft::load_glimmer",
+            "candle-llm::models::block_draft::DraftSource::open_glimmer_shard",
+            "candle-llm::primitives::Weights::from_dir",
+            "candle-llm::primitives::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "core-llm::tokenizer::Tokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-config",
+          "role": "artifact-input",
+          "readers": [
+            "crates/llm/candle-llm/src/provider.rs::read_json::std::fs::read_to_string@267613"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
     "fqn": "provider::glimmer::tests::streamed::repeats::glimmer_streamed_prefill_repeats_inside_its_price_on_cuda",
     "source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/repeats.rs",
     "cargo_target_metadata": {

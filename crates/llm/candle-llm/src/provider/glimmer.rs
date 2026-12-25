@@ -10,8 +10,11 @@ use g::draft::{DraftPlan, DraftTier};
 
 /// Keep the memory that a request frees in the pool of a CUDA device until the returned value
 /// drops. The pool otherwise hands it back at every device wait, so that each decode step maps its
-/// buffers again. The request's price is expected to cover the kept memory. The kernel probe
-/// (`glimmer_kernel_probe.py`) compares the two.
+/// buffers again. The request's price counts live memory. That it covers the kept memory too is
+/// measured, not guaranteed: the kernel probe (`glimmer_kernel_probe.py`) compares the two for
+/// resident layers, and the proofs in `tests/streamed.rs` and `tests/streamed_price.rs` for
+/// streamed ones. An allocation that fails anyway ends the request, see
+/// [`LlamaProvider::shortage_error`].
 #[cfg(feature = "cuda")]
 pub(super) fn keep_pool(
     device: &Device,
@@ -1110,7 +1113,45 @@ impl LanePrompts for WavePrompts<'_> {
     }
 }
 
+/// Whether `error` says that CUDA or cuBLAS had no memory. The kernels pass on the error of the
+/// driver as text only, so the text decides.
+fn is_shortage(error: &CoreError) -> bool {
+    let text = error.to_string();
+    ["CUDA_ERROR_OUT_OF_MEMORY", "CUBLAS_STATUS_ALLOC_FAILED"]
+        .iter()
+        .any(|code| text.contains(code))
+}
+
 impl LlamaProvider {
+    /// The typed error of an admitted request to a decoder with streamed layers that ended because
+    /// CUDA had no memory for an allocation. `required` is the price that admitted it. Every other
+    /// error stays as it is.
+    ///
+    /// During the prefill the client has received nothing. During decoding it may already have
+    /// received tokens. They are the tokens of the full answer, which this error cuts short.
+    pub(super) fn shortage_error(
+        &self,
+        error: CoreError,
+        prompt_tokens: usize,
+        max_new_tokens: u32,
+        required: u64,
+    ) -> CoreError {
+        let streamed = matches!(&self.model, Decoder::Causal(m) if m.is_sequential());
+        let glimmer = self.architecture == Architecture::Glimmer;
+        if !(streamed && glimmer && is_shortage(&error)) {
+            return error;
+        }
+        tracing::warn!(%error, "the request ran out of CUDA memory");
+        let available = request_available_memory_for_devices(&self.model.all_devices());
+        CoreError::RequestResourceExhausted(core_llm::RequestResourceExhausted {
+            prompt_tokens,
+            max_new_tokens,
+            max_context_tokens: self.descriptor.capabilities.max_context_tokens,
+            required_bytes: required,
+            available_bytes: available.unwrap_or(0),
+        })
+    }
+
     /// Prefill a wave with the [`Tiles`] of each request alone. `failed[i]` receives an error
     /// that ends sequence `i` only.
     pub(super) fn glimmer_wave_prefill(

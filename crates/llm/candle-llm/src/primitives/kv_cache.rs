@@ -509,6 +509,40 @@ pub struct StaticKvCache {
     retention: Option<Retention>,
 }
 
+/// Lets a test act between the keys and the values of a write into a [`StaticKvCache`], where a
+/// failure leaves half a row behind.
+#[cfg(test)]
+pub(crate) mod interrupt {
+    use super::Result;
+    use std::cell::RefCell;
+
+    type Act = Box<dyn FnMut() -> Result<()>>;
+
+    thread_local! {
+        static ACT: RefCell<Option<Act>> = const { RefCell::new(None) };
+    }
+
+    /// Call `act` in every write of `run`, which fails if `act` does.
+    pub(crate) fn writes<T>(
+        act: impl FnMut() -> Result<()> + 'static,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                ACT.take();
+            }
+        }
+        let _reset = Reset;
+        assert!(ACT.replace(Some(Box::new(act))).is_none());
+        run()
+    }
+
+    pub(super) fn reach() -> Result<()> {
+        ACT.with_borrow_mut(|act| act.as_mut().map_or(Ok(()), |act| act()))
+    }
+}
+
 impl StaticKvCache {
     /// Allocate `num_layers` zero-filled K/V buffers of `[batch, n_kv_heads, capacity, head_dim]`
     /// in `dtype` on `device`. `capacity == 0` or an empty shape is [`Error::Msg`]; an allocation
@@ -855,6 +889,8 @@ impl StaticKvCache {
             Ok(())
         };
         write(&self.k[layer], keys)?;
+        #[cfg(test)]
+        interrupt::reach()?;
         write(&self.v[layer], values)?;
         if let Some(r) = self.retention.as_mut() {
             r.first = r.first.max(end.saturating_sub(cap));
