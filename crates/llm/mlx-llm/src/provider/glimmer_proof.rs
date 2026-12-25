@@ -18,9 +18,13 @@ mod memory;
 // Without the proof feature only its fixture test uses the record.
 pub(super) mod record;
 
-// The header-only regression below derives this boundary from the 85 GiB
-// policy minus every allocation still required after loading both decoders.
-pub(super) const BF16_DRAFT_SETTLED_MAX: u64 = 63_252_194_496;
+/// The footprint caps of the BF16 adapter proof and of the BF16 draft proof, with or without the
+/// adapter. `memory` derives what each needs.
+const BF16_ADAPTER_CAP: u64 = 70 << 30;
+pub(super) const BF16_DRAFT_CAP: u64 = 75 << 30;
+// The header-only regression below derives this boundary from the draft proof's
+// cap minus every allocation still required after loading both decoders.
+pub(super) const BF16_DRAFT_SETTLED_MAX: u64 = 63_066_205_568;
 
 fn compare(
     model: &CausalLm,
@@ -299,15 +303,16 @@ fn glimmer_sequential_proof_memory() {
     println!("Glimmer resident load {resident} streamed load {streamed} active layer {layer} staged vision {tower} long {long} batch {batch} estimated process {estimate}");
     assert!(estimate <= 32 << 30);
     assert!(resident + long > 32 << 30);
-    // Price the resident decoder plus one staged tower and retain the two
-    // extra source-view allowances even for direct MLX pread. The sequential
+    // Price the resident decoder plus one staged tower. MLX reads each tensor
+    // into the buffer that the model keeps and maps no file, so once the model
+    // is resident there is no source view beside it. The sequential
     // cross-check runs after this provider and the allocator cache drop.
-    let peak = (resident + 2 * largest + workspace).max(estimate);
+    let peak = (resident + workspace).max(estimate);
     println!(
         "Glimmer resident decoder load {} estimated process {peak}",
         resident - tower
     );
-    assert!(peak <= 80 << 30);
+    assert!(peak <= BF16_ADAPTER_CAP);
     let media_rows = prompt("schema") + prompt("image") + prompt("video");
     memory::check_profiles(
         &manifest,

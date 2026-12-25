@@ -81,15 +81,21 @@ pub(super) fn check_profiles(
     // Charge two affine companions even for matrices retained dense.
     let affine = dense.values().filter(|(_, shape)| shape.len() == 2).count() * 2;
     for (build, variant, count, expected, cap) in [
-        ("bf16", Variant::Bf16, dense.len(), 84_123_494_088, 80_u64),
+        (
+            "bf16",
+            Variant::Bf16,
+            dense.len(),
+            73_572_064_776,
+            BF16_ADAPTER_CAP,
+        ),
         (
             "mlx_q8",
             Variant::MlxQ8,
             dense.len() + affine,
             70_847_459_192,
-            66,
+            66 << 30,
         ),
-        ("int4", Variant::Int4, int4.len(), 45_781_603_400, 56),
+        ("int4", Variant::Int4, int4.len(), 45_781_603_400, 56 << 30),
     ] {
         let files = manifest["builds"]
             .as_array()
@@ -103,7 +109,12 @@ pub(super) fn check_profiles(
             .iter()
             .filter(|f| f["path"].as_str().unwrap().ends_with(".safetensors"))
             .map(|f| f["size"].as_u64().unwrap());
-        let views = 2 * shards.clone().max().unwrap();
+        // The BF16 decoder keeps the buffers its tensors were read into: no source is left beside it.
+        let views = if variant == Variant::Bf16 {
+            0
+        } else {
+            2 * shards.clone().max().unwrap()
+        };
         // Account the full tower even when staged. Charging all files as
         // fixed also includes every header, irrespective of shard splits.
         let spec = LoadSpec::dense("glimmer")
@@ -126,33 +137,32 @@ pub(super) fn check_profiles(
         };
         let (adapter, _) = glimmer_lora::fixture_memory(origin);
         let factors = adapter.load_peak_bytes().unwrap() + adapter.workspace_bytes(active).unwrap();
-        // BF16's 80 GiB policy permits the standalone adapter only. Packed
+        // BF16's adapter policy permits the standalone adapter only. Packed
         // profiles charge both optional components, even in isolation.
         let (plan, draft_load, [draft_request, draft_block]) = assistant(variant);
         let draft = if variant == Variant::Bf16 {
-            // The 85 GiB route materializes the original BF16 assistant
+            // The draft route materializes the original BF16 assistant
             // before any tower load or serving workspace. Count its full
             // payload, two group windows and Metal pacing through load.
             let tower = load_memory::glimmer_proof_load_bytes().2;
             let loading = load - tower
-                + views
                 + adapter.load_peak_bytes().unwrap()
                 + draft_load
                 + 2 * (192 << 20)
                 + (4 << 30);
             assert_eq!(draft_load, 7_634_923_008);
-            assert_eq!(loading, 79_755_120_968);
+            assert_eq!(loading, 69_203_691_656);
             // Each group releases the source arrays. Retain the payload and
             // pacing slack and require an actual post-load footprint check.
             let retained =
                 plan.payload_bytes() + crate::primitives::weights::MATERIALIZE_PACE_SLACK_BYTES;
-            let serving = load + retained + views + workspace + capture + draft_request;
+            let serving = load + retained + workspace + capture + draft_request;
             assert_eq!(draft_request, 761_896_704);
-            assert_eq!(serving, 88_886_644_680);
-            assert_eq!(serving + factors, 90_563_928_008);
-            let after_load = tower + views + workspace + capture + draft_request + factors;
-            assert_eq!((85_u64 << 30) - after_load, BF16_DRAFT_SETTLED_MAX);
-            assert!(loading.max(serving + factors) <= 85 << 30);
+            assert_eq!(serving, 78_335_215_368);
+            assert_eq!(serving + factors, 80_012_498_696);
+            let after_load = tower + workspace + capture + draft_request + factors;
+            assert_eq!(BF16_DRAFT_CAP - after_load, BF16_DRAFT_SETTLED_MAX);
+            assert!(loading.max(serving + factors) <= BF16_DRAFT_CAP);
             0
         } else {
             // MLX Q8 prices the block's scratch by phase, below.
@@ -210,7 +220,7 @@ pub(super) fn check_profiles(
         let peak = load + views + workspace + capture + factors + draft + extra;
         println!("Glimmer {build} load {load} views {views} workspace {workspace} capture {capture} PEFT {factors} draft {draft} packed {extra} estimated bytes {peak}");
         assert_eq!(peak, expected);
-        assert!(peak <= cap << 30);
+        assert!(peak <= cap);
         if variant == Variant::MlxQ8 {
             // Sequential keeps one active decoder layer. Conservatively keep
             // every shard header, allocation rounding and the full vision tower.

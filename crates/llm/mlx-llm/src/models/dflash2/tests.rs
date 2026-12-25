@@ -286,6 +286,8 @@ fn the_selector_table_is_the_reference_edge_score() {
     let logits = host(&head(&rows).unwrap());
     let hidden = host(&draft.selector.forward(&rows).unwrap());
     let (pred, succ) = (host(&draft.predecessor), host(&draft.successor));
+    // On the CPU the candidates lie column by column in memory.
+    let cand = crate::primitives::contiguous(&cand).unwrap();
     let cand: Vec<i32> = cand.as_slice::<i32>().to_vec();
     let table = host(&table);
     let r = 8usize;
