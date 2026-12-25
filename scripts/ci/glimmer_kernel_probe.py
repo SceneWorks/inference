@@ -10,6 +10,7 @@ import shutil
 import statistics
 
 from scripts.ci import glimmer_mlx_exact_probe as mlx_exact
+from scripts.ci import glimmer_mlx_pieces_probe as mlx_pieces
 from scripts.ci import glimmer_mlx_speed_probe as mlx_speed
 from scripts.ci import glimmer_nvfp4_draft_parity as parity
 from scripts.ci import glimmer_quant_reference_artifact as raw
@@ -169,8 +170,8 @@ def placement(policy):
 
 
 # The probes of the MLX builds, and the registered guard of each.
-MLX = {**{policy: mlx_speed for policy in mlx_speed.BUILDS}, mlx_exact.POLICY: mlx_exact}
-MLX_GUARDS = {**mlx_speed.GUARDS, mlx_exact.POLICY: mlx_exact.GUARD}
+MLX = {**{policy: mlx_speed for policy in mlx_speed.BUILDS}, mlx_exact.POLICY: mlx_exact, mlx_pieces.POLICY: mlx_pieces}
+MLX_GUARDS = {**mlx_speed.GUARDS, mlx_exact.POLICY: mlx_exact.GUARD, mlx_pieces.POLICY: mlx_pieces.GUARD}
 
 
 def route(kind, request):

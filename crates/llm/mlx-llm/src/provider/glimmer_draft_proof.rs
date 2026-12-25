@@ -166,13 +166,14 @@ fn run(selection: &str) {
     let parity = proof.plan.get("mlx_q8_parity").is_some();
     let probe = proof.plan.get("kernel_probe").is_some();
     let compares = req["policy"] == serving::exact::POLICY;
+    let pieces = req["policy"] == serving::pieces::POLICY;
     let times = serving::speed::probe(req["policy"].as_str().unwrap());
     // A timing of an optimized build must be one, and the others stay comparable with the proofs.
     assert!(times.is_none_or(|(_, release)| release != cfg!(debug_assertions)));
     let times = times.map(|(policy, _)| policy);
     let times_bf16 = times == Some(serving::speed::BF16_POLICY);
     let times_int4 = times == Some(serving::speed::INT4_POLICY);
-    assert_eq!(probe, compares || times.is_some());
+    assert_eq!(probe, compares || pieces || times.is_some());
     let mut estimate = runtime.admission.unwrap().required_bytes;
     let mut settled = None;
     if let Some(verified) = draft {
@@ -256,6 +257,8 @@ fn run(selection: &str) {
         assert_eq!(vision.is_sequential(), times_bf16);
         Some(if compares {
             serving::exact::diagnostic(&provider, &proof)
+        } else if pieces {
+            serving::pieces::diagnostic(&provider, &proof)
         } else {
             serving::speed::diagnostic(&provider, &proof)
         })

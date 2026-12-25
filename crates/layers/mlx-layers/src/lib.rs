@@ -35,6 +35,7 @@ pub mod op_mode;
 pub mod patchify;
 pub mod prism;
 mod prompt_attention;
+pub mod proof_timing;
 pub mod qkv;
 pub mod quant;
 pub mod rope;

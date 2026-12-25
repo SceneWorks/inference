@@ -5282,7 +5282,9 @@ impl LlamaAttention {
             // A piece of a prompt is cut by position, so every prefill of it has the same rows. A row
             // of a decode step has none, and a row count would not tell the two apart.
             return Ok(if PrefillPiece::active() {
-                AttentionOp::attend_prompt(q, k, v, self.scale, mask, check)?
+                mlx_layers::proof_timing::phase("attention", &[q, k, v], || {
+                    AttentionOp::attend_prompt(q, k, v, self.scale, mask, check)
+                })?
             } else {
                 AttentionOp::attend_grouped_fp32(q, k, v, self.scale, mask, by_row, check)?
             });

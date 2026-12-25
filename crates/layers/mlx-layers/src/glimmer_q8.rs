@@ -134,20 +134,26 @@ pub fn prefill_affine(q: &QuantizedLinear, x: &Array) -> Result<Array> {
         return Err("Glimmer Q8 prefill piece is too long".into());
     }
     let widen = |a: &Array| crate::contiguous_weight(&a.as_dtype(Dtype::Float32)?);
+    let [scales, biases] =
+        crate::proof_timing::tables(q, || Ok([widen(&q.scales)?, widen(&q.biases)?]))?;
     let matrix = QuantizedLinear {
         weight: crate::contiguous_weight(&q.weight)?,
-        scales: widen(&q.scales)?,
-        biases: widen(&q.biases)?,
+        scales,
+        biases,
         group_size: q.group_size,
         bits: q.bits,
         bias: None,
     };
-    let y = matrix.forward(&rows.as_dtype(Dtype::Float32)?)?;
-    if y.dtype() != Dtype::Float32 || y.shape() != [count, n] {
-        return Err("wrong Glimmer Q8 product precision or shape".into());
-    }
-    let out = y.as_dtype(Dtype::Bfloat16)?;
-    crate::exec_policy::materialize(&out)?;
+    let out =
+        crate::proof_timing::phase(crate::proof_timing::product(true, n, k), &[&rows], || {
+            let y = matrix.forward(&rows.as_dtype(Dtype::Float32)?)?;
+            if y.dtype() != Dtype::Float32 || y.shape() != [count, n] {
+                return Err("wrong Glimmer Q8 product precision or shape".into());
+            }
+            let out = y.as_dtype(Dtype::Bfloat16)?;
+            crate::proof_timing::finish(&out)?;
+            Ok(out)
+        })?;
     Ok(out.reshape(&shape)?)
 }
 
@@ -209,7 +215,10 @@ pub fn prefill_projection(p: &Projection, x: &Array) -> Result<Array> {
             LinearBase::Dense(_) => Ok(p.forward(x)?),
             _ => Err("wrong Glimmer Q8 adapter base".into()),
         },
-        Projection::Dense { .. } => Ok(p.forward(x)?),
+        Projection::Dense { weight, .. } => {
+            let name = crate::proof_timing::product(false, weight.dim(0), weight.dim(1));
+            crate::proof_timing::phase(name, &[x], || Ok(p.forward(x)?))
+        }
         _ => Err("wrong Glimmer Q8 decoder projection".into()),
     }
 }

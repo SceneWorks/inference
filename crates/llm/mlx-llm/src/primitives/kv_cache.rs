@@ -446,6 +446,29 @@ impl ContiguousKvCache {
             .is_some_and(|w| w.iter().copied().eq(expected))
     }
 
+    /// Whether both hold the same positions with the same bits. For BF16 rows.
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    pub(crate) fn same_bits(&self, other: &Self) -> Result<bool> {
+        let live = |s: &LayerSlot, a: &Array| -> Result<Array> {
+            let rows = a.try_index((.., .., ..s.offset, ..))?;
+            Ok(rows.reshape(&[-1])?.view::<u16>()?)
+        };
+        for (a, b) in self.layers.iter().zip(&other.layers) {
+            let (Some(a), Some(b)) = (a, b) else {
+                return Ok(false);
+            };
+            if (a.start, a.offset) != (b.start, b.offset) {
+                return Ok(false);
+            }
+            for (x, y) in [(&a.keys, &b.keys), (&a.values, &b.values)] {
+                if !live(a, x)?.array_eq(&live(b, y)?, None)?.item::<bool>() {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(self.layers.len() == other.layers.len())
+    }
+
     pub(crate) fn windowed(&self) -> bool {
         self.windows.is_some()
     }

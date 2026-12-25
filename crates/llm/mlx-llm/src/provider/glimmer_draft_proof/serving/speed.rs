@@ -15,7 +15,7 @@ pub(in super::super) const BF16_POLICY: &str = "glimmer-draft-native-mlx-bf16-sp
 pub(in super::super) const INT4_POLICY: &str = "glimmer-draft-native-mlx-int4-speed-cv-v1";
 
 #[path = "../../../../../test-support/metal_work.rs"]
-mod metal_work;
+pub(super) mod metal_work;
 
 /// The probe that `policy` runs, and whether it is the one of an optimized build.
 pub(in super::super) fn probe(policy: &str) -> Option<(&'static str, bool)> {

@@ -4,6 +4,7 @@ use super::super::glimmer_proof::{
 };
 use super::*;
 pub(super) mod exact;
+pub(super) mod pieces;
 pub(crate) mod q8_parity;
 pub(super) mod speed;
 use core_llm::{Content, Sampling, Speculative, SpeculativeVerify};
