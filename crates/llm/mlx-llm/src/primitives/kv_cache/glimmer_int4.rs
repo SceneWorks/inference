@@ -36,6 +36,20 @@ impl ContiguousKvCache {
         Ok(cache)
     }
 
+    /// Packed global layers at chosen places, for tests of a few layers.
+    #[cfg(test)]
+    pub(crate) fn glimmer_int4_windows(windows: Vec<Option<i32>>) -> Self {
+        let mut cache = Self::with_windows(windows);
+        cache.glimmer_int4 = true;
+        cache
+    }
+
+    /// The key tiles decoded on this thread since the last call.
+    #[cfg(test)]
+    pub(crate) fn take_decoded_tiles() -> Vec<Range<usize>> {
+        DECODED.take()
+    }
+
     pub fn is_glimmer_int4(&self) -> bool {
         self.glimmer_int4
     }
@@ -54,9 +68,10 @@ impl ContiguousKvCache {
         let cache = Self::glimmer_int4(config)?;
         let block = KV_BLOCK_TOKENS as usize;
         let globals = (0..NUM_LAYERS).filter(|&i| cache.glimmer_global(i)).count();
+        let positions = positions.div_ceil(block) * block;
         let local =
             (NUM_LAYERS - globals) * positions.min(SLIDING_WINDOW) * KV_HEADS * HEAD_DIM * 4;
-        let global = (globals * positions.div_ceil(block) * block).saturating_mul(KV_BYTES);
+        let global = (globals * positions).saturating_mul(KV_BYTES);
         Ok(batch.saturating_mul(local.saturating_add(global)))
     }
 
@@ -154,6 +169,8 @@ impl GlimmerPackedKv {
         if rows.is_empty() || rows.end > self.positions() || rows.len() > KV_TILE {
             return Err(Error::Msg("invalid Glimmer global KV tile".into()));
         }
+        #[cfg(test)]
+        DECODED.with_borrow_mut(|d| d.push(rows.clone()));
         let range = rows.start as i32..rows.end as i32;
         let codes = self
             .codes
@@ -183,10 +200,16 @@ impl GlimmerPackedKv {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// The key tiles decoded on this thread.
+    static DECODED: std::cell::RefCell<Vec<Range<usize>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::super::{
         testing::{host, on_cpu},
-        KvCache,
+        KvCache, PackedAttentionMask,
     };
     use super::*;
 
@@ -270,7 +293,7 @@ mod tests {
                     cache.update(layer, &t, &t)?;
                 }
             }
-            let bytes = 39 * 1024 + 13 * 256 * 320;
+            let bytes = 39 * 256 * 1024 + 13 * 256 * 320;
             assert_eq!(cache.bytes(), bytes);
             assert!(cache.export()?.is_none());
             assert!(cache.share_live()?.is_none());
@@ -283,6 +306,95 @@ mod tests {
                 ContiguousKvCache::glimmer_int4_bytes(cfg, 2, 2049)?,
                 2 * (39 * 2048 * 1024 + 13 * 2304 * 320)
             );
+            Ok(())
+        })
+    }
+
+    /// Each row of a block decodes the keys of its own step. Only tiles that
+    /// several rows see whole are shared.
+    #[test]
+    fn packed_attention_gives_each_row_of_a_block_the_keys_of_its_step() -> Result<()> {
+        on_cpu(|| {
+            let zeros = |heads: i32, n: i32| {
+                Array::zeros::<half::bf16>(&[1, heads, n, HEAD_DIM as i32]).unwrap()
+            };
+            for (by_row, tiles) in [
+                (true, vec![0..255, 0..256, 256..257]),
+                (false, vec![0..256, 256..257]),
+            ] {
+                let mut cache = ContiguousKvCache::glimmer_int4(fixture())?;
+                cache.append_glimmer_global(3, &zeros(2, 254), &zeros(2, 254))?;
+                ContiguousKvCache::take_decoded_tiles();
+                let (q, kv) = (zeros(core_llm::glimmer::NUM_HEADS as i32, 3), zeros(2, 3));
+                let causal = PackedAttentionMask::Causal;
+                let out = cache
+                    .glimmer_attention(3, &q, &kv, &kv, causal, None, by_row, 1., false)?
+                    .expect("a global layer");
+                assert_eq!(out.shape(), q.shape());
+                assert_eq!(
+                    ContiguousKvCache::take_decoded_tiles(),
+                    tiles,
+                    "by_row {by_row}"
+                );
+            }
+            Ok(())
+        })
+    }
+
+    /// The largest verified block, at every count of accepted drafts, on both
+    /// sides of a key tile, of a storage block and of a full local window.
+    #[test]
+    fn packed_tiles_roll_back_the_largest_verified_block() -> Result<()> {
+        on_cpu(|| {
+            // Every value is a multiple of 15 that BF16 and the codes hold exactly.
+            let value = |i: i32| (15 * (i % 17 + 1)) as f32;
+            let rows = |a: i32, b: i32| {
+                let k = (0..2)
+                    .flat_map(|_| (a..b).flat_map(|i| [value(i); HEAD_DIM]))
+                    .collect::<Vec<_>>();
+                Array::from_slice(&k, &[1, 2, b - a, HEAD_DIM as i32])
+                    .as_dtype(Dtype::Bfloat16)
+                    .unwrap()
+            };
+            let most = core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH as i32 + 1;
+            for cached in [9, 250, 256, 2040] {
+                for committed in 1..=most {
+                    let mut cache = ContiguousKvCache::glimmer_int4(fixture())?;
+                    let append = |cache: &mut ContiguousKvCache, a: i32, b: i32| {
+                        let (k, v) = (rows(a, b), rows(a, b).negative()?);
+                        cache.update(0, &k, &v)?;
+                        cache.append_glimmer_global(3, &k, &v)
+                    };
+                    append(&mut cache, 0, cached)?;
+                    cache.begin_speculation()?;
+                    append(&mut cache, cached, cached + most)?;
+                    let end = cached + committed;
+                    cache.truncate(end)?;
+                    assert_eq!(cache.offset(), end);
+                    // The next step stores another value where a rejected draft was.
+                    let view = {
+                        let k = tile(1, 270.);
+                        let v = tile(1, -270.);
+                        cache.update(0, &k, &v)?;
+                        cache.append_glimmer_global(3, &k, &v)?
+                    };
+                    assert_eq!(view.positions() as i32, end + 1);
+                    let first = (end + 1 - KV_TILE as i32).max(0);
+                    let (k, v) = view.decode_tile(first as usize..end as usize + 1)?;
+                    for (decoded, sign) in [(k, 1.), (v, -1.)] {
+                        let decoded = host(&decoded);
+                        for head in decoded.chunks_exact(decoded.len() / 2) {
+                            for (row, i) in head.chunks_exact(HEAD_DIM).zip(first..) {
+                                let x = if i == end { 270. } else { value(i) };
+                                assert!(
+                                    row.iter().all(|y| *y == sign * x),
+                                    "position {i} after {committed} of {most} at {cached}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             Ok(())
         })
     }

@@ -5,7 +5,7 @@ pub(super) mod draft;
 #[path = "../../../test-support/glimmer_draft_source.rs"]
 mod draft_source;
 pub(crate) mod packed;
-use crate::models::{glimmer_vision::Tower, qwen35::qwen4};
+use crate::models::{glimmer_vision::Tower, llama::Tile, qwen35::qwen4};
 use core_llm::glimmer as g;
 use mlx_rs::ops::indexing::TryIndexOp;
 
@@ -13,7 +13,83 @@ use crate::primitives::glimmer_lora::{Factors, Memory};
 use crate::residency::WeightsSource;
 use core_llm::adapter::glimmer::{validate_adapter_load, verify_base, Adapter, Base, Variant};
 use core_llm::adapter::AdapterIdentity;
-use std::path::PathBuf;
+use std::{ops::Range, path::PathBuf};
+
+/// Where every MLX build cuts a prefill: at 128 tokens, then every 512.
+///
+/// A product's rounding can depend on how many rows it computes, so these cuts depend on the
+/// position alone: not on a stored prefix, a draft, the group or the free memory. A snapshot ends
+/// on a cut, so a request that restores one goes on with the pieces of a cold request. Media do not
+/// move the cuts, and no snapshot ends inside an item.
+///
+/// 512 is the piece a request short of memory already used, so nothing that fitted is refused. The
+/// first cut lets a prompt under 512 tokens reuse a prefix at all.
+const FIRST_CUT: usize = 128;
+pub(super) const CUT: usize = qwen4::SMALL_PREFILL_TOKENS as usize;
+
+fn last_cut(position: usize) -> usize {
+    match position {
+        0..FIRST_CUT => 0,
+        FIRST_CUT..CUT => FIRST_CUT,
+        _ => position - position % CUT,
+    }
+}
+
+/// The pieces a prefill of `start..end` runs in. `fixed` takes the cuts of [`CUT`].
+pub(super) fn prefill_pieces(fixed: bool, start: usize, end: usize) -> Vec<Range<usize>> {
+    if !fixed {
+        return qwen4::prefill_pieces((end - start) as i32)
+            .map(|r| start + r.start as usize..start + r.end as usize)
+            .collect();
+    }
+    let mut left = start;
+    std::iter::from_fn(|| {
+        let next = match left {
+            0..FIRST_CUT => FIRST_CUT,
+            _ => left - left % CUT + CUT,
+        };
+        let piece = left..next.min(end);
+        left = piece.end;
+        (!piece.is_empty()).then_some(piece)
+    })
+    .collect()
+}
+
+/// Move every snapshot down to a cut that is outside the media.
+pub(super) fn align_to_cuts(
+    candidates: &mut BoundaryCandidates,
+    policy: PrefixCheckpointPolicy,
+    media: &[g::Media<'_>],
+) {
+    let align = |position: Option<usize>| {
+        let mut p = last_cut(position?);
+        while let Some(m) = media
+            .iter()
+            .find(|m| m.tokens.start < p && p < m.tokens.end)
+        {
+            p = last_cut(m.tokens.start);
+        }
+        (p > 0).then_some(p)
+    };
+    let (root, end) = (candidates.shared_root, candidates.conversation_end);
+    for position in [
+        &mut candidates.document,
+        &mut candidates.shared_root,
+        &mut candidates.prev_message,
+        &mut candidates.conversation_end,
+    ] {
+        *position = align(*position);
+    }
+    // The planner takes a root that ends the conversation for no root. Keep one that only the
+    // alignment moved there, because it is protected from eviction.
+    if policy.is_active()
+        && root != end
+        && candidates.shared_root.is_some()
+        && candidates.shared_root == candidates.conversation_end
+    {
+        candidates.conversation_end = None;
+    }
+}
 
 /// Keep the exact request renderer beside its expanded prompt for the
 /// prefix planner and policy identity, including on dated replay.
@@ -289,6 +365,31 @@ impl Runtime {
         }
     }
 
+    /// A runtime for prompts without media, whose tower is never read.
+    #[cfg(test)]
+    pub(super) fn tiny_staged() -> Self {
+        let config = serde_json::from_str(include_str!(
+            "../../../../contracts/core-llm/src/glimmer/config.json"
+        ))
+        .unwrap();
+        Self {
+            encoder: Encoder::Staged {
+                config: g::Config::parse(&config).unwrap(),
+                shards: Vec::new(),
+                bytes: 0,
+            },
+            layer_bytes: 0,
+            plan: None,
+            draft: None,
+            adapter_memory: None,
+            #[cfg(feature = "model-inference-proof")]
+            admission: None,
+            staged_loads: Default::default(),
+            source: None,
+            visual_ids: [254, 255],
+        }
+    }
+
     pub(super) fn mode(&self) -> g::source::Mode {
         self.plan
             .as_ref()
@@ -356,7 +457,8 @@ impl Runtime {
         start: usize,
         mut observe: impl FnMut(&Array) -> crate::Result<()>,
     ) -> crate::Result<Array> {
-        if media.is_empty() {
+        let fixed = model.decodes_by_row();
+        if media.is_empty() && !fixed {
             return model.decode_logits(&input_ids(&ids[start..]), cache, start as i32);
         }
         let mut logits = None;
@@ -365,10 +467,11 @@ impl Runtime {
             ids,
             media,
             start,
+            self.passes(model, prefill_pieces(fixed, start, ids.len()), 0),
             |_, a| observe(a),
-            |x, left| {
-                let last = model.decode_logits_from_embeds(x, cache, left as i32)?;
-                if left + (x.shape()[1] as usize) < ids.len() {
+            |tiles, end| {
+                let last = model.decode_logits_from_tiles(tiles, cache)?;
+                if end < ids.len() {
                     MlxExecPolicy::new().materialize(&last)?;
                 } else {
                     logits = Some(last);
@@ -376,19 +479,54 @@ impl Runtime {
                 Ok(())
             },
         )?;
-        logits.ok_or_else(|| crate::Error::Msg("empty Glimmer prefill suffix".into()))
+        let logits =
+            logits.ok_or_else(|| crate::Error::Msg("empty Glimmer prefill suffix".into()))?;
+        if fixed {
+            end_prefill(&[&logits])?;
+        }
+        Ok(logits)
+    }
+
+    /// The pieces that run through the decoder together. Resident layers take one at a time.
+    /// Streamed layers are read from disk in every pass, so a pass takes as many as the request's
+    /// price holds the rows of, with those of `taps` layers beside them.
+    pub(super) fn passes(
+        &self,
+        model: &CausalLm,
+        pieces: Vec<Range<usize>>,
+        taps: usize,
+    ) -> Vec<Vec<Range<usize>>> {
+        let most = match model.stream_window_size() {
+            Some(_) => streamed_rows(taps),
+            None => 0,
+        };
+        let mut passes: Vec<Vec<Range<usize>>> = Vec::new();
+        for piece in pieces {
+            match passes.last_mut() {
+                Some(pass) if piece.end - pass[0].start <= most => pass.push(piece),
+                _ => passes.push(vec![piece]),
+            }
+        }
+        passes
     }
 
     /// Serving and sequence scoring use the same ordered embedding slices.
-    /// Consume a tile before another encoder pair can displace its buffers.
+    /// Consume a pass before another encoder pair can displace its buffers.
+    /// `passes` covers `start..ids.len()` ([`Self::passes`]), and `consume` gets
+    /// each one's embedded pieces and its end. Every prefill comes here, so
+    /// this is where a target pass becomes a [`PrefillPiece`].
+    ///
+    /// [`PrefillPiece`]: crate::models::llama::PrefillPiece
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn for_each_tile(
         &self,
         model: &CausalLm,
         ids: &[i32],
         media: &[g::Media<'_>],
         start: usize,
+        passes: Vec<Vec<Range<usize>>>,
         mut observe: impl FnMut(&[f32], &Array) -> crate::Result<()>,
-        mut consume: impl FnMut(&Array, usize) -> crate::Result<()>,
+        mut consume: impl FnMut(Vec<Tile>, usize) -> crate::Result<()>,
     ) -> crate::Result<()> {
         crate::decode::cancel::check_prefill()?;
         let begin = media.partition_point(|m| m.tokens.end <= start);
@@ -412,46 +550,99 @@ impl Runtime {
         };
         let mut cursor = 0;
         let mut current = None;
-        for range in qwen4::prefill_pieces((ids.len() - start) as i32) {
-            crate::decode::cancel::check_prefill()?;
-            let left = start + range.start as usize;
-            let right = start + range.end as usize;
-            let tokens = &ids[left..right];
-            let mut features = Vec::new();
-            while let Some(item) = media.get(cursor) {
-                if item.tokens.start >= right {
-                    break;
-                }
-                let encoded = match current.take() {
-                    Some(a) => a,
-                    None => {
-                        let (pixels, a) = tower.expect("non-empty Glimmer media").encode(item)?;
-                        observe(&pixels, &a)?;
-                        a
+        for pass in passes {
+            let mut tiles = Vec::with_capacity(pass.len());
+            let end = pass.last().map_or(0, |piece| piece.end);
+            let several = pass.len() > 1;
+            for Range {
+                start: left,
+                end: right,
+            } in pass
+            {
+                crate::decode::cancel::check_prefill()?;
+                let tokens = &ids[left..right];
+                let mut features = Vec::new();
+                while let Some(item) = media.get(cursor) {
+                    if item.tokens.start >= right {
+                        break;
                     }
-                };
-                let a = left.saturating_sub(item.tokens.start) as i32;
-                let b = (right.min(item.tokens.end) - item.tokens.start) as i32;
-                features.push(encoded.try_index((a..b, ..))?);
-                if item.tokens.end > right {
-                    current = Some(encoded);
-                    break;
+                    let encoded = match current.take() {
+                        Some(a) => a,
+                        None => {
+                            let (pixels, a) =
+                                tower.expect("non-empty Glimmer media").encode(item)?;
+                            observe(&pixels, &a)?;
+                            a
+                        }
+                    };
+                    let a = left.saturating_sub(item.tokens.start) as i32;
+                    let b = (right.min(item.tokens.end) - item.tokens.start) as i32;
+                    features.push(encoded.try_index((a..b, ..))?);
+                    if item.tokens.end > right {
+                        current = Some(encoded);
+                        break;
+                    }
+                    cursor += 1;
                 }
-                cursor += 1;
+                let mut x = model.embed_input_ids(&input_ids(tokens))?;
+                if !features.is_empty() {
+                    let refs: Vec<_> = features.iter().collect();
+                    let rows = concatenate_axis(&refs, 0)?;
+                    x = model.splice_vision_features(&x, tokens, &rows, &self.visual_ids)?;
+                }
+                if several {
+                    // Hold the piece's rows alone while the encoder makes those of the next one.
+                    MlxExecPolicy::new().materialize(&x)?;
+                    drop(features);
+                    qwen4::between_pieces()?;
+                }
+                tiles.push((x, left));
             }
-            let mut x = model.embed_input_ids(&input_ids(tokens))?;
-            if !features.is_empty() {
-                let refs: Vec<_> = features.iter().collect();
-                let rows = concatenate_axis(&refs, 0)?;
-                x = model.splice_vision_features(&x, tokens, &rows, &self.visual_ids)?;
+            {
+                let _piece = crate::models::llama::PrefillPiece::begin();
+                consume(tiles, end)?;
             }
-            consume(&x, left)?;
-            if right < ids.len() {
+            if end < ids.len() {
                 qwen4::between_pieces()?;
             }
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum EndPrefill {
+    Evaluate(usize),
+    Wait,
+    Release,
+}
+
+/// Return the last piece's scratch to the system before the first step runs. [`request_bytes`]
+/// prices the two apart. MLX keeps freed buffers, and a step can rarely reuse a piece's.
+///
+/// `kept` is all that the caller still reads from the piece. Its evaluation alone is not enough:
+/// it can return before Metal's completion handler has freed the last command buffer's arrays.
+pub(super) fn end_prefill(kept: &[&Array]) -> crate::Result<()> {
+    let policy = MlxExecPolicy::new();
+    for part in [
+        EndPrefill::Evaluate(kept.len()),
+        EndPrefill::Wait,
+        EndPrefill::Release,
+    ] {
+        #[cfg(test)]
+        if tests::recorded(part) {
+            continue;
+        }
+        match part {
+            EndPrefill::Evaluate(_) => policy.materialize_all(kept.iter().copied())?,
+            EndPrefill::Wait => policy.synchronize()?,
+            EndPrefill::Release => {
+                mlx_rs::memory::clear_cache();
+                crate::decode::step_memory::forget();
+            }
+        }
+    }
+    Ok(())
 }
 
 impl ConstraintMask for g::Mask<'_> {
@@ -536,9 +727,7 @@ pub(super) fn kv_bytes(
     let global = round_up(positions, block)?;
     (0..cfg.num_layers).try_fold(0_u64, |sum, i| {
         let attn = cfg.layer_attention(i);
-        let rows = attn
-            .sliding_window
-            .map_or(global, |w| positions.min(w as u64));
+        let rows = attn.sliding_window.map_or(global, |w| global.min(w as u64));
         sum.checked_add(checked_product([
             rows,
             attn.num_kv_heads as u64,
@@ -560,8 +749,160 @@ pub(super) fn request_bytes(
     width: u32,
     glimmer: Option<&Runtime>,
 ) -> Option<u64> {
+    let mode = glimmer.map_or(g::source::Mode::Bf16, Runtime::mode);
     let total = (prompt as u64).checked_add(new as u64)?;
-    let active = prompt.min(qwen4::prefill_tokens() as usize);
+    let keys = total.checked_add(width as u64)?;
+    let active = prefill_rows(prompt, width);
+    let packed = packed::workspace(mode, active, keys)?;
+    let prefill = phase_bytes(cfg, total, active, geometry, vision, width, glimmer, packed)?;
+    if mode != g::source::Mode::MlxQ8 {
+        return Some(prefill);
+    }
+    // Its steps only submit their work, so they hold several layers' scratch,
+    // but none of the prefill's: `end_prefill` returns that first.
+    let step = step_bytes(cfg, total, geometry, width, glimmer)?;
+    Some(prefill.max(step))
+}
+
+/// A verified block can hold more rows than a short prompt.
+fn prefill_rows(prompt: usize, width: u32) -> usize {
+    prompt
+        .min(qwen4::prefill_tokens() as usize)
+        .max(width as usize + 1)
+}
+
+/// The MLX Q8 request while it decodes steps of `width + 1` rows.
+pub(super) fn step_bytes(
+    cfg: &ModelConfig,
+    total: u64,
+    geometry: LlmMemoryGeometry,
+    width: u32,
+    glimmer: Option<&Runtime>,
+) -> Option<u64> {
+    let rows = width as usize + 1;
+    let packed = packed::step_workspace(rows as u64, total.checked_add(width as u64)?)?;
+    phase_bytes(cfg, total, rows, geometry, 0, width, glimmer, packed)
+}
+
+/// What the steps of an MLX Q8 request may leave in MLX's cache beside the rest of its price, for
+/// [`StepMemory`](crate::decode::step_memory::StepMemory). `draft` is the plan of the block draft
+/// that proposes for it.
+pub(super) fn step_prices(
+    cfg: &ModelConfig,
+    prompt: usize,
+    new: u32,
+    geometry: LlmMemoryGeometry,
+    width: u32,
+    glimmer: Option<&Runtime>,
+    draft: Option<&core_llm::glimmer::draft::DraftPlan>,
+) -> Option<crate::decode::step_memory::Prices> {
+    let mode = g::source::Mode::MlxQ8;
+    let total = (prompt as u64).checked_add(new as u64)?;
+    let keys = total.checked_add(width as u64)?;
+    let rows = width as u64 + 1;
+    let active = prefill_rows(prompt, width);
+    let packed = packed::workspace(mode, active, keys)?;
+    let prefill = phase_bytes(cfg, total, active, geometry, 0, width, glimmer, packed)?;
+    let step = step_bytes(cfg, total, geometry, width, glimmer)?;
+    let of_rows = |n| phase_bytes(cfg, total, n, geometry, 0, width, None, 0);
+    let mut row = of_rows(2)?.checked_sub(of_rows(1)?)?;
+    if let Some(m) = glimmer.and_then(|r| r.adapter_memory) {
+        row = row.checked_add(m.workspace_bytes(MLX_EVAL_BUFFER_WINDOW as usize).ok()?)?;
+    }
+    // The rows' logits, and the copy of a full local window that the price holds beside the K/V.
+    let logits = checked_product([geometry.vocab_size, 2 * rows + 4])?;
+    let window = packed::window_bytes(g::SLIDING_WINDOW as u64)?;
+    let mut limit = checked_sum([
+        logits,
+        window,
+        prefill.saturating_sub(step),
+        packed::step_workspace(rows, keys)?,
+        retired_bytes(cfg, total, mode)?,
+        checked_product([rows, row])?,
+    ])?;
+    let [mut draft_row, mut draft_key] = [0; 2];
+    if let Some(plan) = draft {
+        (draft_row, draft_key) = plan.step_bytes()?;
+        draft_row = draft_row.checked_add(checked_product([geometry.vocab_size, 16])?)?;
+        // The draft's price holds three copies of its whole context, one of them with a block's
+        // rows, and its largest block.
+        let most = u64::from(new.min(plan.config().max_depth())) + 1;
+        let keys = 3 * plan.config().context_rows()? as u64 + plan.config().block_size as u64;
+        limit = checked_sum([
+            limit,
+            checked_product([keys, draft_key])?,
+            checked_product([most, draft_row])?,
+        ])?;
+    }
+    Some(crate::decode::step_memory::Prices {
+        limit,
+        row,
+        logits: LOGIT_BYTES.checked_mul(geometry.vocab_size)?,
+        draft_row,
+        draft_key,
+        step: packed::step_parts,
+    })
+}
+
+/// Of a row's logits: three FP32 copies, which the output multiplier and the soft cap leave.
+const LOGIT_BYTES: u64 = 12;
+
+/// The global K/V that the layers of one window outgrow together.
+fn retired_bytes(cfg: &ModelConfig, total: u64, mode: g::source::Mode) -> Option<u64> {
+    let global = (0..cfg.num_layers)
+        .filter(|&i| cfg.layer_sliding_window(i).is_none())
+        .count() as u64;
+    checked_product([
+        global.min(MLX_EVAL_BUFFER_WINDOW),
+        mode.kv(g::Attention::Global).row_bytes() as u64,
+        round_up(total, crate::primitives::kv_cache::KV_BLOCK_TOKENS as u64)?,
+    ])
+}
+
+/// The rows whose adapter work one forward of `active` rows can keep alive. A decode step of the BF16
+/// and MLX Q8 builds only submits its work, so a window of its layers can be alive. An INT4 step
+/// holds one layer beside those that its packed workspace pays for.
+fn adapter_rows(mode: g::source::Mode, active: usize, width: u32) -> Option<usize> {
+    if matches!(mode, g::source::Mode::Int4 { .. }) {
+        return Some(active);
+    }
+    let step = (width as usize + 1).checked_mul(MLX_EVAL_BUFFER_WINDOW as usize)?;
+    Some(active.max(step))
+}
+
+/// The rows that a pass over streamed layers may keep between two layers, with those of `taps` layers
+/// beside them. The price of a full piece's scratch counts the layers of a whole evaluation window
+/// ([`MLX_EVAL_BUFFER_WINDOW`]) beside the one that runs. Streamed layers are evaluated one by one,
+/// so all but one of them are free to hold rows. A shorter prompt has room for all of its rows.
+fn streamed_rows(taps: usize) -> usize {
+    let scratch = |layers| {
+        let geometry = LlmMemoryGeometry {
+            layers,
+            ..geometry()
+        };
+        let fused = CUT.min(SDPA_MAX_FUSED_QLEN as usize) as u64;
+        mlx_runtime_request_bytes_with_kv_position(CUT, 0, 0, fused, geometry, 0, false)
+    };
+    let free = scratch(g::NUM_LAYERS as u64)
+        .zip(scratch(2))
+        .and_then(|(all, one)| all.checked_sub(one))
+        .unwrap_or(0);
+    free as usize / (2 * g::HIDDEN_SIZE * (1 + taps))
+}
+
+/// A request of `total` positions while one forward holds `active` rows and
+/// `packed` bytes of scratch for packed projections.
+#[allow(clippy::too_many_arguments)]
+fn phase_bytes(
+    cfg: &ModelConfig,
+    total: u64,
+    active: usize,
+    geometry: LlmMemoryGeometry,
+    vision: u64,
+    width: u32,
+    glimmer: Option<&Runtime>,
+    packed: u64,
+) -> Option<u64> {
     let kv = kv_bytes(cfg, total, geometry.element_bytes, glimmer)?;
     let attention = prefill_attention_tile_bytes(
         total,
@@ -588,25 +929,21 @@ pub(super) fn request_bytes(
         geometry.head_dim,
         geometry.element_bytes,
     ])?;
-    let capacity = round_up(total, crate::primitives::kv_cache::KV_BLOCK_TOKENS as u64)?;
     let global = (0..cfg.num_layers)
         .filter(|&i| cfg.layer_sliding_window(i).is_none())
         .count() as u64;
     let mode = glimmer.map_or(g::source::Mode::Bf16, Runtime::mode);
-    let global_row = mode.kv(g::Attention::Global).row_bytes() as u64;
-    let retired = checked_product([global.min(MLX_EVAL_BUFFER_WINDOW), global_row, capacity])?;
+    let retired = retired_bytes(cfg, total, mode)?;
     let local = checked_product([
         cfg.num_layers as u64 - global,
         row,
         g::SLIDING_WINDOW as u64 + active as u64,
     ])?;
     let gate = checked_product([active as u64, geometry.query_heads, geometry.head_dim, 4, 3])?;
-    let active_rows = active.max(width as usize + 1);
     let adapter = match glimmer.and_then(|r| r.adapter_memory) {
-        Some(m) => m.workspace_bytes(active_rows).ok()?,
+        Some(m) => m.workspace_bytes(adapter_rows(mode, active, width)?).ok()?,
         None => 0,
     };
-    let packed = packed::workspace(mode, active_rows, total.checked_add(width as u64)?)?;
     checked_sum([
         base,
         runtime,
@@ -620,7 +957,58 @@ pub(super) fn request_bytes(
 }
 
 #[cfg(test)]
-pub(super) fn proof_geometry() -> LlmMemoryGeometry {
+pub(crate) fn test_step_prices(
+    prompt: usize,
+    new: u32,
+    width: u32,
+    draft: Option<&g::draft::DraftPlan>,
+) -> crate::decode::step_memory::Prices {
+    let raw = serde_json::from_str(include_str!(
+        "../../../../contracts/core-llm/src/glimmer/config.json"
+    ))
+    .unwrap();
+    let cfg = ModelConfig::from_json(&raw).unwrap();
+    step_prices(&cfg, prompt, new, proof_geometry(), width, None, draft).unwrap()
+}
+
+/// The price of a BF16 or INT4 text request beside its global K/V and the driver's share. With a
+/// `draft`, as [`LlamaProvider::speculative_request_bytes`] adds it.
+#[cfg(test)]
+pub(crate) fn test_step_price(
+    mode: g::source::Mode,
+    prompt: usize,
+    new: u32,
+    width: u32,
+    draft: Option<&g::draft::DraftPlan>,
+) -> u64 {
+    let raw = serde_json::from_str(include_str!(
+        "../../../../contracts/core-llm/src/glimmer/config.json"
+    ))
+    .unwrap();
+    let cfg = ModelConfig::from_json(&raw).unwrap();
+    let total = prompt as u64 + u64::from(new);
+    let rows = prefill_rows(prompt, width);
+    let scratch = packed::workspace(mode, rows, total + u64::from(width)).unwrap();
+    let price = request_bytes(&cfg, prompt, new, proof_geometry(), 0, width, None).unwrap();
+    let globals = kv_bytes(&cfg, total, 2, None).unwrap()
+        - packed::window_bytes(total.min(g::SLIDING_WINDOW as u64)).unwrap();
+    // What the outgrown global K/V take less than in BF16.
+    let retired = |mode| retired_bytes(&cfg, total, mode).unwrap();
+    let smaller = retired(g::source::Mode::Bf16) - retired(mode);
+    let drafted = draft.map_or(0, |plan| {
+        let taps = prompt.min(g::SLIDING_WINDOW) * plan.config().tap_width() * 2 * 2;
+        let head = plan.config().block_size * g::VOCAB_SIZE * 16;
+        let own = crate::models::BlockDraft::glimmer_request_bytes(plan, new).unwrap();
+        own + (taps + head) as u64
+    });
+    price + scratch + drafted - smaller - globals - MLX_REQUEST_WAKE_BYTES
+}
+
+#[cfg(test)]
+pub(super) use geometry as proof_geometry;
+
+/// The frozen decoder's.
+pub(super) fn geometry() -> LlmMemoryGeometry {
     LlmMemoryGeometry {
         query_heads: g::NUM_HEADS as u64,
         kv_heads: g::KV_HEADS as u64,
@@ -638,6 +1026,392 @@ pub(super) fn proof_geometry() -> LlmMemoryGeometry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        static ENDS: std::cell::RefCell<Option<Vec<EndPrefill>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// While a test records, the end of a prefill computes and releases nothing.
+    pub(super) fn recorded(part: EndPrefill) -> bool {
+        ENDS.with_borrow_mut(|ends| ends.as_mut().map(|e| e.push(part)).is_some())
+    }
+
+    /// Nothing is computed. A prefill's last piece ends with one release, after everything that
+    /// is read later (the logits, and the draft's rows) is evaluated and the device is idle.
+    #[test]
+    fn glimmer_q8_prefill_returns_its_scratch_before_the_first_step() {
+        use crate::models::{dflash2::tests as tiny, llama::glimmer_row_choice::lazy_model};
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let model = crate::provider::tests::synthetic_causal_model(8, 1, 2, 1, 4);
+            let model = lazy_model(model, g::source::Mode::MlxQ8).unwrap();
+            let runtime = Runtime::tiny_staged();
+            let ends = |run: &dyn Fn()| {
+                ENDS.set(Some(Vec::new()));
+                run();
+                ENDS.take().unwrap()
+            };
+            let ids = [1; 5];
+            let plain = ends(&|| {
+                let mut cache = model.new_cache();
+                runtime.prefill(&model, &mut cache, &ids, &[], 0).unwrap();
+            });
+            let released = |kept| {
+                [
+                    EndPrefill::Evaluate(kept),
+                    EndPrefill::Wait,
+                    EndPrefill::Release,
+                ]
+            };
+            assert_eq!(plain, released(1));
+
+            let mut config = tiny::tiny_config();
+            config.target_layer_ids = vec![0];
+            let draft = crate::models::BlockDraft::DFlash2(tiny::tiny_draft_with(config, None));
+            let drafted = ends(&|| {
+                let mut cache = ContiguousKvCache::new(1);
+                let mut prefill = draft::Prefill {
+                    draft: &draft,
+                    context: draft.new_context(0),
+                    captured: Vec::new(),
+                    retain: false,
+                };
+                let out = prefill
+                    .segment(&runtime, &model, &mut cache, &ids, &[], 0..ids.len())
+                    .unwrap();
+                assert_eq!(out.hidden.unwrap().shape()[1], 5);
+            });
+            assert_eq!(drafted, released(2));
+        });
+    }
+
+    /// The cuts depend on the position alone, so a request that restores any cut runs the rest of
+    /// a cold request's pieces.
+    #[test]
+    fn glimmer_q8_prefill_restores_onto_the_pieces_of_a_cold_request() {
+        assert_eq!(prefill_pieces(true, 0, 128).len(), 1);
+        assert_eq!(prefill_pieces(true, 0, 176), [0..128, 128..176]);
+        assert_eq!(
+            prefill_pieces(true, 0, 1300),
+            [0..128, 128..512, 512..1024, 1024..1300]
+        );
+        for end in 1..2600 {
+            let cold = prefill_pieces(true, 0, end);
+            assert!(cold.iter().all(|p| !p.is_empty() && p.len() <= CUT));
+            for (i, piece) in cold.iter().enumerate() {
+                assert_eq!(last_cut(piece.start), piece.start);
+                assert_eq!(prefill_pieces(true, piece.start, end), cold[i..]);
+            }
+            // Free memory chooses the other builds' pieces, never these.
+            if end % 512 == 1 {
+                let _small = qwen4::SmallPieces::begin();
+                assert_eq!(prefill_pieces(true, 0, end), cold);
+            }
+        }
+        assert_eq!(
+            prefill_pieces(false, 10, 5010),
+            [10..2058, 2058..4106, 4106..5010]
+        );
+    }
+
+    fn int4_modes() -> [g::source::Mode; 4] {
+        use g::{int4::Execution, source::Kv};
+        [
+            (Execution::W4A8, Kv::Int4),
+            (Execution::W4A8, Kv::Bf16),
+            (Execution::W4A16, Kv::Int4),
+            (Execution::W4A16, Kv::Bf16),
+        ]
+        .map(|(activation, kv)| g::source::Mode::Int4 { activation, kv })
+    }
+
+    /// Every product is a recorder. A piece takes the prefill route from its place in the prompt,
+    /// even with one row, plain or drafted, cold or after a restored prefix. The steps after it
+    /// never do. A group prefills each sequence alone through the same call.
+    #[test]
+    fn glimmer_pieces_take_the_prefill_route_whatever_their_length() {
+        use crate::models::llama::glimmer_row_choice::{lazy_model, record_pieces};
+        let check = |mode| {
+            let model = crate::provider::tests::synthetic_causal_model(8, 1, 2, 1, 4);
+            let model = lazy_model(model, mode).unwrap();
+            let runtime = Runtime::tiny_staged();
+            let run = |drafted: bool, start: usize, end: usize| {
+                let ids = vec![1; end];
+                let mut cache = model.new_cache();
+                if start > 0 {
+                    let prefix = Array::zeros::<half::bf16>(&[1, 1, start as i32, 4]).unwrap();
+                    cache.update(0, &prefix, &prefix).unwrap();
+                }
+                let mut rows = Vec::new();
+                let ((), seen) = record_pieces(|| {
+                    let pieces = prefill_pieces(true, start, end);
+                    let passes = runtime.passes(&model, pieces, 0);
+                    let consume = |tiles: Vec<Tile>, _: usize| {
+                        rows.extend(tiles.iter().map(|(x, _)| x.shape()[1]));
+                        if drafted {
+                            model.forward_tapped_tiles(tiles, &mut cache, &[0], None)?;
+                        } else {
+                            model.decode_logits_from_tiles(tiles, &mut cache)?;
+                        }
+                        Ok(())
+                    };
+                    runtime
+                        .for_each_tile(&model, &ids, &[], start, passes, |_, _| Ok(()), consume)
+                        .unwrap();
+                });
+                // Eight projections and one attention in each piece.
+                assert_eq!(seen, vec![(false, true); 9 * rows.len()]);
+                let next = input_ids(&[1]);
+                let (step, seen) = record_pieces(|| {
+                    if drafted {
+                        model.forward_tapped(&next, &mut cache, end as i32, &[0], None, true)?;
+                    } else {
+                        model.decode_logits(&next, &mut cache, end as i32)?;
+                    }
+                    crate::Result::Ok(())
+                });
+                step.unwrap();
+                assert_eq!(seen, [(false, false); 9]);
+                rows
+            };
+            for drafted in [false, true] {
+                assert_eq!(run(drafted, 0, 1), [1]);
+                assert_eq!(run(drafted, 0, 129), [128, 1]);
+                assert_eq!(run(drafted, 128, 129), [1]);
+                assert_eq!(run(drafted, 0, 140), [128, 12]);
+                assert_eq!(run(drafted, 128, 140), [12]);
+            }
+        };
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            check(g::source::Mode::MlxQ8);
+            check(g::source::Mode::Bf16);
+            int4_modes().into_iter().for_each(check);
+        });
+    }
+
+    /// Streamed layers are read from disk in every pass, so a prompt's pieces share one. Every
+    /// product is a recorder, and the layers are tiny.
+    #[test]
+    fn glimmer_streamed_prefill_reads_the_layers_once_for_many_pieces() {
+        use crate::models::llama::glimmer_row_choice as rows;
+        let check = |mode| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("model.safetensors");
+            let [_, model] = crate::provider::tests::synthetic_streamed_model(&path, 8, 2, 4);
+            let model = rows::with_mode(model, mode);
+            let runtime = Runtime::tiny_staged();
+            let stream = model.stream_observation().unwrap().clone();
+            let passes = |run: &dyn Fn(&mut ContiguousKvCache) -> crate::Result<()>| {
+                let before = [stream.passes(), stream.layers_materialized()];
+                let mut cache = model.new_cache();
+                let (out, _) = rows::record_pieces(|| run(&mut cache));
+                let passes = stream.passes() - before[0];
+                assert_eq!(stream.layers_materialized() - before[1], 2 * passes);
+                assert_eq!(stream.view_drains(), stream.layers_materialized());
+                (out, passes, cache.offset() as usize)
+            };
+            for (prompt, plain, drafted) in [(156, 1, 1), (2048, 1, 1), (17161, 1, 3)] {
+                let ids = vec![1; prompt];
+                let (out, seen, end) = passes(&|cache| {
+                    let logits = runtime.prefill(&model, cache, &ids, &[], 0)?;
+                    assert_eq!(logits.shape(), [1, 32]);
+                    Ok(())
+                });
+                out.unwrap();
+                assert_eq!((seen, end), (plain, prompt), "{mode:?}");
+
+                // Five tapped layers hold six times the rows. Each piece's taps come in order.
+                let pieces = prefill_pieces(true, 0, prompt);
+                let groups = runtime.passes(&model, pieces.clone(), 5);
+                let (out, seen, end) = passes(&|cache| {
+                    let mut lengths = Vec::new();
+                    runtime.for_each_tile(
+                        &model,
+                        &ids,
+                        &[],
+                        0,
+                        groups.clone(),
+                        |_, _| Ok(()),
+                        |tiles, _| {
+                            let tapped = [0, 0, 0, 1, 1];
+                            let out = model.forward_tapped_tiles(tiles, cache, &tapped, None)?;
+                            lengths.extend(out.iter().map(|(taps, logits)| {
+                                assert_eq!(logits.shape(), [1, 32]);
+                                assert_eq!(taps.shape()[2], 5 * 8);
+                                taps.shape()[1] as usize
+                            }));
+                            Ok(())
+                        },
+                    )?;
+                    assert!(lengths.into_iter().eq(pieces.iter().map(Range::len)));
+                    Ok(())
+                });
+                out.unwrap();
+                assert_eq!((seen, end), (drafted, prompt), "{mode:?}");
+            }
+            // A cancelled request loads no further layer.
+            let cancel = core_llm::CancelFlag::new();
+            let _watch = crate::decode::cancel::watch_prefill(&cancel);
+            let before = [stream.passes(), stream.layers_materialized()];
+            let mut cache = model.new_cache();
+            let out = runtime.for_each_tile(
+                &model,
+                &[1; 700],
+                &[],
+                0,
+                vec![prefill_pieces(true, 0, 700)],
+                |_, _| Ok(()),
+                |tiles, _| {
+                    assert_eq!(tiles.len(), 3);
+                    cancel.cancel();
+                    model.decode_logits_from_tiles(tiles, &mut cache).map(drop)
+                },
+            );
+            assert!(matches!(out, Err(crate::Error::Canceled)));
+            assert_eq!(cache.offset(), 0);
+            assert_eq!([stream.passes(), stream.layers_materialized()], before);
+        };
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            check(g::source::Mode::Bf16);
+            check(g::source::Mode::MlxQ8);
+            int4_modes().into_iter().for_each(check);
+        });
+    }
+
+    /// The rows that a streamed pass holds fit beside one layer's scratch in what the request's
+    /// price has for the scratch of a window of layers. A resident decoder keeps one piece a pass.
+    #[test]
+    fn glimmer_streamed_passes_hold_rows_inside_the_price() {
+        assert_eq!([streamed_rows(0), streamed_rows(5)], [51_456, 8_576]);
+        let geometry = proof_geometry();
+        let price = |rows: usize, layers| {
+            let geometry = LlmMemoryGeometry { layers, ..geometry };
+            let fused = rows.min(SDPA_MAX_FUSED_QLEN as usize) as u64;
+            mlx_runtime_request_bytes_with_kv_position(rows, 0, 0, fused, geometry, 0, false)
+                .unwrap()
+        };
+        for taps in [0, 5] {
+            let row = 2 * (g::HIDDEN_SIZE * (1 + taps)) as u64;
+            for prompt in 1..=CUT {
+                assert!(price(prompt, 2) + prompt as u64 * row <= price(prompt, 52));
+            }
+            assert!(price(CUT, 2) + streamed_rows(taps) as u64 * row <= price(CUT, 52));
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.safetensors");
+        let models = crate::provider::tests::synthetic_streamed_model(&path, 8, 1, 4);
+        let runtime = Runtime::tiny_staged();
+        let most = g::MAX_POSITION_EMBEDDINGS;
+        for (start, end) in [(0, 156), (512, 17_161), (0, most), (most - 1, most)] {
+            let pieces = prefill_pieces(true, start, end);
+            for taps in [0, 5] {
+                let [resident, streamed] =
+                    [&models[0], &models[1]].map(|m| runtime.passes(m, pieces.clone(), taps));
+                assert!(resident.iter().all(|pass| pass.len() == 1));
+                for passes in [resident, streamed.clone()] {
+                    assert_eq!(passes.concat(), pieces);
+                }
+                let rows = |pass: &Vec<Range<usize>>| pass.iter().map(Range::len).sum::<usize>();
+                assert!(streamed.iter().all(|p| rows(p) <= streamed_rows(taps)));
+                if (start, end) == (0, most) {
+                    assert_eq!(streamed.len(), [21, 128][taps / 5]);
+                }
+            }
+        }
+    }
+
+    /// The unfinished weight and key tiles of an INT4 prefill have their own bytes in the price, beside
+    /// those that hold the rows of a streamed pass.
+    #[test]
+    fn glimmer_int4_tiles_and_streamed_rows_fit_the_price_together() {
+        use g::int4::Execution::{W4A16, W4A8};
+        use g::source::{Kv, Mode};
+        let raw = serde_json::from_str(include_str!(
+            "../../../../contracts/core-llm/src/glimmer/config.json"
+        ))
+        .unwrap();
+        let cfg = ModelConfig::from_json(&raw).unwrap();
+        for (activation, kv) in [
+            (W4A8, Kv::Bf16),
+            (W4A8, Kv::Int4),
+            (W4A16, Kv::Bf16),
+            (W4A16, Kv::Int4),
+        ] {
+            let mode = Mode::Int4 { activation, kv };
+            for total in [CUT, 17_161, g::MAX_POSITION_EMBEDDINGS] {
+                let price = |layers, packed| {
+                    let geometry = LlmMemoryGeometry {
+                        layers,
+                        ..proof_geometry()
+                    };
+                    phase_bytes(&cfg, total as u64, CUT, geometry, 0, 0, None, packed).unwrap()
+                };
+                let full = price(
+                    g::NUM_LAYERS as u64,
+                    packed::workspace(mode, CUT, total as u64).unwrap(),
+                );
+                let mut tiles = crate::models::llama::INT4_SCRATCH;
+                if kv == Kv::Int4 {
+                    tiles += crate::primitives::kv_cache::GLIMMER_KEY_TILE_BYTES as u64;
+                }
+                for taps in [0, 5] {
+                    let held = streamed_rows(taps) * 2 * g::HIDDEN_SIZE * (1 + taps);
+                    let need = price(2, tiles) + held as u64;
+                    println!(
+                        "{mode:?} {total} {taps}: {} MB free",
+                        (full - need) / 1_000_000
+                    );
+                    assert!(need <= full, "{mode:?} {total} {taps}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn glimmer_q8_snapshots_end_on_cuts_outside_the_media() {
+        let frame = ImageRef {
+            width: 1,
+            height: 1,
+            pixels: vec![0; 3],
+        };
+        let item = |tokens| g::Media {
+            grid: g::Grid {
+                height: 1,
+                width: 1,
+                video: false,
+            },
+            frames: [&frame, &frame],
+            tokens,
+        };
+        let policy = PrefixCheckpointPolicy::auto();
+        let align = |policy, root, end, media: &[g::Media<'_>]| {
+            let mut c = BoundaryCandidates {
+                shared_root: root,
+                conversation_end: end,
+                ..Default::default()
+            };
+            align_to_cuts(&mut c, policy, media);
+            (c.shared_root, c.conversation_end)
+        };
+        assert_eq!(align(policy, None, Some(1500), &[]), (None, Some(1024)));
+        assert_eq!(align(policy, None, Some(175), &[]), (None, Some(128)));
+        assert_eq!(align(policy, None, Some(127), &[]), (None, None));
+        // Step back over items until a cut is outside all of them; an item's ends are outside.
+        let media = [item(400..900), item(1000..1600)];
+        assert_eq!(align(policy, None, Some(1700), &media), (None, Some(128)));
+        assert_eq!(
+            align(policy, None, Some(1700), &[item(1536..1600)]),
+            (None, Some(1536))
+        );
+        // Two boundaries that meet on one cut keep the protected root.
+        assert_eq!(align(policy, Some(600), Some(900), &[]), (Some(512), None));
+        assert_eq!(
+            align(policy, Some(600), Some(600), &[]),
+            (Some(512), Some(512))
+        );
+        let off = PrefixCheckpointPolicy::off();
+        assert_eq!(align(off, Some(600), Some(900), &[]).1, Some(512));
+    }
 
     #[test]
     fn glimmer_serving_and_scoring_render_exact_schema_ids_after_the_clock_changes() {
@@ -802,6 +1576,112 @@ mod tests {
                 assert!(LlamaProvider::load_memory_estimate(&broken).is_err());
             }
         }
+    }
+
+    /// A loaded BF16 decoder and every layer of it take the BF16 build's arithmetic. The weights are
+    /// those of the frozen inventory in a file without contents, read by the loader's own functions.
+    /// Nothing is computed. A draft or an adapter changes only what `packed` says of the config.
+    #[test]
+    fn glimmer_bf16_decoder_knows_its_mode_however_it_is_loaded() {
+        use crate::models::llama::glimmer_row_choice::layer_modes;
+        use g::source::Mode;
+        let raw = serde_json::from_str(include_str!(
+            "../../../../contracts/core-llm/src/glimmer/config.json"
+        ))
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.safetensors");
+        crate::load_memory::write_empty_glimmer_weights(&path);
+        let shards = [path];
+        let spec = LoadSpec::dense(dir.path().display().to_string());
+        for streamed in [false, true] {
+            let stream = streamed.then(|| streamed_source(dir.path(), shards.to_vec()).unwrap());
+            let weights = open_weights(&shards, stream.as_ref(), true, None).unwrap();
+            for packed in [None, Some((&spec, Mode::Bf16))] {
+                let cfg = ModelConfig::from_selected_json(&raw, packed).unwrap();
+                let model = causal_decoder(&weights, stream.clone(), cfg, None).unwrap();
+                let context = format!("streamed {streamed}, packed {}", packed.is_some());
+                assert_eq!(model.stream_window_size().is_some(), streamed);
+                assert_eq!(model.glimmer_kernels(), Some(Mode::Bf16), "{context}");
+                assert!(model.decodes_by_row(), "{context}");
+                let layers = layer_modes(&model);
+                assert_eq!(layers.len(), if streamed { 1 } else { g::NUM_LAYERS });
+                assert!(layers.iter().flatten().all(|&m| m == Some(Mode::Bf16)));
+            }
+        }
+    }
+
+    /// The largest block of drafts counts its own rows when the prompt is shorter.
+    #[test]
+    fn glimmer_prices_every_row_of_a_verified_block() {
+        let raw = serde_json::from_str(include_str!(
+            "../../../../contracts/core-llm/src/glimmer/config.json"
+        ))
+        .unwrap();
+        let cfg = ModelConfig::from_json(&raw).unwrap();
+        let bytes = |prompt: usize, width| {
+            let new = 100 - prompt as u32;
+            request_bytes(&cfg, prompt, new, proof_geometry(), 0, width, None).unwrap()
+        };
+        let most = core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH;
+        assert_eq!(bytes(5, most), bytes(most as usize + 1, most));
+        for depth in 1..most {
+            assert!(bytes(5, depth) < bytes(5, depth + 1));
+        }
+    }
+
+    /// Only the MLX Q8 build holds its steps inside a price: its steps submit without waiting.
+    #[test]
+    fn glimmer_q8_requests_hold_their_steps_inside_the_price() {
+        use crate::models::llama::glimmer_row_choice::lazy_model;
+        use crate::provider::tests::{synthetic_causal_model, word_tokenizer};
+        use g::source::Mode;
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let modes = [Mode::MlxQ8, Mode::Bf16].into_iter().chain(int4_modes());
+            for mode in modes.map(Some).chain([None]) {
+                let mut model = synthetic_causal_model(8, 1, 2, 1, 4);
+                if let Some(mode) = mode {
+                    model = lazy_model(model, mode).unwrap();
+                }
+                let mut provider = LlamaProvider::from_parts(model, word_tokenizer(24), vec![]);
+                provider.glimmer = Some(Box::new(Runtime::tiny_staged()));
+                for route in [
+                    SpeculativeRoute::Plain,
+                    SpeculativeRoute::PromptLookup { width: 3 },
+                    SpeculativeRoute::BlockDraft { width: 3 },
+                ] {
+                    let held = provider.step_memory([(20, 64), (30, 9)], route).unwrap();
+                    assert_eq!(
+                        held.is_some(),
+                        mode == Some(Mode::MlxQ8),
+                        "{mode:?} {route:?}"
+                    );
+                }
+            }
+        });
+    }
+
+    /// A short prompt has fewer rows than the layers of a step keep alive.
+    #[test]
+    fn glimmer_prices_the_adapter_work_of_every_live_layer() {
+        let raw = serde_json::from_str(include_str!(
+            "../../../../contracts/core-llm/src/glimmer/config.json"
+        ))
+        .unwrap();
+        let cfg = ModelConfig::from_json(&raw).unwrap();
+        let mut runtime = Runtime::tiny_staged();
+        for (prompt, width, rows) in [(5, 0, 11), (5, 3, 44), (300, 3, 300)] {
+            let mut bytes = |adapter| {
+                runtime.adapter_memory = adapter;
+                request_bytes(&cfg, prompt, 9, proof_geometry(), 0, width, Some(&runtime)).unwrap()
+            };
+            let adapted = bytes(Some(Memory::of_row(1000)));
+            assert_eq!(adapted - bytes(None), 1000 * rows);
+        }
+        for int4 in int4_modes() {
+            assert_eq!(adapter_rows(int4, 5, 3), Some(5));
+        }
+        assert_eq!(adapter_rows(g::source::Mode::MlxQ8, 5, 3), Some(44));
     }
 
     #[test]

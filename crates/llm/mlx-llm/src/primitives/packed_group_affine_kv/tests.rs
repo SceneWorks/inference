@@ -2567,6 +2567,9 @@ fn assert_device_append_matches_cpu_reference(bits: PackedCodeBits, width: usize
 #[allow(clippy::arc_with_non_send_sync)]
 fn fused_reader_matches_independent_fp32_oracle_at_campaign_tolerance() {
     use crate::primitives::packed_metal::{PackedMetalGpuFamily, PackedMetalKernel};
+    // One error per query head, query row and channel of every case.
+    let rows: usize = PARITY_CASES.iter().map(|case| case.query_len).sum();
+    let outputs = PARITY_QUERY_HEADS * rows;
     for bits in PackedCodeBits::ALL {
         for family in [
             PackedMetalGpuFamily::ConservativeUnknownApple,
@@ -2576,7 +2579,7 @@ fn fused_reader_matches_independent_fp32_oracle_at_campaign_tolerance() {
                 PackedMetalKernel::for_identity_family_and_bits("parity", family, bits).unwrap(),
             ));
             let errors = group_affine_kernel_fp32_parity_errors(&reader).unwrap();
-            assert_eq!(errors.len(), 4 * 128 + 4 * 5 * 128 + 4 * 128);
+            assert_eq!(errors.len(), outputs * 128);
             let max = errors.iter().copied().fold(0.0, f64::max);
             assert!(
                 max <= crate::decode::observe::COMPRESSED_PARITY_MAX_ERROR,
@@ -2586,7 +2589,7 @@ fn fused_reader_matches_independent_fp32_oracle_at_campaign_tolerance() {
             // The SC-20676 gate runs at the model's own head dimension.
             for width in [64, 256] {
                 let errors = group_affine_kernel_fp32_parity_errors_at(&reader, width).unwrap();
-                assert_eq!(errors.len(), (4 + 4 * 5 + 4) * width);
+                assert_eq!(errors.len(), outputs * width);
                 let max = errors.iter().copied().fold(0.0, f64::max);
                 assert!(
                     max <= crate::decode::observe::COMPRESSED_PARITY_MAX_ERROR,

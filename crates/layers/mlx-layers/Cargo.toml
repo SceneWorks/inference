@@ -23,4 +23,5 @@ thiserror = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+core-llm = { workspace = true, features = ["test-matrix"] }
 tempfile = { workspace = true }

@@ -100,11 +100,11 @@ def registry(kind, root=ROOT):
 
 # The adapter-only profile runs no assistant. Keep its placement and runner
 # mapping separate from the packed-target and combined-profile policies.
-MLX_BF16_ADAPTER_POLICY = dict(quant_native.MLX_POLICY, childFootprintCapBytes=80*1024**3)
+MLX_BF16_ADAPTER_POLICY = dict(quant_native.MLX_POLICY, childFootprintCapBytes=70 << 30)
 # Only after the assistant groups have been materialized and the measured
 # process has left room for the complete serving phase (including vision).
-MLX_BF16_DRAFT_POLICY = dict(quant_native.MLX_POLICY, childFootprintCapBytes=85 << 30)
-BF16_DRAFT_SETTLED_MAX = 63_255_717_056
+MLX_BF16_DRAFT_POLICY = dict(quant_native.MLX_POLICY, childFootprintCapBytes=75 << 30)
+BF16_DRAFT_SETTLED_MAX = 63_066_205_568
 BF16_DRAFT_ROUTES = {
     f'glimmer-{kind}-native-mlx-{route}-bf16-draft-v1': f'glimmer-quant-native-mlx-{route}-v1'
     for kind in KINDS for route in ('nax', 'nax-cv-validation')
@@ -146,12 +146,12 @@ def policy_for(kind, request):
     if value in BF16_DRAFT_ROUTES:
         if (request['build'] != 'bf16' or request['draft_tier'] != 'bf16'
                 or (request['layer_residency'], request['offload_policy']) != ('resident', 'sequential')):
-            raise ValueError('the 85 GiB MLX policy requires BF16 target and draft, resident decoder and staged vision')
+            raise ValueError('the 75 GiB MLX policy requires BF16 target and draft, resident decoder and staged vision')
         return MLX_BF16_DRAFT_POLICY, quant_native.runner_for(dict(request,policy=BF16_DRAFT_ROUTES[value]))
     if value in BF16_ADAPTER_ROUTES:
         if (kind != 'adapter' or request['build'] != 'bf16' or request['draft_tier'] is not None
                 or (request['layer_residency'], request['offload_policy']) != ('resident', 'sequential')):
-            raise ValueError('the 80 GiB MLX policy requires only a BF16 adapter, resident decoder and staged vision')
+            raise ValueError('the 70 GiB MLX policy requires only a BF16 adapter, resident decoder and staged vision')
         return MLX_BF16_ADAPTER_POLICY, quant_native.runner_for(dict(request,policy=BF16_ADAPTER_ROUTES[value]))
     key = 'glimmer-quant-native-'+value[len(prefix):]
     if key not in quant_native.POLICIES:
@@ -877,8 +877,14 @@ def verify_rollback(document,rollback,greedy,prefix_hits):
         raise ValueError('native rejected step advanced target/draft by uncommitted proposal rows')
 
 
-def processed(values):
+def processed(values,*,keep_ties):
+    """The policy distribution of one raw row. MLX's device sampler cuts by weight: it keeps every
+    token tied with the last one that top-k or top-p keeps. Candle's CUDA kernels and the host
+    samplers cut by count and keep the tied tokens with the lowest ids (`keep_ties=False`)."""
     ordered=heapq.nlargest(SAMPLE_POLICY['top_k'],range(len(values)),key=lambda i:(values[i],-i))
+    if keep_ties:
+        kept=set(ordered)
+        ordered+=[i for i,value in enumerate(values) if value==values[ordered[-1]] and i not in kept]
     weights=[math.exp(values[i]-values[ordered[0]]) for i in ordered]
     total=math.fsum(weights)
     # SamplingSupport stores the threshold as f32; the request serializes its
@@ -887,10 +893,10 @@ def processed(values):
     retained=[]
     cumulative=0.
     for index,weight in zip(ordered,weights,strict=True):
+        if cumulative>=top_p*total and not (keep_ties and values[index]==values[retained[-1][0]]):
+            break
         retained.append((index,weight))
         cumulative+=weight
-        if cumulative>=top_p*total:
-            break
     return {index:weight/cumulative for index,weight in retained}
 
 
@@ -908,11 +914,13 @@ def sampled_comparison(document,output,sampled):
     rows=sampled['decision_rows'];baseline_rows=sampled['baseline_rows']
     if not isinstance(rows,list) or not isinstance(baseline_rows,list) or len(rows)!=len(ids) or len(baseline_rows)!=len(ids):
         raise ValueError('missing actual sampled decision row history and baseline replay rows')
+    # The MLX proof refuses a row that its device sampler did not shape.
+    keep_ties=document['request']['backend']=='mlx'
     worst=dict(js=0.,total_variation=0.,sampled_logprob_abs=0.,observed_logprob_abs=0.)
     actual_verify=0
     with (output/'sampled.baseline.f32le').open('rb') as plain,(output/'sampled.selected.f32le').open('rb') as accelerated:
         for i,(token,base,decision) in enumerate(zip(ids,baseline_rows,rows,strict=True)):
-            p,q=(processed(quant_art.row(stream,draft_fmt.VOCAB)) for stream in (plain,accelerated))
+            p,q=(processed(quant_art.row(stream,draft_fmt.VOCAB),keep_ties=keep_ties) for stream in (plain,accelerated))
             if token not in p or token not in q:
                 raise ValueError('actual sampled native token lies outside independently replayed target policy support')
             for entry,distribution,selected_row in ((base,p,False),(decision,q,True)):

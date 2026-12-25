@@ -163,6 +163,18 @@ impl Pair {
 /// token and eight words for a full SHA256 over the overwritten IDs and the
 /// exact image/video inputs. Only boundaries after this header can be stored.
 pub(in crate::provider) const MEDIA_HEADER: usize = 9;
+/// Drop the snapshots a fused prompt cannot key: inside the header or a media run.
+pub(in crate::provider) fn retain_outside_media(
+    captures: &mut Vec<core_llm::PlannedBoundary>,
+    media: &[g::Media<'_>],
+) {
+    captures.retain(|b| {
+        b.position >= MEDIA_HEADER
+            && !media
+                .iter()
+                .any(|m| m.tokens.start < b.position && b.position < m.tokens.end)
+    });
+}
 pub(in crate::provider) fn media_key(
     ids: &[i32],
     media: &[g::Media<'_>],
@@ -236,33 +248,31 @@ impl Prefill<'_> {
     ) -> crate::Result<crate::decode::TargetOutput> {
         let mut last = None;
         let policy = MlxExecPolicy::new();
+        let layers = &self.draft.config().target_layer_ids;
+        let pieces = super::prefill_pieces(model.decodes_by_row(), range.start, range.end);
         runtime.for_each_tile(
             model,
             &ids[..range.end],
             media,
             range.start,
+            runtime.passes(model, pieces, layers.len()),
             |_, _| Ok(()),
-            |x, left| {
-                if cache.offset() != left as i32 || self.context.next_position() != cache.offset() {
+            |tiles, _| {
+                let mut end = tiles[0].1;
+                if cache.offset() != end as i32 || self.context.next_position() != cache.offset() {
                     return Err(crate::Error::Msg(
                         "Glimmer draft and target prefill positions differ".into(),
                     ));
                 }
-                let (hidden, logits) = model.forward_tapped_embeds(
-                    x,
-                    cache,
-                    left as i32,
-                    &self.draft.config().target_layer_ids,
-                    None,
-                    false,
-                )?;
-                let end = left + x.shape()[1] as usize;
-                if end == ids.len() {
-                    last = Some(crate::decode::TargetOutput {
-                        logits,
-                        hidden: Some(hidden),
-                    });
-                } else {
+                for (hidden, logits) in model.forward_tapped_tiles(tiles, cache, layers, None)? {
+                    end += hidden.shape()[1] as usize;
+                    if end == ids.len() {
+                        last = Some(crate::decode::TargetOutput {
+                            logits,
+                            hidden: Some(hidden),
+                        });
+                        continue;
+                    }
                     self.draft.append_context(&mut self.context, &hidden)?;
                     policy.materialize_all(self.context.arrays().chain([&logits]))?;
                     if end == range.end {
@@ -274,12 +284,21 @@ impl Prefill<'_> {
                             logits,
                             hidden: None,
                         });
+                    } else {
+                        qwen4::between_pieces()?;
                     }
                 }
                 Ok(())
             },
         )?;
-        last.ok_or_else(|| crate::Error::Msg("empty Glimmer draft segment".into()))
+        let last = last.ok_or_else(|| crate::Error::Msg("empty Glimmer draft segment".into()))?;
+        // The engine still appends the final tile's rows to the draft's context. The draft's own
+        // price covers that and stays in both phases.
+        if model.decodes_by_row() {
+            let kept: Vec<&Array> = std::iter::once(&last.logits).chain(&last.hidden).collect();
+            super::end_prefill(&kept)?;
+        }
+        Ok(last)
     }
 }
 #[cfg(test)]

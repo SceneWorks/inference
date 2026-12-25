@@ -124,11 +124,58 @@ pub(crate) fn vector_rms_ops(
         )?;
     }
     let mean = multiply(&sums, Array::from_f32(1. / width as f32))?;
-    let mut y = multiply(&flat, rsqrt(add(&mean, Array::from_f32(eps))?)?)?;
+    let mean_eps = add(&mean, Array::from_f32(eps))?;
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    let inverse = match lone_rsqrt::ACTIVE.get() {
+        true => lone_rsqrt::each(&mean_eps)?,
+        false => rsqrt(&mean_eps)?,
+    };
+    #[cfg(not(all(test, feature = "model-inference-proof")))]
+    let inverse = rsqrt(&mean_eps)?;
+    let mut y = multiply(&flat, inverse)?;
     if let Some(w) = weight {
         y = multiply(&y, w)?;
     }
     Ok((y.as_dtype(Dtype::Bfloat16)?.reshape(x.shape())?, mean))
+}
+
+/// MLX's CPU `rsqrt` rounds eight neighbors together differently from one value alone, which Metal's
+/// does not: a row's norm would depend on the rows beside it. A row check on the CPU therefore takes
+/// every value alone.
+#[cfg(all(test, feature = "model-inference-proof"))]
+pub(crate) mod lone_rsqrt {
+    use super::*;
+
+    thread_local!(pub(super) static ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+    pub(super) fn each(x: &Array) -> Result<Array> {
+        let one = x
+            .reshape(&[-1])?
+            .split(x.size() as i32, 0)?
+            .iter()
+            .map(mlx_rs::ops::rsqrt)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let one = one.iter().collect::<Vec<_>>();
+        Ok(mlx_rs::ops::concatenate_axis(&one, 0)?.reshape(x.shape())?)
+    }
+
+    /// Run `f` with it if this thread's stream is the CPU's.
+    pub(crate) fn on_cpu<T>(f: impl FnOnce() -> T) -> T {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                ACTIVE.set(self.0);
+            }
+        }
+        let cpu = matches!(
+            mlx_rs::Stream::task_local_or_default()
+                .get_device()
+                .and_then(|d| d.get_type()),
+            Ok(mlx_rs::DeviceType::Cpu)
+        );
+        let _restore = Restore(ACTIVE.replace(cpu));
+        f()
+    }
 }
 
 /// LayerNorm via MLX's fused kernel (optional affine weight/bias; delegated to

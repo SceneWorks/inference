@@ -1164,7 +1164,7 @@ fn video_mrope_positions_split_frames() {
 
 /// A whitespace WordLevel tokenizer over `t0..t{vocab-1}`, so every id decodes to a distinct
 /// piece and the streamed deltas are the generated ids one-for-one.
-fn word_tokenizer(vocab: usize) -> Tokenizer {
+pub(super) fn word_tokenizer(vocab: usize) -> Tokenizer {
     let entries: Vec<String> = (0..vocab).map(|i| format!("\"t{i}\": {i}")).collect();
     Tokenizer::from_json(&format!(
         r#"{{"version": "1.0", "added_tokens": [], "normalizer": null,
@@ -3171,6 +3171,36 @@ pub(crate) fn synthetic_causal_model_with_rope(
     head_dim: i32,
     rope_theta: f32,
 ) -> CausalLm {
+    let (cfg, m) = synthetic_weights(hidden, layers, heads, kv_heads, head_dim, rope_theta);
+    CausalLm::from_weights(&Weights::from_map(m), "", cfg).unwrap()
+}
+
+/// [`synthetic_causal_model`] with its layers resident, and with them streamed from `path`.
+pub(crate) fn synthetic_streamed_model(
+    path: &std::path::Path,
+    hidden: i32,
+    layers: usize,
+    head_dim: i32,
+) -> [CausalLm; 2] {
+    let (cfg, m) = synthetic_weights(hidden, layers, 2, 1, head_dim, 10000.0);
+    Array::save_safetensors(m.iter().map(|(k, v)| (k.as_str(), v)), None, path).unwrap();
+    [
+        CausalLm::from_weights(&Weights::from_map(m), "", cfg.clone()).unwrap(),
+        CausalLm::from_file_sequential(path, "", cfg, None).unwrap(),
+    ]
+}
+
+fn synthetic_weights(
+    hidden: i32,
+    layers: usize,
+    heads: i32,
+    kv_heads: i32,
+    head_dim: i32,
+    rope_theta: f32,
+) -> (
+    crate::config::ModelConfig,
+    std::collections::HashMap<String, Array>,
+) {
     use crate::primitives::sampler::{SplitMix64, TokenRng};
     let cfg = crate::config::ModelConfig {
         hidden_size: hidden,
@@ -3236,7 +3266,7 @@ pub(crate) fn synthetic_causal_model_with_rope(
         m.insert(p("mlp.up_proj.weight"), randn(&[inter, h]));
         m.insert(p("mlp.down_proj.weight"), randn(&[h, inter]));
     }
-    CausalLm::from_weights(&Weights::from_map(m), "", cfg).unwrap()
+    (cfg, m)
 }
 
 /// sc-20671: admission prices K/V, activations and logits at the width the decoder actually
@@ -7747,6 +7777,72 @@ fn resident_quantization_follows_the_affine_bit_width() {
         core_llm::auto_block_draft_tier(resident_quantization(true, Some(4))),
         Some("q4")
     );
+}
+
+/// SW-7690: a target that verifies row by row takes every depth up to the largest by request. A
+/// deeper request runs at the largest and says so. `auto` keeps prompt lookup at one draft, a Q8
+/// target's block draft at the depth measured fastest and an INT4 target's at one.
+#[test]
+fn a_target_that_verifies_by_row_takes_the_dense_draft_range() {
+    use core_llm::{BlockDraftFormat, ResidentQuantization as R, Speculative};
+    let most = core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH;
+    let raw = serde_json::from_str(include_str!(
+        "../../../../contracts/core-llm/src/glimmer/config.json"
+    ))
+    .unwrap();
+    let cfg = ModelConfig::from_json(&raw).unwrap();
+    let mut other = descriptor_for(&cfg).capabilities;
+    let lookup = other.speculative.clone();
+    raise_verify_bound(&mut other, false);
+    assert_eq!(other.speculative, lookup);
+
+    let mut caps = other.clone();
+    raise_verify_bound(&mut caps, true);
+    assert_eq!(core_llm::verify_depth_bound(&caps), most);
+    for (depth, runs) in [(1, 1), (2, 2), (6, 6), (most, most), (most + 1, most)] {
+        let ask = Speculative::proposer(SpeculativeProposer::PromptLookup, depth);
+        let out = core_llm::resolve_speculative(ask, &caps);
+        assert_eq!(
+            out.plan,
+            SpeculativePlan::Run {
+                proposer: SpeculativeProposer::PromptLookup,
+                depth: runs
+            }
+        );
+        let clamped = format!("depth {depth} clamped to {runs}");
+        assert_eq!(
+            out.fallback.is_some_and(|f| f.contains(&clamped)),
+            depth > most
+        );
+    }
+
+    for (resident, dense) in [(R::Dense, true), (R::Bits(8), false), (R::Bits(4), false)] {
+        let mut caps = caps.clone();
+        let block = core_llm::measured_block_draft_capabilities(
+            most,
+            15,
+            recommended_depths(),
+            core_llm::DecodeBackend::Mlx,
+            core_llm::BlockDraftFamily::Glimmer,
+            BlockDraftFormat::DFlash2,
+            resident,
+        );
+        caps.speculative.push(block);
+        let mut plan = core_llm::resolve_auto_candidates(&caps, Default::default());
+        hold_auto_depth(&mut plan, 1, dense);
+        let lookup = plan.candidate(ProposerKind::PromptLookup).unwrap();
+        assert_eq!((lookup.recommended_depth, lookup.max_depth), (1, 1));
+        let draft = plan.candidate(ProposerKind::BlockDraft).unwrap();
+        assert_eq!(
+            (draft.recommended_depth, draft.max_depth),
+            match resident {
+                R::Dense => (block.recommended_depth, most),
+                R::Bits(4) => (1, 1),
+                _ => (3, 3),
+            }
+        );
+        assert_eq!(plan.candidate(ProposerKind::None).unwrap().max_depth, 0);
+    }
 }
 
 /// SW-7200: the provider looks `auto`'s block-draft decision up by the resident draft's own format

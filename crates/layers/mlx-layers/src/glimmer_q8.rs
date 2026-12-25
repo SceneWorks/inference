@@ -1,9 +1,6 @@
 //! Bind an exact Glimmer Q8 source through MLX's existing access-tracked
 //! weight map, retaining the original words and BF16 affine parameters.
-use crate::{
-    AdaptableLinear, LinearBase, MlxWeightSource, Projection, QuantizedEmbedding, QuantizedLinear,
-    Result,
-};
+use crate::{LinearBase, MlxWeightSource, Projection, QuantizedEmbedding, QuantizedLinear, Result};
 use core_llm::{
     adapter::glimmer::Variant,
     glimmer::q8::{Matrix, MLX_GROUP_SIZE},
@@ -74,16 +71,11 @@ fn bind(
     )))
 }
 
-/// Maximum independent vectors in one dispatch. Ordinary prefill already
-/// limits each piece to this many rows. Also bound larger flattened batches.
+/// Most rows in one piece of a prompt. The provider's pieces are shorter.
 pub const VECTOR_ROWS: i32 = 2048;
 
-/// Unlike an FP32 multi-row QMM, the packed vector kernel cannot dispatch
-/// NAX TF32. MLX 0.32 quantized.cpp flattens X only for a rank-two W.
-/// Broadcast singleton views of the original words and widened parameters
-/// against [rows, 1, K] to retain M=1. The final two dimensions must be
-/// contiguous *before* broadcasting (ensure_row_contiguous_matrix).
-pub fn decoder_affine(q: &QuantizedLinear, x: &Array) -> Result<Array> {
+/// `(outputs, inputs)` of a decoder matrix that takes a prompt's rows `x`.
+fn operands(q: &QuantizedLinear, x: &Array) -> Result<(i32, i32)> {
     let [n, words] = *q.weight.shape() else {
         return Err("expected Glimmer Q8 matrix".into());
     };
@@ -106,53 +98,75 @@ pub fn decoder_affine(q: &QuantizedLinear, x: &Array) -> Result<Array> {
     {
         return Err("expected Glimmer Q8 affine decoder operands".into());
     }
-    let mut shape = x.shape().to_vec();
-    *shape.last_mut().unwrap() = n;
-    let vectors = x.reshape(&[-1, 1, k])?;
-    let count = vectors.shape()[0];
-    if count <= 0 {
+    if x.size() == 0 {
         return Err("empty Glimmer Q8 input".into());
     }
-    // Only views for the sealed, row-major weight. Cast each 2-D affine
-    // table once, never an expanded table with a separate copy per row.
-    let widen = |a: &Array| -> Result<Array> {
-        Ok(crate::contiguous_weight(&a.as_dtype(Dtype::Float32)?)?.expand_dims(0)?)
-    };
+    Ok((n, k))
+}
+
+/// The product of one piece of a prompt, in MLX's kernel for that many rows.
+/// For BF16 operands that kernel would round every decoded weight to BF16, so
+/// the scales, biases and activations are widened. The packed words are decoded
+/// in thread memory. The wait keeps one matrix's worth of FP32 arrays alive.
+///
+/// MLX chooses the kernel from the row count, which rounds the FP32 sum in
+/// another order. That is safe only because the pieces are cut by position:
+/// the same tokens are always multiplied in the same piece.
+///
+/// On M5, MLX may run this product on the neural accelerators with relaxed
+/// precision, which it calls TF32. On an M5 Max, at the size of the largest
+/// matrix, the FP32 output had an RMS error of 1.5e-6 of the output against
+/// FP64 sums (1.1e-7 by row). That is far below BF16 rounding (1.7e-3), and
+/// all 512 outputs rounded to the nearest BF16 value, as they do by row.
+///
+/// `MLX_ENABLE_TF32=0` in a user's environment selects MLX's FP32 kernel, which
+/// older chips always use, and could move a sum across a BF16 boundary. It
+/// cannot change the route within a run: MLX reads it once in a process
+/// (`env::enable_tf32`). No prompt's K/V outlives the process, so plain,
+/// drafted, grouped and prefix-restored prefills always share one kernel.
+pub fn prefill_affine(q: &QuantizedLinear, x: &Array) -> Result<Array> {
+    let (n, k) = operands(q, x)?;
+    let mut shape = x.shape().to_vec();
+    *shape.last_mut().unwrap() = n;
+    let rows = x.reshape(&[-1, k])?;
+    let count = rows.shape()[0];
+    if count > VECTOR_ROWS {
+        return Err("Glimmer Q8 prefill piece is too long".into());
+    }
+    let widen = |a: &Array| crate::contiguous_weight(&a.as_dtype(Dtype::Float32)?);
     let matrix = QuantizedLinear {
-        weight: crate::contiguous_weight(&q.weight)?.expand_dims(0)?,
+        weight: crate::contiguous_weight(&q.weight)?,
         scales: widen(&q.scales)?,
         biases: widen(&q.biases)?,
         group_size: q.group_size,
         bits: q.bits,
         bias: None,
     };
-    let mut pieces = Vec::new();
-    for start in (0..count).step_by(VECTOR_ROWS as usize) {
-        let end = start.saturating_add(VECTOR_ROWS).min(count);
-        let input = vectors.try_index(start..end)?.as_dtype(Dtype::Float32)?;
-        let y = matrix.forward(&input)?;
-        if y.dtype() != Dtype::Float32 || y.shape() != [end - start, 1, n] {
-            return Err("wrong Glimmer Q8 product precision or shape".into());
-        }
-        let out = y.as_dtype(Dtype::Bfloat16)?;
-        crate::exec_policy::materialize(&out)?;
-        if count <= VECTOR_ROWS {
-            return Ok(out.reshape(&shape)?);
-        }
-        pieces.push(out);
+    let y = matrix.forward(&rows.as_dtype(Dtype::Float32)?)?;
+    if y.dtype() != Dtype::Float32 || y.shape() != [count, n] {
+        return Err("wrong Glimmer Q8 product precision or shape".into());
     }
-    Ok(concatenate_axis(&pieces.iter().collect::<Vec<_>>(), 0)?.reshape(&shape)?)
+    let out = y.as_dtype(Dtype::Bfloat16)?;
+    crate::exec_policy::materialize(&out)?;
+    Ok(out.reshape(&shape)?)
 }
 
-/// Run `step` once per sequence row and join its `[b, 1, ..]` outputs in order.
+/// Run `step` once for each `[1, 1, k]` row of `[b, s, k]` and restore the
+/// leading shape, whether the rows are one sequence's tokens or one token of
+/// each sequence in a group. `step` also gets the flat row index.
 pub fn each_row<E: From<mlx_rs::error::Exception>>(
-    rows: i32,
-    step: impl FnMut(i32) -> std::result::Result<Array, E>,
+    x: &Array,
+    mut step: impl FnMut(i32, &Array) -> std::result::Result<Array, E>,
 ) -> std::result::Result<Array, E> {
-    let parts = (0..rows)
-        .map(step)
+    let [b, s, k] = *x.shape() else {
+        return Err(mlx_rs::error::Exception::custom("expected [batch, rows, width]").into());
+    };
+    let flat = x.reshape(&[1, b * s, k])?;
+    let parts = (0..b * s)
+        .map(|i| step(i, &flat.try_index((.., i..i + 1, ..))?))
         .collect::<std::result::Result<Vec<_>, E>>()?;
-    Ok(concatenate_axis(&parts.iter().collect::<Vec<_>>(), 1)?)
+    let out = concatenate_axis(&parts.iter().collect::<Vec<_>>(), 1)?;
+    Ok(out.reshape(&[b, s, -1])?)
 }
 
 /// Row `row` of `[b, s, k]`, shaped as an ordinary one-token step's input.
@@ -160,72 +174,42 @@ pub fn one_row(x: &Array, row: i32) -> Result<Array> {
     Ok(x.try_index((.., row..row + 1, ..))?)
 }
 
-/// A matrix product of one language layer projection.
-enum Product<'a> {
-    /// The stored affine base. [`decoder_affine`] gives any number of rows
-    /// their one-row kernel.
-    Packed(&'a QuantizedLinear),
-    /// The FP32 adapter sum over this narrowed base output.
-    Residual(&'a AdaptableLinear, Array),
-    /// A retained BF16 matrix, with its adapter if it has one.
-    Dense(&'a Projection),
-}
-
-impl Product<'_> {
-    fn run(self, x: &Array) -> Result<Array> {
-        match self {
-            Self::Packed(q) => decoder_affine(q, x),
-            Self::Residual(a, base) => a.apply_adapters_with_scales(x, base, None),
-            Self::Dense(p) => Ok(p.forward(x)?),
-        }
-    }
-}
-
-/// Only the language layer projections use this recipe. The retained
-/// dense attention output and MLP down matrices still use ordinary BF16.
+/// A language layer projection, with its adapter if it has one, for a decode step, a verified
+/// block or one token of each sequence in a group. All of them take the fixed-order products of
+/// [`crate::block_gemv`], so rows together repeat a lone step's bits while they share one read of
+/// the weight. MLX's own products would not: they pick a kernel by the row count.
 ///
-/// MLX sends a one-row dense product to GEMV and a longer one to GEMM (NAX on
-/// Apple M5), which round differently. `by_row` gives every row of `x` the
-/// product of an ordinary one-token step; prefill keeps its GEMM.
-pub fn decoder_projection(p: &Projection, x: &Array, by_row: bool) -> Result<Array> {
-    route(p, x, by_row, |product, x| product.run(x))
+/// A packed product is submitted without a wait, which took 0.18 ms after each of a step's 312 on
+/// an M5 Max. Submitting them one by one keeps the GPU busy while the next is built, and keeps
+/// command buffers short.
+pub fn decoder_projection(p: &Projection, x: &Array) -> Result<Array> {
+    let out = crate::block_gemv::projection(p, x)?;
+    let packed = match p {
+        Projection::Quantized(_) => true,
+        Projection::Adapted(a) => matches!(&a.base, LinearBase::Quantized(_)),
+        _ => false,
+    };
+    if packed {
+        crate::exec_policy::async_eval([&out])?;
+    }
+    Ok(out)
 }
 
-fn route(
-    p: &Projection,
-    x: &Array,
-    by_row: bool,
-    run: impl Fn(Product<'_>, &Array) -> Result<Array>,
-) -> Result<Array> {
-    let rows = || match *x.shape() {
-        [_, rows, _] => Ok(rows),
-        _ => Err(crate::Error::from("expected Glimmer Q8 sequence rows")),
-    };
-    let dense = || {
-        if by_row {
-            each_row(rows()?, |i| run(Product::Dense(p), &one_row(x, i)?))
-        } else {
-            run(Product::Dense(p), x)
-        }
-    };
+/// [`decoder_projection`] for one piece of a prompt, cut by position. Its packed products take
+/// [`prefill_affine`]; dense products take MLX's kernel for that many rows. The caller knows a
+/// piece; a row count does not tell a piece of one token from a decode step.
+pub fn prefill_projection(p: &Projection, x: &Array) -> Result<Array> {
     match p {
-        Projection::Quantized(q) => run(Product::Packed(q), x),
+        Projection::Quantized(q) => prefill_affine(q, x),
         Projection::Adapted(a) => match &a.base {
             LinearBase::Quantized(q) => {
-                let q = QuantizedLinear::from_mlx_quantized(q);
-                let base = run(Product::Packed(&q), x)?;
-                if by_row {
-                    each_row(rows()?, |i| {
-                        run(Product::Residual(a, one_row(&base, i)?), &one_row(x, i)?)
-                    })
-                } else {
-                    run(Product::Residual(a, base), x)
-                }
+                let base = prefill_affine(&QuantizedLinear::from_mlx_quantized(q), x)?;
+                a.apply_adapters_with_scales(x, base, None)
             }
-            LinearBase::Dense(_) => dense(),
+            LinearBase::Dense(_) => Ok(p.forward(x)?),
             _ => Err("wrong Glimmer Q8 adapter base".into()),
         },
-        Projection::Dense { .. } => dense(),
+        Projection::Dense { .. } => Ok(p.forward(x)?),
         _ => Err("wrong Glimmer Q8 decoder projection".into()),
     }
 }
@@ -233,33 +217,20 @@ fn route(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AdaptableLinear;
     use half::bf16;
     use mlx_rs::{with_new_default_stream, Stream};
 
-    /// Lazy operands only: `run` notes the rows of every product and returns
-    /// unevaluated zeros.
+    /// The CPU computes small products of zeros. The fixed-order products refuse FP32 rows, which
+    /// MLX's own products take, so the refusal tells the two routes apart for any rows.
     #[test]
-    fn glimmer_q8_verified_rows_take_one_row_products() -> Result<()> {
+    fn glimmer_q8_decode_rows_take_the_fixed_order_products() -> Result<()> {
         with_new_default_stream(Stream::cpu(), || {
-            let (n, k, rows) = (8, 512, 3);
+            let (n, k) = (8, 512);
             let bf = |shape: &[i32]| Array::zeros::<bf16>(shape);
-            let dense = || -> Result<Projection> {
-                Ok(Projection::Dense {
-                    weight: bf(&[n, k])?,
-                    bias: None,
-                })
-            };
-            let packed = || -> Result<QuantizedLinear> {
-                Ok(QuantizedLinear::from_stored(
-                    Array::zeros::<u32>(&[n, k / 4])?,
-                    bf(&[n, k / GROUP_SIZE])?,
-                    bf(&[n, k / GROUP_SIZE])?,
-                    GROUP_SIZE,
-                    8,
-                    None,
-                    Dtype::Bfloat16,
-                )?)
-            };
+            let words = Array::zeros::<u32>(&[n, k / 4])?;
+            let table = bf(&[n, k / GROUP_SIZE])?;
+            let tables = || (words.clone(), table.clone(), table.clone());
             let adapted = |mut a: AdaptableLinear| -> Result<Projection> {
                 a.push_peft_lora_fp32(
                     Array::zeros::<f32>(&[k, 4])?,
@@ -268,48 +239,72 @@ mod tests {
                 );
                 Ok(Projection::Adapted(Box::new(a)))
             };
-            let q = packed()?;
-            let adapted_packed = adapted(AdaptableLinear::from_quantized_parts(
-                q.weight, q.scales, q.biases, None, GROUP_SIZE, 8,
-            ))?;
-            let adapted_dense = adapted(AdaptableLinear::dense(bf(&[n, k])?, None))?;
-            let x = bf(&[1, rows, k])?;
-            let block = |name| vec![(name, rows)];
-            let single = |name| vec![(name, 1); rows as usize];
-            for (p, by_row, expected) in [
-                (&dense()?, false, block("dense")),
-                (&dense()?, true, single("dense")),
-                (&adapted_dense, false, block("dense")),
-                (&adapted_dense, true, single("dense")),
-                // The packed kernel is already one-row for any block.
-                (&Projection::Quantized(packed()?), true, block("packed")),
+            let (w, s, b) = tables();
+            let packed =
+                QuantizedLinear::from_stored(w, s, b, GROUP_SIZE, 8, None, Dtype::Bfloat16)?;
+            let (w, s, b) = tables();
+            let weight = bf(&[n, k])?;
+            for (name, p) in [
+                ("packed", Projection::Quantized(packed)),
                 (
-                    &adapted_packed,
-                    false,
-                    [block("packed"), block("residual")].concat(),
+                    "packed with LoRA",
+                    adapted(AdaptableLinear::from_quantized_parts(
+                        w, s, b, None, GROUP_SIZE, 8,
+                    ))?,
                 ),
                 (
-                    &adapted_packed,
-                    true,
-                    [block("packed"), single("residual")].concat(),
+                    "dense with LoRA",
+                    adapted(AdaptableLinear::dense(weight.clone(), None))?,
                 ),
+                ("dense", Projection::Dense { weight, bias: None }),
             ] {
-                let seen = std::cell::RefCell::new(Vec::new());
-                let y = route(p, &x, by_row, |product, x| {
-                    let rows = x.shape()[1];
-                    let name = match product {
-                        Product::Packed(_) => "packed",
-                        Product::Residual(_, base) => {
-                            assert_eq!(base.shape(), [1, rows, n]);
-                            "residual"
-                        }
-                        Product::Dense(_) => "dense",
-                    };
-                    seen.borrow_mut().push((name, rows));
-                    Ok(bf(&[1, rows, n])?)
-                })?;
-                assert_eq!(y.shape(), [1, rows, n]);
-                assert_eq!(seen.into_inner(), expected, "by_row={by_row}");
+                // A step, one sequence's verified block, and groups.
+                for [b, s] in [[1, 1], [1, 3], [1, 13], [2, 1], [4, 1]] {
+                    let x = bf(&[b, s, k])?;
+                    assert_eq!(decoder_projection(&p, &x)?.shape(), [b, s, n], "{name}");
+                    let wide = x.as_dtype(Dtype::Float32)?;
+                    let refusal = decoder_projection(&p, &wide).unwrap_err().to_string();
+                    assert!(refusal.contains("fixed-order"), "{name}: {refusal}");
+                }
+            }
+            // They refuse FP16 factors as well, so an adapter's own products take them too.
+            let mut narrow = AdaptableLinear::dense(bf(&[n, k])?, None);
+            narrow.push_peft_lora_fp32(
+                Array::zeros::<half::f16>(&[k, 4])?,
+                Array::zeros::<half::f16>(&[4, n])?,
+                1.,
+            );
+            for rows in [1, 3] {
+                let refusal = decoder_projection(
+                    &Projection::Adapted(Box::new(narrow.clone())),
+                    &bf(&[1, rows, k])?,
+                );
+                let refusal = refusal.unwrap_err().to_string();
+                assert!(refusal.contains("fixed-order"), "LoRA: {refusal}");
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn glimmer_q8_prefill_refuses_more_rows_than_it_is_priced_for() -> Result<()> {
+        with_new_default_stream(Stream::cpu(), || {
+            let bf = |shape: &[i32]| Array::zeros::<bf16>(shape);
+            let q = QuantizedLinear::from_stored(
+                Array::zeros::<u32>(&[8, 128])?,
+                bf(&[8, 16])?,
+                bf(&[8, 16])?,
+                GROUP_SIZE,
+                8,
+                None,
+                Dtype::Bfloat16,
+            )?;
+            assert!(prefill_affine(&q, &bf(&[1, VECTOR_ROWS + 1, 512])?).is_err());
+            let decode = Projection::Quantized(q.clone());
+            for shape in [[1, 0, 512], [1, 1, 256]] {
+                let x = bf(&shape)?;
+                assert!(prefill_affine(&q, &x).is_err());
+                assert!(decoder_projection(&decode, &x).is_err());
             }
             Ok(())
         })

@@ -392,6 +392,25 @@ fn the_advertisement_is_bounded_by_the_verify_depth_and_the_trained_block() {
         );
         (cap.max_depth, cap.recommended_depth)
     };
+    // Six drafts are Glimmer's default in BF16 on MLX, three in Q8 and one in INT4, and any depth up
+    // to the bound can be asked for.
+    for (resident, default) in [
+        (R::Dense, 6),
+        (R::Bits(4), 1),
+        (R::Bits(8), 3),
+        (R::Unknown, 3),
+    ] {
+        let cap = measured(
+            12,
+            15,
+            &depths,
+            Backend::Mlx,
+            Family::Glimmer,
+            Format::DFlash2,
+            resident,
+        );
+        assert_eq!((cap.max_depth, cap.recommended_depth), (12, default));
+    }
     assert_eq!(qwen4_mac(Format::DFlash2, R::Dense), (7, 2));
     assert_eq!(qwen4_mac(Format::DFlash2, R::Bits(4)), (7, 4));
     assert_eq!(qwen4_mac(Format::DSpine, R::Dense), (7, 7));

@@ -199,6 +199,31 @@ pub(crate) fn few_rows(x: &Array, w: &Array) -> Result<Option<Array>> {
     Ok(out.pop())
 }
 
+/// Even cuts of `rows` rows into at most eight each, so no cut leaves a single row behind.
+pub(crate) fn block_tiles(rows: i32) -> impl Iterator<Item = std::ops::Range<i32>> {
+    let parts = (rows + FEW_ROWS.end() - 1) / FEW_ROWS.end();
+    (0..parts).map(move |i| i * rows / parts..(i + 1) * rows / parts)
+}
+
+/// [`few_rows`] for a whole draft block `[1, T, K]`, split evenly into the row counts it takes.
+pub(crate) fn block_rows(x: &Array, w: &Array) -> Result<Option<Array>> {
+    use mlx_rs::ops::indexing::TryIndexOp;
+    let [1, rows, _] = *x.shape() else {
+        return Ok(None);
+    };
+    if FEW_ROWS.contains(&rows) {
+        return few_rows(x, w);
+    }
+    let mut out = Vec::new();
+    for tile in block_tiles(rows) {
+        match few_rows(&x.try_index((.., tile, ..))?, w)? {
+            Some(y) => out.push(y),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(mlx_rs::ops::concatenate_axis(&out, 1)?))
+}
+
 /// [`linear`](super::nn::linear), by [`few_rows`] where that applies.
 pub(crate) fn linear(x: &Array, weight: &Array, bias: Option<&Array>) -> Result<Array> {
     match (few_rows(x, weight)?, bias) {
