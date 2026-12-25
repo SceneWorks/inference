@@ -140,20 +140,35 @@ impl Cache {
         self.free(products);
     }
 
-    /// The tiles of matrices with `columns` columns. MLX frees the arrays of a tile together, when
-    /// its command buffer completes. The bytes are those of an array per weight: the codes as FP32
-    /// bytes and two arrays that split them, both halves joined, the BF16 weights and their FP32
-    /// copy. The other operations write into their operand.
+    /// The tiles of matrices with `columns` columns, unpacked to FP32. The oldest is finished before
+    /// the fifth is submitted, and all of them before the next matrix.
     fn weight_tiles(&mut self, columns: usize, products: &[usize]) {
         let stride = (4 << 20) / columns;
         for &n in products {
-            for rows in [stride.min(n), n % stride] {
-                let live = [2, 2, 2, 4, 2, 4]
-                    .map(|bytes| self.alloc((bytes * rows * columns) as u64))
-                    .to_vec();
-                self.free(live);
+            let mut live = std::collections::VecDeque::new();
+            for first in (0..n).step_by(stride) {
+                if live.len() == 4 {
+                    self.free(live.pop_front().into_iter().collect());
+                }
+                live.push_back(self.alloc((4 * stride.min(n - first) * columns) as u64));
             }
+            self.free(live.into());
         }
+    }
+
+    /// The largest scratch of the weight tiles of one INT4 prefill piece.
+    fn prefill_tiles() -> u64 {
+        let mut cache = Self::default();
+        for (columns, products) in [
+            (6656, vec![4096, 256, 256, 4096]),
+            (4096, vec![6656]),
+            (6656, vec![19968, 19968]),
+            (19968, vec![6656]),
+            (6656, vec![core_llm::glimmer::VOCAB_SIZE]),
+        ] {
+            cache.weight_tiles(columns, &products);
+        }
+        cache.peak
     }
 
     /// The draft appends `fed` rows to its context of then `context` rows and proposes `depth`
@@ -458,6 +473,19 @@ fn drafted_steps_stay_inside_the_price() {
             }
         }
     }
+}
+
+/// The tiles that a prefill submits ahead, with those that MLX keeps for another size, fit their price.
+#[test]
+fn prefill_weight_tiles_fit_the_int4_price() {
+    let peak = Cache::prefill_tiles();
+    println!(
+        "{} of {} MB",
+        peak >> 20,
+        crate::models::llama::INT4_SCRATCH >> 20
+    );
+    assert!(peak >= 4 * (16 << 20));
+    assert!(peak <= crate::models::llama::INT4_SCRATCH);
 }
 
 /// Widening to whole key blocks removes most of the growth between two periodic releases.

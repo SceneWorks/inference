@@ -1,7 +1,8 @@
 //! Native operations on the publisher's Glimmer INT4 grid.
-use crate::{MlxWeightSource, Result};
+use crate::{exec_policy::Unfinished, KernelLaunch, MlxWeightSource, Result};
 use core_llm::glimmer::int4::{Format, Matrix, KV_GROUP, MIN_SCALE};
 use mlx_rs::{
+    fast::MetalKernel,
     ops::{addmm, clip, concatenate_axis, indexing::TryIndexOp, matmul, maximum, stack_axis},
     Array, Dtype,
 };
@@ -63,8 +64,94 @@ pub fn decode_fractional(codes: &Array, scales: &Array, offsets: &Array) -> Resu
     {
         return Err("invalid Glimmer Q4 KV operands".into());
     }
-    decode(Format::FractionalQ4, KV_GROUP, codes, scales, Some(offsets))
+    let format = Format::FractionalQ4;
+    unpacked(
+        (format, KV_GROUP),
+        [codes, scales],
+        Some(offsets),
+        Dtype::Bfloat16,
+    )
 }
+
+/// The values of packed operands, rounded to BF16 and stored in `dtype`: that, or FP32.
+fn unpacked(
+    (format, group): (Format, usize),
+    [codes, scales]: [&Array; 2],
+    shift: Option<&Array>,
+    dtype: Dtype,
+) -> Result<Array> {
+    // MLX binds an input of fewer than eight elements in another address space.
+    if kernels() && scales.size() >= 8 {
+        unpack_kernel((format, group), [codes, scales], shift, dtype)
+    } else {
+        Ok(decode(format, group, codes, scales, shift)?.as_dtype(dtype)?)
+    }
+}
+
+/// [`decode`] in one launch that moves no intermediate array.
+fn unpack_kernel(
+    (format, group): (Format, usize),
+    [codes, scales]: [&Array; 2],
+    shift: Option<&Array>,
+    dtype: Dtype,
+) -> Result<Array> {
+    const NAME: &str = "sceneworks_glimmer_unpack";
+    thread_local! {
+        static KERNEL: std::cell::OnceCell<std::result::Result<MetalKernel, String>> =
+            const { std::cell::OnceCell::new() };
+    }
+    let (id, code, per_byte) = match format {
+        Format::FractionalQ4 => (0, Dtype::Uint8, 2),
+        Format::AffineQ4 => (1, Dtype::Uint8, 2),
+        Format::SignedQ8 => (2, Dtype::Int8, 1),
+    };
+    let values = codes.size() * per_byte;
+    let table = |a: &Array| a.dtype() == Dtype::Float16 && a.size() * group == values;
+    if codes.dtype() != code
+        || codes.ndim() != 2
+        || !table(scales)
+        || shift.is_some() != format.shift().is_some()
+        || !shift.is_none_or(table)
+        || !matches!(dtype, Dtype::Bfloat16 | Dtype::Float32)
+    {
+        return Err("invalid packed Glimmer operands".into());
+    }
+    let shape = vec![codes.shape()[0], codes.shape()[1] * per_byte as i32];
+    // A format without a shift reads none.
+    let inputs = [codes, scales, shift.unwrap_or(scales)];
+    let threads = i32::try_from(codes.size() / 4).map_err(|_| "a packed tile is too large")?;
+    KERNEL.with(|cell| {
+        let kernel = cell
+            .get_or_init(|| {
+                MetalKernel::with_options(
+                    NAME,
+                    &["codes", "scales", "shifts"],
+                    &["out"],
+                    "unpack<F, G>(codes, scales, shifts, out, thread_position_in_grid.x);",
+                    include_str!("glimmer_int4.metal"),
+                    true,
+                    false,
+                )
+                .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|e| crate::Error::Msg(format!("{NAME}: {e}")))?;
+        kernel
+            .apply()
+            .inputs(inputs)
+            .output_shape(shape, dtype)
+            .template_arg("F", id)
+            .template_arg("G", group as i32)
+            .launch(NAME, &inputs, [threads, 1, 1], [threads.min(256), 1, 1])?
+            .run_device(mlx_rs::Stream::task_local_or_default())?
+            .pop()
+            .ok_or_else(|| crate::Error::Msg(format!("{NAME}: no output")))
+    })
+}
+
+/// The tiles of a prefill's matrix that may be unfinished while the next one is built. A tile's
+/// weights take 16 MiB in FP32, and the price holds eight times that.
+const TILES_AHEAD: usize = 3;
 
 fn decode(
     format: Format,
@@ -243,14 +330,15 @@ impl Packed {
     }
     fn decode_rows(
         &self,
+        dtype: Dtype,
         select: impl Fn(&Array) -> mlx_rs::error::Result<Array>,
     ) -> Result<Array> {
-        decode(
-            self.matrix.format(),
-            self.matrix.format().group(),
-            &select(&self.codes)?,
-            &select(&self.scales)?,
+        let format = self.matrix.format();
+        unpacked(
+            (format, format.group()),
+            [&select(&self.codes)?, &select(&self.scales)?],
             self.shift.as_ref().map(select).transpose()?.as_ref(),
+            dtype,
         )
     }
     pub fn rows_as(&self, ids: &Array, dtype: Dtype) -> Result<Array> {
@@ -260,11 +348,14 @@ impl Packed {
         let mut shape = ids.shape().to_vec();
         shape.push(self.shape()[1]);
         let ids = ids.reshape(&[-1])?;
+        self.read_pending()?;
         let mut parts = Vec::new();
         for tile in self.matrix.tiles(ids.size()) {
             let idx = ids.try_index(tile.start as i32..tile.end as i32)?;
-            let rows = self.decode_rows(|p| p.take_axis(&idx, 0))?;
-            rows.eval()?;
+            let rows = self.decode_rows(dtype, |p| p.take_axis(&idx, 0))?;
+            if !kernels() {
+                rows.eval()?;
+            }
             parts.push(rows);
         }
         Ok(concatenate_axis(&parts, 0)?.reshape(&shape)?)
@@ -302,6 +393,10 @@ impl Packed {
         self.observe(x, &codes, &scale, &output)?;
         Ok(output)
     }
+    /// A read inside a command buffer could outlast the GPU watchdog.
+    fn read_pending(&self) -> Result<()> {
+        crate::exec_policy::materialize_pending_loads(self.base_arrays())
+    }
     fn check(&self, x: &Array, bias: Option<&Array>) -> Result<()> {
         let [n, k] = self.shape();
         if self.matrix.embedding()
@@ -334,10 +429,18 @@ impl Packed {
         } else {
             (x.clone(), None)
         };
+        self.read_pending()?;
+        // MLX's product with FP32 codes takes FP32 weights.
+        let dtype = if scale.is_some() && !by_row {
+            Dtype::Float32
+        } else {
+            Dtype::Bfloat16
+        };
         let mut parts = Vec::new();
+        let mut unfinished = Unfinished::new(if kernels() { TILES_AHEAD } else { 0 });
         for tile in self.matrix.tiles(n as usize) {
             let range = tile.start as i32..tile.end as i32;
-            let w = self.decode_rows(|p| p.try_index((range.clone(), ..)))?;
+            let w = self.decode_rows(dtype, |p| p.try_index((range.clone(), ..)))?;
             let y = match (bias, &scale) {
                 (Some(b), _) => addmm(b.try_index(range)?, &input, w.t(), 1., 1.)?,
                 (_, Some(s)) => {
@@ -346,7 +449,7 @@ impl Packed {
                         let codes = input.as_dtype(Dtype::Bfloat16)?;
                         crate::block_gemv::dense_rows_as(&w, &codes, Dtype::Float32)?
                     } else {
-                        matmul(&input, w.as_dtype(Dtype::Float32)?.t())?
+                        matmul(&input, w.t())?
                     };
                     sums.multiply(s)?.as_dtype(Dtype::Bfloat16)?
                 }
@@ -355,9 +458,11 @@ impl Packed {
             };
             // Break the lazy graph at tile boundaries. Otherwise the full
             // expanded lm_head (and every intermediate) can remain live.
-            y.eval()?;
+            unfinished.submit([&y], &y)?;
             parts.push(y);
         }
+        // The price holds the tiles and the rows' scratch of one matrix.
+        unfinished.finish()?;
         let output = concatenate_axis(&parts, -1)?;
         #[cfg(feature = "model-inference-proof")]
         if let Some(s) = &scale {
@@ -390,13 +495,14 @@ mod tests {
                         &[1, format.group() as i32],
                     )
                 };
-                let actual = decode(
-                    format,
-                    format.group(),
-                    &codes,
-                    &scales,
-                    format.shift().map(|_| &shift),
-                )?;
+                let shift = format.shift().map(|_| &shift);
+                let grid = (format, format.group());
+                let actual = unpacked(grid, [&codes, &scales], shift, Dtype::Bfloat16)?;
+                let wide = unpacked(grid, [&codes, &scales], shift, Dtype::Float32)?;
+                assert_eq!(wide.dtype(), Dtype::Float32);
+                assert!(wide
+                    .array_eq(actual.as_dtype(Dtype::Float32)?, None)?
+                    .item::<bool>());
                 let bits = actual
                     .as_slice::<bf16>()
                     .iter()
@@ -407,6 +513,58 @@ mod tests {
             }
             Ok(())
         })
+    }
+
+    /// Raw operands only. The kernel gives every value the bits of the CPU's operations: every code
+    /// under scales and shifts that reach the ends of FP16, with ties and subnormals between them.
+    #[test]
+    fn unpacking_on_metal_repeats_the_operations() -> Result<()> {
+        let values: Vec<f16> = [1u16, 0x0003, 0x03ff, 0x0400, 0x3c01, 0x3aab, 0x7bff, 0x4155]
+            .into_iter()
+            .flat_map(|bits| [bits, bits | 0x8000])
+            .map(f16::from_bits)
+            .collect();
+        // Every scale meets every shift.
+        let groups = values.len() * values.len();
+        let table = |of: &dyn Fn(usize) -> usize| {
+            let values: Vec<f16> = (0..groups).map(|i| values[of(i)]).collect();
+            Array::from_slice(&values, &[groups as i32, 1])
+        };
+        let (scales, shifts) = (table(&|i| i % 16), table(&|i| i / 16));
+        for format in [Format::FractionalQ4, Format::AffineQ4, Format::SignedQ8] {
+            let group = format.group();
+            let signed = format == Format::SignedQ8;
+            let width = if signed { group } else { group / 2 };
+            let byte = |i: usize| (i * 0x1d + i / width * 0x35) as u8;
+            let bytes: Vec<u8> = (0..groups * width).map(byte).collect();
+            let shape = [groups as i32, width as i32];
+            let codes = if signed {
+                let bytes: Vec<i8> = bytes.iter().map(|b| *b as i8).collect();
+                Array::from_slice(&bytes, &shape)
+            } else {
+                Array::from_slice(&bytes, &shape)
+            };
+            let shift = format.shift().map(|_| &shifts);
+            for dtype in [Dtype::Bfloat16, Dtype::Float32] {
+                let run = |stream| {
+                    mlx_rs::with_new_default_stream(stream, || -> Result<Vec<u32>> {
+                        let grid = (format, group);
+                        let y = unpacked(grid, [&codes, &scales], shift, dtype)?;
+                        assert_eq!(y.dtype(), dtype);
+                        let y = y.as_dtype(Dtype::Float32)?;
+                        y.eval()?;
+                        Ok(y.as_slice::<f32>().iter().map(|v| v.to_bits()).collect())
+                    })
+                };
+                let expected = run(mlx_rs::Stream::cpu())?;
+                assert_eq!(
+                    run(mlx_rs::Stream::gpu())?,
+                    expected,
+                    "{format:?} {dtype:?}"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// On the CPU both routes multiply one row alike, so the fixed-order route
