@@ -162,6 +162,7 @@ class NativeQuantTests(unittest.TestCase):
             "needs.plan.outputs.components == 'true' && needs.plan.outputs.nvfp4_components == 'false'",
             "needs.plan.outputs.components == 'true' && needs.plan.outputs.nvfp4_components == 'true'",
             "needs.plan.outputs.components == 'false' && needs.plan.outputs.softmax == 'false'",
+            "needs.plan.outputs.mlx_steps == 'true'",
         ])
         self.assertTrue(publish[0]['with']['name'].startswith('glimmer-softmax-components-'))
         for step in publish[1:3]:

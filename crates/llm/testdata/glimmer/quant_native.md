@@ -538,6 +538,111 @@ in its diagnostic artifact. The outer `accepted` stays false because this check 
 qualify the model. The release check reads this result beside the whole-model proof
 of the same source, mode, references and whole-model rows.
 
+## MLX W4A8 step diagnostic on identical inputs
+
+The policy `glimmer-w4a8-steps-mlx-v1` applies the rule of the section above to resident
+MLX INT4 in `w4a8-bf16kv` and `w4a8-q4kv`. It reports; it does not decide. The owner's
+decision of 2026-12-24 covers the two Candle CUDA modes only, so the v1 whole-model limits
+still decide for MLX. Every report has `accepted: false`, `verdict: null` and
+`decided_by: v1 whole-model limits`, whether or not a value was refused, and the native
+proof and the release check cannot read it.
+
+### What was known before the first run
+
+Run 51738934558 (`w4a8-bf16kv`, source `13b127f49`) passed its generation checks and missed
+three v1 limits: `image.tap25` row 0 `max_abs` 8.5 against 7.04, `tool.tap37` row 0
+`max_abs` 13.25 against 10.17, and `tool.logits` row 2 RMSE 1.877 against 1.488. No MLX
+step had been checked. This section, the code and all limits were committed before the
+first run. No limit comes from an MLX result.
+
+### Rule and limits
+
+The cases, positions, layers, steps, bounds, rounding counts and controls are those of
+`glimmer-w4a8-steps-v2`, from the same Python functions. Two things differ:
+
+- **PyTorch 2.11.0 evaluates them on the Mac's CPU.** Metal has no FP64. The bounds need
+  FP64, and CPU FP64 is IEEE arithmetic, so the equations stay the same. The comparison is
+  a second process after the native one, under the same memory limit.
+- **A refused value does not stop the run.** The report lists every refused step and, for
+  each refused floating-point step of a position range, the value that needs the largest
+  bound: row, column, value, target, bound and the factor by which the bound must grow. An
+  accepted control or a refused reference step is listed apart, in `method_failures`. If
+  that list is not empty, the check did not work for those steps.
+
+The bounds use the function errors that NVIDIA documents: 2 ULP for the exponential, sine,
+cosine, reciprocal square root and hyperbolic tangent, 4 ULP for the power. They were kept
+for MLX and were not compared with Apple's documented errors. If Metal permits more, a
+correct Metal function can be refused with a factor slightly above 1. A refusal is
+therefore a place to look, not proof of a fault.
+
+### Build and comparison with the earlier run
+
+This policy builds as the app does: optimized, with MLX for macOS 26.2, on a runner labeled
+`nax`. Run 51738934558 used the registered proof build, an unoptimized MLX for macOS 15.0,
+which lacks the M5's matrix kernels. Its rows can therefore differ from the rows of this
+build, mostly in prefill. The two sources also differ (`13b127f49` and the commit of this
+diagnostic), but no decoder arithmetic changed between them. Equality with that run is not
+required.
+
+The diagnostic records its build, all v1 misses of its own rows (`whole_model_misses`) and
+the 44 row matrices (artifact `glimmer-mlx-w4a8-rows-…`). This command compares them with the rows of another
+run, value by value, with no limit:
+
+`python3 -I scripts/ci/glimmer_mlx_w4a8_steps.py --rows <rows of one run> <rows of the other>`
+
+A miss that appears in only one of the builds points at the kernels that differ between
+them. Row 0 of each case comes from prefill and the later rows from one-row steps. A later
+row also reads the keys and values that prefill wrote.
+
+A new full native proof in this same build must give the same 44 digests as this diagnostic.
+Until such a proof exists, the capture is tied only to the ordinary pass in its own process.
+
+### MLX forms that differ from CUDA
+
+These come from the source of MLX 0.32.0 and this repository, not from a run.
+
+- **Projections.** Codes and BF16 weights are exact in FP32, and also with 10 fraction bits.
+  A prompt uses MLX's FP32 matrix product, and a one-row step and the output head use a
+  fixed-order FP32 sum. The rounding count holds for both.
+- **BF16 attention** takes MLX's fused kernels, which use the fast exponentials of Metal.
+  No documented error for those was confirmed, so the bound has none.
+- **Partial sums in BF16.** A one-row step over 1,024 or more keys can use a kernel that
+  splits the keys into blocks and stores the weighted sum of each block in BF16. That adds
+  up to `2^-8 * sum(w*abs(v))` to the error, with `w` the softmax weights. The locked
+  attention bound does not include it, so forced rows of `window` and `long` may be
+  refused. This is a real rounding of MLX, less exact than the reference.
+- **Softmax weights with 10 fraction bits.** In this build the M5 matrix unit can read FP32
+  operands with 10 fraction bits. That adds up to `2^-11 * sum(w*abs(v))`.
+
+To tell these two roundings from another fault, `attention_forms` gives two counts for each
+position range: `locked`, with the bound above, and `mlx`, with the bound widened by the
+first amount on forced rows over 1,024 or more unpacked keys and by the second on all other
+rows. A value refused under `mlx` is explained by neither. The locked count is never
+replaced.
+
+### Capture
+
+The native process runs each frozen case twice on the same load. The first pass is the
+ordinary proof body and writes the 44 whole-model matrices. The second pass saves the steps,
+and every one of its matrices must equal the first pass in every bit, or the run fails. The
+report carries the 44 digests. The generation checks do not run; the native proof owns them.
+
+The capture writes the same files as the Candle capture, one row range at a time, 962 MiB or
+976 MiB in all. The native process and the comparison run one after the other, each under
+the 56 GiB limit and the 8 GiB host reserve of the resident INT4 proof (68.7 GB together).
+One long position range at full size took 7.8 seconds and 8.7 GB on a development Mac, to
+which the 16 GB checkpoint is added.
+
+### Offline checks
+
+`scripts/tests/test_glimmer_mlx_w4a8_steps.py` checks the report and the two attention forms
+on random operands. Once, before any model run, a 52-layer decoder with random INT4 weights,
+full-size heads and 256-wide hidden rows ran on MLX's CPU backend in both modes, and the
+locked rule read its capture. It refused no projection, norm, RoPE, gate, residual, packed
+KV or packed attention value and no output head value, and it refused every control. It
+refused about half of the unpacked attention values: the CPU backend has no fused kernel and
+rounds the attention scores to BF16. A Metal run is still needed for every Metal kernel.
+
 ## Candle W8A16 window diagnostic
 
 Select `glimmer-w8a16-components-gpu1-v3` on the manual native route with

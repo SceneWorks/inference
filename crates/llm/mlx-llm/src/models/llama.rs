@@ -4048,11 +4048,10 @@ impl CausalLm {
             }
             // The output scale is learned directly. Apply it in FP32 before
             // narrowing, without the four block norms' unit offset.
-            Ok(mlx_layers::norm::rms_norm_f32(
-                hidden,
-                weight,
-                self.cfg.rms_norm_eps,
-            )?)
+            let y = mlx_layers::norm::rms_norm_f32(hidden, weight, self.cfg.rms_norm_eps)?;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            glimmer_components::steps::final_norm(&y);
+            Ok(y)
         } else {
             rms_norm(hidden, weight, self.cfg.rms_norm_eps)
         }
@@ -5606,6 +5605,11 @@ impl LlamaAttention {
                                         self.scale,
                                         self.stores_kv,
                                     )? {
+                                        #[cfg(all(test, feature = "model-inference-proof"))]
+                                        glimmer_components::packed_attention(
+                                            [&q, &k, &v, &out],
+                                            || rows.peek(layer_idx),
+                                        );
                                         return self.output(&out, x, by_row);
                                     }
                                 }

@@ -304,6 +304,40 @@ fn tool_components(
     serde_json::to_writer(scratch(proof, "components.json"), &observed).unwrap();
 }
 
+/// The rows of a pass that saves its steps. They must equal the ordinary rows of this load.
+struct Again<'a>(&'a NativeProof);
+
+impl TargetProof for Again<'_> {
+    fn inputs(&self, case: &Case, ids: &[u32], positions: &[u32], media: &[[usize; 2]]) {
+        case.verify_inputs(ids, positions, media).unwrap();
+    }
+    fn row(&self, case: &Case, key: &str, values: &[f32]) {
+        let name = format!("{}.{key}.native.f32le", case.name);
+        let ordinary = std::fs::read(self.0.output.join(&name)).unwrap();
+        assert!(
+            same_bits(&ordinary, values),
+            "the step capture changed {name}"
+        );
+    }
+}
+
+fn same_bits(ordinary: &[u8], values: &[f32]) -> bool {
+    ordinary.len() == 4 * values.len()
+        && ordinary
+            .chunks_exact(4)
+            .zip(values)
+            .all(|(a, b)| a == b.to_le_bytes())
+}
+
+#[test]
+fn a_captured_row_must_equal_the_ordinary_row_in_every_bit() {
+    let ordinary: Vec<u8> = [1f32, 0.].iter().flat_map(|v| v.to_le_bytes()).collect();
+    assert!(same_bits(&ordinary, &[1., 0.]));
+    for values in [&[1., -0.][..], &[1.0000001, 0.], &[1.], &[1., 0., 0.]] {
+        assert!(!same_bits(&ordinary, values), "{values:?}");
+    }
+}
+
 fn scratch(proof: &NativeProof, name: &str) -> std::fs::File {
     std::fs::OpenOptions::new()
         .write(true)
@@ -1056,6 +1090,12 @@ pub(super) fn run() {
     assert_eq!(model.compute_dtype(), Dtype::Bfloat16);
     let runtime = provider.glimmer.as_ref().unwrap();
     let diagnostic = req["policy"] == "glimmer-w4a8-components-mlx-v1";
+    let steps = (req["policy"] == "glimmer-w4a8-steps-mlx-v1").then(|| {
+        assert!(!layers.is_sequential() && !vision.is_sequential());
+        let root = proof.output.join("steps");
+        std::fs::create_dir(&root).unwrap();
+        root
+    });
     let generated = if rope_diagnostic {
         None
     } else if req["policy"] == "glimmer-q8-affine-mlx-cv-v1"
@@ -1093,8 +1133,19 @@ pub(super) fn run() {
             observe(&proof, case, model, runtime, prompt);
             assert_eq!(runtime.staged_loads.get() - before, expected);
             mlx_rs::memory::clear_cache();
+            if let Some(root) = &steps {
+                let prompt = g::Chat::new().encode(&input, &provider.tokenizer).unwrap();
+                crate::models::llama::glimmer_components::steps::capture(&case.name, root, || {
+                    observe(&Again(&proof), case, model, runtime, prompt)
+                });
+                mlx_rs::memory::clear_cache();
+            }
         }
-        Some(generation(&provider, &proof.reference))
+        // The ordinary proof owns the generation checks. This diagnostic claims none.
+        Some(match steps {
+            Some(_) => Value::Null,
+            None => generation(&provider, &proof.reference),
+        })
     };
     if let Some(stream) = provider.stream_observation() {
         assert!(stream.passes() > proof.reference.cases.len());

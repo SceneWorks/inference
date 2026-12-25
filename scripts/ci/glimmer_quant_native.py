@@ -30,6 +30,7 @@ from scripts.ci import glimmer_mlx_q8_components as mlx_q8_components, glimmer_m
 from scripts.ci import glimmer_mlx_projection as mlx_projection, glimmer_mlx_vision_components as mlx_vision
 from scripts.ci import glimmer_mlx_rms_components as mlx_rms_components
 from scripts.ci import glimmer_mlx_rope_components as mlx_rope_components
+from scripts.ci import glimmer_mlx_w4a8_steps as mlx_steps
 from scripts.ci import glimmer_quant_reference as oracle, glimmer_quant_reference_artifact as artifact
 from scripts.ci import glimmer_quant_reference_formats as formats, glimmer_reference_artifact as bf16
 from scripts.ci import glimmer_native_misses as misses
@@ -85,12 +86,13 @@ Q8_CONTROLLERS = {c.POLICY: c for c in (mlx_q8_components, mlx_q8_equations)}
 
 
 def runner_for(request):
-    if request['policy'] in (*Q8_CONTROLLERS, 'glimmer-quant-native-mlx-nax-cv-validation-v1',
+    if request['policy'] in (*Q8_CONTROLLERS, mlx_steps.POLICY, 'glimmer-quant-native-mlx-nax-cv-validation-v1',
                              'glimmer-quant-native-mlx-nax-cv-validation-staged-v1',
                              'glimmer-quant-native-mlx-nax-cv-validation-q8-resident-v3',
                              'glimmer-quant-native-mlx-nax-cv-validation-q8-staged-v3',
                              'glimmer-quant-native-mlx-nax-cv-validation-packed-resident-v1'):
-        return [*native.NAX_ROUTES['nax-cv-validation']['labels'], 'rw-llm', 'real-weights']
+        extra = mlx_steps.LABELS if request['policy'] == mlx_steps.POLICY else ()
+        return [*native.NAX_ROUTES['nax-cv-validation']['labels'], 'rw-llm', 'real-weights', *extra]
     return RUNNERS[request['backend']]
 
 
@@ -149,6 +151,8 @@ def component_controller(request):
         return mlx_rms_components
     if request['policy'] == mlx_rope_components.POLICY:
         return mlx_rope_components
+    if request['policy'] == mlx_steps.POLICY:
+        return mlx_steps
     if request['policy'] == mlx_components.POLICY:
         return mlx_components
     if request['policy'] == w8a16_components.POLICY:
@@ -165,7 +169,7 @@ def exact_request(request, source):
         softmax.QUANT: POLICIES['glimmer-quant-native-gpu1-v1'],
         mlx_components.POLICY: MLX_PACKED_POLICY, mlx_rope_components.POLICY: MLX_PACKED_POLICY,
         mlx_projection.POLICY: MLX_PACKED_POLICY, mlx_vision.POLICY: MLX_PACKED_POLICY,
-        mlx_rms_components.POLICY: MLX_PACKED_POLICY, **dict.fromkeys(Q8_CONTROLLERS, MLX_Q8_POLICY)}
+        mlx_rms_components.POLICY: MLX_PACKED_POLICY, mlx_steps.POLICY: MLX_PACKED_POLICY, **dict.fromkeys(Q8_CONTROLLERS, MLX_Q8_POLICY)}
     projection = isinstance(request, dict) and request.get('policy') in (mlx_projection.POLICY, mlx_vision.POLICY)
     shapes = (FIELDS | {'materialization', 'prior_failure'},) if projection else (FIELDS, FIELDS | {'materialization'})
     if (not isinstance(request, dict) or set(request) - {variants.FIELD} not in shapes
@@ -196,6 +200,8 @@ def exact_request(request, source):
         raise ValueError('local materialization requires the exact MLX resident INT4 policy')
     for field in ('bf16_reference', 'quant_reference'):
         bf16.validate_request({'selection': bf16.PROOFS['candle-cuda'], 'glimmer_reference': request[field]}, 'candle-cuda')
+    if controller is mlx_steps:
+        proof = dict(proof, **mlx_steps.APP_BUILD)
     return proof, policy
 
 
@@ -857,7 +863,7 @@ def execute(document):
                 verify_supervision(document, independent, command)
             comparison = artifact.read_json(work / 'comparison.json')
             if controller in (nvfp4_components, w8a16_components, w4a16_components, w4a16_q4_components, mlx_components, mlx_rope_components,
-                              mlx_rms_components, mlx_projection, mlx_vision, *Q8_CONTROLLERS.values()):
+                              mlx_rms_components, mlx_steps, mlx_projection, mlx_vision, *Q8_CONTROLLERS.values()):
                 controller.verify_report(document, comparison, plan_sha, quant_root, child)
             else:
                 controller.verify_report(document, comparison, plan_sha, quant_root)
@@ -868,6 +874,11 @@ def execute(document):
                 # CPU-only replay of original gates before deleting private scratch.
                 diagnostic_details['workspace_gates'] = controller.workspace.gates(
                     child, quant_root, bf16_root, comparison['scratch'])
+            if controller is mlx_steps:
+                # The v1 misses of this build, which the diagnostic records and does not judge.
+                diagnostic_details.update(build_preparation=preparation,
+                                          whole_model_misses=limit_misses(document, child, quant_root, bf16_root, None))
+                mlx_steps.keep_rows(child, out)
             verify_snapshot()
             if (reference_binding(document, quant_root, bf16_root) != bindings
                     or plan(request, source) != document or digest(plan_path) != plan_sha):
