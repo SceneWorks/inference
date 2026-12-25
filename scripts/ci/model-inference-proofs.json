@@ -325029,5 +325029,40 @@
       "source_identity": "crates/llm/candle-llm/src/models/llama/tests/glimmer_fp64.rs::models::llama::tests::glimmer_fp64::glimmer_attention_keeps_fp32_sums_on_cuda",
       "requirements": []
     }
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "models::llama::glimmer_components::steps::tests::the_decoder_writes_every_step_and_keeps_its_output",
+    "source": "crates/llm/mlx-llm/src/models/llama/glimmer_components/steps.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/models/llama/glimmer_components/steps.rs::models::llama::glimmer_components::steps::tests::the_decoder_writes_every_step_and_keeps_its_output; 52 INT4 layers with full-size heads and random operands, 256 values wide, and the rows of the frozen cases built in code",
+    "configuration_source": "crates/llm/mlx-llm/src/models/llama/glimmer_components/steps.rs::models::llama::glimmer_components::steps::tests::the_decoder_writes_every_step_and_keeps_its_output",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/models/llama/glimmer_components/steps.rs::models::llama::glimmer_components::steps::tests::the_decoder_writes_every_step_and_keeps_its_output",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-cpu"
+    ],
+    "cargo_profile": "release",
+    "deployment_target": "26.2"
   }
 ]

@@ -33,6 +33,8 @@ FIELD = "metal_architecture"
 OLDER_POLICY_PREFIX = f"glimmer-quant-native-mlx-nax-{FULL_MODEL_ARCHITECTURE}-"
 # The Q8 build alone with its adapter. Adapted prefills take LoRA products that no generation proof runs.
 OLDER_ADAPTER_POLICY = f"glimmer-adapter-native-mlx-nax-{FULL_MODEL_ARCHITECTURE}-q8-resident-v1"
+# The step check beside the generation proof of a W4A8 mode with those kernels.
+OLDER_STEP_POLICY = f"glimmer-w4a8-steps-mlx-{FULL_MODEL_ARCHITECTURE}-v2"
 
 
 def has_accelerator(chip):
@@ -47,7 +49,7 @@ def requested(request):
             raise ValueError(f"only {FULL_MODEL_ARCHITECTURE} is a registered older Mac")
         return request[FIELD]
     policy = request.get("policy")
-    older = isinstance(policy, str) and (policy.startswith(OLDER_POLICY_PREFIX) or policy == OLDER_ADAPTER_POLICY)
+    older = isinstance(policy, str) and (policy.startswith(OLDER_POLICY_PREFIX) or policy in (OLDER_ADAPTER_POLICY, OLDER_STEP_POLICY))
     return FULL_MODEL_ARCHITECTURE if older else None
 
 
@@ -91,9 +93,12 @@ def verify(proof, preparation, text, architecture=None):
     def records(marker):
         return [json.loads(line[len(marker):]) for line in text.splitlines() if line.startswith(marker)]
 
+    return check_records(proof, records(MARKER), records(OLDER_MARKER), architecture)
+
+
+def check_records(proof, app, older, architecture=None):
     # The whole model with older kernels has them in its only process.
     imitated = list(IMITATED) if architecture is None and proof["fqn"] in EVERY_PATH else []
-    app, older = records(MARKER), records(OLDER_MARKER)
     if len(app) != 1 or len(older) != len(imitated):
         raise ValueError(f"expected exactly one {MARKER.strip()} and {len(imitated)} {OLDER_MARKER.strip()} records")
     result = dict(app=check_record(app[0], architecture), older_mac=[check_record(*pair) for pair in zip(older, imitated)])

@@ -35,6 +35,7 @@ jobs:
       local_snapshot: ${{ steps.plan.outputs.local_snapshot }}
       components: ${{ steps.plan.outputs.components }}
       component_stem: ${{ steps.plan.outputs.component_stem }}
+      mlx_steps: ${{ steps.plan.outputs.mlx_steps }}
       nvfp4_components: ${{ steps.plan.outputs.nvfp4_components }}
       sha256: ${{ steps.plan.outputs.sha256 }}
     steps:
@@ -76,7 +77,10 @@ jobs:
                   stem = 'glimmer-w4a16-q4-components'
               if 'scripts/ci/glimmer_mlx_q8_equations.py' in plan['native_files']:
                   stem = 'glimmer-mlx-q8-equations'
+              if 'scripts/ci/glimmer_mlx_w4a8_steps.py' in plan['native_files']:
+                  stem = 'glimmer-mlx-w4a8-steps'
               print('component_stem=' + stem, file=output)
+              print('mlx_steps=' + str('scripts/ci/glimmer_mlx_w4a8_steps.py' in plan['native_files']).lower(), file=output)
               print('softmax=' + str('scripts/ci/glimmer_softmax_components.py' in plan['native_files']).lower(), file=output)
               print('runner=' + json.dumps(plan['runner'], separators=(',', ':')), file=output)
               print('sha256=' + hashlib.sha256(canonical).hexdigest(), file=output)
@@ -169,6 +173,9 @@ jobs:
           VENV="$RUNNER_TEMP/glimmer-quant-native-venv-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           uv venv --no-config --python "$REVIEWED_PYTHON" "$VENV"
           uv pip install --no-config --only-binary=:all: --require-hashes --python "$VENV/bin/python" -r .github/requirements/real-weights-huggingface-hub-macos-arm64-py312.txt
+          if [[ "${{ needs.plan.outputs.mlx_steps }}" == "true" ]]; then
+            uv pip install --no-config --only-binary=:all: --require-hashes --python "$VENV/bin/python" -r .github/requirements/glimmer-mlx-steps-macos-arm64-py312.txt
+          fi
           "$VENV/bin/python" -I "scripts/ci/$GLIMMER_CONTROLLER.py" --execute --request-env MODEL_PROOF_REQUEST --expected-sha "$GITHUB_SHA"
           receipt="$RUNNER_TEMP/glimmer-quant-native-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           if [ -f "$receipt/receipt.json" ]; then
@@ -230,6 +237,13 @@ jobs:
         with:
           name: glimmer-quant-native-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/glimmer-quant-native-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+      - name: Publish the whole-model rows of the MLX W4A8 step check
+        if: needs.plan.outputs.mlx_steps == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-mlx-w4a8-rows-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-quant-native-${{ github.run_id }}-${{ github.run_attempt }}/whole-model
           if-no-files-found: error
       - name: Retain separate unaccepted native diagnostics
         id: failed
