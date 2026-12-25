@@ -5245,15 +5245,16 @@ impl LlamaAttention {
             return Ok(q.clone());
         }
         if strict_glimmer_q8(self.glimmer_mode) {
-            return Ok(mlx_layers::attention::AttentionOp::attend_grouped_fp32(
-                q,
-                k,
-                v,
-                self.scale,
-                mask.to_layers(),
-                by_row,
-                || crate::decode::cancel::check_prefill().map_err(Into::into),
-            )?);
+            use mlx_layers::attention::AttentionOp;
+            let check = || crate::decode::cancel::check_prefill().map_err(Into::into);
+            let mask = mask.to_layers();
+            // A piece of a prompt is cut by position, so every prefill of it has the same rows. A row
+            // of a decode step has none, and a row count would not tell the two apart.
+            return Ok(if PrefillPiece::active() {
+                AttentionOp::attend_prompt(q, k, v, self.scale, mask, check)?
+            } else {
+                AttentionOp::attend_grouped_fp32(q, k, v, self.scale, mask, by_row, check)?
+            });
         }
         let rows = q.shape()[2];
         if !by_row || rows == 1 {

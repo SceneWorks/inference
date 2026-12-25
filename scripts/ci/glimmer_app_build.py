@@ -23,7 +23,7 @@ MARKER, OLDER_MARKER = "GLIMMER_APP_BUILD ", "GLIMMER_OLDER_MAC "
 FULL_MODEL = {"provider::glimmer_proof::bf16_native_reference_and_generation",
               "provider::glimmer_proof::glimmer_packed_native_provider", "provider::glimmer_draft_proof::paired_peft"}
 # These repeat their kernel checks in one process for each imitated older Mac.
-EVERY_PATH = FULL_MODEL | {"provider::glimmer_draft_proof::paired_draft"}
+EVERY_PATH = FULL_MODEL | {"provider::glimmer_draft_proof::paired_draft", "provider::glimmer_proof::packed::glimmer_q8_kernels"}
 # All of it runs on an M5. MLX only picks its kernels and matrix block sizes by these names.
 IMITATED = {"applegpu_g16s": "an M4 Max", "applegpu_g13s": "an M1 Max", "applegpu_g16g": "a base M4"}
 FULL_MODEL_ARCHITECTURE = "applegpu_g16s"

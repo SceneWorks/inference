@@ -316792,6 +316792,41 @@
       "model-inference-proof"
     ],
     "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "provider::glimmer_proof::packed::glimmer_q8_kernels",
+    "deployment_target": "26.2",
+    "source": "crates/llm/mlx-llm/src/provider/glimmer_proof/packed.rs",
+    "fixture_identity": "seeded synthetic Q8 products, one-row, block and group attention and prompt pieces of the MLX Q8 build at Glimmer 1.5 30B head size, up to the longest context, no files; prompt pieces also in other buffers and other launches vs the same bits, and vs FP64 sums whose limit must refuse MLX's fused attention on an M5, on the Mac's own kernels and on those of three imitated older Macs; crates/llm/mlx-llm/src/provider/glimmer_proof/packed.rs::provider::glimmer_proof::packed::glimmer_q8_kernels",
+    "configuration_source": "crates/llm/mlx-llm/src/provider/glimmer_proof/packed.rs::provider::glimmer_proof::packed::glimmer_q8_kernels",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/provider/glimmer_proof/packed.rs::provider::glimmer_proof::packed::glimmer_q8_kernels",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_profile": "release"
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
     "fqn": "provider::opt1_sequential_layers_tests::mlx_opt1_causal_vlm_starcoder_sequential_parity_and_observation",
     "source": "crates/llm/mlx-llm/src/provider/opt1_sequential_layers_tests.rs",
     "fixture_identity": "crates/llm/mlx-llm/src/provider/opt1_sequential_layers_tests.rs::provider::opt1_sequential_layers_tests::mlx_opt1_causal_vlm_starcoder_sequential_parity_and_observation; synthetic tiny 4-layer VLM/LLM checkpoints and checked-in tiny Qwen4 checkpoint in crates/llm/testdata/qwen4",
