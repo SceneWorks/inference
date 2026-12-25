@@ -5,8 +5,9 @@
 //!
 //! The rule was written before the run: in every case the pool holds at most the price and the
 //! bytes of the prefixes that the request stored beyond what was in use before it. The cases of
-//! every build, without and with its adapter, are a short and a long prompt, both also with its
-//! draft, and without a draft two long prompts that run as one group and a prompt with an image.
+//! every build, without and with its adapter, are a short and a long prompt and another long one
+//! right after it, whose prefixes stay, all also with its draft. Without a draft there are also two
+//! long prompts that run as one group and a prompt with an image.
 use super::*;
 use candle_quant_kernels::cuda_mempool::{device_memory, release_idle, MemPool};
 use core_llm::adapter::glimmer::Projection;
@@ -21,35 +22,40 @@ const DRAFTED_ANSWER: u32 = 8;
 /// The side of the square image: 40 x 40 tokens.
 const IMAGE: u32 = 1120;
 const SENTENCE: &str = "Describe how rain forms above a warm sea. ";
+/// The prompt after another one shares no prefix with it.
+const OTHER_SENTENCE: &str = "Explain why the tides follow the moon at night. ";
+
+/// Requests that run alone or as one group. The prefixes of earlier ones stay for `second`.
+struct Requests {
+    reqs: Vec<TextLlmRequest>,
+    second: bool,
+}
 const RANK: usize = 16;
 
-/// The publisher snapshots of a build and of its draft, and the adapter fixture of its origin.
-fn builds() -> [(&'static str, GlimmerMode, [&'static str; 3]); 3] {
-    use g::int4::Execution::W4A16;
-    use g::source::Kv;
-    let int4 = GlimmerMode::Int4 {
-        activation: W4A16,
-        kv: Kv::Int4,
-    };
-    let nvfp4 = GlimmerMode::Nvfp4 { kv: Kv::Nvfp4 };
-    [
-        (
-            "native-bf16kv",
-            GlimmerMode::Bf16,
-            ["GLIMMER_BF16_DIR", "GLIMMER_BF16_DRAFT_DIR", "bf16"],
-        ),
-        (
-            "w4a16-q4kv",
-            int4,
-            ["GLIMMER_INT4_DIR", "GLIMMER_INT4_DRAFT_DIR", "int4"],
-        ),
-        (
-            "mixed-nvfp4kv",
-            nvfp4,
-            ["GLIMMER_NVFP4_DIR", "GLIMMER_NVFP4_DRAFT_DIR", "nvfp4"],
-        ),
-    ]
-}
+/// A publisher build: its name, the variables that name the snapshots of it and of its draft, and
+/// the adapter fixture of its origin.
+type Build = (&'static str, GlimmerMode, [&'static str; 3]);
+
+const BF16: Build = (
+    "native-bf16kv",
+    GlimmerMode::Bf16,
+    ["GLIMMER_BF16_DIR", "GLIMMER_BF16_DRAFT_DIR", "bf16"],
+);
+const INT4: Build = (
+    "w4a16-q4kv",
+    GlimmerMode::Int4 {
+        activation: g::int4::Execution::W4A16,
+        kv: g::source::Kv::Int4,
+    },
+    ["GLIMMER_INT4_DIR", "GLIMMER_INT4_DRAFT_DIR", "int4"],
+);
+const NVFP4: Build = (
+    "mixed-nvfp4kv",
+    GlimmerMode::Nvfp4 {
+        kv: g::source::Kv::Nvfp4,
+    },
+    ["GLIMMER_NVFP4_DIR", "GLIMMER_NVFP4_DRAFT_DIR", "nvfp4"],
+);
 
 fn fixture(origin: &str) -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -98,8 +104,9 @@ fn reading(device: &Device) -> Value {
         "driver_free_bytes": memory.driver_free})
 }
 
-/// Run `reqs`, alone or as one group, and compare the growth of the pool with their price.
-fn judge(provider: &LlamaProvider, route: DecodeRoute, reqs: &[TextLlmRequest]) -> Value {
+/// Run one case and compare the growth of the pool with its price.
+fn judge(provider: &LlamaProvider, route: DecodeRoute, case: &Requests) -> Value {
+    let reqs = &case.reqs[..];
     let Decoder::Causal(model) = &provider.model else {
         panic!("expected causal decoder")
     };
@@ -110,8 +117,13 @@ fn judge(provider: &LlamaProvider, route: DecodeRoute, reqs: &[TextLlmRequest]) 
     let vision = provider.glimmer_workspace(&prompt, first).unwrap();
     assert_eq!(vision > 0, !prompt.media.is_empty());
     let tokens = prompt.ids.len();
-    provider.clear_prefix_cache();
+    if !case.second {
+        provider.clear_prefix_cache();
+    }
+    let earlier = provider.prefix_cache_resident_bytes();
+    assert_eq!(earlier > 0, case.second, "the prefixes of another request");
     let before = reading(device);
+    let evicted = provider.prefix_cache_stats().evicted;
     let pool = MemPool::device_current(0).unwrap();
     assert!(pool.reset_high_water());
     let started = std::time::Instant::now();
@@ -131,7 +143,9 @@ fn judge(provider: &LlamaProvider, route: DecodeRoute, reqs: &[TextLlmRequest]) 
         let output = output.unwrap();
         assert_eq!(output.usage.prompt_tokens as usize, tokens);
         generated.push(output.usage.generated_tokens);
-        proposed += output.decode.unwrap().proposed_tokens;
+        let decode = output.decode.unwrap();
+        assert_eq!(decode.prefix_hit_tokens, 0);
+        proposed += decode.proposed_tokens;
     }
     // The engine counts a draft token as proposed when a verification step takes it, so that step
     // had more than one token.
@@ -143,11 +157,15 @@ fn judge(provider: &LlamaProvider, route: DecodeRoute, reqs: &[TextLlmRequest]) 
         assert_eq!(seen.batch.len(), reqs.len(), "not one group");
         batch_bytes(model, tokens, first.max_new_tokens, reqs.len(), vision).unwrap()
     } else {
-        // Admission adds the prefixes that the request may store.
+        // Admission adds the prefixes that the request may store. Earlier ones are in use before it,
+        // and none of them made room for these.
+        let stored = provider.prefix_cache_resident_bytes().checked_sub(earlier);
+        assert_eq!(provider.prefix_cache_stats().evicted, evicted);
         request_bytes(model, route, tokens, first.max_new_tokens, vision).unwrap()
-            + provider.prefix_cache_resident_bytes()
+            + stored.expect("an earlier prefix went")
     };
-    json!({"requests": reqs.len(), "prompt_tokens": tokens, "generated_tokens": generated,
+    json!({"requests": reqs.len(), "second": case.second, "earlier_prefix_bytes": earlier,
+        "prompt_tokens": tokens, "generated_tokens": generated,
         "vision_bytes": vision, "draft_forwards": seen.draft_forwards,
         "proposed_tokens": proposed, "before": before, "after": reading(device),
         "price_bytes": price, "pool_growth_bytes": grew,
@@ -161,7 +179,11 @@ fn measure(
     adapter: Option<&Path>,
 ) -> Value {
     let started = std::time::Instant::now();
-    let empty = reading(&crate::device::select_glimmer_device().unwrap());
+    let empty = {
+        // Without CUDA graphs, as the load that follows.
+        let _graphs = crate::decode::cuda_graphs_scope(Some(false));
+        reading(&crate::device::select_glimmer_device().unwrap())
+    };
     let mut spec = LoadSpec::from_weights_source(core_llm::WeightsSource::from_path(target));
     spec.layer_residency = core_llm::LayerResidency::Sequential;
     spec.offload_policy = core_llm::OffloadPolicy::Sequential;
@@ -191,29 +213,43 @@ fn measure(
     } else {
         (DecodeRoute::PLAIN_ENGINE, core_llm::Speculative::Off)
     };
-    let asked = |sentences: usize| TextLlmRequest {
-        messages: vec![core_llm::Message::user(SENTENCE.repeat(sentences))],
+    let asked = |sentence: &str, sentences: usize| TextLlmRequest {
+        messages: vec![core_llm::Message::user(sentence.repeat(sentences))],
         sampling: core_llm::Sampling::greedy(),
         max_new_tokens: if draft.is_some() { DRAFTED_ANSWER } else { 2 },
         speculative: Some(speculative),
         ..Default::default()
     };
-    let tokens = |sentences| {
-        let req = asked(sentences);
-        let chat = g::Chat::for_request(&req).unwrap();
-        chat.encode(&req, &provider.tokenizer).unwrap().ids.len()
+    // At least [`LONG`] tokens.
+    let long = |sentence| {
+        let tokens = |sentences| {
+            let req = asked(sentence, sentences);
+            let chat = g::Chat::for_request(&req).unwrap();
+            chat.encode(&req, &provider.tokenizer).unwrap().ids.len()
+        };
+        let (some, more) = (tokens(100), tokens(200));
+        asked(sentence, 100 + (LONG - some).div_ceil((more - some) / 100))
     };
-    let (some, more) = (tokens(100), tokens(200));
-    let long = asked(100 + (LONG - some).div_ceil((more - some) / 100));
-    let mut cases = vec![vec![asked(14)], vec![long.clone()]];
+    let first = |reqs| Requests {
+        reqs,
+        second: false,
+    };
+    let mut cases = vec![
+        first(vec![asked(SENTENCE, 14)]),
+        first(vec![long(SENTENCE)]),
+        Requests {
+            reqs: vec![long(OTHER_SENTENCE)],
+            second: true,
+        },
+    ];
     if draft.is_none() {
         // Requests of one length leave no padding in the price.
-        cases.push(vec![long.clone(), long]);
-        let mut image = asked(14);
+        cases.push(first(vec![long(SENTENCE); 2]));
+        let mut image = asked(SENTENCE, 14);
         let pixels = (0..IMAGE * IMAGE * 3).map(|i| (i % 251) as u8).collect();
         let pixels = core_llm::ImageRef::new(IMAGE, IMAGE, pixels).unwrap();
         image.messages[0].content.push(Content::Image(pixels));
-        cases.push(vec![image]);
+        cases.push(first(vec![image]));
     }
     let requests = cases.iter().map(|case| judge(&provider, route, case));
     let requests: Vec<_> = requests.collect();
@@ -226,40 +262,63 @@ fn measure(
     result
 }
 
-#[test]
-#[ignore = "model inference; explicit model-proof workflow"]
-fn glimmer_streamed_builds_stay_within_their_price() {
-    let whole = tempfile::tempdir().unwrap();
-    whole_adapter(whole.path(), RANK);
+/// Measure every case of a build, without and with its draft and its adapter.
+fn stays_within_its_price((name, mode, [target, draft, origin]): Build) {
     let folder = |name: &str| std::path::PathBuf::from(std::env::var_os(name).expect(name));
-    let (mut failed, mut over) = (Vec::new(), Vec::new());
-    for (name, mode, [target, draft, origin]) in builds() {
-        let (target, draft) = (folder(target), folder(draft));
-        let adapter = match mode {
-            GlimmerMode::Bf16 => whole.path().to_owned(),
-            _ => fixture(origin),
-        };
-        for (drafted, adapted) in [(false, false), (true, false), (false, true), (true, true)] {
-            let (draft, adapter) = (drafted.then_some(&*draft), adapted.then_some(&*adapter));
-            let ran = std::panic::catch_unwind(|| measure(mode, &target, draft, adapter));
-            let mut result = ran.unwrap_or_else(|panic| {
-                failed.push((name, drafted, adapted));
-                let text = panic.downcast_ref::<String>().cloned();
-                json!({"error": text.unwrap_or_default()})
-            });
-            let requests = result["requests"].as_array().into_iter().flatten();
-            for request in requests.filter(|r| r["margin_bytes"].as_i64().unwrap() < 0) {
-                over.push((name, drafted, adapted, request.clone()));
-            }
-            result["build"] = name.into();
-            result["draft"] = drafted.into();
-            result["adapter"] = adapted.into();
-            println!("\nGLIMMER_STREAMED_PRICE {result}");
+    let (target, draft) = (folder(target), folder(draft));
+    let whole = tempfile::tempdir().unwrap();
+    let adapter = match mode {
+        GlimmerMode::Bf16 => {
+            whole_adapter(whole.path(), RANK);
+            whole.path().to_owned()
         }
+        _ => fixture(origin),
+    };
+    let (mut failed, mut over) = (Vec::new(), Vec::new());
+    for (drafted, adapted) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (draft, adapter) = (drafted.then_some(&*draft), adapted.then_some(&*adapter));
+        let ran = std::panic::catch_unwind(|| measure(mode, &target, draft, adapter));
+        let mut result = ran.unwrap_or_else(|panic| {
+            failed.push((drafted, adapted));
+            let text = panic.downcast_ref::<String>().cloned();
+            json!({"error": text.unwrap_or_default()})
+        });
+        let requests = result["requests"].as_array().into_iter().flatten();
+        for request in requests.filter(|r| r["margin_bytes"].as_i64().unwrap() < 0) {
+            over.push((drafted, adapted, request.clone()));
+        }
+        result["build"] = name.into();
+        result["draft"] = drafted.into();
+        result["adapter"] = adapted.into();
+        println!("\nGLIMMER_STREAMED_PRICE {result}");
     }
     assert!(failed.is_empty(), "no reading for {failed:?}");
     assert!(over.is_empty(), "the pool grew beyond the price: {over:?}");
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn glimmer_streamed_bf16_build_stays_within_its_price() {
+    stays_within_its_price(BF16);
 
     #[cfg(feature = "model-inference-proof")]
-    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::streamed_price::glimmer_streamed_builds_stay_within_their_price");
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::streamed_price::glimmer_streamed_bf16_build_stays_within_its_price");
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn glimmer_streamed_int4_build_stays_within_its_price() {
+    stays_within_its_price(INT4);
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::streamed_price::glimmer_streamed_int4_build_stays_within_its_price");
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn glimmer_streamed_nvfp4_build_stays_within_its_price() {
+    stays_within_its_price(NVFP4);
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::streamed_price::glimmer_streamed_nvfp4_build_stays_within_its_price");
 }

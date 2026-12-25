@@ -624,6 +624,7 @@ mod tests {
         let _budget = Budget;
         std::env::set_var(core_llm::AVAILABLE_MEMORY_OVERRIDE, "1000");
         let refusal = core_llm::RequestResourceExhausted {
+            mid_request: false,
             prompt_tokens: 7,
             max_new_tokens: 3,
             max_context_tokens: 64,

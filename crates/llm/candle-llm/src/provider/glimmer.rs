@@ -15,7 +15,8 @@ use g::draft::{DraftPlan, DraftTier};
 /// (`glimmer_kernel_probe.py`) compares the two for its requests to resident layers. With streamed
 /// layers `tests/streamed.rs` compares them for the prefill of five generated layers, and
 /// `tests/streamed_price.rs` for requests to the 30B builds: short and long text without and with
-/// a draft, one group of two long prompts and one prompt with an image. An allocation that fails anyway ends the request, see
+/// a draft, a long text right after another one, one group of two long prompts and one prompt with
+/// an image. An allocation that fails anyway ends the request, see
 /// [`LlamaProvider::shortage_error`].
 #[cfg(feature = "cuda")]
 pub(super) fn keep_pool(
@@ -1146,6 +1147,8 @@ impl LlamaProvider {
         tracing::warn!(%error, "the request ran out of CUDA memory");
         let available = request_available_memory_for_devices(&self.model.all_devices());
         CoreError::RequestResourceExhausted(core_llm::RequestResourceExhausted {
+            // Admission had accepted it.
+            mid_request: true,
             prompt_tokens,
             max_new_tokens,
             max_context_tokens: self.descriptor.capabilities.max_context_tokens,

@@ -990,6 +990,7 @@ mod guard_tests {
                 assert_eq!(core_llm::operational_memory_override()?, Some(1));
                 Err(Error::RequestResourceExhausted(
                     core_llm::RequestResourceExhausted {
+                        mid_request: false,
                         available_bytes: 1,
                         required_bytes: 50,
                         prompt_tokens: 4,

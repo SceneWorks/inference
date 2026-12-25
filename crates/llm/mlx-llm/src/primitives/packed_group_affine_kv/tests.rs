@@ -3244,6 +3244,7 @@ fn a_dense_transition_is_admitted_before_it_reconstructs_history() {
     assert_eq!(packed.dense_reconstruction_bytes(), expected);
     let seen = Rc::new(Cell::new(0));
     let refusal = core_llm::RequestResourceExhausted {
+        mid_request: false,
         prompt_tokens: 40,
         max_new_tokens: 1,
         max_context_tokens: 64,

@@ -15,7 +15,7 @@ fn provider(model: CausalLm) -> LlamaProvider {
 }
 
 fn exhausted(error: &CoreError) -> bool {
-    matches!(error, CoreError::RequestResourceExhausted(_))
+    matches!(error, CoreError::RequestResourceExhausted(seen) if seen.mid_request)
 }
 
 /// Only a failed allocation gets the typed error, and only with a streamed Glimmer decoder. Nothing
@@ -31,8 +31,9 @@ fn only_a_failed_allocation_of_a_streamed_decoder_is_typed() {
     let cublas = "CublasError(CUBLAS_STATUS_ALLOC_FAILED)";
     for text in [SHORT, cublas] {
         let error = streamed.shortage_error(failure(text), 900, 4, 1 << 30);
+        assert!(exhausted(&error), "{error}");
         let CoreError::RequestResourceExhausted(seen) = error else {
-            panic!("{error}")
+            unreachable!()
         };
         let budget = (seen.prompt_tokens, seen.max_new_tokens, seen.required_bytes);
         assert_eq!(budget, (900, 4, 1 << 30));
@@ -261,6 +262,19 @@ fn fill(device: &Device) -> Vec<Tensor> {
     taken
 }
 
+/// Print the memory of the device after a step. What is neither free nor in the pool belongs to the
+/// context, to allocations outside the pool or to other processes.
+#[cfg(feature = "cuda")]
+fn print_memory(step: &str, started: std::time::Instant, device: &Device) {
+    let memory = candle_quant_kernels::cuda_mempool::device_memory(device).unwrap();
+    let (reserved, used) = memory.pool.unwrap();
+    let reading = serde_json::json!({"step": step, "seconds": started.elapsed().as_secs(),
+        "pool_reserved_bytes": reserved, "pool_used_bytes": used,
+        "driver_free_bytes": memory.driver_free,
+        "outside_pool_bytes": memory.total - memory.driver_free - reserved});
+    println!("\nGLIMMER_SHORTAGE_MEMORY {reading}");
+}
+
 /// Allocations of CUDA fail in requests to the BF16 build of 30B with streamed layers, because the
 /// pool then holds less than they need: in the prefill and while decoding, without and with its
 /// draft. The request ends with the typed error, without any event in the prefill and after some
@@ -270,6 +284,7 @@ fn fill(device: &Device) -> Vec<Tensor> {
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn glimmer_streamed_requests_end_cleanly_in_a_full_pool_on_cuda() {
+    let started = std::time::Instant::now();
     cap_pool();
     let folder = |name: &str| std::path::PathBuf::from(std::env::var_os(name).expect(name));
     let target = core_llm::WeightsSource::from_path(folder("GLIMMER_BF16_DIR"));
@@ -283,6 +298,7 @@ fn glimmer_streamed_requests_end_cleanly_in_a_full_pool_on_cuda() {
     };
     assert!(model.is_sequential());
     let device = model.device().clone();
+    print_memory("load", started, &device);
     let proposer = core_llm::SpeculativeProposer::BlockDraft;
     for speculative in [
         core_llm::Speculative::Off,
@@ -292,25 +308,32 @@ fn glimmer_streamed_requests_end_cleanly_in_a_full_pool_on_cuda() {
         let req = asked(40, 32, speculative);
         let (expected, ..) = answer(&provider, &req, |_| Ok(()));
         let expected = expected.unwrap();
+        print_memory(&format!("undisturbed {speculative:?}"), started, &device);
         // The pool fills up in this write after that many events: in the first layer of the
         // prefill, in a later one, and in a step after the first token.
         for (name, after, at) in [("first", 0, 1), ("later", 0, 61), ("decode", 1, 9)] {
             let (mut writes, mut taken, on) = (0, Vec::new(), device.clone());
+            let step = format!("{name} {speculative:?}");
+            let full = format!("full in {step}");
             let (done, sent, stored) = answer(&provider, &req, move |events| {
                 if events >= after {
                     writes += 1;
                     if writes == at {
+                        print_memory(&format!("before the {full}"), started, &on);
                         taken.extend(fill(&on));
+                        print_memory(&full, started, &on);
                     }
                 }
                 Ok(())
             });
             let error = done.expect_err("the pool had no memory left");
-            println!("GLIMMER_SHORTAGE {name} {speculative:?}: {sent} events, {error}");
+            println!("GLIMMER_SHORTAGE {step}: {sent} events, {error}");
+            print_memory(&format!("failed in {step}"), started, &device);
             assert!(exhausted(&error));
             assert_eq!(stored, 0);
             assert_eq!(sent > 0, name == "decode");
             let (done, ..) = answer(&provider, &req, |_| Ok(()));
+            print_memory(&format!("undisturbed after {step}"), started, &device);
             assert!(done.unwrap() == expected, "{name}: other bits afterwards");
         }
     }

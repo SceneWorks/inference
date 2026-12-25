@@ -5193,6 +5193,7 @@ fn compressed_admission_replaces_only_the_kv_term() {
 #[test]
 fn a_typed_engine_refusal_is_the_contract_resource_error() {
     let evidence = core_llm::RequestResourceExhausted {
+        mid_request: false,
         prompt_tokens: 3,
         max_new_tokens: 2,
         max_context_tokens: 9,

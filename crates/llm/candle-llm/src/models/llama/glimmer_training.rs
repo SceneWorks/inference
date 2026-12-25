@@ -60,6 +60,7 @@ fn job_error(error: Failure, max_seq_len: usize) -> core_llm::Error {
             available_bytes,
             ..
         } => core_llm::Error::RequestResourceExhausted(core_llm::RequestResourceExhausted {
+            mid_request: false,
             prompt_tokens: max_seq_len,
             max_new_tokens: 0,
             max_context_tokens: max_seq_len,

@@ -5741,6 +5741,7 @@ fn a_kv_capacity_refusal_is_a_typed_resource_exhaustion() {
     assert_eq!(
         evidence,
         core_llm::RequestResourceExhausted {
+            mid_request: false,
             prompt_tokens: 9,
             max_new_tokens: 61,
             max_context_tokens: provider.descriptor.capabilities.max_context_tokens,

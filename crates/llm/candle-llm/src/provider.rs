@@ -2329,6 +2329,7 @@ impl LlamaProvider {
                 requested,
                 capacity,
             } => CoreError::RequestResourceExhausted(core_llm::RequestResourceExhausted {
+                mid_request: false,
                 prompt_tokens,
                 max_new_tokens,
                 max_context_tokens: self.descriptor.capabilities.max_context_tokens,

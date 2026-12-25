@@ -439,15 +439,28 @@ fn as_bf16(tensors: TensorMap) -> TensorMap {
     tensors.into_iter().map(|(key, t)| (key, bf16(t))).collect()
 }
 
+/// Run `run` on the device that a Glimmer load selects, set up as it is for the load and for the
+/// requests: without CUDA graphs, and so on the NULL stream, and in the strict mode of cuBLAS.
+#[cfg(feature = "cuda")]
+fn on_loaded_device<T>(run: impl FnOnce(&Device) -> T) -> T {
+    let _graphs = crate::decode::cuda_graphs_scope(Some(false));
+    let device = crate::device::select_glimmer_device().unwrap();
+    let stream = device.as_cuda_device().unwrap().cuda_stream();
+    assert!(stream.cu_stream().is_null(), "not the stream of a load");
+    crate::device::require_glimmer_math(&device).unwrap();
+    run(&device)
+}
+
 /// The same with the CUDA operations: every K/V format on 52 narrow layers, then the price
 /// on five layers of the full width, with adapter factors and a draft too.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn glimmer_streamed_prefill_matches_resident_layers_on_cuda() {
-    let device = crate::device::new_cuda_for_test().unwrap();
-    every_kv_format_matches(&device);
-    full_width_stays_inside_its_price(&device);
+    on_loaded_device(|device| {
+        every_kv_format_matches(device);
+        full_width_stays_inside_its_price(device);
+    });
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::streamed::glimmer_streamed_prefill_matches_resident_layers_on_cuda");
@@ -585,6 +598,8 @@ struct Case {
     captures: &'static [usize],
     /// The position of the captured prefix that the request starts from, if any.
     restored: &'static [usize],
+    /// Whether it follows another request of its length, whose captured prefixes stay.
+    second: bool,
     /// Adapter factors on a local and the global layer.
     adapted: bool,
     /// NVFP4 K/V in the global layer, instead of BF16.
@@ -599,6 +614,7 @@ impl Case {
             drafted,
             captures: &[],
             restored: &[],
+            second: false,
             adapted: false,
             packed: false,
         }
@@ -610,6 +626,7 @@ impl Case {
             ("-draft", self.drafted),
             ("-captures", !self.captures.is_empty()),
             ("-restored", !self.restored.is_empty()),
+            ("-second", self.second),
             ("-adapted", self.adapted),
             ("-packed", self.packed),
         ] {
@@ -624,7 +641,7 @@ impl Case {
 /// The cases of the check of the price, and the passes of each. Factors stay on a model, and so
 /// does the format of its K/V, so the cases with them come last.
 #[cfg(feature = "cuda")]
-fn full_width_cases() -> [(Case, usize); 15] {
+fn full_width_cases() -> [(Case, usize); 16] {
     let beyond = beyond_one_pass();
     let adapted = |prompt, drafted| Case {
         adapted: true,
@@ -650,6 +667,14 @@ fn full_width_cases() -> [(Case, usize); 15] {
                 ..Case::new(17_161, true)
             },
             3,
+        ),
+        (
+            Case {
+                captures: &[1024, 16_896],
+                second: true,
+                ..Case::new(17_161, true)
+            },
+            4,
         ),
         (adapted(156, false), 1),
         (adapted(256, false), 1),
@@ -697,11 +722,11 @@ fn prepare(model: &mut CausalLm, case: Case, adapted: bool) {
     }
 }
 
-/// The prefix that a request starts from, kept on the device as the product keeps it.
+/// The prefixes of an earlier request, kept on the device as the product keeps them.
 #[cfg(feature = "cuda")]
 struct Kept {
     prefix: PrefixCache,
-    context: Option<crate::models::BlockDraftPrefixSnapshot>,
+    contexts: Vec<crate::models::BlockDraftPrefixSnapshot>,
 }
 
 /// What a prefill leaves: the logits, the K/V, the context of the draft, and the captured
@@ -741,44 +766,80 @@ impl FullWidth {
         Self {
             device: device.clone(),
             draft: crate::models::block_draft::tests::full_width_context_recorder_draft(device),
-            ids: (0..17_161).map(|i| (i % 997 + i / 7) % 128).collect(),
+            // One more than the longest prompt, for a request that shares no prefix.
+            ids: (0..17_162).map(|i| (i % 997 + i / 7) % 128).collect(),
         }
     }
 
-    /// Capture the prefix that `case` starts from.
+    /// The tokens of a request.
+    fn ids(&self, case: Case) -> &[i32] {
+        &self.ids[usize::from(case.second)..][..case.prompt]
+    }
+
+    /// Run the request before `case`, if it has one, and keep its prefixes.
     fn kept(&self, model: &CausalLm, case: Case) -> Option<Kept> {
-        let &[at] = case.restored else { return None };
-        let earlier = Case {
-            captures: case.restored,
-            restored: &[],
-            ..case
+        let earlier = match case.restored {
+            &[_] => Case {
+                captures: case.restored,
+                restored: &[],
+                ..case
+            },
+            _ if case.second => Case {
+                second: false,
+                ..case
+            },
+            _ => return None,
         };
-        let mut ran = self.run(model, earlier, &mut None);
-        assert_eq!(ran.prefixes[0].len(), at);
+        // The request before a second one had the pool scope of a request too.
+        let _pool = case.second.then(|| keep_pool(&self.device).unwrap());
+        let ran = self.run(model, earlier, &mut None);
+        let at: Vec<_> = ran.prefixes.iter().map(|prefix| prefix.len()).collect();
+        assert_eq!(at, earlier.captures);
         let mut prefix = PrefixCache::with_budget(1 << 30);
         prefix.store_boundary_snapshots_for_adapter_with_draft(
             None,
-            &self.ids[..case.prompt],
+            self.ids(earlier),
             crate::decode::FinishReason::MaxTokens,
             ran.prefixes,
             &[],
             &[],
             None,
         );
-        let context = ran.contexts.pop();
-        Some(Kept { prefix, context })
+        assert!(prefix.resident_bytes() > 0);
+        Some(Kept {
+            prefix,
+            contexts: ran.contexts,
+        })
+    }
+
+    /// Run `case` once, and leave what [`Self::measure`] begins with. A second request follows the
+    /// first one directly.
+    fn warm(&self, model: &CausalLm, case: Case) -> Option<Kept> {
+        if case.second {
+            self.run(model, case, &mut None);
+            return self.kept(model, case);
+        }
+        let mut kept = self.kept(model, case);
+        self.run(model, case, &mut kept);
+        kept
     }
 
     fn run(&self, model: &CausalLm, case: Case, kept: &mut Option<Kept>) -> Ran {
-        let context = case.drafted.then(|| self.context_from(kept));
+        let context = case.drafted.then(|| self.context_from(case, kept));
         self.run_in(model, case, context, kept)
     }
 
     /// The context of the draft where a request begins.
-    fn context_from(&self, kept: &Option<Kept>) -> crate::models::block_draft::BlockDraftContext {
-        match kept.as_ref().and_then(|kept| kept.context.as_ref()) {
-            Some(context) => self.draft.restore_context(context).unwrap(),
-            None => self.context(),
+    fn context_from(
+        &self,
+        case: Case,
+        kept: &Option<Kept>,
+    ) -> crate::models::block_draft::BlockDraftContext {
+        match kept {
+            Some(kept) if !case.restored.is_empty() => {
+                self.draft.restore_context(&kept.contexts[0]).unwrap()
+            }
+            _ => self.context(),
         }
     }
 
@@ -799,11 +860,11 @@ impl FullWidth {
         context: Option<crate::models::block_draft::BlockDraftContext>,
         kept: &mut Option<Kept>,
     ) -> Ran {
-        let ids = &self.ids[..case.prompt];
+        let ids = self.ids(case);
         let mut cache = model.new_static_cache(case.prompt + 2).unwrap();
         let at = kept.as_mut().map_or(0, |kept| {
             let restored = kept.prefix.restore_into(&mut cache, ids, false).unwrap();
-            restored.unwrap().reused
+            restored.map_or(0, |restored| restored.reused)
         });
         assert_eq!(at, case.restored.first().copied().unwrap_or(0));
         let mut proposer = context.map(|context| {
@@ -884,7 +945,7 @@ impl FullWidth {
             panic!("expected CUDA")
         };
         let pool = MemPool::device_current(cuda.cuda_stream().context().ordinal() as i32).unwrap();
-        let context = case.drafted.then(|| self.context_from(kept));
+        let context = case.drafted.then(|| self.context_from(case, kept));
         self.device.synchronize().unwrap();
         let retained = keep_pool(&self.device).unwrap();
         // Give back what earlier work left in the pool.
@@ -912,7 +973,8 @@ impl FullWidth {
 /// Five layers of the full width, one of them global, prefill the prompts of
 /// [`full_width_cases`]: two shorter than the room for the rows of a pass and longer ones that
 /// need several passes, without and with a draft that reads all five layers, with prefixes that
-/// are captured inside a pass, from such a prefix on, with adapter factors, and with packed K/V.
+/// are captured inside a pass, from such a prefix on, right after another long prompt whose
+/// prefixes stay, with adapter factors, and with packed K/V.
 /// The bits are those of resident layers.
 ///
 /// Live memory stays within the price of the request, waiting rows and the loaded layer included.
@@ -935,8 +997,7 @@ fn full_width_stays_inside_its_price(device: &Device) {
         let (price, planned) = full.price(streamed, case);
         assert_eq!(planned, expected, "{case:?}");
         let seen = streamed.stream_observation().unwrap();
-        let mut kept = full.kept(streamed, case);
-        full.run(streamed, case, &mut kept);
+        let mut kept = full.warm(streamed, case);
         let before = seen.passes();
         let measured = full.measure(streamed, case, &mut kept);
         // Whatever the pool held beyond what was in use before counts for the request.
