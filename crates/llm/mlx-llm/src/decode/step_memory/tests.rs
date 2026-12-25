@@ -84,9 +84,8 @@ impl Cache {
         self.free(live);
     }
 
-    /// An INT4 step submits a few layers ahead. It decodes one tile of global keys after the other and
-    /// waits for each. That frees a tile's buffers but leaves them in the cache, and tiles differ in
-    /// size.
+    /// An INT4 step submits a few layers and a few tiles of global keys ahead. A finished tile leaves
+    /// its buffers in the cache, and tiles differ in size.
     fn int4_step(&mut self, mode: Mode, rows: u64, keys: u64, window: u64) {
         let Mode::Int4 { activation, kv } = mode else {
             unreachable!("not an INT4 build")
@@ -109,12 +108,15 @@ impl Cache {
             }
             products.extend([4, 2].map(|b| self.alloc(b * outputs)));
         }
-        // One whole tile, then those that the rows of the block end in. A row decodes the part of a
+        // The whole tiles, then those that the rows of the block end in. A row decodes the part of a
         // tile that its own step has; rows that see the whole tile share one decoding.
         let cached = keys - rows;
-        let last = [cached, keys - 1].map(|key| key / KEYS * KEYS);
-        let firsts = std::collections::BTreeSet::from([0, last[0], last[1]]);
-        for first in firsts.into_iter().filter(|_| kv == Kv::Int4) {
+        let ahead = crate::primitives::kv_cache::glimmer_tiles_ahead(1, rows as usize);
+        let mut tiles = std::collections::VecDeque::new();
+        for first in (0..keys).step_by(KEYS as usize).filter(|_| kv == Kv::Int4) {
+            if tiles.len() > ahead {
+                self.free(tiles.pop_front().unwrap());
+            }
             let seen: Vec<_> = (cached + 1..=keys)
                 .filter(|&end| end > first)
                 .map(|end| (end - first).min(KEYS))
@@ -123,8 +125,9 @@ impl Cache {
             decoded.dedup();
             let mut live = Vec::new();
             for keys in decoded {
-                // K and V: codes, scales, FP32 steps and BF16 values, then both widened.
-                for bytes in [512, 1024, 1024, 1024, 1024, 512, 1024, 1024] {
+                // K and V: codes, scales and offsets in one copy and in two, BF16 values, then both
+                // widened.
+                for bytes in [256, 64, 32, 32, 1024, 1024, 1024] {
                     live.push(self.alloc(bytes * keys));
                 }
             }
@@ -134,9 +137,10 @@ impl Cache {
                     live.push(self.alloc(128 * keys));
                 }
             }
-            self.free(live);
+            tiles.push_back(live);
         }
         self.bf16_step(rows, keys, window);
+        self.free(tiles.into_iter().flatten().collect());
         self.free(products);
     }
 

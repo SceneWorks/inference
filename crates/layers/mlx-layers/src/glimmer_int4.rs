@@ -45,6 +45,16 @@ fn kernels() -> bool {
     crate::prism::stream_is_gpu(&mlx_rs::Stream::task_local_or_default())
 }
 
+/// How many tiles a caller may leave unfinished: `most`, or none where MLX's operations unpack them,
+/// which hold several arrays for each value.
+pub fn tiles_ahead(most: usize) -> usize {
+    if kernels() {
+        most
+    } else {
+        0
+    }
+}
+
 fn unpack(bytes: &Array, group: i32) -> Result<Array> {
     let packed = bytes.as_dtype(Dtype::Float32)?;
     let hi = packed.multiply(Array::from_f32(0.0625))?.floor()?;
@@ -437,7 +447,7 @@ impl Packed {
             Dtype::Bfloat16
         };
         let mut parts = Vec::new();
-        let mut unfinished = Unfinished::new(if kernels() { TILES_AHEAD } else { 0 });
+        let mut unfinished = Unfinished::new(tiles_ahead(TILES_AHEAD));
         for tile in self.matrix.tiles(n as usize) {
             let range = tile.start as i32..tile.end as i32;
             let w = self.decode_rows(dtype, |p| p.try_index((range.clone(), ..)))?;
