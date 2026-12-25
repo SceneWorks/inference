@@ -2,6 +2,7 @@
 
 Status: **second draft**, never locked. The first draft (last commit `14c50622f`) was revised after independent reviews of commits `14aef3c59` and `5a1dec61e` and after the owner's decision in section 1.
 The second draft follows a failed measurement: see "What changed after the first accumulation test" in section 3.
+An independent review of its commit `42332418d` asked for five changes before the lock. They are in this text: see "What changed after the second accumulation test" in section 8.
 It is in force only once `nvfp4_lora_layers_v1.lock.json` holds the hashes of this document and its code, and the reference run of section 9 has passed.
 Until then no native result may be graded with it.
 
@@ -98,7 +99,7 @@ also counts the values that differ from `bf16(y)`, as the W4A8 check does:
 
 1. **Each rounding error is split in two**: its mean given the earlier errors, and the rest. An error lies in an interval of length `2u*abs(s)`, where `s` is the partial sum: `[-u, u]*s` for round to nearest,
    between 0 and `-2u*s` for truncation. So the rest has mean zero and the same interval length in both cases, and Azuma's inequality holds for it unchanged: it exceeds `4*u*sqrt(sum(s^2))` with probability at most `2*exp(-8)`.
-2. **The means can add up.** Each is at most `2u*abs(s)`, always one way. Their sum is at most `2u*sum(abs(s))`, taken over the instructions that round. This is the lean, defined below. Round to nearest has none.
+2. **The means can add up.** Each is at most `2u*abs(s)`, always one way. Their sum is at most `2u*sum(abs(s))`, taken over the instructions that round. The lean, defined below, is the root mean square of that sum over random column orders. Round to nearest has none.
 3. Column order is taken as unrelated to the products. Then the mean of `s^2` is at most `y^2 + norm(p)^2*K/(4*(K-1))` for any order or tree.
 4. A value may differ if `y +- reach` round to different BF16 values. The count of such values is raised by Chebyshev's and Chernoff's bounds until a correct
    projection exceeds it with probability at most `1e-12`, if values round independently. Chebyshev uses the square of the sum of both root mean squares (Minkowski), so it needs no independence between the two parts.
@@ -112,6 +113,9 @@ The distance to a rounding midpoint is likewise reduced by `6u*abs(y)`.
 Each has `M = ceil(K/(P*L))` instructions, `N = L*M` in all. After instruction `m` a running sum holds the share `t = m/N` of the products. In random column order its mean square is `t^2*y^2 + t*(1-t)*norm(p)^2*K/(K-1)`. So by Cauchy-Schwarz
 
     lean(y, n) = 2u*N * sqrt(mean(t^2)*y^2 + mean(t*(1-t))*K/(K-1)*n^2)      means over m = 1..M
+
+This is a root mean square, not a maximum. A single order can exceed it: with `y = 0` and one running sum, the reviewer found that `2u*sum(abs(s))` does so in 20% of random orders. The count holds anyway, because Chebyshev's bound needs only the root mean square.
+All outputs of a projection share one column order, so their leans are not independent draws. Step 4 treats the values as independent, and section 6 says what that assumption covers.
 
 | Product | `P` | `L` | Where it comes from |
 | --- | --- | --- | --- |
@@ -393,7 +397,7 @@ broken version below, three numbers: the places that must refuse it, the exempt 
   accepted. `factors-bf16` stays required everywhere.
 
 For each of these versions, **at least one place must be required** in each adapter, for each row group, and for each projection or attention kind (local or global) where it applies.
-If not, the run fails. No other broken version has an exemption: the reviewer's question whether others need one was checked for each row of the tables.
+If not, the run fails. This depends on the operands alone, so the job finds it out before it grades anything (section 9). No other broken version has an exemption: the reviewer's question whether others need one was checked for each row of the tables.
 
 Offline results on random operands of the real widths and rank 2: scale `alpha/r`, factors of another layer, only `B` of another layer, reversed rank rows, doubled residual, BF16 residual, BF16
 factors and a left-out adapter were each refused in 40 of 40 draws of eight rows. The BF16 RoPE frequencies were refused on 33% of values at 153-161 and 65% at 17135-17167.
@@ -404,19 +408,29 @@ factors and a left-out adapter were each refused in 40 of 40 draws of eight rows
 - Defects in layers other than 0, 3, 37, 49 and 51 that appear only outside positions 153-161 of `short`.
 - Adapter defects outside layers 0 and 51 that appear only outside those positions.
 - Projection rounding defects that change fewer values than the permitted count, and BF16 sums in exempt places.
+- A BF16 sum in **one layer only**, where the sums cancel strongly. For `k_proj` and `v_proj` prompt rows (768 values) and for `down_proj` it can pass where the root mean square of `y` is below about 0.2 of `norm(p)`. In the first draft that was 0.1 to 0.15.
+  A BF16 sum in every layer would have to pass in all 52. The reviewer computed these numbers.
+- How well the thresholds of `partial-bf16` and `extra-adapter` fit. They come from the author's random operands, not from a derivation.
 - BF16 attention steps in places where the heads concentrate. The probe tests the same code on other operands.
 - Rounding errors of FP32 instructions that lean one way. The bounds of `h` and of attention assume that they don't. The test below measures it for `h` only.
 - How the GPU accumulates packed products. NVIDIA leaves it unspecified. Section 3 allows errors of `2u` that all lean one way, for the instruction shapes named there.
   The reference run uses PyTorch FP32 products, so it does not test this. The test
   `gemv_and_cublaslt_errors_stay_inside_the_glimmer_bound` in `crates/llm/candle-llm/tests/nvfp4_gemv.rs` measures it (see below).
+- Whether cuBLASLt adds 64 products per instruction. With 32 or 16 the real lean would be larger than section 3 assumes, and the test below would not notice: the reviewer computed 0.47 and 0.65 of its limit 3. Such errors still lie inside the limits used for grading.
 - The vision tower, batches, padding, verification blocks, draft models, sequential residency, the packed K/V modes, merged adapters and ranks above 16.
 - A capture that takes another code path. Capture splits the joint query and key normalization into separate steps. So the same job also runs each adapter
   **without** capture, and its logits and taps must equal the captured run's byte for byte. A Rust test already compares the two normalizations bit for bit.
 
 ### Test of the GPU's accumulation
 
-It multiplies generated weights of the real widths (4,096, 6,656 and 19,968 inputs) with 1, 8 and 256 activation rows and grades the first and last eight: W4A16 through the kernel for one-token and prompt rows, W4A4 through cuBLASLt.
-FP64 gives the exact products. There are three kinds of operands:
+It multiplies generated weights of the real widths (4,096, 6,656 and 19,968 inputs) and grades the first and last eight activation rows: W4A16 through the kernel for one-token and prompt rows, W4A4 through cuBLASLt.
+
+W4A16 runs with 1, 8 and 256 rows. **W4A4 also runs with the row counts of the registered prompts**, because cuBLASLt may choose another kernel for another size. The test derives them from `reference_inputs.json`:
+
+- the decoder's blocks: at most 256 rows, cut at each image and video. That gives 2, 7, 8, 9, 57, 150, 156, 157, 206, 212 and 256 rows,
+- whole prompts in tiles of 1,024 rows, the most the loader accepts: 156, 159, 176, 206, 313, 724, 777 and 1,024 rows. The decoder never sends more than 256, so the counts above that only add margin.
+
+The native code pads each product to a multiple of 16 rows. FP64 gives the exact products. There are three kinds of operands:
 
 - **Random signs, exact sum 0:** the second half of the columns repeats the first with a negated activation. The BF16 output is then the accumulation error itself.
 - **Rising and falling sums, exact sum 0:** the same with positive products in the first half, so that rounding toward zero cannot cancel.
@@ -424,17 +438,31 @@ FP64 gives the exact products. There are three kinds of operands:
 
 The test checks that rounding the activations to BF16 changes none of them. It also computes `h = A x` for rank 16 at the three widths in FP32, through cuBLAS and through the fixed-order kernel, with the first two kinds of operands.
 
-These limits are fixed before the next run. `peak` is 0, half the sum of the magnitudes, or `abs(y)`, in that order:
+Limits 1 to 4 were fixed before the run on `42332418d`, limit 5 before the next one. `peak` is 0, half the sum of the magnitudes, or `abs(y)`, in that order:
 
 1. every error is at most the new `B`,
 2. every error is at most the new reach, with `peak` in place of `abs(y)`,
 3. for the first two kinds, the mean signed error is at most the mean of `lean(peak, norm(p))`. This replaces the limit of one eighth of the reach, which stated the assumption that failed,
-4. for `h`, every error is at most the bound of section 4 with `peak` in place of `abs(y)`, and the mean signed error is at most one eighth of `4*u*sqrt(K-1)*(peak + norm(p))`. That is 4% of the bound of `h`, so a lean that passes cannot matter there.
+4. for `h`, every error is at most the bound of section 4 with `peak` in place of `abs(y)`, and the mean signed error is at most one eighth of `4*u*sqrt(K-1)*(peak + norm(p))`. That is 4% of the bound of `h`, so a lean that passes cannot matter there,
+5. for the first two kinds, the root mean square error is at most the root mean square of `factor * (u*sqrt((K-1)*peak^2 + K*norm(p)^2/4) + lean(peak, norm(p)))`. This is the value that the rounding count passes to Chebyshev's bound.
+   With random signs, truncation toward zero cancels in the mean, so limit 3 tests nothing there. Limit 5 does.
 
 Limit 3 can fail. In a CPU simulation, chains with the shapes of section 3 that truncate reached 0.11 to 0.28 of it. One truncating sum of single products exceeded it 6 to 17 times. An accumulator rounded to BF16 failed limit 2 on ordinary sums. For `h`, rounding to nearest gave a mean below 0.001 of its limit's reach.
 A pass of limit 3 supports the grading directly, whatever cuBLASLt does inside: on rising and falling sums nothing cancels, so the lean is largest there.
 
 The test must pass before the native run of section 10. If it fails, nothing native is graded, and the next step is a new version of this document.
+
+### What changed after the second accumulation test
+
+The test of commit `42332418d` passed in every case (run 51798711932): the mean error was at most 0.28 of limit 3 and the largest error 0.33 of the reach. For `down_proj` it leaned less with 256 rows than with 1 or 8 (0.022 against 0.10 of the reach).
+The review of the same commit then led to these changes:
+
+- the row counts of the registered prompts and limit 5 in this test. The author wrote both before reading the results of that run. No earlier limit changed,
+- the stop before the marker if a kind of broken version has no required place (section 9),
+- this test file in the lock (section 9),
+- the wording of the lean in section 3, and three entries in the list above.
+
+No tolerance, exemption or threshold of the check changed.
 
 ## 9. Reference run
 
@@ -447,7 +475,7 @@ A rehearsal does **not** cover:
 - downloading, checking and loading the checkpoint,
 - the vision tower: `projection` rows are random numbers,
 - the lock check and the persistent marker,
-- the sizes of real activations, so neither exemptions nor refusals of the real run can be predicted from it.
+- the sizes of real activations, so neither exemptions nor refusals of the real run can be predicted from it. If a kind of broken version has no required place, a rehearsal records its name and goes on.
 
 **What the lock covers.** The lock file holds the hash of this document, its code and tests, every repository module that this code or the sealed reference models import directly, every data file they read,
 the pinned Python requirements, the workflow and its caller block. It does not hold modules that are imported only by other modules. These are:
@@ -459,6 +487,9 @@ the pinned Python requirements, the workflow and its caller block. It does not h
 In the synthetic run of the tests, the child executed no function of these modules except those that build their constants on import. The controller does use host helpers to guard memory and time. They can stop a run, but no
 graded value passes through them. The receipt records the source commit, so every one of these files can still be compared.
 
+The lock holds the file of the accumulation test (`nvfp4_gemv.rs`), because its limits belong to this method. It does **not** hold what that test measures: the kernel source `nvfp4_gemv.cu`, the cuBLASLt calls and the crate that decodes the weights.
+They are native code like the decoder. If the test or the native grading finds a defect there, it is fixed under section 11 without a new version of this document. The test runs again in the native job, on the source commit that is graded.
+
 **Then one reference run**, before any native run is graded. It needs the lock file with the hashes of this document and its code, and a passed rehearsal of the same files. It uses the PyTorch reference only.
 
 1. The adapted PyTorch reference runs the seven cases with the fixture and `short` with the full adapter. Every pass runs twice, with and without capture, and all logits, taps and media rows must be equal byte for byte.
@@ -466,7 +497,11 @@ graded value passes through them. The receipt records the source commit, so ever
 3. Every broken version is graded. **Each must be refused as section 7 says.**
 4. The probe's arithmetic runs in PyTorch under the same two conditions.
 
-**Order.** First both captures, their comparison without capture, the file, finiteness and chain checks, and the probe, whose operands are fixed. Then the marker. Then the captured steps, place by place. Each finished place is written to `places.jsonl` at once.
+**Order.** First both captures, their comparison without capture, and the file, finiteness and chain checks. Next the required places, see below. Then the probe, whose operands are fixed. Then the marker. Then the captured steps, place by place. Each finished place is written to `places.jsonl` at once.
+
+**Required places first.** Before the probe and the marker, the job computes for every place only what section 7 uses to decide who must refuse: the permitted counts, the factors, the movement of `h` and the numbers of effective keys. It computes no broken version, compares no result and counts no refusal.
+If a kind of broken version has no required place, the run stops without the marker. It publishes the names of the missing kinds and no other number. **This version of the document may then not be run again**: the same operands would give the same answer. Any change needs a new version and a new review.
+The reviewer put the risk of such a stop at about 5% (2% to 15%). The verdict later derives the same list from the graded places, and the two must agree.
 
 The run publishes, for each place, the number of values refused, the rounding counts beside the permitted counts, the number of queries with two effective keys, the exempt places, the digest of every captured file and the ratio
 of residual to base for each target.
@@ -475,7 +510,7 @@ of residual to base for each target.
 
 The reference run happens **once** for each version of this document. The child creates a marker on the runner before it grades the first model value. Only one process can create it: a second job that started at the same time stops there. No job starts while the marker exists. If a correct step is refused or a broken version is accepted, the check is rejected as written. No bound, position, seed or control changes. The next step is a new version with a new review.
 
-**A crash.** A run that stopped before it created the marker may be repeated; `repeat.json` says which case holds. A crash after the marker uses up the run, whatever its cause. The check is then not accepted, the finished places are published, and the next step is a new version of this document
+**A crash.** A run that stopped before it created the marker may be repeated, unless it stopped for a missing kind; `repeat.json` says which case holds. A crash after the marker uses up the run, whatever its cause. The check is then not accepted, the finished places are published, and the next step is a new version of this document
 with a review, even if nothing in the method needs to change. That review sees the published places.
 
 ## 10. What native code must export
@@ -520,4 +555,6 @@ After a refusal:
 4. If the only failure is a broken version that was accepted, native code is not shown to be wrong, but the component does not pass either.
 5. There is no second-input confirmation, because no limit here comes from a sample.
 
-A run that stopped before it graded any value may be repeated, with the cause recorded.
+The native job checks the required places in the same way before it grades. If a kind has none there, nothing is graded, the component does not pass, and the next step is a new version of this document.
+
+Any other run that stopped before it graded any value may be repeated, with the cause recorded.

@@ -347,7 +347,55 @@ def group_of(place, prompts):
     return 'one-token rows' if first >= prompts[name] else 'prompt rows'
 
 
-REFUSED = ', refused anyway'
+def need(adapter, place, counts, facts, prompts, control, key=None):
+    """The kind of one broken version that section 7 may exempt, and whether this place requires its refusal.
+
+    `facts` holds numbers of the operands only, never a result of the broken version. `key` names a rounding count.
+    """
+    name, rows = control.split('.')[0], group_of(place, prompts)
+    if key is not None:
+        row, total = facts['rounding'][key], counts['rounding'][key]
+        # The rounded sum must be expected to change at least twice as many values as are permitted.
+        limit = min(SUM_LIMIT, factor_share(row['factor'])/2) if control == 'sum-bf16' else PARTIAL_LIMIT
+        return (adapter, control, key, rows), row['permitted'] < limit*total
+    if name in SPREAD:
+        layer = 'global' if steps.layer_global(int(place.split()[1])) else 'local'
+        return (adapter, control, layer, rows), facts['focus' if name in FOCUS else 'spread'][0] >= SPREAD_QUERIES
+    return (adapter, control, rows), facts['moved'][control][0] > 0
+
+
+def exemptible(adapter, place, counts):
+    """[(control, key)] of every broken version that `need` decides at this place. The probe has none."""
+    if adapter == 'probe':
+        return []
+    layer = None if ' head ' in place or ' embedding ' in place else int(place.split()[1])
+    return [(control, None) for control in counts['controls'] if control.split('.')[0] in (*SPREAD, *RARE)] + [
+        (control, key) for key in counts['rounding']
+        for control in (ROUNDING[:2] if key == 'head' else rounding_controls(adapter, layer, key))]
+
+
+def unmet(needed):
+    """The kinds without a required place. `needed` maps each kind to whether it has one."""
+    return [' '.join(kind) for kind, seen in sorted(needed.items()) if not seen]
+
+
+def missing(facts):
+    """The kinds without a required place, from the numbers of the operands alone: {adapter: {place: facts}}."""
+    prompts, needed = {name: prompt(case) for name, case in steps.frozen().items()}, {}
+    if set(facts) != set(ADAPTERS):
+        fail('the operands of an adapter are missing')
+    for adapter, places in facts.items():
+        wanted = {place: counts for place, counts in expected(adapter).items() if exemptible(adapter, place, counts)}
+        if set(places) != set(wanted):
+            fail('the operands of a place are missing')
+        for place, counts in wanted.items():
+            for control, key in exemptible(adapter, place, counts):
+                kind, required = need(adapter, place, counts, places[place], prompts, control, key)
+                needed[kind] = needed.get(kind, False) or required
+    return unmet(needed)
+
+
+REFUSED, UNMET = ', refused anyway', 'no required place: '
 
 
 def exemptions(exempt):
@@ -357,12 +405,8 @@ def exemptions(exempt):
     for adapter in ADAPTERS:
         rows = result[adapter] = {name: [0, 0, 0] for name in (*SPREAD, *RARE, *ROUNDING)}
         for place, counts in expected(adapter).items():
-            names = [name.split('.')[0] for name in counts['controls']]
-            for key in counts['rounding']:
-                names += ROUNDING[:2] if key == 'head' else rounding_controls(adapter, int(place.split()[1]), key)
-            for name in names:
-                if name in rows:
-                    rows[name][0] += 1
+            for control, _ in exemptible(adapter, place, counts):
+                rows[control.split('.')[0]][0] += 1
     for line in exempt:
         adapter, label = line.split()[0], line.rsplit(': ', 1)[0]
         row = result[adapter][label.split()[-1].split('.')[0]]
@@ -389,7 +433,7 @@ def verdict(report):
             fail('incomplete report: ' + label)
 
     def judged(kind, required, refused, label):
-        """`required` comes from the operands, never from the result of the broken version. Each kind needs one required place."""
+        """Each kind needs one required place."""
         needed[kind] = needed.get(kind, False) or required
         if not required:
             exempt.append(label + (REFUSED if refused else ', accepted'))
@@ -408,23 +452,21 @@ def verdict(report):
                     bad = tally(result[side][step], total, f'{where} {step}')
                     if bad:
                         found.append(f'{side} {where} {step}: {bad} of {total} values refused')
-            enough = {name: tally(result[name], counts[name], f'{where} {name}') >= SPREAD_QUERIES
-                      for name in ('spread', 'focus') if name in counts}
+            for name in {'spread', 'focus'} & set(counts):
+                tally(result[name], counts[name], f'{where} {name}')
             same(result['controls'], counts['controls'], where)
             same(result.get('moved', {}), counts.get('moved', {}), where)
             for control, total in counts['controls'].items():
                 bad, kind = tally(result['controls'][control], total, f'{where} {control}'), control.split('.')[0]
                 label = f'{where} {control}: {bad} of {total}'
                 if adapter != 'probe' and kind in SPREAD:
-                    layer = 'global' if steps.layer_global(int(place.split()[1])) else 'local'
-                    judged((adapter, control, layer, group_of(place, prompts)),
-                           enough['focus' if kind in FOCUS else 'spread'], bad > 0, label)
+                    judged(*need(adapter, place, counts, result, prompts, control), bad > 0, label)
                 elif kind in RARE:
                     *far, largest = result['moved'][control]
                     far = tally(far, counts['moved'][control], f'{where} {control}')
                     if type(largest) is not float or not math.isfinite(largest) or (largest > 1) != (far > 0):
                         fail(f'inconsistent movement of h: {where} {control}')
-                    judged((adapter, control, group_of(place, prompts)), far > 0, bad > 0,
+                    judged(*need(adapter, place, counts, result, prompts, control), bad > 0,
                            f'{label}, h moves by at most {largest:.3f} of both bounds')
                 elif not bad:
                     found.append(f'accepted {label}')
@@ -447,9 +489,5 @@ def verdict(report):
                         found.append(f"{side} {label}: {row[side]} of {total} values differ, {row['permitted']} permitted")
                 for control, count in row['controls'].items():
                     text = f"{label} {control}: {count} of {total} differ, {row['permitted']} permitted"
-                    # The rounded sum must be expected to change at least twice as many values as are permitted.
-                    limit = min(SUM_LIMIT, factor_share(row['factor'])/2) if control == 'sum-bf16' else PARTIAL_LIMIT
-                    kind = (adapter, control, key, group_of(place, prompts))
-                    judged(kind, row['permitted'] < limit*total, count > row['permitted'], text)
-    found += [f"no required place: {' '.join(kind)}" for kind, seen in sorted(needed.items()) if not seen]
-    return found, exempt
+                    judged(*need(adapter, place, counts, result, prompts, control, key), count > row['permitted'], text)
+    return found + [UNMET + kind for kind in unmet(needed)], exempt

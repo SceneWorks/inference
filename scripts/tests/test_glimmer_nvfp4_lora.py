@@ -219,6 +219,52 @@ class Tables(unittest.TestCase):
                     row['rounding']['q']['factor'] = 1.
         self.assertEqual(self.verdict(everywhere)[0], [f'no required place: full sum-bf16 q {group}' for group in ('one-token rows', 'prompt rows')])
 
+    def test_the_operands_alone_name_every_kind_without_a_required_place(self):
+        def facts(change=lambda report: None):
+            """The numbers of the operands in a report. Any other entry would raise a KeyError in `missing`."""
+            report = {adapter: dict(self.report[adapter]) for adapter in tables.ADAPTERS}
+            change(report)
+            return {adapter: {place: dict(
+                {name: row[name] for name in ('spread', 'focus', 'moved') if name in row},
+                rounding={key: {name: count[name] for name in ('permitted', 'factor')} for key, count in row['rounding'].items()})
+                for place, row in places.items() if ' embedding ' not in place} for adapter, places in report.items()}
+
+        def everywhere(adapter, change):
+            def apply(report):
+                for place, row in report[adapter].items():
+                    report[adapter][place] = row = deepcopy(row)
+                    change(place, row)
+            return apply
+
+        def head(place, row):
+            if ' head ' in place:
+                row['rounding']['head']['factor'] = 1.
+        cases = (
+            (everywhere('fixture', head), ['fixture sum-bf16 head one-token rows', 'fixture sum-bf16 head prompt rows']),
+            (everywhere('full', lambda place, row: 'k' in row['rounding'] and row['rounding']['k'].update(
+                permitted=tables.expected('full')[place]['rounding']['k']//5+1)),
+             ['full sum-bf16 k one-token rows', 'full sum-bf16 k prompt rows']),
+            (everywhere('full', lambda place, row: 'moved' in row and row['moved'].update({'a-tf32.q': [0, row['moved']['a-tf32.q'][1], .5]})),
+             ['full a-tf32.q one-token rows', 'full a-tf32.q prompt rows']),
+            (everywhere('full', lambda place, row: 'focus' in row and row['focus'].__setitem__(0, 7)),
+             [f'full {name}.attention {kind} {rows}' for name in sorted(tables.FOCUS) for kind in ('global', 'local')
+              for rows in ('one-token rows', 'prompt rows')]),
+            (everywhere('fixture', lambda place, row: place.split()[1] == '1' and row['rounding']['down'].update(
+                permitted=tables.expected('fixture')[place]['rounding']['down']//2)),
+             ['fixture extra-adapter down one-token rows', 'fixture extra-adapter down prompt rows']))
+        self.assertEqual(tables.missing(facts()), [])
+        for change, wanted in cases:
+            with self.subTest(wanted[0]):
+                self.assertEqual(tables.missing(facts(change)), wanted)
+                # The verdict names the same kinds.
+                self.assertEqual([line for line in self.verdict(change)[0] if line.startswith(tables.UNMET)], [tables.UNMET + kind for kind in wanted])
+        broken = facts()
+        broken['full'].popitem()
+        with self.assertRaisesRegex(ValueError, 'missing'):
+            tables.missing(broken)
+        with self.assertRaisesRegex(ValueError, 'missing'):
+            tables.missing(dict(full=facts()['full']))
+
     def test_exempt_places_are_counted_for_each_broken_version(self):
         def change(report):
             for place in ('short 4 153-156', 'short 9 156-161'):
@@ -310,6 +356,19 @@ class Request(unittest.TestCase):
             # Changed code does not give a second run of the same document.
             with self.assertRaisesRegex(ValueError, 'used up'):
                 controller.unused(request(), ledger, files | {controller.CHILD: '0'*64}, work)
+
+    def test_a_stop_for_a_missing_kind_publishes_names_only_and_may_not_be_repeated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            controller.require_every_kind(out)
+            self.assertTrue(controller.repeat(request(), out, False)['may_repeat'])
+            self.assertFalse(controller.repeat(request(), out, True)['may_repeat'])
+            (out / 'missing.json').write_text(json.dumps(['full sum-bf16 k prompt rows', 'full sum-bf16 v prompt rows']))
+            with self.assertRaisesRegex(ValueError, '^no required place, nothing was graded: full sum-bf16 k prompt rows; full sum-bf16 v prompt rows$'):
+                controller.require_every_kind(out)
+            self.assertEqual(controller.repeat(request(), out, False),
+                             dict(rehearsal=False, marker_created=False, kinds_missing=True, may_repeat=False))
+            self.assertTrue(controller.repeat(request(rehearsal=True), out, True)['may_repeat'])
 
     def test_only_a_refused_correct_step_fails_a_rehearsal(self):
         found = ['native full x: 1 of 2 values refused', 'reference full x: 1 of 2 values refused', 'accepted full x: 0 of 2', 'no required place: full']
@@ -440,7 +499,7 @@ class Synthetic(unittest.TestCase):
             def record(adapter, *place):
                 events.append(adapter)
                 publish(adapter, *place)
-            result = self.child.grade(*self.model, self.folders, Path(tmp), lambda: events.append('marker'), record)
+            result = self.child.grade(*self.model, self.folders, Path(tmp), lambda: events.append('marker'), record, stop=True)
             lines = [json.loads(line) for line in log.read_text().splitlines()]
         self.assertEqual(events.count('marker'), 1)
         self.assertEqual(set(events[:events.index('marker')]), {'probe'})
@@ -448,6 +507,35 @@ class Synthetic(unittest.TestCase):
         self.assertEqual({(line['adapter'], line['place']): line['result'] for line in lines},
                          {(adapter, place): row for adapter, rows in places.items() for place, row in rows.items()})
         return result | dict(places=places)
+
+    def test_a_missing_kind_stops_the_reference_run_before_anything_is_graded(self):
+        names, check, tables_ = ['full sum-bf16 k prompt rows'], self.check, self.child.tables
+        def forbidden(*args, **kwargs):
+            raise AssertionError('graded or published something')
+        def grade(stop, **replaced):
+            with (tempfile.TemporaryDirectory() as tmp, self.torch.inference_mode(), mock.patch.object(tables_, 'missing', return_value=names),
+                  mock.patch.multiple(check, **replaced)):
+                return self.child.grade(*self.model, self.folders, Path(tmp), forbidden if stop else lambda: None,
+                                        forbidden if stop else lambda *place: None, stop=stop)
+        # Nothing that compares a result or computes a broken version may run before the stop.
+        graders = ('check_probe', 'check_capture', 'check_span', 'check_head', 'check_adapter', 'projection', 'rounding', 'broken_attention',
+                   'broken_packs', 'broken_adapters', 'refused', 'differs', 'outside', 'not_fp32', 'residual_limit')
+        self.assertEqual(grade(True, **dict.fromkeys(graders, forbidden)), dict(missing=names))
+        # A rehearsal goes on, and reports the same names.
+        calls = []
+        result = grade(False, check_probe=lambda *args: None, check_capture=lambda *args: calls.append(args[3]))
+        self.assertEqual((result['missing'], calls), (names, list(tables.ADAPTERS)))
+
+    def test_the_operands_decide_as_the_graded_run_does(self):
+        seen, missing = [], self.child.tables.missing
+        with mock.patch.object(self.child.tables, 'missing', lambda facts: seen.append(facts) or missing(facts)):
+            result = self.run_child()
+        self.assertEqual(result['missing'], [])
+        for adapter in tables.ADAPTERS:
+            for place, facts in seen[0][adapter].items():
+                row = result['places'][adapter][place]
+                self.assertEqual({key: dict(permitted=count['permitted'], factor=count['factor']) for key, count in row['rounding'].items()}, facts['rounding'])
+                self.assertEqual([row.get(name) for name in ('spread', 'focus', 'moved')], [facts.get(name) for name in ('spread', 'focus', 'moved')])
 
     def test_only_one_process_can_use_up_the_run(self):
         with tempfile.TemporaryDirectory() as tmp:

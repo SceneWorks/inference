@@ -42,6 +42,7 @@ use candle_quant_kernels::{
     NVFP4_GEMV_MAX_ROWS, NVFP4_GEMV_SRC,
 };
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 /// Every test here flips or depends on the process-wide GEMV switch: hold its lock (the guard
 /// restores the switch on drop).
@@ -469,7 +470,8 @@ const HALF_ULP: f64 = 1. / (1u64 << 24) as f64;
 const W4A16_CHAINS: (usize, usize) = (16, 8);
 const W4A4_CHAINS: (usize, usize) = (64, 1);
 
-/// `glimmer_nvfp4_lora_steps.lean_limit`: the largest one-sided error, `2u` of every partial sum.
+/// `glimmer_nvfp4_lora_steps.lean_limit`: root mean square, over column orders, of the one-sided
+/// error when each partial sum loses `2u` of itself. A single order can exceed it.
 fn lean_limit(peak: f64, norm: f64, k: usize, (products, lanes): (usize, usize)) -> f64 {
     let length = k.div_ceil(products * lanes);
     let steps = (length * lanes) as f64;
@@ -513,6 +515,7 @@ fn glimmer_rounding(
     let tiny = k as f64 * TINY;
     let (mut count, mut moved, mut signed, mut reaches) = (0usize, 0usize, 0f64, 0f64);
     let (mut square, mut to_bound, mut to_reach, mut leans) = (0f64, 0f64, 0f64, 0f64);
+    let mut variance = 0f64;
     for first in (0..n).step_by(ROW_TILE) {
         let outputs = ROW_TILE.min(n - first);
         let w: Vec<f64> = (first * k..(first + outputs) * k)
@@ -542,6 +545,9 @@ fn glimmer_rounding(
                 let steps = 4. * ((k - 1) as f64).sqrt() * (peak + norm[i].sqrt());
                 let lean = factor * lean_limit(peak, norm[i].sqrt(), k, chains);
                 let reach = U * factor * (steps + 6. * exact[i].abs()) + tiny + lean;
+                // The root mean square error that the rounding count passes to Chebyshev's bound.
+                let squares = (k - 1) as f64 * peak * peak + k as f64 * norm[i] / 4.;
+                variance += (U * factor * squares.sqrt() + lean).powi(2);
                 let (of_bound, of_reach) = if signs == Signs::Free {
                     // BF16 rounding hides the error, so only the cell of the result can be tested.
                     let ratio = |e: f64| {
@@ -578,13 +584,16 @@ fn glimmer_rounding(
     let mean = signed / reaches;
     let lean = signed / count as f64 / (square / count as f64).sqrt().max(1e-300);
     let of_lean = signed / leans;
-    // For ordinary sums an error is a whole BF16 step, so its mean says nothing about the sum.
-    let inside = to_bound <= 1. && to_reach <= 1. && (signs == Signs::Free || of_lean.abs() <= 1.);
+    let of_rms = (square / variance).sqrt();
+    // For ordinary sums an error is a whole BF16 step, so neither says anything about the sum.
+    let typical = signs == Signs::Free || (of_lean.abs() <= 1. && of_rms <= 1.);
+    let inside = to_bound <= 1. && to_reach <= 1. && typical;
     let report = json!({
         "values": count, "moved": moved, "inside_the_bound": to_bound <= 1.,
         "inside_the_reach": to_reach <= 1., "max_error_over_bound": to_bound,
         "max_error_over_reach": to_reach, "mean_error_over_mean_reach": mean,
         "mean_error_over_mean_lean_limit": of_lean, "mean_error_over_rms_error": lean,
+        "rms_error_over_rms_limit": of_rms,
     });
     (report, inside)
 }
@@ -672,6 +681,67 @@ fn lora_rounding(device: &Device, k: usize, rows: usize, signs: Signs) -> Vec<(V
         .collect()
 }
 
+/// The activation rows of one cuBLASLt product for the registered prompts. The decoder cuts a prompt
+/// into blocks of 256 rows and at each image and video. The loader accepts up to 1,024 rows, so the
+/// whole prompts in tiles of that size are here too, although the decoder never sends them.
+fn prompt_rows() -> BTreeSet<usize> {
+    const BLOCK: usize = candle_layers::attention::EAGER_ATTN_QUERY_CHUNK_SIZE;
+    const TILE: usize = candle_llm::modelopt::glimmer::MAX_ACTIVATION_ROWS;
+    let text = include_str!("../../testdata/glimmer/reference_inputs.json");
+    let cases: Value = serde_json::from_str(text).unwrap();
+    let mut rows = BTreeSet::new();
+    let mut cut = |from: usize, to: usize, size: usize| {
+        rows.extend((from..to).step_by(size).map(|start| size.min(to - start)));
+    };
+    for case in cases.as_array().unwrap() {
+        let (prompt, mut at) = (case["input_ids"].as_array().unwrap().len(), 0);
+        cut(0, prompt, TILE);
+        for item in case["media"].as_array().unwrap() {
+            let ranges: Vec<[usize; 2]> =
+                serde_json::from_value(item["token_ranges"].clone()).unwrap();
+            for [start, stop] in ranges {
+                cut(at, start, BLOCK);
+                cut(start, stop, BLOCK);
+                at = stop;
+            }
+        }
+        cut(at, prompt, BLOCK);
+    }
+    rows
+}
+
+#[test]
+fn the_registered_prompts_give_these_product_sizes() {
+    let blocks = [2, 7, 8, 9, 57, 150, 156, 157, 206, 212, 256];
+    let tiles = [156, 159, 176, 206, 313, 724, 777, 1024];
+    assert_eq!(prompt_rows(), blocks.into_iter().chain(tiles).collect());
+}
+
+/// Errors with random signs have no mean, so only their root mean square can refuse them.
+#[test]
+fn the_rms_limit_refuses_errors_without_a_mean() {
+    // Enough blocks that every output has a similar norm.
+    let shape = (16, 4096, 8);
+    for (signs, chains) in [(Signs::Mixed, W4A4_CHAINS), (Signs::Ramp, W4A16_CHAINS)] {
+        let o = operands(shape.0, shape.1, shape.2, true, signs);
+        let run = |size: f64| {
+            let got: Vec<_> = (0..shape.0 * shape.2)
+                .map(|i| if (i + i / 16) % 2 == 0 { size } else { -size })
+                .collect();
+            glimmer_rounding(&o, shape, signs, chains, &got)
+        };
+        let of = |report: &Value, name: &str| report[name].as_f64().unwrap().abs();
+        let unit = 1e-9;
+        let scale = unit / of(&run(unit).0, "rms_error_over_rms_limit");
+        assert!(run(0.9 * scale).1);
+        let (report, inside) = run(1.1 * scale);
+        assert!(!inside);
+        assert_eq!(report["inside_the_bound"], true);
+        assert_eq!(report["inside_the_reach"], true);
+        assert!(of(&report, "mean_error_over_mean_lean_limit") < 1e-6);
+    }
+}
+
 /// Every generated activation is a BF16 value, so the device multiplies what the FP64 result uses.
 #[test]
 fn glimmer_operands_hold_bf16_activations() {
@@ -692,7 +762,8 @@ fn glimmer_operands_hold_bf16_activations() {
 /// product. NVIDIA leaves the order and rounding of tensor-core sums unspecified, so section 3 allows
 /// errors that lean. The FP32 product `A x` of section 4 is measured beside them.
 ///
-/// The limits of the second draft, fixed before its first run:
+/// The limits. The first four were fixed before the second draft's first run, the last with the row
+/// counts of [`prompt_rows`] before the third:
 ///
 /// 1. every error is at most the worst case `B`, with `2u` for each rounding;
 /// 2. every error is at most the reach of the rounding count, `4 u sqrt(K-1) (peak + norm(p))` plus
@@ -700,7 +771,10 @@ fn glimmer_operands_hold_bf16_activations() {
 ///    magnitudes, or `|y|`;
 /// 3. the signed mean error is at most the mean of [`lean_limit`];
 /// 4. for `A x`, every error is at most `h`'s bound and the signed mean at most an eighth of the
-///    mean reach without a lean: FP32 arithmetic must round to nearest.
+///    mean reach without a lean: FP32 arithmetic must round to nearest;
+/// 5. for exact sums of 0, the root mean square error is at most the root mean square of
+///    `u sqrt((K-1) peak^2 + K norm(p)^2 / 4) + lean`, which the rounding count passes to
+///    Chebyshev's bound. Errors toward zero cancel in the mean of limit 3 when signs are random.
 #[test]
 #[ignore = "model inference; explicit model workflow only"]
 fn gemv_and_cublaslt_errors_stay_inside_the_glimmer_bound() {
@@ -721,8 +795,12 @@ fn gemv_and_cublaslt_errors_stay_inside_the_glimmer_bound() {
         ("mlp.gate_proj", 19_968, 6656, true),
         ("mlp.down_proj", 6656, 19_968, true),
     ] {
+        let mut counts = BTreeSet::from([1, 8, 256]);
+        if packed {
+            counts.append(&mut prompt_rows());
+        }
         for signs in [Signs::Mixed, Signs::Ramp, Signs::Free] {
-            for rows in [1, 8, 256] {
+            for &rows in &counts {
                 let o = operands(n, k, rows, packed, signs);
                 let weight = context
                     .stage_nvfp4(n, k, GLIMMER_GLOBAL, |r| {

@@ -26,8 +26,9 @@ W4A16, W4A4 = (16, 8), (64, 1)
 
 
 def lean_limit(size, norm, k, chains):
-    """Root mean square, over column orders, of the largest one-sided error: 2u of every partial sum.
+    """Root mean square, over column orders, of the one-sided error when each partial sum loses 2u of itself.
 
+    It is no maximum: a single order can exceed it. The count needs only the root mean square, by Chebyshev's bound.
     `size` is the magnitude of the exact sum. Partial sum m of a chain holds the share m/steps of all products, where
     `steps` counts the instructions of all chains.
     """
@@ -47,9 +48,27 @@ def activation(q, ref, x, key):
     return (decoded * q.e4m3(x[key+'.scales']).unsqueeze(-1)).flatten(1), None
 
 
+def chains_of(key):
+    return W4A4 if key in tables.PACKED else W4A16
+
+
 def factor(ref, name, packed):
     value = ref.scalars[name + '.weight_scale_2']
     return value * ref.scalars[name + '.input_scale'] if packed else value
+
+
+def product(wide, weight, scale):
+    """The exact product of FP64 operands and the norm of its terms, both with the factor."""
+    return wide @ weight * scale, (wide.square() @ weight.square()).sqrt() * scale
+
+
+def product_facts(torch, ref, name, operand, chains, scale):
+    """The permitted count of one product and its factor. Both depend on its operands alone."""
+    n, k = ref.dense[name + '.weight'][1]
+    wide = operand.double()
+    parts = [product(wide, ref.matrix(name, slice(first, min(n, first+WEIGHT_TILE))).double().T, scale) for first in range(0, n, WEIGHT_TILE)]
+    exact, norm = (torch.cat(part, 1) for part in zip(*parts))
+    return dict(permitted=rounding_limit(torch, exact, norm, k, chains)[0], factor=float(scale))
 
 
 def projection(torch, ref, name, operand, scale):
@@ -64,9 +83,10 @@ def projection(torch, ref, name, operand, scale):
         partial = torch.zeros_like(total)
         for step in tiles @ split:
             partial = (partial + step).bfloat16().float()
-        parts.append((wide @ weight * scale,
+        value, size = product(wide, weight, scale)
+        parts.append((value,
                       (wide.abs() @ weight.abs() * gamma(2*(k+4)) + k*TINY) * scale + TINY,
-                      (wide.square() @ weight.square()).sqrt() * scale,
+                      size,
                       (total.bfloat16().float() * scale).bfloat16(),
                       (partial * scale).bfloat16(),
                       total.bfloat16()))
@@ -356,11 +376,23 @@ def check_span(q, ref, slots, adapter, x, layer, start, history):
         if adapter == 'fixture' and (layer, key) == tables.EXTRA:
             extra = branch(x[tables.INPUT[key]], *slots[tables.LAYERS[-1], key])[1]
             wrong['extra-adapter'] = (sealed[key].float() + extra).bfloat16()
-        counts[key] = rounding(torch, limit, norm, operand.shape[1], W4A4 if key in tables.PACKED else W4A16, scale, base,
-                               sealed[key], wrong)
+        counts[key] = rounding(torch, limit, norm, operand.shape[1], chains_of(key), scale, base, sealed[key], wrong)
         if (layer, key) in adapted:
             check_adapter(torch, q, slots, adapter, layer, key, x, packed, native, reference, controls, movement)
     return dict(native=native, reference=reference, controls=controls, rounding=counts, moved=movement, **spread)
+
+
+def span_facts(q, ref, slots, adapter, x, layer, start, history):
+    """What decides at one place which broken versions must be refused. It reads operands and grades nothing."""
+    torch, prefix, adapted = q.torch, f'model.language_model.layers.{layer}.', tables.targets(adapter)
+    window = ref.text['sliding_window'] if ref.text['layer_rope_theta'][layer] else None
+    _, spread = attention_limit(torch, x['q_rope'].reshape(len(x['input']), -1, 128), *history, start, window)
+    return dict(
+        spread, rounding={key: product_facts(torch, ref, prefix + module, activation(q, ref, x, key)[0], chains_of(key),
+                                             factor(ref, prefix + module, key in tables.PACKED)) for key, module in tables.MODULES.items()},
+        moved={f'{name}.{key}': moved(torch, x[tables.INPUT[key]], slots[layer, key][0], name)
+               for key in tables.MODULES if (layer, key) in adapted
+               for name in tables.adapter_controls(adapter, layer, key) if name in tables.RARE})
 
 
 def check_head(q, ref, x):
@@ -465,6 +497,39 @@ def verify_chain(folder, adapter):
                         tables.fail(f'the input of {name} row {row} is not the vision tower output')
 
 
+def head_places(q, adapter, folder, name, case):
+    """[place, operands] of the final norm and the head."""
+    read, count = reader(q, folder, name), steps.predictors(case)
+    x = dict(norm=read('head.norm', tables.WIDTHS['input']), logits=read('logits', tables.VOCABULARY),
+             tap=reader(q, folder, f'{name}.{tables.DECODER_LAYERS-1}')('tap', tables.WIDTHS['tap'])[-count:])
+    for start, stop in tables.head_groups(case):
+        yield f'{name} head {start}-{stop}', {key: value[start:stop] for key, value in x.items()}
+
+
+def layer_places(q, adapter, folder, name, case, layer):
+    """[place, operands, first row, keys and values of all rows] of one decoder layer."""
+    x = load(q, folder, adapter, name, layer)
+    history = tuple(x[key].reshape(len(x[key]), -1, 128) for key in tables.HISTORY)
+    saved = [row for start, stop in tables.spans(adapter, name, layer) for row in range(start, stop)]
+    for start, stop in tables.groups(case, tables.spans(adapter, name, layer)):
+        at = saved.index(start)
+        yield f'{name} {layer} {start}-{stop}', {
+            key: value[start:stop] if key in tables.HISTORY else value if key.endswith('.globals') else value[at:at+stop-start]
+            for key, value in x.items()}, start, history
+
+
+def capture_facts(q, ref, slots, adapter, folder):
+    """{place: facts} of one adapter, for `tables.missing`. No refusal is counted and no broken version is computed."""
+    facts = {}
+    for name, case in tables.frozen(adapter).items():
+        for place, x in head_places(q, adapter, folder, name, case):
+            facts[place] = dict(rounding=dict(head=product_facts(q.torch, ref, 'lm_head', x['norm'].float(), W4A16, factor(ref, 'lm_head', False))))
+        for layer in tables.layers(adapter, name):
+            for place, x, start, history in layer_places(q, adapter, folder, name, case, layer):
+                facts[place] = span_facts(q, ref, slots, adapter, x, layer, start, history)
+    return facts
+
+
 def check_capture(q, ref, slots, adapter, folder, publish):
     """Every place of one adapter. publish(adapter, place, result) keeps each finished place."""
     torch = q.torch
@@ -477,20 +542,11 @@ def check_capture(q, ref, slots, adapter, folder, publish):
             if text:
                 publish(adapter, f'{name} embedding {start}-{stop}', dict(
                     steps.check_embedding(q, ref, first[[rows.index(row) for row in text]], tokens[text]), rounding={}))
-        read, count = reader(q, folder, name), steps.predictors(case)
-        x = dict(norm=read('head.norm', tables.WIDTHS['input']), logits=read('logits', tables.VOCABULARY),
-                 tap=reader(q, folder, f'{name}.{tables.DECODER_LAYERS-1}')('tap', tables.WIDTHS['tap'])[-count:])
-        for start, stop in tables.head_groups(case):
-            publish(adapter, f'{name} head {start}-{stop}', check_head(q, ref, {key: value[start:stop] for key, value in x.items()}))
+        for place, x in head_places(q, adapter, folder, name, case):
+            publish(adapter, place, check_head(q, ref, x))
         for layer in tables.layers(adapter, name):
-            x = load(q, folder, adapter, name, layer)
-            history = tuple(x[key].reshape(len(x[key]), -1, 128) for key in tables.HISTORY)
-            saved = [row for start, stop in tables.spans(adapter, name, layer) for row in range(start, stop)]
-            for start, stop in tables.groups(case, tables.spans(adapter, name, layer)):
-                at = saved.index(start)
-                part = {key: value[start:stop] if key in tables.HISTORY else value if key.endswith('.globals')
-                        else value[at:at+stop-start] for key, value in x.items()}
-                publish(adapter, f'{name} {layer} {start}-{stop}', check_span(q, ref, slots, adapter, part, layer, start, history))
+            for place, x, start, history in layer_places(q, adapter, folder, name, case, layer):
+                publish(adapter, place, check_span(q, ref, slots, adapter, x, layer, start, history))
             print(f'checked {adapter} {name} layer {layer}', flush=True)
 
 

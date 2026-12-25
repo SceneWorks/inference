@@ -208,11 +208,12 @@ def random_media(self, item):
     return torch.randn((rows, tables.WIDTHS['input']), generator=random, device=bf16.DEVICE).bfloat16()
 
 
-def grade(cfg, weights, scalars, folders, work, started, publish):
+def grade(cfg, weights, scalars, folders, work, started, publish, stop):
     """Capture both adapters and run the probe, then call `started` once and check every place.
 
     Everything that can fail without a graded model value happens before `started`. publish(adapter, place, result) keeps
-    each finished place.
+    each finished place. If the operands leave a kind of broken version without a required place, `stop` says whether to
+    return only the names of these kinds, before anything is graded or published.
     """
     parts = cfg, weights, torch.bfloat16, tables.BUILD, tables.MODE, scalars
     ref, files, ratios, factors, passes = quant.QuantReference(*parts), {}, {}, {}, 0
@@ -240,12 +241,15 @@ def grade(cfg, weights, scalars, folders, work, started, publish):
             base, residual = (read(f'{key}.{plane}', tables.shape_of(key)[0]).double().square().mean().sqrt().item() for plane in ('base', 'residual'))
             ratios[adapter][f'{layer}.{key}'] = residual/base
         del capture, plain, slots
+    missing = tables.missing({adapter: check.capture_facts(quant, ref, factors[adapter], adapter, work / adapter) for adapter in tables.ADAPTERS})
+    if missing and stop:
+        return dict(missing=missing)
     check.check_probe(quant, lambda *operands: check.sealed_probe(quant, *operands), publish)
     started()
     for adapter in tables.ADAPTERS:
         check.check_capture(quant, ref, factors[adapter], adapter, work / adapter, publish)
         shutil.rmtree(work / adapter)
-    return dict(files=files, residual_to_base=ratios, passes=passes)
+    return dict(files=files, residual_to_base=ratios, passes=passes, missing=missing)
 
 
 def publisher(path, report):
@@ -304,8 +308,12 @@ def main(plan_path, paths_path, out):
     work.mkdir()
     places = {}
     result = grade(cfg, weights, scalars, dict(fixture=fmt.DATA / 'peft/nvfp4', full=full), work,
-                   lambda: mark(Path(paths['marker']), paths['run']), publisher(out / 'places.jsonl', places))
+                   lambda: mark(Path(paths['marker']), paths['run']), publisher(out / 'places.jsonl', places),
+                   stop=not plan['request']['rehearsal'])
     del reserve
+    if 'passes' not in result:
+        write(out / 'missing.json', result['missing'])
+        return
     passes = result.pop('passes')
     shutil.rmtree(work)
     shutil.rmtree(full)

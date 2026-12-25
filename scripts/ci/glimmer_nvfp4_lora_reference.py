@@ -30,7 +30,8 @@ CALLER, FIELD = quant.CALLER_WORKFLOW, 'glimmer_qualification_request'
 WORKFLOW = f'.github/workflows/{SELECTION}.yml'
 CHILD = 'scripts/ci/glimmer_nvfp4_lora_model.py'
 OWN = (tables.DOCUMENT, WORKFLOW, CHILD, 'scripts/ci/glimmer_nvfp4_lora.py', 'scripts/ci/glimmer_nvfp4_lora_steps.py',
-       'scripts/ci/glimmer_nvfp4_lora_reference.py', 'scripts/tests/test_glimmer_nvfp4_lora.py')
+       'scripts/ci/glimmer_nvfp4_lora_reference.py', 'scripts/tests/test_glimmer_nvfp4_lora.py',
+       'crates/llm/candle-llm/tests/nvfp4_gemv.rs')
 # Everything the job computes with, reads or is guarded by. A test compares this with the imports and the files it opens.
 CLOSURE = tuple(dict.fromkeys((
     *OWN, *(f'scripts/ci/{name}.py' for name in (
@@ -104,6 +105,20 @@ def unused(request, ledger, files, work):
 def used_up(marker, run):
     """Whether this run created the marker. Another run may have created it first."""
     return marker is not None and marker.exists() and json.loads(marker.read_bytes()) == run
+
+
+def require_every_kind(out):
+    """Stop if the child found a kind of broken version without a required place. It then graded nothing."""
+    path = out / 'missing.json'
+    if path.exists():
+        raise ValueError('no required place, nothing was graded: ' + '; '.join(json.loads(path.read_bytes())))
+
+
+def repeat(request, out, marked):
+    """Section 9: whether this run may be repeated. The same operands leave the same kinds without a required place."""
+    kinds = (out / 'missing.json').exists()
+    return dict(rehearsal=request['rehearsal'], marker_created=marked, kinds_missing=kinds,
+                may_repeat=request['rehearsal'] or not (marked or kinds))
 
 
 def plan(request, source):
@@ -197,6 +212,7 @@ def execute(document):
         env.update(PYTORCH_ALLOC_CONF='backend:native', CUBLAS_WORKSPACE_CONFIG=':4096:8', NVIDIA_TF32_OVERRIDE='0')
         argv = [sys.executable, '-I', str(ROOT / CHILD), str(work / 'plan.json'), str(work / 'paths.json'), str(out)]
         supervision = guarded(argv, 'candle-cuda', load_policy(work / 'policy.json'), work, env, label='nvfp4-lora')
+        require_every_kind(out)
         device, report = (json.loads((out / name).read_bytes()) for name in ('device.json', 'report.json'))
         verify_execution(document, device, supervision, argv)
         if not used_up(marker, run):
@@ -206,6 +222,8 @@ def execute(document):
         if plan(request, source) != document:
             raise ValueError('the NVFP4 LoRA source changed during execution')
         found, exempt = tables.verdict(report['places'])
+        if [line for line in found if line.startswith(tables.UNMET)] != [tables.UNMET + kind for kind in report['missing']]:
+            raise ValueError('the operands and the verdict disagree about the required places')
         write(out / 'receipt.json', dict(
             schema=tables.SCHEMA, plan=document, plan_sha256=quant.plan_sha256(document), run_id=run_id, run_attempt=attempt,
             rehearsal=request['rehearsal'], accepted=not blockers(request, found), failures=found, exempt=exempt,
@@ -224,8 +242,7 @@ def execute(document):
             write_unaccepted_record(failure, kind=SELECTION, coordinate=coordinate, error=error)
         else:
             write(failure, dict(accepted=False, kind=SELECTION, coordinate=coordinate, failure=type(error).__name__, message=str(error)[:2000]))
-        # Section 9: a reference run may be repeated only if it did not create the marker.
-        write(out / 'repeat.json', dict(rehearsal=request['rehearsal'], marker_created=used_up(marker, run)))
+        write(out / 'repeat.json', repeat(request, out, used_up(marker, run)))
         raise
     finally:
         for name in ('capture', 'full-adapter'):
