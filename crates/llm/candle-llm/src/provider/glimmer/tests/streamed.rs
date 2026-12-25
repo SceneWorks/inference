@@ -62,6 +62,11 @@ fn passes(
     }
 }
 
+/// A prompt with a tile more than the budget of one pass holds the rows of.
+fn beyond_one_pass() -> usize {
+    free_bytes(false) / held_bytes(1, 0) + GLIMMER_BLOCK
+}
+
 /// The real prefills over a streamed stack that counts its passes. It has no layers, so nothing
 /// learned runs.
 #[test]
@@ -74,6 +79,7 @@ fn glimmer_streamed_prefill_reads_the_layers_once_for_many_tiles() {
         (2048, 0, &[], 1),
         // A snapshot inside a pass does not end it.
         (2048, 0, &[1792], 1),
+        (beyond_one_pass(), 0, &[], 2),
         (17_161, 0, &[], 3),
         (17_161, 0, &[1024, 16_896], 3),
         // After a prefix-cache hit.
@@ -171,6 +177,7 @@ fn glimmer_streamed_passes_hold_rows_inside_the_price() {
     for (prompt, captures, plain, drafted) in [
         ((156, &[][..], 0), &[][..], 1, 1),
         ((2048, &[], 0), &[], 1, 2),
+        ((beyond_one_pass(), &[], 0), &[], 2, 2),
         ((17_161, &[], 0), &[], 3, 3),
         ((17_161, &[], 0), &[1024, 16_896], 3, 4),
         ((17_161, &[], 16_896), &[], 1, 1),
@@ -232,8 +239,10 @@ fn bytes(t: &Tensor) -> Vec<u8> {
     out
 }
 
-/// The last logits and every layer's K/V.
+/// The last logits and every layer's K/V. Equal bits of NaN would prove nothing.
 fn left(logits: &Tensor, cache: &StepKvCache) -> Vec<Vec<u8>> {
+    let values = logits.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+    assert!(values.iter().all(|value| value.is_finite()));
     let mut left = vec![bytes(logits)];
     for layer in 0..KvCache::num_layers(cache) {
         let (k, v) = cache.layer_kv(layer).unwrap().unwrap();
@@ -427,6 +436,15 @@ fn glimmer_streamed_prefill_matches_resident_layers_on_cuda() {
     println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::streamed::glimmer_streamed_prefill_matches_resident_layers_on_cuda");
 }
 
+/// Print the outcome of a comparison before it can fail, so that the log of a failed run shows the
+/// ones before it.
+#[cfg(feature = "cuda")]
+fn compared(case: &str, resident: &[Vec<u8>], streamed: &[Vec<u8>]) {
+    let same = resident == streamed;
+    println!("GLIMMER_STREAMED_BITS {case}: same {same}");
+    assert!(same, "{case}");
+}
+
 /// The 52 layers, heads and windows of the shipped model with narrow random weights leave the bits
 /// of resident layers in every K/V format.
 #[cfg(feature = "cuda")]
@@ -491,26 +509,37 @@ fn every_kv_format_matches(device: &Device) {
             let (streamed, snapshots) = run(&models[1], free, 0, None);
             let after = [seen.passes(), seen.layers_materialized()];
             let read = [after[0] - before[0], after[1] - before[1]];
+            compared(
+                &format!("{mode:?} in {passes} passes"),
+                &resident,
+                &streamed,
+            );
             assert_eq!(read, [passes, 52 * passes]);
-            assert!(resident == streamed, "{mode:?} in {passes} passes");
             assert_eq!(snapshots.len(), 2);
             for snapshot in snapshots {
                 let at = snapshot.len();
                 let (warm, _) = run(&models[1], free, at, Some(snapshot));
-                assert!(resident == warm, "{mode:?} from {at}");
+                compared(
+                    &format!("{mode:?} in {passes} passes, from {at}"),
+                    &resident,
+                    &warm,
+                );
             }
         }
     }
 }
 
-/// Four layers of the full width, three local and one global, prefill 7,000 tokens in two passes.
+/// Four layers of the full width, three local and one global, prefill a prompt in two passes, the
+/// first of which holds as many tiles as the budget allows.
 /// The CUDA pool never holds more for this than the price of the request, waiting rows and the
 /// loaded layer included. Adapter factors on a local and the global layer change neither that nor
 /// that the bits are those of resident layers.
 #[cfg(feature = "cuda")]
 fn full_width_stays_inside_its_price(device: &Device) {
     use candle_quant_kernels::cuda_mempool::MemPool;
-    const PROMPT: usize = 7000;
+    let prompt = beyond_one_pass();
+    let planned = passes((prompt, &[], 0), &[], free_bytes(false), None);
+    assert_eq!(planned.len(), 2);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("model.safetensors");
     let mut cfg = four_layers(g::SLIDING_WINDOW);
@@ -528,11 +557,11 @@ fn full_width_stays_inside_its_price(device: &Device) {
     });
     drop(made);
     let mut streamed = streamed(&path, &cfg, &tensors, device);
-    let ids: Vec<i32> = (0..PROMPT as i32)
+    let ids: Vec<i32> = (0..prompt as i32)
         .map(|i| (i % 997 + i / 7) % 128)
         .collect();
     let run = |model: &CausalLm| {
-        let mut cache = model.new_static_cache(PROMPT + 1).unwrap();
+        let mut cache = model.new_static_cache(prompt + 1).unwrap();
         let prefilled = __model_proof_output!(
             prefill(
                 model,
@@ -560,7 +589,7 @@ fn full_width_stays_inside_its_price(device: &Device) {
         if !adapted.is_empty() {
             llama::attach_random_glimmer_lora(&mut streamed, adapted).unwrap();
         }
-        let price = request_bytes(&streamed, DecodeRoute::PLAIN_ENGINE, PROMPT, 1, 0).unwrap();
+        let price = request_bytes(&streamed, DecodeRoute::PLAIN_ENGINE, prompt, 1, 0).unwrap();
         // The price also has five FP32 rows of logits, which are narrower here.
         let price = price - 4 * 5 * (g::VOCAB_SIZE - 128) as u64;
         let seen = streamed.stream_observation().unwrap();
@@ -576,15 +605,17 @@ fn full_width_stays_inside_its_price(device: &Device) {
         let held = pool.reserved_high().unwrap().max(pool.reserved().unwrap()) - used;
         let live = pool.used_high().unwrap() - used;
         drop(kept);
-        // The counters see the layer that is loaded.
-        assert!(live > LAYER_BYTES as u64, "{live}");
-        assert_eq!(seen.passes() - before, 2);
+        let read = seen.passes() - before;
         println!(
             "GLIMMER_STREAMED_POOL {}",
-            serde_json::json!({"prompt_tokens": PROMPT, "adapted_layers": adapted,
+            serde_json::json!({"prompt_tokens": prompt, "adapted_layers": adapted,
                 "price_bytes": price, "pool_peak_bytes": held, "live_peak_bytes": live,
-                "waiting_row_bytes": held_bytes(27 * GLIMMER_BLOCK, 0)})
+                "waiting_row_bytes": held_bytes(planned[0][planned[0].len() - 1], 0),
+                "passes": read, "used_before_bytes": used})
         );
+        // The counters see the layer that is loaded.
+        assert!(live > LAYER_BYTES as u64, "{live}");
+        assert_eq!(read, planned.len());
         if held > price {
             over.push((adapted, held, price));
         }
@@ -597,7 +628,11 @@ fn full_width_stays_inside_its_price(device: &Device) {
             llama::attach_random_glimmer_lora(&mut resident, adapted).unwrap();
         }
         let (logits, cache) = run(&resident);
-        assert!(&left(&logits, &cache) == streamed, "adapted {adapted:?}");
+        compared(
+            &format!("full width, adapted layers {adapted:?}"),
+            &left(&logits, &cache),
+            streamed,
+        );
     }
     assert!(results[0] != results[1], "the factors changed nothing");
     assert!(

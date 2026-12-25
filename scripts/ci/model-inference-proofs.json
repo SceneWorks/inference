@@ -324634,7 +324634,7 @@
       "cuda",
       "model-inference-proof"
     ],
-    "fixture_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed.rs::provider::glimmer::tests::streamed::glimmer_streamed_prefill_matches_resident_layers_on_cuda; source setup helpers=every_kv_format_matches,full_width_stays_inside_its_price,synthetic_weights,four_layers,weights_of,streamed,resident,left,set_glimmer_mode,attach_random_glimmer_lora; random BF16 weights of 52 layers with narrow rows, a 2,600-token prompt, K/V in BF16, INT4 and NVFP4; generated BF16 weights of 4 full-width layers, a 7,000-token prompt, FP32 adapter factors of rank 4 on layers 1 and 3",
+    "fixture_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed.rs::provider::glimmer::tests::streamed::glimmer_streamed_prefill_matches_resident_layers_on_cuda; source setup helpers=every_kv_format_matches,full_width_stays_inside_its_price,compared,beyond_one_pass,synthetic_weights,four_layers,weights_of,streamed,resident,left,set_glimmer_mode,attach_random_glimmer_lora; random BF16 weights of 52 layers with narrow rows, a 2,600-token prompt, K/V in BF16, INT4 and NVFP4; generated BF16 weights of 4 full-width layers, a prompt one tile longer than one pass holds, FP32 adapter factors of rank 4 on layers 1 and 3",
     "configuration_source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed.rs::provider::glimmer::tests::streamed::glimmer_streamed_prefill_matches_resident_layers_on_cuda",
     "required_environment": [],
     "device_witness": "Successful prefill logits on the CUDA device before the bits of the streamed and resident routes are compared and the pool counters with the price",
