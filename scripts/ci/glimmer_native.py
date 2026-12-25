@@ -60,6 +60,27 @@ SAMPLE_POLICY = dict(temperature=1.0, top_k=64, top_p=.95, presence_penalty=0.,
 SAMPLE_LIMITS = dict(js=.005, total_variation=.05, sampled_logprob_abs=.15, observed_logprob_abs=.001)
 
 
+# The owner's decision of 2026-12-25: the layer check replaces the whole-model limits of this mode only (nvfp4_lora_layers_v1.md, section 1).
+LAYER_CHECKED=('candle-cuda','nvfp4','mixed-bf16kv')
+WHOLE_MODEL=dict(limits='v2',verdict='replaced',requires='glimmer-nvfp4-lora-layers-v1')
+
+
+def layer_checked(request):
+    """An adapter without a draft model on NVFP4 with BF16 K/V, graded without v3 limits."""
+    return (tuple(request[key] for key in ('backend','build','mode'))==LAYER_CHECKED and request['adapter_origin'] is not None
+            and request['draft_tier'] is None and request.get(pass_rules.FIELD) is None)
+
+
+def require_decisive(versions):
+    """What still refuses in the layer-checked mode: the vision tower's limits and the top token. Other misses are recorded."""
+    rejected={version:[key for key,value in versions.items() if not value[version]['accepted']] for version in ('v1','v2')}
+    print(json.dumps(dict(whole_model_limits='replaced',compared=len(versions),rejected=rejected)),flush=True)
+    wrong=[key for key in rejected['v2'] if key.endswith('.projection') or 'top_id' in versions[key]['v2']['rejected_by']]
+    if wrong:
+        raise ValueError(f"native output fails the vision tower limits or the top-token check: {', '.join(wrong[:8])}")
+    return rejected
+
+
 def selection(kind):
     if kind not in (*KINDS,'bf16'):  # glimmer_bf16_native.py shares this module's route checks
         raise ValueError('unknown native Glimmer qualification profile')
@@ -178,8 +199,10 @@ def exact_request(kind, request, source):
     if policy['backend'] != native.POLICY_BACKENDS[request['backend']] or request['build'] not in proof['builds']:
         raise ValueError('native model/backend/device policy mismatch')
     quant_native.check_placement(request,policy)
-    variants.requested(request)
+    bound=variants.requested(request)
     pass_rules.requested(request)
+    if layer_checked(request) and bound is None:
+        raise ValueError('LoRA on NVFP4 with BF16 K/V still needs its v2 limits for the vision tower and the top token')
     for field in ('bf16_reference','base_reference'):
         adapter_ctrl.validate_coordinate(request[field])
     if request['build']=='bf16' and request['base_reference']!=request['bf16_reference']:
@@ -537,6 +560,7 @@ def versioned_rows(document,path,roots,case,key,limits):
 def target_comparison(document,output,roots,*,diagnostics=None,rows=None,bindings=None,limits=None,graded=None):
     request=document['request']
     variants.require_bound(request,limits)
+    replaced=layer_checked(request)
     results=[]
     versions={}
     for case in quant_art.cases():
@@ -557,14 +581,17 @@ def target_comparison(document,output,roots,*,diagnostics=None,rows=None,binding
                 if record[key]['bf16_fidelity'] is None:
                     del record[key]['bf16_fidelity']
         results.append(record)
-    rejected={} if limits is None else dict(limits_rejected=variants.require_native(versions))
+    rejected={} if limits is None else dict(limits_rejected=(require_decisive if replaced else variants.require_native)(versions))
+    if replaced:
+        rejected['whole_model_misses']=limit_misses(document,output,roots,limits)
     if document['adapter'] is not None:
         witness=adapter_art.verify_witnesses(output,document['adapter'],adapter_fmt.DATA/'peft'/document['adapter']['origin'])
         # Recompute residuals from the actual native original input and sealed
         # factor bytes, then compare all four observed planes with the separate
         # real short-case adapter oracle. This rules out an arbitrary probe input.
         # Sealed v3 limits replace this comparison. Their grade already reports its verdict.
-        for name,planes in adapter_fmt.witness_shapes().items() if graded is None else ():
+        # The layer check replaces it too: `whole_model_misses` lists these planes.
+        for name,planes in adapter_fmt.witness_shapes().items() if graded is None and not replaced else ():
             errors={}
             for plane,shape in planes.items():
                 filename=adapter_art.witness_file(name,plane)
@@ -1284,11 +1311,13 @@ def acceptance(kind,document,result,run,attempt,execution):
     request=document['request']; model=document['model']; draft=document['draft']; adapter=document['adapter']
     # These are derived only after raw matrices, actual producer/reader observations,
     # generation controls, post-execution source identity and resource receipts pass.
-    value=dict(schema=f'glimmer-{kind}-receipt-v1',accepted=True,source_sha=document['source']['revision'],
+    # A completed run of the layer-checked mode is not accepted alone. It names the check that decides.
+    replaced=dict(whole_model_limits=WHOLE_MODEL) if layer_checked(request) else {}
+    value=dict(schema=f'glimmer-{kind}-receipt-v1',accepted=not replaced,**replaced,source_sha=document['source']['revision'],
                run_id=run,run_attempt=attempt,backend=request['backend'],build=request['build'],mode=request['mode'],
                adapter_digest=request['adapter_digest'],base_revision=model['revision'],base_config_sha256=model['sha256']['config.json'],
                draft_revision=draft['revision'] if draft else None,device=execution['actual_devices'][0],
-               body_completed=execution['body_completed']==1,target_parity=True,cache_isolation=True)
+               body_completed=execution['body_completed']==1,target_parity=not replaced,cache_isolation=True)
     if draft is not None:
         value.update(draft_parity=result['draft'] is not None,rollback=result['generation']['rollback'] is not None)
     if adapter is not None:
@@ -1490,7 +1519,7 @@ def execute(kind,document):
                      input_assessment=inputs,result=result,files=files,**named)
         write(out/'receipt.json',receipt)
         verify_directory(kind,out,document,roots,run,attempt,limits,v3)
-        print(json.dumps(dict(accepted=True,source=source,profile=prefix,run_id=run,run_attempt=attempt,backend=backend,build=request['build'],mode=request['mode'])))
+        print(json.dumps(dict(accepted=receipt['accepted'],source=source,profile=prefix,run_id=run,run_attempt=attempt,backend=backend,build=request['build'],mode=request['mode'])))
     except Exception as error:
         (out/'receipt.json').unlink(missing_ok=True)
         if same_only and not diagnostics['same_input_scratch_retained'] and child.exists():

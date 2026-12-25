@@ -175,6 +175,11 @@ class NativeGlimmerMetadata(unittest.TestCase):
                     for kind in controller.KINDS:
                         for other in (False,True):
                             value=request(kind,backend,build,mode,kind=='draft' or other,kind=='adapter' or other)
+                            if controller.layer_checked(value):
+                                # The vision tower and the top token still need the v2 limits, so the plan needs them.
+                                with self.assertRaisesRegex(ValueError,'v2 limits'):
+                                    controller.exact_request(kind,value,SOURCE)
+                                value['limits_reference']=COORD
                             proof,policy,runner=controller.exact_request(kind,value,SOURCE)
                             self.assertEqual(proof['backend'],backend)
                             self.assertTrue(runner)
@@ -477,7 +482,7 @@ class NativeGlimmerMetadata(unittest.TestCase):
             bindings=dict(adapter_reference_receipt_sha256=controller.digest(oracle/'receipt.json'))
             roots=dict(adapter_reference=oracle)
             for kind in ('adapter','draft'):
-                req=request(kind,'candle-cuda','nvfp4','mixed-bf16kv',with_draft=kind=='draft')
+                req=request(kind,'candle-cuda','nvfp4','mixed-nvfp4kv',with_draft=kind=='draft')
                 doc=dict(request=req,adapter=dict(origin='nvfp4'),source={},model={},proof={})
                 (output/'native.json').write_bytes(controller.canonical(dict(schema=controller.selection(kind)+'-child-v1',request=req,
                     source={},model={},proof={},plan_sha256='plan',bindings=bindings,inputs={},rows=rows,runtime={},
@@ -704,6 +709,60 @@ class NativeGlimmerMetadata(unittest.TestCase):
             with self.assertRaises(ValueError):warm(5,build,mode)
         for backend in ('candle-cuda','mlx'):
             self.assertEqual(controller.tiled_snapshots(dict(request=dict(backend=backend))),backend!='mlx')
+
+    def test_layer_checked_mode_records_misses_but_keeps_exact_arithmetic_vision_and_top_tokens(self):
+        req=dict(request('adapter','candle-cuda','nvfp4','mixed-bf16kv',with_draft=False),limits_reference=COORD)
+        self.assertTrue(controller.layer_checked(req))
+        for change in (dict(mode='mixed-nvfp4kv'),dict(adapter_origin=None),dict(draft_tier='bf16'),dict(backend='mlx'),dict(build='int4')):
+            self.assertFalse(controller.layer_checked(dict(req,**change)),change)
+        def grade(*rejected):
+            return dict(v1=dict(accepted=False,rejected_by=['max_abs']),v2=dict(accepted=not rejected,rejected_by=list(rejected)))
+        def compare(rows,witness=None,value=req):
+            document=dict(request=value,adapter=dict(origin='nvfp4',bf16_origin_transfer='refused'),draft=None)
+            def one(document,path,roots,case,key,limits):
+                return dict(versions=rows.get(f'{case["name"]}.{key}',grade()))
+            witnesses={name:{} for name in controller.adapter_fmt.witness_shapes()}
+            with (mock.patch.object(controller,'versioned_rows',side_effect=one),
+                  mock.patch.object(controller.variants,'require_bound'),
+                  mock.patch.object(controller,'limit_misses',return_value=['recorded']) as misses,
+                  mock.patch.object(controller.adapter_art,'verify_witnesses',side_effect=witness,return_value=witnesses) as exact,
+                  mock.patch.object(controller.draft_art,'compare_native_matrix') as planes,
+                  mock.patch.object(controller.adapter_art,'decisions',return_value=dict(adapted_bf16_fidelity=dict(passed=None)))):
+                result=controller.target_comparison(document,Path('/x'),{'adapter_reference':Path('/r')},limits={})
+                exact.assert_called_once()
+                return result,misses,planes
+        case=controller.quant_art.cases()[0]
+        names=list(controller.target_shapes(dict(request=req,adapter={}),case))
+        label=next(f'{c["name"]}.{key}' for c in controller.quant_art.cases()
+                   for key in controller.target_shapes(dict(request=req,adapter={}),c) if key.startswith('tap'))
+        result,misses,planes=compare({label:grade('max_abs','rms'),case['name']+'.logits':grade('cosine')})
+        self.assertEqual(result['whole_model_misses'],['recorded'])
+        misses.assert_called_once()
+        planes.assert_not_called()
+        # A plain whole-model miss still fails the other modes.
+        with self.assertRaisesRegex(ValueError,'v2 limits'):
+            compare({label:grade('max_abs')},value=dict(req,mode='mixed-nvfp4kv'))
+        with self.assertRaises(ValueError):
+            compare({case['name']+'.logits':grade('top_id')})
+        vision=[f'{c["name"]}.{key}' for c in controller.quant_art.cases()
+                for key in controller.target_shapes(dict(request=req,adapter={}),c) if key=='projection']
+        self.assertTrue(vision,names)
+        with self.assertRaises(ValueError):
+            compare({vision[0]:grade('rms')})
+        with self.assertRaisesRegex(ValueError,'exact adapter arithmetic'):
+            compare({},witness=ValueError('exact adapter arithmetic'))
+
+    def test_layer_checked_receipt_is_never_accepted_alone(self):
+        def receipt(mode):
+            req=request('adapter','candle-cuda','nvfp4',mode,with_draft=False)
+            document=dict(request=req,model=dict(revision='c'*40,sha256={'config.json':'d'*64}),draft=None,adapter={},source=dict(revision=SOURCE))
+            result=dict(target=dict(bf16_transfer='refused',transfer_parity=False))
+            return controller.acceptance('adapter',document,result,7,1,dict(actual_devices=['candle-cuda'],body_completed=1))
+        value=receipt('mixed-bf16kv')
+        self.assertEqual((value['accepted'],value['target_parity'],value['whole_model_limits']),(False,False,controller.WHOLE_MODEL))
+        value=receipt('mixed-nvfp4kv')
+        self.assertEqual((value['accepted'],value['target_parity']),(True,True))
+        self.assertNotIn('whole_model_limits',value)
 
     def test_archived_selector_rows_fail_closed(self):
         doc=dict(draft={'revision':'exact','sha256':{'model.safetensors':'c'*64}})
