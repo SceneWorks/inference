@@ -194,7 +194,7 @@ class Native(unittest.TestCase):
         files = json.loads((ROOT / controller.LOCK).read_bytes())['files']
         digest = controller.digest
         for name, refused in ((tables.DOCUMENT, True), ('crates/llm/candle-llm/tests/nvfp4_gemv.rs', True),
-                              ('crates/llm/testdata/glimmer/reference_inputs.json', True), *((name, True) for name in controller.ARITHMETIC),
+                              ('crates/llm/testdata/glimmer/reference_inputs.json', True), (controller.REQUIREMENTS, True), *((name, True) for name in controller.ARITHMETIC),
                               ('scripts/ci/glimmer_quant_native.py', False), ('scripts/ci/model_inference_proofs.py', False)):
             self.assertIn(name, files)
             with self.subTest(name), mock.patch.object(controller, 'digest', side_effect=lambda path: '0' if path == ROOT / name else digest(path)):
@@ -319,7 +319,8 @@ class Native(unittest.TestCase):
                            reference_receipt_sha256='e'*64, files={name: hashlib.sha256(data).hexdigest() for name, data in members.items()},
                            **self.judge(members), stages={name: dict(stage) for name in controller.STAGES[:-1]},
                            toolchain=dict(declaration_sha256=controller.digest(ROOT / 'rust-toolchain.toml')),
-                           discovery=dict(layers={}, rounding={}), grading=dict(argv=[], supervision={}))
+                           discovery=dict(layers={}, rounding={}), grading=dict(supervision={}, argv=controller.grading_argv(
+                               r'D:\venv\python.exe', 'D:\\src\\' + controller.METHOD.replace('/', '\\'), 'tree', 'plan', 'paths', 'out')))
             def verify(change=lambda value: None, files=members, reference='e'*64, run=7):
                 value = deepcopy(receipt)
                 change(value)
@@ -331,6 +332,13 @@ class Native(unittest.TestCase):
                            lambda value: value['toolchain'].update(declaration_sha256='0'), lambda value: value['files'].popitem()):
                 with self.assertRaises(ValueError):
                     verify(change)
+            script = receipt['grading']['argv'][2]
+            for change in (lambda argv: argv.pop(1), lambda argv: argv.__setitem__(1, '-B'), lambda argv: argv.__setitem__(4, 'judge'),
+                           lambda argv: argv.append('x'), lambda argv: argv.clear(), lambda argv: argv.__setitem__(2, script + 'c'),
+                           lambda argv: argv.__setitem__(2, script.replace('lora_method', 'lora_grade')),
+                           lambda argv: argv.__setitem__(2, script.replace('scripts', 'other'))):
+                with self.assertRaisesRegex(ValueError, 'did not run through the locked files'):
+                    verify(lambda value: change(value['grading']['argv']))
             for name in ('rounding.stdout.log', 'places.jsonl', 'graded.json'):
                 with self.subTest(name), self.assertRaises(ValueError):
                     verify(files=members | {name: b'{}'})
@@ -343,7 +351,7 @@ class Native(unittest.TestCase):
 
     def test_the_job_runs_its_stages_in_order_and_stops_at_the_first_failure(self):
         """The whole job with a stand-in for the guarded processes."""
-        def run(change=None, missing=None, report=None, ledger=None, crash=None, mark=True):
+        def run(change=None, missing=None, report=None, ledger=None, crash=None, mark=True, table=None):
             members, started = self.members(report), []
             if change:
                 members = self.edit(members, *change)
@@ -365,7 +373,7 @@ class Native(unittest.TestCase):
                     if label == crash:
                         raise ValueError('crash')
                     if label == 'rounding':
-                        Path(env['GLIMMER_NVFP4_ROUNDING_OUTPUT']).write_bytes(members['rounding.json'])
+                        Path(env['GLIMMER_NVFP4_ROUNDING_OUTPUT']).write_bytes(members['rounding.json'] if table is None else table)
                     elif label == 'grading':
                         if missing:
                             (out / 'missing.json').write_text(json.dumps(missing))
@@ -403,7 +411,7 @@ class Native(unittest.TestCase):
                         error = None
                     except ValueError as caught:
                         error = str(caught)
-                return error, started, {path.name: json.loads(path.read_bytes()) for path in out.glob('*.json')}
+                return error, started, {path.name: json.loads(path.read_bytes()) for path in out.glob('*.json') if path.name != 'rounding.json'}
         error, started, files = run()
         self.assertEqual((error, started, files['receipt.json']['accepted']), (None, list(controller.STAGES), True))
         self.assertNotIn('unaccepted.json', files)
@@ -444,12 +452,25 @@ class Native(unittest.TestCase):
                 error, started, files = run(ledger=Path(folder))
                 self.assertRegex(error, 'already has a native result')
                 self.assertEqual((started, files['repeat.json']['may_repeat']), ([], False))
+        error, _, files = run(table=b'{"failures": [')
+        self.assertEqual((files['unaccepted.json']['message'], files['repeat.json']['may_repeat']), (error, True))
+        self.assertRegex(error, 'Expecting value')
         # A run that stopped before it graded anything may be repeated.
         for stage in controller.STAGES:
             with self.subTest(stage), tempfile.TemporaryDirectory() as folder:
                 error, _, files = run(crash=stage, ledger=Path(folder))
                 self.assertEqual((error, files['repeat.json']['may_repeat'], list(Path(folder).iterdir())), ('crash', True, []))
                 self.assertIsNone(run(ledger=Path(folder))[0])
+
+    def test_an_unreadable_accumulation_table_is_no_result_and_hides_no_error(self):
+        for data in (b'', b'{"failures": [', b'\xff', b'[]', b'{}'):
+            with self.subTest(data), tempfile.TemporaryDirectory() as folder:
+                out, marker, run = Path(folder), Path(folder) / 'marker', dict(run_id=1)
+                (out / 'rounding.json').write_bytes(data)
+                self.assertEqual(controller.repeat(out, marker, run, 'rounding'), dict(
+                    stage='rounding', graded=False, kinds_missing=False, marker_created=False, may_repeat=True))
+                (out / 'graded.json').write_bytes(b'')
+                self.assertFalse(controller.repeat(out, marker, run, 'grading')['may_repeat'])
 
     def test_the_marker_belongs_to_one_source_and_one_locked_method(self):
         folder, path = Path('/ledger'), controller.marker_path

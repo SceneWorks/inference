@@ -3,8 +3,9 @@
 One job: the accumulation test of section 8, one native capture for each adapter, and the PyTorch grading of both captures.
 It needs the passed reference receipt of the locked files. A result stands (section 11).
 
-This controller only runs and guards processes. Every conclusion comes from glimmer_nvfp4_lora_method.py, which runs apart with
-the files of the commit that locked the method. So the shared helpers of this checkout may change after the lock.
+glimmer_nvfp4_lora_method.py runs apart with the files of the commit that locked the method. The planning facts, the reference
+check, the grading and the layer verdict come from it, so the shared helpers of this checkout may change after the lock.
+This controller runs the processes. Its device, identity, accumulation and supervision checks use this checkout.
 """
 from __future__ import annotations
 
@@ -15,7 +16,7 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import subprocess
@@ -47,6 +48,7 @@ SOURCES = (WORKFLOW, REGISTRY, METHOD, 'scripts/ci/glimmer_nvfp4_lora_grade.py',
 # The commit that locked the document and its code. The reference run has this source.
 LOCK_COMMIT = '39d086c158b2f76e0980d1268c0c233850c9ff10'
 LOCK = 'crates/llm/testdata/glimmer/nvfp4_lora_layers_v1.lock.json'
+REQUIREMENTS = '.github/requirements/real-weights-sensenova-loop-reference-windows-x64-py312.txt'
 ARITHMETIC = {f'scripts/ci/glimmer_nvfp4_lora{part}.py' for part in ('', '_steps', '_model')}
 REFERENCE = 'glimmer-nvfp4-lora-reference'
 BUILD, MODE, ADAPTERS = 'nvfp4', 'mixed-bf16kv', ('fixture', 'full')
@@ -106,9 +108,12 @@ def locked_tree(tree):
 
 
 def require_unchanged():
-    """The native tests, their inputs, the document and the arithmetic are still the locked ones. Shared helpers may differ."""
+    """The native tests, their inputs, the document, the arithmetic and the installed packages are still the locked ones.
+
+    Shared helpers may differ.
+    """
     files = json.loads((ROOT / LOCK).read_bytes())['files']
-    for name in sorted(name for name in files if name.startswith('crates/') or name in ARITHMETIC):
+    for name in sorted(name for name in files if name.startswith('crates/') or name in {*ARITHMETIC, REQUIREMENTS}):
         if not (ROOT / name).is_file() or digest(ROOT / name) != files[name]:
             raise ValueError(f'{name} changed after the lock')
 
@@ -260,6 +265,19 @@ def native_argv(executable, proof):
     return [executable, proof['fqn'], '--exact', '--ignored', '--nocapture', '--test-threads=1']
 
 
+def grading_argv(python, script, tree, plan, paths, out):
+    return [python, '-I', script, tree, 'grade', plan, paths, out]
+
+
+def verify_grading(document, record):
+    """The grading child ran isolated through the process of the locked files. Its paths are those of the Windows runner."""
+    argv = record['argv']
+    if (len(argv) != 8 or argv != grading_argv(argv[0], *argv[2:4], *argv[5:])
+            or not PureWindowsPath(argv[2]).as_posix().endswith('/' + METHOD)):
+        raise ValueError('the grading child did not run through the locked files')
+    guard.verify_supervision(dict(policy=document['policies']['grading']), record['supervision'], argv)
+
+
 def verify_stage(document, stage, record, text):
     """One native test ran as registered under its guard, on the GPU, and read exactly the pinned files."""
     proof = document['proofs']['rounding' if stage == 'rounding' else 'layers']
@@ -300,7 +318,7 @@ def verify_receipt(document, members, run, attempt, reference_sha, tree):
             raise ValueError(f'the {stage} log does not support its receipt')
     for process in receipt['discovery'].values():
         guard.verify_process(process, metadata_policy_payload(document['policies']['fixture']))
-    guard.verify_supervision(dict(policy=document['policies']['grading']), receipt['grading']['supervision'], receipt['grading']['argv'])
+    verify_grading(document, receipt['grading'])
     return receipt
 
 
@@ -377,10 +395,14 @@ def unused(marker):
 def has_result(out):
     """The run graded a value, the accumulation test failed, or a kind had no required place.
 
-    Any other run may be repeated.
+    Any other run may be repeated, also one that left no readable table of the accumulation test.
     """
-    table = out / 'rounding.json'
-    return any((out / name).exists() for name in ('graded.json', 'missing.json')) or table.exists() and json.loads(table.read_bytes())['failures'] != []
+    if any((out / name).exists() for name in ('graded.json', 'missing.json')):
+        return True
+    try:
+        return json.loads((out / 'rounding.json').read_bytes())['failures'] != []
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def repeat(out, marker, run, stage):
@@ -470,7 +492,7 @@ def execute(document):
         captures['probe'] = work / 'fixture/probe'
         write(work / 'paths.json', dict(snapshot=str(snapshot), adapters=adapters,
                                         captures={key: str(value) for key, value in captures.items()}, marker=str(marker), run=run))
-        argv = [sys.executable, '-I', str(ROOT / METHOD), str(tree), 'grade', str(out / 'plan.json'), str(work / 'paths.json'), str(out)]
+        argv = grading_argv(sys.executable, *map(str, (ROOT / METHOD, tree, out / 'plan.json', work / 'paths.json', out)))
         supervision = supervise('grading', argv, grading_environment())
         if (out / 'missing.json').exists():
             raise ValueError('no required place, nothing was graded: ' + '; '.join(json.loads((out / 'missing.json').read_bytes())))

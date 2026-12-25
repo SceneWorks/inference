@@ -1,4 +1,4 @@
-"""The conclusions of the native NVFP4 LoRA layer check, computed with the locked files (SW-7687).
+"""The planning facts, reference check, grading and verdict of the native NVFP4 LoRA layer check, from the locked files (SW-7687).
 
 Usage: python -I glimmer_nvfp4_lora_method.py <locked tree> <command>. The controller writes the locked commit to that tree.
 Every scripts module comes from there, so a later change to a shared helper can neither break nor alter the method.
