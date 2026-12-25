@@ -204,8 +204,14 @@ type TensorMap = std::collections::HashMap<String, Tensor>;
 /// A decoder that streams the layers of `tensors` from `path`, where it stores them.
 fn streamed(path: &Path, cfg: &ModelConfig, tensors: &TensorMap, device: &Device) -> CausalLm {
     candle_core::safetensors::save(tensors, path).unwrap();
-    let trunk = tensors.iter().filter(|(key, _)| !key.contains(".layers."));
-    let weights = on_device(trunk, device);
+    streamed_from(path, cfg, device)
+}
+
+/// A decoder that streams the layers in the file at `path`. Its other weights are read as the
+/// product reads them, in the order of the file.
+fn streamed_from(path: &Path, cfg: &ModelConfig, device: &Device) -> CausalLm {
+    let layers = |key: &str| key.contains(".layers.");
+    let weights = Weights::from_shards_without(vec![path.into()], device, &layers).unwrap();
     CausalLm::from_source_sequential_dtype(
         &weights,
         crate::residency::StreamedWeightsSource::File(path.into()),
@@ -222,17 +228,12 @@ fn streamed(path: &Path, cfg: &ModelConfig, tensors: &TensorMap, device: &Device
 
 /// The same decoder with all layers on the device.
 fn resident(cfg: ModelConfig, tensors: &TensorMap, device: &Device) -> CausalLm {
-    let weights = on_device(tensors.iter(), device);
+    let tensors = tensors
+        .iter()
+        .map(|(key, t)| (key.clone(), t.to_device(device).unwrap()));
+    let weights = Weights::from_map(tensors.collect(), device.clone());
     let dtype = weights.require("lm_head.weight").unwrap().dtype();
     CausalLm::from_weights_dtype(&weights, "", cfg, None, dtype).unwrap()
-}
-
-fn on_device<'a>(
-    tensors: impl Iterator<Item = (&'a String, &'a Tensor)>,
-    device: &Device,
-) -> Weights {
-    let tensors = tensors.map(|(key, t)| (key.clone(), t.to_device(device).unwrap()));
-    Weights::from_map(tensors.collect(), device.clone())
 }
 
 /// The bytes of a tensor, so that a comparison sees every bit.
@@ -568,6 +569,8 @@ struct Case {
     drafted: bool,
     /// The positions where a prefix is captured.
     captures: &'static [usize],
+    /// The position of the captured prefix that the request starts from, if any.
+    restored: &'static [usize],
     /// Adapter factors on a local and the global layer.
     adapted: bool,
     /// NVFP4 K/V in the global layer, instead of BF16.
@@ -581,6 +584,7 @@ impl Case {
             prompt,
             drafted,
             captures: &[],
+            restored: &[],
             adapted: false,
             packed: false,
         }
@@ -591,6 +595,7 @@ impl Case {
         for (part, holds) in [
             ("-draft", self.drafted),
             ("-captures", !self.captures.is_empty()),
+            ("-restored", !self.restored.is_empty()),
             ("-adapted", self.adapted),
             ("-packed", self.packed),
         ] {
@@ -605,7 +610,7 @@ impl Case {
 /// The cases of the check of the price, and the passes of each. Factors stay on a model, and so
 /// does the format of its K/V, so the cases with them come last.
 #[cfg(feature = "cuda")]
-fn full_width_cases() -> [(Case, usize); 13] {
+fn full_width_cases() -> [(Case, usize); 15] {
     let beyond = beyond_one_pass();
     let adapted = |prompt, drafted| Case {
         adapted: true,
@@ -625,6 +630,13 @@ fn full_width_cases() -> [(Case, usize); 13] {
             },
             4,
         ),
+        (
+            Case {
+                restored: &[4096],
+                ..Case::new(17_161, true)
+            },
+            3,
+        ),
         (adapted(156, false), 1),
         (adapted(256, false), 1),
         (adapted(beyond, false), 2),
@@ -637,6 +649,14 @@ fn full_width_cases() -> [(Case, usize); 13] {
             },
             2,
         ),
+        (
+            Case {
+                captures: &[1024, 16_896],
+                packed: true,
+                ..adapted(17_161, true)
+            },
+            4,
+        ),
     ]
 }
 
@@ -645,16 +665,29 @@ fn full_width_cases() -> [(Case, usize); 13] {
 fn for_each_case(model: &mut CausalLm, mut run: impl FnMut(&CausalLm, Case, usize)) {
     let mut adapted = false;
     for (case, passes) in full_width_cases() {
-        if case.adapted && !adapted {
-            llama::attach_random_glimmer_lora(model, &[1, 3]).unwrap();
-        }
-        if case.packed {
-            use core_llm::glimmer::source::{Kv, Mode};
-            llama::set_glimmer_mode(model, Mode::Nvfp4 { kv: Kv::Nvfp4 });
-        }
+        prepare(model, case, adapted);
         adapted = case.adapted;
         run(model, case, passes);
     }
+}
+
+/// Give `model` the factors and the K/V format of `case`. It may be `adapted` already.
+#[cfg(feature = "cuda")]
+fn prepare(model: &mut CausalLm, case: Case, adapted: bool) {
+    if case.adapted && !adapted {
+        llama::attach_random_glimmer_lora(model, &[1, 3]).unwrap();
+    }
+    if case.packed {
+        use core_llm::glimmer::source::{Kv, Mode};
+        llama::set_glimmer_mode(model, Mode::Nvfp4 { kv: Kv::Nvfp4 });
+    }
+}
+
+/// The prefix that a request starts from, kept on the device as the product keeps it.
+#[cfg(feature = "cuda")]
+struct Kept {
+    prefix: PrefixCache,
+    context: Option<crate::models::BlockDraftPrefixSnapshot>,
 }
 
 /// What a prefill leaves: the logits, the K/V, the context of the draft, and the captured
@@ -698,8 +731,41 @@ impl FullWidth {
         }
     }
 
-    fn run(&self, model: &CausalLm, case: Case) -> Ran {
-        self.run_in(model, case, case.drafted.then(|| self.context()))
+    /// Capture the prefix that `case` starts from.
+    fn kept(&self, model: &CausalLm, case: Case) -> Option<Kept> {
+        let &[at] = case.restored else { return None };
+        let earlier = Case {
+            captures: case.restored,
+            restored: &[],
+            ..case
+        };
+        let mut ran = self.run(model, earlier, &mut None);
+        assert_eq!(ran.prefixes[0].len(), at);
+        let mut prefix = PrefixCache::with_budget(1 << 30);
+        prefix.store_boundary_snapshots_for_adapter_with_draft(
+            None,
+            &self.ids[..case.prompt],
+            crate::decode::FinishReason::MaxTokens,
+            ran.prefixes,
+            &[],
+            &[],
+            None,
+        );
+        let context = ran.contexts.pop();
+        Some(Kept { prefix, context })
+    }
+
+    fn run(&self, model: &CausalLm, case: Case, kept: &mut Option<Kept>) -> Ran {
+        let context = case.drafted.then(|| self.context_from(kept));
+        self.run_in(model, case, context, kept)
+    }
+
+    /// The context of the draft where a request begins.
+    fn context_from(&self, kept: &Option<Kept>) -> crate::models::block_draft::BlockDraftContext {
+        match kept.as_ref().and_then(|kept| kept.context.as_ref()) {
+            Some(context) => self.draft.restore_context(context).unwrap(),
+            None => self.context(),
+        }
     }
 
     fn context(&self) -> crate::models::block_draft::BlockDraftContext {
@@ -717,8 +783,15 @@ impl FullWidth {
         model: &CausalLm,
         case: Case,
         context: Option<crate::models::block_draft::BlockDraftContext>,
+        kept: &mut Option<Kept>,
     ) -> Ran {
+        let ids = &self.ids[..case.prompt];
         let mut cache = model.new_static_cache(case.prompt + 2).unwrap();
+        let at = kept.as_mut().map_or(0, |kept| {
+            let restored = kept.prefix.restore_into(&mut cache, ids, false).unwrap();
+            restored.unwrap().reused
+        });
+        assert_eq!(at, case.restored.first().copied().unwrap_or(0));
         let mut proposer = context.map(|context| {
             let mut proposer = BlockDraftProposer::for_causal(&self.draft, model);
             proposer.begin_with_context_for_test(context);
@@ -728,8 +801,8 @@ impl FullWidth {
             prefill(
                 model,
                 &mut cache,
-                0,
-                &self.ids[..case.prompt],
+                at,
+                ids,
                 &[],
                 None,
                 &planned(case.captures),
@@ -778,7 +851,8 @@ impl FullWidth {
         // The price also has FP32 rows of logits, which are narrower here.
         let logits = 4 * (route.drafts() as usize + 5);
         let free = free_bytes(case.drafted);
-        let planned = passes((case.prompt, &[], 0), case.captures, free, keep);
+        let at = case.restored.first().copied().unwrap_or(0);
+        let planned = passes((case.prompt, &[], at), case.captures, free, keep);
         // As the admission of a request adds them.
         let captured = case.captures.iter().map(|&at| {
             let context = self.draft.snapshot_bytes_for_len(at).unwrap();
@@ -790,26 +864,26 @@ impl FullWidth {
 
     /// Prefill `case` with the pool scope of a request, counted by the driver. An earlier run of
     /// the case has compiled its kernels and read the file into memory.
-    fn measure(&self, model: &CausalLm, case: Case) -> Measured {
+    fn measure(&self, model: &CausalLm, case: Case, kept: &mut Option<Kept>) -> Measured {
         use candle_quant_kernels::cuda_mempool::MemPool;
         let Device::Cuda(cuda) = &self.device else {
             panic!("expected CUDA")
         };
         let pool = MemPool::device_current(cuda.cuda_stream().context().ordinal() as i32).unwrap();
-        let context = case.drafted.then(|| self.context());
+        let context = case.drafted.then(|| self.context_from(kept));
         self.device.synchronize().unwrap();
-        let kept = keep_pool(&self.device).unwrap();
+        let retained = keep_pool(&self.device).unwrap();
         // Give back what earlier work left in the pool.
         assert!(pool.trim());
         let (used, reserved) = (pool.used().unwrap(), pool.reserved().unwrap());
         assert!(pool.reset_high_water());
         let started = std::time::Instant::now();
-        let ran = self.run_in(model, case, context);
+        let ran = self.run_in(model, case, context, kept);
         self.device.synchronize().unwrap();
         let ms = started.elapsed().as_millis() as u64;
         let reserved_peak = pool.reserved_high().unwrap().max(pool.reserved().unwrap());
         let live_peak = pool.used_high().unwrap() - used;
-        drop(kept);
+        drop(retained);
         Measured {
             ran,
             used,
@@ -824,8 +898,8 @@ impl FullWidth {
 /// Five layers of the full width, one of them global, prefill the prompts of
 /// [`full_width_cases`]: two shorter than the room for the rows of a pass and longer ones that
 /// need several passes, without and with a draft that reads all five layers, with prefixes that
-/// are captured inside a pass, with adapter factors, and with packed K/V. The bits are those of
-/// resident layers.
+/// are captured inside a pass, from such a prefix on, with adapter factors, and with packed K/V.
+/// The bits are those of resident layers.
 ///
 /// Live memory never exceeds the price of the request, waiting rows and the loaded layer
 /// included. Neither does what the CUDA pool holds, freed memory that it keeps included. Both
@@ -846,9 +920,10 @@ fn full_width_stays_inside_its_price(device: &Device) {
         let (price, planned) = full.price(streamed, case);
         assert_eq!(planned, expected, "{case:?}");
         let seen = streamed.stream_observation().unwrap();
-        full.run(streamed, case);
+        let mut kept = full.kept(streamed, case);
+        full.run(streamed, case, &mut kept);
         let before = seen.passes();
-        let measured = full.measure(streamed, case);
+        let measured = full.measure(streamed, case, &mut kept);
         // Whatever the pool held beyond what was in use before counts for the request.
         let held = measured.reserved_peak - measured.used;
         let live = measured.live_peak;
@@ -876,7 +951,7 @@ fn full_width_stays_inside_its_price(device: &Device) {
     for_each_case(&mut resident, |resident, case, _| {
         compared(
             &format!("full width, {}", case.name()),
-            &full.left(full.run(resident, case)),
+            &full.left(full.run(resident, case, &mut full.kept(resident, case))),
             &streamed.next().unwrap().1,
         );
     });

@@ -21,15 +21,15 @@ pub(crate) trait Pool {
     fn set_threshold(&self, bytes: u64) -> bool;
     /// Wait for the device, so that memory freed before now can go back to the driver.
     fn synchronize(&self) -> bool;
-    fn trim(&self);
+    /// Whether the driver took the call.
+    fn trim(&self) -> bool;
 }
 
 /// Hand back the memory that earlier work freed. A wait has to come first, because the driver keeps
-/// memory whose last use it has not seen end.
+/// memory whose last use it has not seen end. `false` when either call fails.
 pub(crate) fn release_idle(pool: &impl Pool) -> bool {
     let waited = pool.synchronize();
-    pool.trim();
-    waited
+    pool.trim() && waited
 }
 
 /// The open scopes of each device: how many, and the threshold that the first one found.
@@ -156,10 +156,14 @@ mod tests {
             state.idle = (state.idle + freed).min(state.threshold);
             true
         }
-        fn trim(&self) {
+        fn trim(&self) -> bool {
             let mut state = self.state.lock().unwrap();
+            if state.refuse {
+                return false;
+            }
             state.trims += 1;
             state.idle = 0;
+            true
         }
     }
 
@@ -265,6 +269,8 @@ mod tests {
         let state = fake.state.lock().unwrap();
         assert_eq!((state.pending, state.idle), ([0, 0], 0));
         drop(state);
+        fake.state.lock().unwrap().refuse = true;
+        assert!(!release_idle(&fake), "the driver refused the trim");
         drop(kept);
     }
 
