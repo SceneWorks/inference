@@ -892,6 +892,21 @@
       "package": "candle-llm",
       "kind": "lib",
       "target": "candle_llm",
+      "test": "models::llama::glimmer_rms::tests::glimmer_heads_match_the_separate_operations_on_cuda",
+      "source": "crates/llm/candle-llm/src/models/llama/glimmer_rms.rs",
+      "reason": "CUDA Glimmer Q and K in one launch: the bits of the separate norm, scale and rotation. new_cuda_for_test()?; no skip.",
+      "platforms": [
+        "linux",
+        "win32"
+      ],
+      "features": [
+        "cuda"
+      ]
+    },
+    {
+      "package": "candle-llm",
+      "kind": "lib",
+      "target": "candle_llm",
       "test": "primitives::attention::tests::gqa_causal_matches_repeat_kv_sdpa_on_cuda_bf16_27b_shape",
       "source": "crates/llm/candle-llm/src/primitives/attention.rs",
       "reason": "CUDA-only numerical attention sweep at 24 query/4 KV heads x 256 dim, four decode/verify/prefill contexts, narrowed static cache versus repeat_kv/eager oracle. cfg(cuda), new_cuda_for_test().expect; no skip.",

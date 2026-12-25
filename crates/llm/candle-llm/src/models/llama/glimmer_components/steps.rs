@@ -39,6 +39,10 @@ struct Steps {
 // One process-wide capture: requests after the last frozen case save nothing.
 static STEPS: LazyLock<Mutex<Option<Steps>>> = LazyLock::new(|| Mutex::new(from_plan()));
 
+pub(super) fn capturing() -> bool {
+    STEPS.lock().unwrap().is_some()
+}
+
 fn from_plan() -> Option<Steps> {
     let file = std::fs::File::open(std::env::var_os("GLIMMER_QUANT_NATIVE_PLAN")?).unwrap();
     let plan: serde_json::Value = serde_json::from_reader(file).unwrap();

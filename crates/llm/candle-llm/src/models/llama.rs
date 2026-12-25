@@ -6941,6 +6941,28 @@ fn glimmer_scale_query(normalized: &Tensor) -> Result<Tensor> {
         .to_dtype(normalized.dtype())?)
 }
 
+/// Normalize Q and K, scale Q and rotate both, one operation at a time. Training differentiates
+/// these, and `glimmer_rms::arrange` repeats their bits on CUDA.
+fn glimmer_separate_qk(
+    q: &Tensor,
+    k: &Tensor,
+    unit: &Tensor,
+    tables: Option<(&Tensor, &Tensor)>,
+    eps: f64,
+) -> Result<(Tensor, Tensor)> {
+    let q = glimmer_scale_query(&glimmer_unscaled(q, unit, eps)?)?;
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    crate::glimmer_parity::components::observe(&[("q_scaled", &q)]);
+    let k = glimmer_unscaled(k, unit, eps)?;
+    Ok(match tables {
+        Some((cos, sin)) => (
+            apply_glimmer_rope(&q, cos, sin)?,
+            apply_glimmer_rope(&k, cos, sin)?,
+        ),
+        None => (q, k),
+    })
+}
+
 struct LlamaAttention {
     glimmer_lora: glimmer_lora::Layer,
     qkv: QkvWeights,
@@ -7142,14 +7164,12 @@ impl LlamaAttention {
         };
 
         if let Some(unit) = &self.glimmer_qk_unit {
-            q = glimmer_scale_query(&glimmer_unscaled(&q, unit, self.eps)?)?;
-            #[cfg(all(test, feature = "model-inference-proof"))]
-            crate::glimmer_parity::components::observe(&[("q_scaled", &q)]);
-            k = glimmer_unscaled(&k, unit, self.eps)?;
-            if self.sliding_window.is_some() {
-                q = apply_glimmer_rope(&q, cos, sin)?;
-                k = apply_glimmer_rope(&k, cos, sin)?;
-            }
+            let tables = self.sliding_window.is_some().then_some((cos, sin));
+            (q, k) = if glimmer_rms::one_launch(&[&q, &k, unit, cos, sin]) {
+                glimmer_rms::arrange(&q, &k, unit, tables, self.eps)?
+            } else {
+                glimmer_separate_qk(&q, &k, unit, tables, self.eps)?
+            };
         } else {
             q = self.norm_rope(&q, self.q_norm.as_ref(), cos, sin)?;
             k = self.norm_rope(&k, self.k_norm.as_ref(), cos, sin)?;
