@@ -139,6 +139,13 @@ impl AttentionTile {
             super::forward::tile(rows, "scores", &masked);
             super::forward::tile(rows, "prob", &probabilities);
         }
+        #[cfg(feature = "model-inference-proof")]
+        {
+            use core_llm::math_record::{note, PROBABILITIES, SCORES};
+            note(SCORES, None, masked.dtype());
+            let kernel = "candle_quant_kernels::glimmer_softmax";
+            note(PROBABILITIES, Some(kernel), probabilities.dtype());
+        }
         Ok(Self {
             queries,
             keys: key,
@@ -283,6 +290,18 @@ impl Trainer {
         super::forward::boundary(0, reference, tokens, &h);
         let rope = self.model.rope_tables_seq(tokens as i32, 0)?;
         let (cos, sin) = &rope.primary;
+        #[cfg(feature = "model-inference-proof")]
+        {
+            use core_llm::math_record::{self as math, ROPE_COS, ROPE_SIN};
+            math::note(ROPE_COS, None, cos.dtype());
+            math::note(ROPE_SIN, None, sin.dtype());
+            math::rope(|| -> Result<_> {
+                let host = |x: &Tensor| -> Result<Vec<f32>> {
+                    Ok(x.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?)
+                };
+                Ok([host(cos)?, host(sin)?])
+            })?;
+        }
         let mut inputs = Vec::new();
         for i in 0..g::NUM_LAYERS {
             self.cancel.check("Glimmer forward layer")?;
@@ -379,6 +398,40 @@ impl Trainer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Synthetic CPU tensors. BF16 activations must still record FP32 math.
+    #[cfg(feature = "model-inference-proof")]
+    #[test]
+    fn bf16_activations_record_fp32_norm_attention_and_lora() -> Result<()> {
+        use core_llm::math_record as math;
+        let device = Device::Cpu;
+        let x = Tensor::ones((1, 2, 4), DType::BF16, &device)?;
+        math::begin();
+        let unit = Tensor::ones(4, DType::F32, &device)?;
+        super::super::super::glimmer_rms::apply(&x, &unit, 1e-6)?;
+        let q = Tensor::zeros((1, 2, 2, 1), DType::BF16, &device)?;
+        AttentionTile::new(&(q.clone(), q.clone(), q), &(0..2), &(0..2), None, 1.)?;
+        let (a, b) = (
+            Tensor::ones((4, 1), DType::F32, &device)?,
+            Tensor::ones((1, 4), DType::F32, &device)?,
+        );
+        candle_layers::adapt::add_peft_lora_with_residual(&x, &x, &a, &b, 1.)?;
+        let record = math::finish();
+        let sites: Vec<_> = record.sites.keys().map(|(site, ..)| *site).collect();
+        assert_eq!(
+            sites,
+            [
+                math::PROBABILITIES,
+                math::SCORES,
+                math::LORA_PRODUCT,
+                math::LORA_RESIDUAL,
+                math::NORM
+            ]
+        );
+        assert!(record.sites.keys().all(|(_, _, dtype)| dtype == "f32"));
+        assert!(record.sites.values().all(|&count| count == 1));
+        Ok(())
+    }
+
     #[test]
     fn causal_tiles_preserve_absolute_positions_across_the_window() {
         assert_eq!(tiles(169).collect::<Vec<_>>(), [0..128, 128..169]);

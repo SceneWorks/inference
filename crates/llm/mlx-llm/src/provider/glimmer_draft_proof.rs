@@ -1,6 +1,6 @@
 //! Dedicated sealed MLX proof. All captures observe the same model and
 //! generation paths as the normal provider. The controller grades the rows.
-use super::glimmer_proof::glimmer_native::NativeProof;
+use super::glimmer_proof::glimmer_native::{second_witness_prompt, DraftInput, NativeProof};
 use super::glimmer_proof::{packed, proof_spec, reference};
 use super::*;
 use crate::models::BlockDraft;
@@ -37,6 +37,14 @@ fn paired_peft() {
     core_llm::template::with_template_clock(1_788_307_200, || run("glimmer-adapter-native"));
     crate::model_inference_device::record_model_inference_device();
     println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer_draft_proof::paired_peft");
+}
+
+/// The second adapter pass writes only its witnesses. The ordinary target
+/// rows of the same run stay those of the frozen cases.
+struct WitnessOnly;
+impl packed::TargetProof for WitnessOnly {
+    fn inputs(&self, _: &reference::Case, _: &[u32], _: &[u32], _: &[[usize; 2]]) {}
+    fn row(&self, _: &reference::Case, _: &str, _: &[f32]) {}
 }
 
 impl packed::TargetProof for NativeProof {
@@ -236,12 +244,20 @@ fn run(selection: &str) {
             let (_, prompt) = glimmer::render(&input, &provider.tokenizer).unwrap();
             let expected = usize::from(!prompt.media.is_empty() && vision.is_sequential());
             let before = runtime.staged_loads.get();
-            let capture = case.name == "short" && adapter.is_some();
+            let witness = case.name == "short" && adapter.is_some();
+            let capture = witness && !proof.second_input;
             if capture {
                 body::begin();
             }
             packed::observe(&proof, case, model, runtime, prompt);
             if capture {
+                body::finish_adapter(&proof);
+            }
+            if witness && proof.second_input {
+                let (_, mut prompt) = glimmer::render(&input, &provider.tokenizer).unwrap();
+                prompt.ids = second_witness_prompt(&prompt.ids, &case.forced_ids).unwrap();
+                body::begin();
+                packed::observe(&WitnessOnly, case, model, runtime, prompt);
                 body::finish_adapter(&proof);
             }
             assert_eq!(runtime.staged_loads.get() - before, expected);

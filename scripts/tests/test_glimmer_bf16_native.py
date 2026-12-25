@@ -71,7 +71,7 @@ class Route(unittest.TestCase):
         for matrix in MATRICES.values():
             (self.reference / matrix["primary"]).write_bytes(pack([4., 1., 0.]))
             (self.reference / matrix["shadow"]).write_bytes(pack([4., 1.5, 0.]))
-        (self.reference / "receipt.json").write_text("{}")
+        (self.reference / "receipt.json").write_text("{}", encoding="utf-8")
         self.bf16 = self.publish(1, 11, f"glimmer-reference-{SHA}-1-1", self.reference, bf16.WORKFLOW)
         self.limits = self.publish_limits()
 
@@ -196,10 +196,10 @@ class Route(unittest.TestCase):
         """Exactly what the workflow steps before the controller leave in the environment."""
         runner = self.root / "runner"
         event, hub = self.root / "event.json", self.root / "hub.json"
-        event.write_text(json.dumps(dict(inputs=dict(profile=ctrl.SELECTION, glimmer_qualification_request=json.dumps(request)))))
+        event.write_text(json.dumps(dict(inputs=dict(profile=ctrl.SELECTION, glimmer_qualification_request=json.dumps(request)))), encoding="utf-8")
         row, = native.select(native.load_registry(), bf16.PROOFS[self.backend], self.backend, self.configuration())
         self.pin = native.bind_hub_snapshots((row,), {})["GLIMMER_BF16_DIR"]
-        hub.write_text(json.dumps(dict(snapshots=dict(GLIMMER_BF16_DIR=dict(self.pin, status="hub_content_verified", path="/hub")))))
+        hub.write_text(json.dumps(dict(snapshots=dict(GLIMMER_BF16_DIR=dict(self.pin, status="hub_content_verified", path="/hub")))), encoding="utf-8")
         return dict(
             GITHUB_ACTIONS="true", GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REPOSITORY="SceneWorks/inference", GITHUB_SHA=SHA,
             GITHUB_WORKFLOW_SHA=SHA, GITHUB_REF="refs/heads/x", GITHUB_EVENT_PATH=str(event), GH_TOKEN="synthetic",
@@ -242,7 +242,7 @@ class Route(unittest.TestCase):
         for backend in ("mlx", "candle-cuda"):
             with self.subTest(backend):
                 out = self.execute(backend)
-                receipt = json.loads((out / "receipt.json").read_text())
+                receipt = json.loads((out / "receipt.json").read_text(encoding="utf-8"))
                 self.assertIs(receipt["accepted"], True)
                 self.assertEqual(receipt["rejected"], dict(v1=["tiny.image.projection"], v2=[]))
                 self.assertEqual(set(receipt["comparisons"]), set(MATRICES))
@@ -263,13 +263,13 @@ class Route(unittest.TestCase):
         original = {path: path.read_bytes() for path in out.rglob("*") if path.is_file()}
 
         def resealed(name, change):
-            value = json.loads((out / name).read_text())
+            value = json.loads((out / name).read_text(encoding="utf-8"))
             change(value)
-            (out / name).write_text(json.dumps(value))
+            (out / name).write_text(json.dumps(value), encoding="utf-8")
 
         def another_plan():
             """Resealed consistently, but not the plan of this request and source."""
-            value = json.loads((out / "plan.json").read_text())
+            value = json.loads((out / "plan.json").read_text(encoding="utf-8"))
             value["files"]["Cargo.lock"] = "0" * 64
             (out / "plan.json").write_bytes(ctrl.canonical(value))
             sha = ctrl.digest(out / "plan.json")
@@ -280,7 +280,7 @@ class Route(unittest.TestCase):
             lambda: (out / "rows/tiny.short.logits.native.f32le").write_bytes(pack([4., 1.25, 0.])),
             lambda: (out / "rows/short.logits.native.f32le").unlink(),
             lambda: body.write_bytes(body.read_bytes() + b"x"),
-            lambda: (out / "extra").write_text("x"),
+            lambda: (out / "extra").write_text("x", encoding="utf-8"),
             another_plan,
             lambda: resealed("receipt.json", lambda v: v["rejected"].update(v1=["short.logits"])),
             lambda: resealed("receipt.json", lambda v: v.update(accepted=1)),
@@ -303,13 +303,13 @@ class Route(unittest.TestCase):
         self.returncode = 1  # The Rust test fails after it kept all rows.
         self.observed = {"short.logits": [1., 4., 0.], "tiny.video.projection": [4., 2.125, 0.], "video.logits": [4., 3., 0.]}
         folder = self.reject("exceeds the v2 limits: short.logits, video.logits")
-        record = json.loads((folder / "misses.json").read_text())
+        record = json.loads((folder / "misses.json").read_text(encoding="utf-8"))
         peaks = {f"{entry['case']}.{entry['matrix']}": entry["rejected_by"] for entry in record["misses"] if entry["metric"] == "max_abs"}
         self.assertEqual(peaks, {"short.logits": ["v1", "v2"], "video.logits": ["v1", "v2"], "tiny.video.projection": ["v1"]})
         self.assertEqual(len(list((folder / "rows").glob("*.f32le"))), 15)
         self.assertIn("body.stdout.log", {path.name for path in (folder / "proof/00000").iterdir()})
-        self.assertIs(json.loads((folder / "unaccepted.json").read_text())["runner_evidence"], True)
-        self.assertIn("exceeds the v2 limits", (self.root / "summary.md").read_text())
+        self.assertIs(json.loads((folder / "unaccepted.json").read_text(encoding="utf-8"))["runner_evidence"], True)
+        self.assertIn("exceeds the v2 limits", (self.root / "summary.md").read_text(encoding="utf-8"))
         coordinate = self.publish(3, 13, f"{ctrl.SELECTION}-diagnostic-{SHA}-3-1", folder, conclusion="failure")
         wider = self.publish_limits(variant=(4., 5., 0.), control=(-90., 90., 0.))
         work = self.root / "regrade"
@@ -322,22 +322,22 @@ class Route(unittest.TestCase):
     def test_an_interrupted_proof_keeps_its_rows_and_names_the_missing_ones(self):
         self.returncode, self.observed = 1, {"schema.logits": None, "tool.logits": [4.], "short.logits": [4., 3., 0.]}
         folder = self.reject("did not complete every matrix: tool.logits.native.f32le, schema.logits.native.f32le")
-        record = json.loads((folder / "misses.json").read_text())
+        record = json.loads((folder / "misses.json").read_text(encoding="utf-8"))
         self.assertEqual({entry["case"] for entry in record["misses"]}, {"short"})
-        self.assertEqual(len(json.loads((folder / "rows/native.json").read_text())["rows"]), 13)
+        self.assertEqual(len(json.loads((folder / "rows/native.json").read_text(encoding="utf-8"))["rows"]), 13)
 
     def test_a_failure_outside_the_limits_still_rejects(self):
         self.returncode = 1
         folder = self.reject("runner rejected the native run")
-        self.assertEqual(json.loads((folder / "misses.json").read_text())["misses"], [])
+        self.assertEqual(json.loads((folder / "misses.json").read_text(encoding="utf-8"))["misses"], [])
         # The evidence is genuine, so its replay is refused by the verdict in the runner's receipt.
         sealed = dict(bf16=(self.bf16, self.reference, ctrl.digest(self.reference / "receipt.json")))
         with self.assertRaisesRegex(ValueError, "runner rejected the native run"):
-            ctrl.verify_proof(json.loads((folder / "plan.json").read_text()), folder / "proof", sealed, {})
+            ctrl.verify_proof(json.loads((folder / "plan.json").read_text(encoding="utf-8")), folder / "proof", sealed, {})
         # The runner can also fail after it wrote an accepted receipt. Only its exit code shows that.
         self.returncode, self.exit_code = 0, 1
         folder = self.reject("runner rejected the native run")
-        self.assertIs(json.loads((folder / "proof/receipt.json").read_text())["accepted"], True)
+        self.assertIs(json.loads((folder / "proof/receipt.json").read_text(encoding="utf-8"))["accepted"], True)
         self.exit_code, self.read_limits = 0, False
         self.reject("did not read both")
 
@@ -358,7 +358,7 @@ class Route(unittest.TestCase):
             self.reject("archive digest", limits_reference=good)
             self.store["artifacts/12/zip"] = raw
             # The limits were made from other sealed reference bytes.
-            (self.reference / "receipt.json").write_text('{"other": 1}')
+            (self.reference / "receipt.json").write_text('{"other": 1}', encoding="utf-8")
             other = self.publish(1, 11, f"glimmer-reference-{SHA}-1-1", self.reference, bf16.WORKFLOW)
             self.reject("different sealed reference", limits_reference=good, bf16_reference=other)
         run.assert_not_called()

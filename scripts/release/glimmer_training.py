@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from scripts.ci import glimmer_native_training as native
+from scripts.ci import glimmer_native_training as native, glimmer_pass_rules_native as pass_rules
 from scripts.ci import glimmer_training_contract as contract
 from scripts.release import glimmer_qualification as gate
 from scripts.release.glimmer_release import EVIDENCE, require
@@ -81,7 +81,31 @@ def check_caller(link, plan):
             "wrong native training caller, device or publish step")
 
 
-def verify_result(result, plan, expected, job_id):
+def verify_pass_rules(result, request, bound):
+    """A numerical proof that sealed v3 limits decided: both halves passed, under exactly those limits."""
+    graded = result["pass_rules"]
+    require(isinstance(graded, dict) and graded.keys() == {"training"} and bound is not None, "missing v3 training grade")
+    row, limits = graded["training"], bound["training"]
+    comparison = row["comparison"]
+    # A build with a confirmed refusal never shows a plain pass (section 10.2).
+    require((row["status"] == pass_rules.CONFIRMED) == bool(limits.get("confirmed")), "the status hides or invents a confirmation")
+    require(pass_rules.mode(request) == "grade" and row["kind"] == "training" and row["input"] == "first"
+            and row["refused"] is False and row["status"] in ("accepted", pass_rules.ONLY_NEW, pass_rules.CONFIRMED)
+            and comparison["refused"] is False and not comparison["reasons"] and not comparison["exceeded"]
+            and row["fp32"]["refused"] is False and len(row["others"]) == pass_rules.TRAINING_CHECKS
+            and not any(row["others"].values()) and row["old_rule"] is not None
+            and row["limits_coordinate"] == limits["coordinate"] == request[pass_rules.FIELD]["limits"]["training"]
+            and row["limits_receipt_sha256"] == limits["receipt_sha256"]
+            and native.canonical(comparison["limits"]) == native.canonical(limits["frozen"]["limits"])
+            and all(comparison["scores"][name]["value"] <= limit for name, limit in limits["frozen"]["limits"].items()),
+            "refused or foreign v3 training grade")
+    sha = native.bridge.exact_sha
+    return dict(comparison=pass_rules.rules.SCHEMA, comparison_sha256=native.bridge.sha(graded), pass_rules=graded,
+                **{name: sha(result[name], 64) for name in ("fp32_native_sha256", "fp32_child_sha256", "fp32_supervision_sha256",
+                                                             "fp32_inputs_sha256")})
+
+
+def verify_result(result, plan, expected, job_id, bound=None):
     mode = plan["request"]["mode"]
     sha = native.bridge.exact_sha
     tag = native.tagged
@@ -89,6 +113,8 @@ def verify_result(result, plan, expected, job_id):
                   comparison_sha256=sha(result["comparison_sha256"], 64))
     if mode == "numerical":
         fields.update(comparison="verified", native_sha256=sha(result["native_sha256"], 64))
+        if pass_rules.requested(plan["request"]) is not None:
+            fields.update(verify_pass_rules(result, plan["request"], bound))
     else:
         fields.update(adapter=tag(result["adapter"]), checkpoint=tag(result["checkpoint"]), updates=2,
                       comparison_sha256=native.bridge.sha(dict(receipt_sha256=expected)))
@@ -125,7 +151,7 @@ def verify_result(result, plan, expected, job_id):
     return fields
 
 
-def verify_receipt(packet, link, plan, reference):
+def verify_receipt(packet, link, plan, reference, bound=None):
     request, policy = plan["request"], plan["policy"]
     mode = request["mode"]
     sha = native.bridge.exact_sha
@@ -146,7 +172,7 @@ def verify_receipt(packet, link, plan, reference):
                     device_claim=claim, admission_policy_sha256=native.bridge.sha(policy),
                     policy_sha256=native.bridge.sha(policy), reference_receipt_sha256=reference,
                     draw_sha256=sha(packet["draw_sha256"], 64) if mode == "grpo" else None,
-                    result=verify_result(packet["result"], plan, reference, job_id), **hashes)
+                    result=verify_result(packet["result"], plan, reference, job_id, bound), **hashes)
     require(native.canonical(packet) == native.canonical(expected), "wrong native training receipt")
 
 
@@ -184,4 +210,4 @@ def replay(trainers, serving, assistants):
                 if key not in checked:
                     checked[key] = native.artifact.fetch(ref, folder / "oracle", head)
                 require(checked[key] == trainer["reference_receipt_sha256"], "training reference mismatch")
-                verify_receipt(packet, link, plan, checked[key])
+                verify_receipt(packet, link, plan, checked[key], pass_rules.fetch_limits(req, folder / "pass-rules", head))

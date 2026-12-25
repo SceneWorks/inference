@@ -94,9 +94,9 @@ class TrainingFp32Tests(unittest.TestCase):
     def test_result_never_qualifies_and_names_the_failed_units(self):
         a = ctrl.artifact
         reference = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        (reference/'manifest.json').write_text(json.dumps(dict(contract=1, actions=[2])))
+        (reference/'manifest.json').write_text(json.dumps(dict(contract=1, actions=[2])), encoding='utf-8')
         for role in ('bf16', 'fp32'):
-            (reference/(role+'.f32le')).write_text(role)
+            (reference/(role+'.f32le')).write_text(role, encoding='utf-8')
         for backend in fp32.POLICIES:
             out = reference/backend
             out.mkdir()
@@ -107,8 +107,8 @@ class TrainingFp32Tests(unittest.TestCase):
                 for path in out.iterdir():
                     path.unlink()
                 (out/'native.f32le').write_bytes(b'native')
-                (out/'receipt.json').write_text(json.dumps(packet))
-                (out/'fp32.json').write_text(json.dumps(fp32.WITNESS[backend]))
+                (out/'receipt.json').write_text(json.dumps(packet), encoding='utf-8')
+                (out/'fp32.json').write_text(json.dumps(fp32.WITNESS[backend]), encoding='utf-8')
             def run(expected=ctrl.rms.RECEIPT, **change):
                 doc = dict(request=dict(mode=fp32.MODE, backend=backend))
                 return ctrl.child_result(doc, out, context | change, reference, expected)
@@ -136,7 +136,7 @@ class TrainingFp32Tests(unittest.TestCase):
                                    ('extra', {}), ('receipt.json', dict(packet, mode='grpo')),
                                    ('receipt.json', dict(packet, details=dict(native='0'*64)))):
                     reset()
-                    (out/name).write_text(json.dumps(data))
+                    (out/name).write_text(json.dumps(data), encoding='utf-8')
                     with self.subTest(name=name), self.assertRaises(ValueError):
                         run()
                 reset()
@@ -194,12 +194,12 @@ class TrainingFp32Tests(unittest.TestCase):
             return path
         def fetch(_, reference, __):
             reference.mkdir()
-            (reference/'manifest.json').write_text('{}')
+            (reference/'manifest.json').write_text('{}', encoding='utf-8')
             return ctrl.rms.RECEIPT
         def child(argv, _backend, _policy, work, env, *, label):
             seen.update(env)
             for stream in ('stdout', 'stderr'):
-                (work/f'{label}.{stream}.log').write_text('')
+                (work/f'{label}.{stream}.log').write_text('', encoding='utf-8')
             return dict(device_claim=dict.fromkeys(('post_execution_verified', 'protocol', 'borrowed', 'device_uuid',
                                                     'physical_index', 'lease_released')),
                         process=dict(admission=dict(policySha256='0'*64)))
@@ -207,7 +207,7 @@ class TrainingFp32Tests(unittest.TestCase):
             self.assertEqual(json.loads(seen['GLIMMER_TRAINING_CONTEXT']), context)
             return dict(accepted=mode != fp32.MODE)
         discovery = Path(root/'discovery')
-        discovery.write_text('')
+        discovery.write_text('', encoding='utf-8')
         compiled = dict(executable=str(slot/'proof'), features=doc['proof']['cargo_features'])
         # Only the receiver sees the simulated host, because pathlib also reads os.name.
         host = SimpleNamespace(name='nt' if backend == 'candle-cuda' else 'posix', environ=environment)
@@ -230,7 +230,7 @@ class TrainingFp32Tests(unittest.TestCase):
             ctrl.execute(doc)
         files = list((root/f'{ctrl.NAME}-1-1').iterdir())
         self.assertEqual(len(files), 1)
-        return files[0].name, json.loads(files[0].read_text()), seen
+        return files[0].name, json.loads(files[0].read_text(encoding='utf-8')), seen
 
     def test_only_this_mode_reaches_fp32_activations(self):
         for backend, policy in (('candle-cuda', 'gpu1'), ('mlx', CV)):

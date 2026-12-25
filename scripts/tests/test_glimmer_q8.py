@@ -482,7 +482,7 @@ for shard in sorted(src.glob('*.safetensors')):
     print(shard.name, flush=True)
     assert input() == shard.name and not dest.exists()
 shutil.copyfile(src / '{q.INDEX}', out / '{q.INDEX}')
-""")
+""", encoding="utf-8")
         # Use the interpreter explicitly so the pipe fixture also works on
         # non-POSIX test hosts and temporary directories mounted noexec.
         spawn = q.subprocess.Popen
@@ -594,14 +594,14 @@ class CandleStreamTests(StreamFixture, unittest.TestCase):
         self.api.preupload_lfs_files.assert_not_called()
         self.space.return_value.free += 1
         os.environ["GITHUB_RUN_ATTEMPT"] = "2"
-        self.binary.write_text(self.binary.read_text() + "sys.exit(1)\n")
+        self.binary.write_text(self.binary.read_text(encoding="utf-8") + "sys.exit(1)\n", encoding="utf-8")
         with self.assertRaises(q.subprocess.CalledProcessError):
             q.main()
         self.assertEqual(self.api.preupload_lfs_files.call_count, 2)
         self.api.create_commit.assert_not_called()
 
     def test_timeout_kills_packer_and_cleans_stage(self):
-        self.binary.write_text("import time\ntime.sleep(60)\n")
+        self.binary.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
         with mock.patch.object(q.threading, "Timer", side_effect=lambda _, kill: SimpleNamespace(
                 start=kill, cancel=lambda: None)), self.assertRaises(q.subprocess.CalledProcessError):
             q.main()

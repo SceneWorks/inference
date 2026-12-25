@@ -77,6 +77,10 @@ POLICIES = {
 RUNNERS = {'mlx': [*native.NAX_ROUTES['nax']['labels'], 'real-weights'], 'candle-cuda': native.RUNNERS['candle-cuda']}
 
 
+# The step check on identical inputs replaces the whole-model v1 limits of these modes only (SW-7687).
+STEP_CHECKED = {('candle-cuda', 'int4', mode) for mode in ('w4a8-bf16kv', 'w4a8-q4kv')}
+WHOLE_MODEL = dict(limits='v1', verdict='replaced', requires=components.step_check().SCHEMA)
+
 Q8_CONTROLLERS = {c.POLICY: c for c in (mlx_q8_components, mlx_q8_equations)}
 
 
@@ -122,6 +126,10 @@ def check_placement(request, policy):
         raise ValueError('the 56 GiB MLX policy requires a resident INT4 decoder and vision tower')
     if policy == MLX_Q8_POLICY and (request['build'] != 'mlx_q8' or placement != ('resident', 'resident')):
         raise ValueError('the 66 GiB MLX policy requires a resident MLX Q8 decoder and vision tower')
+
+
+def step_checked(request):
+    return tuple(request.get(key) for key in ('backend', 'build', 'mode')) in STEP_CHECKED
 
 
 def component_controller(request):
@@ -175,7 +183,8 @@ def exact_request(request, source):
     controller = component_controller(request)
     if controller is not None:
         controller.validate_request(request)
-    variants.requested(request, controller)
+    if variants.requested(request, controller) is not None and step_checked(request):
+        raise ValueError('the W4A8 step check replaces the whole-model limits of this mode, so it takes no v2 limits')
     if (request['build'] not in proof['builds']
             or policy['backend'] != native.POLICY_BACKENDS[request['backend']]):
         raise ValueError('wrong native Glimmer build or resource policy for backend')
@@ -256,6 +265,8 @@ def plan_for_source(request, source):
     controller = component_controller(request)
     if controller is not None:
         paths += softmax.QUANT_SOURCES if controller is softmax else controller.SOURCES
+    elif step_checked(request):
+        paths += misses.SOURCES
     if 'materialization' in request:
         paths += (local_int4.SCRIPT,)
     paths += variants.plan_sources(request, expected)
@@ -376,6 +387,46 @@ def limit_misses(document, output, quant_root, bf16_root, limits):
     return misses.forward(output, '', quant_root, ('primary', 'shadow'), limits, q8=q8)
 
 
+def require_top_tokens(label, path, primary, shape, limit):
+    """Every native top token stays within twice the v1 limit of the reference top.
+
+    A row within its v1 limit cannot break this, so nothing else checked it. On a row whose
+    reference margin is larger than that, it is the stable top ID check of verify_native_rows.
+    """
+    with primary.open('rb') as reference, path.open('rb') as native_rows:
+        for index in range(shape[0]):
+            expected, observed = artifact.row(reference, shape[1]), artifact.row(native_rows, shape[1])
+            best = max(range(shape[1]), key=lambda i: (observed[i], -i))
+            gap = max(expected) - expected[best]
+            if gap > 2 * limit:
+                raise ValueError(f'{label} native row {index}: top ID {best} is {gap} below the reference top, {2 * limit} permitted')
+
+
+def recorded_rows(path, quant_root, case, key, shape, bf16_root):
+    """The values verify_native_rows reports, without its verdict. Invalid rows still raise."""
+    record = artifact.matrix_record(quant_root, case, key, shape, bf16_root)
+    logits = key == 'logits'
+    top = list(zip(record['top_ids'], record['margins'], strict=True)) if logits else None
+    primary = quant_root / record['file']
+    graded = variants.grade(primary, path, shape, dict(v1=[record['limits'][name] for name in artifact.METRICS]), top)
+    if logits:
+        require_top_tokens(f'{case["name"]}.{key}', path, primary, shape, record['limits']['max_abs'])
+    baseline = None if key.startswith('tap') else bf16_root / f'{case["name"]}.{key}.bf16.f32le'
+    fidelity = artifact.analyze_matrix(path, quant_root / record['shadow']['file'], shape, baseline, case['forced_ids'] if logits else None)[3]
+    return dict(errors=dict(zip(artifact.METRICS, graded['errors'], strict=True)), limits=record['limits'],
+                stable_top_ids=graded['v1']['stable_top_ids'], bf16_fidelity=fidelity)
+
+
+def whole_model_misses(document, output, quant_root, bf16_root):
+    """Record every v1 miss. The vision tower output still refuses, because no decoder step covers it."""
+    table = limit_misses(document, output, quant_root, bf16_root, None)
+    for entry in table:
+        if entry['matrix'] == 'projection':
+            raise ValueError(f"{entry['case']}.projection native row {entry['row']}: "
+                             f"{entry['metric']} {entry['value']} > {entry['limits']['v1']}")
+    return table
+
+
 def verify_child(document, output, quant_root, bf16_root, bindings, plan_sha, limits=None):
     if component_controller(document['request']) is not None:
         raise ValueError('component diagnostics cannot qualify a native proof')
@@ -402,6 +453,7 @@ def verify_child(document, output, quant_root, bf16_root, bindings, plan_sha, li
             path = output / name
             if path.stat().st_size != 4 * math.prod(shape) or value['rows'][name] != dict(shape=shape, sha256=digest(path)):
                 raise ValueError('native row hash or exact shape differs')
+    replaced = step_checked(document['request'])
     try:
         results, versions = [], {}
         for case in cases:
@@ -409,7 +461,9 @@ def verify_child(document, output, quant_root, bf16_root, bindings, plan_sha, li
             for key, shape in artifact.matrix_shapes(case).items():
                 name = f'{case["name"]}.{key}.native.f32le'
                 path = output / name
-                if limits is None:
+                if replaced:
+                    result[key] = recorded_rows(path, quant_root, case, key, shape, bf16_root)
+                elif limits is None:
                     result[key] = artifact.verify_native_rows(path, quant_root, case, key, shape, bf16_root)
                 else:
                     label = f'{case["name"]}.{key}'
@@ -421,6 +475,8 @@ def verify_child(document, output, quant_root, bf16_root, bindings, plan_sha, li
                     del result[key]['bf16_fidelity']
             results.append(result)
         rejected = {} if limits is None else dict(limits_rejected=variants.require_native(versions))
+        if replaced:
+            rejected['whole_model_misses'] = whole_model_misses(document, output, quant_root, bf16_root)
         fidelity = artifact.fidelity_decision(document['request']['build'], results)
         if document['request']['build'].endswith('_q8') and fidelity['passed'] is not True:
             raise ValueError('native Q8 fidelity to exact BF16 failed')
@@ -559,6 +615,42 @@ def copy_diagnostics(work, out, destination, policy):
                 copy_native_log(folder / name, destination, policy)
             except (OSError, ValueError):
                 continue
+
+
+def verify_step_receipt(document, receipt, run, attempt, bindings):
+    """Replay everything that a published W4A8 step check seals. Its captured rows and logs are not published."""
+    request, proof, policy = document['request'], document['proof'], document['policy']
+    if request['policy'] not in components.STEP_POLICIES or not step_checked(request):
+        raise ValueError('this request does not select the W4A8 step check')
+    plan_sha = hashlib.sha256(canonical(document)).hexdigest()
+    expected = dict(schema=components.SCHEMA, accepted=False, source=document['source'], request=request,
+                    run_id=run, run_attempt=attempt, plan_sha256=plan_sha, **bindings)
+    fields = {'runtime', 'compiled', 'executable_sha256', 'discovery', 'body_argv', 'supervision', 'execution',
+              'input_assessment', 'independent_argv', 'independent_supervision', 'comparison'}
+    if (set(receipt) != set(expected) | fields or receipt['accepted'] is not False
+            or any(receipt[key] != value for key, value in expected.items())):
+        raise ValueError('the W4A8 step receipt belongs to another source, mode, package or run')
+    if receipt['comparison'].get('accepted') is not True:
+        raise ValueError('the W4A8 step check refused this source')
+    compiled, argv = receipt['compiled'], receipt['independent_argv']
+    if (receipt['body_argv'] != [compiled['executable'], proof['fqn'], '--exact', '--ignored', '--nocapture', '--test-threads=1']
+            or not set(proof['cargo_features']) <= set(compiled['features'])
+            or not re.fullmatch('[0-9a-f]{64}', receipt['executable_sha256'])
+            or receipt['execution'] != dict(actual_devices=proof['expected_devices'], body_completed=1,
+                                            parent_completed=None, successful_libtest_summaries=1)
+            or len(argv) != 8 or argv[1] != '-I' or not PureWindowsPath(argv[2]).as_posix().endswith('/' + components.SCRIPT)):
+        raise ValueError('the W4A8 step receipt did not run the registered native body and comparison')
+    verify_identity(document, receipt['runtime'])
+    verify_process(receipt['discovery'], metadata_policy_payload(policy))
+    verify_supervision(document, receipt['supervision'], receipt['body_argv'])
+    verify_supervision(document, receipt['independent_supervision'], argv)
+    verify_loaded_shards(document, receipt['input_assessment'], argv[4])
+    components.verify_report(document, receipt['comparison'], plan_sha, None)
+
+
+def acceptance(request):
+    """A proof whose whole-model limits were replaced is not an acceptance without its step receipt."""
+    return dict(accepted=False, whole_model_limits=WHOLE_MODEL) if step_checked(request) else dict(accepted=True)
 
 
 def execution_owner(document):
@@ -795,7 +887,7 @@ def execute(document):
         result = verify_child(document, child, quant_root, bf16_root, bindings, plan_sha, limits)
         named = {} if limits is None else dict(limits_receipt_sha256=limits['receipt_sha256'])
         files = {p.relative_to(out).as_posix(): digest(p) for p in sorted(out.rglob('*')) if p.is_file()}
-        receipt = dict(schema='glimmer-quant-native-receipt-v1', accepted=True, source=document['source'], run_id=run, run_attempt=attempt,
+        receipt = dict(schema='glimmer-quant-native-receipt-v1', **acceptance(request), source=document['source'], run_id=run, run_attempt=attempt,
                        plan_sha256=plan_sha, request=request, proof=proof, policy=policy, model=document['model'],
                        staged_model=document['staged_model'],
                        **bindings, compiled=compiled, executable_sha256=executable_sha, toolchain=toolchain,
@@ -804,7 +896,7 @@ def execute(document):
                        result=result, files=files, **staging, **named)
         write(out / 'receipt.json', receipt)
         verify_directory(out, document, quant_root, bf16_root, run, attempt, limits)
-        print(json.dumps(dict(accepted=True, source=source, run_id=run, run_attempt=attempt, build=request['build'], mode=request['mode'], backend=backend)))
+        print(json.dumps(dict(**acceptance(request), source=source, run_id=run, run_attempt=attempt, build=request['build'], mode=request['mode'], backend=backend)))
     except BaseException as error:
         if private:
             private.on_error(error)
@@ -836,7 +928,7 @@ def verify_directory(out, document, quant_root, bf16_root, run, attempt, limits=
         raise ValueError('component diagnostics cannot qualify a native proof')
     variants.require_bound(document['request'], limits)
     receipt = artifact.read_json(out / 'receipt.json')
-    expected = dict(schema='glimmer-quant-native-receipt-v1', accepted=True, source=document['source'], run_id=run, run_attempt=attempt,
+    expected = dict(schema='glimmer-quant-native-receipt-v1', **acceptance(document['request']), source=document['source'], run_id=run, run_attempt=attempt,
                     request=document['request'], proof=document['proof'], model=document['model'], policy=document['policy'],
                     staged_model=document['staged_model'])
     fields = {'plan_sha256', 'quant_reference_receipt_sha256', 'bf16_reference_receipt_sha256', 'compiled',
@@ -850,7 +942,7 @@ def verify_directory(out, document, quant_root, bf16_root, run, attempt, limits=
         local_int4.verify_receipt(receipt.get('materialization'), document['staged_model'], receipt['model_path'],
                                   run, attempt)
     if (set(receipt) != set(expected) | fields or any(receipt.get(k) != v for k, v in expected.items())
-            or receipt.get('accepted') is not True or (out / 'plan.json').read_bytes() != canonical(document)
+            or receipt.get('accepted') is not expected['accepted'] or (out / 'plan.json').read_bytes() != canonical(document)
             or not isinstance(receipt['executable_sha256'], str) or not re.fullmatch('[0-9a-f]{64}', receipt['executable_sha256'])
             or receipt['toolchain']['declaration_sha256'] != document['native_files']['rust-toolchain.toml']):
         raise ValueError('wrong native proof receipt identity')

@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import yaml
 
-from scripts.ci import glimmer_native_training as ctrl
+from scripts.ci import glimmer_native_training as ctrl, glimmer_pass_rules_outcomes as outcomes
 from scripts.check_model_inference_policy import automatic_jobs
 
 
@@ -305,7 +305,7 @@ class NativeTrainingTests(unittest.TestCase):
                 self.assertEqual(marker.exists(),outcome=='refusal')
                 self.assertEqual(path.exists(),outcome=='refusal')
                 if outcome=='refusal':
-                    self.assertEqual(marker.read_text(),'guard_refusal=true\n')
+                    self.assertEqual(marker.read_text(encoding='utf-8'),'guard_refusal=true\n')
                     self.assertFalse(json.loads(path.read_bytes())['spawned'])
 
     def test_cold_snapshot_uses_every_sealed_file_and_rejects_plan_drift(self):
@@ -445,7 +445,7 @@ class NativeTrainingTests(unittest.TestCase):
                     ctrl.audit_preflight(estimate, dict(row, **mutation), 'g', phase, 4 << 30)
 
     def test_explicit_dispatch_and_exact_isolated_registry(self):
-        text=(ctrl.ROOT / ctrl.oracle.CALLER).read_text()
+        text=(ctrl.ROOT / ctrl.oracle.CALLER).read_text(encoding='utf-8')
         ctrl.caller(text)
         ctrl.oracle.caller_route(text)
         ctrl.guard.caller_fragment(text)
@@ -464,7 +464,10 @@ class NativeTrainingTests(unittest.TestCase):
         self.assertEqual(set(workflow[True]),{'workflow_call'})
         self.assertTrue(all(job['if']=="github.event_name == 'workflow_dispatch'" for job in workflow['jobs'].values()))
         uploads = [step for step in workflow['jobs']['native']['steps'] if 'actions/upload-artifact' in step.get('uses','')]
-        self.assertEqual(len(uploads),3)
+        self.assertEqual(len(uploads),4)
+        # A v3 refusal keeps one name, so that every later run of the same build finds it.
+        self.assertEqual((uploads[3]['if'], uploads[3]['with']['name']), ('failure()', outcomes.ARTIFACT))
+        self.assertIn('/'+outcomes.ARTIFACT+'-${{ github.run_id }}-${{ github.run_attempt }}/'+outcomes.FILE, uploads[3]['with']['path'])
         self.assertEqual((uploads[1]['if'], uploads[1]['with']['path']),
                          ('failure()', '${{ runner.temp }}/glimmer-native-training-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}'))
         failure = uploads[2]
@@ -481,14 +484,14 @@ class NativeTrainingTests(unittest.TestCase):
         generic = {r['fqn'] for r in json.loads((ctrl.ROOT/'scripts/ci/model-inference-proofs.json').read_bytes())}
         for row in ctrl.registry():
             self.assertNotIn(row['fqn'],generic)
-            self.assertIn('MODEL_INFERENCE_BODY_COMPLETED '+row['fqn'],(ctrl.ROOT / row['source']).read_text())
+            self.assertIn('MODEL_INFERENCE_BODY_COMPLETED '+row['fqn'],(ctrl.ROOT / row['source']).read_text(encoding='utf-8'))
             self.assertTrue({'--release','--ignored','--exact','--list','--locked'} <= set(ctrl.native.command(row,True)))
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/ctrl.REGISTRY
             path.parent.mkdir(parents=True)
             rows=ctrl.registry()
             rows[0]['fqn']='models::stale'
-            path.write_text(json.dumps(dict(schema_version=1,proofs=rows)))
+            path.write_text(json.dumps(dict(schema_version=1,proofs=rows)), encoding='utf-8')
             with self.assertRaises(ValueError):
                 ctrl.registry(Path(tmp))
 
@@ -497,7 +500,7 @@ class NativeTrainingTests(unittest.TestCase):
             out = Path(tmp)
             child = dict(schema='native-glimmer-training-v1',mode='numerical',source=self.source,
                          manifest='a'*64,details={'native':'d'*64})
-            (out/'receipt.json').write_text(json.dumps(child))
+            (out/'receipt.json').write_text(json.dumps(child), encoding='utf-8')
             (out/'native.f32le').write_bytes(b'wrong')
             with patch.object(ctrl.artifact,'checked_result') as check:
                 with self.assertRaises(ValueError):
@@ -530,8 +533,8 @@ class NativeTrainingTests(unittest.TestCase):
             for role in a.spec.ROLES:
                 (ref/(role+'.f32le')).write_bytes(primary)
             manifest = ref/'manifest.json'
-            manifest.write_text(json.dumps(dict(sha256={r:a.sha(primary) for r in a.spec.ROLES})))
-            (ref/'receipt.json').write_text(json.dumps(dict(manifest_sha256=ctrl.digest(manifest))))
+            manifest.write_text(json.dumps(dict(sha256={r:a.sha(primary) for r in a.spec.ROLES})), encoding='utf-8')
+            (ref/'receipt.json').write_text(json.dumps(dict(manifest_sha256=ctrl.digest(manifest))), encoding='utf-8')
             expected = ctrl.digest(ref/'receipt.json')
             stats = dict(matrix_rows=3, failed_rows=[[0,1],[2,0]])
             self.assertEqual(ctrl.matrix_failures(ref, expected, observed),stats)
@@ -544,7 +547,7 @@ class NativeTrainingTests(unittest.TestCase):
             (out/'native.f32le').write_bytes(observed)
             packet = dict(schema='native-glimmer-training-v1',mode='numerical',source=self.source,
                           manifest=ctrl.digest(manifest), details={'native':a.sha(observed)})
-            (out/'receipt.json').write_text(json.dumps(packet))
+            (out/'receipt.json').write_text(json.dumps(packet), encoding='utf-8')
             def reject(error):
                 with patch.object(a,'checked_result',side_effect=error), \
                         patch.object(ctrl.sys,'stderr',new_callable=io.StringIO) as log:
@@ -636,7 +639,7 @@ class NativeTrainingTests(unittest.TestCase):
         out = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (out/'vector').mkdir()
         def verify(*arms):
-            (out/'controls.json').write_text(json.dumps(arms))
+            (out/'controls.json').write_text(json.dumps(arms), encoding='utf-8')
             return ctrl.rms.controls(out, 'mlx')
         def counts(rows, backward):
             return dict(rows=rows, outputs_changed=4, backward_rows=backward, cotangents_changed=0)
@@ -675,7 +678,7 @@ class NativeTrainingTests(unittest.TestCase):
             row = dict(rows=1000, scales_changed=77, outputs_changed=2, backward_rows=128, cotangents_changed=0)
             arm = dict(saved=False, head=row.copy(), hidden=row.copy())
             def check(*items):
-                (out/'controls.json').write_text(json.dumps(items))
+                (out/'controls.json').write_text(json.dumps(items), encoding='utf-8')
                 return rms.controls(out, 'candle-cuda')
             (out/'vector').mkdir()
             self.assertEqual(list(check(arm)), ['vector'])
@@ -707,7 +710,7 @@ class NativeTrainingTests(unittest.TestCase):
             (directory/'native.f32le').write_bytes(data)
             packet = dict(schema='native-glimmer-training-v1', mode='numerical', source=self.source,
                           manifest=context['manifest'], details={'native':a.sha(data)})
-            (directory/'receipt.json').write_text(json.dumps(packet))
+            (directory/'receipt.json').write_text(json.dumps(packet), encoding='utf-8')
         prepare('vector', b'abcd')
         prepare('saved', b'abcd')
         def compare(_r, _s, _i, _a, _g, native):
@@ -750,7 +753,7 @@ class NativeTrainingTests(unittest.TestCase):
             def result(details):
                 packet=dict(schema='native-glimmer-training-v1',mode='supervised',source=self.source,
                             manifest=context['manifest'],details=details)
-                (out/'receipt.json').write_text(json.dumps(packet))
+                (out/'receipt.json').write_text(json.dumps(packet), encoding='utf-8')
                 return ctrl.child_result(dict(request=request),out,context,out,'e'*64)
             with patch.object(ctrl.artifact,'checked_result',return_value=dict(receipt_sha256='e'*64)) as check:
                 self.assertEqual(result(details)['updates'],2)
@@ -783,21 +786,21 @@ class NativeTrainingTests(unittest.TestCase):
                 witness=dict(scope={},samplers=[dict(trace=trace)]*2,device=device)
                 for name,data in (('receipt',receipt),('witnesses',witness),('job',{}),
                                   ('rollout',dict(episodes=[dict(group_id=path.name)]*2))):
-                    (path/(name+'.json')).write_text(json.dumps(data,separators=(',',':')))
+                    (path/(name+'.json')).write_text(json.dumps(data,separators=(',',':')), encoding='utf-8')
             status=ctrl.audit_groups(doc,root,'job',steps)
             self.assertEqual((status['updates'],status['draws'],status['flat_groups']),(2,3,1))
             self.assertEqual(status['grant']['permission_digest'],digest(8))
             self.assertEqual(status['commits'][1]['policy_adapter'],status['commits'][0]['adapter'])
             self.assertEqual(status['commits'][1]['bundles'],[digest(3)])
-            (path/'receipt.json').write_text(json.dumps(dict(receipt,job_digest=digest(8))))
+            (path/'receipt.json').write_text(json.dumps(dict(receipt,job_digest=digest(8))), encoding='utf-8')
             with self.assertRaisesRegex(ValueError,'permission scope'):
                 ctrl.audit_groups(doc,root,'job',steps)
-            (path/'receipt.json').write_text(json.dumps(receipt))
+            (path/'receipt.json').write_text(json.dumps(receipt), encoding='utf-8')
             for change in (dict(adapter=digest(4)),dict(draws=2),dict(bundles=[]),dict(bundles=[digest(1)]),dict(flat=0)):
                 with self.assertRaises(ValueError):
                     ctrl.audit_groups(doc,root,'job',[steps[0],dict(steps[1],**change)])
             receipt['policy']['adapter_digest']=None
-            (path/'receipt.json').write_text(json.dumps(receipt))
+            (path/'receipt.json').write_text(json.dumps(receipt), encoding='utf-8')
             with self.assertRaises(ValueError):
                 ctrl.audit_groups(doc,root,'job',steps)
 
@@ -810,16 +813,16 @@ class NativeTrainingTests(unittest.TestCase):
                 step['preflight'] = []
             for i in range(1,4):
                 path=root/f'g-job-{i}-{i:016x}'
-                packet=json.loads((path/'receipt.json').read_text())
+                packet=json.loads((path/'receipt.json').read_text(encoding='utf-8'))
                 packet['policy']['adapter_digest'] = None if i < 3 else digest(4)
                 packet['mode']=ctrl.STAGED_DRAW
                 packet.update(load_policy=doc['draw']['load_policy'], settled_prefix_cache_bytes=1 << 30,
                     stream_observation=dict(passes=4, layers_per_pass=52, layers_materialized=208,
                                             view_drains=208, vision_encoder_loaded=False))
-                observed=json.loads((path/'witnesses.json').read_text())
+                observed=json.loads((path/'witnesses.json').read_text(encoding='utf-8'))
                 observed.update({k:packet[k] for k in ('load_policy','settled_prefix_cache_bytes','stream_observation')})
-                (path/'receipt.json').write_text(json.dumps(packet))
-                (path/'witnesses.json').write_text(json.dumps(observed,separators=(',',':')))
+                (path/'receipt.json').write_text(json.dumps(packet), encoding='utf-8')
+                (path/'witnesses.json').write_text(json.dumps(observed,separators=(',',':')), encoding='utf-8')
                 row=dict(group=path.name, phase='sampler', baseline_bytes=1<<30, parent_bytes=2<<30,
                          active_bytes=0, host_available_bytes=72<<30)
                 ledger=steps[int(i==3)]['preflight']
@@ -828,10 +831,10 @@ class NativeTrainingTests(unittest.TestCase):
                     ledger.append(dict(row,phase='training'))
             self.assertEqual(ctrl.audit_groups(doc,root,'job',steps),status)
             for change in (dict(mode='draw'), dict(stream_observation=None), dict(settled_prefix_cache_bytes=2<<30)):
-                (path/'receipt.json').write_text(json.dumps(dict(packet,**change)))
+                (path/'receipt.json').write_text(json.dumps(dict(packet,**change)), encoding='utf-8')
                 with self.assertRaises(ValueError):
                     ctrl.audit_groups(doc,root,'job',steps)
-            (path/'receipt.json').write_text(json.dumps(packet))
+            (path/'receipt.json').write_text(json.dumps(packet), encoding='utf-8')
             steps[0]['preflight'].pop(0)
             with self.assertRaisesRegex(ValueError, 'missing measured'):
                 ctrl.audit_groups(doc,root,'job',steps)

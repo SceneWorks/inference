@@ -228,7 +228,7 @@ class NativeGlimmerMetadata(unittest.TestCase):
             ref='refs/heads/feature/sw-f411-glimmer-1-5'
             env=dict(GITHUB_ACTIONS='true',GITHUB_EVENT_NAME='workflow_dispatch',GITHUB_REPOSITORY='SceneWorks/inference',
                      GITHUB_SHA=SOURCE,GITHUB_WORKFLOW_SHA=SOURCE,GITHUB_REF=ref,GITHUB_WORKFLOW_REF=f'SceneWorks/inference/{controller.CALLER}@{ref}',GITHUB_EVENT_PATH=str(event))
-            event.write_text(json.dumps(dict(inputs=dict(profile=controller.selection('draft'),glimmer_qualification_request=json.dumps(value)))))
+            event.write_text(json.dumps(dict(inputs=dict(profile=controller.selection('draft'),glimmer_qualification_request=json.dumps(value)))), encoding='utf-8')
             controller.require_caller('draft',env,value,SOURCE)
             with self.assertRaises(ValueError): controller.require_caller('adapter',env,value,SOURCE)
             with self.assertRaises(ValueError): controller.require_caller('draft',dict(env,GITHUB_EVENT_NAME='push'),value,SOURCE)
@@ -407,7 +407,7 @@ class NativeGlimmerMetadata(unittest.TestCase):
             # The timings and counts survive an oversized row set.
             self.assertEqual(record['generation']['speed'],speed)
             timing=kept/'rows/native.json'
-            timing.write_text(timing.read_text().replace('400','100'))
+            timing.write_text(timing.read_text(encoding='utf-8').replace('400','100'), encoding='utf-8')
             with self.assertRaisesRegex(ValueError,'bytes changed'):
                 misses.verify_retained(kept,coordinate)
             with self.assertRaises(ValueError) as failure:
@@ -624,13 +624,13 @@ class NativeGlimmerMetadata(unittest.TestCase):
         bindings={'draft_reference_receipt_sha256':'d'*64}
         data=dict(draft=doc['draft'],reference_receipt_sha256='d'*64,rows=[dict(direction='predecessor',token=1,values=[1.,2.])])
         with tempfile.TemporaryDirectory() as temporary,mock.patch.object(draft,'RANK',2):
-            path=Path(temporary)/'rows.json';path.write_text(json.dumps(data))
+            path=Path(temporary)/'rows.json';path.write_text(json.dumps(data), encoding='utf-8')
             def open_books():return controller.ArchivedCodebooks(doc,bindings,path)
             books=open_books()
             with self.assertRaises(ValueError):books.finish()
             self.assertEqual(books.row('predecessor',1),[1.,2.]);books.finish()
             with self.assertRaises(ValueError):books.row('successor',1)
-            wrong=copy.deepcopy(data);wrong['rows'][0]['values'][0]=1.00001;path.write_text(json.dumps(wrong))
+            wrong=copy.deepcopy(data);wrong['rows'][0]['values'][0]=1.00001;path.write_text(json.dumps(wrong), encoding='utf-8')
             with self.assertRaises(ValueError):open_books()
 
     def test_exact_native_reader_paths_include_selected_components(self):
@@ -670,7 +670,7 @@ class NativeGlimmerMetadata(unittest.TestCase):
             self.assertEqual((out/'receipt.json').read_bytes(),contents['receipt.json'].encode())
             plan.assert_called_once_with('draft',document['request'],SOURCE,replay=True)
             refs.assert_called_once()
-            replay.assert_called_once_with('draft',out,document,{},1,1,None)
+            replay.assert_called_once_with('draft',out,document,{},1,1,None,None)
         with tempfile.TemporaryDirectory() as temporary, mock.patch.object(controller,'git',return_value=SOURCE), \
                 mock.patch.object(controller.native,'repository_identity'), mock.patch.object(controller.adapter_ctrl,'verify_ancestor'), \
                 mock.patch.object(controller.bf16_art,'api',side_effect=(run,meta)), mock.patch.object(controller,'archive_bytes',return_value=data), \

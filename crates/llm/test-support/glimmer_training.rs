@@ -14,6 +14,10 @@ use std::{
 const SUPERVISED: &[u8] = include_bytes!("../testdata/glimmer/training/supervised.json");
 const SFT: &[u8] = include_bytes!("../testdata/glimmer/training/supervised_job.json");
 const GRPO: &[u8] = include_bytes!("../testdata/glimmer/training/grpo_job.json");
+const CASES: &str = include_str!("../testdata/glimmer/reference_inputs.json");
+/// The second input of section 10.2 of `pass_rules_v3.md`, as decimal token IDs joined by commas.
+const SECOND_TOKENS: &str = "e429c24d305a8a2518050989930a34851de4247b67c9a6254f8d8342c93442ab";
+const SECOND_PURPOSE: &str = "sw-7687-second-synthetic-numerical-training-input-only";
 const PEFT: &[u8] = include_bytes!("../testdata/glimmer/peft/bf16/adapter_model.safetensors");
 
 type ParentProbe = fn() -> (u64, u64, u64);
@@ -92,6 +96,69 @@ fn supervised() -> (
     (job, data, grant)
 }
 
+/// 170 tokens of the `schema` case. The hash is fixed by the locked document.
+fn second_tokens() -> Vec<u32> {
+    let cases: Value = serde_json::from_str(CASES).unwrap();
+    let case = cases
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"] == "schema")
+        .unwrap();
+    let ids = |key: &str| serde_json::from_value::<Vec<u32>>(case[key].clone()).unwrap();
+    let mut tokens = vec![200000];
+    tokens.extend_from_slice(&[ids("input_ids"), ids("forced_ids")].concat()[43..212]);
+    let text: Vec<_> = tokens.iter().map(u32::to_string).collect();
+    assert_eq!(sha256_bytes_hex(text.join(",").as_bytes()), SECOND_TOKENS);
+    tokens
+}
+
+/// The digest of the owner's recorded permission for the second input and its eight limit runs.
+/// The existing grant covers only the first input, and nothing here extends it.
+fn second_permission(data: &Path) -> Result<String, String> {
+    let path = data.join("second_training_input_permission.json");
+    let raw = fs::read(path).map_err(|_| "no recorded permission for the second training input")?;
+    let record: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    let covers = record["schema"] == "glimmer-second-training-input-permission-v1"
+        && record["token_ids_sha256"] == SECOND_TOKENS
+        && record["purpose"] == SECOND_PURPOSE
+        && record["limit_seeds"] == json!([1, 2, 3, 4, 5, 6, 7, 8])
+        && record.as_object().is_some_and(|fields| fields.len() == 7)
+        && ["granted_by", "granted_on", "statement"].iter().all(|key| {
+            record[key]
+                .as_str()
+                .is_some_and(|text| !text.trim().is_empty())
+        });
+    if !covers {
+        return Err("the recorded permission does not cover the second training input".into());
+    }
+    Ok(hash(&raw))
+}
+
+/// The supervised job on the second input, granted only by `permission`.
+fn second_supervised(
+    permission: String,
+) -> (
+    NativeTrainingJobSpec,
+    SupervisedDatasetBundle,
+    TrustedRolloutPermissionAuthority,
+) {
+    let (mut job, mut data, _) = supervised();
+    data.examples[0].token_ids = second_tokens();
+    data.dataset_manifest_digest = format!("sha256:{SECOND_TOKENS}");
+    data.permissions.permission_digest = permission;
+    job.dataset_digest = data.dataset_digest().unwrap();
+    let grant = authority(BTreeMap::from([(
+        (
+            data.dataset_manifest_digest.clone(),
+            job.dataset_digest.clone(),
+        ),
+        data.permissions.clone(),
+    )]));
+    SupervisedJobPlan::build_authorized(&job, &data, &grant).unwrap();
+    (job, data, grant)
+}
+
 fn initial() -> BTreeMap<String, Vec<f32>> {
     assert_eq!(
         sha256_bytes_hex(PEFT),
@@ -163,7 +230,15 @@ impl Inputs {
                 .with_source_origin(SourceOrigin::ExternalSelected)],
             );
         }
-        let (sft, data, authority) = supervised();
+        let (sft, data, authority) = match context["pass_rules"]["input"].as_str() {
+            None | Some("first") => supervised(),
+            Some("second") => {
+                assert_eq!(mode, "numerical");
+                let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/glimmer");
+                second_supervised(second_permission(&data).unwrap())
+            }
+            _ => panic!("unknown pass rule input"),
+        };
         let available_bytes = context["available_bytes"].as_u64().unwrap();
         Self {
             root,
@@ -187,15 +262,21 @@ impl Inputs {
         grpo.optimizer = sft.optimizer.clone();
         grpo.grpo.as_mut().unwrap().group_size = 4;
         let manifest = &self.manifest;
-        let actions = &manifest["actions"];
+        // The sealed reference holds the first input. The second campaign supplies its own actions.
+        let second = self.context["pass_rules"]["input"] == "second";
+        let actions = if second {
+            &self.context["pass_rules"]["actions"]
+        } else {
+            &manifest["actions"]
+        };
         let sampled: Vec<u32> = serde_json::from_value(actions["sampled_ids"].clone()).unwrap();
         let behavior: Vec<f32> =
             serde_json::from_value(actions["behavior_logprobs"].clone()).unwrap();
         assert_eq!((sampled.len(), behavior.len()), (4, 4));
         assert_eq!(actions["action_mask"], json!([1, 1, 1, 1]));
         assert_eq!(
-            manifest["contract"]["token_ids"],
-            json!(self.data.examples[0].token_ids)
+            manifest["contract"]["token_ids"] == json!(self.data.examples[0].token_ids),
+            !second
         );
         assert_eq!(
             manifest["contract"]["loss_mask"],
@@ -539,6 +620,30 @@ impl Inputs {
         self.context["fp32_diagnostic"].as_bool() == Some(true)
     }
 
+    /// Whether this numerical run also records its math and RoPE tables.
+    #[cfg(feature = "model-inference-proof")]
+    pub fn pass_rules(&self) -> bool {
+        self.context.get("pass_rules").is_some()
+    }
+
+    /// Section 4.2 of `pass_rules_v3.md`. The controller refuses a missing
+    /// site, a dtype other than FP32 and tables that differ between halves.
+    #[cfg(feature = "model-inference-proof")]
+    pub fn write_math_record(&self, record: core_llm::math_record::Record) {
+        assert!(self.pass_rules());
+        let activations = if self.fp32_diagnostic() {
+            "fp32"
+        } else {
+            "bf16"
+        };
+        write(&self.out.join("rope.f32le"), &record.rope);
+        let value = math_record(activations, &record);
+        write(
+            &self.out.join("pass-rules.json"),
+            &serde_json::to_vec(&value).unwrap(),
+        );
+    }
+
     pub fn staged(&self) -> bool {
         self.context.get("staged_grpo").is_some()
     }
@@ -792,6 +897,80 @@ impl Inputs {
         }
         self.receipt(json!({"steps":steps}));
     }
+}
+
+#[cfg(feature = "model-inference-proof")]
+fn math_record(activations: &str, record: &core_llm::math_record::Record) -> Value {
+    let records: Vec<_> = record
+        .sites
+        .iter()
+        .map(|((site, kernel, dtype), count)| {
+            json!({"site":site,"kernel":kernel,"dtype":dtype,"count":count})
+        })
+        .collect();
+    json!({"schema":"glimmer-training-math-record-v1","activations":activations,
+        "rope_sha256":sha256_bytes_hex(&record.rope),"records":records})
+}
+
+#[cfg(feature = "model-inference-proof")]
+#[test]
+fn glimmer_training_math_record_names_every_site() {
+    use core_llm::math_record as math;
+    math::begin();
+    math::note(math::NORM, Some("kernel"), "F32");
+    math::note(math::SCORES, None, "BF16");
+    math::rope(|| Ok::<_, ()>([vec![1.], vec![0.]])).unwrap();
+    let value = math_record("bf16", &math::finish());
+    assert_eq!(
+        value["records"],
+        json!([{"site":"attention.scores","kernel":null,"dtype":"bf16","count":1},
+            {"site":"norm","kernel":"kernel","dtype":"f32","count":1}])
+    );
+    assert_eq!(
+        value["rope_sha256"],
+        sha256_bytes_hex(&[0, 0, 128, 63, 0, 0, 0, 0])
+    );
+}
+
+/// Synthetic records only. The repository holds no permission, and this test keeps it so.
+#[test]
+fn glimmer_second_training_input_needs_a_recorded_permission() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/glimmer");
+    if !data
+        .join("second_training_input_permission.json")
+        .try_exists()
+        .unwrap()
+    {
+        assert!(second_permission(&data)
+            .unwrap_err()
+            .contains("no recorded permission"));
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("second_training_input_permission.json");
+    let record = json!({"schema":"glimmer-second-training-input-permission-v1","granted_by":"test",
+        "granted_on":"2000-01-01","token_ids_sha256":SECOND_TOKENS,"purpose":SECOND_PURPOSE,
+        "limit_seeds":[1,2,3,4,5,6,7,8],"statement":"synthetic"});
+    for (key, value) in [
+        ("token_ids_sha256", json!("0".repeat(64))),
+        ("limit_seeds", json!([1, 2, 3, 4, 5, 6, 7])),
+        ("limit_seeds", Value::Null),
+    ] {
+        let mut other = record.clone();
+        other[key] = value;
+        fs::write(&path, other.to_string()).unwrap();
+        assert!(second_permission(folder.path())
+            .unwrap_err()
+            .contains("does not cover"));
+    }
+    fs::write(&path, record.to_string()).unwrap();
+    let (job, data, grant) = second_supervised(second_permission(folder.path()).unwrap());
+    let (first, original, first_grant) = supervised();
+    assert_eq!(data.examples[0].loss_mask, original.examples[0].loss_mask);
+    assert_ne!(data.examples[0].token_ids, original.examples[0].token_ids);
+    assert_ne!(job.dataset_digest, first.dataset_digest);
+    // Neither grant covers the other input.
+    assert!(SupervisedJobPlan::build_authorized(&job, &data, &first_grant).is_err());
+    assert!(SupervisedJobPlan::build_authorized(&first, &original, &grant).is_err());
 }
 
 #[test]

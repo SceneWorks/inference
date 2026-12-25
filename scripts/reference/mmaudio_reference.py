@@ -71,9 +71,10 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any, Iterable
+from typing import TYPE_CHECKING, Any, Iterable
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np  # Loaded where used: the tests of other scripts check that planning loads no numpy.
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -255,6 +256,8 @@ def synthetic_frames(count: int, fps: int, size: int) -> np.ndarray:
 
     Returns `(count, size, size, 3)` uint8.
     """
+    import numpy as np
+
     t = (np.arange(count, dtype=np.float64) / fps)[:, None, None]
     axis = (np.arange(size, dtype=np.float64) + 0.5) / size
     u = axis[None, None, :]
@@ -301,6 +304,8 @@ def fixed_latent_16k() -> np.ndarray:
     The Rust side computes this itself in f64 and stores f32; the same order of operations is
     reproduced here so the two languages cannot drift.
     """
+    import numpy as np
+
     channel = np.arange(OUTPUT_16K_CHANNELS, dtype=np.float64)[:, None]
     index = np.arange(OUTPUT_16K_LENGTH, dtype=np.float64)[None, :]
     value = 0.3 * np.sin(0.11 * channel + 0.023 * index) + 0.2 * np.cos(
@@ -697,6 +702,8 @@ def _network(torch: Any, variant: str, checkpoint: Path) -> Any:
 
 def _encode_conditions(torch: Any, utils: Any) -> tuple[Any, Any, Any, Any]:
     """Run the reference's own CLIP / Synchformer / text encoders on the synthetic clip."""
+    import numpy as np
+
     clip_u8 = clip_frames_u8()
     sync_u8 = sync_frames_u8()
     # `load_video`'s transforms: CLIP frames land in [0, 1]; Synchformer frames are additionally

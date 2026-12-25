@@ -53,6 +53,8 @@
 //!   preparation: turn a downloaded HF-safetensors or GGUF source into a loadable,
 //!   optionally-quantized snapshot, delegating tensor work to a selected backend.
 
+#[cfg(feature = "model-inference-proof")]
+pub mod math_record;
 #[path = "../../gen-core/src/model_input_macros.rs"]
 mod model_input_macros;
 #[cfg(feature = "model-inference-proof")]

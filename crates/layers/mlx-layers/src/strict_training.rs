@@ -258,7 +258,13 @@ pub(crate) fn lora_residual(x: &Array, a: &Array, b: &Array, scale: f32) -> Resu
         ));
     }
     let x = x.reshape(&[shape[1], shape[2]])?;
-    let residual = matmul_fp32(&matmul_fp32(&x, a)?, b)?;
-    let residual = multiply(&residual, Array::from_f32(scale))?;
+    let product = matmul_fp32(&x, a)?;
+    let residual = multiply(&matmul_fp32(&product, b)?, Array::from_f32(scale))?;
+    #[cfg(feature = "model-inference-proof")]
+    {
+        use core_llm::math_record::{note, LORA_PRODUCT, LORA_RESIDUAL};
+        note(LORA_PRODUCT, None, product.dtype());
+        note(LORA_RESIDUAL, None, residual.dtype());
+    }
     Ok(residual.expand_dims(0)?)
 }

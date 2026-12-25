@@ -1,6 +1,8 @@
 //! Glimmer text RMS: normalize and weight in FP32, narrow the result once.
 //! A unit weight makes the same operation scale-free for embedding and Q/K.
 use super::{DType, Device, Result, Tensor};
+#[cfg(feature = "model-inference-proof")]
+use core_llm::math_record::{note, NORM};
 
 #[cfg(all(test, feature = "model-inference-proof", feature = "cuda"))]
 pub(super) mod diagnostic;
@@ -19,6 +21,8 @@ pub(super) fn apply(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
     if x.device().is_cuda() && !candle_layers::op_mode::any_composable(&[x, weight]) {
         let width = x.dims().last().copied().unwrap_or(0);
         if candle_quant_kernels::glimmer_rms::supports(width, x.dtype()) {
+            #[cfg(feature = "model-inference-proof")]
+            note(NORM, Some("candle_quant_kernels::glimmer_rms"), DType::F32);
             return Ok(candle_quant_kernels::glimmer_rms::normalize(
                 x,
                 &weight.to_dtype(DType::F32)?,
@@ -26,6 +30,8 @@ pub(super) fn apply(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
             )?);
         }
         // Tiny/nonvector fixtures retain the generic FP32 normalization.
+        #[cfg(feature = "model-inference-proof")]
+        note(NORM, Some("candle_nn::ops::rms_norm"), DType::F32);
         return Ok(candle_layers::norm::rms_norm_f32(x, weight, eps)?);
     }
 
@@ -34,6 +40,8 @@ pub(super) fn apply(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
     let xf = x.to_dtype(DType::F32)?;
     let mean = xf.sqr()?.mean_keepdim(candle_core::D::Minus1)?;
     let denom = (mean + eps)?;
+    #[cfg(feature = "model-inference-proof")]
+    note(NORM, None, denom.dtype());
     #[cfg(all(test, feature = "model-inference-proof", feature = "cuda"))]
     if let Some(out) = diagnostic::apply(x, weight, &xf, &denom, eps)? {
         return Ok(out);

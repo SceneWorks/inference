@@ -39,7 +39,7 @@ What the verdicts do not show. The ratios here are estimates, not measurements:
 import json
 import math
 
-from scripts.ci import glimmer_training_artifact as artifact, glimmer_training_rms as rms
+from scripts.ci import glimmer_pass_rules as rules, glimmer_training_artifact as artifact, glimmer_training_rms as rms
 from scripts.ci import glimmer_variants_artifact as variants, model_inference_proofs as native
 
 MODE = 'fp32-diagnostic'
@@ -53,13 +53,13 @@ WITNESS = {'candle-cuda': dict(activations='F32', weights='BF16'),
 LLM = 'crates/llm/'
 SOURCES = {
     'candle-cuda': [
-        'scripts/ci/glimmer_training_fp32.py', rms.SCRIPT, 'scripts/ci/glimmer_variants_artifact.py',
+        'scripts/ci/glimmer_training_fp32.py', 'scripts/ci/glimmer_pass_rules.py', rms.SCRIPT, 'scripts/ci/glimmer_variants_artifact.py',
         *(LLM+'candle-llm/src/models/'+path for path in (
             'llama.rs', 'llama/glimmer_rms.rs', 'llama/glimmer_sigmoid.rs', 'llama/glimmer_lora.rs',
             'llama/glimmer_training.rs', 'llama/glimmer_training/graph.rs',
             'llama/glimmer_training/objective.rs', 'qwen35/training.rs'))],
     'mlx': [
-        'scripts/ci/glimmer_training_fp32.py', rms.SCRIPT, 'scripts/ci/glimmer_variants_artifact.py',
+        'scripts/ci/glimmer_training_fp32.py', 'scripts/ci/glimmer_pass_rules.py', rms.SCRIPT, 'scripts/ci/glimmer_variants_artifact.py',
         'crates/layers/mlx-layers/src/strict_training.rs', 'crates/layers/mlx-layers/src/llm_projection.rs',
         'crates/layers/mlx-layers/src/adapters.rs', 'crates/layers/mlx-layers/src/norm.rs',
         *(LLM+'mlx-llm/src/models/'+path for path in (
@@ -67,7 +67,7 @@ SOURCES = {
 }
 
 HIDDEN, INNER, LAYERS, VOCAB = 6656, 19968, 52, 202048
-LIMIT = 2**-16 * math.sqrt(INNER / 2) * 10
+LIMIT = rules.FP32_LIMIT
 DEFECT = math.sqrt(LIMIT)
 FACTOR = 'base_model.model.model.language_model.layers.51.self_attn.v_proj.lora_A.weight'
 # The two checks that native BF16 training failed, and the gradient behind the second.

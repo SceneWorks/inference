@@ -171,7 +171,7 @@ class Limits(unittest.TestCase):
     def test_notes_match_the_sources(self):
         alone = [name for name, (_, _, rank, _) in art.training.spec.TARGETS.items() if rank != 1]
         self.assertEqual(alone, ["0.self_attn.gate_proj"])
-        config = json.loads((ctrl.ROOT / "crates/contracts/core-llm/src/glimmer/config.json").read_text())["text_config"]
+        config = json.loads((ctrl.ROOT / "crates/contracts/core-llm/src/glimmer/config.json").read_text(encoding="utf-8"))["text_config"]
         tokens = max(len(case["input_ids"]) for case in art.quant.cases())
         matrix = config["num_attention_heads"] * tokens * 4 / 2**30
         self.assertEqual((config["num_attention_heads"], tokens), (32, 17161))
@@ -304,9 +304,9 @@ class Artifact(unittest.TestCase):
         return art.verify_directory(self.root, self.coordinate, self.references, **options)
 
     def rewrite(self, name, change):
-        value = json.loads((self.root / name).read_text())
+        value = json.loads((self.root / name).read_text(encoding="utf-8"))
         change(value)
-        (self.root / name).write_text(json.dumps(value))
+        (self.root / name).write_text(json.dumps(value), encoding="utf-8")
 
     def test_accepted_artifact_grades_native_rows(self):
         report = self.publish()
@@ -330,7 +330,7 @@ class Artifact(unittest.TestCase):
         self.assertFalse(self.verify(accepted=False)["report"]["accepted"])
         with self.assertRaisesRegex(ValueError, "must-reject control. METHOD FAILED"):
             self.verify()
-        receipt = json.loads((self.root / "receipt.json").read_text())
+        receipt = json.loads((self.root / "receipt.json").read_text(encoding="utf-8"))
         self.assertEqual((receipt["accepted"], receipt["failed_controls"]), (False, ["rope-bf16"]))
         self.assertTrue(receipt["outcome"].startswith("METHOD FAILED for bf16 bf16 native-bf16kv"))
         self.assertTrue(ctrl.summary(report).startswith("## METHOD FAILED for bf16"))
@@ -375,7 +375,7 @@ class Artifact(unittest.TestCase):
         cases = [
             lambda: save(self.root / "v4.short.logits.f32le", [4., 2., 0.]),
             lambda: (self.root / "v4.short.logits.f32le").unlink(),
-            lambda: (self.root / "extra").write_text("x"),
+            lambda: (self.root / "extra").write_text("x", encoding="utf-8"),
             lambda: self.rewrite("report.json", limit),
             lambda: self.rewrite("child.json", lambda v: v["v0"].update({MATRIX["primary"]: "0" * 64})),
             lambda: self.rewrite("receipt.json", lambda v: v.update(accepted=1)),
@@ -658,7 +658,7 @@ class Permutations(unittest.TestCase):
             out = temp / f"{ctrl.SELECTION}-1-1"
             bound = art.verify_directory(out, dict(source_sha=SHA, run_id=1, run_attempt=1), references)
         report = bound["report"]
-        self.assertTrue(summary.read_text().startswith("## The v2 limits for bf16 bf16 native-bf16kv reject"), summary.read_text())
+        self.assertTrue(summary.read_text(encoding="utf-8").startswith("## The v2 limits for bf16 bf16 native-bf16kv reject"), summary.read_text(encoding="utf-8"))
         self.assertEqual(report["controls"]["rope-bf16"]["verdict"], "rejected")
         self.assertTrue(all(report["total_changed"].values()))
         self.assertGreater(sum(record["controls"].get("vision-ln-bf16", {}).get("changed", 0) for record in report["matrices"].values()), 0)

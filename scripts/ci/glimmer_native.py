@@ -37,7 +37,8 @@ from scripts.ci import glimmer_nvfp4_draft_parity as parity
 from scripts.ci import glimmer_quant_native as quant_native, glimmer_quant_reference as quant_ctrl
 from scripts.ci import glimmer_quant_reference_artifact as quant_art, glimmer_reference_artifact as bf16_art
 from scripts.ci import glimmer_reference_history as history, glimmer_softmax_components as softmax
-from scripts.ci import glimmer_native_misses as misses
+from scripts.ci import glimmer_native_misses as misses, glimmer_pass_rules_native as pass_rules
+from scripts.ci import glimmer_pass_rules_build as build
 from scripts.ci import glimmer_variants_artifact as variants, model_inference_proofs as native
 from scripts.ci.model_proof_inputs import assess_inputs, validate_contract
 from scripts.ci.model_proof_resources import metadata_policy_payload
@@ -160,7 +161,7 @@ def policy_for(kind, request):
 
 
 def exact_request(kind, request, source):
-    if (not isinstance(request,dict) or set(request)-{variants.FIELD} != FIELDS or request['selection'] != selection(kind)
+    if (not isinstance(request,dict) or set(request)-{variants.FIELD,pass_rules.FIELD} != FIELDS or request['selection'] != selection(kind)
             or not isinstance(source,str) or not re.fullmatch('[0-9a-f]{40}',source) or request['source_sha'] != source
             or request['download_missing'] is not True or any(not isinstance(request[k],str) for k in ('backend','build','mode','policy','layer_residency','offload_policy'))
             or request['build'] not in draft_fmt.PAIRINGS or request['backend'] not in draft_fmt.PAIRINGS[request['build']]
@@ -173,6 +174,7 @@ def exact_request(kind, request, source):
         raise ValueError('native model/backend/device policy mismatch')
     quant_native.check_placement(request,policy)
     variants.requested(request)
+    pass_rules.requested(request)
     for field in ('bf16_reference','base_reference'):
         adapter_ctrl.validate_coordinate(request[field])
     if request['build']=='bf16' and request['base_reference']!=request['bf16_reference']:
@@ -333,8 +335,11 @@ def plan(kind,request,source,*,replay=False):
         common.extend(w8_adapter.SOURCES)
     if request['policy']==softmax.ADAPTER:
         common.extend(softmax.SOURCES)
-    variants.requested(request,None if set(bound)==qualified and request['policy'] not in (image.POLICY,softmax.ADAPTER) else request['policy'])
+    route=None if set(bound)==qualified and request['policy'] not in (image.POLICY,softmax.ADAPTER) else request['policy']
+    variants.requested(request,route)
+    pass_rules.requested(request,route)
     common.extend(variants.plan_sources(request,current if replay else source))
+    common.extend(pass_rules.plan_sources(request,current if replay else source))
     files={name:digest(ROOT/name) for name in common}
     # The same full release closure includes shared layers, kernels, vendor,
     # checkpoint readers, Cargo patches, workflows, guards and supervisors.
@@ -524,7 +529,7 @@ def versioned_rows(document,path,roots,case,key,limits):
     return variants.native_rows(limits,label,path,sealed,baselines,case['forced_ids'] if key=='logits' else None)
 
 
-def target_comparison(document,output,roots,*,diagnostics=None,rows=None,bindings=None,limits=None):
+def target_comparison(document,output,roots,*,diagnostics=None,rows=None,bindings=None,limits=None,graded=None):
     request=document['request']
     variants.require_bound(request,limits)
     results=[]
@@ -553,7 +558,8 @@ def target_comparison(document,output,roots,*,diagnostics=None,rows=None,binding
         # Recompute residuals from the actual native original input and sealed
         # factor bytes, then compare all four observed planes with the separate
         # real short-case adapter oracle. This rules out an arbitrary probe input.
-        for name,planes in adapter_fmt.witness_shapes().items():
+        # Sealed v3 limits replace this comparison. Their grade already reports its verdict.
+        for name,planes in adapter_fmt.witness_shapes().items() if graded is None else ():
             errors={}
             for plane,shape in planes.items():
                 filename=adapter_art.witness_file(name,plane)
@@ -623,21 +629,49 @@ class ArchivedCodebooks:
             raise ValueError('foreign unused selector rows in native packet')
 
 
-def compare_draft(document,output,roots,bindings,packet,draft_snapshot=None):
-    if document['draft'] is None:
-        return None
-    ref=roots['draft_reference']
+def with_books(document,roots,bindings,packet,draft_snapshot,use):
+    """Run use(books) on the original codebooks and archive the rows it read, or replay that archive."""
     if draft_snapshot is not None:
-        with draft_art.SelectorCodebooks(ref,draft_snapshot) as books:
-            results=[draft_art.compare_native_case(ref,output,case['name'],books) for case in draft_fmt.CASES]
+        with draft_art.SelectorCodebooks(roots['draft_reference'],draft_snapshot) as books:
+            results=use(books)
             value=actual_codebook_packet(document,bindings,books)
         # Only a fully rehashed original source may publish the tapped codebook subset.
         write(packet,value)
     else:
         books=ArchivedCodebooks(document,bindings,packet)
-        results=[draft_art.compare_native_case(ref,output,case['name'],books) for case in draft_fmt.CASES]
+        results=use(books)
         books.finish()
     return results
+
+
+def compare_draft(document,output,roots,bindings,packet,draft_snapshot=None):
+    if document['draft'] is None:
+        return None
+    ref=roots['draft_reference']
+    def compare(books):
+        return [draft_art.compare_native_case(ref,output,case['name'],books) for case in draft_fmt.CASES]
+    return with_books(document,roots,bindings,packet,draft_snapshot,compare)
+
+
+def grade_pass_rules(document,output,roots,bindings,packet,draft_snapshot,bound):
+    """Every component under its sealed v3 limits, each with the old verdict beside it."""
+    graded={}
+    if 'draft' in bound:
+        def grade(books):
+            return pass_rules.grade_draft(bound['draft'],output,roots['draft_reference'],books)
+        graded['draft']=with_books(document,roots,bindings,packet,draft_snapshot,grade)
+    if 'adapter' in bound:
+        graded['adapter']=pass_rules.grade_adapter(bound['adapter'],output,roots['adapter_reference'],document['adapter'])
+    return graded
+
+
+def record_codebooks(document,output,roots,bindings,packet,draft_snapshot,bound):
+    """A recorded run keeps the codebook rows its later selector check needs. No verdict is formed or printed."""
+    def read(books):
+        for case in pass_rules.inputs.draft_cases(document['request'][pass_rules.FIELD]['input']):
+            pass_rules.attempted(draft_art.compare_actual_selector,roots['draft_reference'],output,case,books)
+    if document['draft'] is not None:
+        with_books(document,roots,bindings,packet,draft_snapshot,read)
 
 
 def token_ids(value):
@@ -1082,7 +1116,8 @@ def limit_misses(document,output,roots,limits):
     return table
 
 
-def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_snapshot=None,diagnostics=None,limits=None):
+def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_snapshot=None,diagnostics=None,limits=None,v3=None):
+    pass_rules.require_bound(document['request'],v3)
     if document['request']['policy']==softmax.ADAPTER:
         raise ValueError('softmax diagnostics cannot qualify an adapter')
     if document['request']['policy']==image.POLICY:
@@ -1120,10 +1155,21 @@ def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_sna
         if name.endswith('.json') and path.stat().st_size>64*1024:
             raise ValueError('unbounded native selector axis witness')
     verify_runtime(document,value['runtime'],value['generation'])
+    decided=pass_rules.mode(document['request'])
+    if decided=='record':
+        record_codebooks(document,output,roots,bindings,packet,draft_snapshot,v3)
+        raise pass_rules.Recorded()
+    graded=None
     try:
+        if decided=='grade':
+            # Grade first, so that a refusal anywhere still publishes every score (section 10.1 of pass_rules_v3.md).
+            graded=grade_pass_rules(document,output,roots,bindings,packet,draft_snapshot,v3)
+            if diagnostics is not None:
+                diagnostics['pass_rules']=graded
+            pass_rules.report(graded,None if diagnostics is None else document)
         generation=verify_generation(document,output,value['generation'])
         try:
-            target=target_comparison(document,output,roots,diagnostics=diagnostics,rows=value['rows'],bindings=bindings,limits=limits)
+            target=target_comparison(document,output,roots,diagnostics=diagnostics,rows=value['rows'],bindings=bindings,limits=limits,graded=graded)
         except ValueError as error:
             if (diagnostics is not None and document['adapter'] is not None
                     and str(error)=='native adapted numerical row exceeds independent bound'):
@@ -1137,11 +1183,15 @@ def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_sna
                     # A secondary diagnostic failure must never mask the original refusal.
                     error.add_note('Adapter numerical diagnostic unavailable: '+type(diagnostic_error).__name__)
             raise
-        draft=compare_draft(document,output,roots,bindings,packet,draft_snapshot)
+        if graded is None:
+            draft=compare_draft(document,output,roots,bindings,packet,draft_snapshot)
+        else:
+            pass_rules.require_accepted(graded)
+            draft=[graded['draft']['status']] if 'draft' in graded else None
     except ValueError as error:
         misses.explain(error,lambda:limit_misses(document,output,roots,limits))
         raise
-    return dict(runtime=value['runtime'],generation=generation,target=target,draft=draft)
+    return dict(runtime=value['runtime'],generation=generation,target=target,draft=draft,**({} if graded is None else dict(pass_rules=graded)))
 
 
 def verify_loaded(document,assessment,paths,*,tiny=None):
@@ -1245,6 +1295,7 @@ def execute(kind,document):
     child=(work if image_only or body_only or same_only or q8_only else out)/'rows';child.mkdir()
     diagnostic=root/f'{prefix}-diagnostic-{run}-{attempt}'/'unaccepted.json'
     diagnostics={'same_input_scratch_retained':True} if same_only else {}
+    executable_sha=build_inputs=None
     try:
         prior=parity.check_prior(request) if parity.active(document) else None
         previous=components.authenticate_prior(request) if components.FIELD in document else None
@@ -1258,6 +1309,9 @@ def execute(kind,document):
             q8_previous=mlx_parity.geometry.authenticate(document,q8_prior)
         roots,bindings=get_references(document,work,source)
         limits=fetch_limits(document,work,roots,bindings,source)
+        v3=pass_rules.fetch_limits(request,work/'pass-rules',source)
+        for name,item in (v3 or {}).items():
+            pass_rules.check_coverage(name,item,roots[name+'_reference'])
         model=snapshots.stage(document['staged_model'])
         draft=quant_ctrl.stage(document['draft']) if document['draft'] else None
         adapter=adapter_fmt.DATA/'peft'/document['adapter']['origin'] if document['adapter'] else None
@@ -1267,6 +1321,7 @@ def execute(kind,document):
         env=offline_environment()
         if q8_previous is not None and ('MLX_METAL_GPU_ARCH' in env or 'MLX_METAL_NO_NAX' in env):
             raise ValueError('unsupported Metal architecture override for Q8 geometry diagnostic')
+        build.prepare(request,env)
         toolchain=native.verified_toolchain(env,root=ROOT)
         preparation=native.prepare_build(proof,env)
         env.pop('MODEL_INFERENCE_CASE_FQN',None)
@@ -1291,6 +1346,7 @@ def execute(kind,document):
         if not executable.is_absolute() or not executable.is_file() or not executable.resolve(strict=True).is_relative_to(slot):
             raise ValueError('native executable outside selected dev-host build slot')
         executable_sha=digest(executable)
+        build_inputs=build.record(request,discovery_argv,toolchain,(out/'discovery.stdout.log').read_text(encoding='utf-8'),ROOT,env)
         env.update(MODEL_INFERENCE_CASE_FQN=proof['fqn'],GLIMMER_NATIVE_PLAN=str(plan_path),GLIMMER_NATIVE_MODEL=str(model),
                    GLIMMER_NATIVE_OUTPUT=str(child),GLIMMER_NATIVE_PLAN_SHA256=plan_sha,GLIMMER_NATIVE_BINDINGS=canonical(bindings).decode().strip(),
                    GLIMMER_NATIVE_REFERENCE=str(roots[kind+'_reference']))
@@ -1300,6 +1356,7 @@ def execute(kind,document):
         for key,path in paths.items():
             if key!='model' and path is not None:
                 env['GLIMMER_NATIVE_'+key.upper()]=path
+        env.update(pass_rules.native_environment(request,v3))
         write(work/'policy.json',policy)
         argv=[compiled['executable'],proof['fqn'],'--exact','--ignored','--nocapture','--test-threads=1']
         supervision=guarded(argv,backend,load_policy(work/'policy.json'),work,env,label='body')
@@ -1379,7 +1436,7 @@ def execute(kind,document):
             shutil.rmtree(child)
             print(json.dumps(dict(accepted=False,diagnostic=image.SCHEMA,source=source,run_id=run)))
             return
-        result=verify_child(kind,document,child,roots,bindings,plan_sha,out/'selector-codebooks.json',draft_snapshot=draft,diagnostics=diagnostics,limits=limits)
+        result=verify_child(kind,document,child,roots,bindings,plan_sha,out/'selector-codebooks.json',draft_snapshot=draft,diagnostics=diagnostics,limits=limits,v3=v3)
         named={} if limits is None else dict(limits_receipt_sha256=limits['receipt_sha256'])
         files=proof_files(out)
         receipt=dict(**acceptance(kind,document,result,run,attempt,execution),source=document['source'],request=request,proof=proof,model=document['model'],
@@ -1388,7 +1445,7 @@ def execute(kind,document):
                      paths=paths,discovery=discovery,discovery_argv=discovery_argv,body_argv=argv,supervision=supervision,execution=execution,
                      input_assessment=inputs,result=result,files=files,**named)
         write(out/'receipt.json',receipt)
-        verify_directory(kind,out,document,roots,run,attempt,limits)
+        verify_directory(kind,out,document,roots,run,attempt,limits,v3)
         print(json.dumps(dict(accepted=True,source=source,profile=prefix,run_id=run,run_attempt=attempt,backend=backend,build=request['build'],mode=request['mode'])))
     except Exception as error:
         (out/'receipt.json').unlink(missing_ok=True)
@@ -1413,7 +1470,9 @@ def execute(kind,document):
             write(diagnostic,dict(accepted=False,kind=prefix,source_sha=source,run_id=run,run_attempt=attempt,failure=type(error).__name__,**diagnostics))
         if not q8_only and not window_only:
             quant_native.copy_diagnostics(work,out,diagnostic.parent,policy)
-        misses.retain(error,diagnostic.parent,child,document,run,attempt)
+        packet=out/'selector-codebooks.json'
+        misses.retain(error,diagnostic.parent,child,document,run,attempt,executable_sha256=executable_sha,
+                      packet=packet if packet.exists() else None,build_inputs=build_inputs)
         raise
 
 
@@ -1436,7 +1495,7 @@ def replay_execution(out,document,receipt):
     return compiled,argv,execution,inputs
 
 
-def verify_directory(kind,out,document,roots,run,attempt,limits=None):
+def verify_directory(kind,out,document,roots,run,attempt,limits=None,v3=None):
     variants.require_bound(document['request'],limits)
     kernel_probe.refuse(document)
     if parity.active(document):
@@ -1462,7 +1521,8 @@ def verify_directory(kind,out,document,roots,run,attempt,limits=None):
     bindings=reference_binding(document,roots)
     if receipt['bindings']!=bindings:
         raise ValueError('replayed independent oracle receipt binding differs')
-    result=verify_child(kind,document,out/'rows',roots,bindings,receipt['plan_sha256'],out/'selector-codebooks.json',limits=limits)
+    result=verify_child(kind,document,out/'rows',roots,bindings,receipt['plan_sha256'],out/'selector-codebooks.json',limits=limits,v3=v3)
+    pass_rules.recheck(v3)
     if not quant_art.equivalent(receipt['result'],result):
         raise ValueError('replayed native numerical and generation controls differ')
     summary=acceptance(kind,document,result,run,attempt,execution)
@@ -1554,7 +1614,10 @@ def fetch_verified_receipt(kind,coordinate,out):
     with tempfile.TemporaryDirectory(prefix='glimmer-native-replay-',dir=out.parent) as temporary:
         roots,bindings=get_references(document,Path(temporary),current)
         limits=fetch_limits(document,Path(temporary),roots,bindings,current)
-        receipt=verify_directory(actual_kind,out,document,roots,run,attempt,limits)
+        v3=pass_rules.fetch_limits(request,Path(temporary)/'pass-rules',current)
+        for name,item in (v3 or {}).items():
+            pass_rules.check_coverage(name,item,roots[name+'_reference'])
+        receipt=verify_directory(actual_kind,out,document,roots,run,attempt,limits,v3)
         if kind!=actual_kind and not all(receipt.get(key) is True for key in ('draft_parity','rollback','exact_base_reference','peft_parity')):
             raise ValueError('shared composite receipt did not actually qualify both native components')
         return receipt

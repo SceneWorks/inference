@@ -108,13 +108,13 @@ class DiagnosticTests(unittest.TestCase):
 
     def test_verified_failure_deletes_raw_and_unverified_teacher_retains(self):
         with tempfile.TemporaryDirectory() as d:
-            work=Path(d);child=work/'rows';child.mkdir();(child/'native.json').write_text('{}')
+            work=Path(d);child=work/'rows';child.mkdir();(child/'native.json').write_text('{}', encoding='utf-8')
             diagnostics={}
             with mock.patch.object(same,'verify_child',side_effect=ValueError('primary')):
                 with self.assertRaisesRegex(ValueError,'primary'):
                     same.seal(work,work,child,{}, {},1,1,bindings={},plan_sha='a'*64,paths={},prior={},diagnostics=diagnostics)
             self.assertFalse(child.exists());self.assertFalse(diagnostics['same_input_scratch_retained'])
-            child.mkdir();(child/'native.json').write_text('{}')
+            child.mkdir();(child/'native.json').write_text('{}', encoding='utf-8')
             def unverified(*args,**kwargs):
                 diagnostics['same_input_scratch_retained']=True
                 raise ValueError('teacher guard unverified')
@@ -130,7 +130,7 @@ class DiagnosticTests(unittest.TestCase):
     def test_no_raw_publication(self):
         with tempfile.TemporaryDirectory() as d:
             out=Path(d);doc={same.FIELD:same.route('draft',request()),'request':request()};plan=out/'plan.json';plan.write_bytes(same.canonical(doc))
-            rows=out/'rows';rows.mkdir();(rows/'native.json').write_text('{}');(rows/'synthetic.f32le').write_bytes(b'raw')
+            rows=out/'rows';rows.mkdir();(rows/'native.json').write_text('{}', encoding='utf-8');(rows/'synthetic.f32le').write_bytes(b'raw')
             with mock.patch.object(g,'reference_binding',return_value={}):
                 with self.assertRaisesRegex(ValueError,'cannot publish raw'):same.evidence(out,doc,{}, {},digest(plan),{},None,{},1,1,{})
 
