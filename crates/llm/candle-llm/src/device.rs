@@ -120,7 +120,7 @@ pub fn select_device() -> Result<Device> {
 /// Never change a borrowed device or the backend's process-wide GEMM flags.
 ///
 /// Idle pool memory goes back first, so that the weights do not land between what earlier work
-/// freed. Admission then also sees it as free.
+/// freed.
 pub(crate) fn select_glimmer_device() -> Result<Device> {
     let device = select_device()?;
     #[cfg(feature = "cuda")]

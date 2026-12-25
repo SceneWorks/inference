@@ -221,8 +221,8 @@ impl Pool for DevicePool {
     fn synchronize(&self) -> bool {
         self.device.cuda_stream().synchronize().is_ok()
     }
-    fn trim(&self) {
-        self.pool.trim();
+    fn trim(&self) -> bool {
+        self.pool.trim()
     }
 }
 
