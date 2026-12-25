@@ -789,6 +789,7 @@ fn a_glimmer_draft_context_grows_by_whole_blocks() {
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn only_a_glimmer_dflash2_draft_rounds_its_arithmetic_once() {
+    crate::glimmer_app_build::require();
     use core_llm::BlockDraftFamily::{Gemma4, Glimmer, Qwen35};
     mlx_rs::with_new_default_stream(Stream::cpu(), || {
         for family in [None, Some(Gemma4), Some(Qwen35), Some(Glimmer)] {

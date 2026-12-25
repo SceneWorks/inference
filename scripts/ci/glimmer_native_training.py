@@ -20,7 +20,7 @@ from scripts.ci import glimmer_reference as bf16, glimmer_training_artifact as a
 from scripts.ci import glimmer_reference_history as history, glimmer_training_rms as rms
 from scripts.ci import glimmer_training_forward as forward, glimmer_training_fp32 as fp32
 from scripts.ci import glimmer_training_reference as oracle, model_inference_proofs as native
-from scripts.ci import glimmer_native_misses as misses, glimmer_variants_artifact as variants
+from scripts.ci import glimmer_app_build as app_build, glimmer_native_misses as misses, glimmer_variants_artifact as variants
 from scripts.ci import glimmer_pass_rules_build as build, glimmer_pass_rules_native as pass_rules
 from scripts.ci.glimmer_quant_reference import mapping_block
 from scripts.ci.model_proof_inputs import assess_inputs, validate_contract
@@ -807,6 +807,8 @@ def execute(doc):
         phase('execution')
         output = '\n'.join((work / ('training.' + file)).read_text(encoding='utf-8') for file in ('stdout.log','stderr.log'))
         executed = native.verify_execution(proof, output)
+        if request['mode'] != fp32.MODE:  # That diagnosis turns MLX's reduced FP32 products off.
+            app_build.verify(proof, preparation, output)
         phase('inputs')
         inputs = assess_inputs(proof, output)
         if 'pass_rules' in context:

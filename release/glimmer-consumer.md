@@ -75,6 +75,15 @@ in the versioned companion before cutting the candidate.
   not inside `proofs` because the runtime admission refuses unknown links there.
   The runtime does not read `step_proofs`. Only this gate enforces it. Omit the array
   when no such row is present.
+* Each MLX build and mode needs a second generation proof, because M1 to M4 run the same app
+  without MLX's accelerator kernels. Add its link to the top-level array `older_mac_proofs`,
+  with the fields of the native link. The gate requires the same `source_sha`, references and
+  limits, and replays it like the native proof. A packed request names the older Mac in its
+  policy, `glimmer-quant-native-mlx-nax-applegpu_g16s-q8-resident-v1` or
+  `-packed-resident-v1`. A BF16 request adds `"metal_architecture": "applegpu_g16s"` and
+  `"configuration": "resident_decoder"`. These runs use an M5 that takes the kernels of an
+  M4 Max. They did not run on an older Mac. The receipts say so, and neither kind passes as
+  the other. The runtime does not read `older_mac_proofs`.
 * The memory link names the SW-7636 artifact containing the plan, raw
   `resident` and `optimized` request, policy, scenario, run and record JSON
   files, and `glimmer-memory-receipt.json`. The verifier replays both anchors
@@ -104,8 +113,8 @@ in the versioned companion before cutting the candidate.
 
 After the dedicated native proofs succeed, the coordinator copies
 `release/glimmer-evidence.json` to a task-owned path outside the checkout.
-Set `CANDIDATE_EVIDENCE` to that file. Edit only `qualifications` and, for the CUDA
-W4A8 modes, `step_proofs` in the copy.
+Set `CANDIDATE_EVIDENCE` to that file. Edit only `qualifications`,
+`older_mac_proofs` and, for the CUDA W4A8 modes, `step_proofs` in the copy.
 Keep the source checkout clean and supply an Actions read token in `GH_TOKEN`.
 
 ```sh

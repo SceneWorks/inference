@@ -874,6 +874,10 @@ fn native_glimmer_training() {
         std::env::var("MODEL_INFERENCE_CASE_FQN").as_deref(),
         Ok(CASE)
     );
+    // The FP32 half turns MLX's reduced FP32 products off, which the app never does.
+    if std::env::var_os("MLX_ENABLE_TF32").is_none() {
+        crate::glimmer_app_build::require();
+    }
     let mut inputs = shared::Inputs::load();
     let rms_experiment = inputs.rms_diagnostic();
     rms_stage(rms_experiment, "metal");

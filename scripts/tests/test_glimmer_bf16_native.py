@@ -15,6 +15,7 @@ from unittest.mock import patch
 import zipfile
 
 from scripts import media_campaign_supervisor as safety
+from scripts.tests.test_glimmer_app_build import PREPARED, lines as app_build_lines
 from scripts.ci import glimmer_bf16_native as ctrl, glimmer_native_misses as misses, glimmer_quant_native as packed
 from scripts.ci import glimmer_reference_artifact as bf16, glimmer_variants as producer, glimmer_variants_artifact as art
 from scripts.ci import model_inference_proofs as native, model_proof_resources as resources
@@ -49,6 +50,7 @@ class Route(unittest.TestCase):
         self.root = Path(temporary.name).resolve()
         self.store, self.observed = {}, {}
         self.returncode, self.exit_code, self.read_limits = 0, 0, True
+        self.architecture, self.decoder = None, None
         (self.root / "runner").mkdir()
         verify = lambda root, *_: ctrl.digest(root / "receipt.json")
         claim = contextlib.contextmanager(self.claim)
@@ -58,7 +60,7 @@ class Route(unittest.TestCase):
                 patch.object(bf16, "api", side_effect=self.api), patch.object(art, "download", side_effect=self.download),
                 patch.object(native, "repository_identity", return_value=SOURCE),
                 patch.object(native, "load_registry", return_value=REGISTRY),  # The real registry, read once.
-                patch.object(native, "verified_toolchain", return_value={}), patch.object(native, "prepare_build", return_value={}),
+                patch.object(native, "verified_toolchain", return_value={}), patch.object(native, "prepare_build", return_value=PREPARED),
                 patch.object(resources, "execution_claim", side_effect=claim),
                 patch.object(safety, "run_guarded", side_effect=self.guarded),
                 patch.object(ctrl.base, "require_checkout", return_value=(3, 1)),
@@ -179,6 +181,11 @@ class Route(unittest.TestCase):
                     dict(schema_version=1, reader=reader, role=need["role"], complete=True, items=items)))
         device, = row["expected_devices"]
         state = "FAILED. 0 passed; 1 failed" if self.returncode else "ok. 1 passed; 0 failed"
+        if self.backend == "mlx":
+            forced = {key: env.get(key) for key in ("MLX_METAL_GPU_ARCH", "GLIMMER_OLDER_MAC_MODEL")}
+            architecture = self.architecture or forced["MLX_METAL_GPU_ARCH"]
+            self.assertEqual(len(set(forced.values())), 1)
+            lines += app_build_lines(architecture=architecture)
         return "\n".join([*lines, f"MODEL_INFERENCE_BODY_COMPLETED {row['fqn']}", f"MODEL_INFERENCE_DEVICE {row['fqn']} {device}",
                           f"test result: {state}; 0 ignored;", ""])
 
@@ -190,7 +197,7 @@ class Route(unittest.TestCase):
             return subprocess.CompletedProcess(argv, native.main() or self.exit_code)
 
     def configuration(self):
-        return "source-fixed-candle-cuda" if self.backend == "candle-cuda" else None
+        return "source-fixed-candle-cuda" if self.backend == "candle-cuda" else self.decoder
 
     def environment(self, request):
         """Exactly what the workflow steps before the controller leave in the environment."""
@@ -231,10 +238,31 @@ class Route(unittest.TestCase):
         self.assertFalse((self.root / f"runner/{ctrl.SELECTION}-3-1/receipt.json").exists())
         return self.root / f"runner/{ctrl.SELECTION}-diagnostic-3-1"
 
-    def release(self, out, backend="mlx", **changes):
+    def release(self, out, backend="mlx", architecture=None, **changes):
         coordinate = self.publish(3, 13, f"{ctrl.SELECTION}-{SHA}-3-1", out)
         link = dict(coordinate, receipt_sha256=ctrl.digest(out / "receipt.json")) | changes
-        gate.native_receipt(link, dict(build="bf16", backend=backend), self.pin, SOURCE)
+        gate.native_receipt(link, dict(build="bf16", backend=backend), self.pin, SOURCE, architecture)
+
+    def test_the_kernels_of_an_older_mac_are_a_separate_kind_of_proof(self):
+        self.decoder, older = "resident_decoder", "applegpu_g16s"
+        out = self.execute(metal_architecture=older)
+        for name in ("plan.json", "receipt.json"):
+            self.assertEqual(json.loads((out / name).read_text(encoding="utf-8"))["request"]["metal_architecture"], older)
+        self.release(out, architecture=older)
+        with self.assertRaisesRegex(ValueError, "cannot replace each other"):
+            self.release(out)
+        out = self.execute()
+        self.release(out)
+        with self.assertRaisesRegex(ValueError, "cannot replace each other"):
+            self.release(out, architecture=older)
+        self.architecture = older  # The test says it used other kernels than its request.
+        self.reject("exactly one|did not run the app's build")
+        self.architecture = None
+        for backend, decoder, value in (("mlx", None, older), ("mlx", "resident_decoder", "applegpu_g13s"), ("mlx", "resident_decoder", None),
+                                        ("candle-cuda", None, older)):
+            self.decoder = decoder
+            with self.subTest(backend=backend, decoder=decoder, value=value), self.assertRaisesRegex(ValueError, "older Mac"):
+                ctrl.plan_for_source(self.request(backend, metal_architecture=value), SOURCE)
 
     def test_both_backends_from_dispatch_to_release(self):
         # One row between the two limits: v1 rejects it and v2 accepts it.

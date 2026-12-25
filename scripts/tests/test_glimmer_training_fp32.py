@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from scripts.tests.test_glimmer_app_build import PREPARED, lines
 from scripts.ci import glimmer_native_training as ctrl
 
 fp32 = ctrl.fp32
@@ -199,7 +200,7 @@ class TrainingFp32Tests(unittest.TestCase):
         def child(argv, _backend, _policy, work, env, *, label):
             seen.update(env)
             for stream in ('stdout', 'stderr'):
-                (work/f'{label}.{stream}.log').write_text('', encoding='utf-8')
+                (work/f'{label}.{stream}.log').write_text(lines()[0] if stream == 'stdout' else '', encoding='utf-8')
             return dict(device_claim=dict.fromkeys(('post_execution_verified', 'protocol', 'borrowed', 'device_uuid',
                                                     'physical_index', 'lease_released')),
                         process=dict(admission=dict(policySha256='0'*64)))
@@ -214,7 +215,7 @@ class TrainingFp32Tests(unittest.TestCase):
         fakes = [patch.object(ctrl, 'os', host), patch.object(ctrl.oracle, 'checkout', return_value=(1, 1)),
                  patch.object(ctrl.native, 'require_host'), patch.object(ctrl.native, 'owned_output', owned),
                  patch.object(ctrl.native, 'verified_toolchain', return_value={}),
-                 patch.object(ctrl.native, 'prepare_build', return_value={}),
+                 patch.object(ctrl.native, 'prepare_build', return_value=PREPARED),
                  patch.object(ctrl.native, 'verify_discovery', return_value=compiled),
                  patch.object(ctrl.native, 'verify_execution', return_value={}),
                  patch.object(ctrl.artifact, 'fetch', fetch), patch.object(ctrl.snapshots, 'stage_bf16', return_value=root),

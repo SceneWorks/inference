@@ -17,6 +17,10 @@ env:
   CARGO_PROFILE_TEST_STRIP: none
   CARGO_PROFILE_DEV_BUILD_OVERRIDE_STRIP: none
   CARGO_PROFILE_TEST_BUILD_OVERRIDE_STRIP: none
+  CARGO_PROFILE_RELEASE_STRIP: none
+  CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP: none
+  # The whole model with the kernels of an older Mac, when the policy names one.
+  GLIMMER_CONTROLLER: ${{ contains(fromJSON(inputs.request).policy, '-applegpu_') && 'glimmer_older_mac_native' || 'glimmer_quant_native' }}
 
 jobs:
   plan:
@@ -53,7 +57,7 @@ jobs:
           uv python install 3.12.10 --managed-python --no-bin --no-config
           PYTHON="$(uv python find 3.12.10 --managed-python --no-project --no-config)"
           "$PYTHON" -c 'import sys; assert sys.version_info[:3] == (3,12,10), sys.version'
-          "$PYTHON" -I scripts/ci/glimmer_quant_native.py --plan --request-env MODEL_PROOF_REQUEST --expected-sha "$GITHUB_SHA" > "$RUNNER_TEMP/glimmer-quant-native-plan.json"
+          "$PYTHON" -I "scripts/ci/$GLIMMER_CONTROLLER.py" --plan --request-env MODEL_PROOF_REQUEST --expected-sha "$GITHUB_SHA" > "$RUNNER_TEMP/glimmer-quant-native-plan.json"
           "$PYTHON" -I - <<'PYTHON'
           import hashlib, json, os
           from pathlib import Path
@@ -159,7 +163,9 @@ jobs:
           VENV="$RUNNER_TEMP/glimmer-quant-native-venv-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           uv venv --no-config --python "$REVIEWED_PYTHON" "$VENV"
           uv pip install --no-config --only-binary=:all: --require-hashes --python "$VENV/bin/python" -r .github/requirements/real-weights-huggingface-hub-macos-arm64-py312.txt
-          "$VENV/bin/python" -I scripts/ci/glimmer_quant_native.py --execute --request-env MODEL_PROOF_REQUEST --expected-sha "$GITHUB_SHA"
+          "$VENV/bin/python" -I "scripts/ci/$GLIMMER_CONTROLLER.py" --execute --request-env MODEL_PROOF_REQUEST --expected-sha "$GITHUB_SHA"
+          receipt="$RUNNER_TEMP/glimmer-quant-native-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          if [ -f "$receipt/receipt.json" ]; then "$VENV/bin/python" -I scripts/ci/glimmer_app_build.py "$receipt"; fi
       - name: Execute exact Candle CUDA proof with independent oracle
         if: runner.os == 'Windows'
         working-directory: ${{ env.GLIMMER_QUANT_NATIVE_CWD }}

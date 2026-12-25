@@ -7,6 +7,7 @@ import importlib
 import sys
 import io
 import json
+from contextlib import nullcontext
 from pathlib import Path
 import re
 import tempfile
@@ -15,7 +16,7 @@ import zipfile
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from scripts.ci import glimmer_reference_artifact as actions
+from scripts.ci import glimmer_app_build as app_build, glimmer_reference_artifact as actions
 from scripts.ci import glimmer_quant_reference_artifact as oracle
 from scripts.ci.glimmer_source_closure import source_identity
 from scripts.release.glimmer_q8 import unique
@@ -26,6 +27,9 @@ METRICS = {"resident", "optimized"}
 DEVICES = {"mlx": "mlx-metal", "candle-cuda": "candle-cuda"}
 CAPABILITIES = ["image", "video", "atem", "continuation", "always_on_reasoning"]
 ORIGINAL = "native-bf16kv"
+
+
+MIXED_KERNELS = "a run with the kernels of an older Mac and a normal one cannot replace each other"
 
 
 def coordinate(link, *, packed=False):
@@ -109,15 +113,16 @@ def memory_receipt(link, row, build, draft):
                     for e in receipt["endpoints"].values()), "memory observation belongs to another configuration")
 
 
-def bf16_receipt(link, backend, build, source, root):
+def bf16_receipt(link, backend, build, source, root, architecture=None):
     from scripts.ci import glimmer_bf16_native as controller, model_inference_proofs as native
     if actions.api(f'runs/{link["run_id"]}/attempts/{link["run_attempt"]}')["path"] == REAL:
         # Graded with v2 limits. The replay checks both references and every raw row.
-        digest, proof, rows = controller.fetch(coordinate(link), root, source, backend)
+        digest, proof, rows = controller.fetch(coordinate(link), root, source, backend, architecture)
         require(digest == link["receipt_sha256"], "replayed BF16 receipt digest differs")
         receipt = json.loads((proof / "receipt.json").read_bytes(), object_pairs_hook=unique)
         require(receipt["source"] == source, "wrong BF16 proof source")
         return require_bf16(receipt, rows, backend, build)
+    require(architecture is None, "only the profile with v2 limits runs the kernels of an older Mac")
     sha, selection = source["revision"], actions.PROOFS[backend]
     receipt, raw = artifact(link, actions.WORKFLOW, f"model-proof-{sha}-{backend}", "receipt.json", None)
     ref = dict(receipt["glimmer_reference"])
@@ -140,6 +145,7 @@ def bf16_receipt(link, backend, build, source, root):
     with controller.reference_environment(reference, reference_digest):
         result = native.verify_artifacts(out, root, request, sha, rows, backend)
     require(result["accepted_model_run"] is True, "missing native BF16 acceptance")
+    app_build.verify_case(out, rows[0], receipt)
     require_bf16(receipt, rows, backend, build)
 
 
@@ -153,15 +159,17 @@ def require_bf16(receipt, rows, backend, build):
             "missing native BF16 acceptance")
 
 
-def native_receipt(link, row, build, source):
-    with tempfile.TemporaryDirectory() as temporary:
+def native_receipt(link, row, build, source, architecture=None):
+    """The generation proof of one build and mode. `architecture` is the older Mac whose kernels it had to use."""
+    from scripts.ci import glimmer_older_mac_native as older, glimmer_quant_native as native
+    with tempfile.TemporaryDirectory() as temporary, older.registered() if architecture else nullcontext():
         root = Path(temporary)
         if row["build"] == "bf16":
-            return bf16_receipt(link, row["backend"], build, source, root)
-        from scripts.ci import glimmer_quant_native as native
+            return bf16_receipt(link, row["backend"], build, source, root, architecture)
         request = link["request"]
         require(all(request[k] == row[k] for k in ("build", "backend", "mode")),
                 "wrong native packed proof selection")
+        require(app_build.requested(request) == architecture, MIXED_KERNELS)
         plan = native.plan_for_source(request, source)
         require(plan["model"]["repo"] == build["repository"] and plan["model"]["revision"] == build["revision"],
                 "wrong packed proof base")
@@ -171,6 +179,8 @@ def native_receipt(link, row, build, source):
         limits = native.fetch_limits(plan, root / "limits", quant, bf16)
         digest = native.fetch(coordinate(link, packed=True), root / "native", plan, quant, bf16, limits)
         require(digest == link["receipt_sha256"], "replayed native receipt digest differs")
+        if row["backend"] == "mlx":
+            app_build.verify_folder(root / "native")
         if native.step_checked(request):
             # The replay above has recomputed these digests from the published matrices.
             files = json.loads((root / "native/receipt.json").read_bytes())["files"]
@@ -314,7 +324,42 @@ def _select_steps(doc, rows):
     return steps
 
 
-def _replay(result, builds, assistants, steps):
+def _select_older(doc, rows):
+    """One more generation proof beside that of each MLX build and mode, with the kernels of an older Mac.
+
+    It runs on an M5 that takes the kernels of an M4 Max. No receipt here comes from an older Mac.
+    """
+    from scripts.ci import glimmer_variants_artifact as variants
+    links = doc.get("older_mac_proofs", [])
+    require(isinstance(links, list), "wrong older Mac inventory")
+    older = {}
+    for link in links:
+        packed = isinstance(link, dict) and "request" in link
+        coordinate(link, packed=packed)
+        scope = ("mlx", "bf16", ORIGINAL)
+        if packed:
+            request = link["request"]
+            scope = tuple(request.get(key) for key in ("backend", "build", "mode"))
+            require(app_build.requested(request) is not None, MIXED_KERNELS)
+        require(scope not in older, "duplicate older Mac receipt")
+        older[scope] = link
+    proofs = {identity[:3]: row["proofs"]["native"] for identity, row in rows.items() if identity[0] == "mlx"}
+    require(older.keys() <= proofs.keys(), "an older Mac receipt belongs to a mode without native evidence")
+    used = [link["artifact_id"] for row in rows.values() for link in row["proofs"].values()]
+    for scope, proof in proofs.items():
+        require(scope in older, f"missing older Mac receipt for {scope[1]} {scope[2]}")
+        link = older[scope]
+        require(link["source_sha"] == proof["source_sha"], "the older Mac receipt has another source than the native proof")
+        require(all(link.get("request", {}).get(key) == proof.get("request", {}).get(key)
+                    for key in ("quant_reference", "bf16_reference", variants.FIELD)),
+                "the older Mac receipt used other references or limits than the native proof")
+    ids = [link["artifact_id"] for link in older.values()]
+    used += [link["artifact_id"] for link in doc.get("step_proofs", [])]
+    require(len(set(ids)) == len(ids) and not set(ids) & set(used), "Glimmer artifact reused outside its verified scope")
+    return older
+
+
+def _replay(result, builds, assistants, steps, older):
     sources = {sha: check_revision(sha) for sha in sorted({link["source_sha"] for row in result.values()
                                                          for link in row["proofs"].values()})}
     verified = set()
@@ -339,6 +384,8 @@ def _replay(result, builds, assistants, steps):
                 rows = native_receipt(link, row, builds[key], sources[link["source_sha"]])
                 if scope in steps:
                     step_receipt(steps[scope], builds[key], sources[link["source_sha"]], rows)
+                if scope in older:
+                    native_receipt(older[scope], row, builds[key], sources[link["source_sha"]], app_build.FULL_MODEL_ARCHITECTURE)
             elif kind == "memory":
                 memory_receipt(link, row, builds[key], draft)
             else:
@@ -350,13 +397,13 @@ def validate(doc, builds, assistants, *, online):
     """The release path always requires memory and grants no offline qualification."""
     from scripts.release import glimmer_training as training
     result, required = _select_rows(doc, assistants, candidate=False)
-    steps = _select_steps(doc, result)
+    steps, older = _select_steps(doc, result), _select_older(doc, result)
     if not online:
         training.select(doc, result, complete=False)
         return dict.fromkeys(result)
     require(result.keys() == required, f"unqualified Glimmer release, missing {len(required - result.keys())} combinations")
     trainers = training.select(doc, result, complete=True)
-    _replay(result, builds, assistants, steps)
+    _replay(result, builds, assistants, steps, older)
     training.replay(trainers, result, assistants)
     return result
 
@@ -372,19 +419,20 @@ def verify_candidate(expected, path):
             and proposed["qualifications"], "empty Glimmer candidate evidence")
     # Compare JSON types as well as values (true must never stand in for 1).
     def inventory_bytes(value):
-        return json.dumps(value | {"qualifications": [], "training_qualifications": [], "step_proofs": []}, sort_keys=True, allow_nan=False)
+        return json.dumps(value | {"qualifications": [], "training_qualifications": [], "step_proofs": [], "older_mac_proofs": []}, sort_keys=True, allow_nan=False)
     require(inventory_bytes(proposed) == inventory_bytes(doc), "candidate changed the sealed Glimmer inventory")
     from scripts.release import glimmer_training as training
     rows, _ = _select_rows(proposed, assistants, candidate=True)
-    steps = _select_steps(proposed, rows)
+    steps, older = _select_steps(proposed, rows), _select_older(proposed, rows)
     trainers = training.select(proposed, rows, complete=False)
-    _replay(rows, builds, assistants, steps)
+    _replay(rows, builds, assistants, steps, older)
     training.replay(trainers, rows, assistants)
     require(repository_identity(expected) == source and path.read_bytes() == data,
             "candidate evidence or source changed during proof replay")
     return {"source": source, "candidate_sha256": hashlib.sha256(data).hexdigest(),
             "verified_rows": list(rows.values()),
             **({"verified_steps": list(steps.values())} if steps else {}),
+            **({"verified_older_mac": list(older.values())} if older else {}),
             **({"verified_training": list(trainers.values())} if trainers else {})}
 
 

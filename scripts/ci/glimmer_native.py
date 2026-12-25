@@ -25,7 +25,7 @@ sys.path.insert(0, str(ROOT))
 from scripts.ci import glimmer_adapter_reference as adapter_ctrl, glimmer_adapter_reference_artifact as adapter_art
 from scripts.ci import glimmer_adapter_reference_formats as adapter_fmt
 from scripts.ci import glimmer_draft_reference as draft_ctrl, glimmer_draft_reference_artifact as draft_art
-from scripts.ci import glimmer_draft_reference_formats as draft_fmt
+from scripts.ci import glimmer_app_build as app_build, glimmer_draft_reference_formats as draft_fmt
 from scripts.ci import glimmer_model_snapshot as snapshots, glimmer_mlx_image as image
 from scripts.ci import glimmer_nvfp4_draft_body as draft_body
 from scripts.ci import glimmer_w8a16_adapter as w8_adapter
@@ -297,7 +297,7 @@ def plan(kind,request,source,*,replay=False):
     caller=(ROOT/CALLER).read_text(encoding='utf-8')
     bound=metadata(request,current if replay else source,caller)
     qualified=set(bound)
-    common=['scripts/ci/glimmer_native.py','scripts/ci/glimmer_quant_native.py',quant_art.HISTORY,history.PATH,'scripts/ci/glimmer_model_snapshot.py',
+    common=[*app_build.SOURCES,'scripts/ci/glimmer_native.py','scripts/ci/glimmer_quant_native.py',quant_art.HISTORY,history.PATH,'scripts/ci/glimmer_model_snapshot.py',
             f'scripts/ci/glimmer_{kind}_native.py',workflow(kind),registry_path(kind),proof['source'],
             'crates/llm/test-support/glimmer_native.rs','crates/llm/test-support/glimmer_reference.rs',
             'scripts/ci/model-input-readers.json','scripts/ci/model_proof_inputs.py','rust-toolchain.toml','Cargo.lock']
@@ -1402,6 +1402,7 @@ def execute(kind,document):
         quant_native.copy_native_logs(work,out,policy)
         text=(out/'body.stdout.log').read_text(encoding='utf-8')+'\n'+(out/'body.stderr.log').read_text(encoding='utf-8')
         execution=native.verify_execution(proof,text)
+        app_build.verify(proof,preparation,text)
         inputs=assess_inputs(proof,text)
         verify_loaded(document,inputs,paths,tiny=roots['bf16_reference']/'tiny' if image_only else None)
         verify_source_bytes(document,paths)
@@ -1525,6 +1526,7 @@ def replay_execution(out,document,receipt):
     quant_native.verify_supervision(document,receipt['supervision'],argv)
     text=(out/'body.stdout.log').read_text(encoding='utf-8')+'\n'+(out/'body.stderr.log').read_text(encoding='utf-8')
     execution=native.verify_execution(proof,text)
+    app_build.verify(proof,receipt['build_preparation'],text)
     inputs=assess_inputs(proof,text)
     if receipt['execution']!=execution or receipt['input_assessment']!=inputs:
         raise ValueError('replayed native actual body/device/readers differ')
