@@ -755,11 +755,14 @@ fn uneven_norms(mut tensors: HashMap<String, Array>) -> HashMap<String, Array> {
 }
 
 /// SW-7690: the draft asks before its context grows and before a block, so that the buffers it leaves
-/// behind stay inside the request's price. Nothing is computed.
+/// behind stay inside the request's price. Composable mode keeps the norms lazy, and the inputs stay
+/// unevaluated, so no layer has run.
 #[test]
 fn a_glimmer_draft_asks_before_its_arrays_change_size() {
     use crate::decode::step_memory::{recorded, StepMemory};
+    use crate::primitives::weights::is_available;
     mlx_rs::with_new_default_stream(Stream::cpu(), || {
+        let _lazy = mlx_layers::OpModeGuard::enter(mlx_layers::OpMode::Composable);
         let mut draft = arithmetic_draft(Some(core_llm::BlockDraftFamily::Glimmer));
         draft.cfg.sliding_window = Some(512);
         let mut prices = crate::provider::glimmer::test_step_prices(20, 64, 4, None);
@@ -772,6 +775,7 @@ fn a_glimmer_draft_asks_before_its_arrays_change_size() {
             let taps = rows_of(1, rows, draft.cfg.tap_width());
             let (out, asked) = recorded(|| draft.append_context(&mut ctx, &taps));
             out.unwrap();
+            assert!(!is_available(&taps));
             asked
         };
         assert!(append(1).is_empty());
@@ -783,6 +787,7 @@ fn a_glimmer_draft_asks_before_its_arrays_change_size() {
             let embeds = rows_of(2, rows, draft.cfg.hidden_size);
             let (out, asked) = recorded(|| draft.block(&ctx, &embeds));
             out.unwrap();
+            assert!(!is_available(&embeds));
             asked
         };
         assert_eq!(block(3), once);
@@ -792,35 +797,48 @@ fn a_glimmer_draft_asks_before_its_arrays_change_size() {
 }
 
 /// SW-7690: the K/V of a draft change size once per 256 rows and then stay at the window's, if it has
-/// one. An array for every length would leave each smaller one in MLX's cache. Nothing is computed.
+/// one. An array for every length would leave each smaller one in MLX's cache. Composable mode keeps the
+/// norms lazy, and the taps stay unevaluated, so no layer has run.
 #[test]
 fn a_draft_context_grows_by_whole_blocks() {
     use crate::models::block_draft::join_block;
+    use crate::primitives::weights::is_available;
     use core_llm::BlockDraftFamily::{Gemma4, Glimmer, Qwen35};
     mlx_rs::with_new_default_stream(Stream::cpu(), || {
+        let _lazy = mlx_layers::OpModeGuard::enter(mlx_layers::OpMode::Composable);
+        let of = |family| arithmetic_draft(Some(family)).cfg;
         let window = Some(601);
-        let mut dspine = crate::models::dspine::tests::tiny_config();
-        dspine.sliding_window = window;
-        let dspine = crate::models::dspine::tests::tiny_draft_with(dspine, None);
-        let mut drafts = vec![(BlockDraft::DSpine(dspine), window)];
-        for (family, window) in [
-            (Glimmer, window),
-            (Gemma4, window),
-            (Qwen35, window),
-            (Qwen35, None),
+        for (mut cfg, window) in [
+            (crate::models::dspine::tests::tiny_config(), window),
+            (of(Glimmer), window),
+            (of(Gemma4), window),
+            (of(Qwen35), window),
+            (of(Qwen35), None),
         ] {
-            let mut draft = arithmetic_draft(Some(family));
-            draft.cfg.sliding_window = window;
-            drafts.push((BlockDraft::DFlash2(draft), window));
-        }
-        for (draft, window) in drafts {
-            let cfg = draft.config();
+            cfg.sliding_window = window;
+            // Only what writes the context: loading a DSpine draft evaluates its weights and reads
+            // them on the GPU.
+            let w = Weights::from_map(tiny_tensors(&cfg));
+            let tensors: Vec<_> = w.keys().map(str::to_string).collect();
+            let r = GroupReader {
+                w: &w,
+                tensors: &tensors,
+            };
+            let layer = DraftLayer::load(&r, 0, None).unwrap();
+            let writer = ContextWriter {
+                cfg: &cfg,
+                rope: &Rope::standard(cfg.head_dim as i32, cfg.rope_theta),
+                fc: &r.projection("fc.weight", None).unwrap(),
+                hidden_norm: &bf16(r.require("hidden_norm.weight").unwrap()).unwrap(),
+                layers: vec![&layer; cfg.num_hidden_layers],
+            };
             let mut ctx = BlockDraftContext::new(0);
             let [mut context, mut joined] = [(); 2].map(|()| std::collections::BTreeSet::new());
             let mut fed = 0;
             for rows in [20, 1, 13, 2, 7, 4].into_iter().cycle().take(120) {
                 let taps = rows_of(1, rows, cfg.tap_width());
-                draft.append_context(&mut ctx, &taps).unwrap();
+                writer.append(&mut ctx, &taps).unwrap();
+                assert!(!is_available(&taps));
                 fed += rows;
                 let kept = window.map_or(fed, |w| fed.min(w as i32 - 1));
                 assert_eq!((ctx.rows(), ctx.next_position()), (kept, fed));
@@ -828,7 +846,7 @@ fn a_draft_context_grows_by_whole_blocks() {
                 let (k, _) = ctx.layer(0).unwrap().unwrap();
                 assert_eq!(k.shape()[2], ctx.rows());
                 let block = Array::zeros::<f32>(&[1, 1, 6, k.shape()[3]]).unwrap();
-                joined.insert(join_block(cfg, k, block).unwrap().shape()[2]);
+                joined.insert(join_block(&cfg, k, block).unwrap().shape()[2]);
             }
             assert_eq!(fed, 940);
             let last = window.map_or([768, 768], |_| [600, 606]);
@@ -840,6 +858,14 @@ fn a_draft_context_grows_by_whole_blocks() {
             assert_eq!(Vec::from_iter(joined), sizes(last[1]));
         }
     });
+}
+
+/// SW-7690: a window near `i32::MAX` leaves no room for a block above it, and bounds nothing.
+#[test]
+fn a_huge_draft_window_does_not_overflow_the_room() {
+    let mut cfg = tiny_config();
+    cfg.sliding_window = Some(i32::MAX as usize);
+    assert_eq!(crate::models::block_draft::kv_room(&cfg, 300, 6), 512);
 }
 
 /// SW-7690: only the Glimmer draft rounds its norms, SiLU and kernel projections once. A DFlash2

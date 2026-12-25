@@ -53,7 +53,8 @@ pub(crate) fn rows_from(a: &Array, start: i32, axis: i32) -> Result<Array> {
 /// larger one, so they grow by whole blocks ([`window_room`]), up to the window if the draft has one.
 /// Only Glimmer's price holds that room: the shared one counts one copy of the exact rows.
 pub(crate) fn kv_room(cfg: &BlockDraftConfig, rows: i32, block: i32) -> i32 {
-    let width = cfg.context_rows().map_or(i32::MAX, |k| k as i32 + block);
+    let window = cfg.context_rows().and_then(|k| i32::try_from(k).ok());
+    let width = window.map_or(i32::MAX, |k| k.saturating_add(block));
     window_room(rows, width, KV_BLOCK_TOKENS)
 }
 
