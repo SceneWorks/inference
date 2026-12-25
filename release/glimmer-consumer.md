@@ -83,7 +83,10 @@ in the versioned companion before cutting the candidate.
   `-packed-resident-v1`. A BF16 request adds `"metal_architecture": "applegpu_g16s"` and
   `"configuration": "resident_decoder"`. These runs use an M5 that takes the kernels of an
   M4 Max. They did not run on an older Mac. The receipts say so, and neither kind passes as
-  the other. The runtime does not read `older_mac_proofs`.
+  the other. The Q8 build needs one more with its adapter alone, because adapted prefills take
+  LoRA products that no generation proof runs. Its policy is
+  `glimmer-adapter-native-mlx-nax-applegpu_g16s-q8-resident-v1` and its link adds
+  `"proof": "adapter"`. The runtime does not read `older_mac_proofs`.
 * The memory link names the SW-7636 artifact containing the plan, raw
   `resident` and `optimized` request, policy, scenario, run and record JSON
   files, and `glimmer-memory-receipt.json`. The verifier replays both anchors

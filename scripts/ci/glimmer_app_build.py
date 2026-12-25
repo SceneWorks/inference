@@ -21,15 +21,17 @@ PREPARED = dict(prebuilt="verified existing archive", build_type="Release", depl
 MARKER, OLDER_MARKER = "GLIMMER_APP_BUILD ", "GLIMMER_OLDER_MAC "
 # Only these can run the whole model with the kernels of an older Mac, when their request says so.
 FULL_MODEL = {"provider::glimmer_proof::bf16_native_reference_and_generation",
-              "provider::glimmer_proof::glimmer_packed_native_provider"}
+              "provider::glimmer_proof::glimmer_packed_native_provider", "provider::glimmer_draft_proof::paired_peft"}
 # These repeat their kernel checks in one process for each imitated older Mac.
-EVERY_PATH = FULL_MODEL | {"provider::glimmer_draft_proof::paired_draft", "provider::glimmer_draft_proof::paired_peft"}
+EVERY_PATH = FULL_MODEL | {"provider::glimmer_draft_proof::paired_draft"}
 # All of it runs on an M5. MLX only picks its kernels and matrix block sizes by these names.
 IMITATED = {"applegpu_g16s": "an M4 Max", "applegpu_g13s": "an M1 Max", "applegpu_g16g": "a base M4"}
 FULL_MODEL_ARCHITECTURE = "applegpu_g16s"
 # A BF16 request names the architecture in this field, a packed request in its policy.
 FIELD = "metal_architecture"
 OLDER_POLICY_PREFIX = f"glimmer-quant-native-mlx-nax-{FULL_MODEL_ARCHITECTURE}-"
+# The Q8 build alone with its adapter. Adapted prefills take LoRA products that no generation proof runs.
+OLDER_ADAPTER_POLICY = f"glimmer-adapter-native-mlx-nax-{FULL_MODEL_ARCHITECTURE}-q8-resident-v1"
 
 
 def has_accelerator(chip):
@@ -44,7 +46,8 @@ def requested(request):
             raise ValueError(f"only {FULL_MODEL_ARCHITECTURE} is a registered older Mac")
         return request[FIELD]
     policy = request.get("policy")
-    return FULL_MODEL_ARCHITECTURE if isinstance(policy, str) and policy.startswith(OLDER_POLICY_PREFIX) else None
+    older = isinstance(policy, str) and (policy.startswith(OLDER_POLICY_PREFIX) or policy == OLDER_ADAPTER_POLICY)
+    return FULL_MODEL_ARCHITECTURE if older else None
 
 
 def older_environment(architecture):
@@ -65,9 +68,6 @@ def check_record(record, architecture=None):
     return record
 
 
-def verify(proof, preparation, text, architecture=None):
-    """The build records of one MLX proof, or None for another backend. `architecture` is what its request names."""
-    if proof["backend"] != "mlx":
 def require_prepared(proof, preparation):
     """Before anything is built or run: without the app's MLX no check of the log can pass."""
     if proof["backend"] == "mlx" and (not isinstance(preparation, dict)
@@ -75,6 +75,9 @@ def require_prepared(proof, preparation):
         raise ValueError(f"the native proof was not linked with the app's MLX: {preparation}")
 
 
+def verify(proof, preparation, text, architecture=None):
+    """The build records of one MLX proof, or None for another backend. `architecture` is what its request names."""
+    if proof["backend"] != "mlx":
         if architecture is not None:
             raise ValueError("only an MLX proof can take the kernels of an older Mac")
         return None
@@ -108,9 +111,6 @@ def verify_folder(folder):
     return verify(receipt["proof"], receipt["build_preparation"], body(folder), requested(receipt["request"]))
 
 
-def verify_case(folder, row, receipt, architecture=None):
-    """The only case of an authenticated model-proof receipt."""
-    case, = receipt["cases"]
 def verify_or_set_aside(folder, diagnostic):
     """Keep the evidence of a refused proof, under the name that the workflow uploads after a failure.
 
@@ -124,6 +124,9 @@ def verify_or_set_aside(folder, diagnostic):
         raise
 
 
+def verify_case(folder, row, receipt, architecture=None):
+    """The only case of an authenticated model-proof receipt."""
+    case, = receipt["cases"]
     text = body(folder / "00000") if row["backend"] == "mlx" else ""
     return verify(row, case.get("build_preparation"), text, architecture)
 

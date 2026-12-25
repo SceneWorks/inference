@@ -27,6 +27,7 @@ METRICS = {"resident", "optimized"}
 DEVICES = {"mlx": "mlx-metal", "candle-cuda": "candle-cuda"}
 CAPABILITIES = ["image", "video", "atem", "continuation", "always_on_reasoning"]
 ORIGINAL = "native-bf16kv"
+ADAPTED_Q8 = ("mlx", "mlx_q8", ORIGINAL, "adapter")
 
 
 MIXED_KERNELS = "a run with the kernels of an older Mac and a normal one cannot replace each other"
@@ -230,13 +231,14 @@ def combination_replay(kind, link):
         return receipt
 
 
-def combination_receipt(kind, link, row, build, draft):
+def combination_receipt(kind, link, row, build, draft, architecture=None):
     # Explicit interface for the adapter and drafter qualification producers.
     # Successful memory observations never grant either capability.
     backend = row["backend"]
     components = {name for name, selected in (("adapter", row["adapter_digest"]), ("draft", draft)) if selected}
     require(kind in components, "unrequested native Glimmer component")
     receipt = combination_replay(kind, link)
+    require(app_build.requested(receipt["request"]) == architecture, MIXED_KERNELS)
     schemas = {f"glimmer-{name}-receipt-v1" for name in components}
     require(receipt["schema"] in schemas and receipt["accepted"] is True
             and all(receipt[k] == link[k] for k in ("source_sha", "run_id", "run_attempt"))
@@ -256,6 +258,7 @@ def combination_receipt(kind, link, row, build, draft):
                 "missing separate exact-base and BF16 transfer decision")
     if "draft" in components:
         require(receipt.get("draft_parity") is True and receipt.get("rollback") is True, "missing draft parity")
+    return receipt
 
 
 def required_identities(doc):
@@ -326,6 +329,7 @@ def _select_steps(doc, rows):
 
 def _select_older(doc, rows):
     """One more generation proof beside that of each MLX build and mode, with the kernels of an older Mac.
+    The link marked `"proof": "adapter"` is that of the Q8 build with its adapter alone.
 
     It runs on an M5 that takes the kernels of an M4 Max. No receipt here comes from an older Mac.
     """
@@ -334,6 +338,12 @@ def _select_older(doc, rows):
     require(isinstance(links, list), "wrong older Mac inventory")
     older = {}
     for link in links:
+        if isinstance(link, dict) and "proof" in link:
+            require(link["proof"] == "adapter", "unknown older Mac proof")
+            coordinate({key: value for key, value in link.items() if key != "proof"})
+            require(ADAPTED_Q8 not in older, "duplicate older Mac receipt")
+            older[ADAPTED_Q8] = link
+            continue
         packed = isinstance(link, dict) and "request" in link
         coordinate(link, packed=packed)
         scope = ("mlx", "bf16", ORIGINAL)
@@ -344,10 +354,12 @@ def _select_older(doc, rows):
         require(scope not in older, "duplicate older Mac receipt")
         older[scope] = link
     proofs = {identity[:3]: row["proofs"]["native"] for identity, row in rows.items() if identity[0] == "mlx"}
+    proofs |= {ADAPTED_Q8: row["proofs"]["adapter"] for identity, row in rows.items()
+               if identity[:3] == ADAPTED_Q8[:3] and identity[3] is None and identity[4] is not None}
     require(older.keys() <= proofs.keys(), "an older Mac receipt belongs to a mode without native evidence")
     used = [link["artifact_id"] for row in rows.values() for link in row["proofs"].values()]
     for scope, proof in proofs.items():
-        require(scope in older, f"missing older Mac receipt for {scope[1]} {scope[2]}")
+        require(scope in older, "missing older Mac receipt for " + " ".join(scope[1:]))
         link = older[scope]
         require(link["source_sha"] == proof["source_sha"], "the older Mac receipt has another source than the native proof")
         require(all(link.get("request", {}).get(key) == proof.get("request", {}).get(key)
@@ -389,7 +401,14 @@ def _replay(result, builds, assistants, steps, older):
             elif kind == "memory":
                 memory_receipt(link, row, builds[key], draft)
             else:
-                combination_receipt(kind, link, row, builds[key], draft)
+                receipt = combination_receipt(kind, link, row, builds[key], draft)
+                if kind == "adapter" and draft is None and identity[:3] == ADAPTED_Q8[:3]:
+                    link = {name: value for name, value in older[ADAPTED_Q8].items() if name != "proof"}
+                    forced = combination_receipt(kind, link, row, builds[key], None, app_build.FULL_MODEL_ARCHITECTURE)
+                    # They may differ only in the kernels and in where the weights were held.
+                    same = [{name: value for name, value in entry["request"].items()
+                             if name not in ("policy", "layer_residency", "offload_policy")} for entry in (receipt, forced)]
+                    require(same[0] == same[1], "the older Mac receipt used other references or limits than the adapter proof")
             verified.add(proof)
 
 

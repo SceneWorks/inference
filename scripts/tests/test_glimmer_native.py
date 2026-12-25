@@ -200,6 +200,44 @@ class NativeGlimmerMetadata(unittest.TestCase):
         with self.assertRaises(ValueError):
             controller.exact_request('adapter',dict(request('adapter','mlx','mlx_q8','native-bf16kv'),adapted_bf16_reference=None),SOURCE)
 
+    def test_the_q8_adapter_alone_can_run_with_the_kernels_of_an_older_mac(self):
+        app=controller.app_build
+        value=dict(request('adapter','mlx','mlx_q8','native-bf16kv',False),policy=app.OLDER_ADAPTER_POLICY)
+        self.assertEqual(app.requested(value),'applegpu_g16s')
+        normal=dict(value,policy='glimmer-adapter-native-mlx-nax-q8-resident-v3')
+        self.assertIsNone(app.requested(normal))
+        self.assertEqual(controller.exact_request('adapter',value,SOURCE),controller.exact_request('adapter',normal,SOURCE))
+        for change in (dict(layer_residency='sequential'),dict(offload_policy='sequential'),
+                       dict(draft_tier='bf16',draft_reference=COORD),dict(backend='candle-cuda',build='candle_q8',mode='w8a16-bf16kv'),
+                       dict(build='bf16',adapted_bf16_reference=None)):
+            with self.subTest(change=change),self.assertRaises(ValueError):
+                controller.exact_request('adapter',dict(value,**change),SOURCE)
+        with self.assertRaises(ValueError):
+            controller.exact_request('draft',dict(request('draft','mlx','mlx_q8','native-bf16kv',True,False),
+                                                  policy=app.OLDER_ADAPTER_POLICY),SOURCE)
+        # The replay reads the architecture from the request, so a normal log never passes for this one.
+        proof,=[row for row in controller.registry('adapter') if row['backend']=='mlx']
+        from scripts.tests import test_glimmer_app_build as lines
+        for policy,architecture,passes in ((value,'applegpu_g16s',True),(value,None,False),(normal,None,True),(normal,'applegpu_g16s',False)):
+            with tempfile.TemporaryDirectory() as temporary, mock.patch.object(controller.native,'verify_discovery',return_value=dict(executable='x',features=proof['cargo_features'])), \
+                    mock.patch.object(controller.native,'verify_execution',return_value={}), mock.patch.object(controller,'assess_inputs',return_value={}), \
+                    mock.patch.object(controller,'metadata_policy_payload'), mock.patch.multiple(controller.quant_native,verify_event_streams=mock.DEFAULT,
+                    verify_process=mock.DEFAULT,verify_supervision=mock.DEFAULT):
+                out=Path(temporary)
+                for name,text in (('discovery.stdout',''),('body.stderr',''),('body.stdout','\n'.join(lines.lines(architecture=architecture)))):
+                    (out/(name+'.log')).write_text(text,encoding='utf-8')
+                receipt=dict(compiled=dict(executable='x',features=proof['cargo_features']),discovery_argv=controller.native.command(proof,True),
+                             body_argv=['x',proof['fqn'],'--exact','--ignored','--nocapture','--test-threads=1'],executable_sha256='a'*64,
+                             toolchain=dict(declaration_sha256='d'),build_preparation=lines.PREPARED,execution={},input_assessment={},discovery={},supervision={})
+                def replay():
+                    controller.replay_execution(out,dict(proof=proof,policy={},request=policy,native_files={'rust-toolchain.toml':'d'}),receipt)
+                with self.subTest(policy=policy['policy'],architecture=architecture):
+                    if passes:
+                        replay()
+                    else:
+                        with self.assertRaisesRegex(ValueError,"exactly one|app's build"):
+                            replay()
+
     def test_profiles_and_shared_request_discriminator(self):
         text=(controller.ROOT/controller.CALLER).read_text(encoding='utf-8')
         for kind in controller.KINDS:

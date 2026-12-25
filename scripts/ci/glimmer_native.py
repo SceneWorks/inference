@@ -143,6 +143,11 @@ def policy_for(kind, request):
         softmax.validate_request(request)
         key = 'glimmer-quant-native-gpu0-v1'
         return quant_native.POLICIES[key], quant_native.runner_for(dict(request, policy=key))
+    if value == app_build.OLDER_ADAPTER_POLICY:
+        if request['build'] != 'mlx_q8' or request['draft_tier'] is not None:
+            raise ValueError('only the Q8 build with its adapter alone runs with the kernels of an older Mac')
+        key = 'glimmer-quant-native-mlx-nax-q8-resident-v3'
+        return quant_native.POLICIES[key], quant_native.runner_for(dict(request, policy=key))
     if value in BF16_DRAFT_ROUTES:
         if (request['build'] != 'bf16' or request['draft_tier'] != 'bf16'
                 or (request['layer_residency'], request['offload_policy']) != ('resident', 'sequential')):
@@ -1360,12 +1365,12 @@ def execute(kind,document):
         build.prepare(request,env)
         toolchain=native.verified_toolchain(env,root=ROOT)
         preparation=native.prepare_build(proof,env)
+        app_build.require_prepared(proof,preparation)
         env.pop('MODEL_INFERENCE_CASE_FQN',None)
         env.pop('SCENEWORKS_METAL_EXECUTION_LOCK_FD',None)
         for key in list(env):
             if key.startswith('GLIMMER_NATIVE_'):
                 env.pop(key)
-        app_build.require_prepared(proof,preparation)
         if backend=='candle-cuda':
             env['RUSTC_WRAPPER']='';env['CANDLE_LLM_CUDA_STREAM']='own';env.pop('CANDLE_LLM_DEVICE',None)
         metadata_policy=metadata_policy_payload(policy)
@@ -1394,6 +1399,7 @@ def execute(kind,document):
             if key!='model' and path is not None:
                 env['GLIMMER_NATIVE_'+key.upper()]=path
         env.update(pass_rules.native_environment(request,v3))
+        env.update(app_build.older_environment(app_build.requested(request)))
         write(work/'policy.json',policy)
         argv=[compiled['executable'],proof['fqn'],'--exact','--ignored','--nocapture','--test-threads=1']
         supervision=guarded(argv,backend,load_policy(work/'policy.json'),work,env,label='body')
@@ -1403,7 +1409,7 @@ def execute(kind,document):
         quant_native.copy_native_logs(work,out,policy)
         text=(out/'body.stdout.log').read_text(encoding='utf-8')+'\n'+(out/'body.stderr.log').read_text(encoding='utf-8')
         execution=native.verify_execution(proof,text)
-        app_build.verify(proof,preparation,text)
+        app_build.verify(proof,preparation,text,app_build.requested(request))
         inputs=assess_inputs(proof,text)
         verify_loaded(document,inputs,paths,tiny=roots['bf16_reference']/'tiny' if image_only else None)
         verify_source_bytes(document,paths)
@@ -1527,7 +1533,7 @@ def replay_execution(out,document,receipt):
     quant_native.verify_supervision(document,receipt['supervision'],argv)
     text=(out/'body.stdout.log').read_text(encoding='utf-8')+'\n'+(out/'body.stderr.log').read_text(encoding='utf-8')
     execution=native.verify_execution(proof,text)
-    app_build.verify(proof,receipt['build_preparation'],text)
+    app_build.verify(proof,receipt['build_preparation'],text,app_build.requested(document['request']))
     inputs=assess_inputs(proof,text)
     if receipt['execution']!=execution or receipt['input_assessment']!=inputs:
         raise ValueError('replayed native actual body/device/readers differ')

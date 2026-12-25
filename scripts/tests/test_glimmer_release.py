@@ -58,6 +58,8 @@ def older_mac(rows):
         request = dict(native.get("request", {}), policy=f"glimmer-quant-native-mlx-nax-applegpu_g16s-{name}-resident-v1")
         links.setdefault((entry["build"], entry["mode"]), dict(LINK, artifact_id=500 + i, run_id=600 + i) | (
             {} if entry["build"] == "bf16" else {"request": request}))
+    if any(entry["build"] == "mlx_q8" and entry["adapter_digest"] and not entry["draft"] for entry in rows):
+        links["adapter"] = dict(LINK, artifact_id=490, run_id=590, proof="adapter")
     return list(links.values())
 
 
@@ -239,13 +241,21 @@ class GlimmerReleaseTests(unittest.TestCase):
             self.assertEqual(set(verify(rows)), identities)
             self.assertEqual(replay.call_args.args[0].keys(), gate.DEVICES.keys())
             check.assert_called_once_with(SHA)
-            self.assertEqual((native.call_count, memory.call_count, paired.call_count), (20, 28, 56))
+            self.assertEqual((native.call_count, memory.call_count, paired.call_count), (20, 28, 57))
             forced = [call.args for call in native.call_args_list if len(call.args) == 5]
             self.assertEqual([args[4] for args in forced], ["applegpu_g16s"] * 6)
             self.assertEqual({(args[1]["backend"], args[1]["build"], args[1]["mode"]) for args in forced},
                              {identity[:3] for identity in identities if identity[0] == "mlx"})
+            forced = [call.args for call in paired.call_args_list if len(call.args) == 6]
+            self.assertEqual([(args[0], args[2]["build"], args[2]["draft"], args[4], args[5]) for args in forced],
+                             [("adapter", "mlx_q8", None, None, "applegpu_g16s")])
+            self.assertEqual(forced[0][1], dict(LINK, artifact_id=490, run_id=590))
             self.assertEqual({call.args[0]["request"]["mode"] for call in steps.call_args_list}, {"w4a8-bf16kv", "w4a8-q4kv"})
             self.assertEqual(steps.call_count, 2)
+            paired.side_effect = lambda *args: dict(request=dict(policy="x", base_reference=len(args)))
+            with self.assertRaisesRegex(ValueError, "other references or limits than the adapter"):
+                verify(rows)
+            paired.side_effect = None
             memory.side_effect = ValueError("wrong anchors")
             with self.assertRaisesRegex(ValueError, "wrong anchors"):
                 verify(rows)
@@ -381,6 +391,20 @@ class GlimmerReleaseTests(unittest.TestCase):
                                       {(entry["backend"], entry["build"], entry["mode"], None, None): entry for entry in rows})
         self.assertEqual(list(check([bf16, q8, cuda], links).values()), links)
         self.assertEqual(check([cuda], None), {})
+        adapted = row("mlx", "mlx_q8", self.document["adapters"]["bf16"]["digest"])
+        both = older_mac([adapted])
+        def check_adapted(value):
+            return gate._select_older(self.document | {"older_mac_proofs": value}, {
+                ("mlx", "mlx_q8", adapted["mode"], None, adapted["adapter_digest"]): adapted})
+        self.assertEqual(list(check_adapted(both).values()), both)
+        for value, message in ((both[:1], "missing older Mac receipt for mlx_q8 native-bf16kv adapter"),
+                               ([*both, both[1]], "duplicate"), ([both[0], both[1] | {"proof": "draft"}], "unknown older Mac proof"),
+                               ([both[0], both[1] | {"source_sha": "b" * 40}], "another source"),
+                               ([both[0], both[1] | {"artifact_id": both[0]["artifact_id"]}], "reused")):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                check_adapted(value)
+        with self.assertRaisesRegex(ValueError, "without native evidence"):
+            check([bf16, q8], [*links, both[1]])
         def changed(**fields):
             return [links[0], deepcopy(links[1]) | fields]
         def requested(**fields):
@@ -637,7 +661,7 @@ class GlimmerReleaseTests(unittest.TestCase):
                      base_config_sha256=release.files_by_name(base["files"])["config.json"]["sha256"],
                      schema="glimmer-adapter-receipt-v1", accepted=True, device="mlx-metal",
                      target_parity=True, cache_isolation=True, body_completed=True,
-                     exact_base_reference=True, peft_parity=True, bf16_transfer="refused")
+                     exact_base_reference=True, peft_parity=True, bf16_transfer="refused", request=dict(policy="normal"))
         def verify(receipt):
             with patch.object(gate, "combination_replay", return_value=receipt):
                 gate.combination_receipt("adapter", LINK, target, base, None)
@@ -656,7 +680,8 @@ class GlimmerReleaseTests(unittest.TestCase):
                      draft_revision=draft["revision"], accepted=True, device="mlx-metal",
                      base_config_sha256=release.files_by_name(base["files"])["config.json"]["sha256"],
                      target_parity=True, cache_isolation=True, body_completed=True, rollback=True, draft_parity=True,
-                     exact_base_reference=True, peft_parity=True, bf16_transfer="qualified", transfer_parity=True)
+                     exact_base_reference=True, peft_parity=True, bf16_transfer="qualified", transfer_parity=True,
+                     request=dict(policy="normal"))
         def verify(kind, receipt):
             with patch.object(gate, "combination_replay", return_value=receipt):
                 gate.combination_receipt(kind, LINK, target, base, draft)
@@ -671,6 +696,11 @@ class GlimmerReleaseTests(unittest.TestCase):
                         verify(kind, receipt | {field: None})
                 with self.assertRaises(ValueError):
                     verify(kind, receipt | {"bf16_transfer": "refused"})
+        older = "glimmer-adapter-native-mlx-nax-applegpu_g16s-q8-resident-v1"
+        for policy, architecture in ((older, None), ("normal", "applegpu_g16s")):
+            with patch.object(gate, "combination_replay", return_value=dict(proof, schema="glimmer-adapter-receipt-v1", request=dict(policy=policy))), \
+                    self.assertRaisesRegex(ValueError, "cannot replace each other"):
+                gate.combination_receipt("adapter", LINK, target, base, draft, architecture)
         target = row("mlx", "mlx_q8", draft="bf16")
         standalone = dict(proof, adapter_digest=None, schema="glimmer-draft-receipt-v1")
         verify("draft", standalone)

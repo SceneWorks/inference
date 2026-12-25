@@ -14,9 +14,10 @@ const ARCHITECTURE: &str = "MLX_METAL_GPU_ARCH";
 const FULL_MODEL: &str = "GLIMMER_OLDER_MAC_MODEL";
 /// The only architecture such a request may name, and the only proofs it may run.
 const FULL_MODEL_ARCHITECTURE: &str = "applegpu_g16s";
-const FULL_MODEL_PROOFS: [&str; 2] = [
+const FULL_MODEL_PROOFS: [&str; 3] = [
     "provider::glimmer_proof::bf16_native_reference_and_generation",
     "provider::glimmer_proof::glimmer_packed_native_provider",
+    "provider::glimmer_draft_proof::paired_peft",
 ];
 /// MLX picks kernels by these names. Generations 13 and 14 take other affine products than 15 and
 /// later, and a base or Pro chip (`g`) takes other matrix block sizes than a Max (`s`).
