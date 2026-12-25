@@ -875,13 +875,15 @@ pub(in crate::provider) fn verify_layers(mode: Mode) -> crate::Result<()> {
                 if local { "local" } else { "global" },
                 if adapted { " with LoRA" } else { "" }
             );
-            glimmer_row_choice::compare_group(
-                &name,
-                mode,
-                projections.try_into().expect("eight projections"),
-                local,
-                |shape| noise(shape, BF16),
-            )?;
+            crate::primitives::nn::lone_rsqrt::on_cpu(|| {
+                glimmer_row_choice::compare_group(
+                    &name,
+                    mode,
+                    projections.try_into().expect("eight projections"),
+                    local,
+                    |shape| noise(shape, BF16),
+                )
+            })?;
         }
     }
     drop(operands);

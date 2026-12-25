@@ -16,7 +16,10 @@ const PATTERN: [Option<i32>; 4] = [Some(WINDOW), Some(WINDOW), Some(WINDOW), Non
 const REPEATS: usize = glimmer::NUM_LAYERS / PATTERN.len();
 const CACHED: [i32; 2] = [600, 17_161];
 const ROWS: i32 = 4;
+/// The anchor and the most drafts a block may hold.
+const MOST: i32 = core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH as i32 + 1;
 const SAMPLES: usize = 15;
+const NORM_BLOCKS: usize = 64;
 
 struct Noise(u64);
 
@@ -209,11 +212,55 @@ fn same_bits(a: &Array, b: &Array) -> Result<bool> {
     Ok(word(a)?.array_eq(&word(b)?, None)?.item::<bool>())
 }
 
-/// Four rows of one sequence, and one row of each of four, repeat lone steps through four layers
-/// and the head.
+/// The norms of `mode` give every row of a block the bits it has alone: the block norm with its
+/// scale, then the query and key heads. A layer shows a change of the last FP32 bit only where it
+/// crosses a BF16 rounding, so many rows of different sizes ask the norm itself.
+fn check_norms(noise: &mut Noise, mode: glimmer::source::Mode, label: &str) -> Result<()> {
+    let weight = noise.next(&[HIDDEN], Dtype::Float32)?;
+    for (rows, weight) in [
+        (vec![MOST, HIDDEN], Some(&weight)),
+        (vec![MOST, glimmer::NUM_HEADS as i32, HEAD_DIM], None),
+        (vec![MOST, glimmer::KV_HEADS as i32, HEAD_DIM], None),
+    ] {
+        let norm = |x: &Array| {
+            let x = x.expand_dims(0)?;
+            glimmer_text_rms(&x, weight, 1e-5, Some(mode), false)?
+                .squeeze_axes(&[0])
+                .map_err(crate::Error::from)
+        };
+        let mut size = vec![1; rows.len()];
+        size[0] = MOST;
+        for _ in 0..NORM_BLOCKS {
+            let size = noise
+                .next(&size, Dtype::Float32)?
+                .multiply(Array::from_f32(3.))?;
+            let x = noise
+                .next(&rows, Dtype::Float32)?
+                .multiply(size.exp()?)?
+                .as_dtype(Dtype::Bfloat16)?;
+            x.eval()?;
+            let block = norm(&x)?;
+            for row in 0..MOST {
+                let range = row..row + 1;
+                assert!(
+                    same_bits(
+                        &block.try_index(range.clone())?,
+                        &norm(&x.try_index(range)?)?
+                    )?,
+                    "{label}: the norm of row {row} of {rows:?} left its lone bits"
+                );
+            }
+        }
+    }
+    println!("glimmer_step {label}: norms of blocks of {MOST} rows exact");
+    Ok(())
+}
+
+/// The rows of a block, and one row of each of four sequences, repeat lone steps through four
+/// layers and the head. The largest block starts where its first row fills a local window.
 fn check(step: &Step, noise: &mut Noise, label: &str) -> Result<()> {
-    for cached in CACHED {
-        let x = noise.next(&[ROWS, 1, HIDDEN], Dtype::Bfloat16)?;
+    for (rows, cached) in [(ROWS, CACHED[0]), (ROWS, CACHED[1]), (MOST, WINDOW - 1)] {
+        let x = noise.next(&[rows, 1, HIDDEN], Dtype::Bfloat16)?;
         let row = |i: i32| x.try_index((i..i + 1, .., ..));
         let start = noise.0;
         let lone = |cache: &mut [ContiguousKvCache], i| -> Result<[Array; 2]> {
@@ -222,16 +269,20 @@ fn check(step: &Step, noise: &mut Noise, label: &str) -> Result<()> {
             mlx_rs::transforms::eval([&h, &y])?;
             Ok([h, y])
         };
-        for shape in [Shape::Block, Shape::Group] {
+        let shapes: &[Shape] = match rows {
+            ROWS => &[Shape::Block, Shape::Group],
+            _ => &[Shape::Block],
+        };
+        for &shape in shapes {
             // The same keys for the lone steps and for the rows together.
             let caches = |noise: &mut Noise| -> Result<Vec<ContiguousKvCache>> {
                 noise.0 = start;
-                (0..if shape == Shape::Block { 1 } else { ROWS })
+                (0..if shape == Shape::Block { 1 } else { rows })
                     .map(|i| step.cache(noise, cached + i))
                     .collect()
             };
             let mut alone = caches(noise)?;
-            let expected = (0..ROWS)
+            let expected = (0..rows)
                 .map(|i| match shape {
                     Shape::Block => lone(&mut alone, i),
                     Shape::Group => lone(&mut alone[i as usize..i as usize + 1], i),
@@ -246,7 +297,7 @@ fn check(step: &Step, noise: &mut Noise, label: &str) -> Result<()> {
                 .into_iter()
                 .enumerate()
             {
-                let together = together.reshape(&[ROWS, 1, -1])?;
+                let together = together.reshape(&[rows, 1, -1])?;
                 for (i, expected) in expected.iter().enumerate() {
                     let i = i as i32;
                     assert!(
@@ -257,7 +308,7 @@ fn check(step: &Step, noise: &mut Noise, label: &str) -> Result<()> {
             }
             assert!(h.abs()?.max(None)?.item::<half::bf16>().is_finite());
             assert!(h.abs()?.max(None)?.item::<half::bf16>() > half::bf16::ZERO);
-            println!("glimmer_step {label}: {shape:?} of {ROWS} rows after {cached} keys exact");
+            println!("glimmer_step {label}: {shape:?} of {rows} rows after {cached} keys exact");
         }
     }
     Ok(())
@@ -385,16 +436,23 @@ fn glimmer_bf16_step_against_the_batched_route() -> Result<()> {
 
 /// Manual only. W4A8 products with packed global K/V, as INT4 serves, and W4A16 products with BF16
 /// K/V. Together they cover both products, for the layers and the head, and both K/V formats of the
-/// four INT4 builds. It needs about 3 GB and no files.
+/// four INT4 builds. The norms of every build come first. It needs about 3 GB and no files.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn glimmer_int4_step_against_the_batched_route() -> Result<()> {
-    use glimmer::{int4::Execution, source::Kv};
+    use glimmer::{
+        int4::Execution,
+        source::{Kv, Mode},
+    };
+    let mut noise = Noise(1 << 32);
+    check_norms(&mut noise, Mode::Bf16, "bf16 build")?;
+    // MLX Q8 and the four INT4 builds share one norm.
+    check_norms(&mut noise, Mode::MlxQ8, "q8 and int4 builds")?;
     for (name, activation, kv) in [
         ("int4 w4a8-q4kv", Execution::W4A8, Kv::Int4),
         ("int4 w4a16-bf16kv", Execution::W4A16, Kv::Bf16),
     ] {
-        let mode = glimmer::source::Mode::Int4 { activation, kv };
+        let mode = Mode::Int4 { activation, kv };
         compare(name, mode, |noise, shape| {
             let packed = int4(activation, shape, |shape, dtype| noise.next(shape, dtype))?;
             Ok(Weight::Int4(packed))
