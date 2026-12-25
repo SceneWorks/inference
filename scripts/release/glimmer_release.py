@@ -52,8 +52,8 @@ def files_by_name(rows):
 
 def inventory(root: Path):
     doc = read(root / EVIDENCE)
-    # These three are optional. The runtime admission never reads them.
-    require(set(doc) - {"step_proofs", "attention_proofs", "older_mac_proofs"} == {"schema_version", "license", "base_manifest_sha256", "draft_manifest_sha256",
+    # These four are optional. The runtime admission never reads them.
+    require(set(doc) - {"step_proofs", "attention_proofs", "older_mac_proofs", "layer_proofs"} == {"schema_version", "license", "base_manifest_sha256", "draft_manifest_sha256",
                          "supplemental_manifest_sha256", "hub_attributes", "publisher_docs", "adapters", "qualifications", "training_qualifications"}
             and type(doc["schema_version"]) is int and doc["schema_version"] == 1
             and doc["license"] == "Apache-2.0" and isinstance(doc["qualifications"], list)

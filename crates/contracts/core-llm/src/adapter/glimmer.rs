@@ -307,6 +307,49 @@ impl Variant {
     }
 }
 
+/// The second adapter of the NVFP4 LoRA layer check (SW-7687): 416 targets and ranks up to 16.
+/// Only a proof build has this module, and even there only an explicit guard admits these bytes.
+#[cfg(feature = "model-inference-proof")]
+pub mod layer_check {
+    use super::Variant;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// What `scripts/ci/glimmer_nvfp4_lora.py` generates.
+    pub const ADAPTER_DIGEST: &str =
+        "sha256:e8b3aecc0ea8f9db57f7528bbe842eb041574c968c930e302f81b4b41408490f";
+    static ADMITTED: AtomicBool = AtomicBool::new(false);
+
+    /// Admits the generated adapter for an NVFP4 base until it is dropped.
+    pub struct Admission(());
+
+    pub fn admit() -> Admission {
+        assert!(
+            !ADMITTED.swap(true, Ordering::SeqCst),
+            "the adapter is already admitted"
+        );
+        Admission(())
+    }
+
+    impl Drop for Admission {
+        fn drop(&mut self) {
+            ADMITTED.store(false, Ordering::SeqCst);
+        }
+    }
+
+    pub(super) fn admits(variant: Variant, digest: &str) -> bool {
+        variant == Variant::Nvfp4 && digest == ADAPTER_DIGEST && ADMITTED.load(Ordering::SeqCst)
+    }
+}
+
+/// Whether these are the adapter bytes that a QAD package may load.
+fn is_reference_adapter(variant: Variant, digest: &str) -> Result<bool> {
+    #[cfg(feature = "model-inference-proof")]
+    if layer_check::admits(variant, digest) {
+        return Ok(true);
+    }
+    Ok(variant.reference_adapter()? == digest)
+}
+
 /// Check PEFT routing without opening the base. Inspect the declared tensor
 /// geometry even for dynamic adapters. Hash the factors only for an explicit
 /// content pin or the exact small QAD reference required by the package.
@@ -319,7 +362,7 @@ pub fn probe_adapter(spec: &LlmAdapterSpec, variant: Variant) -> Result<()> {
     } else {
         let adapter = resolve_adapter(spec, variant, base_config, None)?;
         if variant.origin() != Tier::Bf16
-            && adapter.identity.adapter_digest != variant.reference_adapter()?
+            && !is_reference_adapter(variant, &adapter.identity.adapter_digest)?
         {
             return Err(Error::Unsupported(
                 "unqualified Glimmer QAD adapter digest".into(),
@@ -333,7 +376,7 @@ fn check_pairing(variant: Variant, digest: &str) -> Result<()> {
     if variant.origin() != Tier::Bf16 {
         // The provider checks the exact backend, arithmetic and draft. This
         // source check independently forbids any other QAD adapter bytes.
-        if variant.reference_adapter()? != digest {
+        if !is_reference_adapter(variant, digest)? {
             return Err(Error::Unsupported(
                 "unqualified Glimmer QAD adapter digest".into(),
             ));

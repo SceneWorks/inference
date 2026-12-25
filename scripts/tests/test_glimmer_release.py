@@ -65,6 +65,11 @@ def attention_of(rows):
     return [attention(backend) for backend in sorted({link["request"]["backend"] for link in steps_of(rows)})]
 
 
+def layer(**changes):
+    """The layer check link that belongs to row("candle-cuda", "nvfp4", adapter, mode="mixed-bf16kv")."""
+    return dict(LINK, artifact_id=751, run_id=851, request=dict(selection="glimmer-nvfp4-lora-native"), **changes)
+
+
 def older_mac(rows):
     """The links with the kernels of an older Mac that belong to these rows, one for each MLX build and mode."""
     links = {}
@@ -114,8 +119,8 @@ class GlimmerReleaseTests(unittest.TestCase):
                 self.assertIn("PRECISION.json", files)
         self.assertIn(release.PROBE, self.seals)
 
-    def test_step_attention_and_older_mac_proofs_are_the_only_optional_inventory_fields(self):
-        for name, accepted in (("step_proofs", True), ("attention_proofs", True), ("older_mac_proofs", True), ("other", False)):
+    def test_step_attention_older_mac_and_layer_proofs_are_the_only_optional_inventory_fields(self):
+        for name, accepted in (("step_proofs", True), ("attention_proofs", True), ("older_mac_proofs", True), ("layer_proofs", True), ("other", False)):
             with patch.object(release, "read", side_effect=lambda path, name=name: json.loads(path.read_bytes()) | (
                     {name: []} if path.name == "glimmer-evidence.json" else {})):
                 if accepted:
@@ -245,11 +250,14 @@ class GlimmerReleaseTests(unittest.TestCase):
         def verify(entries, evidence=trainers):
             return gate.validate(self.document | {"qualifications": entries, "training_qualifications": evidence,
                                                   "older_mac_proofs": older_mac(entries), "step_proofs": steps_of(entries),
-                                                  "attention_proofs": attention_of(entries)},
+                                                  "attention_proofs": attention_of(entries),
+                                                  "layer_proofs": [layer()] if any(
+                                                      (entry["mode"], entry["draft"]) == ("mixed-bf16kv", None) and entry["adapter_digest"]
+                                                      for entry in entries) else []},
                                  self.builds, self.assistants, online=True)
         with patch.object(training, "replay") as replay, patch.object(gate, "check_revision") as check, \
                 patch.object(gate, "native_receipt") as native, patch.object(gate, "step_receipt") as steps, \
-                patch.object(gate, "attention_receipt") as fp64, \
+                patch.object(gate, "attention_receipt") as fp64, patch.object(gate, "layer_receipt") as layers, \
                 patch.object(gate, "memory_receipt") as memory, patch.object(gate, "combination_receipt") as paired:
             for subset in [consumers] + [rows[:i] + rows[i+1:] for i in range(len(rows))]:
                 with self.assertRaisesRegex(ValueError, "unqualified"):
@@ -279,6 +287,9 @@ class GlimmerReleaseTests(unittest.TestCase):
             self.assertCountEqual([(call.args[2]["build"], call.args[2]["mode"], call.args[2]["draft"], call.args[2]["adapter_digest"])
                               for call in paired.call_args_list if call.kwargs.get("step")],
                              [("int4", mode, "int4", None) for mode in ("w4a8-bf16kv", "w4a8-q4kv") for _ in gate.DEVICES])
+            layers.assert_called_once()
+            self.assertEqual({key: layers.call_args.args[1][key] for key in ("build", "mode", "draft")},
+                             dict(build="nvfp4", mode="mixed-bf16kv", draft=None))
             paired.side_effect = lambda *args, step=None: dict(
                 request=dict(policy="x", base_reference=len(args)), result=dict(target=dict(whole_model_misses=[])), files=dict.fromkeys(
                     ["rows/target." + name for name in names], "3" * 64))
@@ -435,7 +446,7 @@ class GlimmerReleaseTests(unittest.TestCase):
             with patch.object(gate, "check_revision", return_value=dict(revision=SHA)), patch.object(gate, "memory_receipt"), \
                     patch.object(gate, "native_receipt", side_effect=lambda *args: (args[4] if len(args) == 5 else "own", ["miss"])), \
                     patch.object(gate, "step_receipt") as check:
-                gate._replay(rows, self.builds, self.assistants, steps, forced, {})
+                gate._replay(rows, self.builds, self.assistants, steps, forced, {}, {})
             return [(call.args[0], *call.args[3:]) for call in check.call_args_list]
         # Each step receipt is compared with the rows of the proof that ran the same kernels.
         self.assertEqual(replay(links), [(links[0], "own", ["miss"]), (links[1], "applegpu_g16s", ["miss"])])
@@ -451,6 +462,96 @@ class GlimmerReleaseTests(unittest.TestCase):
                                ([own, other | dict(artifact_id=older[0]["artifact_id"])], "reused")):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 replay(value)
+
+    def test_lora_on_nvfp4_counts_only_beside_its_own_layer_check(self):
+        digest, adapter = self.document["adapters"]["nvfp4"]["digest"], dict(request={})
+
+        def check(rows, links, refusal=None):
+            with patch.object(gate, "check_revision", return_value=dict(revision=SHA)), patch.object(gate, "native_receipt"), \
+                    patch.object(gate, "combination_receipt", return_value=adapter), \
+                    patch.object(gate, "layer_receipt", side_effect=refusal) as replay, \
+                    patch("scripts.ci.model_inference_proofs.repository_identity", return_value={}), TemporaryDirectory() as folder:
+                path = Path(folder) / "candidate.json"
+                for entry in rows:
+                    entry["proofs"].pop("memory", None)
+                path.write_text(json.dumps(self.document | {"qualifications": rows} | (
+                    {} if links is None else {"layer_proofs": links})), encoding="utf-8")
+                return gate.verify_candidate(SHA, path), replay
+        target = row("candle-cuda", "nvfp4", digest, mode="mixed-bf16kv")
+        result, replay = check([deepcopy(target)], [layer()])
+        self.assertEqual(result["verified_layers"], [layer()])
+        self.assertEqual(replay.call_args.args[0], layer())
+        self.assertEqual(replay.call_args.args[2:4], (self.builds["nvfp4"], dict(revision=SHA)))
+        self.assertIs(replay.call_args.args[4], adapter)
+        other = layer()
+        other["request"] = dict(selection="glimmer-nvfp4-lora-reference")
+        for links, message in ((None, "missing layer check"), ([], "missing layer check"), ({}, "inventory"),
+                               ([layer(), layer()], "inventory"), ([other], "does not select"),
+                               ([layer() | {"source_sha": "b" * 40}], "another source"),
+                               ([layer() | {"artifact_id": target["proofs"]["adapter"]["artifact_id"]}], "reused")):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                check([deepcopy(target)], links)
+        with self.assertRaisesRegex(ValueError, "layer check refused"):
+            check([deepcopy(target)], [layer()], ValueError("layer check refused"))
+        # The mode without an adapter, with a draft model, and the other NVFP4 mode keep their limits.
+        for entry in (row("candle-cuda", "nvfp4", mode="mixed-bf16kv"), row("candle-cuda", "nvfp4", digest, "nvfp4", mode="mixed-bf16kv"),
+                      row("candle-cuda", "nvfp4", digest, mode="mixed-nvfp4kv")):
+            result, replay = check([deepcopy(entry)], None)
+            replay.assert_not_called()
+            self.assertNotIn("verified_layers", result)
+            with self.assertRaisesRegex(ValueError, "without native evidence"):
+                check([deepcopy(entry)], [layer()])
+
+    def test_layer_receipt_must_be_accepted_for_the_same_base_and_adapter(self):
+        from scripts.ci import glimmer_nvfp4_lora as tables, glimmer_nvfp4_lora_native as native
+        cases = list(tables.frozen("fixture"))
+        self.assertEqual(len(cases), 7)
+        logits = {case: f"{index}" * 64 for index, case in enumerate(cases)}
+        build, digest = self.builds["nvfp4"], self.document["adapters"]["nvfp4"]["digest"]
+        target, source = row("candle-cuda", "nvfp4", digest, mode="mixed-bf16kv"), dict(revision=SHA)
+
+        def verify(seal="d" * 64, ordinary=logits, **change):
+            adapter = dict(files={f"rows/target.{case}.logits.native.f32le": value for case, value in ordinary.items()})
+            receipt = dict(accepted=True, captured_files=dict(fixture={f"{case}.logits": value for case, value in logits.items()}), plan=dict(model=dict(repo=build["repository"], revision=build["revision"]), adapter=digest)) | change
+            with patch.object(native, "fetch_verified_receipt", return_value=(receipt, seal)) as fetch:
+                gate.layer_receipt(layer(), target, build, source, adapter)
+            coordinate = {key: value for key, value in layer().items() if key not in ("request", "receipt_sha256")}
+            fetch.assert_called_once_with(coordinate, layer()["request"], source)
+        verify()
+        # Every case counts: the ordinary run must have returned the logits that the layer check graded.
+        for case in cases:
+            with self.assertRaisesRegex(ValueError, f"different logits, first {case}$"):
+                verify(ordinary=logits | {case: "f" * 64})
+        model = dict(repo=build["repository"], revision=build["revision"])
+        for change in (dict(seal="e" * 64), dict(accepted=False), dict(accepted=1), dict(plan=dict(model=model, adapter="sha256:" + "0" * 64)),
+                       dict(plan=dict(model=model | {"revision": SHA}, adapter=digest)), dict(plan=dict(model=model | {"repo": "x"}, adapter=digest))):
+            with self.subTest(change), self.assertRaises(ValueError):
+                verify(**change)
+
+    def test_replaced_limits_are_accepted_only_for_resident_lora_on_nvfp4_with_bf16_kv(self):
+        from scripts.ci.glimmer_native import WHOLE_MODEL
+        base, digest = self.builds["nvfp4"], self.document["adapters"]["nvfp4"]["digest"]
+        placement = dict(layer_residency="resident", offload_policy="resident", policy="normal")
+
+        def verify(mode, **change):
+            receipt = dict(source_sha=SHA, run_id=31, run_attempt=2, backend="candle-cuda", build="nvfp4", mode=mode, adapter_digest=digest,
+                           base_revision=base["revision"], draft_revision=None,
+                           base_config_sha256=release.files_by_name(base["files"])["config.json"]["sha256"],
+                           schema="glimmer-adapter-receipt-v1", device="candle-cuda", cache_isolation=True, body_completed=True,
+                           exact_base_reference=True, peft_parity=True, bf16_transfer="refused", request=placement) | change
+            with patch.object(gate, "combination_replay", return_value=receipt):
+                gate.combination_receipt("adapter", LINK, row("candle-cuda", "nvfp4", digest, mode=mode), base, None)
+        replaced = dict(accepted=False, target_parity=False, whole_model_limits=WHOLE_MODEL)
+        verify("mixed-bf16kv", **replaced)
+        verify("mixed-nvfp4kv", accepted=True, target_parity=True)
+        for change in (dict(accepted=True), dict(accepted=None), dict(target_parity=True), dict(whole_model_limits=None),
+                       dict(whole_model_limits=WHOLE_MODEL | {"limits": "v1"}), dict(peft_parity=False), dict(cache_isolation=False),
+                       dict(request=placement | {"layer_residency": "sequential"}), dict(request=placement | {"offload_policy": "sequential"})):
+            with self.subTest(change), self.assertRaises(ValueError):
+                verify("mixed-bf16kv", **replaced | change)
+        for change in (replaced, dict(accepted=None, target_parity=True), dict(accepted=True, target_parity=True, whole_model_limits=WHOLE_MODEL)):
+            with self.subTest(change), self.assertRaises(ValueError):
+                verify("mixed-nvfp4kv", **change)
 
     def test_step_receipt_is_fetched_from_its_exact_run_plan_and_references(self):
         from scripts.ci import glimmer_quant_native as native
@@ -904,7 +1005,7 @@ class GlimmerReleaseTests(unittest.TestCase):
         with patch.object(gate, "check_revision", return_value=dict(revision=SHA)), patch.object(gate, "native_receipt", return_value=({}, [])), \
                 patch.object(gate, "memory_receipt"), patch.object(gate, "combination_replay", return_value=proof), \
                 patch.object(gate, "step_receipt") as replay:
-            gate._replay(rows, self.builds, self.assistants, steps, {}, {})
+            gate._replay(rows, self.builds, self.assistants, steps, {}, {}, {})
         self.assertEqual(replay.call_args_list[-1].args, (link, base, dict(revision=SHA), dict.fromkeys(names, "3" * 64), ["miss"]))
         self.assertEqual(replay.call_count, 2)
         # Every other drafting proof, and every combined one, keeps its limits.

@@ -32,6 +32,49 @@ pub const SOURCE: KernelSource = KernelSource {
     cc_floor: (8, 0),
 };
 
+/// The rank-sized product `A x` of a LoRA, as the adapter's own arithmetic formed and then read it.
+///
+/// [`peft_lora`] and `candle_layers::adapt` hand over the very tensor that `B` multiplies. Nothing
+/// is computed for the capture.
+#[cfg(feature = "model-inference-proof")]
+pub mod lora_proof {
+    use super::Tensor;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static PRODUCT: RefCell<Option<Option<Tensor>>> = const { RefCell::new(None) };
+    }
+
+    /// Whether a capture waits for the next product.
+    pub fn active() -> bool {
+        PRODUCT.with_borrow(Option::is_some)
+    }
+
+    /// Hand over a product. Without a capture this does nothing.
+    pub fn keep(product: &Tensor) {
+        PRODUCT.with_borrow_mut(|slot| {
+            if let Some(kept) = slot {
+                assert!(kept.replace(product.clone()).is_none(), "two LoRA products");
+            }
+        });
+    }
+
+    /// Run one adapted projection and return its product with the result.
+    pub fn capture<T>(run: impl FnOnce() -> T) -> (T, Option<Tensor>) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                PRODUCT.set(None);
+            }
+        }
+        let _reset = Reset;
+        assert!(PRODUCT.replace(Some(None)).is_none(), "nested LoRA capture");
+        let result = run();
+        let product = PRODUCT.take().flatten();
+        (result, product)
+    }
+}
+
 /// Most activation rows one launch serves.
 pub const MAX_ROWS: usize = 8;
 /// The row counts the kernels are compiled for.
@@ -428,6 +471,8 @@ fn lora_reference(
 ) -> Result<(Tensor, Tensor)> {
     let (x_h, base_h, a, b) = (host(x)?, host(base)?, host(a)?, host(b)?);
     let mut residual = Vec::with_capacity(rows * n);
+    #[cfg(feature = "model-inference-proof")]
+    let mut product = Vec::with_capacity(rows * rank);
     for row in x_h.chunks_exact(k) {
         let down: Vec<f32> = (0..rank)
             .map(|r| {
@@ -442,11 +487,15 @@ fn lora_reference(
                 warps.reduce(|sum, warp| sum + warp).expect("eight warps")
             })
             .collect();
+        #[cfg(feature = "model-inference-proof")]
+        product.extend_from_slice(&down);
         residual.extend((0..n).map(|o| {
             let ranks = down.iter().enumerate();
             ranks.fold(0f32, |sum, (r, &v)| b[r * n + o].mul_add(v, sum)) * scale
         }));
     }
+    #[cfg(feature = "model-inference-proof")]
+    lora_proof::keep(&Tensor::from_vec(product, (rows, rank), x.device())?);
     let sum: Vec<f32> = base_h.iter().zip(&residual).map(|(y, r)| y + r).collect();
     Ok((
         Tensor::from_vec(sum, (rows, n), x.device())?.to_dtype(x.dtype())?,
@@ -750,10 +799,17 @@ mod cuda_impl {
         let b = cuda(&b_s)?
             .as_cuda_slice::<f32>()?
             .slice(bl.start_offset()..);
+        // The launches share one buffer of eight rows. A capture gives each launch its own rows of
+        // a larger one, so that the values that `B` reads also outlive the call.
+        #[cfg(feature = "model-inference-proof")]
+        let kept = lora_proof::active();
+        #[cfg(not(feature = "model-inference-proof"))]
+        let kept = false;
+        let down_rows = if kept { rows } else { MAX_ROWS.min(rows) };
         // SAFETY: the launches below write every element of all three buffers.
         let (mut down, mut residual, mut out) = unsafe {
             (
-                dev.alloc::<f32>(MAX_ROWS.min(rows) * rank)?,
+                dev.alloc::<f32>(down_rows * rank)?,
                 dev.alloc::<f32>(rows * n)?,
                 dev.alloc::<bf16>(rows * n)?,
             )
@@ -774,6 +830,7 @@ mod cuda_impl {
             let base = base.slice(outputs.clone());
             let mut residual = residual.slice_mut(outputs.clone());
             let mut out = out.slice_mut(outputs);
+            let mut down = down.slice_mut(if kept { first * rank } else { 0 }..);
             let count = count as i32;
             let stream = dev.cuda_stream();
             // SAFETY: the arguments match `block_lora_down_*` and `block_lora_up_*`, whose reads
@@ -791,7 +848,7 @@ mod cuda_impl {
                     .map_err(candle_core::Error::wrap)?;
                 stream
                     .launch_builder(&functions.1)
-                    .arg(&down)
+                    .arg(&mut down)
                     .arg(&b)
                     .arg(&base)
                     .arg(&mut residual)
@@ -803,6 +860,10 @@ mod cuda_impl {
                     .launch(config(n.div_ceil(LORA_THREADS)))
                     .map_err(candle_core::Error::wrap)?;
             }
+        }
+        #[cfg(feature = "model-inference-proof")]
+        if kept {
+            lora_proof::keep(&wrap(down, dev, rows, rank));
         }
         Ok((wrap(out, dev, rows, n), wrap(residual, dev, rows, n)))
     }
@@ -1115,6 +1176,39 @@ mod tests {
         assert_eq!((sum.dtype(), residual.dtype()), (DType::BF16, DType::F32));
         assert!(peft_lora(&x, &flat.narrow(0, 0, 5)?, &a, &b, 1.).is_err());
         assert!(peft_lora(&x, &flat, &a, &b.narrow(0, 0, 1)?, 1.).is_err());
+        Ok(())
+    }
+
+    /// The captured product is the one that `B` read: `B` applied to it gives the residual's bits.
+    #[cfg(feature = "model-inference-proof")]
+    #[test]
+    fn a_capture_returns_the_product_that_b_multiplied() -> Result<()> {
+        let (rows, k, rank, n) = (11, 64, 3, 5);
+        let x = tensor(rows, k, 2)?;
+        let base = Tensor::zeros((rows, n), DType::BF16, &Device::Cpu)?;
+        let a = tensor(k, rank, 3)?.to_dtype(DType::F32)?;
+        let b = tensor(rank, n, 4)?.to_dtype(DType::F32)?;
+        let plain = peft_lora(&x, &base, &a, &b, 0.3)?;
+        let (seen, product) = lora_proof::capture(|| peft_lora(&x, &base, &a, &b, 0.3));
+        let (seen, product) = (seen?, product.expect("one product"));
+        assert_eq!(bits(&plain.0)?, bits(&seen.0)?);
+        assert_eq!(bits(&plain.1)?, bits(&seen.1)?);
+        assert_eq!(
+            (product.dims(), product.dtype()),
+            (&[rows, rank][..], DType::F32)
+        );
+        let (h, b) = (host(&product)?, host(&b)?);
+        let residual: Vec<f32> = h
+            .chunks_exact(rank)
+            .flat_map(|h| (0..n).map(|o| (h, o)).collect::<Vec<_>>())
+            .map(|(h, o)| {
+                let ranks = h.iter().enumerate();
+                ranks.fold(0f32, |sum, (r, &v)| b[r * n + o].mul_add(v, sum)) * 0.3
+            })
+            .collect();
+        assert_eq!(residual, host(&seen.1)?);
+        assert!(!lora_proof::active());
+        assert!(lora_proof::capture(|| ()).1.is_none());
         Ok(())
     }
 

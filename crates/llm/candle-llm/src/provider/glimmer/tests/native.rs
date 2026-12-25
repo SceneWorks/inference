@@ -13,6 +13,8 @@ mod parity;
 pub(super) enum Rows<'a> {
     Quant(&'a quant_native::NativeProof),
     Component(&'a NativeProof),
+    #[cfg(feature = "model-inference-proof")]
+    Layers(&'a super::lora_layers::Matrices),
 }
 
 impl Rows<'_> {
@@ -26,12 +28,16 @@ impl Rows<'_> {
         match self {
             Self::Quant(p) => p.record_inputs(case, ids, positions, ranges),
             Self::Component(p) => p.record_inputs(case, ids, positions, ranges),
+            #[cfg(feature = "model-inference-proof")]
+            Self::Layers(_) => case.verify_inputs(ids, positions, ranges),
         }
     }
 
     pub(super) fn write_rows(&self, case: &Case, key: &str, values: &[f32]) -> Result<(), String> {
         match self {
             Self::Quant(p) => p.write_rows(case, key, values),
+            #[cfg(feature = "model-inference-proof")]
+            Self::Layers(p) => p.keep(case, key, values),
             Self::Component(p) => {
                 if p.request["build"] == "bf16"
                     && p.adapter_path.is_none()

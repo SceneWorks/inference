@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "proofs": [
+    {
+      "backend": "candle-cuda",
+      "package": "candle-llm",
+      "target": "candle_llm",
+      "target_kind": "lib",
+      "execution_role": "direct",
+      "fqn": "provider::glimmer::tests::glimmer_nvfp4_lora_layers",
+      "source": "crates/llm/candle-llm/src/provider/glimmer/tests.rs",
+      "cargo_features": [
+        "cuda",
+        "model-inference-proof"
+      ],
+      "expected_devices": [
+        "candle-cuda"
+      ],
+      "cargo_target_metadata": {
+        "name": "candle_llm",
+        "kind": [
+          "lib"
+        ],
+        "crate_types": [
+          "lib"
+        ]
+      },
+      "builds": [
+        "nvfp4"
+      ],
+      "input_contract": {
+        "fixture_kind": "external",
+        "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests.rs::provider::glimmer::tests::glimmer_nvfp4_lora_layers",
+        "requirements": [
+          {
+            "slot": "sealed-model-shards",
+            "role": "model-weights",
+            "readers": [
+              "candle-llm::models::block_draft::BlockDraft::load_glimmer",
+              "candle-llm::models::block_draft::DraftSource::open_glimmer_shard",
+              "candle-llm::primitives::Weights::from_dir",
+              "candle-llm::primitives::Weights::from_file"
+            ],
+            "minimum_collections": 1,
+            "minimum_items": 1,
+            "required_grade": "reader-binding",
+            "scope": "case"
+          },
+          {
+            "slot": "model-tokenizer",
+            "role": "tokenizer",
+            "readers": [
+              "core-llm::tokenizer::Tokenizer::from_file"
+            ],
+            "minimum_collections": 1,
+            "minimum_items": 1,
+            "required_grade": "reader-binding",
+            "scope": "case"
+          },
+          {
+            "slot": "model-config",
+            "role": "artifact-input",
+            "readers": [
+              "crates/llm/candle-llm/src/provider.rs::read_json::std::fs::read_to_string@267613"
+            ],
+            "minimum_collections": 1,
+            "minimum_items": 1,
+            "required_grade": "reader-binding",
+            "scope": "case"
+          }
+        ]
+      }
+    }
+  ]
+}
