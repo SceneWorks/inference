@@ -870,11 +870,13 @@ fn run_tiles(
     }
     // While a later layer runs an earlier tile, the first layers have run past its end. So each
     // layer copies its part of a snapshot, and keeps its tapped rows, right after the tile.
-    let mut tapped: Vec<Vec<Tensor>> = vec![Vec::new(); tiles.len()];
+    // The tapped rows of all tiles share one buffer from before the first layer on. In tensors of
+    // their own they would keep the CUDA pool from reusing the memory that a layer frees.
+    let tapped = tapped_rows(&tiles, taps)?;
     let mut copies: Vec<Vec<_>> = vec![Vec::new(); tiles.len()];
     let mut after = |layer: usize, t: usize, rows: &Tensor, cache: &StepKvCache| {
-        if taps[t].contains(&layer) {
-            tapped[t].push(rows.clone());
+        if let (Some(tapped), Some(tap)) = (&tapped[t], taps[t].iter().position(|&l| l == layer)) {
+            tapped.slice_set(rows, 2, tap * rows.dim(2)?)?;
         }
         if let Some(end) = snapshots[t] {
             let started = std::time::Instant::now();
@@ -896,13 +898,35 @@ fn run_tiles(
     for (t, (hidden, (tapped, copies))) in hidden.into_iter().zip(kept).enumerate() {
         done.push(RanTile {
             hidden,
-            taps: (!tapped.is_empty())
-                .then(|| Tensor::cat(&tapped, 2))
-                .transpose()?,
+            taps: tapped.map(|rows| rows.force_contiguous()).transpose()?,
             snapshot: snapshots[t].map(|end| cache.snapshot_of(copies, end)),
         });
     }
     Ok(done)
+}
+
+/// Room for the outputs of the layers `taps[t]` of each tile `t`, side by side, in one buffer.
+fn tapped_rows(tiles: &[Tensor], taps: &[&[usize]]) -> crate::Result<Vec<Option<Tensor>>> {
+    let mut spans = Vec::with_capacity(tiles.len());
+    let (mut rows, mut layers) = (0, 0);
+    for (tile, taps) in tiles.iter().zip(taps) {
+        let count = if taps.is_empty() { 0 } else { tile.dim(1)? };
+        spans.push((rows, count));
+        rows += count;
+        layers = layers.max(taps.len());
+    }
+    if rows == 0 {
+        return Ok(vec![None; tiles.len()]);
+    }
+    let width = layers * tiles[0].dim(2)?;
+    let room = Tensor::zeros((1, rows, width), tiles[0].dtype(), tiles[0].device())?;
+    let part = |(at, count)| -> crate::Result<_> {
+        Ok(match count {
+            0 => None,
+            _ => Some(room.narrow(1, at, count)?),
+        })
+    };
+    spans.into_iter().map(part).collect()
 }
 
 /// Prefill `ids[cursor..]` in the tiles of [`Cuts`]. A resident decoder runs one tile per pass.

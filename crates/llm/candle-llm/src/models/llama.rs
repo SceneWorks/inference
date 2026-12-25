@@ -3565,15 +3565,31 @@ impl CausalLm {
         let mut running = Vec::with_capacity(prompts.len());
         for mut prompt in prompts {
             let formulation = self.cache_formulation(prompt.cache);
-            let mut offset = DecodeCache::len(prompt.cache) + prompt.cache.rope_delta();
-            let mut tables = Vec::with_capacity(prompt.tiles.len());
-            for tile in &prompt.tiles {
-                let rows = tile.dim(1)? as i32;
-                tables.push(self.rope_tables_seq(rows, offset)?);
-                offset += rows;
+            let offset = DecodeCache::len(prompt.cache) + prompt.cache.rope_delta();
+            let mut hidden = std::mem::take(&mut prompt.tiles);
+            let spans = hidden
+                .iter()
+                .map(|h| h.dim(1))
+                .collect::<candle_core::Result<Vec<_>>>()?;
+            let whole = self.rope_tables_seq(spans.iter().sum::<usize>() as i32, offset)?;
+            // Rows and tables that waited in tensors of their own would lie between the buffers
+            // that every layer allocates and frees, and the CUDA pool would grow around them.
+            if hidden.len() > 1 {
+                let rows = Tensor::cat(&hidden, 1)?;
+                hidden.clear();
+                let mut at = 0;
+                for &span in &spans {
+                    hidden.push(rows.narrow(1, at, span)?);
+                    at += span;
+                }
             }
-            let hidden = Ok(std::mem::take(&mut prompt.tiles));
-            running.push((hidden, prompt, tables, formulation));
+            let mut tables = Vec::with_capacity(spans.len());
+            let mut at = 0;
+            for span in spans {
+                tables.push(whole.rows(at, span)?);
+                at += span;
+            }
+            running.push((Ok(hidden), prompt, tables, formulation));
         }
         let pass = self.stack.run_range(
             self.loaded_layers(),
@@ -3585,10 +3601,17 @@ impl CausalLm {
                 for (hidden, prompt, tables, formulation) in &mut running {
                     let Ok(tiles) = hidden else { continue };
                     let _scope = crate::decode::cancel::cancel_scope(prompt.cancel);
+                    let shared = tiles.len() > 1;
                     let mut run = tiles.iter_mut().zip(&*tables).enumerate();
                     let ran = run.try_for_each(|(t, (h, tables))| {
                         crate::decode::cancel::check_canceled()?;
-                        let x = h.to_device(&self.layer_devices[i])?;
+                        // The layer reads a copy, as it would read a tile of its own.
+                        let x = if shared {
+                            h.force_contiguous()?
+                        } else {
+                            h.clone()
+                        };
+                        let x = x.to_device(&self.layer_devices[i])?;
                         let tables = tables.to_device(&self.layer_devices[i])?;
                         let (cos, sin) = tables.for_type(self.cfg.layer_type(i));
                         let mut state = LayerState {
@@ -3601,11 +3624,16 @@ impl CausalLm {
                             step: StepAttention::Reference,
                             narrowing: MaskNarrowing::Causal,
                         };
-                        *h = layer.forward(&x, cos, sin, AttnMask::Causal, &mut state)?;
-                        match &mut prompt.after {
-                            Some(after) => after(i, t, h, prompt.cache),
-                            None => Ok(()),
+                        let out = layer.forward(&x, cos, sin, AttnMask::Causal, &mut state)?;
+                        if let Some(after) = &mut prompt.after {
+                            after(i, t, &out, prompt.cache)?;
                         }
+                        if shared {
+                            h.slice_set(&out.to_device(h.device())?, 1, 0)?;
+                        } else {
+                            *h = out;
+                        }
+                        Ok(())
                     });
                     if let Err(error) = ran {
                         *hidden = Err(error);
@@ -5991,6 +6019,17 @@ impl RopeTables {
             _ => &self.primary,
         };
         (cos, sin)
+    }
+
+    /// The tables of `count` positions from the `start`-th on.
+    fn rows(&self, start: usize, count: usize) -> Result<Self> {
+        let part = |(cos, sin): &(Tensor, Tensor)| -> Result<(Tensor, Tensor)> {
+            Ok((cos.narrow(1, start, count)?, sin.narrow(1, start, count)?))
+        };
+        Ok(Self {
+            primary: part(&self.primary)?,
+            full: self.full.as_ref().map(part).transpose()?,
+        })
     }
 
     /// The single `(cos, sin)` pair of a **uniform** model — every layer's table.

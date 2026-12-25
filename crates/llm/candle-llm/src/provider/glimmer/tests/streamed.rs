@@ -138,6 +138,22 @@ fn glimmer_streamed_prefill_reads_the_layers_once_for_many_tiles() {
     assert_eq!(group(&[156, 1000], &media), failed(&[false, true], 3));
 }
 
+/// The rows of all tapped tiles are parts of one buffer, and each layer's rows have a place in it.
+#[test]
+fn glimmer_streamed_tiles_share_the_room_for_tapped_rows() {
+    let tile = |rows| Tensor::zeros((1, rows, 2), DType::F32, &Device::Cpu).unwrap();
+    let tiles = [tile(3), tile(2), tile(1)];
+    let rooms = tapped_rows(&tiles, &[&[][..], &[4, 7, 9], &[4, 7, 9]]).unwrap();
+    assert!(rooms[0].is_none());
+    let [second, third] = [&rooms[1], &rooms[2]].map(|room| room.as_ref().unwrap());
+    assert_eq!(second.dims(), [1, 2, 6]);
+    assert_eq!(third.dims(), [1, 1, 6]);
+    assert_eq!(second.layout().start_offset(), 0);
+    assert_eq!(third.layout().start_offset(), 2 * 6);
+    let untapped = tapped_rows(&tiles, &[&[][..]; 3]).unwrap();
+    assert!(untapped.iter().all(Option::is_none));
+}
+
 /// What a pass holds never needs more than the price of the request has free while a layer runs.
 #[test]
 fn glimmer_streamed_passes_hold_rows_inside_the_price() {
@@ -531,28 +547,30 @@ fn every_kv_format_matches(device: &Device) {
 
 /// Five layers of the full width, one of them global, prefill two prompts that are shorter than the
 /// room for the rows of a pass, and one that needs two passes, without and with a draft that reads
-/// all five layers. Adapter factors on a local and the global layer change neither what follows
-/// nor that the bits are those of resident layers.
+/// all five layers. The same with adapter factors on a local and the global layer, and there also a
+/// drafted prompt of three passes. The bits are those of resident layers.
 ///
 /// Live memory never exceeds the price of the request, waiting rows and the loaded layer
 /// included. Neither does what the CUDA pool holds, freed memory that it keeps included. Both
 /// count from what was in use before the request, and the driver counts their peaks. The price is
 /// the one of the decoder: what the draft's own price adds is no part of it, and its context
 /// cache is made before.
-///
-/// A second run of each case gives freed memory back at every device wait, which comes after each
-/// layer. It shows what that would save and cost, and its pool is not compared with the price.
 #[cfg(feature = "cuda")]
 fn full_width_stays_inside_its_price(device: &Device) {
     use crate::models::block_draft::{tests as fixture, BlockDraftContext};
     use candle_quant_kernels::cuda_mempool::MemPool;
-    let longest = beyond_one_pass();
+    let beyond = beyond_one_pass();
+    let longest = 17_161;
+    // (prompt, whether a draft reads it, passes)
     let cases = [
-        (156, false),
-        (256, false),
-        (longest, false),
-        (longest, true),
+        (156, false, 1),
+        (256, false, 1),
+        (beyond, false, 2),
+        (beyond, true, 2),
+        (longest, true, 3),
     ];
+    // (adapted layers, cases)
+    let runs = [(&[][..], &cases[..4]), (&[1, 3], &cases[..])];
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("model.safetensors");
     let mut cfg = first_layers(5, g::SLIDING_WINDOW);
@@ -616,11 +634,11 @@ fn full_width_stays_inside_its_price(device: &Device) {
     let pool = MemPool::device_current(cuda.cuda_stream().context().ordinal() as i32).unwrap();
     let (mut live_over, mut pool_over) = (Vec::new(), Vec::new());
     let mut results = Vec::new();
-    for adapted in [&[][..], &[1, 3]] {
+    for (adapted, cases) in runs {
         if !adapted.is_empty() {
             llama::attach_random_glimmer_lora(&mut streamed, adapted).unwrap();
         }
-        for (prompt, drafted) in cases {
+        for &(prompt, drafted, expected) in cases {
             let (route, keep) = if drafted {
                 let route = DecodeRoute::Engine {
                     proposer: ProposerKind::BlockDraft,
@@ -631,7 +649,7 @@ fn full_width_stays_inside_its_price(device: &Device) {
                 (DecodeRoute::PLAIN_ENGINE, None)
             };
             let planned = passes((prompt, &[], 0), &[], free_bytes(drafted), keep);
-            assert_eq!(planned.len(), if prompt == longest { 2 } else { 1 });
+            assert_eq!(planned.len(), expected);
             let price = request_bytes(&streamed, route, prompt, 1, 0).unwrap();
             // The price also has FP32 rows of logits, which are narrower here.
             let logits = 4 * (route.drafts() as usize + 5);
@@ -639,54 +657,49 @@ fn full_width_stays_inside_its_price(device: &Device) {
             let seen = streamed.stream_observation().unwrap();
             // The first run of a case compiles its kernels and reads the file into memory.
             run(&streamed, prompt, drafted.then(&context));
-            for released in [false, true] {
-                let context = drafted.then(&context);
-                let before = seen.passes();
-                device.synchronize().unwrap();
-                let kept = (!released).then(|| keep_pool(device).unwrap());
-                // Give back what earlier work left in the pool.
-                assert!(pool.trim());
-                let used = pool.used().unwrap();
-                assert!(pool.reset_high_water());
-                let started = std::time::Instant::now();
-                let ran = run(&streamed, prompt, context);
-                device.synchronize().unwrap();
-                let ms = started.elapsed().as_millis() as u64;
-                // Whatever the pool held beyond what was in use before counts for the request.
-                let held = pool.reserved_high().unwrap().max(pool.reserved().unwrap()) - used;
-                let live = pool.used_high().unwrap() - used;
-                drop(kept);
-                let read = seen.passes() - before;
-                println!(
-                    "GLIMMER_STREAMED_POOL {}",
-                    serde_json::json!({"prompt_tokens": prompt, "drafted": drafted,
-                        "adapted_layers": adapted, "released": released, "price_bytes": price,
-                        "pool_peak_bytes": held, "live_peak_bytes": live, "passes": read,
-                        "used_before_bytes": used, "ms": ms})
-                );
-                // The counters see the layer that is loaded.
-                assert!(live > LAYER_BYTES as u64, "{live}");
-                assert_eq!(read, planned.len());
-                if live > price {
-                    live_over.push((prompt, drafted, adapted, live, price));
-                }
-                if !released {
-                    if held > price {
-                        pool_over.push((prompt, drafted, adapted, held, price));
-                    }
-                    results.push(left(ran));
+            let context = drafted.then(&context);
+            let before = seen.passes();
+            device.synchronize().unwrap();
+            let kept = keep_pool(device).unwrap();
+            // Give back what earlier work left in the pool.
+            assert!(pool.trim());
+            let used = pool.used().unwrap();
+            assert!(pool.reset_high_water());
+            let started = std::time::Instant::now();
+            let ran = run(&streamed, prompt, context);
+            device.synchronize().unwrap();
+            let ms = started.elapsed().as_millis() as u64;
+            // Whatever the pool held beyond what was in use before counts for the request.
+            let held = pool.reserved_high().unwrap().max(pool.reserved().unwrap()) - used;
+            let live = pool.used_high().unwrap() - used;
+            drop(kept);
+            let read = seen.passes() - before;
+            println!(
+                "GLIMMER_STREAMED_POOL {}",
+                serde_json::json!({"prompt_tokens": prompt, "drafted": drafted,
+                    "adapted_layers": adapted, "price_bytes": price,
+                    "pool_peak_bytes": held, "live_peak_bytes": live, "passes": read,
+                    "used_before_bytes": used, "ms": ms})
+            );
+            // The counters see the layer that is loaded.
+            assert!(live > LAYER_BYTES as u64, "{live}");
+            assert_eq!(read, planned.len());
+            for (peak, over) in [(live, &mut live_over), (held, &mut pool_over)] {
+                if peak > price {
+                    over.push((prompt, drafted, adapted, peak, price));
                 }
             }
+            results.push(left(ran));
         }
     }
 
     let mut resident = resident(cfg, &tensors, device);
     let mut streamed = results.iter();
-    for adapted in [&[][..], &[1, 3]] {
+    for (adapted, cases) in runs {
         if !adapted.is_empty() {
             llama::attach_random_glimmer_lora(&mut resident, adapted).unwrap();
         }
-        for (prompt, drafted) in cases {
+        for &(prompt, drafted, _) in cases {
             compared(
                 &format!("full width, {prompt} tokens, drafted {drafted}, adapted {adapted:?}"),
                 &left(run(&resident, prompt, drafted.then(&context))),
@@ -694,7 +707,7 @@ fn full_width_stays_inside_its_price(device: &Device) {
             );
         }
     }
-    let (plain, adapted) = results.split_at(cases.len());
+    let (plain, adapted) = results.split_at(runs[0].1.len());
     for (plain, adapted) in plain.iter().zip(adapted) {
         assert!(plain != adapted, "the factors changed nothing");
     }
