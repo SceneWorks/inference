@@ -1346,6 +1346,13 @@ def proof_files(out):
     return files
 
 
+def cuda_environment(env):
+    """Production defaults for a Candle test: no inherited switch may choose another kernel, device or path."""
+    for key in [key for key in env if key.startswith('CANDLE_LLM_')]:
+        env.pop(key)
+    env.update(RUSTC_WRAPPER='',CANDLE_LLM_CUDA_STREAM='own')
+
+
 def execute(kind,document):
     request,proof,policy=document['request'],document['proof'],document['policy']
     backend,source=request['backend'],request['source_sha']
@@ -1401,7 +1408,7 @@ def execute(kind,document):
             if key.startswith('GLIMMER_NATIVE_'):
                 env.pop(key)
         if backend=='candle-cuda':
-            env['RUSTC_WRAPPER']='';env['CANDLE_LLM_CUDA_STREAM']='own';env.pop('CANDLE_LLM_DEVICE',None)
+            cuda_environment(env)
         metadata_policy=metadata_policy_payload(policy)
         write(work/'metadata-policy.json',metadata_policy)
         quant_native.prepare_event_streams(work)

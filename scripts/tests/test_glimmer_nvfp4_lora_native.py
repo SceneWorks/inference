@@ -2,6 +2,7 @@
 from copy import deepcopy
 import hashlib
 import importlib.util
+import inspect
 import io
 import json
 import os
@@ -194,12 +195,13 @@ class Native(unittest.TestCase):
 
     def test_the_job_runs_its_stages_in_order_and_stops_at_the_first_failure(self):
         """The whole job with a stand-in for the guarded processes."""
-        def run(change=None, missing=None, report=None):
+        def run(change=None, missing=None, report=None, ledger=None, crash=None, mark=True):
             members, started = self.members(report), []
             if change:
                 members = self.edit(members, *change)
             with tempfile.TemporaryDirectory() as tmp:
                 temp = Path(tmp)
+                ledger = ledger or temp
                 compiled = {}
                 for name in ('layers', 'rounding'):
                     (temp / name).write_text(name)
@@ -210,11 +212,19 @@ class Native(unittest.TestCase):
                     started.append(label)
                     for stream in ('stdout', 'stderr'):
                         (work / f'{label}.{stream}.log').write_text('')
+                    if label != 'grading':
+                        self.assertEqual({key: value for key, value in env.items() if key.startswith('CANDLE_LLM_')}, dict(CANDLE_LLM_CUDA_STREAM='own'))
+                    if label == crash:
+                        raise ValueError('crash')
                     if label == 'rounding':
                         Path(env['GLIMMER_NVFP4_ROUNDING_OUTPUT']).write_bytes(members['rounding.json'])
                     elif label == 'grading':
                         if missing:
                             (out / 'missing.json').write_text(json.dumps(missing))
+                        elif mark:
+                            paths = json.loads(Path(argv[-2]).read_bytes())
+                            with Path(paths['marker']).open('x') as stream:
+                                json.dump(paths['run'], stream)
                         for name in () if missing else ('graded.json', 'places.jsonl', 'report.json', 'device.json'):
                             (out / name).write_bytes(members[name])
                     else:
@@ -228,9 +238,11 @@ class Native(unittest.TestCase):
                                'GLIMMER_NVFP4_LORA_PLAN_SHA256': controller.quant.plan_sha256(self.document)}
                 quiet = dict.fromkeys(('require_caller', 'runner_hub_cache', 'load_policy'), mock.DEFAULT)
                 with (mock.patch.object(controller, 'os', SimpleNamespace(name='nt', environ=environment)), mock.patch('builtins.print'),
-                      mock.patch.multiple(controller, **quiet, checkout=lambda *args: (7, 1), offline_environment=dict, plan=lambda *args: self.document,
+                      mock.patch.multiple(controller, **quiet, checkout=lambda *args: (7, 1), plan=lambda *args: self.document,
+                                          offline_environment=lambda: dict(CANDLE_LLM_NVFP4_GEMV='0', CANDLE_LLM_DEVICE='cpu'),
                                           fetch_reference=lambda *args: 'e'*64, probe_operands=lambda name: (b'k', b'v'), grading_environment=dict,
                                           build=lambda *args: (compiled, {}), verify_stage=lambda *args: {}, guarded=process),
+                      mock.patch.object(controller.reference.custody, 'parent', return_value=ledger),
                       mock.patch.object(controller.native, 'require_host'), mock.patch.object(controller.snapshots, 'stage', return_value=temp),
                       mock.patch.object(controller.native, 'verified_toolchain',
                                         return_value=dict(declaration_sha256=controller.digest(ROOT / 'rust-toolchain.toml'))),
@@ -254,11 +266,14 @@ class Native(unittest.TestCase):
             error, started, files = run(change)
             with self.subTest(message):
                 self.assertRegex(error, message)
-                self.assertEqual((started, files['repeat.json']), (stages, dict(stage=stages[-1], graded=False, kinds_missing=False)))
+                # A failed accumulation test is a result. The other two stopped before there was one.
+                spent = stages == ['rounding']
+                self.assertEqual((started, files['repeat.json']), (stages, dict(stage=stages[-1], graded=False, kinds_missing=False,
+                                                                                marker_created=spent, may_repeat=not spent)))
                 self.assertNotIn('receipt.json', files)
         error, _, files = run(missing=['full sum-bf16 k prompt rows'])
         self.assertEqual(error, 'no required place, nothing was graded: full sum-bf16 k prompt rows')
-        self.assertEqual(files['repeat.json'], dict(stage='grading', graded=False, kinds_missing=True))
+        self.assertEqual(files['repeat.json'], dict(stage='grading', graded=False, kinds_missing=True, marker_created=True, may_repeat=False))
         self.assertNotIn('receipt.json', files)
         # A refusal is published with its receipt, and it fails the job.
         report = base.passing()
@@ -266,7 +281,39 @@ class Native(unittest.TestCase):
         report['full'][place]['native']['o.residual'][0] = 1
         error, _, files = run(report=report)
         self.assertRegex(error, 'refused native code 1 times: native full')
-        self.assertEqual((files['receipt.json']['accepted'], files['repeat.json']['graded']), (False, True))
+        self.assertEqual((files['receipt.json']['accepted'], files['repeat.json']['graded'], files['repeat.json']['may_repeat']), (False, True, False))
+        error, _, files = run(mark=False)
+        self.assertRegex(error, 'without its marker')
+        self.assertNotIn('receipt.json', files)
+        self.assertFalse(files['repeat.json']['may_repeat'])
+        # A result stands: neither a refusal nor a pass can be followed by another run of the same source.
+        for first in (dict(report=report), {}, dict(missing=['kind']), dict(change=('rounding.json', lambda value: value['failures'].append('x')))):
+            with self.subTest(sorted(first)), tempfile.TemporaryDirectory() as folder:
+                run(**first, ledger=Path(folder))
+                marker, = Path(folder).iterdir()
+                self.assertEqual(marker, controller.marker_path(Path(folder), self.document))
+                error, started, files = run(ledger=Path(folder))
+                self.assertRegex(error, 'already has a native result')
+                self.assertEqual((started, files['repeat.json']['may_repeat']), ([], False))
+        # A run that stopped before it graded anything may be repeated.
+        for stage in controller.STAGES:
+            with self.subTest(stage), tempfile.TemporaryDirectory() as folder:
+                error, _, files = run(crash=stage, ledger=Path(folder))
+                self.assertEqual((error, files['repeat.json']['may_repeat'], list(Path(folder).iterdir())), ('crash', True, []))
+                self.assertIsNone(run(ledger=Path(folder))[0])
+
+    def test_the_marker_belongs_to_one_source_and_one_locked_method(self):
+        folder, path = Path('/ledger'), controller.marker_path
+        others = [self.document | dict(source=dict(revision='f'*40)), self.document | dict(files={})]
+        self.assertEqual(len({path(folder, document) for document in (self.document, *others)}), 3)
+        self.assertEqual(path(folder, self.document), path(folder, self.document | dict(request=request(gpu=0))))
+
+    def test_the_ordinary_adapter_run_uses_the_same_environment(self):
+        env = dict(CANDLE_LLM_NVFP4_GEMV='0', CANDLE_LLM_DEVICE='cpu', CANDLE_LLM_CUDA_STREAM='legacy', PATH='x', RUSTC_WRAPPER='y')
+        controller.shared.cuda_environment(env)
+        self.assertEqual(env, dict(CANDLE_LLM_CUDA_STREAM='own', PATH='x', RUSTC_WRAPPER=''))
+        for module in (controller, controller.shared):
+            self.assertIn('cuda_environment(env)', inspect.getsource(module.execute))
 
     def test_only_the_passed_reference_run_of_these_files_counts(self):
         report = dict(places=base.passing())
@@ -446,12 +493,15 @@ class Synthetic(unittest.TestCase):
                 inputs.mkdir()
                 out.mkdir()
                 (inputs / 'plan').write_text(json.dumps(plan))
-                (inputs / 'paths').write_text(json.dumps(dict(snapshot=tmp, adapters=dict(full='/a'), captures=dict(full='/c'), run=dict(run_id=7))))
+                (inputs / 'paths').write_text(json.dumps(dict(snapshot=tmp, adapters=dict(full='/a'), captures=dict(full='/c'), run=dict(run_id=7),
+                                                                marker=str(inputs / 'marker'))))
                 self.grade.main(inputs / 'plan', inputs / 'paths', out)
                 install.assert_called_once()
                 self.assertEqual({path.name for path in out.iterdir()}, files)
+                self.assertEqual((inputs / 'marker').exists(), grade is graded)
                 if grade is graded:
-                    self.assertEqual(json.loads((out / 'graded.json').read_bytes()), dict(run_id=7))
+                    for path in (out / 'graded.json', inputs / 'marker'):
+                        self.assertEqual(json.loads(path.read_bytes()), dict(run_id=7))
                     self.assertEqual(json.loads((out / 'report.json').read_bytes())['places'], dict(full=dict(place=dict(native={}, rounding={}))))
 
     def test_incomplete_or_nonfinite_captures_are_refused_before_the_marker(self):

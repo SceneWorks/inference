@@ -382,6 +382,32 @@ def keep_refused(found, captures, out):
                     shutil.copyfile(path, target)
 
 
+def marker_path(ledger, document):
+    """The record that this source has a result for these locked files."""
+    return ledger / f"nvfp4-lora-native-{quant.plan_sha256(document['files'])}-{document['source']['revision']}.json"
+
+
+def unused(marker):
+    if marker.exists():
+        raise ValueError('this source already has a native result, and running it again does not change it (section 11)')
+
+
+def has_result(out):
+    """The run graded a value, the accumulation test failed, or a kind had no required place.
+
+    Any other run may be repeated.
+    """
+    table = out / 'rounding.json'
+    return any((out / name).exists() for name in ('graded.json', 'missing.json')) or table.exists() and json.loads(table.read_bytes())['failures'] != []
+
+
+def repeat(out, marker, run, stage):
+    if has_result(out) and not marker.exists():
+        write(marker, run)
+    return dict(stage=stage, graded=(out / 'graded.json').exists(), kinds_missing=(out / 'missing.json').exists(),
+                marker_created=reference.used_up(marker, run), may_repeat=not marker.exists())
+
+
 def summary(result):
     lines = [f"## Native NVFP4 LoRA layer check: {'passed' if result['accepted'] else 'refused'}", '',
              f"{len(result['failures'])} failures, {len(result['exempt'])} exempt places.", '',
@@ -404,6 +430,7 @@ def execute(document):
     out = native.owned_output(temp / f'{SELECTION}-{run_id}-{attempt}', temp)
     run, stage, captures = dict(source=source, run_id=run_id, run_attempt=attempt), 'preparation', {}
     policies = {name: work / f'{name}-policy-input.json' for name in STAGES}
+    marker = marker_path(reference.custody.parent(os.environ), document)
 
     def keep(name):
         for stream in ('stdout', 'stderr'):
@@ -420,6 +447,7 @@ def execute(document):
         return result
 
     try:
+        unused(marker)
         reference_sha = fetch_reference(document)
         write_bytes(out / 'plan.json', canonical(document))
         snapshot = snapshots.stage(document['staged_model'])
@@ -432,9 +460,9 @@ def execute(document):
             for key, data in zip('kv', probe_operands(name)):
                 write_bytes(probe / f'{name}.{key}', data)
         env = offline_environment()
-        for key in [key for key in env if key.startswith(ENVIRONMENT)] + ['MODEL_INFERENCE_CASE_FQN', 'CANDLE_LLM_DEVICE', 'CANDLE_LLM_NVFP4_GEMV']:
+        for key in [key for key in env if key.startswith(ENVIRONMENT)] + ['MODEL_INFERENCE_CASE_FQN']:
             env.pop(key, None)
-        env.update(RUSTC_WRAPPER='', CANDLE_LLM_CUDA_STREAM='own')
+        shared.cuda_environment(env)
         stage = 'build'
         toolchain = native.verified_toolchain(env, root=ROOT)
         compiled, discovery = build(document, work, env)
@@ -463,10 +491,12 @@ def execute(document):
         stage = 'grading'
         captures['probe'] = work / 'fixture/probe'
         write(work / 'paths.json', dict(snapshot=str(snapshot), adapters={key: str(value) for key, value in adapters.items()},
-                                        captures={key: str(value) for key, value in captures.items()}, run=run))
+                                        captures={key: str(value) for key, value in captures.items()}, marker=str(marker), run=run))
         argv = [sys.executable, '-I', str(ROOT / CHILD), str(out / 'plan.json'), str(work / 'paths.json'), str(out)]
         supervision = supervise('grading', argv, grading_environment())
         reference.require_every_kind(out)
+        if not reference.used_up(marker, run):
+            raise ValueError('the child graded values without its marker')
         quant.verify_source_bytes(snapshot, document['staged_model'], runner_hub_cache({}).resolve())
         tables.verify_full(adapters['full'])
         if plan(request, source) != document or any(digest(Path(value['executable'])) != binaries[key] for key, value in compiled.items()):
@@ -490,8 +520,8 @@ def execute(document):
             write_unaccepted_record(failure, kind=SELECTION, coordinate=coordinate, error=error)
         else:
             write(failure, dict(accepted=False, kind=SELECTION, coordinate=coordinate, failure=type(error).__name__, message=str(error)[:2000]))
-        # Section 11: a run that graded no value may be repeated with the cause recorded, but not if a kind had no required place.
-        write(out / 'repeat.json', dict(stage=stage, graded=(out / 'graded.json').exists(), kinds_missing=(out / 'missing.json').exists()))
+        # Section 11: a result stands. A run that stopped before it had one may be repeated, with the cause recorded.
+        write(out / 'repeat.json', repeat(out, marker, run, stage))
         raise
     finally:
         for path in [*captures.values(), work / 'full-adapter', work / 'probe-operands']:

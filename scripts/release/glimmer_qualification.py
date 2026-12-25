@@ -237,15 +237,22 @@ def layer_checked(identity):
     return identity[:3] == LAYER_CHECKED and identity[3] is None and identity[4] is not None
 
 
-def layer_receipt(link, row, build, source):
-    """The accepted layer check that decides for LoRA on NVFP4 with BF16 K/V (nvfp4_lora_layers_v1.md, section 11)."""
-    from scripts.ci import glimmer_nvfp4_lora_native as native
+def layer_receipt(link, row, build, source, adapter):
+    """The accepted layer check that decides for LoRA on NVFP4 with BF16 K/V (nvfp4_lora_layers_v1.md, section 11).
+
+    `adapter` is the replayed receipt of the ordinary adapter run, which only records its misses. Equal logits
+    show that the layer check graded the same output.
+    """
+    from scripts.ci import glimmer_nvfp4_lora as tables, glimmer_nvfp4_lora_native as native
     receipt, digest = native.fetch_verified_receipt(coordinate(link, packed=True), link["request"], source)
     require(digest == link["receipt_sha256"], "replayed layer check receipt digest differs")
     plan = receipt["plan"]
     require(receipt["accepted"] is True and plan["model"]["repo"] == build["repository"]
             and plan["model"]["revision"] == build["revision"] and plan["adapter"] == row["adapter_digest"],
             "the layer check refused native code, or it belongs to another base or adapter")
+    for case in tables.frozen("fixture"):
+        require(receipt["captured_files"]["fixture"][f"{case}.logits"] == adapter["files"][f"rows/target.{case}.logits.native.f32le"],
+                f"the layer check and the adapter proof have different logits, first {case}")
 
 
 def combination_receipt(kind, link, row, build, draft, architecture=None):
@@ -447,7 +454,7 @@ def _replay(result, builds, assistants, steps, older, layers):
             else:
                 receipt = combination_receipt(kind, link, row, builds[key], draft)
                 if identity in layers:
-                    layer_receipt(layers[identity], row, builds[key], sources[link["source_sha"]])
+                    layer_receipt(layers[identity], row, builds[key], sources[link["source_sha"]], receipt)
                 if kind == "adapter" and draft is None and identity[:3] == ADAPTED_Q8[:3]:
                     link = {name: value for name, value in older[ADAPTED_Q8].items() if name != "proof"}
                     forced = combination_receipt(kind, link, row, builds[key], None, app_build.FULL_MODEL_ARCHITECTURE)

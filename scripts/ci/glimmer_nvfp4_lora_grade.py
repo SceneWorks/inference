@@ -147,7 +147,7 @@ def main(plan_path, paths_path, out):
     refusals = Refusals(out / 'refused.jsonl')
     refusals.install()
     result = grade((cfg, weights, scalars), *({key: Path(value) for key, value in paths[name].items()} for name in ('adapters', 'captures')),
-                   lambda: child.mark(out / 'graded.json', paths['run']),
+                   lambda: [child.mark(path, paths['run']) for path in (Path(paths['marker']), out / 'graded.json')],
                    refusals.publisher(child.publisher(out / 'places.jsonl', places)), refusals.name)
     if 'missing' in result:
         write(out / 'missing.json', result['missing'])

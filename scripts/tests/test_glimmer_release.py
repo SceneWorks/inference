@@ -331,11 +331,12 @@ class GlimmerReleaseTests(unittest.TestCase):
                 check([row(backend, key, mode=mode)], [step("w4a8-q4kv")])
 
     def test_lora_on_nvfp4_counts_only_beside_its_own_layer_check(self):
-        digest = self.document["adapters"]["nvfp4"]["digest"]
+        digest, adapter = self.document["adapters"]["nvfp4"]["digest"], dict(request={})
 
         def check(rows, links, refusal=None):
             with patch.object(gate, "check_revision", return_value=dict(revision=SHA)), patch.object(gate, "native_receipt"), \
-                    patch.object(gate, "combination_receipt"), patch.object(gate, "layer_receipt", side_effect=refusal) as replay, \
+                    patch.object(gate, "combination_receipt", return_value=adapter), \
+                    patch.object(gate, "layer_receipt", side_effect=refusal) as replay, \
                     patch("scripts.ci.model_inference_proofs.repository_identity", return_value={}), TemporaryDirectory() as folder:
                 path = Path(folder) / "candidate.json"
                 for entry in rows:
@@ -347,7 +348,8 @@ class GlimmerReleaseTests(unittest.TestCase):
         result, replay = check([deepcopy(target)], [layer()])
         self.assertEqual(result["verified_layers"], [layer()])
         self.assertEqual(replay.call_args.args[0], layer())
-        self.assertEqual(replay.call_args.args[2:], (self.builds["nvfp4"], dict(revision=SHA)))
+        self.assertEqual(replay.call_args.args[2:4], (self.builds["nvfp4"], dict(revision=SHA)))
+        self.assertIs(replay.call_args.args[4], adapter)
         other = layer()
         other["request"] = dict(selection="glimmer-nvfp4-lora-reference")
         for links, message in ((None, "missing layer check"), ([], "missing layer check"), ({}, "inventory"),
@@ -368,17 +370,25 @@ class GlimmerReleaseTests(unittest.TestCase):
                 check([deepcopy(entry)], [layer()])
 
     def test_layer_receipt_must_be_accepted_for_the_same_base_and_adapter(self):
-        from scripts.ci import glimmer_nvfp4_lora_native as native
+        from scripts.ci import glimmer_nvfp4_lora as tables, glimmer_nvfp4_lora_native as native
+        cases = list(tables.frozen("fixture"))
+        self.assertEqual(len(cases), 7)
+        logits = {case: f"{index}" * 64 for index, case in enumerate(cases)}
         build, digest = self.builds["nvfp4"], self.document["adapters"]["nvfp4"]["digest"]
         target, source = row("candle-cuda", "nvfp4", digest, mode="mixed-bf16kv"), dict(revision=SHA)
 
-        def verify(seal="d" * 64, **change):
-            receipt = dict(accepted=True, plan=dict(model=dict(repo=build["repository"], revision=build["revision"]), adapter=digest)) | change
+        def verify(seal="d" * 64, ordinary=logits, **change):
+            adapter = dict(files={f"rows/target.{case}.logits.native.f32le": value for case, value in ordinary.items()})
+            receipt = dict(accepted=True, captured_files=dict(fixture={f"{case}.logits": value for case, value in logits.items()}), plan=dict(model=dict(repo=build["repository"], revision=build["revision"]), adapter=digest)) | change
             with patch.object(native, "fetch_verified_receipt", return_value=(receipt, seal)) as fetch:
-                gate.layer_receipt(layer(), target, build, source)
+                gate.layer_receipt(layer(), target, build, source, adapter)
             coordinate = {key: value for key, value in layer().items() if key not in ("request", "receipt_sha256")}
             fetch.assert_called_once_with(coordinate, layer()["request"], source)
         verify()
+        # Every case counts: the ordinary run must have returned the logits that the layer check graded.
+        for case in cases:
+            with self.assertRaisesRegex(ValueError, f"different logits, first {case}$"):
+                verify(ordinary=logits | {case: "f" * 64})
         model = dict(repo=build["repository"], revision=build["revision"])
         for change in (dict(seal="e" * 64), dict(accepted=False), dict(accepted=1), dict(plan=dict(model=model, adapter="sha256:" + "0" * 64)),
                        dict(plan=dict(model=model | {"revision": SHA}, adapter=digest)), dict(plan=dict(model=model | {"repo": "x"}, adapter=digest))):
