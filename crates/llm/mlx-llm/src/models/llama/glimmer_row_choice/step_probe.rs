@@ -1,5 +1,6 @@
 //! A whole BF16 or INT4 decode step at full size with seeded weights: the bits of blocks and groups are
-//! asserted, the times are printed for a decision and have no limit here.
+//! asserted, the times are printed for a decision and have no limit here. INT4 is also compared with
+//! the operations that its kernels replace.
 use super::*;
 use mlx_rs::ops::indexing::TryIndexOp as _;
 use std::time::Instant;
@@ -16,7 +17,14 @@ const PATTERN: [Option<i32>; 4] = [Some(WINDOW), Some(WINDOW), Some(WINDOW), Non
 const REPEATS: usize = glimmer::NUM_LAYERS / PATTERN.len();
 const CACHED: [i32; 2] = [600, 17_161];
 const ROWS: i32 = 4;
+/// The anchor and the most drafts a block may hold.
+const MOST: i32 = core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH as i32 + 1;
 const SAMPLES: usize = 15;
+/// INT4's comparison route takes seconds for a step.
+const INT4_SAMPLES: usize = 5;
+/// The rows of a drafted block, of today's prompt pieces and of the longer ones before them.
+const PIECES: [i32; 3] = [16, 512, 2048];
+const NORM_BLOCKS: usize = 64;
 
 struct Noise(u64);
 
@@ -91,6 +99,9 @@ fn projection(noise: &mut Noise, weight: &Weight, adapted: bool) -> Result<Proje
 
 /// The local and the global layer of one route, and its head.
 struct Step {
+    /// Unpack INT4 operands with MLX's operations and wait for every tile, as before SW-7683's
+    /// kernels.
+    operations: bool,
     local: LlamaLayer,
     global: LlamaLayer,
     head: Projection,
@@ -106,6 +117,8 @@ enum Shape {
     Block,
     /// One row for each sequence.
     Group,
+    /// A piece of a prompt, which takes MLX's batched products.
+    Piece,
 }
 
 impl Step {
@@ -133,6 +146,7 @@ impl Step {
         };
         let (local, global) = (build(&weights[0], Some(WINDOW))?, build(&weights[1], None)?);
         Ok(Self {
+            operations: false,
             local,
             global,
             head: projection(noise, head, false)?,
@@ -155,11 +169,30 @@ impl Step {
 
     /// Four layers over `x`, `[1, rows, hidden]` for a block and `[rows, 1, hidden]` for a group.
     fn layers(&self, x: &Array, shape: Shape, caches: &mut [ContiguousKvCache]) -> Result<Array> {
+        self.route(|| self.layers_here(x, shape, caches))
+    }
+
+    fn route<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        if self.operations {
+            // Those operations waited for every tile, so evaluate inside this route too.
+            mlx_layers::glimmer_int4::by_operations(f)
+        } else {
+            f()
+        }
+    }
+
+    fn layers_here(
+        &self,
+        x: &Array,
+        shape: Shape,
+        caches: &mut [ContiguousKvCache],
+    ) -> Result<Array> {
         let offsets: Vec<i32> = caches.iter().map(|c| c.offset()).collect();
         let (cos, sin) = match shape {
-            Shape::Block => self
-                .rope
-                .cos_sin(x.shape()[1], offsets[0], Dtype::Float32)?,
+            Shape::Block | Shape::Piece => {
+                self.rope
+                    .cos_sin(x.shape()[1], offsets[0], Dtype::Float32)?
+            }
             Shape::Group => {
                 let (cos, sin) = self.rope.cos_sin_at(&offsets, Dtype::Float32)?;
                 let shape = [offsets.len() as i32, 1, HEAD_DIM];
@@ -167,7 +200,11 @@ impl Step {
             }
         };
         let ropes = RopeTables::uniform(cos, sin);
-        let narrowing = row_narrowing(self.mode, offsets[0], x.shape());
+        let narrowing = match shape {
+            Shape::Piece => MaskNarrowing::Causal,
+            _ => row_narrowing(self.mode, offsets[0], x.shape()),
+        };
+        let mut ahead = LayersAhead::new(self.mode, x);
         let mut x = x.clone();
         for (i, window) in PATTERN.iter().enumerate() {
             let layer = if window.is_some() {
@@ -176,7 +213,7 @@ impl Step {
                 &self.global
             };
             x = match shape {
-                Shape::Block => layer.forward(
+                Shape::Block | Shape::Piece => layer.forward(
                     &x,
                     &ropes,
                     AttnMask::Causal,
@@ -191,16 +228,19 @@ impl Step {
                     layer.forward_per_seq(&x, &ropes, &mut caches, i)?
                 }
             };
+            ahead.submit(&x)?;
         }
         Ok(x)
     }
 
     fn logits(&self, x: &Array) -> Result<Array> {
-        if fixed_order(self.mode) {
-            Ok(mlx_layers::block_gemv::projection(&self.head, x)?)
-        } else {
-            self.head.forward(x)
-        }
+        self.route(|| {
+            if fixed_order(self.mode) {
+                Ok(mlx_layers::block_gemv::projection(&self.head, x)?)
+            } else {
+                self.head.forward(x)
+            }
+        })
     }
 }
 
@@ -209,11 +249,55 @@ fn same_bits(a: &Array, b: &Array) -> Result<bool> {
     Ok(word(a)?.array_eq(&word(b)?, None)?.item::<bool>())
 }
 
-/// Four rows of one sequence, and one row of each of four, repeat lone steps through four layers
-/// and the head.
+/// The norms of `mode` give every row of a block the bits it has alone: the block norm with its
+/// scale, then the query and key heads. A layer shows a change of the last FP32 bit only where it
+/// crosses a BF16 rounding, so many rows of different sizes ask the norm itself.
+fn check_norms(noise: &mut Noise, mode: glimmer::source::Mode, label: &str) -> Result<()> {
+    let weight = noise.next(&[HIDDEN], Dtype::Float32)?;
+    for (rows, weight) in [
+        (vec![MOST, HIDDEN], Some(&weight)),
+        (vec![MOST, glimmer::NUM_HEADS as i32, HEAD_DIM], None),
+        (vec![MOST, glimmer::KV_HEADS as i32, HEAD_DIM], None),
+    ] {
+        let norm = |x: &Array| {
+            let x = x.expand_dims(0)?;
+            glimmer_text_rms(&x, weight, 1e-5, Some(mode), false)?
+                .squeeze_axes(&[0])
+                .map_err(crate::Error::from)
+        };
+        let mut size = vec![1; rows.len()];
+        size[0] = MOST;
+        for _ in 0..NORM_BLOCKS {
+            let size = noise
+                .next(&size, Dtype::Float32)?
+                .multiply(Array::from_f32(3.))?;
+            let x = noise
+                .next(&rows, Dtype::Float32)?
+                .multiply(size.exp()?)?
+                .as_dtype(Dtype::Bfloat16)?;
+            x.eval()?;
+            let block = norm(&x)?;
+            for row in 0..MOST {
+                let range = row..row + 1;
+                assert!(
+                    same_bits(
+                        &block.try_index(range.clone())?,
+                        &norm(&x.try_index(range)?)?
+                    )?,
+                    "{label}: the norm of row {row} of {rows:?} left its lone bits"
+                );
+            }
+        }
+    }
+    println!("glimmer_step {label}: norms of blocks of {MOST} rows exact");
+    Ok(())
+}
+
+/// The rows of a block, and one row of each of four sequences, repeat lone steps through four
+/// layers and the head. The largest block starts where its first row fills a local window.
 fn check(step: &Step, noise: &mut Noise, label: &str) -> Result<()> {
-    for cached in CACHED {
-        let x = noise.next(&[ROWS, 1, HIDDEN], Dtype::Bfloat16)?;
+    for (rows, cached) in [(ROWS, CACHED[0]), (ROWS, CACHED[1]), (MOST, WINDOW - 1)] {
+        let x = noise.next(&[rows, 1, HIDDEN], Dtype::Bfloat16)?;
         let row = |i: i32| x.try_index((i..i + 1, .., ..));
         let start = noise.0;
         let lone = |cache: &mut [ContiguousKvCache], i| -> Result<[Array; 2]> {
@@ -222,23 +306,27 @@ fn check(step: &Step, noise: &mut Noise, label: &str) -> Result<()> {
             mlx_rs::transforms::eval([&h, &y])?;
             Ok([h, y])
         };
-        for shape in [Shape::Block, Shape::Group] {
+        let shapes: &[Shape] = match rows {
+            ROWS => &[Shape::Block, Shape::Group],
+            _ => &[Shape::Block],
+        };
+        for &shape in shapes {
             // The same keys for the lone steps and for the rows together.
             let caches = |noise: &mut Noise| -> Result<Vec<ContiguousKvCache>> {
                 noise.0 = start;
-                (0..if shape == Shape::Block { 1 } else { ROWS })
+                (0..if shape == Shape::Block { 1 } else { rows })
                     .map(|i| step.cache(noise, cached + i))
                     .collect()
             };
             let mut alone = caches(noise)?;
-            let expected = (0..ROWS)
+            let expected = (0..rows)
                 .map(|i| match shape {
-                    Shape::Block => lone(&mut alone, i),
+                    Shape::Block | Shape::Piece => lone(&mut alone, i),
                     Shape::Group => lone(&mut alone[i as usize..i as usize + 1], i),
                 })
                 .collect::<Result<Vec<_>>>()?;
             let input = match shape {
-                Shape::Block => x.transpose_axes(&[1, 0, 2])?,
+                Shape::Block | Shape::Piece => x.transpose_axes(&[1, 0, 2])?,
                 Shape::Group => x.clone(),
             };
             let h = step.layers(&input, shape, &mut caches(noise)?)?;
@@ -246,7 +334,7 @@ fn check(step: &Step, noise: &mut Noise, label: &str) -> Result<()> {
                 .into_iter()
                 .enumerate()
             {
-                let together = together.reshape(&[ROWS, 1, -1])?;
+                let together = together.reshape(&[rows, 1, -1])?;
                 for (i, expected) in expected.iter().enumerate() {
                     let i = i as i32;
                     assert!(
@@ -257,8 +345,42 @@ fn check(step: &Step, noise: &mut Noise, label: &str) -> Result<()> {
             }
             assert!(h.abs()?.max(None)?.item::<half::bf16>().is_finite());
             assert!(h.abs()?.max(None)?.item::<half::bf16>() > half::bf16::ZERO);
-            println!("glimmer_step {label}: {shape:?} of {ROWS} rows after {cached} keys exact");
+            println!("glimmer_step {label}: {shape:?} of {rows} rows after {cached} keys exact");
         }
+    }
+    Ok(())
+}
+
+/// The kernels give the four layers and the head the bits of MLX's operations, for lone rows and for
+/// pieces of a prompt.
+fn check_operations(old: &Step, step: &Step, noise: &mut Noise, label: &str) -> Result<()> {
+    for rows in [1].into_iter().chain(PIECES) {
+        for cached in [CACHED[0], CACHED[1]] {
+            let x = noise.next(&[1, rows, HIDDEN], Dtype::Bfloat16)?;
+            let shape = if rows == 1 {
+                Shape::Block
+            } else {
+                Shape::Piece
+            };
+            let start = noise.0;
+            let mut run = |step: &Step| -> Result<[Array; 2]> {
+                noise.0 = start;
+                let h = step.layers(&x, shape, &mut [step.cache(noise, cached)?])?;
+                h.eval()?;
+                let y = step.logits(&h.try_index((.., rows - 1..rows, ..))?)?;
+                y.eval()?;
+                Ok([h, y])
+            };
+            let (expected, now) = (run(old)?, run(step)?);
+            for (name, (a, b)) in ["layers", "head"].iter().zip(expected.iter().zip(&now)) {
+                assert!(
+                    same_bits(a, b)?,
+                    "{label}: {name} of {rows} rows after {cached} keys left the old bits"
+                );
+            }
+            println!("glimmer_step {label}: {shape:?} of {rows} rows after {cached} keys keeps the old bits");
+        }
+        mlx_rs::memory::clear_cache();
     }
     Ok(())
 }
@@ -272,12 +394,13 @@ fn time(
     cached: i32,
     rows: i32,
     shape: Shape,
+    samples: usize,
 ) -> Result<()> {
     let x = match shape {
-        Shape::Block => noise.next(&[1, rows, HIDDEN], Dtype::Bfloat16)?,
+        Shape::Block | Shape::Piece => noise.next(&[1, rows, HIDDEN], Dtype::Bfloat16)?,
         Shape::Group => noise.next(&[rows, 1, HIDDEN], Dtype::Bfloat16)?,
     };
-    let sequences = if shape == Shape::Block { 1 } else { rows };
+    let sequences = if shape == Shape::Group { rows } else { 1 };
     let mut caches = steps
         .iter()
         .map(|(_, step)| {
@@ -287,14 +410,19 @@ fn time(
         })
         .collect::<Result<Vec<_>>>()?;
     let mut seconds = vec![[Vec::new(), Vec::new()]; steps.len()];
-    for sample in 0..=SAMPLES {
+    for sample in 0..=samples {
         for (((_, step), caches), seconds) in steps.iter().zip(&mut caches).zip(&mut seconds) {
             let started = Instant::now();
             let h = step.layers(&x, shape, caches)?;
             h.eval()?;
             let layers = started.elapsed().as_secs_f64();
             let started = Instant::now();
-            step.logits(&h)?.eval()?;
+            // Only the last row of a prompt piece reaches the head.
+            let last = match shape {
+                Shape::Piece => h.try_index((.., rows - 1..rows, ..))?,
+                _ => h,
+            };
+            step.logits(&last)?.eval()?;
             let head = started.elapsed().as_secs_f64();
             // The first turn compiles the kernels.
             if sample > 0 {
@@ -307,7 +435,7 @@ fn time(
     for ((route, _), seconds) in steps.iter().zip(&mut seconds) {
         let [layers, head] = seconds.each_mut().map(|s| {
             s.sort_by(f64::total_cmp);
-            s[SAMPLES / 2] * 1e3
+            s[samples / 2] * 1e3
         });
         let whole = layers * REPEATS as f64 + head;
         println!(
@@ -349,15 +477,31 @@ fn compare(
     for adapted in [false, true] {
         let label = format!("{name}{}", if adapted { " with LoRA" } else { "" });
         let start = noise.0;
-        let before = Step::new(&mut noise, None, mode, &weights, &head, adapted)?;
-        noise.0 = start;
         let now = Step::new(&mut noise, Some(mode), mode, &weights, &head, adapted)?;
         check(&now, &mut noise, &label)?;
+        let int4 = matches!(mode, glimmer::source::Mode::Int4 { .. });
+        // INT4 against its own arithmetic in MLX's operations, BF16 against MLX's batched products.
+        noise.0 = start;
+        let other = if int4 { Some(mode) } else { None };
+        let mut before = Step::new(&mut noise, other, mode, &weights, &head, adapted)?;
+        if int4 {
+            before.operations = true;
+            check_operations(&before, &now, &mut noise, &label)?;
+        }
         let steps = [("before", &before), ("now", &now)];
+        let samples = if int4 { INT4_SAMPLES } else { SAMPLES };
         for cached in CACHED {
-            time(&steps, &mut noise, &label, cached, 1, Shape::Block)?;
-            time(&steps, &mut noise, &label, cached, ROWS, Shape::Block)?;
-            time(&steps, &mut noise, &label, cached, ROWS, Shape::Group)?;
+            for (rows, shape) in [
+                (1, Shape::Block),
+                (ROWS, Shape::Block),
+                (ROWS, Shape::Group),
+            ] {
+                time(&steps, &mut noise, &label, cached, rows, shape, samples)?;
+            }
+            for rows in PIECES.into_iter().filter(|_| int4) {
+                time(&steps, &mut noise, &label, cached, rows, Shape::Piece, 3)?;
+                mlx_rs::memory::clear_cache();
+            }
         }
         mlx_rs::memory::clear_cache();
     }
@@ -385,16 +529,27 @@ fn glimmer_bf16_step_against_the_batched_route() -> Result<()> {
 
 /// Manual only. W4A8 products with packed global K/V, as INT4 serves, and W4A16 products with BF16
 /// K/V. Together they cover both products, for the layers and the head, and both K/V formats of the
-/// four INT4 builds. It needs about 3 GB and no files.
+/// four INT4 builds. The norms of every build come first, then the unpacking of every format. Each
+/// route is compared bit for bit with the one that unpacks with MLX's operations. It needs about 8 GB
+/// and no files.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn glimmer_int4_step_against_the_batched_route() -> Result<()> {
-    use glimmer::{int4::Execution, source::Kv};
+    use glimmer::{
+        int4::Execution,
+        source::{Kv, Mode},
+    };
+    let mut noise = Noise(1 << 32);
+    check_norms(&mut noise, Mode::Bf16, "bf16 build")?;
+    // MLX Q8 and the four INT4 builds share one norm.
+    check_norms(&mut noise, Mode::MlxQ8, "q8 and int4 builds")?;
+    mlx_layers::glimmer_int4::check_unpacking()?;
+    println!("glimmer_step int4: unpacking of the language, vision and K/V formats exact");
     for (name, activation, kv) in [
         ("int4 w4a8-q4kv", Execution::W4A8, Kv::Int4),
         ("int4 w4a16-bf16kv", Execution::W4A16, Kv::Bf16),
     ] {
-        let mode = glimmer::source::Mode::Int4 { activation, kv };
+        let mode = Mode::Int4 { activation, kv };
         compare(name, mode, |noise, shape| {
             let packed = int4(activation, shape, |shape, dtype| noise.next(shape, dtype))?;
             Ok(Weight::Int4(packed))

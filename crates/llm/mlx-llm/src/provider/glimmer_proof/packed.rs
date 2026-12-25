@@ -96,40 +96,42 @@ pub(in crate::provider) fn observe(
         Ok(())
     };
     let mut cache = model.new_cache();
-    runtime
-        .for_each_tile(
-            model,
-            &ids,
-            &prompt.media,
-            0,
-            glimmer::prefill_pieces(model.decodes_by_row(), 0, ids.len()),
-            |_, a| {
-                projected.extend(to_f32_host(a)?);
-                Ok(())
-            },
-            |x, left| {
-                assert_eq!(cache.offset() as usize, left);
-                let replacement = proof.diagnostic_projection(model, &ids, x);
-                let x = replacement.as_ref().unwrap_or(x);
-                chunks.push(x.shape()[1] as usize);
-                if left + x.shape()[1] as usize == ids.len() {
-                    record(model.forward_tapped_embeds(
-                        x,
-                        &mut cache,
-                        left as i32,
-                        &TAPS,
-                        Some(1),
-                        false,
-                    )?)?;
-                } else {
-                    model
-                        .decode_logits_from_embeds(x, &mut cache, left as i32)?
-                        .eval()?;
-                }
-                Ok(())
-            },
-        )
-        .unwrap();
+    timed_prefill(model, &case.name, ids.len(), || {
+        runtime
+            .for_each_tile(
+                model,
+                &ids,
+                &prompt.media,
+                0,
+                runtime.passes(
+                    model,
+                    glimmer::prefill_pieces(model.decodes_by_row(), 0, ids.len()),
+                    TAPS.len(),
+                ),
+                |_, a| {
+                    projected.extend(to_f32_host(a)?);
+                    Ok(())
+                },
+                |mut tiles, end| {
+                    assert_eq!(cache.offset() as usize, tiles[0].1);
+                    for (x, _) in &mut tiles {
+                        if let Some(replacement) = proof.diagnostic_projection(model, &ids, x) {
+                            *x = replacement;
+                        }
+                        chunks.push(x.shape()[1] as usize);
+                    }
+                    if end == ids.len() {
+                        let mut pieces =
+                            model.forward_tapped_tiles(tiles, &mut cache, &TAPS, Some(1))?;
+                        record(pieces.pop().unwrap())?;
+                    } else {
+                        model.decode_logits_from_tiles(tiles, &mut cache)?.eval()?;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap()
+    });
     for &id in &case.forced_ids {
         let pos = cache.offset();
         positions.push(pos as u32);
@@ -224,8 +226,8 @@ fn generation(provider: &LlamaProvider, reference: &Reference) -> Value {
     let mut req = request(reference, "short");
     req.capture_policy_trace = true;
     let mut events = Vec::new();
-    let out = provider
-        .generate_with_strict_tool_completion(&req, &mut |e| events.push(e))
+    let run = || provider.generate_with_strict_tool_completion(&req, &mut |e| events.push(e));
+    let out = timed(run, |r| r.iter().map(|r| &r.output).collect())
         .unwrap()
         .output;
     check_stream(&out, &events);
@@ -875,13 +877,15 @@ pub(in crate::provider) fn verify_layers(mode: Mode) -> crate::Result<()> {
                 if local { "local" } else { "global" },
                 if adapted { " with LoRA" } else { "" }
             );
-            glimmer_row_choice::compare_group(
-                &name,
-                mode,
-                projections.try_into().expect("eight projections"),
-                local,
-                |shape| noise(shape, BF16),
-            )?;
+            crate::primitives::nn::lone_rsqrt::on_cpu(|| {
+                glimmer_row_choice::compare_group(
+                    &name,
+                    mode,
+                    projections.try_into().expect("eight projections"),
+                    local,
+                    |shape| noise(shape, BF16),
+                )
+            })?;
         }
     }
     drop(operands);
@@ -1021,6 +1025,7 @@ pub(super) fn run() {
     let mut provider = LlamaProvider::load_glimmer(&spec, *mode).unwrap();
     let actual = provider.glimmer_mode().unwrap();
     assert_eq!(actual, *mode);
+    decodes_by_row(&provider);
     let (build, name, _) = MODES.iter().find(|(_, _, m)| *m == actual).unwrap();
     let (layers, vision) = provider.glimmer_residency().unwrap();
     assert_eq!(

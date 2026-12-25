@@ -21,6 +21,10 @@
 //! in-between steps update it in place, so the freed-buffer set stays bounded.
 
 mod glimmer_attention;
+#[cfg(test)]
+pub(crate) use glimmer_attention::tiles_ahead as glimmer_tiles_ahead;
+#[cfg(test)]
+pub(crate) use glimmer_attention::TILE_BYTES as GLIMMER_KEY_TILE_BYTES;
 mod glimmer_int4;
 pub use glimmer_int4::GlimmerPackedKv;
 

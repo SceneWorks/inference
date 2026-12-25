@@ -200,15 +200,17 @@ impl LlamaProvider {
                 &ids,
                 &prompt.media,
                 0,
-                super::glimmer::prefill_pieces(model.decodes_by_row(), 0, ids.len()),
+                runtime.passes(
+                    model,
+                    super::glimmer::prefill_pieces(model.decodes_by_row(), 0, ids.len()),
+                    0,
+                ),
                 |patches, projected| {
                     pixels.extend_from_slice(patches);
                     image_features.extend(to_f32_host(projected)?);
                     Ok(())
                 },
-                |embeds, start| {
-                    model.each_logits_causal_tile(embeds, &mut cache, start as i32, on_row)
-                },
+                |tiles, _| model.each_logits_causal_tile(tiles, &mut cache, on_row),
             )
             .map_err(to_core)?;
         if model.decodes_by_row() {

@@ -3,7 +3,7 @@
 use super::{ContiguousKvCache, GlimmerPackedKv, PackedAttentionMask};
 use crate::error::{Error, Result};
 use core_llm::glimmer::{int4::KV_TILE, HEAD_DIM, KV_HEADS, NUM_HEADS};
-use mlx_layers::{exec_policy::MlxExecPolicy, gen_core::exec_policy::ExecPolicy as _};
+use mlx_layers::exec_policy::Unfinished;
 use mlx_rs::{
     ops::{concatenate_axis, exp, indexing::TryIndexOp, matmul, maximum, r#where},
     Array, Dtype,
@@ -77,6 +77,27 @@ impl ContiguousKvCache {
         }
         .map(Some)
     }
+}
+
+/// The key tiles whose arrays may be alive at a time: at most eight, and at most the bytes that every
+/// price of a packed global attention holds for them.
+const TILES: usize = 8;
+pub(crate) const TILE_BYTES: usize = 48 << 20;
+
+/// The key tiles that may be unfinished while the next one is built, for `queries` queries of each of
+/// `batch` sequences.
+pub(crate) fn tiles_ahead(batch: usize, queries: usize) -> usize {
+    // Two FP32 planes of scores, since most operations write into their operand, then K and V: packed,
+    // in BF16 and in FP32.
+    let planes = 2 * queries * NUM_HEADS * 4;
+    let keys = KV_HEADS * HEAD_DIM * 2 * 7;
+    let fit = TILE_BYTES / (batch * KV_TILE * (planes + keys)).max(1);
+    fit.min(TILES).saturating_sub(1)
+}
+
+fn unfinished(q: &Array, queries: usize) -> Unfinished {
+    let most = tiles_ahead(q.shape()[0] as usize, queries);
+    Unfinished::new(mlx_layers::glimmer_int4::tiles_ahead(most))
 }
 
 /// The running softmax of some queries, without its final division.
@@ -170,6 +191,7 @@ impl GlimmerPackedKv {
             .map(|row| fold(q, row..row + 1))
             .collect::<Result<Vec<_>>>()?;
         let mut sums = (0..n).map(|_| Sums::new()).collect::<Vec<_>>();
+        let mut unfinished = unfinished(q, n as usize);
         for first in (0..offset + n).step_by(KV_TILE) {
             crate::decode::cancel::check_prefill()?;
             let mut whole = None;
@@ -190,14 +212,14 @@ impl GlimmerPackedKv {
                 sums[row as usize].add(&queries[row as usize], kv, &scale, Ok)?;
             }
             // Break the lazy graph before visiting another decoded tile.
-            MlxExecPolicy::new()
-                .materialize_all(sums[from as usize..].iter().flat_map(Sums::arrays))?;
+            let marker = sums[n as usize - 1].mass.clone();
+            unfinished.submit(sums[from as usize..].iter().flat_map(Sums::arrays), &marker)?;
         }
         let rows = sums
             .iter()
             .map(|s| s.finish(q.dtype()))
             .collect::<Result<Vec<_>>>()?;
-        MlxExecPolicy::new().materialize_all(&rows)?;
+        unfinished.submit(&rows, &rows[0])?;
         Ok(concatenate_axis(&rows, 2)?)
     }
 
@@ -206,6 +228,7 @@ impl GlimmerPackedKv {
         let scale = Array::from_f32(scale);
         let blocked = Array::from_f32(f32::NEG_INFINITY);
         let mut output = Vec::new();
+        let mut unfinished = unfinished(q, (n as usize).min(KV_TILE));
         for left in (0..n).step_by(KV_TILE) {
             let right = (left + KV_TILE as i32).min(n);
             let query = fold(q, left..right)?;
@@ -229,10 +252,10 @@ impl GlimmerPackedKv {
                     Ok(scores)
                 })?;
                 // Break the lazy graph before visiting another decoded tile.
-                MlxExecPolicy::new().materialize_all(sums.arrays())?;
+                unfinished.submit(sums.arrays(), &sums.mass)?;
             }
             let result = sums.finish(q.dtype())?;
-            MlxExecPolicy::new().materialize_all([&result])?;
+            unfinished.submit([&result], &result)?;
             output.push(result);
         }
         Ok(concatenate_axis(&output, 2)?)
@@ -242,6 +265,25 @@ impl GlimmerPackedKv {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// One step's tiles are small, a prompt's are not, and neither passes the priced bytes.
+    #[test]
+    fn unfinished_key_tiles_fit_their_price() {
+        for (batch, queries, ahead) in [
+            (1, 1, 7),
+            (1, 13, 7),
+            (1, 128, 4),
+            (1, KV_TILE, 1),
+            (4, 1, 7),
+            (4, KV_TILE, 0),
+        ] {
+            assert_eq!(tiles_ahead(batch, queries), ahead, "{batch} {queries}");
+        }
+        // The CPU unpacks with MLX's operations and waits for every tile.
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            assert_eq!(mlx_layers::glimmer_int4::tiles_ahead(7), 0);
+        });
+    }
+
     #[test]
     fn global_masks_require_absolute_key_extent_and_broadcastable_padding() {
         use PackedAttentionMask::*;

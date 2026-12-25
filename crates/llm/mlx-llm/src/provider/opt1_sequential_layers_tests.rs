@@ -935,6 +935,92 @@ fn mlx_opt1_causal_vlm_starcoder_sequential_parity_and_observation() {
         assert_eq!(obs.view_drains(), 4);
     }
 
+    // 4. Tiny 4-layer `CausalLm`: prefill pieces that share a pass over streamed layers keep the
+    //    bits of the pieces that resident layers run one at a time.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.safetensors");
+        let [resident, sequential] = super::tests::synthetic_streamed_model(&path, 16, 4, 8);
+        let mut rng = SplitMix64::new(0x7690);
+        let mut start = 0;
+        let tiles: Vec<_> = [128, 384, 512, 1, 37]
+            .into_iter()
+            .map(|n| {
+                let tile = (fill_array(&mut rng, &[1, n, 16], false), start);
+                start += n as usize;
+                tile
+            })
+            .collect();
+        let mut alone = resident.new_cache();
+        let expected: Vec<_> = tiles
+            .iter()
+            .map(|(x, left)| {
+                resident
+                    .forward_tapped_embeds(x, &mut alone, *left as i32, &[1, 3], None, false)
+                    .unwrap()
+            })
+            .collect();
+        let mut cache = sequential.new_cache();
+        let actual = sequential
+            .forward_tapped_tiles(tiles, &mut cache, &[1, 3], None)
+            .unwrap();
+        assert_eq!(sequential.stream_observation().unwrap().passes(), 1);
+        assert_eq!(actual.len(), expected.len());
+        for ((taps, logits), (want_taps, want_logits)) in actual.iter().zip(&expected) {
+            assert_eq!(to_f32_host(taps).unwrap(), to_f32_host(want_taps).unwrap());
+            assert_eq!(
+                to_f32_host(logits).unwrap(),
+                to_f32_host(want_logits).unwrap()
+            );
+        }
+        for layer in 0..4 {
+            let (k, v) = cache.peek(layer).unwrap().unwrap();
+            let (want_k, want_v) = alone.peek(layer).unwrap().unwrap();
+            assert_eq!(to_f32_host(&k).unwrap(), to_f32_host(&want_k).unwrap());
+            assert_eq!(to_f32_host(&v).unwrap(), to_f32_host(&want_v).unwrap());
+        }
+    }
+
+    // 5. The same through Glimmer's prefill, with a draft that reads each piece's rows in order.
+    {
+        use crate::models::dflash2::tests::{tiny_config, tiny_draft_with};
+        let mut config = tiny_config();
+        config.target_layer_ids = (0..config.target_layer_ids.len()).map(|i| i % 4).collect();
+        let hidden = config.hidden_size as i32;
+        let draft = crate::models::BlockDraft::DFlash2(tiny_draft_with(config, None));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.safetensors");
+        let models = super::tests::synthetic_streamed_model(&path, hidden, 4, 8);
+        let runtime = glimmer::Runtime::tiny_staged();
+        let _pieces = crate::models::qwen35::qwen4::SmallPieces::begin();
+        let ids: Vec<i32> = (0..1300).map(|i| i * 7 % 32).collect();
+        let [resident, sequential] = models.each_ref().map(|model| {
+            let mut cache = model.new_cache();
+            let mut prefill = glimmer::draft::Prefill {
+                draft: &draft,
+                context: draft.new_context(0),
+                captured: Vec::new(),
+                retain: false,
+            };
+            let out = prefill
+                .segment(&runtime, model, &mut cache, &ids, &[], 0..ids.len())
+                .unwrap();
+            assert_eq!(cache.offset(), 1300);
+            assert_eq!(prefill.context.next_position(), 1024);
+            let hidden = out.hidden.unwrap();
+            let kept: Vec<_> = prefill
+                .context
+                .arrays()
+                .chain([&out.logits, &hidden])
+                .collect();
+            kept.into_iter()
+                .map(|a| to_f32_host(a).unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(models[1].stream_observation().unwrap().passes(), 1);
+        assert!(resident == sequential);
+    }
+
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::opt1_sequential_layers_tests::mlx_opt1_causal_vlm_starcoder_sequential_parity_and_observation");
 }

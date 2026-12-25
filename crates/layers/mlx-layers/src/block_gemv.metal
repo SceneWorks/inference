@@ -81,6 +81,37 @@ struct BlockAffine {
   }
 };
 
+// Glimmer's fractional Q4: `(code + offset) * scale` with an FP16 scale and offset for each 256
+// elements and two codes in a byte, the low half first. K is a multiple of 256. A weight rounds to BF16
+// before the product, as it does when it is unpacked for `BlockDense`, so the two give the same bits.
+struct BlockFractional4 {
+  const device uint8_t* codes;
+  const device float16_t* scales;
+  const device float16_t* offsets;
+
+  BlockFractional4 from(long element) const {
+    return BlockFractional4{codes + element / 2, scales + element / 256, offsets + element / 256};
+  }
+
+  template <int S, bool Whole>
+  void add(thread float (&acc)[S], uint at, uint, thread const float (&x)[S][8],
+           thread const float (&)[S]) const {
+    static_assert(Whole, "a packed row holds whole groups");
+    const float scale = float(scales[at / 256]);
+    const float offset = float(offsets[at / 256]);
+    // One load. A byte pointer promises no wider alignment.
+    const uchar4 pairs = uchar4(*reinterpret_cast<const device packed_uchar4*>(codes + at / 2));
+    BLOCK_UNROLL for (uint i = 0; i < 8; ++i) {
+      const uint pair = pairs[i / 2];
+      const float code = float(i % 2 == 0 ? pair & 15 : pair >> 4);
+      const float w = float(static_cast<bfloat16_t>((code + offset) * scale));
+      BLOCK_UNROLL for (int s = 0; s < S; ++s) {
+        acc[s] = metal::fma(w, x[s][i], acc[s]);
+      }
+    }
+  }
+};
+
 // x: [rows, K]   out: [rows, N], of BF16, or of FP32 for the sums before their rounding. One SIMD
 // group computes outputs `group * O ..` of rows `block * S ..`. `X` is a device or constant pointer.
 template <int S, int O, int N, int K, typename Weights, typename X, typename Out>

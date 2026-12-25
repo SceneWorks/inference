@@ -1,6 +1,6 @@
 use super::*;
 use core_llm::glimmer::{
-    int4::Execution::W4A16,
+    int4::Execution::{W4A16, W4A8},
     source::{Kv, Mode},
 };
 
@@ -84,22 +84,39 @@ impl Cache {
         self.free(live);
     }
 
-    /// An INT4 step decodes one weight tile and one tile of global keys after the other and waits for
-    /// each. That frees a tile's buffers but leaves them in the cache, and tiles differ in size.
-    fn int4_step(&mut self, kv: Kv, rows: u64, keys: u64, window: u64) {
-        for (columns, products) in [
-            (6656, vec![19968, 4096, 256, core_llm::glimmer::VOCAB_SIZE]),
-            (19968, vec![6656]),
-            (4096, vec![6656]),
-        ] {
-            self.weight_tiles(columns, &products);
+    /// An INT4 step submits a few layers and a few tiles of global keys ahead. A finished tile leaves
+    /// its buffers in the cache, and tiles differ in size.
+    fn int4_step(&mut self, mode: Mode, rows: u64, keys: u64, window: u64) {
+        let Mode::Int4 { activation, kv } = mode else {
+            unreachable!("not an INT4 build")
+        };
+        let ahead = crate::models::llama::int4_layers_ahead(Some(mode), rows as i32).unwrap();
+        let mut products = Vec::new();
+        for [columns, outputs] in [[6656, 4096], [6656, 256], [6656, 256], [6656, 4096]]
+            .into_iter()
+            .chain([[4096, 6656], [6656, 19968], [6656, 19968], [19968, 6656]])
+            .cycle()
+            .take(8 * (ahead + 1))
+            .chain([[6656, core_llm::glimmer::VOCAB_SIZE as u64]])
+            .filter(|_| activation == W4A8)
+            .map(|[k, n]| [k * rows, n * rows])
+        {
+            // The input in FP32 with its size and its ratios, the codes as integers and in BF16, then
+            // FP32 sums and the output.
+            for bytes in [4, 4, 4, 1, 2].map(|b| b * columns) {
+                products.push(self.alloc(bytes));
+            }
+            products.extend([4, 2].map(|b| self.alloc(b * outputs)));
         }
-        // One whole tile, then those that the rows of the block end in. A row decodes the part of a
+        // The whole tiles, then those that the rows of the block end in. A row decodes the part of a
         // tile that its own step has; rows that see the whole tile share one decoding.
         let cached = keys - rows;
-        let last = [cached, keys - 1].map(|key| key / KEYS * KEYS);
-        let firsts = std::collections::BTreeSet::from([0, last[0], last[1]]);
-        for first in firsts.into_iter().filter(|_| kv == Kv::Int4) {
+        let ahead = crate::primitives::kv_cache::glimmer_tiles_ahead(1, rows as usize);
+        let mut tiles = std::collections::VecDeque::new();
+        for first in (0..keys).step_by(KEYS as usize).filter(|_| kv == Kv::Int4) {
+            if tiles.len() > ahead {
+                self.free(tiles.pop_front().unwrap());
+            }
             let seen: Vec<_> = (cached + 1..=keys)
                 .filter(|&end| end > first)
                 .map(|end| (end - first).min(KEYS))
@@ -108,8 +125,9 @@ impl Cache {
             decoded.dedup();
             let mut live = Vec::new();
             for keys in decoded {
-                // K and V: codes, scales, FP32 steps and BF16 values, then both widened.
-                for bytes in [512, 1024, 1024, 1024, 1024, 512, 1024, 1024] {
+                // K and V: codes, scales and offsets in one copy and in two, BF16 values, then both
+                // widened.
+                for bytes in [256, 64, 32, 32, 1024, 1024, 1024] {
                     live.push(self.alloc(bytes * keys));
                 }
             }
@@ -119,25 +137,42 @@ impl Cache {
                     live.push(self.alloc(128 * keys));
                 }
             }
-            self.free(live);
+            tiles.push_back(live);
         }
         self.bf16_step(rows, keys, window);
+        self.free(tiles.into_iter().flatten().collect());
+        self.free(products);
     }
 
-    /// The tiles of matrices with `columns` columns. MLX frees the arrays of a tile together, when
-    /// its command buffer completes. The bytes are those of an array per weight: the codes as FP32
-    /// bytes and two arrays that split them, both halves joined, the BF16 weights and their FP32
-    /// copy. The other operations write into their operand.
+    /// The tiles of matrices with `columns` columns, unpacked to FP32. The oldest is finished before
+    /// one more than the limit is alive, and all of them before the next matrix.
     fn weight_tiles(&mut self, columns: usize, products: &[usize]) {
         let stride = (4 << 20) / columns;
         for &n in products {
-            for rows in [stride.min(n), n % stride] {
-                let live = [2, 2, 2, 4, 2, 4]
-                    .map(|bytes| self.alloc((bytes * rows * columns) as u64))
-                    .to_vec();
-                self.free(live);
+            let mut live = std::collections::VecDeque::new();
+            for first in (0..n).step_by(stride) {
+                if live.len() > mlx_layers::glimmer_int4::TILES_AHEAD {
+                    self.free(live.pop_front().into_iter().collect());
+                }
+                live.push_back(self.alloc((4 * stride.min(n - first) * columns) as u64));
             }
+            self.free(live.into());
         }
+    }
+
+    /// The largest scratch of the weight tiles of one INT4 prefill piece.
+    fn prefill_tiles() -> u64 {
+        let mut cache = Self::default();
+        for (columns, products) in [
+            (6656, vec![4096, 256, 256, 4096]),
+            (4096, vec![6656]),
+            (6656, vec![19968, 19968]),
+            (19968, vec![6656]),
+            (6656, vec![core_llm::glimmer::VOCAB_SIZE]),
+        ] {
+            cache.weight_tiles(columns, &products);
+        }
+        cache.peak
     }
 
     /// The draft appends `fed` rows to its context of then `context` rows and proposes `depth`
@@ -389,7 +424,7 @@ fn drafted(
         match mode {
             Mode::MlxQ8 => cache.step(rows, keys + rows, WHOLE),
             Mode::Bf16 => cache.bf16_step(rows, keys + rows, KEYS),
-            Mode::Int4 { kv, .. } => cache.int4_step(kv, rows, keys + rows, KEYS),
+            Mode::Int4 { .. } => cache.int4_step(mode, rows, keys + rows, KEYS),
             _ => unreachable!("not an MLX build"),
         }
         fed = kept(rows);
@@ -409,11 +444,13 @@ fn drafted(
 /// Without room for whole blocks, the K/V of the draft pass their price.
 #[test]
 fn drafted_steps_stay_inside_the_price() {
-    // W4A8 costs the same steps and has the larger price.
-    let int4 = [Kv::Int4, Kv::Bf16].map(|kv| Mode::Int4 {
-        activation: W4A16,
-        kv,
-    });
+    let int4 = [
+        (W4A8, Kv::Int4),
+        (W4A8, Kv::Bf16),
+        (W4A16, Kv::Int4),
+        (W4A16, Kv::Bf16),
+    ]
+    .map(|(activation, kv)| Mode::Int4 { activation, kv });
     let modes = [Mode::Bf16, Mode::MlxQ8].into_iter().chain(int4);
     for mode in modes {
         for new in [2_048, 4_096] {
@@ -440,6 +477,18 @@ fn drafted_steps_stay_inside_the_price() {
             }
         }
     }
+}
+
+/// The tiles that a prefill submits ahead, with those that MLX keeps for another size, fit their price.
+#[test]
+fn prefill_weight_tiles_fit_the_int4_price() {
+    let peak = Cache::prefill_tiles();
+    println!(
+        "{} of {} MB",
+        peak >> 20,
+        crate::models::llama::INT4_SCRATCH >> 20
+    );
+    assert!(peak <= crate::models::llama::INT4_SCRATCH);
 }
 
 /// Widening to whole key blocks removes most of the growth between two periodic releases.
@@ -527,7 +576,7 @@ fn every_step_of_the_model_asks_first() {
     use crate::primitives::KvCache;
     mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
         let model = crate::provider::tests::synthetic_causal_model(8, 1, 2, 1, 4);
-        let model = lazy_model(model).unwrap();
+        let model = lazy_model(model, Mode::MlxQ8).unwrap();
         let mut prices = crate::provider::glimmer::test_step_prices(20, 64, 3, None);
         // Nothing fits beside another size.
         prices.limit = 1;

@@ -110,6 +110,7 @@ fn run(selection: &str) {
     .unwrap();
     let base = provider.glimmer_base().unwrap();
     assert_eq!(provider.glimmer_mode(), Some(mode));
+    super::glimmer_proof::decodes_by_row(&provider);
     let (layers, vision) = provider.glimmer_residency().unwrap();
     assert_eq!(
         (layers, vision),
@@ -172,7 +173,7 @@ fn run(selection: &str) {
                 .unwrap()
                 .is_some()
         );
-        if proof.plan["policy"]["childFootprintCapBytes"] == 85_u64 << 30 {
+        if proof.plan["policy"]["childFootprintCapBytes"] == super::glimmer_proof::BF16_DRAFT_CAP {
             use super::glimmer_proof::BF16_DRAFT_SETTLED_MAX;
             use crate::primitives::weights::{footprint, process_footprint_bytes};
             assert_eq!(mode, Mode::Bf16);

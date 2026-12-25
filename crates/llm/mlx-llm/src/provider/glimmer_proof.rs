@@ -18,9 +18,31 @@ mod memory;
 // Without the proof feature only its fixture test uses the record.
 pub(super) mod record;
 
-// The header-only regression below derives this boundary from the 85 GiB
-// policy minus every allocation still required after loading both decoders.
-pub(super) const BF16_DRAFT_SETTLED_MAX: u64 = 63_252_194_496;
+/// The footprint caps of the BF16 adapter proof and of the BF16 draft proof, with or without the
+/// adapter. `memory` derives what each needs.
+const BF16_ADAPTER_CAP: u64 = 70 << 30;
+pub(super) const BF16_DRAFT_CAP: u64 = 75 << 30;
+// The header-only regression below derives this boundary from the draft proof's
+// cap minus every allocation still required after loading both decoders.
+pub(super) const BF16_DRAFT_SETTLED_MAX: u64 = 63_066_205_568;
+
+/// Run a prefill to its last value, and print its time and how often it read streamed layers.
+pub(super) fn timed_prefill<T>(
+    model: &CausalLm,
+    name: &str,
+    tokens: usize,
+    run: impl FnOnce() -> T,
+) -> T {
+    let passes = || model.stream_observation().map_or(0, |s| s.passes());
+    let (before, start) = (passes(), std::time::Instant::now());
+    let result = run();
+    println!(
+        "Glimmer prefill {name}: {tokens} tokens, {} streamed layer passes, {:.1} s",
+        passes() - before,
+        start.elapsed().as_secs_f64()
+    );
+    result
+}
 
 fn compare(
     model: &CausalLm,
@@ -37,14 +59,18 @@ fn compare(
     let mut projected = Vec::new();
     let mut cache = model.new_cache();
     let mut positions = (0..ids.len() as u32).collect::<Vec<_>>();
-    let logits = runtime
-        .prefill_with(model, &mut cache, &ids, &prompt.media, 0, |a| {
-            assert_eq!(a.dtype(), model.compute_dtype());
-            assert_eq!(a.shape()[1], model.config().hidden_size);
-            projected.extend(to_f32_host(a)?);
-            Ok(())
-        })
-        .unwrap();
+    let logits = timed_prefill(model, &case.name, ids.len(), || {
+        let logits = runtime
+            .prefill_with(model, &mut cache, &ids, &prompt.media, 0, |a| {
+                assert_eq!(a.dtype(), model.compute_dtype());
+                assert_eq!(a.shape()[1], model.config().hidden_size);
+                projected.extend(to_f32_host(a)?);
+                Ok(())
+            })
+            .unwrap();
+        logits.eval().unwrap();
+        logits
+    });
     case.verify_projection(&projected).unwrap();
     let mut observed = to_f32_host(&logits).unwrap();
     assert_eq!(observed.len(), model.config().vocab_size as usize);
@@ -299,15 +325,33 @@ fn glimmer_sequential_proof_memory() {
     println!("Glimmer resident load {resident} streamed load {streamed} active layer {layer} staged vision {tower} long {long} batch {batch} estimated process {estimate}");
     assert!(estimate <= 32 << 30);
     assert!(resident + long > 32 << 30);
-    // Price the resident decoder plus one staged tower and retain the two
-    // extra source-view allowances even for direct MLX pread. The sequential
+    // Price the resident decoder plus one staged tower. MLX reads each tensor
+    // into the buffer that the model keeps and maps no file, so once the model
+    // is resident there is no source view beside it. The sequential
     // cross-check runs after this provider and the allocator cache drop.
-    let peak = (resident + 2 * largest + workspace).max(estimate);
+    let peak = (resident + workspace).max(estimate);
     println!(
         "Glimmer resident decoder load {} estimated process {peak}",
         resident - tower
     );
-    assert!(peak <= 80 << 30);
+    assert!(peak <= BF16_ADAPTER_CAP);
+    // The decoder prefills in small pieces. The estimates above keep the larger ones.
+    let [long_pieces, batch_pieces] = {
+        let _small = crate::models::qwen35::qwen4::SmallPieces::begin();
+        [
+            request(
+                prompt("long"),
+                case("long")["forced_ids"].as_array().unwrap().len() as u32,
+            ),
+            request(prompt("schema"), GENERATION)
+                + request(prompt("image"), GENERATION)
+                + media("image")
+                + request(prompt("video"), GENERATION)
+                + media("video"),
+        ]
+    };
+    println!("Glimmer BF16 in small pieces: long {long_pieces} batch {batch_pieces}");
+    assert!(long_pieces < long && batch_pieces <= batch);
     let media_rows = prompt("schema") + prompt("image") + prompt("video");
     memory::check_profiles(
         &manifest,
@@ -375,10 +419,28 @@ pub(super) fn check_stream(out: &TextLlmOutput, events: &[CoreEvent]) {
     );
 }
 
+/// Run a generation and print what it took as soon as it ends, so that a proof stopped by its deadline
+/// shows where the time went.
+pub(super) fn timed<T>(run: impl FnOnce() -> T, outputs: impl Fn(&T) -> Vec<&TextLlmOutput>) -> T {
+    let start = std::time::Instant::now();
+    let result = run();
+    let seconds = start.elapsed().as_secs_f64();
+    let outputs = outputs(&result);
+    let sum = |of: &dyn Fn(&TextLlmOutput) -> u64| outputs.iter().map(|o| of(o)).sum::<u64>();
+    println!(
+        "Glimmer timing: {} requests, {} prompt and {} generated tokens, {} target passes, {seconds:.1} s",
+        outputs.len(),
+        sum(&|o| o.usage.prompt_tokens.into()),
+        sum(&|o| o.usage.generated_tokens.into()),
+        sum(&|o| o.decode.as_ref().map_or(0, |d| d.target_forwards)),
+    );
+    result
+}
+
 fn generate(provider: &LlamaProvider, req: &TextLlmRequest) -> TextLlmOutput {
     let mut events = Vec::new();
-    let out = provider
-        .generate_with_strict_tool_completion(req, &mut |e| events.push(e))
+    let run = || provider.generate_with_strict_tool_completion(req, &mut |e| events.push(e));
+    let out = timed(run, |r| r.iter().map(|r| &r.output).collect())
         .unwrap()
         .output;
     check_stream(&out, &events);
@@ -551,9 +613,18 @@ pub(super) fn media_batch(provider: &LlamaProvider, reference: &Reference) {
     media_batch_with(provider, reference, None, alone);
 }
 
-/// Whether this build promises a group the text of its lone requests.
+/// Whether this build promises a group the text of its lone requests. Its decoder must know the same
+/// build and, where it is promised, decode by row.
 pub(super) fn decodes_by_row(provider: &LlamaProvider) -> bool {
-    matches!(&provider.model, Decoder::Causal(m) if m.decodes_by_row())
+    use core_llm::glimmer::source::Mode;
+    let Decoder::Causal(model) = &provider.model else {
+        panic!("expected a Glimmer decoder")
+    };
+    let mode = provider.glimmer_mode();
+    let promised = matches!(mode, Some(Mode::Bf16 | Mode::MlxQ8 | Mode::Int4 { .. }));
+    assert_eq!(model.glimmer_kernels(), mode);
+    assert_eq!(model.decodes_by_row(), promised, "{mode:?}");
+    promised
 }
 
 /// The plain requests of [`media_batch_with`], in order.
@@ -574,7 +645,8 @@ pub(super) fn media_batch_with(
         batch.push(video);
     }
     let mut events: Vec<_> = batch.iter().map(|_| Vec::new()).collect();
-    let results = provider.generate_batch(&batch, &mut |i, e| events[i].push(e));
+    let run = || provider.generate_batch(&batch, &mut |i, e| events[i].push(e));
+    let results = timed(run, |r| r.iter().flatten().collect());
     assert_eq!(results.len(), batch.len());
     for ((name, alone), grouped) in MEDIA_BATCH.iter().zip(alone.iter().flatten()).zip(&results) {
         assert_eq!(&grouped.as_ref().unwrap().text, alone, "{name}");
@@ -878,9 +950,12 @@ fn check_layer_drains(stream: &core_llm::StreamObservation) {
 
 /// One complete sequential pass opens the trunk and every single/split layer
 /// source in the shared reader contract. Compare its entire vocabulary to the
-/// short prefill just checked against the independent reference.
-fn sequential_prefill(dir: &Path, case: &Case, expected: &[f32]) {
+/// prefill just checked against the independent reference, for one prompt of
+/// two pieces and one of many, longer than the local window. Each reads the
+/// layers once.
+fn sequential_prefill(dir: &Path, cases: [(&Case, Vec<f32>); 2]) {
     let provider = LlamaProvider::load(&proof_spec(dir)).unwrap();
+    assert!(decodes_by_row(&provider));
     let Decoder::Causal(model) = &provider.model else {
         panic!("Glimmer must resolve the causal provider")
     };
@@ -890,27 +965,37 @@ fn sequential_prefill(dir: &Path, case: &Case, expected: &[f32]) {
     let stream = provider.stream_observation().unwrap();
     let runtime = provider.glimmer.as_ref().unwrap();
     runtime.check_source().unwrap();
-    let req = case.request().unwrap();
-    let (_, prompt) = glimmer::render(&req, &provider.tokenizer).unwrap();
-    assert_eq!(prompt.ids, case.input_ids);
-    assert!(prompt.media.is_empty());
-    let ids = prompt.ids.iter().map(|&id| id as i32).collect::<Vec<_>>();
-    let mut cache = model.new_cache();
-    let logits = runtime.prefill(model, &mut cache, &ids, &[], 0).unwrap();
-    let actual = to_f32_host(&logits).unwrap();
-    assert_eq!(actual.len(), g::VOCAB_SIZE);
-    assert!(
-        actual == expected,
-        "sequential and resident short prefill logits differ"
-    );
-    assert_eq!(cache.offset() as usize, ids.len());
-    runtime.check_source().unwrap();
-    assert_eq!(stream.passes(), 1);
-    check_layer_drains(stream);
-    println!(
-        "Glimmer sequential short prefill matched all {} resident logits, {stream:?}",
-        actual.len()
-    );
+    for (i, (case, expected)) in cases.into_iter().enumerate() {
+        let req = case.request().unwrap();
+        let (_, prompt) = glimmer::render(&req, &provider.tokenizer).unwrap();
+        assert_eq!(prompt.ids, case.input_ids);
+        assert!(prompt.media.is_empty());
+        let ids = prompt.ids.iter().map(|&id| id as i32).collect::<Vec<_>>();
+        let pieces = glimmer::prefill_pieces(true, 0, ids.len()).len();
+        assert!(pieces >= [2, 30][i], "{} has {pieces} pieces", case.name);
+        let mut cache = model.new_cache();
+        let actual = timed_prefill(model, &case.name, ids.len(), || {
+            let logits = runtime.prefill(model, &mut cache, &ids, &[], 0).unwrap();
+            to_f32_host(&logits).unwrap()
+        });
+        assert_eq!(actual.len(), g::VOCAB_SIZE);
+        assert!(
+            actual == expected,
+            "sequential and resident {} prefill logits differ",
+            case.name
+        );
+        assert_eq!(cache.offset() as usize, ids.len());
+        runtime.check_source().unwrap();
+        assert_eq!(stream.passes(), i + 1);
+        check_layer_drains(stream);
+        println!(
+            "Glimmer sequential {} prefill of {pieces} pieces matched all {} resident logits, {stream:?}",
+            case.name,
+            actual.len()
+        );
+        drop(cache);
+        mlx_rs::memory::clear_cache();
+    }
 }
 
 #[test]
@@ -938,6 +1023,7 @@ fn bf16_native_reference_and_generation() {
         );
         mlx_rs::memory::reset_peak_memory();
         let provider = LlamaProvider::load(&spec).unwrap();
+        assert!(decodes_by_row(&provider));
         assert_eq!(provider.prefix_cache_budget(), PREFIX_BYTES);
         assert_eq!(provider.vision_encoder_loaded(), Some(false));
         let stream = provider.stream_observation().cloned();
@@ -965,15 +1051,15 @@ fn bf16_native_reference_and_generation() {
         assert_eq!(model.compute_dtype(), Dtype::Bfloat16);
         assert_eq!(model.stream_window_size(), sequential.then_some(1));
         let runtime = provider.glimmer.as_ref().unwrap();
-        let mut short = None;
+        let mut resident = Vec::new();
         for case in &reference.cases {
             let req = case.request().unwrap();
             let prompt = g::Chat::new().encode(&req, &provider.tokenizer).unwrap();
             let before = runtime.staged_loads.get();
             let needs_encoder = !prompt.media.is_empty();
             let first = compare(model, runtime, case, prompt);
-            if !sequential && case.name == "short" {
-                short = Some(first);
+            if !sequential && ["short", "long"].contains(&case.name.as_str()) {
+                resident.push((case, first));
             }
             assert_eq!(
                 runtime.staged_loads.get() - before,
@@ -996,7 +1082,8 @@ fn bf16_native_reference_and_generation() {
         } else {
             println!("Glimmer resident BF16 decoder, observed MLX peak allocation {peak} bytes");
             mlx_rs::memory::clear_cache();
-            sequential_prefill(&dir, reference.case("short").unwrap(), &short.unwrap());
+            let cases = resident.try_into().ok().expect("two text prompts");
+            sequential_prefill(&dir, cases);
         }
     });
     reference::require_limits().unwrap();
