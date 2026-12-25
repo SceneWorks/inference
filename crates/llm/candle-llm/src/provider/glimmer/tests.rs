@@ -21,6 +21,19 @@ fn config() -> ModelConfig {
     .unwrap()
 }
 
+/// Reads the source, because it takes a CUDA device. A load gives back idle memory before it reads
+/// any weight, so the device that it selects has already done that.
+#[test]
+fn glimmer_loads_give_idle_memory_back_first() {
+    let source = include_str!("../../device.rs");
+    let select = "pub(crate) fn select_glimmer_device() -> Result<Device> {";
+    let body = source.split_once(select).unwrap().1;
+    let body = body.split_once("\n}\n").unwrap().0;
+    assert_eq!(body.matches("release_idle_memory(&device);").count(), 1);
+    let loads = include_str!("../../provider.rs");
+    assert_eq!(loads.matches("select_glimmer_device()").count(), 1);
+}
+
 /// Reads the source, because opening the scope for real takes a CUDA device and a model. Each entry
 /// must bind the scope to a name before its prefill: `let _ =` would end it at once.
 #[test]
@@ -544,17 +557,17 @@ fn glimmer_tiles_do_not_depend_on_the_prefix_cache() {
     println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::glimmer_tiles_do_not_depend_on_the_prefix_cache");
 }
 
-/// Three local layers of the shipped model, but with this window, and a global one.
-fn four_layers(window: usize) -> ModelConfig {
+/// The first layers of the shipped model, but with this window. The fourth is global.
+fn first_layers(count: usize, window: usize) -> ModelConfig {
     let mut cfg = config();
-    cfg.num_layers = 4;
-    let schedule = serde_json::json!({"sliding_window": window, "layer_types": [
-        "sliding_attention", "sliding_attention", "sliding_attention", "full_attention"
-    ]});
+    cfg.num_layers = count;
+    let mut types = vec!["sliding_attention"; count];
+    types[3] = "full_attention";
+    let schedule = serde_json::json!({"sliding_window": window, "layer_types": types});
     cfg.uniform_sliding = core_llm::model_config::UniformSlidingAttention::from_json(
         &schedule,
         Architecture::Glimmer,
-        4,
+        count,
     )
     .unwrap()
     .map(Box::new);
@@ -564,7 +577,7 @@ fn four_layers(window: usize) -> ModelConfig {
 /// The shape and random weights of a small Glimmer decoder: three local layers, whose window of 40
 /// tokens wraps on a long prompt, and a global one.
 fn synthetic() -> (ModelConfig, std::collections::HashMap<String, Tensor>) {
-    let mut cfg = four_layers(40);
+    let mut cfg = first_layers(4, 40);
     cfg.num_heads = 4;
     cfg.head_dim = 16;
     cfg.hidden_size = 64;

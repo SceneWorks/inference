@@ -1310,7 +1310,33 @@ pub(crate) fn leading_columns((out, input): (usize, usize), rows: &ProductRows) 
 pub(crate) fn context_recorder_draft(window: usize, rows: &ProductRows) -> BlockDraft {
     let mut cfg = tiny_config(BlockDraftFormat::DFlash2);
     cfg.sliding_window = Some(window);
-    let mut draft = tiny_draft_on(cfg, None, &Device::Cpu);
+    recording(tiny_draft_on(cfg, None, &Device::Cpu), rows)
+}
+
+/// The same for the first five layers of the full-width Glimmer decoder, with the window and the
+/// K/V heads of its draft. Its other weights are zeros, since only the context side runs.
+#[cfg(feature = "cuda")]
+pub(crate) fn full_width_context_recorder_draft(device: &Device) -> BlockDraft {
+    let mut cfg = tiny_config(BlockDraftFormat::DFlash2);
+    cfg.sliding_window = Some(core_llm::glimmer::SLIDING_WINDOW);
+    cfg.hidden_size = core_llm::glimmer::HIDDEN_SIZE;
+    cfg.head_dim = core_llm::glimmer::HEAD_DIM;
+    cfg.num_attention_heads = 8;
+    cfg.num_key_value_heads = 8;
+    cfg.target_layer_ids = (0..5).collect();
+    let dtype = crate::device::compute_dtype(device);
+    let tensors = cfg.tensors().into_iter().map(|(name, shape)| {
+        let norm = name.ends_with("norm.weight") || name.ends_with("layernorm.weight");
+        let make = if norm { Tensor::ones } else { Tensor::zeros };
+        (name, make(shape, dtype, &Device::Cpu).unwrap())
+    });
+    let source = DraftSource::Map(tensors.collect());
+    let draft = BlockDraft::from_source(&source, cfg, None, device, dtype).unwrap();
+    recording(draft, &ProductRows::default())
+}
+
+/// `draft` with a context side that runs on [`leading_columns`].
+fn recording(mut draft: BlockDraft, rows: &ProductRows) -> BlockDraft {
     let BlockDraft::DFlash2(d) = &mut draft else {
         panic!("expected the DFlash2 fixture")
     };

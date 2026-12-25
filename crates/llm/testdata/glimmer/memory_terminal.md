@@ -15,7 +15,7 @@ Each weight set has exactly two captures of the same long-context image request 
 | INT4 | W4A16, BF16 KV | W4A8, Q4 global KV |
 | NVFP4 | Native mixed, BF16 KV | Native mixed, NVFP4 global KV |
 
-Local KV always stays BF16. The native stream observation verifies layer materialization and release, including exact equality of the two counts to 52 times the completed passes. The receipt separates native allocator observations and process guard scope. The resident anchor has no supported memory optimization engaged, with the ordinary load's mandatory placement rules. A lower memory estimate, unused vision tower or two independently chosen devices cannot supply an anchor.
+Local KV always stays BF16. The native stream observation verifies layer materialization and release, including exact equality of the two counts to 52 times the completed passes. The receipt separates native allocator observations and process guard scope. On CUDA it also has the most that the allocation pool held from the driver during the request (`conversation_pool_reserved_peak_bytes`), freed memory that the pool kept included. The resident anchor has no supported memory optimization engaged, with the ordinary load's mandatory placement rules. A lower memory estimate, unused vision tower or two independently chosen devices cannot supply an anchor.
 
 After source and provider APIs settle, queue the existing `real-weights.yml` explicit `glimmer-memory-terminal` profile at the exact feature SHA. Example request for one CUDA INT4 base pair, with illustrative operational caps that must fit the selected physical card and host:
 

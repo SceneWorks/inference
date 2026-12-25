@@ -870,15 +870,22 @@ fn run_tiles(
     }
     // While a later layer runs an earlier tile, the first layers have run past its end. So each
     // layer copies its part of a snapshot, and keeps its tapped rows, right after the tile.
+    // The room for the snapshots exists from before the first layer on. Made between the layers it
+    // would keep the CUDA pool from reusing the memory that a layer frees.
+    let started = std::time::Instant::now();
+    let mut rooms: Vec<_> = snapshots
+        .iter()
+        .map(|end| end.map(|end| cache.snapshot_room(end)).transpose())
+        .collect::<crate::Result<_>>()?;
+    *capture += started.elapsed();
     let mut tapped: Vec<Vec<Tensor>> = vec![Vec::new(); tiles.len()];
-    let mut copies: Vec<Vec<_>> = vec![Vec::new(); tiles.len()];
     let mut after = |layer: usize, t: usize, rows: &Tensor, cache: &StepKvCache| {
         if taps[t].contains(&layer) {
             tapped[t].push(rows.clone());
         }
-        if let Some(end) = snapshots[t] {
+        if let Some(room) = &mut rooms[t] {
             let started = std::time::Instant::now();
-            copies[t].push(cache.snapshot_layer(layer, end)?);
+            cache.fill_snapshot_room(layer, &mut room[layer])?;
             *capture += started.elapsed();
         }
         Ok(())
@@ -891,15 +898,17 @@ fn run_tiles(
         after: Some(&mut after),
     }])?;
     let hidden = ran.pop().expect("one prompt")?;
-    let kept = tapped.into_iter().zip(copies);
+    let kept = tapped.into_iter().zip(rooms);
     let mut done = Vec::with_capacity(hidden.len());
-    for (t, (hidden, (tapped, copies))) in hidden.into_iter().zip(kept).enumerate() {
+    for (t, (hidden, (tapped, room))) in hidden.into_iter().zip(kept).enumerate() {
         done.push(RanTile {
             hidden,
             taps: (!tapped.is_empty())
                 .then(|| Tensor::cat(&tapped, 2))
                 .transpose()?,
-            snapshot: snapshots[t].map(|end| cache.snapshot_of(copies, end)),
+            snapshot: room
+                .zip(snapshots[t])
+                .map(|(room, end)| cache.snapshot_of(room, end)),
         });
     }
     Ok(done)
