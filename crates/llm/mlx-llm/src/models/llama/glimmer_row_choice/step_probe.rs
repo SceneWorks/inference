@@ -398,8 +398,22 @@ fn check_operations(old: &Step, step: &Step, noise: &mut Noise, label: &str) -> 
     Ok(())
 }
 
-/// Median milliseconds of the four layers and of the head for each route, the routes taking turns.
-/// Every sample appends to the route's own cache, as decoding does.
+/// The seconds this thread has run. It builds each step and encodes its launches, and waits for the
+/// device without running.
+fn thread_seconds() -> f64 {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the clock writes one `timespec`.
+    let status = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+    assert_eq!(status, 0);
+    t.tv_sec as f64 + t.tv_nsec as f64 * 1e-9
+}
+
+/// Median milliseconds of the four layers and of the head for each route, the routes taking turns, and
+/// the part of a step that this thread runs rather than waits. Every sample appends to the route's own
+/// cache, as decoding does.
 fn time(
     steps: &[(&str, &Step)],
     noise: &mut Noise,
@@ -422,38 +436,43 @@ fn time(
                 .collect::<Result<Vec<_>>>()
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut seconds = vec![[Vec::new(), Vec::new()]; steps.len()];
+    let mut seconds = vec![[Vec::new(), Vec::new(), Vec::new(), Vec::new()]; steps.len()];
     for sample in 0..=samples {
         for (((_, step), caches), seconds) in steps.iter().zip(&mut caches).zip(&mut seconds) {
-            let started = Instant::now();
+            let (started, cpu) = (Instant::now(), thread_seconds());
             let h = step.layers(&x, shape, caches)?;
             h.eval()?;
-            let layers = started.elapsed().as_secs_f64();
-            let started = Instant::now();
+            let layers = [started.elapsed().as_secs_f64(), thread_seconds() - cpu];
+            let (started, cpu) = (Instant::now(), thread_seconds());
             // Only the last row of a prompt piece reaches the head.
             let last = match shape {
                 Shape::Piece => h.try_index((.., rows - 1..rows, ..))?,
                 _ => h,
             };
             step.logits(&last)?.eval()?;
-            let head = started.elapsed().as_secs_f64();
+            let head = [started.elapsed().as_secs_f64(), thread_seconds() - cpu];
             // The first turn compiles the kernels.
             if sample > 0 {
-                seconds[0].push(layers);
-                seconds[1].push(head);
+                for (all, one) in seconds
+                    .iter_mut()
+                    .zip([layers[0], head[0], layers[1], head[1]])
+                {
+                    all.push(one);
+                }
             }
         }
     }
     let mut first = None;
     for ((route, _), seconds) in steps.iter().zip(&mut seconds) {
-        let [layers, head] = seconds.each_mut().map(|s| {
+        let [layers, head, cpu, head_cpu] = seconds.each_mut().map(|s| {
             s.sort_by(f64::total_cmp);
             s[samples / 2] * 1e3
         });
         let whole = layers * REPEATS as f64 + head;
+        let cpu = cpu * REPEATS as f64 + head_cpu;
         println!(
             "glimmer_step time {label} cached={cached} rows={rows} {shape:?} route={route} \
-             four_layers_ms={layers:.3} head_ms={head:.3} step_ms={whole:.1} ms_per_row={:.1} \
+             four_layers_ms={layers:.3} head_ms={head:.3} step_ms={whole:.1} cpu_ms={cpu:.1} ms_per_row={:.1} \
              vs_first={:.3}",
             whole / f64::from(rows),
             whole / *first.get_or_insert(whole)
