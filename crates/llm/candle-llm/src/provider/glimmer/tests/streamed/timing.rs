@@ -32,6 +32,7 @@
 use super::*;
 use candle_core::cuda_backend::cudarc::cublas::sys::cublasGetMathMode;
 use candle_core::cuda_backend::cudarc::driver::{sys, CudaContext};
+use candle_core::cuda_backend::proof_pool;
 use candle_quant_kernels::cuda_mempool::MemPool;
 use std::process::Command;
 
@@ -40,6 +41,8 @@ const DIRECTORY: &str = "GLIMMER_TIMING_DIRECTORY";
 const CHILD: &str = "GLIMMER_TIMING_CHILD";
 /// The size of the pool of a capped run.
 const CAP: &str = "GLIMMER_TIMING_CAP";
+const STREAM: &str = "CANDLE_LLM_CUDA_STREAM";
+const BLOCKING: &str = "CUDA_LAUNCH_BLOCKING";
 const STEP: u64 = POOL_STEP as u64;
 const ROUNDS: usize = 30;
 const REPEATS: usize = 8;
@@ -125,7 +128,7 @@ fn setup(device: &Device, setting: &str) -> serde_json::Value {
     let is = |name: &str| setting == name;
     let found = serde_json::json!({"stream": if null { "legacy" } else { "own" },
         "cublas_mode": mode, "reuse": reuse,
-        "launch_blocking": std::env::var("CUDA_LAUNCH_BLOCKING").ok(),
+        "launch_blocking": std::env::var(BLOCKING).ok(),
         "waits": crate::glimmer_phases::waits_after_tiles()});
     let reused = [i32::from(!is("ordered")); 3];
     let expected = serde_json::json!({"stream": if is("own") { "own" } else { "legacy" },
@@ -227,35 +230,69 @@ impl Parent {
         parent
     }
 
-    /// The results of a process, which are none if it ended without them.
-    fn run(&self, id: &str, cap: Option<u64>) -> Vec<serde_json::Value> {
+    /// The process `id`, in a pool of at most `cap` bytes.
+    fn command(&self, id: &str, cap: Option<u64>) -> Command {
         let mut child = Command::new(std::env::current_exe().unwrap());
         child
             .args(["--exact", &self.test, "--nocapture", "--include-ignored"])
             .env(CHILD, id)
-            .env(DIRECTORY, self.directory.path())
-            .env_remove(candle_core::cuda_backend::proof_pool::ENV)
-            .envs(cap.map(|cap| (CAP, cap.to_string())));
-        if id.starts_with("blocking") {
-            child.env("CUDA_LAUNCH_BLOCKING", "1");
-        }
-        // Nothing that the parent inherited may change a setting.
-        for other in ["CANDLE_LLM_CUDA_STREAM", "CUDA_LAUNCH_BLOCKING"] {
-            child.env_remove(other);
-        }
-        if id.starts_with("own") {
-            child.env("CANDLE_LLM_CUDA_STREAM", "own");
-        }
+            .env(DIRECTORY, self.directory.path());
+        set_up(&mut child, id.split('-').next().unwrap(), cap);
         if cfg!(feature = "model-inference-proof") {
-            child.env(
-                "MODEL_INFERENCE_CASE_FQN",
-                format!("{}#child={id}", self.test),
-            );
+            let name = format!("{}#child={id}", self.test);
+            child.env("MODEL_INFERENCE_CASE_FQN", name);
         }
-        child.status().unwrap();
+        child
+    }
+
+    /// The results of a process, which are none if it ended without them.
+    fn run(&self, id: &str, cap: Option<u64>) -> Vec<serde_json::Value> {
+        self.command(id, cap).status().unwrap();
         let results = std::fs::read(self.directory.path().join(format!("{id}.json")));
         results.map_or(Vec::new(), |r| serde_json::from_slice(&r).unwrap())
     }
+}
+
+/// Give `child` the environment of a setting. Nothing that this process inherited may change it.
+fn set_up(child: &mut Command, setting: &str, cap: Option<u64>) {
+    for inherited in [CAP, STREAM, BLOCKING, proof_pool::ENV] {
+        child.env_remove(inherited);
+    }
+    if setting == "own" {
+        child.env(STREAM, "own");
+    }
+    if setting == "blocking" {
+        child.env(BLOCKING, "1");
+    }
+    if let Some(cap) = cap {
+        child.env(CAP, cap.to_string());
+    }
+}
+
+#[test]
+fn every_setting_reaches_its_process() {
+    let run = |setting, cap| {
+        let mut child = Command::new("child");
+        // As if inherited.
+        for name in [CAP, STREAM, BLOCKING, proof_pool::ENV] {
+            child.env(name, "inherited");
+        }
+        set_up(&mut child, setting, cap);
+        [CAP, STREAM, BLOCKING, proof_pool::ENV].map(|name| {
+            let (_, value) = child.get_envs().find(|(key, _)| *key == name).unwrap();
+            value.map(|value| value.to_str().unwrap().to_owned())
+        })
+    };
+    let is = |value: &str| Some(value.to_owned());
+    for setting in SETTINGS {
+        let expected = match setting {
+            "own" => [None, is("own"), None, None],
+            "blocking" => [None, None, is("1"), None],
+            _ => [None, None, None, None],
+        };
+        assert_eq!(run(setting, None), expected, "{setting}");
+    }
+    assert_eq!(run("capped", Some(64)), [is("64"), None, None, None]);
 }
 
 /// The child process that this one is, if any.
