@@ -12,11 +12,11 @@ from unittest import mock
 
 from scripts.ci import glimmer_kernel_probe as probe, glimmer_mlx_speed_probe as speed, glimmer_native as g
 from scripts.media_campaign_supervisor import canonical
-from scripts.tests import test_glimmer_nvfp4_draft_parity as fixtures
+from scripts.tests import test_glimmer_app_build as app_build, test_glimmer_nvfp4_draft_parity as fixtures
 
 
 def request():
-    return dict(selection='glimmer-draft-native', source_sha=fixtures.SOURCE, backend='mlx', policy=speed.POLICY, build='mlx_q8',
+    return dict(selection='glimmer-draft-native', source_sha=fixtures.SOURCE, backend='mlx', policy=speed.Q8_RELEASE, build='mlx_q8',
                 mode='native-bf16kv', download_missing=True, layer_residency='resident', offload_policy='resident',
                 bf16_reference=fixtures.p.BF16, base_reference=fixtures.p.BF16, draft_tier='bf16', draft_reference=fixtures.p.BF16,
                 adapter_origin=None, adapter_digest=None, adapter_reference=None, adapted_bf16_reference=None)
@@ -133,22 +133,16 @@ class SpeedProbe(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'settled'):
             speed.verify_runtime(dict(record()['runtime'], build='int4', settled_load_footprint_bytes=1))
 
-    def test_a_release_timing_is_built_as_the_app_and_differs_in_nothing_else(self):
-        for make in (request, bf16_request, int4_request):
-            usual = make()
-            shipped = dict(usual, policy=usual['policy'].replace('-speed-', '-release-speed-'))
+    def test_a_release_timing_is_built_as_the_proofs_are_now(self):
+        for make, policy in ((request, speed.POLICY), (bf16_request, speed.BF16_POLICY), (int4_request, speed.INT4_POLICY)):
+            shipped = dict(make(), policy=policy.replace('-speed-', '-release-speed-'))
             with self.subTest(policy=shipped['policy']):
-                proof, *rest = g.exact_request('draft', usual, fixtures.SOURCE)
-                other, *same = g.exact_request('draft', shipped, fixtures.SOURCE)
-                self.assertEqual((other, same), (dict(proof, cargo_profile='release', deployment_target='26.2'), rest))
-                self.assertIn('--release', g.native.command(other, True))
-                self.assertNotIn('--release', g.native.command(proof, True))
-                app, tests = dict(build_type='Release', deployment_target='26.2'), dict(build_type='Debug', deployment_target='15.0')
-                speed.verify_build(shipped['policy'], app)
-                speed.verify_build(usual['policy'], tests)
-                for policy, wrong in ((shipped, tests), (usual, app), (shipped, dict(app, deployment_target='15.0')), (usual, {})):
-                    with self.assertRaisesRegex(ValueError, 'another MLX build'):
-                        speed.verify_build(policy['policy'], wrong)
+                proof, *_ = g.exact_request('draft', shipped, fixtures.SOURCE)
+                self.assertEqual({key: proof[key] for key in g.app_build.APP}, g.app_build.APP)
+                self.assertIn('--release', g.native.command(proof, True))
+                speed.verify_build(shipped['policy'], app_build.PREPARED)
+                with self.assertRaisesRegex(ValueError, 'another MLX build'):
+                    speed.verify_build(shipped['policy'], dict(build_type='Debug', deployment_target='15.0'))
 
     def test_every_qualification_reader_refuses_the_probe(self):
         for document in ({probe.FIELD: probe.route('draft', request()), 'request': dict(request(), policy='other')}, dict(request=request())):
@@ -230,7 +224,7 @@ class SpeedProbe(unittest.TestCase):
             return SimpleNamespace()
 
         def body(argv, backend, policy, work, env, label):
-            (work/'body.stdout.log').write_text('GLIMMER_SPEED_PROBE steps '+json.dumps(record()['generation']['steps'])+'\n', encoding='utf-8')
+            (work/'body.stdout.log').write_text('GLIMMER_SPEED_PROBE steps '+json.dumps(record()['generation']['steps'])+'\n'+'\n'.join(app_build.lines())+'\n', encoding='utf-8')
             (work/'body.stderr.log').write_text('', encoding='utf-8')
             child = native_record(doc, env['GLIMMER_NATIVE_PLAN_SHA256'], change)
             (Path(env['GLIMMER_NATIVE_OUTPUT'])/'native.json').write_text(json.dumps(child, indent=2), encoding='utf-8')
@@ -246,7 +240,7 @@ class SpeedProbe(unittest.TestCase):
                                     get_references=(dict(draft_reference=reference), BINDINGS), reference_binding=BINDINGS,
                                     offline_environment=dict(env), load_policy=None, asdict={}, assess_inputs={}, verify_loaded=None).items():
                 stack.enter_context(mock.patch.object(g, name, return_value=value))
-            for name, value in dict(verified_toolchain={}, prepare_build=dict(build_type='Debug', deployment_target='15.0'), command=[], verify_discovery=compiled, verify_execution={}).items():
+            for name, value in dict(verified_toolchain={}, prepare_build=app_build.PREPARED, command=[], verify_discovery=compiled, verify_execution={}).items():
                 stack.enter_context(mock.patch.object(g.native, name, return_value=value))
             for name in ('verify_process', 'verify_supervision'):
                 stack.enter_context(mock.patch.object(g.quant_native, name))
@@ -285,7 +279,7 @@ class SpeedProbe(unittest.TestCase):
                 kept = root/'glimmer-draft-native-diagnostic-7-1'
                 self.assertIs(json.loads((kept/'unaccepted.json').read_text(encoding='utf-8'))['accepted'], False)
                 self.assertEqual(json.loads((kept/'native.json').read_text(encoding='utf-8'))['generation']['steps'], generation()['steps'])
-                line, = (kept/'body.stdout.log').read_text(encoding='utf-8').splitlines()
+                line = (kept/'body.stdout.log').read_text(encoding='utf-8').splitlines()[0]
                 self.assertEqual(json.loads(line.removeprefix('GLIMMER_SPEED_PROBE steps ')), generation()['steps'])
                 self.assertFalse((root/'glimmer-draft-native-7-1/diagnostic.json').exists())
         body = (g.ROOT/speed.SOURCES[-1]).read_text(encoding='utf-8')
