@@ -1,6 +1,7 @@
 //! How often a streamed decoder is read for a prefill, and that its bits do not depend on it.
 use super::*;
 use crate::models::llama::tests as llama;
+use crate::primitives::weights::load_order;
 
 const LONGEST: usize = g::MAX_POSITION_EMBEDDINGS;
 
@@ -364,6 +365,31 @@ fn glimmer_streamed_prefill_matches_resident_layers() {
             }
         }
     }
+
+    // The weights of a layer leave the same bits when they are loaded in another order.
+    let run = || {
+        let mut cache = models[1].new_static_cache(1600).unwrap();
+        load_order::take();
+        let ran = prefill(
+            &models[1],
+            &mut cache,
+            0,
+            &ids,
+            &[],
+            None,
+            &[],
+            false,
+            None,
+            None,
+        );
+        (left(&ran.unwrap().0, &cache), load_order::take())
+    };
+    let (in_file_order, order) = run();
+    load_order::set_hashed(true);
+    let (hashed, other) = run();
+    load_order::set_hashed(false);
+    assert_ne!(order, other);
+    assert!(in_file_order == hashed, "load order");
 
     // A group whose prompts differ in length, one of them with the image.
     let lanes = [1600, 90, 620].map(|n| lane(ids[..n].to_vec()));

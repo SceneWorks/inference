@@ -33,6 +33,40 @@ fn check_load_canceled() -> Result<()> {
     core_llm::check_load_canceled().map_err(|_| Error::Canceled)
 }
 
+/// The order in which a test's plain tensors were loaded, and the switch back to the order of the
+/// hash map that an index of a file is.
+#[cfg(test)]
+pub(crate) mod load_order {
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static HASHED: Cell<bool> = const { Cell::new(false) };
+        static NAMES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Whether later loads on this thread take the order of a new hash map.
+    pub(crate) fn set_hashed(hashed: bool) {
+        HASHED.set(hashed);
+    }
+
+    pub(super) fn apply<T>(stored: Vec<(String, T)>) -> Vec<(String, T)> {
+        if !HASHED.get() {
+            return stored;
+        }
+        let hashed: std::collections::HashMap<_, _> = stored.into_iter().collect();
+        hashed.into_iter().collect()
+    }
+
+    pub(super) fn record(name: &str) {
+        NAMES.with_borrow_mut(|names| names.push(name.to_owned()));
+    }
+
+    /// The tensors loaded on this thread since the last call.
+    pub(crate) fn take() -> Vec<String> {
+        NAMES.take()
+    }
+}
+
 /// Whether `name` is part of a ModelOpt NVFP4 projection triple (SW-7099) that
 /// [`Weights::from_dir`] keeps on the host: a companion scale ([`core_llm::modelopt::is_companion`])
 /// or a rank-2 U8 `.weight` (packed E2M1 codes — a dense projection is never U8, and a stored GGML
@@ -479,7 +513,11 @@ impl Weights {
         skip: &dyn Fn(&str) -> bool,
     ) -> Result<HashMap<String, Tensor>> {
         let mut tensors = HashMap::new();
-        for (name, view) in mapped.tensors() {
+        // Every load then allocates in the same order, and reads the file from front to back.
+        let stored = mapped.tensors_in_file_order();
+        #[cfg(test)]
+        let stored = load_order::apply(stored);
+        for (name, view) in stored {
             check_load_canceled()?;
             if skip(&name) {
                 continue;
@@ -499,6 +537,8 @@ impl Weights {
                 let target = place.map_or_else(|| device.clone(), |p| p(&name));
                 view.load(&target)?
             };
+            #[cfg(test)]
+            load_order::record(&name);
             tensors.insert(name, tensor);
         }
         Ok(tensors)
@@ -901,6 +941,71 @@ impl Weights {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Plain tensors are loaded shard by shard in the order of the file, on every load. The order
+    /// changes none of them.
+    #[test]
+    fn plain_tensors_load_in_file_order() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file stores its tensors by falling size of their type and then by name.
+        let shard = |file: &str, names: &[&str]| {
+            let tensors: HashMap<_, _> = (0u8..)
+                .zip(names)
+                .map(|(i, name)| {
+                    let dtype = if name.starts_with("wide") {
+                        DType::F32
+                    } else {
+                        DType::BF16
+                    };
+                    let values: Vec<f32> = (0..6u8).map(|v| f32::from(v + 8 * i)).collect();
+                    let t = Tensor::from_vec(values, (2, 3), &Device::Cpu).unwrap();
+                    (name.to_string(), t.to_dtype(dtype).unwrap())
+                })
+                .collect();
+            let path = dir.path().join(file);
+            candle_core::safetensors::save(&tensors, &path).unwrap();
+            path
+        };
+        let shards = vec![
+            shard(
+                "1.safetensors",
+                &["z", "wide.y", "k", "b", "q", "a", "wide.c"],
+            ),
+            shard("2.safetensors", &["n", "wide.d", "c", "m"]),
+        ];
+        let load = |hashed| {
+            load_order::set_hashed(hashed);
+            load_order::take();
+            let device = &Device::Cpu;
+            let weights = Weights::from_shards_without(shards.clone(), device, &|k| k == "b");
+            load_order::set_hashed(false);
+            (weights.unwrap(), load_order::take())
+        };
+        let stored = [
+            "wide.c", "wide.y", "a", "k", "q", "z", "wide.d", "c", "m", "n",
+        ];
+        let (ordered, order) = load(false);
+        assert_eq!(order, stored);
+        // Ten tensors have 3,628,800 orders, so 20 loads never all take that of the file.
+        let hashed: Vec<_> = (0..20).map(|_| load(true)).collect();
+        assert!(hashed.iter().any(|(_, order)| *order != stored));
+        for (weights, mut order) in hashed {
+            order.sort();
+            let mut names = stored.map(str::to_owned);
+            names.sort();
+            assert_eq!(order, names);
+            for name in &names {
+                let [a, b] = [&ordered, &weights].map(|w| w.require(name).unwrap());
+                assert_eq!((a.dtype(), a.dims()), (b.dtype(), b.dims()));
+                let [a, b] = [a, b].map(|t| {
+                    let mut bytes = Vec::new();
+                    t.write_bytes(&mut bytes).unwrap();
+                    bytes
+                });
+                assert_eq!(a, b, "{name}");
+            }
+        }
+    }
 
     #[test]
     fn require_and_get_on_in_memory_map() {
