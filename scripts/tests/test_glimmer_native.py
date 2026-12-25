@@ -87,7 +87,7 @@ class NativeGlimmerMetadata(unittest.TestCase):
             _, policy, runner = controller.exact_request('adapter', value, SOURCE)
             limits = {controller.variants.FIELD: value['bf16_reference']}
             self.assertEqual(policy, controller.exact_request('adapter', value | limits, SOURCE)[1])
-            self.assertEqual(policy, dict(controller.quant_native.MLX_POLICY, childFootprintCapBytes=80 << 30))
+            self.assertEqual(policy, dict(controller.quant_native.MLX_POLICY, childFootprintCapBytes=70 << 30))
             self.assertEqual(runner, controller.exact_request('adapter', dict(value, policy=base+'-v1'), SOURCE)[2])
             for change in (dict(backend='candle-cuda'), dict(layer_residency='sequential'), dict(offload_policy='resident'),
                            dict(adapter_digest='sha256:'+'0'*64), dict(adapter_origin='int4'), dict(draft_reference=COORD)):
@@ -142,7 +142,7 @@ class NativeGlimmerMetadata(unittest.TestCase):
                 value=request(kind,'mlx','bf16','native-bf16kv',with_adapter=with_adapter)
                 value.update(policy=prefix+'-bf16-draft-v1',offload_policy='sequential')
                 _,policy,runner=controller.exact_request(kind,value,SOURCE)
-                self.assertEqual(policy,dict(controller.quant_native.MLX_POLICY,childFootprintCapBytes=85<<30))
+                self.assertEqual(policy,dict(controller.quant_native.MLX_POLICY,childFootprintCapBytes=75<<30))
                 self.assertEqual(runner,controller.exact_request(kind,dict(value,policy=prefix+'-v1'),SOURCE)[2])
                 for change in (dict(backend='candle-cuda'),dict(layer_residency='sequential'),
                                dict(offload_policy='resident'),dict(build='mlx_q8'),dict(draft_tier='int4'),
@@ -156,13 +156,16 @@ class NativeGlimmerMetadata(unittest.TestCase):
         runtime=dict(draft_revision='a',draft_sha256='b',draft_precision='bf16',adapter_digest=value['adapter_digest'],
                      adapter_origin='bf16',adapter_base_revision='c',bf16_transfer='qualified',adapter_transfer_refusal=None)
         with mock.patch.object(controller.quant_native,'verify_runtime'):
-            for observed in (None,False,0,-1,63_252_522_177):
+            for observed in (None,False,0,-1,63_066_205_569):
                 with self.assertRaisesRegex(ValueError,'verified room'):
                     controller.verify_runtime(doc,dict(runtime,settled_load_footprint_bytes=observed),runs)
-            controller.verify_runtime(doc,dict(runtime,settled_load_footprint_bytes=63_252_522_176),runs)
+            controller.verify_runtime(doc,dict(runtime,settled_load_footprint_bytes=63_066_205_568),runs)
         proof=(controller.ROOT/'crates/llm/mlx-llm/src/provider/glimmer_proof.rs').read_text(encoding='utf-8')
         limit,=re.findall(r'BF16_DRAFT_SETTLED_MAX: u64 = ([0-9_]+);',proof)
         self.assertEqual(int(limit),controller.BF16_DRAFT_SETTLED_MAX)
+        for name,policy in (('ADAPTER',controller.MLX_BF16_ADAPTER_POLICY),('DRAFT',controller.MLX_BF16_DRAFT_POLICY)):
+            cap,=re.findall(rf'BF16_{name}_CAP: u64 = ([0-9]+) << 30;',proof)
+            self.assertEqual(int(cap)<<30,policy['childFootprintCapBytes'])
 
     def test_exact_compositions_all_backend_tiers_modes_and_policies(self):
         total=0

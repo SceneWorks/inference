@@ -17,7 +17,7 @@ use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
 use mlx_layers::KernelLaunch;
 use mlx_rs::fast::MetalKernel;
 use mlx_rs::ops::indexing::{argmax_axis, TryIndexOp};
-use mlx_rs::ops::{concatenate_axis, multiply};
+use mlx_rs::ops::{broadcast_to, concatenate_axis, multiply};
 use mlx_rs::{Array, Dtype, Stream};
 
 use core_llm::{
@@ -27,6 +27,7 @@ use core_llm::{
 use crate::error::{Error, Result};
 use crate::models::{DFlash2Draft, DSpineDraft};
 use crate::primitives::attention::{sdpa, AttnMask};
+use crate::primitives::kv_cache::{window_room, KV_BLOCK_TOKENS};
 use crate::primitives::nn::{rms_norm, rms_norm_vector, silu, silu_times_fp32};
 use crate::primitives::projection::{Projection, QuantSpec};
 use crate::primitives::rope::{apply_glimmer_rope, apply_rope, Rope};
@@ -45,6 +46,49 @@ pub(crate) fn rows_from(a: &Array, start: i32, axis: i32) -> Result<Array> {
     let n = a.shape()[axis as usize];
     let idx = Array::arange::<i32, i32>(start, n, None)?;
     Ok(a.take_axis(&idx, axis)?)
+}
+
+/// The capacity of K/V arrays that hold `rows` context and block rows, of which `block` are the
+/// block's. A step writes them into new arrays. MLX cannot reuse an array of an earlier step for a
+/// larger one, so Glimmer's grow by whole blocks ([`window_room`]). Its price holds that room.
+pub(crate) fn kv_room(cfg: &BlockDraftConfig, rows: i32, block: i32) -> i32 {
+    match cfg.context_rows() {
+        Some(keep) if glimmer_arithmetic(cfg) => {
+            window_room(rows, keep as i32 + block, KV_BLOCK_TOKENS)
+        }
+        _ => rows,
+    }
+}
+
+/// `parts` in turn along the K/V's row axis, then zeros up to `room` rows.
+fn join_rows(mut parts: Vec<Array>, room: i32) -> Result<Array> {
+    let rows: i32 = parts.iter().map(|p| p.shape()[2]).sum();
+    if room > rows {
+        let mut shape = parts[0].shape().to_vec();
+        shape[2] = room - rows;
+        // One zero seen `shape` times: it takes no memory of its own.
+        let zero = Array::from_f32(0.0).as_dtype(parts[0].dtype())?;
+        parts.push(broadcast_to(&zero, &shape)?);
+    }
+    if parts.len() == 1 {
+        return Ok(parts.remove(0));
+    }
+    Ok(concatenate_axis(&parts.iter().collect::<Vec<_>>(), 2)?)
+}
+
+/// A layer's context keys or values joined to the block's, with [`kv_room`].
+pub(crate) fn join_block(cfg: &BlockDraftConfig, context: Array, block: Array) -> Result<Array> {
+    let t = block.shape()[2];
+    let room = kv_room(cfg, context.shape()[2] + t, t);
+    join_rows(vec![context, block], room)
+}
+
+/// The first `rows` rows of a K/V array.
+fn live_rows(a: &Array, rows: i32) -> Result<Array> {
+    if a.shape()[2] == rows {
+        return Ok(a.clone());
+    }
+    Ok(a.try_index((.., .., ..rows, ..))?)
 }
 
 /// Whether `cfg` is the official Glimmer draft's. Only that draft rotates in FP32 and rounds each
@@ -204,7 +248,7 @@ impl DraftLayer {
         &self,
         cfg: &BlockDraftConfig,
         x: &Array,
-        context: Option<(&Array, &Array)>,
+        context: Option<(Array, Array)>,
         cos: &Array,
         sin: &Array,
         mask: AttnMask<'_>,
@@ -231,10 +275,13 @@ impl DraftLayer {
         let k = k.transpose_axes(&[0, 2, 1, 3])?;
         let v = v.transpose_axes(&[0, 2, 1, 3])?;
         let (k, v) = match context {
-            Some((ck, cv)) => (
-                concatenate_axis(&[ck, &k], 2)?,
-                concatenate_axis(&[cv, &v], 2)?,
-            ),
+            Some((ck, cv)) => {
+                let rows = ck.shape()[2] + t;
+                (
+                    live_rows(&join_block(cfg, ck, k)?, rows)?,
+                    live_rows(&join_block(cfg, cv, v)?, rows)?,
+                )
+            }
             None => (k, v),
         };
         let scale = (cfg.head_dim as f32).powf(-0.5);
@@ -269,8 +316,10 @@ pub(crate) fn heads(cfg: &BlockDraftConfig, x: &Array, heads: usize) -> Result<A
 /// at most [`BlockDraftConfig::context_rows`] of them (E5).
 #[derive(Clone, Debug, Default)]
 pub struct BlockDraftContext {
+    /// Per layer, arrays with room for [`kv_room`] rows. The first `rows` are real.
     pub(crate) keys: Vec<Array>,
     pub(crate) values: Vec<Array>,
+    pub(crate) rows: i32,
     /// The absolute position the next context row (and so the next block's anchor) occupies.
     pub(crate) next: i32,
 }
@@ -282,6 +331,7 @@ impl BlockDraftContext {
         Self {
             keys: Vec::new(),
             values: Vec::new(),
+            rows: 0,
             next: start,
         }
     }
@@ -293,10 +343,10 @@ impl BlockDraftContext {
 
     /// Context rows held (bounded by the window).
     pub fn rows(&self) -> i32 {
-        self.keys.first().map_or(0, |k| k.shape()[2])
+        self.rows
     }
 
-    /// Every layer's keys then values (equivalence tests compare these).
+    /// Every layer's keys then values, with their room (equivalence tests compare these).
     pub fn arrays(&self) -> impl Iterator<Item = &Array> {
         self.keys.iter().chain(&self.values)
     }
@@ -312,8 +362,11 @@ impl BlockDraftContext {
     }
 
     /// Layer `i`'s `(keys, values)`, `None` before the first row.
-    pub(crate) fn layer(&self, i: usize) -> Option<(&Array, &Array)> {
-        self.keys.get(i).zip(self.values.get(i))
+    pub(crate) fn layer(&self, i: usize) -> Result<Option<(Array, Array)>> {
+        let layer = self.keys.get(i).zip(self.values.get(i));
+        layer
+            .map(|(k, v)| Ok((live_rows(k, self.rows)?, live_rows(v, self.rows)?)))
+            .transpose()
     }
 }
 
@@ -692,6 +745,13 @@ impl ContextWriter<'_> {
         let kv = cfg.num_key_value_heads;
         let mut keys = Vec::with_capacity(self.layers.len());
         let mut values = Vec::with_capacity(self.layers.len());
+        // The rows of the old context that a later block can still see.
+        let kept = match cfg.context_rows() {
+            Some(keep) => ctx.rows().min(keep as i32 - fed),
+            _ => ctx.rows(),
+        };
+        let rows = kept + fed;
+        let room = kv_room(cfg, rows, 0);
         for (i, layer) in self.layers.iter().enumerate() {
             let k = draft_norm(
                 cfg,
@@ -705,31 +765,22 @@ impl ContextWriter<'_> {
             let k = rotated.transpose_axes(&[0, 2, 1, 3])?;
             let v = v.transpose_axes(&[0, 2, 1, 3])?;
             if i == 0 && glimmer_arithmetic(cfg) {
-                let rows = ctx.rows() + fed + cfg.max_depth() as i32 + 1;
-                crate::decode::step_memory::before_draft_keys(
-                    rows as u64,
-                    2 * (kv * cfg.head_dim) as u64,
-                )?;
+                let block = cfg.block_size as i32;
+                let joined = kv_room(cfg, rows + block, block);
+                crate::decode::step_memory::before_draft_keys(room as u64, joined as u64)?;
             }
-            let (k, v) = match ctx.layer(i) {
-                Some((old_k, old_v)) => (
-                    concatenate_axis(&[old_k, &k], 2)?,
-                    concatenate_axis(&[old_v, &v], 2)?,
-                ),
-                _ => (k, v),
-            };
-            let (k, v) = match cfg.context_rows() {
-                Some(keep) if k.shape()[2] > keep as i32 => {
-                    let start = k.shape()[2] - keep as i32;
-                    (rows_from(&k, start, 2)?, rows_from(&v, start, 2)?)
-                }
-                _ => (k, v),
-            };
-            keys.push(k);
-            values.push(v);
+            let (mut k, mut v) = (vec![k], vec![v]);
+            if kept > 0 {
+                let old = ctx.rows() - kept..ctx.rows();
+                k.insert(0, ctx.keys[i].try_index((.., .., old.clone(), ..))?);
+                v.insert(0, ctx.values[i].try_index((.., .., old, ..))?);
+            }
+            keys.push(join_rows(k, room)?);
+            values.push(join_rows(v, room)?);
         }
         ctx.keys = keys;
         ctx.values = values;
+        ctx.rows = rows;
         ctx.next += n;
         Ok(())
     }
@@ -793,12 +844,15 @@ impl BlockDraft {
             .checked_add(crate::primitives::weights::MATERIALIZE_PACE_SLACK_BYTES)
     }
 
-    /// The draft's own request plus [`Self::glimmer_block_bytes`].
+    /// The draft's own request, which holds three copies of the context's K/V, plus the block's rows
+    /// in the copy that a block joins them to, plus [`Self::glimmer_block_bytes`].
     pub fn glimmer_request_bytes(
         plan: &core_llm::glimmer::draft::DraftPlan,
         max_new_tokens: u32,
     ) -> Option<u64> {
+        let (_, key) = plan.step_bytes()?;
         plan.request_bytes(max_new_tokens)?
+            .checked_add(key.checked_mul(plan.config().block_size as u64)?)?
             .checked_add(Self::glimmer_block_bytes(plan, max_new_tokens)?)
     }
 
@@ -870,9 +924,11 @@ impl BlockDraft {
     pub fn snapshot_context(&self, ctx: &BlockDraftContext) -> Result<BlockDraftPrefixSnapshot> {
         let mut keys = Vec::with_capacity(ctx.keys.len());
         let mut values = Vec::with_capacity(ctx.values.len());
-        for (k, v) in ctx.keys.iter().zip(&ctx.values) {
-            keys.push(crate::primitives::contiguous(k)?);
-            values.push(crate::primitives::contiguous(v)?);
+        for i in 0..ctx.keys.len() {
+            if let Some((k, v)) = ctx.layer(i)? {
+                keys.push(crate::primitives::contiguous(&k)?);
+                values.push(crate::primitives::contiguous(&v)?);
+            }
         }
         MlxExecPolicy::new().materialize_all(keys.iter().chain(&values))?;
         Ok(BlockDraftPrefixSnapshot {
@@ -915,6 +971,7 @@ impl BlockDraft {
             }
         }
         Ok(BlockDraftContext {
+            rows: keys.first().map_or(0, |k| k.shape()[2]),
             keys,
             values,
             next: snap.next,

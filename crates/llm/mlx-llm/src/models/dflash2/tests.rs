@@ -187,6 +187,7 @@ fn the_block_mask_is_non_causal_over_the_block_and_windowed_over_the_context() {
     let row = Array::zeros::<f32>(&[1, 1, 7, 32]).unwrap();
     ctx.keys = vec![row.clone(), row.clone()];
     ctx.values = vec![row.clone(), row];
+    ctx.rows = 7;
     let mask = draft.mask(&ctx, 3).unwrap().unwrap();
     assert_eq!(mask.shape(), [1, 1, 3, 10]);
     // The block's queries are BF16 (`bf16` of the embeddings); the fused kernel needs a mask that
@@ -285,6 +286,8 @@ fn the_selector_table_is_the_reference_edge_score() {
     let logits = host(&head(&rows).unwrap());
     let hidden = host(&draft.selector.forward(&rows).unwrap());
     let (pred, succ) = (host(&draft.predecessor), host(&draft.successor));
+    // On the CPU the candidates lie column by column in memory.
+    let cand = crate::primitives::contiguous(&cand).unwrap();
     let cand: Vec<i32> = cand.as_slice::<i32>().to_vec();
     let table = host(&table);
     let r = 8usize;
@@ -638,7 +641,8 @@ impl Arithmetic {
         for (i, l) in draft.layers.iter().enumerate() {
             let y = (self.norm)(&x, &l.body.input_layernorm);
             let y = conv(&l.attention_conv, &y, &|h| {
-                let context = ctx.layer(i).unwrap();
+                let (k, v) = ctx.layer(i).unwrap().unwrap();
+                let context = (&k, &v);
                 self.attend(cfg, &l.body, h, context, (&rope.0, &rope.1))
             });
             x = add(&x, &y).unwrap();
@@ -650,6 +654,38 @@ impl Arithmetic {
         let y = (self.norm)(&rows, &draft.norm);
         y.reshape(&[t - 1, -1]).unwrap()
     }
+}
+
+/// The context after steps of several sizes holds the last rows of each step's own K/V, and a block
+/// reads it as if it had no room.
+fn a_growing_context_keeps_its_bits(mut draft: DFlash2Draft, own: &Arithmetic) {
+    draft.cfg.sliding_window = Some(601);
+    let mut ctx = BlockDraftContext::new(0);
+    let mut fed: Vec<Vec<Array>> = Vec::new();
+    for (i, rows) in [200, 13, 1, 60, 230, 7, 13, 150].into_iter().enumerate() {
+        let taps = rows_of(10 + i as u64, rows, draft.cfg.tap_width());
+        let mut alone = BlockDraftContext::new(ctx.next_position());
+        draft.append_context(&mut alone, &taps).unwrap();
+        let live = |c: &BlockDraftContext| -> Vec<Array> {
+            (0..draft.layers.len())
+                .flat_map(|i| <[Array; 2]>::from(c.layer(i).unwrap().unwrap()))
+                .collect()
+        };
+        fed.push(live(&alone));
+        draft.append_context(&mut ctx, &taps).unwrap();
+        for (i, got) in live(&ctx).iter().enumerate() {
+            let parts: Vec<_> = fed.iter().map(|f| &f[i]).collect();
+            let all = concatenate_axis(&parts, 2).unwrap();
+            let want = rows_from(&all, all.shape()[2] - ctx.rows(), 2).unwrap();
+            assert!(bits(got) == bits(&want), "array {i} at {} rows", ctx.rows());
+        }
+        if ctx.rows() < 590 {
+            let embeds = rows_of(2, 5, draft.cfg.hidden_size);
+            let got = bits(&draft.block(&ctx, &embeds).unwrap());
+            assert!(got == bits(&own.block(&draft, &ctx, &embeds)));
+        }
+    }
+    assert_eq!(ctx.rows(), 600);
 }
 
 /// A tiny DFlash2 draft with learned-looking norms: unit norms would hide the second rounding.
@@ -684,7 +720,7 @@ fn a_glimmer_draft_asks_before_its_arrays_change_size() {
     mlx_rs::with_new_default_stream(Stream::cpu(), || {
         let mut draft = arithmetic_draft(Some(core_llm::BlockDraftFamily::Glimmer));
         draft.cfg.sliding_window = Some(512);
-        let mut prices = crate::provider::glimmer::test_step_prices(20, 64, 4);
+        let mut prices = crate::provider::glimmer::test_step_prices(20, 64, 4, None);
         // Nothing fits beside another size.
         (prices.limit, prices.draft_row, prices.draft_key) = (1, 1, 1);
         let _held = StepMemory::begin(prices);
@@ -697,8 +733,9 @@ fn a_glimmer_draft_asks_before_its_arrays_change_size() {
             asked
         };
         assert!(append(1).is_empty());
-        // K and V of the context take 256 bytes per row, so 64 rows fill a page.
+        // The arrays keep their size until the context fills a block of 256 rows.
         assert!(append(1).is_empty());
+        assert!(append(200).is_empty());
         assert_eq!(append(64), once);
         let block = |rows| {
             let embeds = rows_of(2, rows, draft.cfg.hidden_size);
@@ -709,6 +746,41 @@ fn a_glimmer_draft_asks_before_its_arrays_change_size() {
         assert_eq!(block(3), once);
         assert!(block(3).is_empty());
         assert_eq!(block(4), once);
+    });
+}
+
+/// SW-7690: the K/V of a Glimmer draft change size once per 256 rows and then stay at the window's.
+/// An array for every length would leave each smaller one in MLX's cache. Other drafts are priced
+/// by their exact rows. Nothing is computed.
+#[test]
+fn a_glimmer_draft_context_grows_by_whole_blocks() {
+    use crate::models::block_draft::join_block;
+    use core_llm::BlockDraftFamily::{Glimmer, Qwen35};
+    mlx_rs::with_new_default_stream(Stream::cpu(), || {
+        for (family, rounds) in [(Glimmer, true), (Qwen35, false)] {
+            let mut draft = arithmetic_draft(Some(family));
+            draft.cfg.sliding_window = Some(601);
+            let mut ctx = BlockDraftContext::new(0);
+            let [mut context, mut joined] = [(); 2].map(|()| std::collections::BTreeSet::new());
+            let mut fed = 0;
+            for rows in [20, 1, 13, 2, 7, 4].into_iter().cycle().take(120) {
+                let taps = rows_of(1, rows, draft.cfg.tap_width());
+                draft.append_context(&mut ctx, &taps).unwrap();
+                fed += rows;
+                assert_eq!((ctx.rows(), ctx.next_position()), (fed.min(600), fed));
+                context.extend(ctx.arrays().map(|a| a.shape()[2]));
+                let (k, _) = ctx.layer(0).unwrap().unwrap();
+                assert_eq!(k.shape()[2], ctx.rows());
+                let block = Array::zeros::<f32>(&[1, 1, 6, k.shape()[3]]).unwrap();
+                joined.insert(join_block(&draft.cfg, k, block).unwrap().shape()[2]);
+            }
+            if rounds {
+                assert_eq!(Vec::from_iter(context), [256, 512, 600]);
+                assert_eq!(Vec::from_iter(joined), [256, 512, 606]);
+            } else {
+                assert!(context.len() > 50 && joined.len() > 50);
+            }
+        }
     });
 }
 
@@ -738,7 +810,7 @@ fn only_a_glimmer_dflash2_draft_rounds_its_arithmetic_once() {
                     let k = crate::models::block_draft::rotate(cfg, &k, &rope.0, &rope.1).unwrap();
                     bits(&k.transpose_axes(&[0, 2, 1, 3]).unwrap())
                 };
-                let got = bits(ctx.layer(i).unwrap().0);
+                let got = bits(&ctx.layer(i).unwrap().unwrap().0);
                 assert!(got == keys(own), "{family:?} layer {i} context keys");
                 assert!(got != keys(other), "{family:?} layer {i} context keys");
             }
@@ -761,6 +833,7 @@ fn only_a_glimmer_dflash2_draft_rounds_its_arithmetic_once() {
                     "{family:?}"
                 );
             }
+            a_growing_context_keeps_its_bits(arithmetic_draft(family), own);
             for l in &draft.layers {
                 for conv in [&l.attention_conv, &l.mlp_conv] {
                     let before = decode_kernels::testing::asked();
@@ -818,8 +891,9 @@ fn a_dspine_draft_keeps_the_stock_layer_arithmetic() {
         let context = rows_of(4, 2, cfg.num_key_value_heads * cfg.head_dim);
         let context = context.reshape(&shape).unwrap();
         let ctx = (&context, &context);
+        let own = (context.clone(), context.clone());
         let got = layer
-            .attend(&cfg, &x, Some(ctx), &cos, &sin, AttnMask::None)
+            .attend(&cfg, &x, Some(own), &cos, &sin, AttnMask::None)
             .unwrap();
         let stock = STOCK.attend(&cfg, &layer, &x, ctx, (&cos, &sin));
         assert_eq!(bits(&got), bits(&stock));
@@ -858,8 +932,13 @@ fn a_glimmer_draft_request_prices_its_fp32_kernel_projections() {
                 crate::switches::GDN_KERNEL.scoped(fused, request).unwrap()
                     - plan.request_bytes(new).unwrap()
             };
-            assert_eq!(added(true), 10 * rows * (2 * 6656 + 2 * 2 * 1664));
-            assert_eq!(added(false), 4 * (1664 * 6656 + rows * (6656 + 1664)));
+            // The 16 rows that a block adds to one copy of the context's K/V.
+            let joined = 16 * 5 * 2 * 2 * 8 * 128;
+            assert_eq!(added(true), joined + 10 * rows * (2 * 6656 + 2 * 2 * 1664));
+            assert_eq!(
+                added(false),
+                joined + 4 * (1664 * 6656 + rows * (6656 + 1664))
+            );
         }
     }
 }

@@ -392,7 +392,7 @@ fn the_advertisement_is_bounded_by_the_verify_depth_and_the_trained_block() {
         );
         (cap.max_depth, cap.recommended_depth)
     };
-    // One draft is Glimmer Q8's default on MLX, and any depth up to the bound can be asked for.
+    // Three drafts are Glimmer Q8's default on MLX, and any depth up to the bound can be asked for.
     for resident in [R::Bits(8), R::Unknown] {
         let cap = measured(
             12,
@@ -403,7 +403,7 @@ fn the_advertisement_is_bounded_by_the_verify_depth_and_the_trained_block() {
             Format::DFlash2,
             resident,
         );
-        assert_eq!((cap.max_depth, cap.recommended_depth), (12, 1));
+        assert_eq!((cap.max_depth, cap.recommended_depth), (12, 3));
     }
     assert_eq!(qwen4_mac(Format::DFlash2, R::Dense), (7, 2));
     assert_eq!(qwen4_mac(Format::DFlash2, R::Bits(4)), (7, 4));

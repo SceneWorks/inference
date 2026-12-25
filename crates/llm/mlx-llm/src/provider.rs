@@ -11952,15 +11952,19 @@ fn resident_quantization(quantized: bool, bits: Option<i32>) -> core_llm::Reside
 }
 
 /// `auto` on a target with a raised verify bound ([`raise_verify_bound`]) keeps to the depths it
-/// had before: up to `measured`, or the whole range for a block draft beside a `dense` target.
-/// Deeper blocks are priced and run only for a request that names its depth.
+/// had before: up to `measured`, and for a block draft up to its recommended depth, or the whole
+/// range beside a `dense` target. Deeper blocks are priced and run only for a request that names
+/// its depth.
 fn hold_auto_depth(plan: &mut core_llm::AutoSpeculativePlan, measured: u32, dense: bool) {
     for c in &mut plan.candidates {
-        let whole = dense && c.proposer == ProposerKind::BlockDraft;
-        if c.proposer != ProposerKind::None && !whole {
-            c.max_depth = c.max_depth.min(measured);
-            c.recommended_depth = c.recommended_depth.min(c.max_depth);
-        }
+        let most = match c.proposer {
+            ProposerKind::None => continue,
+            ProposerKind::BlockDraft if dense => continue,
+            ProposerKind::BlockDraft => c.recommended_depth,
+            _ => measured,
+        };
+        c.max_depth = c.max_depth.min(most);
+        c.recommended_depth = c.recommended_depth.min(c.max_depth);
     }
 }
 
