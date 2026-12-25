@@ -5,6 +5,10 @@ use crate::decode::StepRequest;
 #[path = "../../../../test-support/glimmer_draft_source.rs"]
 mod draft_source;
 
+// `check-workspace.py` recognizes a test module by the `cfg(test)` directly above it.
+#[cfg(feature = "model-inference-proof")]
+#[cfg(test)]
+mod lora_layers;
 mod streamed;
 
 fn config() -> ModelConfig {
@@ -2244,6 +2248,17 @@ fn glimmer_dflash_native_provider() {
     native::run("glimmer-draft-native");
     println!(
         "\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::glimmer_dflash_native_provider"
+    );
+}
+
+/// The native capture of the NVFP4 LoRA layer check. The controller grades it in PyTorch.
+#[cfg(feature = "model-inference-proof")]
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn glimmer_nvfp4_lora_layers() {
+    lora_layers::run();
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::glimmer_nvfp4_lora_layers"
     );
 }
 

@@ -567,8 +567,25 @@ pub struct Case {
 }
 
 impl Case {
+    /// A frozen case with its inputs but without reference rows, for a check that needs none.
+    #[allow(dead_code)]
+    pub fn inputs_only(entry: &Value) -> Result<Self> {
+        let (vocab, hidden) = (glimmer::VOCAB_SIZE, glimmer::HIDDEN_SIZE);
+        Self::read(None, entry, vocab, hidden, false)
+    }
+
     pub(super) fn load(
         root: &Path,
+        entry: &Value,
+        vocab: usize,
+        hidden: usize,
+        tiny: bool,
+    ) -> Result<Self> {
+        Self::read(Some(root), entry, vocab, hidden, tiny)
+    }
+
+    fn read(
+        root: Option<&Path>,
         entry: &Value,
         vocab: usize,
         hidden: usize,
@@ -650,6 +667,28 @@ impl Case {
             media.push(item);
         }
         let name = string(entry, "name")?;
+        let Some(root) = root else {
+            return Ok(Self {
+                name: name.into(),
+                input_ids,
+                position_ids,
+                forced_ids,
+                current_date,
+                media,
+                inputs: entry["inputs"].clone(),
+                tiny,
+                logits: Rows {
+                    shape: [0, vocab],
+                    values: Vec::new(),
+                    calibrated: [0.; 3],
+                    limits: [0.; 3],
+                    limits_v2: None,
+                },
+                projection: None,
+                top_ids: Vec::new(),
+                margins: Vec::new(),
+            });
+        };
         let logits = Rows::load_named(
             root,
             &entry["logits"],
