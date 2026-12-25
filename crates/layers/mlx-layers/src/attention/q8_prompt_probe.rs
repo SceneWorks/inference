@@ -66,14 +66,17 @@ enum Route {
     FusedFp32,
     /// MLX's fused attention over BF16 operands: what the BF16 and INT4 builds run.
     FusedBf16,
+    /// `attend_prompt`: what the product runs for a piece of a Q8 prompt.
+    Prompt,
 }
-const ROUTES: [Route; 6] = [
+const ROUTES: [Route; 7] = [
     Route::Current,
     Route::FewWaits,
     Route::Product,
     Route::ProductFewWaits,
     Route::FusedFp32,
     Route::FusedBf16,
+    Route::Prompt,
 ];
 
 struct Operands {
@@ -191,13 +194,16 @@ fn grouped(o: &Operands, route: Route, wide: bool) -> Result<Array> {
     Ok(concatenate_axis(&pieces.iter().collect::<Vec<_>>(), 2)?)
 }
 
-/// The FP32 sums before the last rounding if `wide`. `FusedBf16` has none.
+/// The FP32 sums before the last rounding if `wide`. `FusedBf16` and `Prompt` do not give them.
 fn run(o: &Operands, route: Route, wide: bool) -> Result<Array> {
     let out = match route {
         Route::Current if !wide => {
             AttentionOp::attend_grouped_fp32(&o.q, &o.k, &o.v, scale(), o.mask(), false, || Ok(()))?
         }
         Route::FusedBf16 => AttentionOp::attend_llm(&o.q, &o.k, &o.v, scale(), o.mask())?,
+        Route::Prompt => {
+            AttentionOp::attend_prompt(&o.q, &o.k, &o.v, scale(), o.mask(), || Ok(()))?
+        }
         Route::FusedFp32 => {
             let f = |a: &Array| a.as_dtype(Dtype::Float32);
             let y = AttentionOp::attend_llm(&f(&o.q)?, &f(&o.k)?, &f(&o.v)?, scale(), o.mask())?;
@@ -404,8 +410,14 @@ fn probe(kernels: &str, cases: &[(i32, i32, i32, bool)]) -> Result<()> {
             }
             let narrow = error(&out, &checked, &truth)?;
             let wide = match route {
-                Route::FusedBf16 => None,
+                Route::FusedBf16 | Route::Prompt => None,
                 _ => Some(error(&run(&o, route, true)?, &checked, &truth)?),
+            };
+            // MLX's fused attention over the same operands. On an older Mac's path its arithmetic is
+            // the one that `Prompt` copies.
+            let as_fused = match route {
+                Route::Prompt => Some(same_bits(&out, &run(&o, Route::FusedBf16, false)?)?),
+                _ => None,
             };
             let base = current.as_ref().unwrap_or(&narrow);
             println!(
@@ -421,7 +433,7 @@ fn probe(kernels: &str, cases: &[(i32, i32, i32, bool)]) -> Result<()> {
                     "not_nearest": narrow.missed, "values": ideal,
                     "fp32_rms": wide.as_ref().map(|e| e.all),
                     "fp32_rms_worst_row": wide.as_ref().map(|e| e.worst),
-                    "equal": equal,
+                    "equal": equal, "as_fused": as_fused,
                 })
             );
             if route == Route::Current {
@@ -474,7 +486,7 @@ fn prompt_attention_routes_agree_with_fp64() -> Result<()> {
                         "{route:?} {name}"
                     );
                 }
-                if route != Route::FusedBf16 {
+                if !matches!(route, Route::FusedBf16 | Route::Prompt) {
                     let wide = error(&run(&o, route, true)?, &checked, &truth)?;
                     assert!(wide.all < 1e-5, "{route:?} {}", wide.all);
                 }
