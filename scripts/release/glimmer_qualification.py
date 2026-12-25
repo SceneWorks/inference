@@ -231,22 +231,31 @@ def combination_replay(kind, link):
         return receipt
 
 
-def combination_receipt(kind, link, row, build, draft, architecture=None):
+def drafting_step_checked(identity):
+    """The drafting proof of a step-checked mode without an adapter. Its plain target takes the step receipt of the mode."""
+    from scripts.ci import glimmer_quant_native as native
+    return identity[:3] in native.STEP_CHECKED and identity[3] is not None and identity[4] is None
+
+
+def combination_receipt(kind, link, row, build, draft, architecture=None, step=None):
     # Explicit interface for the adapter and drafter qualification producers.
     # Successful memory observations never grant either capability.
+    # `step` is the link of the step receipt that stands in for the whole-model limits.
+    from scripts.ci import glimmer_quant_native as native
     backend = row["backend"]
     components = {name for name, selected in (("adapter", row["adapter_digest"]), ("draft", draft)) if selected}
     require(kind in components, "unrequested native Glimmer component")
     receipt = combination_replay(kind, link)
     require(app_build.requested(receipt["request"]) == architecture, MIXED_KERNELS)
     schemas = {f"glimmer-{name}-receipt-v1" for name in components}
-    require(receipt["schema"] in schemas and receipt["accepted"] is True
+    require(receipt["schema"] in schemas and receipt["accepted"] is (step is None)
+            and receipt.get("whole_model_limits") == (None if step is None else native.WHOLE_MODEL)
             and all(receipt[k] == link[k] for k in ("source_sha", "run_id", "run_attempt"))
             and all(receipt[k] == row[k] for k in ("build", "backend", "mode", "adapter_digest"))
             and receipt["base_revision"] == build["revision"]
             and receipt["base_config_sha256"] == files_by_name(build["files"])["config.json"]["sha256"]
             and receipt["draft_revision"] == (draft and draft["revision"])
-            and receipt["device"] == DEVICES[backend] and receipt["target_parity"] is True
+            and receipt["device"] == DEVICES[backend] and receipt["target_parity"] is (step is None)
             and receipt["cache_isolation"] is True and receipt["body_completed"] is True,
             f"missing native Glimmer {kind} acceptance")
     # Either producer can seal a paired run. Each replay must prove every active component.
@@ -258,6 +267,13 @@ def combination_receipt(kind, link, row, build, draft, architecture=None):
                 "missing separate exact-base and BF16 transfer decision")
     if "draft" in components:
         require(receipt.get("draft_parity") is True and receipt.get("rollback") is True, "missing draft parity")
+    if step is not None:
+        request = receipt["request"]
+        require((request["base_reference"], request["bf16_reference"])
+                == (step["request"]["quant_reference"], step["request"]["bf16_reference"]),
+                "the W4A8 step receipt used other references than the drafting proof")
+        require(request["layer_residency"] == request["offload_policy"] == "resident",
+                "the W4A8 step check covers resident layers and vision only, so its drafting proof must be resident")
     return receipt
 
 
@@ -322,6 +338,9 @@ def _select_steps(doc, rows):
                 "the W4A8 step receipt used other references than the native proof")
         require(all(proof["request"].get(key) == "resident" for key in ("layer_residency", "offload_policy")),
                 "the W4A8 step check covers resident layers and vision only, so its native proof must be resident")
+    for identity, row in rows.items():
+        require(not drafting_step_checked(identity) or steps[identity[:3]]["source_sha"] == row["proofs"]["draft"]["source_sha"],
+                "the W4A8 step receipt has another source than the drafting proof")
     ids = [link["artifact_id"] for link in steps.values()]
     require(len(set(ids)) == len(ids) and not set(ids) & set(used), "Glimmer artifact reused outside its verified scope")
     return steps
@@ -372,6 +391,7 @@ def _select_older(doc, rows):
 
 
 def _replay(result, builds, assistants, steps, older):
+    from scripts.ci import glimmer_quant_native as native
     sources = {sha: check_revision(sha) for sha in sorted({link["source_sha"] for row in result.values()
                                                          for link in row["proofs"].values()})}
     verified = set()
@@ -401,7 +421,13 @@ def _replay(result, builds, assistants, steps, older):
             elif kind == "memory":
                 memory_receipt(link, row, builds[key], draft)
             else:
-                receipt = combination_receipt(kind, link, row, builds[key], draft)
+                step = steps[identity[:3]] if drafting_step_checked(identity) else None
+                receipt = combination_receipt(kind, link, row, builds[key], draft, step=step)
+                if step is not None:
+                    # The replay above has recomputed these digests from the published matrices.
+                    names = native.components.step_check().row_names()
+                    step_receipt(step, builds[key], sources[link["source_sha"]],
+                                 {name: receipt["files"]["rows/target." + name] for name in names})
                 if kind == "adapter" and draft is None and identity[:3] == ADAPTED_Q8[:3]:
                     link = {name: value for name, value in older[ADAPTED_Q8].items() if name != "proof"}
                     forced = combination_receipt(kind, link, row, builds[key], None, app_build.FULL_MODEL_ARCHITECTURE)

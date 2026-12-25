@@ -222,6 +222,8 @@ class GlimmerReleaseTests(unittest.TestCase):
             (r["build"].endswith("_q8") and not r["adapter_digest"]) or
             (r["build"] == "int4" and r["mode"] == "w4a8-q4kv" and r["adapter_digest"]))]
         self.assertEqual(len(consumers), 4)
+        from scripts.ci import glimmer_quant_native as native
+        names = native.components.step_check().row_names()
         trainers = [trainer(backend) for backend in gate.DEVICES]
         def verify(entries, evidence=trainers):
             modes = sorted({entry["mode"] for entry in entries if entry["backend"] == "candle-cuda" and entry["mode"].startswith("w4a8")})
@@ -234,6 +236,7 @@ class GlimmerReleaseTests(unittest.TestCase):
             for subset in [consumers] + [rows[:i] + rows[i+1:] for i in range(len(rows))]:
                 with self.assertRaisesRegex(ValueError, "unqualified"):
                     verify(subset)
+            paired.return_value = dict(request={}, files={"rows/target." + name: "3" * 64 for name in names})
             for subset in ([], trainers[:1], trainers[1:]):
                 with self.assertRaisesRegex(ValueError, "unqualified"):
                     verify(rows, subset)
@@ -251,8 +254,14 @@ class GlimmerReleaseTests(unittest.TestCase):
                              [("adapter", "mlx_q8", None, None, "applegpu_g16s")])
             self.assertEqual(forced[0][1], dict(LINK, artifact_id=490, run_id=590))
             self.assertEqual({call.args[0]["request"]["mode"] for call in steps.call_args_list}, {"w4a8-bf16kv", "w4a8-q4kv"})
-            self.assertEqual(steps.call_count, 2)
-            paired.side_effect = lambda *args: dict(request=dict(policy="x", base_reference=len(args)))
+            # Beside each native proof and each drafting proof without an adapter.
+            self.assertEqual(steps.call_count, 4)
+            self.assertCountEqual([(call.args[2]["build"], call.args[2]["mode"], call.args[2]["draft"], call.args[2]["adapter_digest"])
+                              for call in paired.call_args_list if call.kwargs.get("step")],
+                             [("int4", mode, "int4", None) for mode in ("w4a8-bf16kv", "w4a8-q4kv")])
+            paired.side_effect = lambda *args, step=None: dict(
+                request=dict(policy="x", base_reference=len(args)), files=dict.fromkeys(
+                    ["rows/target." + name for name in names], "3" * 64))
             with self.assertRaisesRegex(ValueError, "other references or limits than the adapter"):
                 verify(rows)
             paired.side_effect = None
@@ -706,6 +715,65 @@ class GlimmerReleaseTests(unittest.TestCase):
         verify("draft", standalone)
         with self.assertRaises(ValueError):
             verify("draft", standalone | {"schema": "glimmer-adapter-receipt-v1"})
+
+    def test_a_candle_w4a8_drafting_proof_counts_only_beside_the_step_receipt(self):
+        from scripts.ci import glimmer_quant_native as native
+        names = native.components.step_check().row_names()
+        base, draft, mode = self.builds["int4"], self.assistants["int4"], "w4a8-q4kv"
+        target, link = row("candle-cuda", "int4", draft="int4", mode=mode), step(mode)
+        link["request"].update(quant_reference=dict(run_id=1), bf16_reference=dict(run_id=2))
+        proof = dict(source_sha=SHA, run_id=31, run_attempt=2, backend="candle-cuda", build="int4", mode=mode, adapter_digest=None,
+                     base_revision=base["revision"], draft_revision=draft["revision"], schema="glimmer-draft-receipt-v1",
+                     base_config_sha256=release.files_by_name(base["files"])["config.json"]["sha256"], device=gate.DEVICES["candle-cuda"],
+                     accepted=False, target_parity=False, whole_model_limits=native.WHOLE_MODEL, cache_isolation=True, body_completed=True,
+                     rollback=True, draft_parity=True, files={"rows/target." + name: "3" * 64 for name in names},
+                     request=dict(policy="normal", base_reference=dict(run_id=1), bf16_reference=dict(run_id=2),
+                                  layer_residency="resident", offload_policy="resident"))
+
+        def verify(receipt, step=link, target=target):
+            with patch.object(gate, "combination_replay", return_value=receipt):
+                return gate.combination_receipt("draft", LINK, target, base, draft, step=step)
+        verify(proof)
+        accepted = {k: v for k, v in proof.items() if k != "whole_model_limits"} | dict(accepted=True, target_parity=True)
+        for bad in (accepted, proof | dict(accepted=True), proof | dict(target_parity=True), proof | dict(whole_model_limits=None),
+                    proof | dict(whole_model_limits=native.WHOLE_MODEL | dict(requires="glimmer-w4a8-steps-v1"))):
+            with self.assertRaisesRegex(ValueError, "missing native Glimmer draft acceptance"):
+                verify(bad)
+        for bad, message in ((dict(base_reference=dict(run_id=9)), "other references"), (dict(bf16_reference=dict(run_id=9)), "other references"),
+                             (dict(layer_residency="sequential"), "must be resident"), (dict(offload_policy="sequential"), "must be resident")):
+            with self.assertRaisesRegex(ValueError, message):
+                verify(proof | dict(request=proof["request"] | bad))
+        with self.assertRaisesRegex(ValueError, "draft parity"):
+            verify(proof | dict(draft_parity=False))
+        # Without a step link, a proof that waits for one never counts.
+        with self.assertRaisesRegex(ValueError, "missing native Glimmer draft acceptance"):
+            verify(proof, None)
+        verify(accepted, None)
+        # The step receipt must come from the drafting proof's source and show its exact target rows.
+        rows = {("candle-cuda", "int4", mode, None, None): row("candle-cuda", "int4", mode=mode),
+                ("candle-cuda", "int4", mode, "int4", None): target}
+        for entry in rows.values():
+            entry["proofs"]["native"]["request"].update(quant_reference=dict(run_id=1), bf16_reference=dict(run_id=2))
+            del entry["proofs"]["memory"]  # Both rows of this fixture name one artifact.
+        doc = dict(step_proofs=[link])
+        steps = gate._select_steps(doc, rows)
+        moved = deepcopy(rows)
+        moved[("candle-cuda", "int4", mode, "int4", None)]["proofs"]["draft"]["source_sha"] = "b" * 40
+        with self.assertRaisesRegex(ValueError, "another source than the drafting proof"):
+            gate._select_steps(doc, moved)
+        with patch.object(gate, "check_revision", return_value=dict(revision=SHA)), patch.object(gate, "native_receipt", return_value={}), \
+                patch.object(gate, "memory_receipt"), patch.object(gate, "combination_replay", return_value=proof), \
+                patch.object(gate, "step_receipt") as replay:
+            gate._replay(rows, self.builds, self.assistants, steps, {})
+        self.assertEqual(replay.call_args_list[-1].args, (link, base, dict(revision=SHA), dict.fromkeys(names, "3" * 64)))
+        self.assertEqual(replay.call_count, 2)
+        # Every other drafting proof, and every combined one, keeps its limits.
+        others = [("mlx", "int4", "w4a8-q4kv", "int4", None), ("mlx", "int4", "w4a8-bf16kv", "int4", None),
+                  ("candle-cuda", "int4", "w4a16-q4kv", "int4", None), ("candle-cuda", "bf16", gate.ORIGINAL, "bf16", None),
+                  ("candle-cuda", "candle_q8", "w8a16-bf16kv", "bf16", None), ("candle-cuda", "nvfp4", "mixed-bf16kv", "nvfp4", None),
+                  ("candle-cuda", "int4", mode, "int4", "sha256:x"), ("candle-cuda", "int4", mode, None, None)]
+        self.assertTrue(gate.drafting_step_checked(("candle-cuda", "int4", mode, "int4", None)))
+        self.assertEqual([identity for identity in others if gate.drafting_step_checked(identity)], [])
 
     def test_successful_workflow_and_exact_archive_receipt_required(self):
         raw = b'{"accepted":true}'

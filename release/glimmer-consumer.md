@@ -71,6 +71,9 @@ in the versioned companion before cutting the candidate.
   It also requires `layer_residency` and `offload_policy` of the native request to be
   `resident`, and every whole-model matrix of the two runs to have the same SHA-256
   digest. Run both on the same card model. The receipts do not record that model.
+  The same link also completes the `draft` proof of that mode without an adapter: that
+  proof needs the same source, references and resident placement, and target matrices
+  with the same digests.
   A missing, refused, repeated or foreign step receipt fails the gate. The array is
   not inside `proofs` because the runtime admission refuses unknown links there.
   The runtime does not read `step_proofs`. Only this gate enforces it. Omit the array

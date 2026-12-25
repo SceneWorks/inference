@@ -381,10 +381,10 @@ def fetch_limits(document, root, quant_root, bf16_root):
     return variants.fetch(coordinate, root, 'quant', request['build'], request['mode'], references, document['source']['revision'])
 
 
-def limit_misses(document, output, quant_root, bf16_root, limits):
+def limit_misses(document, output, quant_root, bf16_root, limits, prefix=''):
     """Every target row beyond a reference or Q8 fidelity limit."""
     q8 = (bf16_root, 'bf16', False) if document['request']['build'].endswith('_q8') else None
-    return misses.forward(output, '', quant_root, ('primary', 'shadow'), limits, q8=q8)
+    return misses.forward(output, prefix, quant_root, ('primary', 'shadow'), limits, q8=q8)
 
 
 def require_top_tokens(label, path, primary, shape, limit):
@@ -417,9 +417,9 @@ def recorded_rows(path, quant_root, case, key, shape, bf16_root):
                 stable_top_ids=graded['v1']['stable_top_ids'], bf16_fidelity=fidelity)
 
 
-def whole_model_misses(document, output, quant_root, bf16_root):
+def whole_model_misses(document, output, quant_root, bf16_root, prefix=''):
     """Record every v1 miss. The vision tower output still refuses, because no decoder step covers it."""
-    table = limit_misses(document, output, quant_root, bf16_root, None)
+    table = limit_misses(document, output, quant_root, bf16_root, None, prefix)
     for entry in table:
         if entry['matrix'] == 'projection':
             raise ValueError(f"{entry['case']}.projection native row {entry['row']}: "

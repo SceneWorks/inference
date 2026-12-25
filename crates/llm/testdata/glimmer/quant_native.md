@@ -306,10 +306,30 @@ Two checks held only because of a v1 limit. They stay as checks of their own:
 - **Vision tower output.** The `projection` rows of the image and video cases keep
   their v1 limits, because no decoder step covers the vision tower.
 
-This decision does not cover MLX W4A8, where the v1 limits still refuse, or any
+On 2026-12-25 the owner extended the decision to the plain target inside the
+drafting proof of the same two modes. `glimmer-draft-native` without an adapter
+grades its `target.*` rows with the code of the generation proof:
+
+- The receipt lists every v1 miss in `result.target.whole_model_misses` and carries
+  the same `accepted: false` and `whole_model_limits`, with `target_parity: false`.
+- The draft model's own rows, the greedy and sampled comparisons, rollback and every
+  other check refuse as before. `draft_parity` still states their result.
+- The release check requires the step receipt of that mode, with the drafting proof's
+  source and references, and equal digests of every target matrix. The drafting proof
+  must keep layers and vision resident.
+- No miss from a drafting proof of these modes was known when this was written. The
+  two misses above belong to the same model and references, so a drafting proof is
+  likely to repeat them.
+
+These decisions do not cover MLX W4A8, where the v1 limits still refuse, or any
 other build or mode, the Q8 fidelity limits, training, or the draft and adapter
-rules. The adapter, draft and combined proofs of the two Candle modes keep their
-own whole-model limits.
+rules. The adapter proofs and the combined adapter and draft proofs of the two
+Candle modes keep their own whole-model limits.
+
+The step rule is loose at long contexts. Its attention bound grows with the number
+of keys, and at 17,161 keys it does not refuse sums rounded to BF16. The CUDA test
+`glimmer_attention_keeps_fp32_sums_on_cuda` compares the attention of these two modes
+with FP64 sums at that length. Its limit refuses such sums.
 
 ### Procedure
 
