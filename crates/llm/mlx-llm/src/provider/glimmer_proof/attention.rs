@@ -22,7 +22,7 @@ const BF16_PIECES: [(i32, i32, bool); 6] = [
     (265, 17_161, false),
     (512, 17_408, false),
 ];
-/// `(rows, keys)` over packed Q4 K/V. The longest context has launches of four rows.
+/// `(rows, keys)` over packed Q4 K/V. The longest context has a launch for each block of 32 rows.
 const Q4_PIECES: [(i32, i32); 7] = [
     (1, 129),
     (24, 152),
@@ -30,7 +30,7 @@ const Q4_PIECES: [(i32, i32); 7] = [
     (512, 2560),
     (265, 17_161),
     (512, 17_408),
-    (8, LONGEST),
+    (64, LONGEST),
 ];
 
 /// The result of an attention, the median, least and most milliseconds of its evaluations, and the most
@@ -39,7 +39,20 @@ type Timed = (Array, [f64; 3], usize);
 
 /// Three evaluations of the attention of a piece now, and of the one before it. Their order alternates, so
 /// a GPU that slows as it warms does not favour one of them.
-fn timed(mut run: impl FnMut(bool) -> crate::Result<Array>) -> crate::Result<[Timed; 2]> {
+fn timed(mut run: impl FnMut() -> crate::Result<Array>) -> crate::Result<[Timed; 2]> {
+    let mut run = |now: bool| {
+        let mut run = || -> crate::Result<Array> {
+            let out = run()?;
+            // The route is chosen while the graph is built.
+            out.eval()?;
+            Ok(out)
+        };
+        if now {
+            run()
+        } else {
+            mlx_layers::glimmer_attention::by_tiles(run)
+        }
+    };
     let mut found = [Vec::new(), Vec::new()];
     let mut extra = [0; 2];
     // The first evaluation of each builds its kernels.
@@ -121,7 +134,7 @@ fn verify() -> crate::Result<()> {
         let run = |mode, piece| {
             glimmer_row_choice::attend(mode, [&q, &k, &v], window, PROMPT_SCALE, piece)
         };
-        let [now, before] = timed(|piece| run(Mode::Bf16, piece))?;
+        let [now, before] = timed(|| run(Mode::Bf16, true))?;
         let bits = to_f32_host(&now.0)?;
         // The packed global layers of the last two builds never come here.
         for mode in &modes[..if local { 5 } else { 3 }] {
@@ -147,42 +160,69 @@ fn verify() -> crate::Result<()> {
 
     for (rows, keys) in Q4_PIECES {
         let mut piece = Piece::new(&mut normal, rows, keys, PROMPT_SCALE)?;
-        let [now, before] = timed(|in_place| {
-            if in_place {
-                return piece.whole();
-            }
-            mlx_layers::glimmer_attention::by_tiles(|| {
-                let out = piece.whole()?;
-                // The tiles are chosen while the graph is built.
-                out.eval()?;
-                Ok(out)
-            })
-        })?;
-        // The launches' sums, the parts of the result and the cache's own rows. The longest cache can be
-        // copied, so there the number is only printed.
-        let sums =
-            crate::primitives::kv_cache::in_place_bytes((keys - rows) as usize, rows as usize);
+        let [now, before] = timed(|| piece.run())?;
+        // The result, the parts of it that several launches join, and the cache's own rows. The longest
+        // cache can be copied, so there the number is only printed.
         assert!(
-            keys == LONGEST || now.2 <= sums + 4 * now.0.nbytes() + (4 << 20),
-            "{} bytes, of which {sums} for sums",
+            keys == LONGEST || now.2 <= 4 * now.0.nbytes() + (4 << 20),
+            "{} bytes for {rows} rows of {keys} keys",
             now.2
         );
-        let last =
-            mlx_rs::ops::indexing::TryIndexOp::try_index(&now.0, (.., .., rows - 1..rows, ..))?;
-        assert_eq!(
-            to_f32_host(&last)?,
-            to_f32_host(&piece.last_alone()?)?,
-            "the last of {rows} rows of {keys} keys left the bits of its own step"
-        );
+        let name = format!("packed K/V, {rows} rows of {keys} keys");
+        let bits = to_f32_host(&now.0)?;
+        // One launch, unless that would hold the GPU for long, and one for each block of rows.
+        let blocks = (rows as u64).div_ceil(32);
+        let all = (keys < LONGEST).then_some((usize::MAX, 1));
+        for (pairs, expected) in all.into_iter().chain([(1, blocks)]) {
+            let (out, launches) = count_launches(Some(pairs), || piece.run());
+            assert_eq!(launches, expected, "{name}");
+            assert_eq!(to_f32_host(&out?)?, bits, "{name} in {launches} launches");
+        }
         let [q, k, v] = piece.operands()?;
         drop(piece);
         clear_cache();
+        // The kernel unpacks to the values that the cache gives, and then does the same sums.
+        let run =
+            |piece| glimmer_row_choice::attend(Mode::Bf16, [&q, &k, &v], None, PROMPT_SCALE, piece);
+        assert_eq!(to_f32_host(&run(true)?)?, bits, "{name} over unpacked K/V");
         let exact = fp64_rows(&q, &k, &v, None, if keys < LONGEST { 1 } else { 8 })?;
-        let name = format!("packed K/V, {rows} rows of {keys} keys");
-        let fused =
-            glimmer_row_choice::attend(Mode::Bf16, [&q, &k, &v], None, PROMPT_SCALE, false)?;
-        report(&name, [&now, &before], &fused, &exact)?;
+        report(&name, [&now, &before], &run(false)?, &exact)?;
         clear_cache();
+    }
+    cancelled(&mut normal)
+}
+
+/// A piece that is cancelled between two launches leaves the first one submitted. After a wait the next
+/// piece has the bits that it has alone.
+fn cancelled(normal: &mut dyn FnMut(&[i32]) -> crate::Result<Array>) -> crate::Result<()> {
+    use mlx_layers::{
+        attention::{AttentionOp, AttnMask},
+        prompt_attention::count_launches,
+    };
+    let q = normal(&[1, 32, 96, 128])?;
+    let (k, v) = (normal(&[1, 2, 4096, 128])?, normal(&[1, 2, 4096, 128])?);
+    let run = |allowed: usize| {
+        let checks = std::cell::Cell::new(0);
+        let check = || {
+            checks.set(checks.get() + 1);
+            match checks.get() <= allowed {
+                true => Ok(()),
+                false => Err("cancelled".into()),
+            }
+        };
+        count_launches(Some(1), || {
+            AttentionOp::attend_prompt(&q, &k, &v, PROMPT_SCALE, AttnMask::Causal, check)
+        })
+    };
+    let (alone, launches) = run(3);
+    assert_eq!(launches, 3);
+    let alone = to_f32_host(&alone?)?;
+    for allowed in 0..3 {
+        let (out, launches) = run(allowed);
+        assert!(out.unwrap_err().to_string().contains("cancelled"));
+        assert_eq!(launches, allowed as u64);
+        crate::primitives::synchronize_stream(&mlx_rs::Stream::task_local_or_default())?;
+        assert_eq!(to_f32_host(&run(3).0?)?, alone, "after {allowed} launches");
     }
     Ok(())
 }

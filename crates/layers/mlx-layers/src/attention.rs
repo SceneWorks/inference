@@ -468,6 +468,31 @@ pub type FusedCallHook<'a> = &'a dyn Fn(&Array, &Array, &Array);
 /// Single production MLX attention operator (`BACK-2`).
 pub struct AttentionOp;
 
+/// The launches `build` of `rows` rows, `step` at a time, joined along the rows. If there are several, each
+/// has a command buffer of its own, at most one is unfinished while the next is built, and `check` can stop
+/// the pass before any of them.
+fn submit_parts(
+    rows: i32,
+    step: i32,
+    check: impl Fn() -> Result<()>,
+    build: impl Fn(std::ops::Range<i32>) -> Result<Array>,
+) -> Result<Array> {
+    let mut unfinished = crate::exec_policy::Unfinished::new(1);
+    let mut parts = Vec::new();
+    for first in (0..rows).step_by(step as usize) {
+        check()?;
+        let out = build(first..first.saturating_add(step).min(rows))?;
+        if step < rows {
+            unfinished.submit([&out], &out)?;
+        }
+        parts.push(out);
+    }
+    if parts.len() == 1 {
+        return Ok(parts.remove(0));
+    }
+    Ok(concatenate_axis(&parts.iter().collect::<Vec<_>>(), 2)?)
+}
+
 impl AttentionOp {
     /// Unified entry point dispatching [`AttnInputs`] under [`AttnPolicy`].
     pub fn attend(inputs: AttnInputs<'_>, policy: AttnPolicy<'_>) -> Result<Array> {
@@ -1821,41 +1846,58 @@ impl AttentionOp {
             AttnMask::SlidingCausal { window } => window,
             _ => i32::MAX,
         };
-        if values.shape() != keys.shape() {
+        let stored = crate::prompt_attention::Stored::Dense([keys, values]);
+        Self::prompt_launches(queries, stored, scale, window, check)
+    }
+
+    /// [`Self::attend_prompt`] over all tokens of a Glimmer cache's packed Q4 K/V: the codes and the table
+    /// of [`crate::glimmer_attention::attention`]. The result is that over the unpacked K/V, bit for bit.
+    pub fn attend_prompt_q4(
+        queries: &Array,
+        [codes, table]: [&Array; 2],
+        scale: f32,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<Array> {
+        let stored = crate::prompt_attention::Stored::Packed([codes, table]);
+        Self::prompt_launches(queries, stored, scale, i32::MAX, check)
+    }
+
+    fn prompt_launches(
+        queries: &Array,
+        stored: crate::prompt_attention::Stored<'_>,
+        scale: f32,
+        window: i32,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<Array> {
+        use crate::prompt_attention::Stored;
+        let [first, second] = stored.arrays();
+        let (&[_, _, rows, _], &[_, _, width, _]) = (queries.shape(), first.shape()) else {
+            return Err("invalid prompt attention shapes".into());
+        };
+        if second.shape().get(2) != Some(&width) {
             return Err("invalid prompt attention shapes".into());
         }
         // The keys start with the first one that a row of the piece sees, so older keys that a cache
         // still holds cannot move the blocks of keys.
-        let (rows, width) = (queries.shape()[2], keys.shape()[2]);
         let start = (width.saturating_sub(rows) + 1)
             .saturating_sub(window)
             .max(0);
         // A launch of whole blocks of rows repeats the bits those rows have in one launch: their first
         // key stays where it is, and they never see the keys left out after their last one.
         let step = crate::prompt_attention::launch_rows(width - start);
-        let mut unfinished = crate::exec_policy::Unfinished::new(1);
-        let mut pieces = Vec::new();
-        for first in (0..rows).step_by(step as usize) {
-            check()?;
-            let end = first.saturating_add(step).min(rows);
-            let tokens = start..width - (rows - end);
-            let out = crate::prompt_attention::attention(
-                &queries.try_index((.., .., first..end, ..))?,
-                &keys.try_index((.., .., tokens.clone(), ..))?,
-                &values.try_index((.., .., tokens, ..))?,
+        submit_parts(rows, step, check, |part| {
+            let seen = |a: &Array| a.try_index((.., .., start..width - (rows - part.end), ..));
+            let seen = [seen(first)?, seen(second)?];
+            crate::prompt_attention::attention(
+                &queries.try_index((.., .., part, ..))?,
+                match stored {
+                    Stored::Dense(_) => Stored::Dense(seen.each_ref()),
+                    Stored::Packed(_) => Stored::Packed(seen.each_ref()),
+                },
                 scale,
                 window,
-            )?;
-            if step < rows {
-                // Each has a command buffer of its own, and a cancelled prompt stops between them.
-                unfinished.submit([&out], &out)?;
-            }
-            pieces.push(out);
-        }
-        if pieces.len() == 1 {
-            return Ok(pieces.remove(0));
-        }
-        Ok(concatenate_axis(&pieces.iter().collect::<Vec<_>>(), 2)?)
+            )
+        })
     }
 
     /// Kernel-aware LLM attention over `[B, H, Sq, D]` with native GQA and prefill tiling
@@ -3443,5 +3485,33 @@ mod pag_rows_tests {
         println!(
             "\nMODEL_INFERENCE_BODY_COMPLETED attention::pag_rows_tests::shared_pag_rows_are_bit_identical_to_the_retired_pag_prefix_split"
         );
+    }
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+
+    #[test]
+    fn a_prompt_piece_stops_between_two_launches() -> Result<()> {
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let built = std::cell::RefCell::new(Vec::new());
+            let run = |allowed: usize| {
+                built.take();
+                let check = || match built.borrow().len() < allowed {
+                    true => Ok(()),
+                    false => Err("cancelled".into()),
+                };
+                submit_parts(70, 32, check, |part| {
+                    built.borrow_mut().push([part.start, part.end]);
+                    Ok(Array::zeros::<f32>(&[1, 1, part.end - part.start, 2])?)
+                })
+            };
+            assert_eq!(run(3)?.shape(), [1, 1, 70, 2]);
+            assert_eq!(built.take(), [[0, 32], [32, 64], [64, 70]]);
+            assert!(run(1).unwrap_err().to_string().contains("cancelled"));
+            assert_eq!(built.take(), [[0, 32]]);
+            Ok(())
+        })
     }
 }

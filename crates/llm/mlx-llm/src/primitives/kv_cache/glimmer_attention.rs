@@ -1,6 +1,6 @@
-//! Global Glimmer INT4 attention. One kernel reads the packed K/V in place, for the rows of a decode step
-//! and of a prompt. A padded batch and the CPU visit each packed key tile in absolute order and merge
-//! its unnormalized probabilities into FP32 row sums.
+//! Global Glimmer INT4 attention. One kernel reads the packed K/V of a decode step's rows in place, and
+//! another those of a piece of a prompt. A padded batch and the CPU visit each packed key tile in absolute
+//! order and merge its unnormalized probabilities into FP32 row sums.
 use super::{ContiguousKvCache, GlimmerPackedKv, PackedAttentionMask};
 use crate::error::{Error, Result};
 use core_llm::glimmer::{int4::KV_TILE, HEAD_DIM, KV_HEADS, NUM_HEADS};
@@ -71,10 +71,17 @@ impl ContiguousKvCache {
         )?;
         crate::decode::cancel::check_prefill()?;
         let rows = self.append_glimmer_global(layer, k, v)?;
-        let in_place = reads_in_place(by_row, additive.is_some());
+        let in_place = reads_in_place(by_row, queries, additive.is_some());
         #[cfg(test)]
         IN_PLACE.with_borrow_mut(|seen| seen.push(in_place));
-        if in_place && mlx_layers::glimmer_attention::available() {
+        // A piece of a prompt is cut by position, so every prefill of it has the same rows.
+        let piece = crate::models::llama::PrefillPiece::active() && !by_row && additive.is_none();
+        use mlx_layers::attention::{AttentionOp, AttnMask};
+        if piece && batch == 1 && AttentionOp::has_prompt_kernel(q, AttnMask::Causal) {
+            let check = || crate::decode::cancel::check_prefill().map_err(Into::into);
+            let stored = [&rows.codes, &rows.metadata];
+            Ok(AttentionOp::attend_prompt_q4(q, stored, scale, check)?)
+        } else if in_place && mlx_layers::glimmer_attention::available() {
             rows.attend_in_place(q, start, scale, q.dtype())
         } else if by_row {
             rows.attend_by_row(q, start, scale, q.dtype())
@@ -85,11 +92,11 @@ impl ContiguousKvCache {
     }
 }
 
-/// Whether the rows of this pass take the kernel that reads packed K/V in place. Every row does, so a
-/// step, a block, a group and a piece of a prompt give it the same bits. Only a padded batch has a mask,
-/// which the kernel cannot read.
-fn reads_in_place(by_row: bool, masked: bool) -> bool {
-    by_row || !masked
+/// Whether the rows of this pass take the kernel that reads packed K/V in place: a block or a group, and
+/// the one row of an ordinary step, whose attention must have the same bits. A piece of a prompt takes the
+/// prompt kernel before this is asked, and a padded batch has a mask.
+fn reads_in_place(by_row: bool, queries: i32, masked: bool) -> bool {
+    by_row || (queries == 1 && !masked)
 }
 
 #[cfg(test)]
@@ -214,18 +221,6 @@ fn launches(cached: usize, queries: usize) -> (Vec<std::ops::Range<i32>>, usize)
         .map(|a| a as i32..queries.min(a + rows) as i32)
         .collect();
     (parts, TILE_BYTES / (rows * ROW_BYTES))
-}
-
-/// The most bytes of sums that MLX can hold for the launches of a pass: those of the unfinished ones, of
-/// one that has finished but whose buffers Metal has not returned, and of a shorter last one, which gets
-/// a buffer of its own.
-#[cfg(test)]
-pub(crate) fn in_place_bytes(cached: usize, queries: usize) -> usize {
-    let (parts, most) = launches(cached, queries);
-    let mut rows: Vec<_> = parts.iter().map(|part| part.len()).collect();
-    let last = rows.pop().unwrap_or(0);
-    let held = last + rows.iter().take(most + 1).sum::<usize>();
-    held * mlx_layers::glimmer_attention::ROW_BYTES
 }
 
 impl GlimmerPackedKv {
@@ -365,14 +360,19 @@ pub(crate) mod probe;
 mod tests {
     use super::*;
 
+    /// A row has the kernel of its ordinary step in every shape that decoding gives it.
     #[test]
-    fn only_a_padded_batch_leaves_the_kernel_that_reads_in_place() {
-        for (by_row, masked, expected) in [
-            (false, false, true),
-            (true, false, true),
-            (false, true, false),
+    fn decode_rows_read_packed_keys_in_place_and_prompts_do_not() {
+        for (by_row, queries, masked, expected) in [
+            (false, 1, false, true),
+            (true, 1, false, true),
+            (true, 13, false, true),
+            (false, 2, false, false),
+            (false, 512, false, false),
+            (false, 1, true, false),
         ] {
-            assert_eq!(reads_in_place(by_row, masked), expected);
+            let what = format!("{by_row} {queries} {masked}");
+            assert_eq!(reads_in_place(by_row, queries, masked), expected, "{what}");
         }
     }
 
@@ -385,10 +385,6 @@ mod tests {
             (17_161, 13, 1),
             (17_161, 40, 2),
             ((1 << 20) - 13, 13, 4),
-            // Pieces of a prompt.
-            (0, 128, 6),
-            (17_161, 265, 12),
-            ((1 << 20) - 512, 512, 128),
         ] {
             let (parts, most) = launches(cached, queries);
             assert_eq!(parts.len(), count, "{cached} {queries}");

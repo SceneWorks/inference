@@ -227,11 +227,9 @@ pub(in crate::provider) fn workspace(mode: Mode, active: usize, keys: u64) -> Op
         ]);
     }
     // A prefill waits for the weight tiles of a matrix before the next one, so the tiles of one layer are
-    // alive at a time. Attention reads packed K/V in place, in launches whose sums have two megabytes a
-    // row. Those of a piece fit beside the weight tiles, which MLX may keep in its cache
-    // (`glimmer_int4_prompt_attention_fits_the_price`). A padded batch unpacks K/V tiles, up to seven of
-    // them unfinished, inside the attention bytes below. A step holds a few layers' rows and their
-    // attention sums. Waiting frees a tile's buffers but leaves them in MLX's cache until the periodic
+    // alive at a time. Its attention reads packed K/V in place and holds only its result. A padded batch
+    // unpacks K/V tiles, up to seven of them unfinished, inside the attention bytes below. A step holds a
+    // few layers' rows and, for each row, two megabytes of attention sums. Waiting frees a tile's buffers but leaves them in MLX's cache until the periodic
     // release. Tiles that repeat their size reuse them, and those of the last keys grow with the reply.
     // `drafted_steps_stay_inside_the_price` counts both.
     let Mode::Int4 { activation, kv } = mode else {

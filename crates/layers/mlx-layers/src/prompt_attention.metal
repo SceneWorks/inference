@@ -57,11 +57,59 @@ inline void prompt_load(const device bfloat16_t* from, int64_t row_stride, int64
   }
 }
 
-// q: [1, heads, rows, DIM]   k, v: [1, K/V heads, tokens, DIM]   out: [1, heads, rows, DIM]
+// The K/V of a K/V head, `[1, K/V heads, tokens, DIM]`. `load` reads `found` tokens from `at` on.
+struct PromptKeys {
+  const device bfloat16_t* k;
+  const device bfloat16_t* v;
+  const constant int64_t* k_strides;
+  const constant int64_t* v_strides;
+
+  template <bool VALUES>
+  void load(int head, int at, int found, threadgroup bfloat16_t* to, int thread_index) const {
+    const device bfloat16_t* from = VALUES ? v : k;
+    const constant int64_t* strides = VALUES ? v_strides : k_strides;
+    prompt_load<KEYS, !VALUES>(from + head * strides[1] + at * strides[2], strides[2], strides[3], found, to,
+                               thread_index);
+  }
+};
+
+// The same K/V as a Glimmer cache packs them to Q4: for each head and token, the codes of K and then of V,
+// and for each 32 elements an FP16 scale and offset. A value unpacks as in `glimmer_int4.metal`:
+// `(code + offset) * scale` in FP32 steps, rounded to BF16. So the sums are those over unpacked K/V.
+struct PackedPromptKeys {
+  const device uint8_t* codes;
+  const device float16_t* table;
+  const constant int64_t* code_strides;
+  const constant int64_t* table_strides;
+
+  template <bool VALUES>
+  void load(int head, int at, int found, threadgroup bfloat16_t* to, int thread_index) const {
+    constexpr int GROUP = 32;
+    constexpr int RUN = KEYS * DIM / THREADS;
+    static_assert(GROUP % RUN == 0, "a run has one scale");
+    const int row = thread_index * RUN / DIM;
+    const int first = thread_index * RUN % DIM;
+    const int stored = first + (VALUES ? DIM : 0);
+    const bool present = row < found;
+    // The rows after the last token are zeros. They read the block's first token instead.
+    const int token = at + (present ? row : 0);
+    const device uint8_t* code = codes + head * code_strides[1] + token * code_strides[2] + stored / 2;
+    const device float16_t* entry =
+        table + head * table_strides[1] + token * table_strides[2] + stored / GROUP * 2;
+    const float scale = present ? float(entry[0]) : 0.0f;
+    const float offset = present ? float(entry[1]) : 0.0f;
+    PROMPT_UNROLL for (int i = 0; i < RUN; ++i) {
+      const uint pair = code[i / 2];
+      const float x = (float(i % 2 == 0 ? pair & 15 : pair >> 4) + offset) * scale;
+      to[VALUES ? row * DIM + first + i : (first + i) * KEYS + row] = static_cast<bfloat16_t>(x);
+    }
+  }
+};
+
+// q: [1, heads, rows, DIM]   out: [1, heads, rows, DIM]
 // The last row sees every token and each row before it one token less. A row sees at most `window` keys.
-inline void prompt_attention(const device bfloat16_t* q, const constant int64_t* q_strides,
-                      const device bfloat16_t* k, const constant int64_t* k_strides,
-                      const device bfloat16_t* v, const constant int64_t* v_strides,
+template <typename Keys>
+void prompt_attention(const device bfloat16_t* q, const constant int64_t* q_strides, const Keys store,
                       float scale, int window, int heads, int kv_heads, int rows, int tokens,
                       device bfloat16_t* out, threadgroup bfloat16_t* queries, threadgroup bfloat16_t* keys,
                       int head, int block, int simd_group, ushort lane) {
@@ -69,8 +117,6 @@ inline void prompt_attention(const device bfloat16_t* q, const constant int64_t*
   const int kv_head = head / (heads / kv_heads);
   const int first = block * QUERIES;
   const int held = metal::min(QUERIES, rows - first);
-  k += kv_head * k_strides[1];
-  v += kv_head * v_strides[1];
   scale *= M_LOG2E_F;
 
   // The lane's place in a fragment, as MLX lays one out.
@@ -97,7 +143,7 @@ inline void prompt_attention(const device bfloat16_t* q, const constant int64_t*
   for (int at = first_key / KEYS * KEYS; at <= last_own; at += KEYS) {
     const int found = metal::min(KEYS, tokens - at);
     threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    prompt_load<KEYS, true>(k + at * k_strides[2], k_strides[2], k_strides[3], found, keys, thread_index);
+    store.template load<false>(kv_head, at, found, keys, thread_index);
     threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
     float2 scores[KEYS / FRAG] = {float2(0.0f), float2(0.0f)};
@@ -118,7 +164,7 @@ inline void prompt_attention(const device bfloat16_t* q, const constant int64_t*
     }
 
     threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    prompt_load<KEYS, false>(v + at * v_strides[2], v_strides[2], v_strides[3], found, keys, thread_index);
+    store.template load<true>(kv_head, at, found, keys, thread_index);
 
     const float next = metal::max(metal::max(peak, prompt_row_max(scores[0])), prompt_row_max(scores[1]));
     const float2 weights[2] = {metal::fast::exp2(scores[0] - next), metal::fast::exp2(scores[1] - next)};

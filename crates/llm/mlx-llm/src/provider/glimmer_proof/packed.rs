@@ -1433,18 +1433,14 @@ fn check_kernels(mode: Mode) {
 }
 
 /// The launches of the prompt kernel in [`super::restored_prefill`]. It runs every piece twice: all of
-/// them cold, then the prefix and the last one. Each layer with BF16 K/V takes the kernel once for a
-/// piece while a launch holds a whole piece.
-fn prompt_launches(mode: Mode, tokens: usize) -> u64 {
-    let layers = match mode.kv(g::Attention::Global) {
-        Kv::Int4 => g::NUM_LAYERS - g::NUM_LAYERS.div_ceil(4),
-        _ => g::NUM_LAYERS,
-    };
+/// them cold, then the prefix and the last one. Each layer takes the kernel once for a piece while a
+/// launch holds a whole piece.
+fn prompt_launches(tokens: usize) -> u64 {
     assert!(
         tokens <= 16_384,
         "a piece of {tokens} tokens takes several launches"
     );
-    (2 * glimmer::prefill_pieces(true, 0, tokens).len() * layers) as u64
+    (2 * glimmer::prefill_pieces(true, 0, tokens).len() * g::NUM_LAYERS) as u64
 }
 
 pub(super) fn run() {
@@ -1561,7 +1557,7 @@ pub(super) fn run() {
             let (cold, launches) = mlx_layers::prompt_attention::count_launches(None, || {
                 super::restored_prefill(&provider, case)
             });
-            assert_eq!(launches, prompt_launches(*mode, case.input_ids.len()));
+            assert_eq!(launches, prompt_launches(case.input_ids.len()));
             println!("Glimmer {name} prefills launched the prompt kernel {launches} times");
             resident.push((case, least, cold));
         }

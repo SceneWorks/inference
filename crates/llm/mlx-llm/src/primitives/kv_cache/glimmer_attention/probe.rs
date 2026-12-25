@@ -345,29 +345,15 @@ impl Piece {
         })
     }
 
-    /// Rows `range` after the keys before them.
-    fn rows(&mut self, range: std::ops::Range<i32>) -> Result<Array> {
-        self.cache.truncate(self.cached + range.start)?;
-        let cut = |x: &Array| x.try_index((.., .., range.clone(), ..));
-        let (q, k, v) = (cut(&self.q)?, cut(&self.kv[0])?, cut(&self.kv[1])?);
+    pub(crate) fn run(&mut self) -> Result<Array> {
+        self.cache.truncate(self.cached)?;
         let causal = PackedAttentionMask::Causal;
+        let [k, v] = &self.kv;
+        let _piece = crate::models::llama::PrefillPiece::begin();
         Ok(self
             .cache
-            .glimmer_attention(0, &q, &k, &v, causal, None, false, self.scale, false)?
+            .glimmer_attention(0, &self.q, k, v, causal, None, false, self.scale, false)?
             .expect("a global layer"))
-    }
-
-    pub(crate) fn whole(&mut self) -> Result<Array> {
-        self.rows(0..self.q.shape()[2])
-    }
-
-    /// The last row as a step of its own, after a piece without it.
-    pub(crate) fn last_alone(&mut self) -> Result<Array> {
-        let last = self.q.shape()[2] - 1;
-        if last > 0 {
-            self.rows(0..last)?.eval()?;
-        }
-        self.rows(last..last + 1)
     }
 
     /// The queries, and the K and V that the cache holds, unpacked to BF16.

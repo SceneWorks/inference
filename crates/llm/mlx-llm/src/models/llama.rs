@@ -419,7 +419,8 @@ thread_local! {
 }
 
 /// While it lives, the target passes of this thread are one piece of a prompt that Glimmer's
-/// runtime cut by position. On MLX Q8 their packed products take MLX's kernel for several rows.
+/// runtime cut by position. Their attention takes the prompt kernel, whose rows have other bits than
+/// those of a decode step. On MLX Q8 their packed products also take MLX's kernel for several rows.
 /// Only the runtime can say so: a piece of one token has the shape of a decode step.
 ///
 /// It also holds the packed products that the piece has submitted and not waited for.
@@ -436,7 +437,7 @@ impl PrefillPiece {
         }
     }
 
-    fn active() -> bool {
+    pub(crate) fn active() -> bool {
         PREFILL_PIECE.with_borrow(Option::is_some)
     }
 
@@ -5280,7 +5281,8 @@ impl LlamaAttention {
                 AttentionOp::attend_grouped_fp32(q, k, v, self.scale, mask, by_row, check)?
             });
         }
-        // MLX's fused attention has reduced products on an M5, for every piece of more than one row.
+        // MLX's fused attention has reduced products on an M5, for every piece of more than eight rows. The
+        // route follows from the piece, not from its rows.
         if PrefillPiece::active() && !by_row && fixed_order(self.product_mode()) {
             use mlx_layers::attention::AttentionOp;
             let mask = mask.to_layers();
@@ -6847,8 +6849,8 @@ mod tests {
     }
 
     /// The products are recorders; the CPU reads a few keys of zeros. The rows of a block decode the
-    /// keys of their own steps, so the tiles show whether the packed attention got the choice. All of
-    /// them choose the kernel that reads packed keys in place, which the CPU does not have.
+    /// keys of their own steps, so the tiles show whether the packed attention got the choice. A lone
+    /// step, a block and a group choose the kernel that reads packed keys in place, a prompt does not.
     #[test]
     fn glimmer_int4_global_attention_takes_the_row_choice_of_its_layer() -> Result<()> {
         mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
@@ -6890,7 +6892,8 @@ mod tests {
                 assert_eq!(out?.shape(), x.shape());
                 let decoded = ContiguousKvCache::take_decoded_tiles();
                 assert_eq!(decoded, tiles, "{narrowing:?}");
-                assert_eq!(crate::primitives::kv_cache::take_in_place(), [true]);
+                let block = narrowing == MaskNarrowing::CausalByRow;
+                assert_eq!(crate::primitives::kv_cache::take_in_place(), [block]);
             }
             let ropes = RopeTables::uniform(unread.clone(), unread.clone());
             for group in 1..=3 {

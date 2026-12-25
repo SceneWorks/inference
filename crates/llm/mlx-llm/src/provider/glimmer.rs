@@ -1494,10 +1494,12 @@ mod tests {
         }
     }
 
-    /// A prompt that is cancelled at its first attention, after three submitted products, and one whose
-    /// product fails wait once for the stream and return their own error. The CPU computes a few zeros.
+    /// An MLX Q8 prompt that is cancelled at its first attention, after three submitted products, and one
+    /// whose product fails wait once for the stream and return their own error. The CPU computes a few
+    /// zeros. The other builds have the same wait. Here a pass stops after a submission, as between two
+    /// launches of attention (`a_prompt_piece_stops_between_two_launches`), which the CPU does not have.
     #[test]
-    fn a_failed_glimmer_q8_pass_waits_for_its_unfinished_work() {
+    fn a_failed_glimmer_pass_waits_for_its_unfinished_work() {
         use crate::models::llama::glimmer_row_choice::lazy_model;
         mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
             let model = crate::provider::tests::synthetic_causal_model(8, 1, 2, 1, 4);
@@ -1534,6 +1536,25 @@ mod tests {
                 // The first attention had its keys already, or there was no product of them.
                 assert_eq!(cache.offset(), if cancelled { 5 } else { 0 });
             }
+            let late = core_llm::CancelFlag::new();
+            let _watch = crate::decode::cancel::watch_prefill(&late);
+            let launch = Array::zeros::<f32>(&[4]).unwrap();
+            ENDS.set(Some(Vec::new()));
+            let out = runtime.for_each_tile(
+                &model,
+                &[1; 5],
+                &[],
+                0,
+                vec![prefill_pieces(true, 0, 5)],
+                |_, _| Ok(()),
+                |_, _| {
+                    mlx_rs::transforms::async_eval([&launch])?;
+                    late.cancel();
+                    crate::decode::cancel::check_prefill()
+                },
+            );
+            assert!(matches!(out, Err(crate::Error::Canceled)));
+            assert_eq!(ENDS.take().unwrap(), [EndPrefill::Wait]);
         });
     }
 
