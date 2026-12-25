@@ -50,14 +50,12 @@ pub(crate) fn rows_from(a: &Array, start: i32, axis: i32) -> Result<Array> {
 
 /// The capacity of K/V arrays that hold `rows` context and block rows, of which `block` are the
 /// block's. A step writes them into new arrays. MLX cannot reuse an array of an earlier step for a
-/// larger one, so Glimmer's grow by whole blocks ([`window_room`]). Its price holds that room.
+/// larger one, so they grow by whole blocks ([`window_room`]), up to the window if the draft has one.
+/// Only Glimmer's price holds that room: the shared one counts one copy of the exact rows.
 pub(crate) fn kv_room(cfg: &BlockDraftConfig, rows: i32, block: i32) -> i32 {
-    match cfg.context_rows() {
-        Some(keep) if glimmer_arithmetic(cfg) => {
-            window_room(rows, keep as i32 + block, KV_BLOCK_TOKENS)
-        }
-        _ => rows,
-    }
+    let window = cfg.context_rows().and_then(|k| i32::try_from(k).ok());
+    let width = window.map_or(i32::MAX, |k| k.saturating_add(block));
+    window_room(rows, width, KV_BLOCK_TOKENS)
 }
 
 /// `parts` in turn along the K/V's row axis, then zeros up to `room` rows.
