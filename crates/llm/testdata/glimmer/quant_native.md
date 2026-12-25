@@ -251,6 +251,16 @@ either version had been made. Every limit
 below comes from the arithmetic, not from an observed native error. A change to a
 bound, case, layer or control after a run needs a recorded reason and a new run.
 
+The second version (`glimmer-w4a8-steps-v2`, 2026-12-24) adds layer 37, eight rows of
+every layer, the embedding, the final norm, the output head and the binding of the
+whole-model rows. Both runs of the first version had passed. The reason is that this
+check now carries the weight of the whole-model limits, so a wrong tensor or scale in
+a layer that it does not see would go unnoticed. The added bounds were derived and
+committed before any native value was compared with them. Two whole-model misses were
+known: `window.tap37` (`w4a8-q4kv`, run 51697350084, 15.75 against 12.88) and
+`tool.tap37` (`w4a8-bf16kv`, run 51697359775, 17.75 against 10.17). Step receipts of
+the first version no longer count.
+
 ### Whole-model limits replaced by this check
 
 On 2026-12-24 the owner decided that, for the two Candle CUDA W4A8 modes
@@ -262,15 +272,25 @@ v1 limits do not reliably catch the RoPE defect described above.
 One v1 miss was known before the grading code for this decision was written. Run
 51697350084 (`w4a8-q4kv`, source `e25d851de`) completed its native body and missed
 one limit: `window.tap37` row 0, `max_abs` 15.75 against 12.878. The decision is
-older than that miss. That run stays refused, and a new source needs new runs.
+older than that miss. A second miss, `tool.tap37` of `w4a8-bf16kv` in run 51697359775
+(17.75 against 10.17), was known before the second version of this check. Both runs
+stay refused, and a new source needs new runs.
 
 The whole-model proof of these two modes now works as follows:
 
 - It computes every v1 value and lists every v1 miss in `result.whole_model_misses`.
   A miss of a logit or tap limit does not refuse by itself.
 - Its receipt has `accepted: false` and `whole_model_limits` with `verdict: replaced`
-  and `requires: glimmer-w4a8-steps-v1`. It counts only together with an accepted step
-  receipt. The [release check](../../../../release/glimmer-consumer.md) requires both.
+  and `requires: glimmer-w4a8-steps-v2`. It counts only together with an accepted step
+  receipt. The [release check](../../../../release/glimmer-consumer.md) requires both,
+  and requires the SHA-256 digest of every whole-model matrix to be equal in the two
+  runs. A step capture can take another code path than production, for example separate
+  query and key kernels in place of a joined one. Equal rows show that the path it
+  checked gives the output that production gives.
+- Both runs must use the same card model, because equal rows are not expected across
+  models. The receipts record the card's UUID and total memory, not its model, so the
+  release check cannot test this directly. Both permitted cards are the same model, and
+  another card is likely to fail the row comparison.
 - It takes no `limits_reference`.
 - Missing, extra, misshapen, nonfinite and all-zero rows, identity, hashes,
   generation, cancellation, cache, device and memory checks refuse as before.
@@ -297,8 +317,9 @@ The policies `glimmer-w4a8-steps-gpu0-v1` and `glimmer-w4a8-steps-gpu1-v1` accep
 resident Candle CUDA INT4 `w4a8-bf16kv` and `w4a8-q4kv`. The native test runs its
 ordinary seven frozen cases, with ordinary prefill chunks and one-token forced
 steps, and copies operands without changing them. The guarded PyTorch process then
-checks them. Layer 49 is a whole-model tap: its captured predictor rows must equal
-the ordinary tap byte for byte.
+checks them. Layers 37 and 49 are whole-model taps: their captured predictor rows must
+equal the ordinary taps byte for byte. The captured image and video rows of the first
+decoder input must equal the ordinary `projection` rows in the same way.
 
 | Case | Checked positions (end excluded) |
 | --- | --- |
@@ -310,16 +331,36 @@ the ordinary tap byte for byte.
 | tool | 697-729 |
 | schema | 183-215 |
 
-The layers are 0 and 49 (local attention, window 2048, RoPE) and 3 and 51 (global
+The layers are 0, 37 and 49 (local attention, window 2048, RoPE) and 3 and 51 (global
 attention, no RoPE, Q4 KV in `w4a8-q4kv`). Rotated keys and values are saved for
 every earlier row, so attention uses the real history. Q4 KV codes, scales and
-offsets are checked for every row of layers 3 and 51.
+offsets are checked for every row of the global layers.
+
+All 52 layers are checked for the short case at positions 153-161: the last three
+prompt rows and the five forced tokens. Each step reads the published weights of its
+own layer, so a wrong tensor, scale or norm in any layer fails there. On these rows the
+input of each layer must equal the output of the layer before, byte for byte, and
+layers 1, 13, 25, 37 and 49 must equal their ordinary taps. Eight rows are used because
+32 rows of every layer would need about 1.3 GiB. The capture holds 962 MiB
+(`w4a8-bf16kv`) or 976 MiB (`w4a8-q4kv`), below the 1 GiB that a test permits.
+
+Two parts outside the decoder layers are checked for every case:
+
+- **Embedding.** The first decoder input of every captured text row is compared with the
+  RMSNorm of the published embedding of its token.
+- **Final norm and output head.** For every predictor row, the final norm is compared
+  with the captured output of layer 51. The head is one more projection with its
+  own codes, scale, bound and rounding count. The logits are the ordinary whole-model
+  logits. The BF16 head output is not captured: it is recovered from each logit, by
+  inverting the cap and the multiplier and rounding to BF16, and the logit must then
+  match that value within the bound below.
 
 ### Exact steps
 
 These must be equal to the sealed quantizer on the native input:
 
-- the activation codes and scale that each of the eight projections multiplied;
+- the activation codes and scale that each of the eight projections and the output
+  head multiplied;
 - the packed KV codes, scales and offsets of the global layers. The check divides by
   a tensor of 15. PyTorch CUDA replaces division by a Python number with
   multiplication by a rounded reciprocal, which can move an FP16 scale by one step.
@@ -341,11 +382,19 @@ Each step is evaluated in FP64 on the native BF16 inputs, giving `y` and a bound
 | attention | score error `g(131)*sum(abs(q*k))/sqrt(128)`, carried through the exponential, each product, both sums over `N` keys (`g(2N+4)`) and the division; tiled Q4 KV adds `ceil(N/256)` exponential rescales |
 | gate, SiLU gate | relative `4u + g(3)` on the activation, its BF16 rounding, then the product |
 | residual, layer output | `u*abs(y)` |
+| logit, `y = 20*tanh(h*m/20)` | relative `(1+g(4))*(1+4u)*(1+u) - 1`, compared in FP32 without a BF16 rounding |
 
 These bounds hold for any summation order. `4u` and `8u` are 2 and 4 ULP, the
-maximum errors that NVIDIA documents for CUDA `expf`, `sinf`, `cosf`, `rsqrtf` (2)
-and `powf` (4). NVIDIA states that those figures come from extensive but not
+maximum errors that NVIDIA documents for CUDA `expf`, `sinf`, `cosf`, `rsqrtf`, `tanhf`
+(2) and `powf` (4). NVIDIA states that those figures come from extensive but not
 exhaustive tests and are not guaranteed.
+
+The logit bound has four roundings before the hyperbolic tangent: the multiplier `m`,
+the reciprocal of the cap, and both products. A relative error `e` of its argument
+changes `tanh` by at most `abs(e)` relative, because `tanh` is concave above zero. The
+tangent itself and the product with the cap follow. The bound is about 5 `u`, or
+`1e-5` at a logit of 20. The final norm uses the RMSNorm bound with its weight as
+stored; the decoder norms add one to theirs.
 
 Q4 KV attention reads K and V decoded from the captured native bytes. The
 unmodified sealed equations also run on the same inputs and must pass the same
@@ -382,8 +431,8 @@ only. NVIDIA does not document the accumulation order. Steps 2 and 3 hold for
 sequential, blocked, lane and tree sums, but not for a fast matrix algorithm that
 forms other sums.
 
-The run makes 352 such native comparisons, so correct code is refused with
-probability below `4e-10` under these assumptions. Without independence, Markov's
+The run makes 823 such native comparisons, so correct code is refused with
+probability below `9e-10` under these assumptions. Without independence, Markov's
 inequality gives only `E` divided by the permitted count, about 0.3 for one
 comparison. The tested correct sums differed on at most 0.06% of values, or 0.62%
 under strong cancellation, which is less than 1/50 of the permitted share.
@@ -395,13 +444,16 @@ in the same process. A control must have at least one refused value in every cas
 layer and position range where it applies, for each step it changes. The run fails
 if even one of those places refuses none.
 
-- RoPE inverse frequencies rounded to BF16: queries and keys of layers 0 and 49.
-- Q4 KV omitted: attention of layers 3 and 51 in `w4a8-q4kv`.
-- Activation codes truncated, not rounded: all eight projections.
-- Activation scale divided by 128, not 127: all eight projections.
-- Activations rounded to BF16 before the product: rounding count, all projections.
-- Accumulator rounded to BF16 before scaling: rounding count, all projections.
-- Weights not rounded to BF16: rounding count, all projections.
+- RoPE inverse frequencies rounded to BF16: queries and keys of the local layers.
+- Q4 KV omitted: attention of the global layers in `w4a8-q4kv`.
+- Activation codes truncated, not rounded: all eight projections and the output head.
+- Activation scale divided by 128, not 127: all eight projections and the output head.
+- Embedding of the next token ID: the first decoder input.
+- Final norm multiplied by `1 + 2^-7`: the final norm.
+- Output multiplier rounded to BF16 (0.196289 for 0.196116): the logits.
+- Activations rounded to BF16 before the product: rounding count, all projections and the output head.
+- Accumulator rounded to BF16 before scaling: rounding count, all projections and the output head.
+- Weights not rounded to BF16: rounding count, all projections and the output head.
 
 A control with a non-finite value is an error, not a refusal.
 
@@ -452,9 +504,10 @@ range, its accumulator control fails and the run stays red.
 
 ### Not covered
 
-- The other 48 decoder layers. They run the same code with other weights.
-- Embedding, final norm, output head and vision tower. The whole-model proof keeps a
-  limit for the vision tower. The other three have only the top token check.
+- The other 47 decoder layers outside positions 153-161 of the short case. They run the
+  same code with other weights.
+- The vision tower. The whole-model proof keeps a limit for it.
+- The logits of rows that are not predictors. No caller reads them.
 - Positions outside the table, except keys, values and Q4 KV bytes as inputs.
 - Batches, padding, verifier and draft paths, and sequential residency.
 - Small attention errors at long context. The attention bound stays worst case. On
@@ -483,7 +536,7 @@ weights. A failed check prints the same report, with `accepted` false, the numbe
 failures and the first 100, to `components.stdout.log`. The failed job keeps that log
 in its diagnostic artifact. The outer `accepted` stays false because this check alone cannot
 qualify the model. The release check reads this result beside the whole-model proof
-of the same source, mode and references.
+of the same source, mode, references and whole-model rows.
 
 ## Candle W8A16 window diagnostic
 

@@ -74,43 +74,81 @@ class Protocol(unittest.TestCase):
 
     def test_native_capture_uses_the_same_cases_spans_and_layers(self):
         text = (ctrl.ROOT / CAPTURE).read_text(encoding='utf-8')
-        rust = {name: (int(total), tuple((int(a), int(b)) for a, b in re.findall(r'\((\d+), (\d+)\)', spans)))
-                for name, total, spans in re.findall(r'\(\s*"(\w+)",\s*(\d+),\s*&\[(.*?)\],?\s*\)', text, re.S)}
-        self.assertEqual(rust, {name: (spans[-1][1], spans) for name, spans in steps.SPANS.items()})
+        rust = {name: (int(total), int(predictors), tuple((int(a), int(b)) for a, b in re.findall(r'\((\d+), (\d+)\)', spans)))
+                for name, total, predictors, spans in re.findall(r'\(\s*"(\w+)",\s*(\d+),\s*(\d+),\s*&\[(.*?)\],?\s*\)', text, re.S)}
+        self.assertEqual(rust, {name: (spans[-1][1], steps.predictors(steps.frozen()[name]), spans) for name, spans in steps.SPANS.items()})
         self.assertEqual(list(rust), list(steps.frozen()))
-        self.assertIn(f'const LAYERS: [usize; 4] = {list(steps.LAYERS)};', text)
+        self.assertIn(f'const LAYERS: [usize; 5] = {list(steps.LAYERS)};', text)
+        self.assertIn(f"const EVERY_LAYER: &[(usize, usize)] = &{list(steps.EVERY_LAYER['short'])};", text)
+        self.assertEqual((list(steps.EVERY_LAYER), list(steps.frozen())[0]), (['short'], 'short'))
         text_config = json.loads((formats.DATA / 'geometry.json').read_bytes())['publisher']['int4']['config']['text_config']
-        self.assertEqual([text_config['layer_types'][i] == 'full_attention' for i in steps.LAYERS],
-                         [steps.layer_global(i) for i in steps.LAYERS])
+        self.assertEqual([kind == 'full_attention' for kind in text_config['layer_types']],
+                         [steps.layer_global(i) for i in range(steps.DECODER_LAYERS)])
+        # Every whole-model tap is captured, and the short predictor rows are captured in every layer.
+        self.assertLessEqual(set(steps.TAPS), set(steps.layers('short')))
+        short, (start, stop) = steps.frozen()['short'], steps.EVERY_LAYER['short'][0]
+        self.assertEqual((stop, start <= stop - steps.predictors(short)), (len(short['position_ids']), True))
         self.assertLess(sum(steps.sizes(True).values()), 1 << 30)
 
     def test_capture_inventory_and_whole_model_binding_are_exact(self):
-        spans, case = {'short': ((0, 2),)}, dict(name='short', input_ids=[5], forced_ids=[6], position_ids=[0, 1])
-        native = dict(request=dict(mode='w4a8-q4kv'), runtime=dict(global_kv='q4'), plan_sha256='d'*64,
-                      inputs=dict(short=dict(input_ids=[5], position_ids=[0, 1])))
-        with (tempfile.TemporaryDirectory() as tmp, mock.patch.object(steps, 'SPANS', spans),
-              mock.patch.object(steps.artifact, 'cases', return_value=[case])):
+        cases = [dict(name='short', input_ids=[5], forced_ids=[6], position_ids=[0, 1], media=[]),
+                 dict(name='image', input_ids=[5], forced_ids=[6], position_ids=[0, 1], media=[dict(token_ranges=[[0, 1]])])]
+        inputs = {case['name']: {key: case[key] for key in ('input_ids', 'position_ids')} for case in cases}
+        with (tempfile.TemporaryDirectory() as tmp, mock.patch.object(steps, 'SPANS', dict.fromkeys(inputs, ((0, 2),))),
+              mock.patch.object(steps, 'EVERY_LAYER', {'short': ((0, 2),)}),
+              mock.patch.object(steps.artifact, 'cases', return_value=cases)):
             root = Path(tmp)
-            (root / 'native.json').write_text(json.dumps(native), encoding='utf-8')
             (root / 'steps').mkdir()
             for name, size in steps.sizes(True).items():
-                (root / 'steps' / name).write_bytes(bytes(size))
-            tap = root / 'steps/short.49.tap'
-            tap.write_bytes(struct.pack('<H', 0x3f80) * (tap.stat().st_size // 2))
-            whole = root / 'short.tap49.native.f32le'
-            whole.write_bytes(struct.pack('<f', 1.) * (tap.stat().st_size // 2))
+                fill = struct.pack('<H', 0x3f80) if name.endswith(('.tap', '.input')) else bytes(2)
+                (root / 'steps' / name).write_bytes(fill * (size // 2))
+            shapes = {f'{case["name"]}.{key}.native.f32le': math.prod(shape)
+                      for case in cases for key, shape in steps.artifact.matrix_shapes(case).items()}
+            self.assertEqual(steps.row_names(), list(shapes))
+            for name, count in shapes.items():
+                (root / name).write_bytes(struct.pack('<f', 1.) * count)
+
+            def record():
+                rows = {name: dict(sha256=steps.artifact.file_digest(root / name)) for name in shapes}
+                (root / 'native.json').write_text(json.dumps(dict(
+                    request=dict(mode='w4a8-q4kv'), runtime=dict(global_kv='q4'), plan_sha256='d'*64, inputs=inputs, rows=rows)),
+                    encoding='utf-8')
+                return {name: row['sha256'] for name, row in rows.items()}
+
+            digests = record()
             ctrl.components.verify_scratch(root)
             ctrl.components.verify_scratch(root)
-            self.assertEqual(json.loads((root / 'runtime.json').read_bytes()), native['runtime'])
-            plan = dict(request=native['request'])
-            steps.verify_binding(plan, 'd'*64, root)
+            self.assertEqual(json.loads((root / 'runtime.json').read_bytes()), dict(global_kv='q4'))
+            plan = dict(request=dict(mode='w4a8-q4kv'))
+            self.assertEqual(steps.verify_binding(plan, 'd'*64, root), digests)
             with self.assertRaisesRegex(ValueError, 'another plan'):
                 steps.verify_binding(plan, 'e'*64, root)
-            # One value: another low BF16 byte, another high byte, or bits below BF16.
-            for bits in (0x3f810000, 0x40800000, 0x3f800001, 0x3f800100):
-                whole.write_bytes(struct.pack('<f', 1.) * (tap.stat().st_size // 2 - 1) + struct.pack('<I', bits))
-                with self.subTest(hex(bits)), self.assertRaisesRegex(ValueError, 'whole-model'):
+
+            def refuse(path, data, message, record_rows=True):
+                original = path.read_bytes()
+                path.write_bytes(data)
+                if record_rows:
+                    record()
+                with self.subTest(path=path.name), self.assertRaisesRegex(ValueError, message):
                     steps.verify_binding(plan, 'd'*64, root)
+                path.write_bytes(original)
+                record()
+
+            # One value: another low BF16 byte, another high byte, or bits below BF16.
+            one = struct.pack('<f', 1.)
+            for name in ('short.tap1', 'short.tap37', 'short.tap49', 'image.tap37', 'image.tap49'):
+                path = root / f'{name}.native.f32le'
+                for bits in (0x3f810000, 0x40800000, 0x3f800001, 0x3f800100):
+                    refuse(path, path.read_bytes()[:-4] + struct.pack('<I', bits), f'whole-model output: {name.replace(".tap", " layer ")}')
+            path = root / 'image.projection.native.f32le'
+            refuse(path, path.read_bytes()[:-4] + struct.pack('<I', 0x3f810000), 'image row 0 is not the vision tower output')
+            for name in ('short.tap13', 'image.logits'):
+                path = root / f'{name}.native.f32le'
+                refuse(path, one * (path.stat().st_size // 4 - 1) + struct.pack('<f', 2.), 'other whole-model rows', record_rows=False)
+            # A layer that no whole-model row covers must still start from the output of the one before.
+            path = root / 'steps/short.20.input'
+            refuse(path, path.read_bytes()[:-2] + bytes(2), 'input of short layer 20 is not the output of layer 19')
+            tap = root / 'steps/short.49.tap'
             tap.write_bytes(bytes(3))
             with self.assertRaisesRegex(ValueError, 'wrong-sized'):
                 steps.verify_scratch(root)
@@ -126,12 +164,16 @@ class Protocol(unittest.TestCase):
             report = dict(schema=steps.SCHEMA, accepted=True, plan_sha256='d'*64, torch='2.11.0+cu130', mode=mode,
                           device_uuid=policy['cudaDeviceUuid'], peak_allocated_bytes=1, peak_reserved_bytes=2, cases=passing(q4),
                           failures=dict(count=0, first=[]), files=dict.fromkeys(steps.sizes(q4), 'e'*64),
+                          rows=dict.fromkeys(steps.row_names(), 'f'*64),
                           samples={f'long.{layer}.{key}': base64.b64encode(bytes(size)).decode()
                                    for layer in steps.LAYERS for key, size in steps.sample_sizes().items()})
             ctrl.components.verify_report(plan, report, 'd'*64, None)
             span = report['cases']['long']['0']['spans']['17135-17167']
             self.assertEqual({key.split('.')[0] for key in span['controls']}, {'rope-bf16', 'codes-truncated', 'scale-128'})
             self.assertEqual('kv-unquantized.attention' in report['cases']['long']['51']['spans']['17135-17167']['controls'], q4)
+
+            def ends(bad, block, span='predictors'):
+                return bad['cases']['window'][block]['spans'][span]
 
             def edit(change):
                 bad = deepcopy(report)
@@ -149,6 +191,16 @@ class Protocol(unittest.TestCase):
                     ('rounding .* weight-fp32 down', lambda r, s: s['rounding']['down']['controls'].update(
                         {'weight-fp32': s['rounding']['down']['permitted']})),
                     ('wrong count: rounding', lambda r, s: s['rounding']['k'].update(expected=s['rounding']['k']['permitted']*.99)),
+                    ('native window layer embedding .* input', lambda r, s: ends(r, 'embedding', '2032-2064')['native']['input'].__setitem__(0, 1)),
+                    ('controls .* next-token.input', lambda r, s: ends(r, 'embedding', '2032-2064')['controls']['next-token.input'].__setitem__(0, 0)),
+                    ('native window layer head .* logits', lambda r, s: ends(r, 'head')['native']['logits'].__setitem__(0, 1)),
+                    ('controls .* multiplier-bf16.logits', lambda r, s: ends(r, 'head')['controls']['multiplier-bf16.logits'].__setitem__(0, 0)),
+                    ('controls .* norm-scaled.norm', lambda r, s: ends(r, 'head')['controls']['norm-scaled.norm'].__setitem__(0, 0)),
+                    ('native short layer 20 .* down.scale', lambda r, s: r['cases']['short']['20']['spans']['153-161']['native']['down.scale'].__setitem__(0, 1)),
+                    ('lacks a layer', lambda r, s: r['cases']['window'].pop('head')),
+                    ('lacks a layer', lambda r, s: r['cases']['short'].pop('20')),
+                    ('evidence', lambda r, s: r['rows'].popitem()),
+                    ('evidence', lambda r, s: r['rows'].update({'window.tap37.native.f32le': 'x'})),
                     ('evidence', lambda r, s: r['files'].popitem()),
                     ('evidence', lambda r, s: r['samples'].update({'long.0.k_rope': ''})),
                     ('evidence', lambda r, s: r['failures'].update(count=1)),
@@ -199,6 +251,7 @@ class Protocol(unittest.TestCase):
             comparison=dict(schema=steps.SCHEMA, accepted=True, plan_sha256=sha, torch='2.11.0+cu130', mode=value['mode'],
                             device_uuid=policy['cudaDeviceUuid'], peak_allocated_bytes=1, peak_reserved_bytes=2, cases=passing(True),
                             failures=dict(count=0, first=[]), files=dict.fromkeys(steps.sizes(True), 'e'*64),
+                            rows=dict.fromkeys(steps.row_names(), 'f'*64),
                             samples={f'long.{layer}.{key}': base64.b64encode(bytes(size)).decode()
                                      for layer in steps.LAYERS for key, size in steps.sample_sizes().items()}))
         with mock.patch.object(ctrl, 'verify_process') as process, mock.patch.object(ctrl, 'verify_supervision') as supervision:
@@ -244,9 +297,12 @@ class Protocol(unittest.TestCase):
                         for row in groups['native'].values():
                             row[0] = 1
             log = io.StringIO()
-            with (tempfile.TemporaryDirectory() as tmp, redirect_stdout(log), mock.patch.object(steps, 'verify_binding'),
+            with (tempfile.TemporaryDirectory() as tmp, redirect_stdout(log), mock.patch.object(steps, 'verify_binding', return_value={}),
                   mock.patch.object(steps, 'load'), mock.patch.object(steps, 'evidence', return_value=dict(files={}, samples={})),
-                  mock.patch.object(steps, 'check_layer', side_effect=[layer for case in cases.values() for layer in case.values()])):
+                  mock.patch.object(steps, 'check_ends', side_effect=[
+                      {key: case[key] for key in ('embedding', 'head')} for case in cases.values()]),
+                  mock.patch.object(steps, 'check_layer', side_effect=[
+                      layer for case in cases.values() for key, layer in case.items() if key.isdigit()])):
                 path = Path(tmp) / 'comparison.json'
                 args = (dict(request=request()), 'd'*64, fake, 'GPU', (text, {}, {}, None, None), Path(tmp), path)
                 if bad:
@@ -365,6 +421,97 @@ class Synthetic(unittest.TestCase):
             result = steps.check_layer(self.q, ref, x, layer, ((start, start+rows),))
         return result['spans'][f'{start}-{start+rows}'], result.get('pack', {})
 
+    def ends(self, vocabulary=2048):
+        """A small embedding, final norm and output head, and what a native decoder would save for them."""
+        torch, q, k = self.torch, self.q, self.HIDDEN
+        text = dict(rms_norm_eps=1e-5, output_multiplier=0.19611613513818404, final_logit_softcapping=20.)
+        weights, dense = {}, {}
+        for name in ('lm_head', 'model.language_model.embed_tokens'):
+            dense[name + '.weight'] = 'BF16', (vocabulary, k)
+            weights[name + '.weight_packed'] = torch.randint(0, 256, (vocabulary, k//2), generator=self.random).byte()
+            weights[name + '.weight_scale'] = (torch.rand(vocabulary, k//256, generator=self.random)*.02 + .005).half()
+            weights[name + '.weight_offset'] = (torch.rand(vocabulary, k//256, generator=self.random) - 8).half()
+        weights['model.language_model.norm.weight'] = 1 + self.normal(k) * .1
+        ref = q.QuantReference(dict(text_config=text, vision_config={}), weights, torch.bfloat16, 'int4', 'w4a8-bf16kv', {})
+        ref.dense = dense
+        x = dict(tap=self.normal(6, k) * 40)
+        x['norm'] = q.rms(x['tap'], 1e-5, weights['model.language_model.norm.weight'])
+        codes, scale = q.per_token_int8(x['norm'])
+        x.update(codes=codes.bfloat16(), scale=scale)
+        x['logits'] = 20. * (ref.linear(x['norm'], 'lm_head').float() * text['output_multiplier'] / 20.).tanh()
+        return ref, x
+
+    def test_embedding_norm_and_head_pass_and_each_defect_fails(self):
+        torch, q = self.torch, self.q
+        ref, x = self.ends()
+        with torch.inference_mode(), mock.patch.object(steps, 'VOCABULARY', 2048):
+            tokens = torch.arange(100, 132)
+            first = q.rms(ref.embedding(tokens), 1e-5)
+            result = steps.check_embedding(q, ref, first, tokens)
+            self.assertEqual((result['native']['input'][0], result['reference']['input'][0]), (0, 0))
+            self.assertGreater(result['controls']['next-token.input'][0], .9 * first.numel())
+            # One row of another token, and one value that is one BF16 step off.
+            bad, off = first.clone(), first.clone()
+            bad[7] = first[8]
+            off[3, 5] = off[3, 5].float() * (1 + 2**-6)
+            for value in (bad, off):
+                self.assertGreater(steps.check_embedding(q, ref, value, tokens)['native']['input'][0], 0)
+
+            def head(**change):
+                return steps.check_head(q, ref, {**x, **change})
+            result = head()
+            self.assertEqual(self.wrong(result['native'] | result['reference']), set())
+            self.assertEqual(self.wrong(result['controls']), set(result['controls']))
+            row = result['rounding']['head']
+            self.assertLessEqual(max(row['native'], row['reference']), row['permitted'])
+            self.assertGreater(min(row['controls'].values()), row['permitted'])
+
+            def logits(value, multiplier=0.19611613513818404, cap=20.):
+                return cap * (value.float() * multiplier / cap).tanh()
+            sealed = ref.linear(x['norm'], 'lm_head')
+            scaled = (x['norm'].float() * (1 + 2**-7)).bfloat16()
+            codes, scale = q.per_token_int8(scaled)
+            other = sealed.clone()
+            other[:, 1:] = sealed[:, :-1]
+            single = sealed.clone()
+            column = single[2].abs().argmax()
+            single[2, column] = single[2, column].float() * 1.25
+            for step, change in (
+                    ('logits', dict(logits=logits(sealed, .1962890625))), ('logits', dict(logits=logits(sealed, cap=20.5))),
+                    ('logits', dict(logits=sealed.float() * .19611613513818404)),
+                    ('head', dict(logits=logits(other))), ('head', dict(logits=logits(single))),
+                    # A consistent run from a scaled norm still differs from the last layer's output.
+                    ('norm', dict(norm=scaled, codes=codes.bfloat16(), scale=scale, logits=logits(ref.linear(scaled, 'lm_head')))),
+                    ('norm', dict(norm=x['tap'])), ('head.codes', dict(codes=x['codes'].flip(-1))), ('head.scale', dict(scale=x['scale']*2))):
+                with self.subTest(step=step, change=sorted(change)):
+                    self.assertIn(step, self.wrong(head(**change)['native']))
+
+    def test_logits_near_the_cap_and_at_zero_stay_inside_the_bound(self):
+        torch = self.torch
+        head = torch.cat((torch.linspace(-400, 400, 4001), torch.tensor([0., 2.**-130]))).bfloat16()[None]
+        multiplier = 0.19611613513818404
+        actual = 20. * (head.float() * multiplier / 20.).tanh()
+        limit = steps.logit_limit(torch, head, multiplier, 20.)
+        self.assertFalse(steps.outside(actual, limit).any())
+        worse = actual.double() * (1 + 2.**-20)
+        self.assertTrue(steps.outside(worse, limit)[head != 0].double().mean() > .99)
+
+    def test_eight_rows_of_every_layer_still_separate_each_control(self):
+        for layer, q4 in ((20, False), (23, True), (23, False)):
+            with self.subTest(layer=layer, q4=q4):
+                ref = self.reference(layer)
+                x = self.capture(ref, layer, 153, rows=8, q4=q4)
+                span, pack = self.check(ref, x, layer, 153, rows=8)
+                self.assertEqual(self.wrong(span['native'] | span['reference'] | pack), set())
+                self.assertEqual(self.wrong(span['controls']), set(span['controls']))
+                for name, row in span['rounding'].items():
+                    self.assertGreater(min(row['controls'].values()), row['permitted'], name)
+                    self.assertLessEqual(max(row['native'], row['reference']), row['permitted'], name)
+                # The weights of another layer fail at every projection.
+                other = self.reference(layer)
+                bad = self.check(other, x, layer, 153, rows=8)[0]
+                self.assertLessEqual(set(steps.INPUT), self.wrong(bad['native']))
+
     def wrong(self, rows):
         return {step for step, (bad, _) in rows.items() if bad}
 
@@ -388,7 +535,7 @@ class Synthetic(unittest.TestCase):
     def test_rope_control_is_refused_in_every_covered_span(self):
         torch, q = self.torch, self.q
         ref = self.reference(0)
-        for start, stop in sorted({span for spans in steps.SPANS.values() for span in spans}):
+        for start, stop in sorted({span for spans in (*steps.SPANS.values(), *steps.EVERY_LAYER.values()) for span in spans}):
             rows = torch.arange(start, stop)
             x = {f'{key}_norm': q.rms(self.normal(stop-start, heads, 128), 1e-5).flatten(1) for key, heads in (('q', 32), ('k', 2))}
             angles, wrong = q.frequencies(rows, 128, 500000.), steps.rounded_rope(q, ref, x, 0, start)

@@ -290,7 +290,7 @@ class StepChecked(Tiny, unittest.TestCase):
                              [("tap37", 0, 1.5, dict(v1=1.)), ("tap37", 1, 3., dict(v1=1.))])
             self.assertEqual((result["cases"][0]["tap37"]["errors"]["max_abs"], result["cases"][0]["tap37"]["limits"]["max_abs"]), (3., 1.))
             self.assertEqual(quant_native.acceptance(self.document["request"]), dict(accepted=False, whole_model_limits=dict(
-                limits="v1", verdict="replaced", requires="glimmer-w4a8-steps-v1")))
+                limits="v1", verdict="replaced", requires="glimmer-w4a8-steps-v2")))
         others = [("mlx", "int4", "w4a8-q4kv"), ("mlx", "int4", "w4a8-bf16kv"), ("candle-cuda", "int4", "w4a16-q4kv"),
                   ("candle-cuda", "int4", "w4a16-bf16kv"), ("candle-cuda", "nvfp4", "mixed-nvfp4kv"),
                   ("candle-cuda", "nvfp4", "mixed-bf16kv"), ("candle-cuda", "candle_q8", "w8a16-bf16kv"), ("mlx", "mlx_q8", "native-bf16kv")]
