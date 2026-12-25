@@ -15,6 +15,11 @@ const GLOBAL: usize = 3;
 /// The keys of one partial result of the kernel for single rows (`DECODE_ATTN_CHUNK`).
 const CHUNK: usize = 64;
 
+/// The rows of a verified block of drafted tokens. They fill one launch of the kernel.
+const VERIFIED: usize = GLIMMER_ATTENTION_ROWS;
+/// The columns of a wrapped ring that are stored before its first one, no multiple of a chunk.
+const WRAPPED: usize = 700;
+
 /// Fixed-seed standard normal values (SplitMix64 and Box-Muller).
 struct Normal(u64);
 
@@ -204,25 +209,29 @@ fn worst<'a>(rows: &'a [Row], of: impl Fn(&'a Row) -> &'a [f64]) -> f64 {
     ratios.fold(f64::NEG_INFINITY, f64::max)
 }
 
-/// Every attention route of the W4A8 modes at `base` earlier keys: a prompt piece of `rows` rows and a
-/// single row, over BF16 K/V and over packed Q4 K/V, and both over the BF16 K/V of a local layer.
-fn compare(device: &Device, base: usize, rows: usize) -> Result<()> {
+/// Every attention route of the W4A8 modes at `base` earlier keys: a prompt piece of `rows` rows, a
+/// verified block of drafted rows and a single row, over BF16 K/V and over packed Q4 K/V, and all of
+/// them over the BF16 K/V of a local layer, in order and in a ring that wraps.
+///
+/// `peak` multiplies the queries, and with them every score. At 8 a few keys carry most of the weight.
+/// The limit is not changed for that: it already follows from the scores.
+fn compare(device: &Device, base: usize, rows: usize, peak: f64) -> Result<()> {
     let layer = recorder_layer([HEADS, KV_HEADS, DIM, 64, 96], &Calls::default())?;
     let Attention::Gqa(mut a) = layer.attn else {
         unreachable!("a grouped-query layer")
     };
     a.scale = (DIM as f32).sqrt().recip();
     let mut normal = Normal(7687);
-    for rows in [rows, 1] {
+    for (rows, prompt) in [(rows, true), (VERIFIED, false), (1, false)] {
         let keys = base + rows;
-        let q = normal.tensor(HEADS, rows, device)?;
+        let q = (normal.tensor(HEADS, rows, device)? * peak)?;
         let (k, v) = (
             normal.tensor(KV_HEADS, keys, device)?,
             normal.tensor(KV_HEADS, keys, device)?,
         );
         let starts = glimmer_attention_starts(base, rows, device)?;
         let check = |name: &str, window: Option<usize>, kv: [&Tensor; 2], out: Tensor| {
-            let part = if rows == 1 { CHUNK } else { PROMPT_KV_TILE };
+            let part = if prompt { PROMPT_KV_TILE } else { CHUNK };
             let operands = [host(&q)?, host(kv[0])?, host(kv[1])?];
             let exact = fp64_rows(&operands, f64::from(a.scale), window, part);
             assert_eq!((out.dims(), out.dtype()), (q.dims(), DType::BF16));
@@ -231,10 +240,13 @@ fn compare(device: &Device, base: usize, rows: usize) -> Result<()> {
             let sums = worst(&exact, |r| &r.partial_sums);
             let weights = worst(&exact, |r| &r.weights);
             println!(
-                "GLIMMER_FP64_ATTENTION {name}, {rows} rows of {keys} keys: beyond FP64 {native:.3} \
+                "GLIMMER_FP64_ATTENTION {name}, {rows} rows of {keys} keys, peak {peak}: beyond FP64 {native:.3} \
                  of the limit, BF16 partial sums {sums:.1}, BF16 weights {weights:.1}"
             );
-            assert!(native <= 1., "{name}, {rows} rows of {keys} keys: {native}");
+            assert!(
+                native <= 1.,
+                "{name}, {rows} rows of {keys} keys, peak {peak}: {native}"
+            );
             assert!(sums > 1., "{name}: BF16 partial sums pass: {sums}");
             assert!(weights > 1., "{name}: BF16 weights pass: {weights}");
             Result::Ok(())
@@ -250,12 +262,12 @@ fn compare(device: &Device, base: usize, rows: usize) -> Result<()> {
             let part = |t: &Tensor| t.narrow(2, keys - kept, kept)?.contiguous();
             let (k, v) = (part(&k)?, part(&v)?);
             a.sliding_window = window.map(|w| w as i32);
-            let out = if rows == 1 {
-                a.attend_glimmer_fixed(&q, &StoredKv::whole(&k, &v)?, base, &starts, None)
-            } else {
+            let out = if prompt {
                 let _prefill = crate::primitives::prefill_scope(true);
                 let causal = MaskNarrowing::Causal;
                 a.attend_glimmer_dense(&q, &k, &v, AttnMask::Causal, causal, mode)
+            } else {
+                a.attend_glimmer_fixed(&q, &StoredKv::whole(&k, &v)?, base, &starts, None)
             };
             let out = __model_proof_output!(out)?;
             let name = if window.is_some() {
@@ -264,6 +276,26 @@ fn compare(device: &Device, base: usize, rows: usize) -> Result<()> {
                 "BF16 K/V"
             };
             check(name, window, [&k, &v], out)?;
+            if window.is_some() && !prompt {
+                // The ring of a local layer: its last columns are stored before its first ones.
+                let wrap = |t: &Tensor| {
+                    let (first, last) = (
+                        t.narrow(2, 0, WRAPPED)?,
+                        t.narrow(2, WRAPPED, kept - WRAPPED)?,
+                    );
+                    Tensor::cat(&[last, first], 2)?.contiguous()
+                };
+                let ring = StoredKv {
+                    keys: wrap(&k)?,
+                    values: wrap(&v)?,
+                    held: HeldColumns {
+                        at: kept - WRAPPED,
+                        len: kept,
+                    },
+                };
+                let out = a.attend_glimmer_fixed(&q, &ring, base, &starts, None)?;
+                check("wrapped local BF16 K/V", window, [&k, &v], out)?;
+            }
         }
         a.sliding_window = None;
         let (config, mut layout) = crate::primitives::step_kv_cache::glimmer_int4_fixture();
@@ -272,9 +304,7 @@ fn compare(device: &Device, base: usize, rows: usize) -> Result<()> {
         }
         let mut cache = StepKvCache::glimmer_int4_growing(config, &layout)?;
         let kv = cache.append_glimmer_global(GLOBAL, &k, &v)?;
-        let out = if rows == 1 {
-            a.attend_glimmer_packed(&q, &kv, base, &starts, None)?
-        } else {
+        let out = if prompt {
             // As the layer's own prompt forward calls it.
             AttentionOp::attend_llm_gqa_tiled(
                 &q,
@@ -285,6 +315,8 @@ fn compare(device: &Device, base: usize, rows: usize) -> Result<()> {
                 (GLIMMER_BLOCK, PROMPT_KV_TILE),
                 |range| Ok(kv.decode_tile(range)?),
             )?
+        } else {
+            a.attend_glimmer_packed(&q, &kv, base, &starts, None)?
         };
         // The packing is lossy, so FP64 sums the keys and values that the codes stand for.
         let tiles = (0..keys).step_by(PROMPT_KV_TILE);
@@ -301,7 +333,9 @@ fn compare(device: &Device, base: usize, rows: usize) -> Result<()> {
 #[ignore = "CUDA compute: run by the validation workflow, not CI"]
 fn glimmer_attention_keeps_fp32_sums_on_cuda() -> Result<()> {
     let device = crate::device::new_cuda_for_test()?;
-    compare(&device, 17_161, GLIMMER_BLOCK)?;
+    for peak in [1., 8.] {
+        compare(&device, 17_161, GLIMMER_BLOCK, peak)?;
+    }
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::llama::tests::glimmer_fp64::glimmer_attention_keeps_fp32_sums_on_cuda");

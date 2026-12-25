@@ -28,6 +28,8 @@ DEVICES = {"mlx": "mlx-metal", "candle-cuda": "candle-cuda"}
 CAPABILITIES = ["image", "video", "atem", "continuation", "always_on_reasoning"]
 ORIGINAL = "native-bf16kv"
 ADAPTED_Q8 = ("mlx", "mlx_q8", ORIGINAL, "adapter")
+# The step check is loose at long contexts. These tests compare the attention of the same modes with FP64 there.
+ATTENTION = {"candle-cuda": "candle-llm/candle_llm/models::llama::tests::glimmer_fp64::glimmer_attention_keeps_fp32_sums_on_cuda"}
 
 
 MIXED_KERNELS = "a run with the kernels of an older Mac and a normal one cannot replace each other"
@@ -213,6 +215,26 @@ def step_receipt(link, build, source, rows):
                 f"the W4A8 step run and the native proof have different whole-model rows, first {name}")
 
 
+def attention_receipt(link, backend, source):
+    """The accepted run of the FP64 attention test of this backend, from the source of the proofs beside it."""
+    from scripts.ci import model_inference_proofs as native
+    link = {name: value for name, value in link.items() if name != "backend"}
+    receipt, raw = artifact(link, actions.WORKFLOW, f'model-proof-{source["revision"]}-{backend}', "receipt.json", None)
+    require(receipt["source"] == source, "wrong FP64 attention source")
+    # A request without a card records the policy that it named beside that of the chosen card.
+    policy = receipt.get("request_resource_policy", receipt["resource_policy"])
+    request = native.request(json.dumps(dict(selection=ATTENTION[backend], policy=policy)), backend)
+    rows = native.select(native.load_registry(), request["selection"], backend)
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        out = root / "native"
+        (out / "00000").mkdir(parents=True)
+        for name, content in raw.items():
+            (out / name).write_bytes(content)
+        result = native.verify_artifacts(out, root, request, source["revision"], rows, backend)
+    require(result["accepted_model_run"] is True, "the FP64 attention run was not accepted")
+
+
 def combination_replay(kind, link):
     # Only the producer knows the raw matrix and rollback member schema.
     # A summary cannot substitute for the producer's authenticated replay.
@@ -346,6 +368,28 @@ def _select_steps(doc, rows):
     return steps
 
 
+def _select_attention(doc, rows, steps):
+    """One run of the FP64 attention test for each backend and source of the step receipts."""
+    links = doc.get("attention_proofs", [])
+    require(isinstance(links, list), "wrong FP64 attention inventory")
+    attention = {}
+    for link in links:
+        require(isinstance(link, dict) and link.get("backend") in ATTENTION, "unknown FP64 attention backend")
+        coordinate({name: value for name, value in link.items() if name != "backend"})
+        scope = (link["backend"], link["source_sha"])
+        require(scope not in attention, "duplicate FP64 attention receipt")
+        attention[scope] = link
+    needed = {(scope[0], link["source_sha"]) for scope, link in steps.items()}
+    for backend, source in sorted(needed - attention.keys()):
+        raise ValueError(f"missing FP64 attention receipt for W4A8 on {backend} at {source}")
+    require(attention.keys() == needed, "an FP64 attention receipt has another source than the W4A8 proofs")
+    ids = [link["artifact_id"] for link in attention.values()]
+    used = [link["artifact_id"] for row in rows.values() for link in row["proofs"].values()]
+    used += [link["artifact_id"] for name in ("step_proofs", "older_mac_proofs") for link in doc.get(name, [])]
+    require(len(set(ids)) == len(ids) and not set(ids) & set(used), "Glimmer artifact reused outside its verified scope")
+    return attention
+
+
 def _select_older(doc, rows):
     """One more generation proof beside that of each MLX build and mode, with the kernels of an older Mac.
     The link marked `"proof": "adapter"` is that of the Q8 build with its adapter alone.
@@ -390,10 +434,12 @@ def _select_older(doc, rows):
     return older
 
 
-def _replay(result, builds, assistants, steps, older):
+def _replay(result, builds, assistants, steps, older, attention):
     from scripts.ci import glimmer_quant_native as native
     sources = {sha: check_revision(sha) for sha in sorted({link["source_sha"] for row in result.values()
                                                          for link in row["proofs"].values()})}
+    for (backend, sha), link in attention.items():
+        attention_receipt(link, backend, sources[sha])
     verified = set()
     artifacts = {}
     for identity, row in result.items():
@@ -443,12 +489,13 @@ def validate(doc, builds, assistants, *, online):
     from scripts.release import glimmer_training as training
     result, required = _select_rows(doc, assistants, candidate=False)
     steps, older = _select_steps(doc, result), _select_older(doc, result)
+    attention = _select_attention(doc, result, steps)
     if not online:
         training.select(doc, result, complete=False)
         return dict.fromkeys(result)
     require(result.keys() == required, f"unqualified Glimmer release, missing {len(required - result.keys())} combinations")
     trainers = training.select(doc, result, complete=True)
-    _replay(result, builds, assistants, steps, older)
+    _replay(result, builds, assistants, steps, older, attention)
     training.replay(trainers, result, assistants)
     return result
 
@@ -464,19 +511,22 @@ def verify_candidate(expected, path):
             and proposed["qualifications"], "empty Glimmer candidate evidence")
     # Compare JSON types as well as values (true must never stand in for 1).
     def inventory_bytes(value):
-        return json.dumps(value | {"qualifications": [], "training_qualifications": [], "step_proofs": [], "older_mac_proofs": []}, sort_keys=True, allow_nan=False)
+        return json.dumps(value | {"qualifications": [], "training_qualifications": [], "step_proofs": [], "older_mac_proofs": [],
+                                   "attention_proofs": []}, sort_keys=True, allow_nan=False)
     require(inventory_bytes(proposed) == inventory_bytes(doc), "candidate changed the sealed Glimmer inventory")
     from scripts.release import glimmer_training as training
     rows, _ = _select_rows(proposed, assistants, candidate=True)
     steps, older = _select_steps(proposed, rows), _select_older(proposed, rows)
+    attention = _select_attention(proposed, rows, steps)
     trainers = training.select(proposed, rows, complete=False)
-    _replay(rows, builds, assistants, steps, older)
+    _replay(rows, builds, assistants, steps, older, attention)
     training.replay(trainers, rows, assistants)
     require(repository_identity(expected) == source and path.read_bytes() == data,
             "candidate evidence or source changed during proof replay")
     return {"source": source, "candidate_sha256": hashlib.sha256(data).hexdigest(),
             "verified_rows": list(rows.values()),
             **({"verified_steps": list(steps.values())} if steps else {}),
+            **({"verified_attention": list(attention.values())} if attention else {}),
             **({"verified_older_mac": list(older.values())} if older else {}),
             **({"verified_training": list(trainers.values())} if trainers else {})}
 

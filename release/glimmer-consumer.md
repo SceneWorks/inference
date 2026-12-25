@@ -78,6 +78,12 @@ in the versioned companion before cutting the candidate.
   not inside `proofs` because the runtime admission refuses unknown links there.
   The runtime does not read `step_proofs`. Only this gate enforces it. Omit the array
   when no such row is present.
+  The step check is loose at long contexts, so these modes also need an accepted run of the
+  FP64 attention test, `glimmer_attention_keeps_fp32_sums_on_cuda`, from the same source. Add
+  one link per source to the top-level array `attention_proofs`, with the common link fields
+  and `"backend": "candle-cuda"`. One run serves both modes and the drafting proofs. The gate
+  replays the published receipt for that exact test. A missing or refused run, or one of
+  another source or test, fails the gate. The runtime does not read `attention_proofs`.
 * Each MLX build and mode needs a second generation proof, because M1 to M4 run the same app
   without MLX's accelerator kernels. Add its link to the top-level array `older_mac_proofs`,
   with the fields of the native link. The gate requires the same `source_sha`, references and
@@ -121,7 +127,8 @@ in the versioned companion before cutting the candidate.
 After the dedicated native proofs succeed, the coordinator copies
 `release/glimmer-evidence.json` to a task-owned path outside the checkout.
 Set `CANDIDATE_EVIDENCE` to that file. Edit only `qualifications`,
-`older_mac_proofs` and, for the CUDA W4A8 modes, `step_proofs` in the copy.
+`older_mac_proofs` and, for the CUDA W4A8 modes, `step_proofs` and
+`attention_proofs` in the copy.
 Keep the source checkout clean and supply an Actions read token in `GH_TOKEN`.
 
 ```sh

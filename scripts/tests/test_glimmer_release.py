@@ -49,6 +49,11 @@ def step(mode, **changes):
         backend="candle-cuda", build="int4", mode=mode, policy="glimmer-w4a8-steps-gpu0-v1"))
 
 
+def attention(backend="candle-cuda", **changes):
+    """The FP64 attention run beside the step receipts of this backend."""
+    return dict(LINK, artifact_id=700, run_id=92, backend=backend) | changes
+
+
 def older_mac(rows):
     """The links with the kernels of an older Mac that belong to these rows, one for each MLX build and mode."""
     links = {}
@@ -98,8 +103,8 @@ class GlimmerReleaseTests(unittest.TestCase):
                 self.assertIn("PRECISION.json", files)
         self.assertIn(release.PROBE, self.seals)
 
-    def test_step_and_older_mac_proofs_are_the_only_optional_inventory_fields(self):
-        for name, accepted in (("step_proofs", True), ("older_mac_proofs", True), ("other", False)):
+    def test_step_attention_and_older_mac_proofs_are_the_only_optional_inventory_fields(self):
+        for name, accepted in (("step_proofs", True), ("attention_proofs", True), ("older_mac_proofs", True), ("other", False)):
             with patch.object(release, "read", side_effect=lambda path, name=name: json.loads(path.read_bytes()) | (
                     {name: []} if path.name == "glimmer-evidence.json" else {})):
                 if accepted:
@@ -228,10 +233,12 @@ class GlimmerReleaseTests(unittest.TestCase):
         def verify(entries, evidence=trainers):
             modes = sorted({entry["mode"] for entry in entries if entry["backend"] == "candle-cuda" and entry["mode"].startswith("w4a8")})
             return gate.validate(self.document | {"qualifications": entries, "training_qualifications": evidence,
-                                                  "older_mac_proofs": older_mac(entries), "step_proofs": [step(mode) for mode in modes]},
+                                                  "older_mac_proofs": older_mac(entries), "step_proofs": [step(mode) for mode in modes],
+                                                  "attention_proofs": [attention()] if modes else []},
                                  self.builds, self.assistants, online=True)
         with patch.object(training, "replay") as replay, patch.object(gate, "check_revision") as check, \
                 patch.object(gate, "native_receipt") as native, patch.object(gate, "step_receipt") as steps, \
+                patch.object(gate, "attention_receipt") as fp64, \
                 patch.object(gate, "memory_receipt") as memory, patch.object(gate, "combination_receipt") as paired:
             for subset in [consumers] + [rows[:i] + rows[i+1:] for i in range(len(rows))]:
                 with self.assertRaisesRegex(ValueError, "unqualified"):
@@ -254,6 +261,7 @@ class GlimmerReleaseTests(unittest.TestCase):
                              [("adapter", "mlx_q8", None, None, "applegpu_g16s")])
             self.assertEqual(forced[0][1], dict(LINK, artifact_id=490, run_id=590))
             self.assertEqual({call.args[0]["request"]["mode"] for call in steps.call_args_list}, {"w4a8-bf16kv", "w4a8-q4kv"})
+            fp64.assert_called_once_with(attention(), "candle-cuda", check.return_value)
             # Beside each native proof and each drafting proof without an adapter.
             self.assertEqual(steps.call_count, 4)
             self.assertCountEqual([(call.args[2]["build"], call.args[2]["mode"], call.args[2]["draft"], call.args[2]["adapter_digest"])
@@ -270,15 +278,18 @@ class GlimmerReleaseTests(unittest.TestCase):
                 verify(rows)
 
     def offline(self, target, links):
-        doc = self.document | {"qualifications": [target]} | ({} if links is None else {"step_proofs": links})
+        doc = self.document | {"qualifications": [target], "attention_proofs": [attention()]} | (
+            {} if links is None else {"step_proofs": links})
         return gate.validate(doc, self.builds, self.assistants, online=False)
 
     def test_candle_w4a8_counts_only_beside_its_own_step_receipt(self):
-        def check(rows, links, refusal=None):
+        def check(rows, links, refusal=None, fp64=None):
             with patch.object(gate, "check_revision", return_value=dict(revision=SHA)), \
                     patch.object(gate, "native_receipt", return_value={"a": "1"}), patch.object(gate, "memory_receipt"), patch.object(gate, "combination_receipt"), \
+                    patch.object(gate, "attention_receipt"), \
                     patch.object(gate, "step_receipt", side_effect=refusal) as replay:
-                doc = self.document | {"qualifications": rows, "older_mac_proofs": older_mac(rows)} | (
+                doc = self.document | {"qualifications": rows, "older_mac_proofs": older_mac(rows),
+                                       "attention_proofs": [attention()] if links else []} | (
                     {} if links is None else {"step_proofs": links})
                 with TemporaryDirectory() as folder, patch("scripts.ci.model_inference_proofs.repository_identity", return_value={}):
                     path = Path(folder) / "candidate.json"
@@ -326,6 +337,67 @@ class GlimmerReleaseTests(unittest.TestCase):
             self.assertNotIn("verified_steps", result)
             with self.assertRaisesRegex(ValueError, "mode without native evidence"):
                 check([row(backend, key, mode=mode)], [step("w4a8-q4kv")])
+
+    def test_candle_w4a8_needs_one_fp64_attention_run_of_the_same_source(self):
+        targets = [row("candle-cuda", "int4", mode=mode) for mode in ("w4a8-q4kv", "w4a8-bf16kv")]
+        targets[1]["proofs"]["native"].update(artifact_id=51, run_id=61)
+        links = [step(entry["mode"]) for entry in targets]
+
+        def check(value, rows=targets, steps=links, refusal=None):
+            doc = self.document | {"qualifications": rows, "step_proofs": steps} | ({} if value is None else {"attention_proofs": value})
+            with patch.object(gate, "check_revision", side_effect=lambda sha: dict(revision=sha)), patch.object(gate, "native_receipt"), \
+                    patch.object(gate, "memory_receipt"), patch.object(gate, "step_receipt"), \
+                    patch.object(gate, "attention_receipt", side_effect=refusal) as replay, \
+                    TemporaryDirectory() as folder, patch("scripts.ci.model_inference_proofs.repository_identity", return_value={}):
+                path = Path(folder) / "candidate.json"
+                path.write_text(json.dumps(doc), encoding="utf-8")
+                return gate.verify_candidate(SHA, path), replay
+        # One run serves both modes.
+        result, replay = check([attention()])
+        self.assertEqual(result["verified_attention"], [attention()])
+        replay.assert_called_once_with(attention(), "candle-cuda", dict(revision=SHA))
+        for value, message in ((None, f"missing FP64 attention receipt for W4A8 on candle-cuda at {SHA}"), ([], "missing FP64"),
+                               ({}, "attention inventory"), ([attention(source_sha="b" * 40)], "missing FP64"),
+                               ([attention(), attention(source_sha="b" * 40)], "has another source"),
+                               ([attention(), attention()], "duplicate"), ([attention("mlx")], "unknown FP64 attention backend"),
+                               ([attention(artifact_id=41)], "reused"), ([attention(artifact_id=links[0]["artifact_id"])], "reused"),
+                               ([{k: v for k, v in attention().items() if k != "receipt_sha256"}], "receipt seal")):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                check(value)
+        with self.assertRaisesRegex(ValueError, "the test refused"):
+            check([attention()], refusal=ValueError("the test refused"))
+        # A second source of step receipts needs its own run.
+        moved = deepcopy(targets[1])
+        moved["proofs"]["native"]["source_sha"] = "b" * 40
+        with self.assertRaisesRegex(ValueError, "at " + "b" * 40):
+            check([attention()], [targets[0], moved], [links[0], links[1] | dict(source_sha="b" * 40)])
+        # No other mode takes this evidence.
+        with self.assertRaisesRegex(ValueError, "has another source"):
+            check([attention()], [row("candle-cuda", "int4", mode="w4a16-q4kv")], [])
+
+    def test_fp64_attention_receipt_is_replayed_for_its_exact_test(self):
+        from scripts.ci import model_inference_proofs as native
+        source, policy = dict(revision=SHA), dict(backend="windows-cuda")
+        selected, = native.select(native.load_registry(), gate.ATTENTION["candle-cuda"], "candle-cuda")
+        self.assertEqual(native.identity(selected), gate.ATTENTION["candle-cuda"])
+        raw = {"receipt.json": b"{}", "00000/result.json": b"{}"}
+        for recorded, accepted, message in ((dict(resource_policy=policy), True, None),
+                                            (dict(resource_policy=dict(card=1), request_resource_policy=policy), True, None),
+                                            (dict(resource_policy=policy), False, "not accepted")):
+            receipt = dict(source=source, **recorded)
+            with patch.object(gate, "artifact", return_value=(receipt, raw)) as fetch, \
+                    patch.object(native, "verify_artifacts", return_value=dict(accepted_model_run=accepted)) as verify:
+                if message:
+                    with self.assertRaisesRegex(ValueError, message):
+                        gate.attention_receipt(attention(), "candle-cuda", source)
+                    continue
+                gate.attention_receipt(attention(), "candle-cuda", source)
+                link = {name: value for name, value in attention().items() if name != "backend"}
+                fetch.assert_called_once_with(link, gate.actions.WORKFLOW, f"model-proof-{SHA}-candle-cuda", "receipt.json", None)
+                self.assertEqual(verify.call_args.args[2:], (dict(selection=gate.ATTENTION["candle-cuda"], policy=policy), SHA,
+                                                             (selected,), "candle-cuda"))
+                with self.assertRaisesRegex(ValueError, "wrong FP64 attention source"):
+                    gate.attention_receipt(attention(), "candle-cuda", dict(revision=SHA, tree="other"))
 
     def test_step_receipt_is_fetched_from_its_exact_run_plan_and_references(self):
         from scripts.ci import glimmer_quant_native as native
@@ -764,7 +836,7 @@ class GlimmerReleaseTests(unittest.TestCase):
         with patch.object(gate, "check_revision", return_value=dict(revision=SHA)), patch.object(gate, "native_receipt", return_value={}), \
                 patch.object(gate, "memory_receipt"), patch.object(gate, "combination_replay", return_value=proof), \
                 patch.object(gate, "step_receipt") as replay:
-            gate._replay(rows, self.builds, self.assistants, steps, {})
+            gate._replay(rows, self.builds, self.assistants, steps, {}, {})
         self.assertEqual(replay.call_args_list[-1].args, (link, base, dict(revision=SHA), dict.fromkeys(names, "3" * 64)))
         self.assertEqual(replay.call_count, 2)
         # Every other drafting proof, and every combined one, keeps its limits.

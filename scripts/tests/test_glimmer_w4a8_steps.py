@@ -52,6 +52,14 @@ def passing(q4):
 
 
 class Protocol(unittest.TestCase):
+    def test_the_rule_is_the_locked_version(self):
+        # Every function and constant of the rule, and the equations it replays. A new version needs the owner's
+        # approval. List it under "Versions of the rule" in quant_native.md before you change a digest here.
+        for name, digest in (('glimmer_w4a8_steps.py', '7468fc37d9a5055cf10f0768ba585825b6d6b0bf2f08af1d8416eb689b02f90a'),
+                             ('glimmer_w4a8_components.py', 'fadf9fb207fe3127d4fbe5a55458421ad4e6b753ba1b5b5e995148c4615ffde9')):
+            text = (ctrl.ROOT / 'scripts/ci' / name).read_text(encoding='utf-8')
+            self.assertEqual(hashlib.sha256(text.encode()).hexdigest(), digest, name)
+
     def test_exact_request_selects_the_step_check_and_not_the_whole_model_proof(self):
         for mode in ('w4a8-bf16kv', 'w4a8-q4kv'):
             for gpu in (0, 1):

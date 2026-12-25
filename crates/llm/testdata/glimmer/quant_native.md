@@ -261,6 +261,27 @@ known: `window.tap37` (`w4a8-q4kv`, run 51697350084, 15.75 against 12.88) and
 `tool.tap37` (`w4a8-bf16kv`, run 51697359775, 17.75 against 10.17). Step receipts of
 the first version no longer count.
 
+#### Versions of the rule
+
+`scripts/ci/glimmer_w4a8_steps.py` holds every bound, count, case and control. The list has
+every commit that changed that file:
+
+| Commit | Time (UTC-5) | Change |
+| --- | --- | --- |
+| `12b525231` | 2026-12-24 02:24 | First version, `glimmer-w4a8-steps-v1` |
+| `ee661dadf` | 2026-12-24 02:42 | Projection rounding counts, their controls and kept evidence |
+| `bfa645ccd` | 2026-12-24 22:29 | Second version, `glimmer-w4a8-steps-v2` |
+
+The owner's decision below came between `ee661dadf` and `bfa645ccd`. The second version
+followed from the independent review of that decision's code. It adds the checks named above.
+It removes no check, and it changes no bound, rounding count or control of the first version.
+No commit since then has changed the file.
+
+`test_the_rule_is_the_locked_version` pins the SHA-256 of this file as of `bfa645ccd`, and that
+of `glimmer_w4a8_components.py`, whose equations the rule replays and which has not changed
+since `12b525231`. The PyTorch reference model is among the files that the
+[v3 limits](pass_rules_v3.md) seal.
+
 ### Whole-model limits replaced by this check
 
 On 2026-12-24 the owner decided that, for the two Candle CUDA W4A8 modes
@@ -329,7 +350,13 @@ Candle modes keep their own whole-model limits.
 The step rule is loose at long contexts. Its attention bound grows with the number
 of keys, and at 17,161 keys it does not refuse sums rounded to BF16. The CUDA test
 `glimmer_attention_keeps_fp32_sums_on_cuda` compares the attention of these two modes
-with FP64 sums at that length. Its limit refuses such sums.
+with FP64 sums at that length. Its limit refuses such sums. It covers prompt pieces,
+verified blocks and single rows, over BF16 and packed Q4 K/V, over the local window in
+order and in a wrapped ring, with flat and with peaked softmax weights. The release check
+requires an accepted run of that test from the source of the step receipts.
+The verified blocks, the wrapped ring and the peaked weights came after the test's first
+CUDA run (51786468039) had passed. They use its limit unchanged and were committed before
+the values of that run were read.
 
 ### Procedure
 
@@ -530,7 +557,7 @@ range, its accumulator control fails and the run stays red.
 - The logits of rows that are not predictors. No caller reads them.
 - Positions outside the table, except keys, values and Q4 KV bytes as inputs.
 - Batches, padding, verifier and draft paths, and sequential residency.
-- Small attention errors at long context. The attention bound stays worst case. On
+- Small attention errors at long context, which the FP64 test named above checks. The attention bound stays worst case. On
   random operands its median is 0.15 BF16 steps at 161 keys, 0.4 to 2.1 for the local
   window, and 2.4 to 29 for 17,167 global keys. There it accepts, for example, softmax
   weights rounded to BF16, which it refuses at 161 keys. The rounding count is not
