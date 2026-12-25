@@ -1,22 +1,16 @@
 //! Compares every product of the BF16 draft with its exact value, on the real weights and on the
-//! inputs that the frozen cases give it, and samples what MLX holds over a long reply. It accepts
-//! nothing.
+//! inputs that the frozen cases give it. It accepts nothing.
 use super::super::record::exact as record;
 use super::*;
-use crate::decode::{LogitsScope, SpeculativeTarget, TappedCausalLm};
 use crate::primitives::nn::input_ids;
 use crate::primitives::projection::Projection;
 use mlx_layers::exec_policy::materialize_all;
-use mlx_rs::ops::matmul;
-use record::{Line, CASES, FOOTPRINT};
+use record::{Line, CASES};
 
 pub(in super::super) const POLICY: &str = "glimmer-draft-native-mlx-q8-exact-cv-v1";
 
 /// Rows of one product that are compared, beside the three that the reference keeps.
 const ROWS: i32 = 16;
-/// A short prompt and the reply after it.
-const PROMPT: usize = 20;
-const NEW: u32 = 2048;
 
 /// One product: its weight, the compared rows of its input and output, and how many rows ran.
 struct Product {
@@ -65,21 +59,38 @@ pub(crate) fn product(p: &Projection, x: &Array, y: &Array) {
     });
 }
 
-/// `x · weightᵀ` in `dtype` on the CPU. BF16 factors make every term exact in FP64.
-fn cpu_product(x: &Array, weight: &Array, dtype: Dtype) -> Array {
-    mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
-        let weight = weight.as_dtype(dtype).unwrap().t();
-        let y = matmul(x.as_dtype(dtype).unwrap(), &weight).unwrap();
-        let y = crate::primitives::nn::contiguous(&y).unwrap();
-        materialize_all([&y]).unwrap();
-        y
-    })
+/// `a` as `T` in logical order, on the CPU. Metal has no FP64, and `nn::contiguous` and
+/// `to_f32_host` copy on the process's default device whatever stream is in scope.
+fn host<T: mlx_rs::ArrayElement + Copy>(a: &Array) -> Vec<T> {
+    let cpu = mlx_rs::Stream::cpu();
+    let a = a.as_dtype_device(T::DTYPE, &cpu).unwrap();
+    // SAFETY: MLX writes a new owned array into `copy` on success, and `Array` frees it.
+    let copy = unsafe {
+        let mut copy = mlx_sys::mlx_array_new();
+        let status = mlx_sys::mlx_contiguous(&mut copy, a.as_ptr(), false, cpu.as_ptr());
+        assert_eq!(status, 0, "no row-major copy on the CPU");
+        Array::from_ptr(copy)
+    };
+    copy.as_slice::<T>().to_vec()
+}
+
+/// `x · weightᵀ` in `T` on the CPU. BF16 factors make every term exact in FP64.
+fn cpu_product<T: mlx_rs::ArrayElement + Copy>(x: &Array, weight: &Array) -> Vec<T> {
+    let cpu = mlx_rs::Stream::cpu();
+    let wide = |a: &Array| a.as_dtype_device(T::DTYPE, &cpu).unwrap();
+    let weight = wide(weight).transpose_device(&cpu).unwrap();
+    host(&wide(x).matmul_device(&weight, &cpu).unwrap())
 }
 
 fn exact(x: &Array, weight: &Array) -> Vec<f64> {
-    cpu_product(x, weight, Dtype::Float64)
-        .as_slice::<f64>()
-        .to_vec()
+    cpu_product(x, weight)
+}
+
+/// The rows of `p`'s input that the reference keeps.
+fn kept_input(p: &Product) -> Array {
+    let at = kept(p.ran).map(|r| p.rows.iter().position(|&q| q == r).unwrap() as i32);
+    let at = Array::from_slice(&at, &[3]);
+    p.x.take_axis_device(&at, 0, mlx_rs::Stream::cpu()).unwrap()
 }
 
 fn once(exact: &[f64]) -> Vec<f32> {
@@ -104,9 +115,8 @@ fn line(got: &[f32], exact: &[f64]) -> Line {
 /// and as the exact value rounded once.
 fn compare(case: &str, name: &str, p: &Product, reference: Option<(Array, Vec<f32>)>) -> Value {
     let want = exact(&p.x, &p.weight);
-    let y = to_f32_host(&p.y).unwrap();
-    let fp32: Vec<f32> = cpu_product(&p.x, &p.weight, Dtype::Float32)
-        .as_slice::<f32>()
+    let y: Vec<f32> = host(&p.y);
+    let fp32: Vec<f32> = cpu_product::<f32>(&p.x, &p.weight)
         .iter()
         .map(|&v| half::bf16::from_f32(v).to_f32())
         .collect();
@@ -170,18 +180,7 @@ fn products(proof: &NativeProof, model: &CausalLm, block: &BlockDraft) -> Vec<Va
         for (name, p) in names.iter().zip(products) {
             materialize_all([&p.x, &p.y]).unwrap();
             let reference = match name.split_once("_context_v") {
-                _ if name == "fc" => Some((
-                    p.x.take_axis(
-                        Array::from_slice(
-                            &kept(p.ran)
-                                .map(|r| p.rows.iter().position(|&q| q == r).unwrap() as i32),
-                            &[3],
-                        ),
-                        0,
-                    )
-                    .unwrap(),
-                    plane(proof, case, "context_fc", 3),
-                )),
+                _ if name == "fc" => Some((kept_input(&p), plane(proof, case, "context_fc", 3))),
                 Some(_) => {
                     let x = plane(proof, case, "context_norm", 3);
                     let x = Array::from_slice(&x, &[3, g::HIDDEN_SIZE as i32]);
@@ -199,94 +198,52 @@ fn products(proof: &NativeProof, model: &CausalLm, block: &BlockDraft) -> Vec<Va
     out
 }
 
-/// A reply of [`NEW`] tokens after a short prompt: what MLX and the process hold just before each
-/// periodic release, with the check between steps and without it.
-fn footprint(provider: &LlamaProvider, target: &TappedCausalLm<'_>, ids: &[i32]) -> Vec<Value> {
-    use crate::decode::step_memory::{released, StepMemory};
-    FOOTPRINT
-        .iter()
-        .map(|&(name, checked)| {
-            let total = (ids.len(), NEW);
-            let guard = checked.then(|| {
-                let route = SpeculativeRoute::Plain;
-                provider.step_memory([total], route).unwrap().unwrap()
-            });
-            let (mut cache, hidden, mut next) = super::speed::prefill(target, ids);
-            drop(hidden);
-            glimmer::end_prefill(&[]).unwrap();
-            let bytes = || mlx_rs::memory::get_active_memory() + mlx_rs::memory::get_cache_memory();
-            let process = crate::primitives::weights::process_footprint_bytes;
-            let (before, start) = (released(), [bytes() as u64, process()]);
-            let mut release = crate::decode::BufferRelease::new();
-            release.count(1);
-            let mut samples = Vec::new();
-            let limit = StepMemory::limit();
-            for step in 1..=NEW {
-                let (x, position) = (input_ids(&[next]), cache.offset());
-                let y = target
-                    .forward(&mut cache, &x, position, LogitsScope::Last, true)
-                    .unwrap();
-                next = crate::primitives::sampler::argmax_rows_device(&y.logits).unwrap()[0];
-                drop(y);
-                if release.count(1) || step == NEW {
-                    samples.push([u64::from(step), bytes() as u64, process()]);
-                    mlx_rs::memory::clear_cache();
-                }
-            }
-            let releases = released().0 - before.0;
-            drop((guard, cache));
-            mlx_rs::memory::clear_cache();
-            let row = record::footprint(name, start, limit, releases, &samples);
-            crate::provider::glimmer_proof::record::speed::publish("footprint", &row);
-            row
-        })
-        .collect()
-}
-
 pub(in super::super) fn diagnostic(provider: &LlamaProvider, proof: &NativeProof) -> Value {
     let Decoder::Causal(model) = &provider.model else {
         panic!("expected Glimmer decoder")
     };
     assert!(model.decodes_by_row() && provider.adapter_identity().is_none());
     let draft = &provider.block_draft.as_ref().unwrap().model;
-    let products = products(proof, model, draft);
-    mlx_rs::memory::clear_cache();
-    let target = TappedCausalLm::for_draft(model, draft);
-    let short = proof.reference.case("short").unwrap();
-    let ids: Vec<i32> = short.input_ids[..PROMPT]
-        .iter()
-        .map(|&id| id as i32)
-        .collect();
-    record::generation(products, footprint(provider, &target, &ids))
+    record::generation(products(proof, model, draft))
 }
 
 /// Small whole numbers: every sum is exact in FP32, and only the last rounding can differ.
+/// The CPU does all of it, also where Metal is the default device, as in the real run.
 #[test]
 fn a_product_is_compared_with_its_exact_value() {
-    mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
-        let bf16 = |v: &[f32], shape: &[i32]| {
-            let a = Array::from_slice(v, shape);
-            a.as_dtype(Dtype::Bfloat16).unwrap()
-        };
-        // 128 + 1 + 1/2 lies between two BF16 numbers, and 3 is one.
-        let p = Product {
-            weight: bf16(&[128., 1., 0.5, 1., 1., 1.], &[2, 3]),
-            x: bf16(&[1., 1., 1.], &[1, 3]),
-            y: bf16(&[130., 4.], &[1, 2]),
-            rows: vec![0],
-            ran: 1,
-        };
-        assert_eq!(exact(&p.x, &p.weight), [129.5, 3.]);
-        let row = compare("short", "fc", &p, None);
-        assert_eq!((&row["ran"], &row["values"]), (&json!(1), &json!(2)));
-        let lines = &row["lines"];
-        // The nearest number to 129.5 is 130 (error 0.5); 4 is not the nearest to 3.
-        assert_eq!(lines["mlx"], json!({"other":1,"squares":1.25,"sum":1.5}));
-        for name in ["fp32", "once"] {
-            assert_eq!(lines[name], json!({"other":0,"squares":0.25,"sum":0.5}));
-        }
-        assert_eq!(compared(1), [0]);
-        assert_eq!(compared(16).len(), 16);
-        assert!(kept(2047).iter().all(|r| compared(2047).contains(r)));
-    });
+    let cpu = mlx_rs::Stream::cpu();
+    let bf16 = |v: &[f32], shape: &[i32]| {
+        let a = Array::from_slice(v, shape);
+        a.as_dtype_device(Dtype::Bfloat16, &cpu).unwrap()
+    };
+    // 128 + 1 + 1/2 lies between two BF16 numbers, and 3 is one.
+    let p = Product {
+        weight: bf16(&[128., 1., 0.5, 1., 1., 1.], &[2, 3]),
+        x: bf16(&[1.; 3], &[1, 3]),
+        y: bf16(&[130., 4.], &[1, 2]),
+        rows: vec![0],
+        ran: 1,
+    };
+    assert_eq!(exact(&p.x, &p.weight), [129.5, 3.]);
+    let kept_rows = [130., 3.].repeat(3);
+    let row = compare("short", "fc", &p, Some((kept_input(&p), kept_rows)));
+    assert_eq!((&row["ran"], &row["values"]), (&json!(1), &json!(2)));
+    let lines = &row["lines"];
+    // The nearest number to 129.5 is 130 (error 0.5); 4 is not the nearest to 3.
+    let [wrong, wrong_kept] =
+        [1, 3].map(|n| json!({"other":n,"squares":1.25*n as f64,"sum":1.5*n as f64}));
+    let [once, once_kept] =
+        [1, 3].map(|n| json!({"other":0,"squares":0.25*n as f64,"sum":0.5*n as f64}));
+    assert_eq!((&lines["mlx"], &lines["mlx_kept"]), (&wrong, &wrong_kept));
+    assert_eq!((&lines["fp32"], &lines["once"]), (&once, &once));
+    assert_eq!(
+        (&lines["reference_kept"], &lines["once_kept"]),
+        (&once_kept, &once_kept)
+    );
+    // A transposed view reads back in logical order.
+    let turned = p.weight.transpose_device(&cpu).unwrap();
+    assert_eq!(host::<f32>(&turned), [128., 1., 1., 1., 0.5, 1.]);
+    assert_eq!(compared(1), [0]);
+    assert_eq!(compared(16).len(), 16);
+    assert!(kept(2047).iter().all(|r| compared(2047).contains(r)));
 }

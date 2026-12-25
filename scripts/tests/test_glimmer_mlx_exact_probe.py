@@ -49,16 +49,11 @@ class ExactProbe(unittest.TestCase):
         self.assertEqual((fc['mlx']['error'], fc['fp32']['error'], fc['mlx_kept']['error'], fc['reference_kept']['error']), (2, 1.1, 1.5, 1))
         self.assertEqual((fc['mlx']['other'], fc['mlx_kept']['other']), (40/16000, round(20/3000, 5)))
         self.assertNotIn('reference_kept', k)
-        checked, unchecked = result['footprint']
-        self.assertEqual((checked['limit_mb'], checked['releases'], unchecked['limit_mb']), (419, 3, 0))
-        self.assertEqual(checked['grown'][-1], dict(tokens=2048, mlx_mb=537, process_mb=537))
 
     def test_wrong_measurements_refuse(self):
         for path, value in ((('accepted',), True), (('products', 0, 'name'), 'q'), (('products', 0, 'values'), 0),
                             (('products', 0, 'lines', 'mlx', 'other'), 16001), (('products', 0, 'lines', 'mlx', 'squares'), -1),
-                            (('products', 0, 'lines', 'mlx', 'sum'), float('nan')), (('products', 1, 'lines', 'mlx_kept'), {}),
-                            (('footprint', 0, 'name'), 'unchecked'), (('footprint', 0, 'limit_bytes'), 0),
-                            (('footprint', 0, 'samples', 0, 0), 255), (('footprint', 0, 'samples'), [])):
+                            (('products', 0, 'lines', 'mlx', 'sum'), float('nan')), (('products', 1, 'lines', 'mlx_kept'), {})):
             result = copy.deepcopy(generation())
             target = result
             for key in path[:-1]:

@@ -28,7 +28,7 @@ fn timed(mut f: impl FnMut() -> Array) -> Vec<u64> {
 }
 
 /// A prompt's KV and target rows, computed in the pieces serving uses.
-pub(super) fn prefill(target: &TappedCausalLm<'_>, ids: &[i32]) -> (ContiguousKvCache, Array, i32) {
+fn prefill(target: &TappedCausalLm<'_>, ids: &[i32]) -> (ContiguousKvCache, Array, i32) {
     let mut cache = target.new_cache();
     let mut hidden = Vec::new();
     let mut last = None;

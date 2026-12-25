@@ -135,7 +135,6 @@ pub(in crate::provider) mod exact {
     use super::*;
 
     pub const CASES: [&str; 3] = ["short", "budget", "window"];
-    pub const FOOTPRINT: [(&str, bool); 2] = [("checked", true), ("unchecked", false)];
 
     /// The draft's products in the order in which it computes them.
     pub fn names() -> Vec<String> {
@@ -181,19 +180,8 @@ pub(in crate::provider) mod exact {
         json!({"case":case,"name":name,"ran":ran,"rows":rows,"values":values,"lines":lines})
     }
 
-    /// `start` and each sample hold what MLX holds and the process footprint, in bytes.
-    pub fn footprint(
-        name: &str,
-        start: [u64; 2],
-        limit: u64,
-        releases: usize,
-        samples: &[[u64; 3]],
-    ) -> Value {
-        json!({"name":name,"start":start,"limit_bytes":limit,"releases":releases,"samples":samples})
-    }
-
-    pub fn generation(products: Vec<Value>, footprint: Vec<Value>) -> Value {
-        json!({"accepted":false,"products":products,"footprint":footprint})
+    pub fn generation(products: Vec<Value>) -> Value {
+        json!({"accepted":false,"products":products})
     }
 }
 
@@ -224,14 +212,7 @@ fn the_product_probe_result_matches_the_controller_fixture() {
             products.push(product((case, &name), [16, 16, 16_000], &lines));
         }
     }
-    let samples: Vec<_> = (1..=8)
-        .map(|i| [256 * i, (50 << 30) + (i << 26), (60 << 30) + (i << 26)])
-        .collect();
-    let runs = FOOTPRINT.map(|(name, checked)| {
-        let (limit, releases) = if checked { (400 << 20, 3) } else { (0, 0) };
-        footprint(name, [50 << 30, 60 << 30], limit, releases, &samples)
-    });
-    let made = generation(products, runs.to_vec());
+    let made = generation(products);
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../testdata/glimmer/exact_probe_generation.json");
     let fixture: Option<Value> = std::fs::read(&path)
