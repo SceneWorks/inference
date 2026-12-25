@@ -159,6 +159,29 @@ pub(in crate::provider) mod exact {
         names
     }
 
+    /// The operations between the products, in the order in which the draft computes them.
+    pub fn steps() -> Vec<String> {
+        let mut names = vec!["context_norm".into()];
+        names.extend((0..5).map(|i| format!("layer{i}_context_k_norm")));
+        for i in 0..5 {
+            let block = [
+                "input_norm",
+                "attn_in_conv",
+                "q_norm",
+                "k_norm",
+                "attention",
+                "attn_out_conv",
+                "mlp_norm",
+                "mlp_in_conv",
+                "silu",
+                "mlp_out_conv",
+            ];
+            names.extend(block.map(|n| format!("layer{i}_{n}")));
+        }
+        names.push("final_norm".into());
+        names
+    }
+
     /// Values that are not the exact value rounded once, and the errors' squares and sum.
     #[derive(Default)]
     pub struct Line {
@@ -180,8 +203,8 @@ pub(in crate::provider) mod exact {
         json!({"case":case,"name":name,"ran":ran,"rows":rows,"values":values,"lines":lines})
     }
 
-    pub fn generation(products: Vec<Value>) -> Value {
-        json!({"accepted":false,"products":products})
+    pub fn generation(products: Vec<Value>, steps: Vec<Value>) -> Value {
+        json!({"accepted":false,"products":products,"steps":steps})
     }
 }
 
@@ -189,9 +212,9 @@ pub(in crate::provider) mod exact {
 #[test]
 fn the_product_probe_result_matches_the_controller_fixture() {
     use exact::*;
-    let mut products = Vec::new();
+    let (mut products, mut between) = (Vec::new(), Vec::new());
     for case in CASES {
-        for name in names() {
+        for name in names().into_iter().chain(steps()) {
             let of = |other, squares| Line {
                 other,
                 squares,
@@ -209,10 +232,15 @@ fn the_product_probe_result_matches_the_controller_fixture() {
                     ("once_kept", of(0, 1.)),
                 ]);
             }
-            products.push(product((case, &name), [16, 16, 16_000], &lines));
+            let row = product((case, &name), [16, 16, 16_000], &lines);
+            if names().contains(&name) {
+                products.push(row);
+            } else {
+                between.push(row);
+            }
         }
     }
-    let made = generation(products);
+    let made = generation(products, between);
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../testdata/glimmer/exact_probe_generation.json");
     let fixture: Option<Value> = std::fs::read(&path)

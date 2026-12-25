@@ -32,6 +32,8 @@ use crate::primitives::nn::{rms_norm, rms_norm_vector, silu, silu_times_fp32};
 use crate::primitives::projection::{Projection, QuantSpec};
 use crate::primitives::rope::{apply_glimmer_rope, apply_rope, Rope};
 use crate::primitives::Weights;
+#[cfg(all(test, feature = "model-inference-proof"))]
+use crate::provider::glimmer_draft_proof::Step;
 
 pub(crate) fn bf16(a: &Array) -> Result<Array> {
     Ok(a.as_dtype(Dtype::Bfloat16)?)
@@ -103,7 +105,10 @@ pub(crate) fn glimmer_arithmetic(cfg: &BlockDraftConfig) -> bool {
 /// A draft's RMS norm. MLX's BF16 kernel rounds twice, before and after the learned scale.
 pub(crate) fn draft_norm(cfg: &BlockDraftConfig, x: &Array, weight: &Array) -> Result<Array> {
     if glimmer_arithmetic(cfg) {
-        return rms_norm_vector(x, Some(&f32(weight)?), cfg.rms_norm_eps);
+        let y = rms_norm_vector(x, Some(&f32(weight)?), cfg.rms_norm_eps)?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        crate::provider::glimmer_draft_proof::step(Step::Norm(cfg.rms_norm_eps), &[x, weight], &y);
+        return Ok(y);
     }
     rms_norm(x, weight, cfg.rms_norm_eps)
 }
@@ -285,9 +290,10 @@ impl DraftLayer {
             None => (k, v),
         };
         let scale = (cfg.head_dim as f32).powf(-0.5);
-        let attn = sdpa(&q, &k, &v, scale, mask)?
-            .transpose_axes(&[0, 2, 1, 3])?
-            .reshape(&[1, t, -1])?;
+        let attn = sdpa(&q, &k, &v, scale, mask)?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        crate::provider::glimmer_draft_proof::attended([&q, &k, &v], mask, &attn);
+        let attn = attn.transpose_axes(&[0, 2, 1, 3])?.reshape(&[1, t, -1])?;
         product(&self.o_proj, &attn)
     }
 
@@ -295,14 +301,14 @@ impl DraftLayer {
     pub(crate) fn mlp(&self, cfg: &BlockDraftConfig, normed: &Array) -> Result<Array> {
         let gate = product(&self.gate_proj, normed)?;
         let up = product(&self.up_proj, normed)?;
-        product(
-            &self.down_proj,
-            &if glimmer_arithmetic(cfg) {
-                silu_times_fp32(&gate, &up)?
-            } else {
-                multiply(&silu(&gate)?, &up)?
-            },
-        )
+        let gated = if glimmer_arithmetic(cfg) {
+            silu_times_fp32(&gate, &up)?
+        } else {
+            multiply(&silu(&gate)?, &up)?
+        };
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        crate::provider::glimmer_draft_proof::step(Step::Silu, &[&gate, &up], &gated);
+        product(&self.down_proj, &gated)
     }
 }
 

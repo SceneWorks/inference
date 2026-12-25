@@ -688,15 +688,21 @@ impl DFlash2Draft {
         if self.embedding_scale != 1.0 {
             x = bf16(&multiply(&x, Array::from_f32(self.embedding_scale))?)?;
         }
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        use crate::provider::glimmer_draft_proof::convolved;
         for (i, layer) in self.layers.iter().enumerate() {
             let normed = draft_norm(&self.cfg, &x, &layer.body.input_layernorm)?;
             let (h, second) = layer.attention_conv.prepare(&normed, taps, groups)?;
             #[cfg(all(test, feature = "model-inference-proof"))]
+            convolved(0, [&normed, &second, &layer.attention_conv.base_kernel], &h);
+            #[cfg(all(test, feature = "model-inference-proof"))]
             crate::provider::glimmer_draft_proof::attention(i, &h);
-            let attn = layer
+            let out = layer
                 .body
                 .attend(&self.cfg, &h, ctx.layer(i)?, &cos, &sin, mask)?;
-            let attn = layer.attention_conv.finish(&attn, &second, groups)?;
+            let attn = layer.attention_conv.finish(&out, &second, groups)?;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            convolved(1, [&out, &second, &layer.attention_conv.base_kernel], &attn);
             x = add(&x, &attn)?;
             #[cfg(all(test, feature = "model-inference-proof"))]
             crate::provider::glimmer_draft_proof::layer_row("attn_post", &attn);
@@ -704,9 +710,13 @@ impl DFlash2Draft {
             let normed = draft_norm(&self.cfg, &x, &layer.body.post_attention_layernorm)?;
             let (h, second) = layer.mlp_conv.prepare(&normed, taps, groups)?;
             #[cfg(all(test, feature = "model-inference-proof"))]
+            convolved(0, [&normed, &second, &layer.mlp_conv.base_kernel], &h);
+            #[cfg(all(test, feature = "model-inference-proof"))]
             crate::provider::glimmer_draft_proof::layer_row("mlp_pre", &h);
-            let mlp = layer.body.mlp(&self.cfg, &h)?;
-            let mlp = layer.mlp_conv.finish(&mlp, &second, groups)?;
+            let out = layer.body.mlp(&self.cfg, &h)?;
+            let mlp = layer.mlp_conv.finish(&out, &second, groups)?;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            convolved(1, [&out, &second, &layer.mlp_conv.base_kernel], &mlp);
             x = add(&x, &mlp)?;
             #[cfg(all(test, feature = "model-inference-proof"))]
             crate::provider::glimmer_draft_proof::layer_row("mlp_post", &mlp);

@@ -833,6 +833,15 @@ fn only_a_glimmer_dflash2_draft_rounds_its_arithmetic_once() {
                     "{family:?}"
                 );
             }
+            #[cfg(feature = "model-inference-proof")]
+            if family == Some(Glimmer) {
+                use crate::provider::glimmer_draft_proof::check_on_the_cpu;
+                check_on_the_cpu(draft.layers.len(), || {
+                    let mut ctx = BlockDraftContext::new(0);
+                    draft.append_context(&mut ctx, &taps).unwrap();
+                    draft.block(&ctx, &embeds).unwrap();
+                });
+            }
             a_growing_context_keeps_its_bits(arithmetic_draft(family), own);
             for l in &draft.layers {
                 for conv in [&l.attention_conv, &l.mlp_conv] {

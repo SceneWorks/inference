@@ -1,4 +1,4 @@
-//! Compares every product of the BF16 draft with its exact value, on the real weights and on the
+//! Compares every product of the BF16 draft, and every operation between them, with its exact value, on the real weights and on the
 //! inputs that the frozen cases give it. It accepts nothing.
 use super::super::record::exact as record;
 use super::*;
@@ -6,6 +6,9 @@ use crate::primitives::nn::input_ids;
 use crate::primitives::projection::Projection;
 use mlx_layers::exec_policy::materialize_all;
 use record::{Line, CASES};
+
+#[path = "exact/steps.rs"]
+pub(crate) mod steps;
 
 pub(in super::super) const POLICY: &str = "glimmer-draft-native-mlx-q8-exact-cv-v1";
 
@@ -157,14 +160,16 @@ fn plane(proof: &NativeProof, case: &str, name: &str, rows: usize) -> Vec<f32> {
     bytes.chunks_exact(4).map(value).collect()
 }
 
-fn products(proof: &NativeProof, model: &CausalLm, block: &BlockDraft) -> Vec<Value> {
+/// The products of every case, and the steps between them.
+fn measure(proof: &NativeProof, model: &CausalLm, block: &BlockDraft) -> [Vec<Value>; 2] {
     let BlockDraft::DFlash2(draft) = block else {
         panic!("expected DFlash2")
     };
-    let mut out = Vec::new();
+    let (mut out, mut between) = (Vec::new(), Vec::new());
     for (case, end, len, anchor) in super::super::body::CASES {
         assert!(CASES.contains(&case));
         PRODUCTS.set(Some(Vec::new()));
+        steps::begin();
         let taps = super::super::body::taps(block, end);
         let mut ctx = block.new_context(super::super::body::start(end) as i32);
         block.append_context(&mut ctx, &taps).unwrap();
@@ -177,6 +182,7 @@ fn products(proof: &NativeProof, model: &CausalLm, block: &BlockDraft) -> Vec<Va
         let names = record::names();
         assert_eq!(products.len(), names.len());
         drop((ctx, taps));
+        between.extend(steps::finish(case));
         for (name, p) in names.iter().zip(products) {
             materialize_all([&p.x, &p.y]).unwrap();
             let reference = match name.split_once("_context_v") {
@@ -195,7 +201,7 @@ fn products(proof: &NativeProof, model: &CausalLm, block: &BlockDraft) -> Vec<Va
             mlx_rs::memory::clear_cache();
         }
     }
-    out
+    [out, between]
 }
 
 pub(in super::super) fn diagnostic(provider: &LlamaProvider, proof: &NativeProof) -> Value {
@@ -204,7 +210,8 @@ pub(in super::super) fn diagnostic(provider: &LlamaProvider, proof: &NativeProof
     };
     assert!(model.decodes_by_row() && provider.adapter_identity().is_none());
     let draft = &provider.block_draft.as_ref().unwrap().model;
-    record::generation(products(proof, model, draft))
+    let [products, steps] = measure(proof, model, draft);
+    record::generation(products, steps)
 }
 
 /// Small whole numbers: every sum is exact in FP32, and only the last rounding can differ.

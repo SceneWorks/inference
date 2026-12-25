@@ -49,11 +49,34 @@ class ExactProbe(unittest.TestCase):
         self.assertEqual((fc['mlx']['error'], fc['fp32']['error'], fc['mlx_kept']['error'], fc['reference_kept']['error']), (2, 1.1, 1.5, 1))
         self.assertEqual((fc['mlx']['other'], fc['mlx_kept']['other']), (40/16000, round(20/3000, 5)))
         self.assertNotIn('reference_kept', k)
+        self.assertEqual(len(result['steps']), 3*57)
+        self.assertEqual([s['name'] for s in result['steps'][:3]], ['context_norm', 'layer0_context_k_norm', 'layer1_context_k_norm'])
+        # Every invented error is 2 where the best is 1.
+        self.assertEqual(len(result['faults']), 3*(56+57))
+
+    def test_a_fault_is_an_error_beyond_fp32_with_one_rounding(self):
+        def faults(mlx, fp32=10):
+            result = copy.deepcopy(generation())
+            for part in result['products']+result['steps']:
+                part['lines']['mlx'] = dict(dict(other=20, squares=1., sum=.25), **(mlx if part['name'] == 'layer2_attention' else {}))
+                part['lines']['fp32']['other'] = fp32
+            return probe.summarize(request(), result)['faults']
+        named = [f'{case} layer2_attention' for case in exact.CASES]
+        self.assertEqual(faults({}), [])
+        self.assertEqual(faults(dict(squares=1.02)), [])
+        self.assertEqual(faults(dict(squares=1.03)), named)
+        self.assertEqual(faults(dict(other=160)), [])
+        self.assertEqual(faults(dict(other=161)), named)
+        self.assertEqual(faults(dict(other=161), fp32=50), [])
+        # One rounding has an RMS error of 1/sqrt(16000), so 6.3 is .05 of it over 16000 values.
+        self.assertEqual(faults(dict(sum=6.5)), [])
+        self.assertEqual(faults(dict(sum=-6.5)), named)
 
     def test_wrong_measurements_refuse(self):
         for path, value in ((('accepted',), True), (('products', 0, 'name'), 'q'), (('products', 0, 'values'), 0),
                             (('products', 0, 'lines', 'mlx', 'other'), 16001), (('products', 0, 'lines', 'mlx', 'squares'), -1),
-                            (('products', 0, 'lines', 'mlx', 'sum'), float('nan')), (('products', 1, 'lines', 'mlx_kept'), {})):
+                            (('products', 0, 'lines', 'mlx', 'sum'), float('nan')), (('products', 1, 'lines', 'mlx_kept'), {}),
+                            (('steps', 4, 'name'), 'layer4_silu'), (('steps', 0, 'lines', 'mlx', 'other'), -1), (('steps',), [])):
             result = copy.deepcopy(generation())
             target = result
             for key in path[:-1]:

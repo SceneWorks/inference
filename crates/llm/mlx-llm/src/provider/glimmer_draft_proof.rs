@@ -17,7 +17,10 @@ mod body;
 pub(super) mod image;
 mod serving;
 pub(crate) use body::{attention, context, context_layer, layer_row, peft_observe, qk, selector};
-pub(crate) use serving::exact::product;
+pub(crate) use serving::exact::{
+    product,
+    steps::{attended, check_on_the_cpu, convolved, step, Step},
+};
 pub(crate) use serving::q8_parity;
 pub(crate) use serving::{
     committed, draft_commit, prompt, raw_tokens, restore, target_commit, target_probabilities,
