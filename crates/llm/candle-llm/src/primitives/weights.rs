@@ -33,6 +33,12 @@ fn check_load_canceled() -> Result<()> {
     core_llm::check_load_canceled().map_err(|_| Error::Canceled)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The plain tensors that this thread has loaded, in order.
+    static LOADED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Whether `name` is part of a ModelOpt NVFP4 projection triple (SW-7099) that
 /// [`Weights::from_dir`] keeps on the host: a companion scale ([`core_llm::modelopt::is_companion`])
 /// or a rank-2 U8 `.weight` (packed E2M1 codes — a dense projection is never U8, and a stored GGML
@@ -479,7 +485,8 @@ impl Weights {
         skip: &dyn Fn(&str) -> bool,
     ) -> Result<HashMap<String, Tensor>> {
         let mut tensors = HashMap::new();
-        for (name, view) in mapped.tensors() {
+        // Every load then allocates in the same order, and reads the file from front to back.
+        for (name, view) in mapped.tensors_in_file_order() {
             check_load_canceled()?;
             if skip(&name) {
                 continue;
@@ -499,6 +506,8 @@ impl Weights {
                 let target = place.map_or_else(|| device.clone(), |p| p(&name));
                 view.load(&target)?
             };
+            #[cfg(test)]
+            LOADED.with_borrow_mut(|names| names.push(name.clone()));
             tensors.insert(name, tensor);
         }
         Ok(tensors)
@@ -901,6 +910,48 @@ impl Weights {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Plain tensors are loaded shard by shard in the order of the file.
+    #[test]
+    fn plain_tensors_load_in_file_order() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file stores its tensors by falling size of their type and then by name.
+        let shard = |file: &str, names: &[&str]| {
+            let tensors: HashMap<_, _> = (0u8..)
+                .zip(names)
+                .map(|(i, name)| {
+                    let dtype = if name.starts_with("wide") {
+                        DType::F32
+                    } else {
+                        DType::BF16
+                    };
+                    let values: Vec<f32> = (0..6u8).map(|v| f32::from(v + 8 * i)).collect();
+                    let t = Tensor::from_vec(values, (2, 3), &Device::Cpu).unwrap();
+                    (name.to_string(), t.to_dtype(dtype).unwrap())
+                })
+                .collect();
+            let path = dir.path().join(file);
+            candle_core::safetensors::save(&tensors, &path).unwrap();
+            path
+        };
+        let shards = vec![
+            shard(
+                "1.safetensors",
+                &["z", "wide.y", "k", "b", "q", "a", "wide.c"],
+            ),
+            shard("2.safetensors", &["n", "wide.d", "c", "m"]),
+        ];
+        let device = &Device::Cpu;
+        let weights = Weights::from_shards_without(shards, device, &|k| k == "b").unwrap();
+        let stored = [
+            "wide.c", "wide.y", "a", "k", "q", "z", "wide.d", "c", "m", "n",
+        ];
+        assert_eq!(LOADED.take(), stored);
+        // Its values are the ones it was given: 8 * 4 for the fifth name of the first shard.
+        let q = weights.require("q").unwrap().to_dtype(DType::F32).unwrap();
+        let q = q.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        assert_eq!(q, [32., 33., 34., 35., 36., 37.]);
+    }
 
     #[test]
     fn require_and_get_on_in_memory_map() {
