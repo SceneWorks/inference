@@ -2,6 +2,9 @@
 use super::*;
 use crate::models::llama::tests as llama;
 
+#[cfg(feature = "cuda")]
+mod repeats;
+
 const LONGEST: usize = g::MAX_POSITION_EMBEDDINGS;
 
 /// A captured prefix, and that of the draft.
@@ -545,8 +548,7 @@ fn every_kv_format_matches(device: &Device) {
 /// Five layers of the full width, one of them global, with generated BF16 weights.
 #[cfg(feature = "cuda")]
 fn full_width_weights() -> (ModelConfig, TensorMap) {
-    let mut cfg = first_layers(5, g::SLIDING_WINDOW);
-    cfg.vocab_size = 128;
+    let cfg = full_width_config();
     // One tensor for each shape, because random values for all of them would take minutes.
     let mut made = std::collections::HashMap::new();
     let tensors = weights_of(&cfg, |dims, scale| {
@@ -560,6 +562,17 @@ fn full_width_weights() -> (ModelConfig, TensorMap) {
     });
     (cfg, tensors)
 }
+
+#[cfg(feature = "cuda")]
+fn full_width_config() -> ModelConfig {
+    let mut cfg = first_layers(5, g::SLIDING_WINDOW);
+    cfg.vocab_size = 128;
+    cfg
+}
+
+/// The step in which the CUDA pool grew in every run.
+#[cfg(feature = "cuda")]
+const POOL_STEP: i64 = 32 << 20;
 
 /// A prefill of [`full_width_weights`].
 #[cfg(feature = "cuda")]
@@ -901,8 +914,9 @@ impl FullWidth {
 /// are captured inside a pass, from such a prefix on, with adapter factors, and with packed K/V.
 /// The bits are those of resident layers.
 ///
-/// Live memory never exceeds the price of the request, waiting rows and the loaded layer
-/// included. Neither does what the CUDA pool holds, freed memory that it keeps included. Both
+/// Live memory stays within the price of the request, waiting rows and the loaded layer included.
+/// So does what the CUDA pool holds, freed memory that it keeps included. That is a measurement of
+/// these cases and no bound: the pool of the same case peaks up to two steps of 32 MiB apart. Both
 /// count from what was in use before the request, and the driver counts their peaks. The price is
 /// the one of the decoder and of the captured prefixes: what else the draft's own price adds is no
 /// part of it, and its context cache is made before.
@@ -932,6 +946,7 @@ fn full_width_stays_inside_its_price(device: &Device) {
             "GLIMMER_STREAMED_POOL {}",
             serde_json::json!({"case": case.name(), "price_bytes": price,
                 "pool_peak_bytes": held, "live_peak_bytes": live, "passes": read,
+                "margin_steps": (price as i64 - held as i64) / POOL_STEP,
                 "used_before_bytes": measured.used,
                 "reserved_before_bytes": measured.reserved, "ms": measured.ms})
         );

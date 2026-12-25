@@ -10,6 +10,8 @@ mod draft_source;
 #[cfg(test)]
 mod lora_layers;
 mod streamed;
+#[cfg(feature = "cuda")]
+mod streamed_price;
 
 fn config() -> ModelConfig {
     ModelConfig::from_json(
