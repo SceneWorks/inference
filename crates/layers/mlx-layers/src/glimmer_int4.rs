@@ -482,6 +482,59 @@ impl Packed {
     }
 }
 
+/// Raw operands only. The kernel gives every value the bits of the CPU's operations: every code
+/// under scales and shifts that reach the ends of FP16, with ties and subnormals between them.
+#[cfg(any(test, feature = "model-inference-proof"))]
+pub fn check_unpacking() -> Result<()> {
+    use half::f16;
+    let values: Vec<f16> = [1u16, 0x0003, 0x03ff, 0x0400, 0x3c01, 0x3aab, 0x7bff, 0x4155]
+        .into_iter()
+        .flat_map(|bits| [bits, bits | 0x8000])
+        .map(f16::from_bits)
+        .collect();
+    // Every scale meets every shift.
+    let groups = values.len() * values.len();
+    let table = |of: &dyn Fn(usize) -> usize| {
+        let values: Vec<f16> = (0..groups).map(|i| values[of(i)]).collect();
+        Array::from_slice(&values, &[groups as i32, 1])
+    };
+    let (scales, shifts) = (table(&|i| i % 16), table(&|i| i / 16));
+    for format in [Format::FractionalQ4, Format::AffineQ4, Format::SignedQ8] {
+        let group = format.group();
+        let signed = format == Format::SignedQ8;
+        let width = if signed { group } else { group / 2 };
+        let byte = |i: usize| (i * 0x1d + i / width * 0x35) as u8;
+        let bytes: Vec<u8> = (0..groups * width).map(byte).collect();
+        let shape = [groups as i32, width as i32];
+        let codes = if signed {
+            let bytes: Vec<i8> = bytes.iter().map(|b| *b as i8).collect();
+            Array::from_slice(&bytes, &shape)
+        } else {
+            Array::from_slice(&bytes, &shape)
+        };
+        let shift = format.shift().map(|_| &shifts);
+        for dtype in [Dtype::Bfloat16, Dtype::Float32] {
+            let run = |stream| {
+                mlx_rs::with_new_default_stream(stream, || -> Result<Vec<u32>> {
+                    let grid = (format, group);
+                    let y = unpacked(grid, [&codes, &scales], shift, dtype)?;
+                    assert_eq!(y.dtype(), dtype);
+                    let y = y.as_dtype(Dtype::Float32)?;
+                    y.eval()?;
+                    Ok(y.as_slice::<f32>().iter().map(|v| v.to_bits()).collect())
+                })
+            };
+            let expected = run(mlx_rs::Stream::cpu())?;
+            assert_eq!(
+                run(mlx_rs::Stream::gpu())?,
+                expected,
+                "{format:?} {dtype:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "../../../llm/test-support/glimmer_int4.rs"]
 mod oracle;
@@ -525,56 +578,9 @@ mod tests {
         })
     }
 
-    /// Raw operands only. The kernel gives every value the bits of the CPU's operations: every code
-    /// under scales and shifts that reach the ends of FP16, with ties and subnormals between them.
     #[test]
     fn unpacking_on_metal_repeats_the_operations() -> Result<()> {
-        let values: Vec<f16> = [1u16, 0x0003, 0x03ff, 0x0400, 0x3c01, 0x3aab, 0x7bff, 0x4155]
-            .into_iter()
-            .flat_map(|bits| [bits, bits | 0x8000])
-            .map(f16::from_bits)
-            .collect();
-        // Every scale meets every shift.
-        let groups = values.len() * values.len();
-        let table = |of: &dyn Fn(usize) -> usize| {
-            let values: Vec<f16> = (0..groups).map(|i| values[of(i)]).collect();
-            Array::from_slice(&values, &[groups as i32, 1])
-        };
-        let (scales, shifts) = (table(&|i| i % 16), table(&|i| i / 16));
-        for format in [Format::FractionalQ4, Format::AffineQ4, Format::SignedQ8] {
-            let group = format.group();
-            let signed = format == Format::SignedQ8;
-            let width = if signed { group } else { group / 2 };
-            let byte = |i: usize| (i * 0x1d + i / width * 0x35) as u8;
-            let bytes: Vec<u8> = (0..groups * width).map(byte).collect();
-            let shape = [groups as i32, width as i32];
-            let codes = if signed {
-                let bytes: Vec<i8> = bytes.iter().map(|b| *b as i8).collect();
-                Array::from_slice(&bytes, &shape)
-            } else {
-                Array::from_slice(&bytes, &shape)
-            };
-            let shift = format.shift().map(|_| &shifts);
-            for dtype in [Dtype::Bfloat16, Dtype::Float32] {
-                let run = |stream| {
-                    mlx_rs::with_new_default_stream(stream, || -> Result<Vec<u32>> {
-                        let grid = (format, group);
-                        let y = unpacked(grid, [&codes, &scales], shift, dtype)?;
-                        assert_eq!(y.dtype(), dtype);
-                        let y = y.as_dtype(Dtype::Float32)?;
-                        y.eval()?;
-                        Ok(y.as_slice::<f32>().iter().map(|v| v.to_bits()).collect())
-                    })
-                };
-                let expected = run(mlx_rs::Stream::cpu())?;
-                assert_eq!(
-                    run(mlx_rs::Stream::gpu())?,
-                    expected,
-                    "{format:?} {dtype:?}"
-                );
-            }
-        }
-        Ok(())
+        check_unpacking()
     }
 
     /// On the CPU both routes multiply one row alike, so the fixed-order route
