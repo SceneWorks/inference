@@ -1682,6 +1682,25 @@ impl AttentionOp {
         }
     }
 
+    /// Only for `q8_prompt_probe`: [`Self::gemv_fp32_bhsd`] with one matrix product for QK and one
+    /// for V. It scales the finished dot and takes one softmax, as that does.
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    fn probe_product_fp32(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        scale: f32,
+        mask: Option<&Array>,
+    ) -> Result<Array> {
+        let q = q.as_dtype(Dtype::Float32)?;
+        let scores = q.matmul(&k.transpose_axes(&[0, 1, 3, 2])?)?;
+        let mut scores = multiply(&scores, Array::from_slice(&[scale], &[1]))?;
+        if let Some(m) = mask {
+            scores = add(&scores, m)?;
+        }
+        Ok(softmax_axis(&scores, -1, true)?.matmul(v)?)
+    }
+
     /// Group queries by KV head, keeping each product on the strict FP32
     /// Metal GEMV path. Scaling follows the QK dot. The probability matrix
     /// stays in FP32 through the V product. Never expand KV across groups.
