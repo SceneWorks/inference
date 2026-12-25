@@ -482,6 +482,95 @@ fn time(
     Ok(())
 }
 
+/// Median milliseconds of all 52 layers of a BF16 verified block in one graph, which the four layers of
+/// [`time`] do not have: submitted a few layers at a time as the model does it, submitted whole, and whole
+/// with MLX's attention. The routes take turns over one cache, which each leaves as it found it.
+fn time_submission(step: &Step, noise: &mut Noise, cached: i32, rows: i32) -> Result<()> {
+    const ROUTES: [&str; 3] = ["few layers", "whole", "whole, MLX's attention"];
+    let layers = || PATTERN.iter().cycle().take(glimmer::NUM_LAYERS).copied();
+    let x = noise.next(&[1, rows, HIDDEN], Dtype::Bfloat16)?;
+    let mut cache = empty_cache(step.mode, layers().collect());
+    for (i, window) in layers().enumerate() {
+        let shape = [1, glimmer::KV_HEADS as i32, cached, HEAD_DIM];
+        let mut keys = || noise.next(&shape, Dtype::Bfloat16);
+        append(&mut cache, i, window.is_none(), [&keys()?, &keys()?])?;
+        mlx_rs::memory::clear_cache();
+    }
+    let (cos, sin) = step.rope.cos_sin(rows, cached, Dtype::Float32)?;
+    let ropes = RopeTables::uniform(cos, sin);
+    let narrowing = row_narrowing(step.mode, cached, x.shape());
+    let mut run = |route: usize| -> Result<Array> {
+        cache.begin_speculation()?;
+        let mut ahead = LayersAhead::new(step.mode, &x);
+        if route > 0 {
+            ahead = LayersAhead(None);
+        }
+        let mut h = x.clone();
+        for (i, window) in layers().enumerate() {
+            let layer = match window {
+                Some(_) => &step.local,
+                None => &step.global,
+            };
+            h = layer.forward(
+                &h,
+                &ropes,
+                AttnMask::Causal,
+                narrowing,
+                Some(&mut cache),
+                i,
+                &mut SharedKv::default(),
+            )?;
+            ahead.submit(&h)?;
+        }
+        h.eval()?;
+        cache.truncate(cached)?;
+        Ok(h)
+    };
+    let mut seconds = [const { Vec::new() }; ROUTES.len()];
+    let mut peaks = [0; ROUTES.len()];
+    let mut first = None;
+    for sample in 0..=SAMPLES {
+        for turn in 0..ROUTES.len() {
+            // Every route comes first, second and last equally often.
+            let route = (turn + sample) % ROUTES.len();
+            let before = mlx_rs::memory::get_active_memory();
+            mlx_rs::memory::reset_peak_memory();
+            let started = Instant::now();
+            let h = match route {
+                2 => mlx_layers::glimmer_attention::by_tiles(|| run(route))?,
+                _ => run(route)?,
+            };
+            if sample > 0 {
+                seconds[route].push(started.elapsed().as_secs_f64() * 1e3);
+            }
+            peaks[route] = mlx_rs::memory::get_peak_memory().saturating_sub(before);
+            if route < 2 {
+                let expected = first.get_or_insert_with(|| h.clone());
+                assert!(same_bits(&h, expected)?, "{} left the bits", ROUTES[route]);
+            }
+        }
+    }
+    let [few, whole, _] = seconds.each_mut().map(|s| {
+        s.sort_by(f64::total_cmp);
+        s[SAMPLES / 2]
+    });
+    for ((route, s), peak) in ROUTES.iter().zip(&seconds).zip(peaks) {
+        println!(
+            "glimmer_step submission cached={cached} rows={rows} route={route}: {:.2} ms ({:.2} to {:.2}), \
+             {:.0} MB beside the operands",
+            s[SAMPLES / 2],
+            s[0],
+            s[SAMPLES - 1],
+            peak as f64 / 1e6
+        );
+    }
+    println!(
+        "glimmer_step submission cached={cached} rows={rows}: few layers take {:+.2} percent",
+        (few / whole - 1.) * 100.
+    );
+    Ok(())
+}
+
 /// The projections of a layer.
 const SHAPES: [[i32; 2]; 8] = [
     [HEADS, HIDDEN],
@@ -521,6 +610,14 @@ fn compare(
             before.route = Route::Operations;
             check_operations(&before, &now, &mut noise, &label)?;
             before.route = Route::Tiles;
+        }
+        if mode == glimmer::source::Mode::Bf16 && !adapted {
+            // A block of the default six drafts is the case in question.
+            for cached in CACHED {
+                for rows in [3, ROWS, 7, MOST] {
+                    time_submission(&now, &mut noise, cached, rows)?;
+                }
+            }
         }
         let steps = [("before", &before), ("now", &now)];
         for cached in CACHED {

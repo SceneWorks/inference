@@ -1,7 +1,9 @@
-//! Manual only: the attention that a prompt's pieces take in the BF16 and INT4 builds, on seeded values at
-//! the model's shapes and without model files. Its sums are compared with FP64 ones under the limit of
-//! [`fp64_rows`], which MLX's fused attention over the same operands must fail on an M5.
-use super::packed::{beyond_fp64, fp64_rows, seeded_normal, LONGEST, PROMPT_SCALE};
+//! Manual only: the attention that a prompt's pieces and decode steps take in the BF16 and INT4 builds, on
+//! seeded values at the model's shapes and without model files. Its sums are compared with FP64 ones, for
+//! flat and for peaked weights, under the limits of [`fp64_rows`] and [`super::step_limit`]. Both must refuse
+//! weights and partial sums that are rounded to BF16, and where MLX's fused attention has such sums, it.
+use super::packed::{beyond_fp64, fp64_rows, seeded_normal, Fp64Row, LONGEST, PROMPT_SCALE};
+use super::step_limit;
 use super::*;
 use crate::{
     models::llama::glimmer_row_choice, primitives::kv_cache::glimmer_attention_probe::Piece,
@@ -14,22 +16,24 @@ use mlx_rs::memory::{clear_cache, get_active_memory, get_peak_memory, reset_peak
 
 const WINDOW: i32 = g::SLIDING_WINDOW as i32;
 /// `(rows, keys, sliding window)` over BF16 K/V.
-const BF16_PIECES: [(i32, i32, bool); 6] = [
+const BF16_PIECES: [(i32, i32, bool); 7] = [
     (1, 129, false),
     (384, 512, false),
     (265, WINDOW - 1 + 265, true),
     (512, WINDOW - 1 + 512, true),
     (265, 17_161, false),
     (512, 17_408, false),
+    (512, 17_161 + 512, false),
 ];
 /// `(rows, keys)` over packed Q4 K/V. The longest context has a launch for each block of 32 rows.
-const Q4_PIECES: [(i32, i32); 7] = [
+const Q4_PIECES: [(i32, i32); 8] = [
     (1, 129),
     (24, 152),
     (384, 512),
     (512, 2560),
     (265, 17_161),
     (512, 17_408),
+    (512, 17_161 + 512),
     (64, LONGEST),
 ];
 
@@ -80,12 +84,59 @@ fn timed(mut run: impl FnMut() -> crate::Result<Array>) -> crate::Result<[Timed;
     ])
 }
 
-/// Print and judge one case. `fused` is MLX's own attention over the same operands.
+/// Whether MLX's fused attention over `rows` rows has reduced products here. Up to eight rows, and all rows
+/// on older Macs, take other kernels.
+fn reduced(rows: i32) -> bool {
+    rows > 8 && app_build::accelerator()
+}
+
+/// Both faults of [`step_limit::Seen::faulty`] must be beyond the limits of `exact`, which has the rows that
+/// [`step_limit::checked`] gives. One or a few keys have no rounding to show.
+fn refuse_faults(
+    name: &str,
+    operands: [&Array; 3],
+    window: Option<i32>,
+    heads: usize,
+    exact: &[Fp64Row],
+) -> crate::Result<()> {
+    let (mut rows, mut worst) = (exact.iter(), [0f64; 2]);
+    step_limit::checked(operands, window, heads, |head, row, seen| {
+        let exact = rows.next().expect("a checked row");
+        assert_eq!((exact.head, exact.row), (head, row));
+        for (worst, faulty) in worst.iter_mut().zip(seen.faulty()) {
+            *worst = worst.max(exact.beyond(&faulty));
+        }
+    })?;
+    assert!(rows.next().is_none());
+    println!(
+        "Glimmer attention {name}: BF16 weights {:.1} of the limit, BF16 partial sums {:.1}",
+        worst[0], worst[1]
+    );
+    let keys = operands[1].shape()[2];
+    assert!(
+        keys < 16 || worst.iter().all(|w| *w > 1.),
+        "{name}: the limit accepts BF16 rounding: {worst:?}"
+    );
+    Ok(())
+}
+
+/// One of this many heads is compared with FP64.
+fn heads(keys: i32) -> usize {
+    match keys {
+        LONGEST.. => 16,
+        16_384.. => 4,
+        _ => 1,
+    }
+}
+
+/// Print and judge one case. `fused` is MLX's own attention over the same operands, and `refuse` says that
+/// the limit must refuse it.
 fn report(
     name: &str,
     [now, before]: [&Timed; 2],
     fused: &Array,
-    exact: &[super::packed::Fp64Row],
+    exact: &[Fp64Row],
+    refuse: bool,
 ) -> crate::Result<()> {
     let refused = beyond_fp64(exact, fused)?;
     let (kernel, replaced) = (beyond_fp64(exact, &now.0)?, beyond_fp64(exact, &before.0)?);
@@ -99,22 +150,21 @@ fn report(
         before.2 as f64 / 1e6
     );
     assert!(kernel <= 1., "{name}: {kernel}");
-    // Up to eight rows, and all rows on older Macs, take kernels without the reduced products.
-    if fused.shape()[2] > 8 && app_build::accelerator() {
-        assert!(
-            refused > 1.,
-            "{name}: the comparison accepts reduced products: {refused}"
-        );
-    }
+    assert!(
+        !refuse || refused > 1.,
+        "{name}: the comparison accepts MLX's sums: {refused}"
+    );
     Ok(())
 }
 
 fn verify() -> crate::Result<()> {
     use mlx_layers::prompt_attention::count_launches;
     let mut seed = 1000;
-    let mut normal = |shape: &[i32]| -> crate::Result<Array> {
+    let mut normal = |shape: &[i32], spread: f32| -> crate::Result<Array> {
         seed += 1;
-        let a = seeded_normal(shape, seed)?.as_dtype(Dtype::Bfloat16)?;
+        let a = seeded_normal(shape, seed)?
+            .multiply(Array::from_f32(spread))?
+            .as_dtype(Dtype::Bfloat16)?;
         a.eval()?;
         clear_cache();
         Ok(a)
@@ -127,12 +177,16 @@ fn verify() -> crate::Result<()> {
         int4(W4A8, Kv::Int4),
         int4(W4A16, Kv::Int4),
     ];
-    for (rows, keys, local) in BF16_PIECES {
+    for ((rows, keys, local), spread) in both(BF16_PIECES) {
         let window = local.then_some(WINDOW);
-        let q = normal(&[1, 32, rows, 128])?;
-        let (k, v) = (normal(&[1, 2, keys, 128])?, normal(&[1, 2, keys, 128])?);
+        let q = normal(&[1, 32, rows, 128], spread)?;
+        let (k, v) = (
+            normal(&[1, 2, keys, 128], 1.)?,
+            normal(&[1, 2, keys, 128], 1.)?,
+        );
         let run = |mode, piece| {
-            glimmer_row_choice::attend(mode, [&q, &k, &v], window, PROMPT_SCALE, piece)
+            let kv = [&q, &k, &v];
+            glimmer_row_choice::attend(mode, kv, window, PROMPT_SCALE, [piece, false])
         };
         let [now, before] = timed(|| run(Mode::Bf16, true))?;
         let bits = to_f32_host(&now.0)?;
@@ -142,24 +196,26 @@ fn verify() -> crate::Result<()> {
             assert!(launches > 0, "{mode:?} left the prompt kernel");
             assert_eq!(to_f32_host(&out?)?, bits, "{mode:?}");
         }
-        let exact = fp64_rows(&q, &k, &v, window, 1)?;
-        let name = format!("BF16 K/V, {rows} rows of {keys} keys");
-        report(&name, [&now, &before], &before.0, &exact)?;
+        let exact = fp64_rows(&q, &k, &v, window, heads(keys))?;
+        let name = format!("BF16 K/V, {rows} rows of {keys} keys, queries times {spread}");
+        report(&name, [&now, &before], &before.0, &exact, reduced(rows))?;
+        refuse_faults(&name, [&q, &k, &v], window, heads(keys), &exact)?;
     }
     // A padded batch and a group keep MLX's attention.
-    let q = normal(&[2, 32, 9, 128])?;
-    let (k, v) = (normal(&[2, 2, 40, 128])?, normal(&[2, 2, 40, 128])?);
+    let q = normal(&[2, 32, 9, 128], 1.)?;
+    let (k, v) = (normal(&[2, 2, 40, 128], 1.)?, normal(&[2, 2, 40, 128], 1.)?);
     let run = |piece| {
         count_launches(None, || {
-            glimmer_row_choice::attend(Mode::Bf16, [&q, &k, &v], None, PROMPT_SCALE, piece)
+            let kv = [&q, &k, &v];
+            glimmer_row_choice::attend(Mode::Bf16, kv, None, PROMPT_SCALE, [piece, false])
         })
     };
     let ((inside, launches), (outside, _)) = (run(true), run(false));
     assert_eq!(launches, 0, "a batch took the prompt kernel");
     assert_eq!(to_f32_host(&inside?)?, to_f32_host(&outside?)?);
 
-    for (rows, keys) in Q4_PIECES {
-        let mut piece = Piece::new(&mut normal, rows, keys, PROMPT_SCALE)?;
+    for ((rows, keys), spread) in both(Q4_PIECES) {
+        let mut piece = piece(&mut normal, rows, keys, spread)?;
         let [now, before] = timed(|| piece.run())?;
         // The result, the parts of it that several launches join, and the cache's own rows. The longest
         // cache can be copied, so there the number is only printed.
@@ -168,7 +224,7 @@ fn verify() -> crate::Result<()> {
             "{} bytes for {rows} rows of {keys} keys",
             now.2
         );
-        let name = format!("packed K/V, {rows} rows of {keys} keys");
+        let name = format!("packed K/V, {rows} rows of {keys} keys, queries times {spread}");
         let bits = to_f32_host(&now.0)?;
         // One launch, unless that would hold the GPU for long, and one for each block of rows.
         let blocks = (rows as u64).div_ceil(32);
@@ -182,25 +238,65 @@ fn verify() -> crate::Result<()> {
         drop(piece);
         clear_cache();
         // The kernel unpacks to the values that the cache gives, and then does the same sums.
-        let run =
-            |piece| glimmer_row_choice::attend(Mode::Bf16, [&q, &k, &v], None, PROMPT_SCALE, piece);
+        let run = |piece| {
+            let kv = [&q, &k, &v];
+            glimmer_row_choice::attend(Mode::Bf16, kv, None, PROMPT_SCALE, [piece, false])
+        };
         assert_eq!(to_f32_host(&run(true)?)?, bits, "{name} over unpacked K/V");
-        let exact = fp64_rows(&q, &k, &v, None, if keys < LONGEST { 1 } else { 8 })?;
-        report(&name, [&now, &before], &run(false)?, &exact)?;
+        let exact = fp64_rows(&q, &k, &v, None, heads(keys))?;
+        report(&name, [&now, &before], &run(false)?, &exact, reduced(rows))?;
+        refuse_faults(&name, [&q, &k, &v], None, heads(keys), &exact)?;
         clear_cache();
     }
     cancelled(&mut normal)
 }
 
+/// Every case with flat and with peaked weights. The longest context has flat ones only.
+fn both<T: Copy + Keys, const N: usize>(cases: [T; N]) -> impl Iterator<Item = (T, f32)> {
+    cases.into_iter().flat_map(|case| {
+        [1., 8.]
+            .into_iter()
+            .filter(move |spread| *spread == 1. || case.keys() < LONGEST)
+            .map(move |spread| (case, spread))
+    })
+}
+
+trait Keys {
+    fn keys(&self) -> i32;
+}
+
+impl Keys for (i32, i32) {
+    fn keys(&self) -> i32 {
+        self.1
+    }
+}
+
+impl Keys for (i32, i32, bool) {
+    fn keys(&self) -> i32 {
+        self.1
+    }
+}
+
+type Normal<'a> = &'a mut dyn FnMut(&[i32], f32) -> crate::Result<Array>;
+
+/// Packed K/V, and queries of the given spread. Only queries have 32 heads.
+fn piece(normal: Normal<'_>, rows: i32, keys: i32, spread: f32) -> crate::Result<Piece> {
+    let mut noise = |shape: &[i32]| normal(shape, if shape[1] == 32 { spread } else { 1. });
+    Piece::new(&mut noise, rows, keys, PROMPT_SCALE)
+}
+
 /// A piece that is cancelled between two launches leaves the first one submitted. After a wait the next
 /// piece has the bits that it has alone.
-fn cancelled(normal: &mut dyn FnMut(&[i32]) -> crate::Result<Array>) -> crate::Result<()> {
+fn cancelled(normal: Normal<'_>) -> crate::Result<()> {
     use mlx_layers::{
         attention::{AttentionOp, AttnMask},
         prompt_attention::count_launches,
     };
-    let q = normal(&[1, 32, 96, 128])?;
-    let (k, v) = (normal(&[1, 2, 4096, 128])?, normal(&[1, 2, 4096, 128])?);
+    let q = normal(&[1, 32, 96, 128], 1.)?;
+    let (k, v) = (
+        normal(&[1, 2, 4096, 128], 1.)?,
+        normal(&[1, 2, 4096, 128], 1.)?,
+    );
     let run = |allowed: usize| {
         let checks = std::cell::Cell::new(0);
         let check = || {
@@ -227,12 +323,156 @@ fn cancelled(normal: &mut dyn FnMut(&[i32]) -> crate::Result<Array>) -> crate::R
     Ok(())
 }
 
+/// `(rows, keys, sliding window)` of the decode steps. The rows see their last keys only. Over packed K/V,
+/// which only global layers have, those without a window run too.
+const STEPS: [(i32, i32, bool); 11] = [
+    (1, 1, false),
+    (1, 16, false),
+    (4, 129, false),
+    (13, 13, false),
+    (13, 1036, false),
+    (13, 4108, false),
+    (13, 17_161 + 13, false),
+    (13, 40, true),
+    (13, WINDOW + 5, true),
+    (13, WINDOW + 300, true),
+    (5, LONGEST, false),
+];
+
+/// The rows of a block, of a group and of lone steps have the same bits in every build, and their sums are
+/// those of FP64. The limit refuses MLX's one-row attention from 4,096 keys on, where every Mac takes the
+/// one with BF16 partial sums.
+fn verify_steps() -> crate::Result<()> {
+    use mlx_rs::ops::indexing::TryIndexOp as _;
+    let mut seed = 5000;
+    let mut normal = |shape: &[i32], spread: f32| -> crate::Result<Array> {
+        seed += 1;
+        let a = seeded_normal(shape, seed)?
+            .multiply(Array::from_f32(spread))?
+            .as_dtype(Dtype::Bfloat16)?;
+        a.eval()?;
+        clear_cache();
+        Ok(a)
+    };
+    let int4 = Mode::Int4 {
+        activation: W4A8,
+        kv: Kv::Int4,
+    };
+    for ((rows, keys, local), spread) in both(STEPS) {
+        let window = local.then_some(WINDOW);
+        let step = |mode, kv: [&Array; 3], by_row| {
+            glimmer_row_choice::attend(mode, kv, window, PROMPT_SCALE, [false, by_row])
+        };
+        let q = normal(&[1, 32, rows, 128], spread)?;
+        let (k, v) = (
+            normal(&[1, 2, keys, 128], 1.)?,
+            normal(&[1, 2, keys, 128], 1.)?,
+        );
+        // Row `row` as a step of its own.
+        let cut = |row: i32| -> crate::Result<[Array; 3]> {
+            let end = keys - rows + row + 1;
+            Ok([
+                q.try_index((.., .., row..row + 1, ..))?,
+                k.try_index((.., .., ..end, ..))?,
+                v.try_index((.., .., ..end, ..))?,
+            ])
+        };
+        let name = format!(
+            "steps over {} BF16 K/V, {rows} rows of {keys} keys, queries times {spread}",
+            if local { "local" } else { "global" }
+        );
+        let [now, before] = timed(|| step(Mode::Bf16, [&q, &k, &v], true))?;
+        let block = to_f32_host(&now.0)?;
+        assert_eq!(
+            to_f32_host(&step(int4, [&q, &k, &v], true)?)?,
+            block,
+            "{name}: the INT4 build"
+        );
+        for row in 0..rows {
+            let alone = cut(row)?;
+            for mode in [Mode::Bf16, int4] {
+                let alone = step(mode, alone.each_ref(), false)?;
+                same_row(&name, &now.0, row, &alone)?;
+            }
+        }
+        let last = cut(rows - 1)?;
+        let alone = timed(|| step(Mode::Bf16, last.each_ref(), false))?;
+        println!(
+            "Glimmer attention {name}: the last row alone {:.2} ms, before {:.2}",
+            alone[0].1[0], alone[1].1[0]
+        );
+        let exact = step_rows([&q, &k, &v], window, heads(keys))?;
+        let partial = keys >= 4096 && !local;
+        report(&name, [&now, &before], &before.0, &exact, partial)?;
+        refuse_faults(&name, [&q, &k, &v], window, heads(keys), &exact)?;
+        clear_cache();
+    }
+    for ((rows, keys, _), spread) in both(STEPS).filter(|((_, _, local), _)| !local) {
+        let name =
+            format!("steps over packed K/V, {rows} rows of {keys} keys, queries times {spread}");
+        let mut piece = piece(&mut normal, rows, keys, spread)?;
+        let [now, before] = timed(|| piece.step(0..rows))?;
+        for row in 0..rows {
+            same_row(&name, &now.0, row, &piece.step(row..row + 1)?)?;
+        }
+        let [q, k, v] = piece.operands()?;
+        drop(piece);
+        clear_cache();
+        let exact = step_rows([&q, &k, &v], None, heads(keys))?;
+        // What it replaced has FP32 sums too.
+        report(&name, [&now, &before], &before.0, &exact, false)?;
+        refuse_faults(&name, [&q, &k, &v], None, heads(keys), &exact)?;
+        clear_cache();
+    }
+    // Two sequences of equal length in one group.
+    let q = normal(&[2, 32, 3, 128], 1.)?;
+    let (k, v) = (
+        normal(&[2, 2, 300, 128], 1.)?,
+        normal(&[2, 2, 300, 128], 1.)?,
+    );
+    let run = |kv: [&Array; 3]| {
+        glimmer_row_choice::attend(Mode::Bf16, kv, None, PROMPT_SCALE, [false, true])
+    };
+    let both = run([&q, &k, &v])?;
+    for i in 0..2 {
+        let of = |a: &Array| a.try_index((i..i + 1, .., .., ..));
+        let alone = run([&of(&q)?, &of(&k)?, &of(&v)?])?;
+        let grouped = to_f32_host(&of(&both)?)?;
+        assert_eq!(to_f32_host(&alone)?, grouped, "sequence {i}");
+    }
+    Ok(())
+}
+
+/// Row `row` of `block` has the bits of `alone`.
+fn same_row(name: &str, block: &Array, row: i32, alone: &Array) -> crate::Result<()> {
+    use mlx_rs::ops::indexing::TryIndexOp as _;
+    let expected = to_f32_host(&block.try_index((.., .., row..row + 1, ..))?)?;
+    assert_eq!(to_f32_host(alone)?, expected, "{name}: row {row} alone");
+    Ok(())
+}
+
+/// The FP64 results of some rows of a step, with the limits of the step kernel.
+fn step_rows(
+    operands: [&Array; 3],
+    window: Option<i32>,
+    heads: usize,
+) -> crate::Result<Vec<Fp64Row>> {
+    let mut rows = Vec::new();
+    step_limit::checked(operands, window, heads, |head, row, seen| {
+        rows.push(seen.row(head, row));
+    })?;
+    Ok(rows)
+}
+
 /// On every kernel path. It needs no files and less than 8 GB.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn glimmer_attention_kernels() {
     const FQN: &str = "provider::glimmer_proof::attention::glimmer_attention_kernels";
-    if !app_build::on_every_kernel_path(FQN, || verify().unwrap()) {
+    if !app_build::on_every_kernel_path(FQN, || {
+        verify().unwrap();
+        verify_steps().unwrap();
+    }) {
         return;
     }
     crate::model_inference_device::record_model_inference_device();

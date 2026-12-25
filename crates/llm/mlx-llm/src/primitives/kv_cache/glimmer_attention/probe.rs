@@ -346,13 +346,24 @@ impl Piece {
     }
 
     pub(crate) fn run(&mut self) -> Result<Array> {
-        self.cache.truncate(self.cached)?;
-        let causal = PackedAttentionMask::Causal;
-        let [k, v] = &self.kv;
         let _piece = crate::models::llama::PrefillPiece::begin();
+        self.pass(0..self.q.shape()[2], false)
+    }
+
+    /// Rows `range` as a decode step runs them. The rows before them are in the cache.
+    pub(crate) fn step(&mut self, range: std::ops::Range<i32>) -> Result<Array> {
+        let by_row = range.len() > 1;
+        self.pass(range, by_row)
+    }
+
+    fn pass(&mut self, range: std::ops::Range<i32>, by_row: bool) -> Result<Array> {
+        self.cache.truncate(self.cached + range.start)?;
+        let causal = PackedAttentionMask::Causal;
+        let cut = |x: &Array| x.try_index((.., .., range.clone(), ..));
+        let (q, k, v) = (cut(&self.q)?, cut(&self.kv[0])?, cut(&self.kv[1])?);
         Ok(self
             .cache
-            .glimmer_attention(0, &self.q, k, v, causal, None, false, self.scale, false)?
+            .glimmer_attention(0, &q, &k, &v, causal, None, by_row, self.scale, false)?
             .expect("a global layer"))
     }
 

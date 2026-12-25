@@ -1308,13 +1308,17 @@ fn prompt_pieces_are_compared_with_fp64() -> crate::Result<()> {
     use mlx_layers::attention::{AttentionOp, AttnMask};
     mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
         let bf = |a: Array| a.as_dtype(Dtype::Bfloat16);
-        let q = bf(seeded_normal(&[1, 32, 40, 128], 1)?)?;
+        let q = seeded_normal(&[1, 32, 40, 128], 1)?;
         let k = bf(seeded_normal(&[1, 2, 100, 128], 2)?)?;
         let v = bf(seeded_normal(&[1, 2, 100, 128], 3)?)?;
-        for (mask, window) in [
-            (AttnMask::Causal, None),
-            (AttnMask::SlidingCausal { window: 30 }, Some(30)),
+        let sliding = (AttnMask::SlidingCausal { window: 30 }, Some(30));
+        for ((mask, window), spread) in [
+            ((AttnMask::Causal, None), 1.),
+            ((AttnMask::Causal, None), 8.),
+            (sliding, 1.),
+            (sliding, 8.),
         ] {
+            let q = bf(q.multiply(Array::from_f32(spread))?)?;
             let exact = fp64_rows(&q, &k, &v, window, 1)?;
             let out = AttentionOp::attend_prompt(&q, &k, &v, PROMPT_SCALE, mask, || Ok(()))?;
             let found = beyond_fp64(&exact, &out)?;
