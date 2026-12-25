@@ -107,6 +107,7 @@ def estimator_identity(backend):
              "crates/contracts/core-llm/core-llm-testkit/src/speculative.rs", "scripts/release/glimmer_memory.py"]
     if backend == "mlx":
         paths += ["crates/llm/mlx-llm/src/load_memory.rs", "crates/llm/test-support/mlx_memory.rs",
+                  "crates/llm/test-support/glimmer_app_build.rs", "scripts/ci/glimmer_app_build.py",
                   "crates/llm/mlx-llm/src/provider/glimmer.rs"]
     else:
         paths += ["crates/llm/candle-llm/src/provider/glimmer.rs", "crates/llm/test-support/cuda_memory.rs"]
@@ -309,6 +310,8 @@ def observed_endpoint(directory, plan, endpoint):
                record["metal_device"]["active_stream"] == "mlx-metal" and
                claim.get("census") == "existing yue2_precision_proof.metal_census; no universal process-coverage claim",
                "missing Metal accelerator identity or owned post-census")
+        from scripts.ci.glimmer_app_build import check_record
+        demand(check_record(record.get("app_build"))["chip"] == hardware["soc"], "the capture names another Mac")
         controls = record["mlx_switches"]
         demand(set(controls) == {"gdn", "pipelining", "device_sampler", "fused_rotation"} and
                all(type(state) is bool for state in controls.values()), "missing actual MLX engine settings")

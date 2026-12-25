@@ -27,6 +27,9 @@ pub(crate) use serving::{
 #[ignore = "model inference; explicit model-proof workflow"]
 fn paired_draft() {
     core_llm::template::with_template_clock(1_788_307_200, || run("glimmer-draft-native"));
+    if crate::glimmer_app_build::is_older_process() {
+        return;
+    }
     crate::model_inference_device::record_model_inference_device();
     println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer_draft_proof::paired_draft");
 }
@@ -35,6 +38,9 @@ fn paired_draft() {
 #[ignore = "model inference; explicit model-proof workflow"]
 fn paired_peft() {
     core_llm::template::with_template_clock(1_788_307_200, || run("glimmer-adapter-native"));
+    if crate::glimmer_app_build::is_older_process() {
+        return;
+    }
     crate::model_inference_device::record_model_inference_device();
     println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer_draft_proof::paired_peft");
 }
@@ -98,11 +104,8 @@ fn run(selection: &str) {
             .and_then(|d| d.get_type()),
         Ok(mlx_rs::DeviceType::Gpu)
     ));
-    super::glimmer_proof::verify_rounding().unwrap();
-    if mode == Mode::MlxQ8 {
-        packed::verify_q8_rounding().unwrap();
-    } else {
-        packed::verify_layers(mode).unwrap();
+    if !packed::verify_kernels(proof.plan["proof"]["fqn"].as_str().unwrap(), mode) {
+        return;
     }
     if req["policy"] == image::POLICY {
         image::tiny(&proof);

@@ -260,6 +260,9 @@ mod explicit_registry_tests {
 }
 
 #[cfg(test)]
+#[path = "../../test-support/glimmer_app_build.rs"]
+mod glimmer_app_build;
+#[cfg(test)]
 pub(crate) mod model_inference_device;
 #[cfg(test)]
 #[path = "../../../layers/mlx-layers/src/test_device.rs"]

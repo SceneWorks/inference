@@ -1947,7 +1947,7 @@ pub fn ngram_propose(tokens: &[i32], max_ngram: usize, max_proposal: usize) -> V
 /// `target_argmax.len()` must be `drafts.len() + 1` (one extra for the always-present bonus). Returns
 /// a value in `0..=drafts.len()`.
 pub fn accept_greedy_run(target_argmax: &[i32], drafts: &[i32]) -> usize {
-    debug_assert_eq!(
+    assert_eq!(
         target_argmax.len(),
         drafts.len() + 1,
         "need a bonus slot past the drafts"

@@ -66,7 +66,7 @@ jobs:
       MODEL_PROOF_REQUEST: ${{ needs.plan.outputs.proof }}
       MODEL_PROOF_BACKEND: ${{ fromJSON(inputs.request).backend }}
       MODEL_PROOF_HUB_ROOT: ${{ fromJSON(inputs.request).backend == 'mlx' && vars.MLX_GEN_MODELS_ROOT || vars.CANDLE_GEN_MODELS_ROOT }}
-      MACOSX_DEPLOYMENT_TARGET: '15.0'
+      MACOSX_DEPLOYMENT_TARGET: '26.2'
       CARGO_BUILD_JOBS: '4'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -74,6 +74,8 @@ jobs:
       CARGO_PROFILE_TEST_STRIP: 'false'
       CARGO_PROFILE_DEV_BUILD_OVERRIDE_STRIP: none
       CARGO_PROFILE_TEST_BUILD_OVERRIDE_STRIP: none
+      CARGO_PROFILE_RELEASE_STRIP: none
+      CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP: none
       CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: 'true'
       CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: 'true'
     steps:
@@ -148,6 +150,12 @@ jobs:
           dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI
           env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$PWD" \
             --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
+      # A failed download would otherwise fall back to a build of MLX that the finished proof is refused for.
+      - name: Fetch the app's MLX before the proof
+        if: runner.os == 'macOS'
+        working-directory: ${{ env.GLIMMER_NATIVE_CWD }}
+        shell: bash
+        run: scripts/fetch-prebuilt-mlx.sh --deployment-target 26.2 --build-type Release
       - name: Fetch the sealed BF16 reference and stage the pinned checkpoint
         working-directory: ${{ env.GLIMMER_NATIVE_CWD }}
         shell: bash

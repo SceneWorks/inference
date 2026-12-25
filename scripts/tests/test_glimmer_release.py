@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
+from scripts.tests import test_glimmer_app_build as app
 from scripts.ci import glimmer_source_closure as closure
 from scripts.release import cut_release, glimmer_training as training
 from scripts.release import glimmer_qualification as gate, glimmer_release as release
@@ -46,6 +47,20 @@ def step(mode, **changes):
     """The step receipt link that belongs to row("candle-cuda", "int4", mode=mode)."""
     return dict(LINK, artifact_id=300 + len(mode), run_id=91, **changes, request=dict(
         backend="candle-cuda", build="int4", mode=mode, policy="glimmer-w4a8-steps-gpu0-v1"))
+
+
+def older_mac(rows):
+    """The links with the kernels of an older Mac that belong to these rows, one for each MLX build and mode."""
+    links = {}
+    for i, entry in enumerate(entry for entry in rows if entry["backend"] == "mlx"):
+        native = entry["proofs"]["native"]
+        name = "q8" if entry["build"] == "mlx_q8" else "packed"
+        request = dict(native.get("request", {}), policy=f"glimmer-quant-native-mlx-nax-applegpu_g16s-{name}-resident-v1")
+        links.setdefault((entry["build"], entry["mode"]), dict(LINK, artifact_id=500 + i, run_id=600 + i) | (
+            {} if entry["build"] == "bf16" else {"request": request}))
+    if any(entry["build"] == "mlx_q8" and entry["adapter_digest"] and not entry["draft"] for entry in rows):
+        links["adapter"] = dict(LINK, artifact_id=490, run_id=590, proof="adapter")
+    return list(links.values())
 
 
 def turn(device, first):
@@ -83,8 +98,8 @@ class GlimmerReleaseTests(unittest.TestCase):
                 self.assertIn("PRECISION.json", files)
         self.assertIn(release.PROBE, self.seals)
 
-    def test_step_proofs_are_the_only_optional_inventory_field(self):
-        for name, accepted in (("step_proofs", True), ("other", False)):
+    def test_step_and_older_mac_proofs_are_the_only_optional_inventory_fields(self):
+        for name, accepted in (("step_proofs", True), ("older_mac_proofs", True), ("other", False)):
             with patch.object(release, "read", side_effect=lambda path, name=name: json.loads(path.read_bytes()) | (
                     {name: []} if path.name == "glimmer-evidence.json" else {})):
                 if accepted:
@@ -169,7 +184,8 @@ class GlimmerReleaseTests(unittest.TestCase):
     def test_unqualified_unsupported_and_stale_combinations(self):
         expected = row("mlx", "int4", self.adapter, "int4")
         def check(rows):
-            return gate.validate({**self.document, "qualifications": rows}, self.builds, self.assistants, online=False)
+            return gate.validate({**self.document, "qualifications": rows, "older_mac_proofs": older_mac([expected])},
+                                 self.builds, self.assistants, online=False)
         self.assertEqual(list(check([expected]).values()), [None])
         for change in (dict(backend="cpu"), dict(build="candle_q8"), dict(mode="unknown"),
                        dict(draft="bf16"), dict(adapter_digest=self.document["adapters"]["bf16"]["digest"]),
@@ -210,7 +226,7 @@ class GlimmerReleaseTests(unittest.TestCase):
         def verify(entries, evidence=trainers):
             modes = sorted({entry["mode"] for entry in entries if entry["backend"] == "candle-cuda" and entry["mode"].startswith("w4a8")})
             return gate.validate(self.document | {"qualifications": entries, "training_qualifications": evidence,
-                                                  "step_proofs": [step(mode) for mode in modes]},
+                                                  "older_mac_proofs": older_mac(entries), "step_proofs": [step(mode) for mode in modes]},
                                  self.builds, self.assistants, online=True)
         with patch.object(training, "replay") as replay, patch.object(gate, "check_revision") as check, \
                 patch.object(gate, "native_receipt") as native, patch.object(gate, "step_receipt") as steps, \
@@ -225,9 +241,21 @@ class GlimmerReleaseTests(unittest.TestCase):
             self.assertEqual(set(verify(rows)), identities)
             self.assertEqual(replay.call_args.args[0].keys(), gate.DEVICES.keys())
             check.assert_called_once_with(SHA)
-            self.assertEqual((native.call_count, memory.call_count, paired.call_count), (14, 28, 56))
+            self.assertEqual((native.call_count, memory.call_count, paired.call_count), (20, 28, 57))
+            forced = [call.args for call in native.call_args_list if len(call.args) == 5]
+            self.assertEqual([args[4] for args in forced], ["applegpu_g16s"] * 6)
+            self.assertEqual({(args[1]["backend"], args[1]["build"], args[1]["mode"]) for args in forced},
+                             {identity[:3] for identity in identities if identity[0] == "mlx"})
+            forced = [call.args for call in paired.call_args_list if len(call.args) == 6]
+            self.assertEqual([(args[0], args[2]["build"], args[2]["draft"], args[4], args[5]) for args in forced],
+                             [("adapter", "mlx_q8", None, None, "applegpu_g16s")])
+            self.assertEqual(forced[0][1], dict(LINK, artifact_id=490, run_id=590))
             self.assertEqual({call.args[0]["request"]["mode"] for call in steps.call_args_list}, {"w4a8-bf16kv", "w4a8-q4kv"})
             self.assertEqual(steps.call_count, 2)
+            paired.side_effect = lambda *args: dict(request=dict(policy="x", base_reference=len(args)))
+            with self.assertRaisesRegex(ValueError, "other references or limits than the adapter"):
+                verify(rows)
+            paired.side_effect = None
             memory.side_effect = ValueError("wrong anchors")
             with self.assertRaisesRegex(ValueError, "wrong anchors"):
                 verify(rows)
@@ -241,7 +269,8 @@ class GlimmerReleaseTests(unittest.TestCase):
             with patch.object(gate, "check_revision", return_value=dict(revision=SHA)), \
                     patch.object(gate, "native_receipt", return_value={"a": "1"}), patch.object(gate, "memory_receipt"), patch.object(gate, "combination_receipt"), \
                     patch.object(gate, "step_receipt", side_effect=refusal) as replay:
-                doc = self.document | {"qualifications": rows} | ({} if links is None else {"step_proofs": links})
+                doc = self.document | {"qualifications": rows, "older_mac_proofs": older_mac(rows)} | (
+                    {} if links is None else {"step_proofs": links})
                 with TemporaryDirectory() as folder, patch("scripts.ci.model_inference_proofs.repository_identity", return_value={}):
                     path = Path(folder) / "candidate.json"
                     path.write_text(json.dumps(doc), encoding="utf-8")
@@ -322,32 +351,76 @@ class GlimmerReleaseTests(unittest.TestCase):
         target = row("mlx", "int4", self.adapter, "int4")
         memory_link = target["proofs"].pop("memory")
         target["proofs"]["adapter"] = target["proofs"]["draft"]
-        source = dict(revision=SHA, tree="c"*40)
+        source, links = dict(revision=SHA, tree="c"*40), older_mac([target])
         with TemporaryDirectory() as folder, patch("scripts.ci.model_inference_proofs.repository_identity",
                 return_value=source), patch.object(gate, "check_revision", return_value=source) as check, \
                 patch.object(gate, "native_receipt") as native, patch.object(gate, "memory_receipt") as memory, \
                 patch.object(gate, "combination_receipt") as paired:
             path = Path(folder) / "candidate.json"
             def verify():
-                path.write_text(json.dumps(self.document | {"qualifications": [target]}), encoding="utf-8")
+                path.write_text(json.dumps(self.document | {"qualifications": [target], "older_mac_proofs": links}), encoding="utf-8")
                 return gate.verify_candidate(SHA, path)
             self.assertEqual(verify(), {"source": source, "candidate_sha256": release.file_sha(path),
-                                        "verified_rows": [target]})
+                                        "verified_rows": [target], "verified_older_mac": links})
             check.assert_called_once_with(SHA)
-            native.assert_called_once_with(target["proofs"]["native"], target, self.builds["int4"], source)
+            self.assertEqual([call.args for call in native.call_args_list], [
+                (target["proofs"]["native"], target, self.builds["int4"], source),
+                (links[0], target, self.builds["int4"], source, "applegpu_g16s")])
             self.assertEqual([args.args[0] for args in paired.call_args_list], ["adapter", "draft"])
             memory.assert_not_called()
             for online in (False, True):
                 with self.assertRaisesRegex(ValueError, "missing qualification"):
-                    gate.validate(self.document | {"qualifications": [target]}, self.builds, self.assistants, online=online)
+                    gate.validate(self.document | {"qualifications": [target], "older_mac_proofs": links},
+                                  self.builds, self.assistants, online=online)
             target["proofs"]["memory"] = memory_link
             verify()
             memory.assert_called_once_with(memory_link, target, self.builds["int4"], self.assistants["int4"])
             with self.assertRaisesRegex(ValueError, "unqualified"):
-                gate.validate(self.document | {"qualifications": [target]}, self.builds, self.assistants, online=True)
+                gate.validate(self.document | {"qualifications": [target], "older_mac_proofs": links},
+                              self.builds, self.assistants, online=True)
             memory.side_effect = ValueError("unverified anchors")
             with self.assertRaisesRegex(ValueError, "unverified anchors"):
                 verify()
+
+    def test_every_mlx_build_needs_its_own_receipt_with_the_kernels_of_an_older_mac(self):
+        bf16, q8 = row("mlx", "bf16"), row("mlx", "mlx_q8")
+        cuda = row("candle-cuda", "candle_q8")
+        links = older_mac([bf16, q8])
+        def check(rows, value):
+            return gate._select_older(self.document | ({} if value is None else {"older_mac_proofs": value}),
+                                      {(entry["backend"], entry["build"], entry["mode"], None, None): entry for entry in rows})
+        self.assertEqual(list(check([bf16, q8, cuda], links).values()), links)
+        self.assertEqual(check([cuda], None), {})
+        adapted = row("mlx", "mlx_q8", self.document["adapters"]["bf16"]["digest"])
+        both = older_mac([adapted])
+        def check_adapted(value):
+            return gate._select_older(self.document | {"older_mac_proofs": value}, {
+                ("mlx", "mlx_q8", adapted["mode"], None, adapted["adapter_digest"]): adapted})
+        self.assertEqual(list(check_adapted(both).values()), both)
+        for value, message in ((both[:1], "missing older Mac receipt for mlx_q8 native-bf16kv adapter"),
+                               ([*both, both[1]], "duplicate"), ([both[0], both[1] | {"proof": "draft"}], "unknown older Mac proof"),
+                               ([both[0], both[1] | {"source_sha": "b" * 40}], "another source"),
+                               ([both[0], both[1] | {"artifact_id": both[0]["artifact_id"]}], "reused")):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                check_adapted(value)
+        with self.assertRaisesRegex(ValueError, "without native evidence"):
+            check([bf16, q8], [*links, both[1]])
+        def changed(**fields):
+            return [links[0], deepcopy(links[1]) | fields]
+        def requested(**fields):
+            return changed(request=links[1]["request"] | fields)
+        for value, message in ((None, "missing older Mac receipt for bf16"), (links[:1], "missing older Mac receipt for mlx_q8"),
+                               (links[1:], "missing older Mac receipt for bf16"), ({}, "older Mac inventory"),
+                               ([*links, links[0]], "duplicate"), ([links[0], q8["proofs"]["native"]], "cannot replace each other"),
+                               (requested(policy="glimmer-quant-native-mlx-nax-q8-resident-v3"), "cannot replace each other"),
+                               (requested(build="int4", mode="w4a8-q4kv"), "without native evidence"),
+                               (requested(quant_reference=dict(run_id=5)), "other references"),
+                               (requested(bf16_reference=dict(run_id=5)), "other references"),
+                               (changed(source_sha="b" * 40), "another source"), (changed(artifact_id=41), "reused"),
+                               (changed(artifact_id=links[0]["artifact_id"]), "reused"),
+                               (changed(receipt_sha256=None), "receipt seal")):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                check([bf16, q8], value)
 
     def test_candidate_refuses_missing_or_reused_evidence_and_drift(self):
         target = row("mlx", "bf16", self.document["adapters"]["bf16"]["digest"])
@@ -357,7 +430,8 @@ class GlimmerReleaseTests(unittest.TestCase):
                 patch.object(gate, "native_receipt") as native, patch.object(gate, "combination_receipt"):
             path = Path(folder) / "candidate.json"
             def verify(rows, **changes):
-                path.write_text(json.dumps(dict(self.document, qualifications=rows, **changes)), encoding="utf-8")
+                path.write_text(json.dumps(dict(
+                    self.document, qualifications=rows, older_mac_proofs=older_mac([target]), **changes)), encoding="utf-8")
                 return gate.verify_candidate(SHA, path)
             for changes in (dict(base_manifest_sha256="0"*64), dict(schema_version=True), dict(adapters={})):
                 with self.assertRaisesRegex(ValueError, "inventory"):
@@ -441,27 +515,38 @@ class GlimmerReleaseTests(unittest.TestCase):
         case = dict(actual_devices=["mlx-metal"], hub_snapshots={"GLIMMER_BF16_DIR":slot},
                     source_file_sha256=release.file_sha(ROOT / release.PROBE))
         receipt = dict(source=source, glimmer_reference=request, resource_policy={"backend":"darwin-mlx"}, cases=[case])
-        raw = {"receipt.json":json.dumps(receipt).encode(), "00000/body.stdout.log":b"body"}
+        case["build_preparation"] = app.PREPARED
+        body = "\n".join(app.lines()).encode()
+        raw = {"receipt.json":json.dumps(receipt).encode(), "00000/body.stdout.log":body, "00000/body.stderr.log":b""}
         def verify():
             gate.native_receipt(LINK, row("mlx","bf16"), self.builds["bf16"], source)
         def verify_raw(out, _root, _request, expected, _rows, backend):
             self.assertEqual((backend, expected), ("mlx", SHA))
-            if (out / "00000/body.stdout.log").read_bytes() != b"body":
+            if (out / "00000/body.stdout.log").read_bytes() == b"altered":
                 raise ValueError("altered body")
             return {"accepted_model_run":True}
         with patch.object(gate, "artifact", return_value=(receipt, raw)), \
                 patch.object(gate.actions, "api", return_value=dict(path=gate.actions.WORKFLOW)), \
                 patch.object(gate.actions,"verify_ancestry"), patch.object(gate.actions,"fetch",return_value=LINK["receipt_sha256"]), \
-                patch.object(native,"load_registry",return_value=()), patch.object(native,"select",return_value=[{"source":release.PROBE}]), \
+                patch.object(native,"load_registry",return_value=()), patch.object(native,"select",return_value=[dict(app.AppBuild.row, source=release.PROBE)]), \
                 patch.object(native,"verify_artifacts",side_effect=verify_raw) as replay:
             verify()
             replay.assert_called_once()
+            raw["00000/body.stdout.log"] = body.replace(b"26.2", b"15.0")
+            with self.assertRaisesRegex(ValueError, "app's build"):
+                verify()
+            raw["00000/body.stdout.log"] = body
             slot["revision"] = "wrong"
             with self.assertRaisesRegex(ValueError, "BF16 acceptance"):
                 verify()
             raw["00000/body.stdout.log"] = b"altered"
             with self.assertRaisesRegex(ValueError, "altered body"):
                 verify()
+
+    def test_the_old_bf16_workflow_cannot_supply_older_kernels(self):
+        with patch.object(gate.actions, "api", return_value=dict(path=gate.actions.WORKFLOW)), \
+                self.assertRaisesRegex(ValueError, "only the profile with v2 limits"):
+            gate.native_receipt(LINK, row("mlx", "bf16"), self.builds["bf16"], dict(revision=SHA), "applegpu_g16s")
 
     def test_cuda_bf16_replay_preserves_explicit_configuration(self):
         from scripts.ci import model_inference_proofs as native
@@ -482,7 +567,7 @@ class GlimmerReleaseTests(unittest.TestCase):
                 patch.object(gate.actions, "verify_ancestry"), \
                 patch.object(gate.actions, "fetch", return_value=LINK["receipt_sha256"]), \
                 patch.object(native, "load_registry", return_value=()), \
-                patch.object(native, "select", return_value=[{"source": release.PROBE}]) as select, \
+                patch.object(native, "select", return_value=[{"source": release.PROBE, "backend": "candle-cuda"}]) as select, \
                 patch.object(native, "verify_artifacts", return_value={"accepted_model_run": True}) as replay:
             gate.native_receipt(LINK, row("candle-cuda", "bf16"), self.builds["bf16"], source)
             select.assert_called_once_with((), gate.actions.PROOFS["candle-cuda"], "candle-cuda", configuration)
@@ -495,10 +580,14 @@ class GlimmerReleaseTests(unittest.TestCase):
         link["request"].update(bf16_reference={}, quant_reference={})
         build = self.builds["mlx_q8"]
         plan = {"request":link["request"], "model":{"repo":build["repository"], "revision":build["revision"]}}
+        def fetched(_link, out, *_):
+            app.publish(out)
+            return replay.return_value
         def verify():
             gate.native_receipt(link, target, build, {"revision":SHA})
         with patch.object(native, "plan_for_source", return_value=plan), patch.object(gate.actions,"fetch") as bf16, \
                 patch.object(gate.oracle, "fetch") as oracle, patch.object(native,"fetch",return_value=link["receipt_sha256"]) as replay:
+            replay.side_effect = fetched
             verify()
             bf16.assert_called_once()
             oracle.assert_called_once()
@@ -506,6 +595,24 @@ class GlimmerReleaseTests(unittest.TestCase):
             replay.return_value = "0"*64
             with self.assertRaisesRegex(ValueError, "digest"):
                 verify()
+            with self.assertRaisesRegex(ValueError, "cannot replace each other"):
+                gate.native_receipt(link, target, build, {"revision":SHA}, "applegpu_g16s")
+            normal = link["request"]
+            link["request"] = plan["request"] = older_mac([target])[0]["request"]
+            with self.assertRaisesRegex(ValueError, "cannot replace each other"):
+                verify()
+            def with_older_kernels(_link, out, *_):
+                self.assertIn(link["request"]["policy"], native.POLICIES)
+                app.publish(out, body, request=link["request"])
+                return link["receipt_sha256"]
+            replay.side_effect = with_older_kernels
+            body = "\n".join(app.lines(architecture="applegpu_g16s"))
+            gate.native_receipt(link, target, build, {"revision":SHA}, "applegpu_g16s")
+            self.assertNotIn(link["request"]["policy"], native.POLICIES)
+            body = "\n".join(app.lines())  # Another path ran than the policy names.
+            with self.assertRaisesRegex(ValueError, "exactly one"):
+                gate.native_receipt(link, target, build, {"revision":SHA}, "applegpu_g16s")
+            link["request"] = plan["request"] = normal
             replay.side_effect = ValueError("altered matrix")
             with self.assertRaisesRegex(ValueError, "altered matrix"):
                 verify()
@@ -524,8 +631,7 @@ class GlimmerReleaseTests(unittest.TestCase):
             link["request"].update(bf16_reference={}, quant_reference={})
             plan = dict(request=link["request"], model=dict(repo=build["repository"], revision=build["revision"]))
             def fetch(_link, out, *_):
-                out.mkdir()
-                (out / "receipt.json").write_text(json.dumps(dict(files=files)), encoding="utf-8")
+                app.publish(out, files=files)
                 return link["receipt_sha256"]
             with self.subTest(backend=backend, mode=mode), patch.object(native, "plan_for_source", return_value=plan), \
                     patch.object(gate.actions, "fetch"), patch.object(gate.oracle, "fetch"), \
@@ -555,7 +661,7 @@ class GlimmerReleaseTests(unittest.TestCase):
                      base_config_sha256=release.files_by_name(base["files"])["config.json"]["sha256"],
                      schema="glimmer-adapter-receipt-v1", accepted=True, device="mlx-metal",
                      target_parity=True, cache_isolation=True, body_completed=True,
-                     exact_base_reference=True, peft_parity=True, bf16_transfer="refused")
+                     exact_base_reference=True, peft_parity=True, bf16_transfer="refused", request=dict(policy="normal"))
         def verify(receipt):
             with patch.object(gate, "combination_replay", return_value=receipt):
                 gate.combination_receipt("adapter", LINK, target, base, None)
@@ -574,7 +680,8 @@ class GlimmerReleaseTests(unittest.TestCase):
                      draft_revision=draft["revision"], accepted=True, device="mlx-metal",
                      base_config_sha256=release.files_by_name(base["files"])["config.json"]["sha256"],
                      target_parity=True, cache_isolation=True, body_completed=True, rollback=True, draft_parity=True,
-                     exact_base_reference=True, peft_parity=True, bf16_transfer="qualified", transfer_parity=True)
+                     exact_base_reference=True, peft_parity=True, bf16_transfer="qualified", transfer_parity=True,
+                     request=dict(policy="normal"))
         def verify(kind, receipt):
             with patch.object(gate, "combination_replay", return_value=receipt):
                 gate.combination_receipt(kind, LINK, target, base, draft)
@@ -589,6 +696,11 @@ class GlimmerReleaseTests(unittest.TestCase):
                         verify(kind, receipt | {field: None})
                 with self.assertRaises(ValueError):
                     verify(kind, receipt | {"bf16_transfer": "refused"})
+        older = "glimmer-adapter-native-mlx-nax-applegpu_g16s-q8-resident-v1"
+        for policy, architecture in ((older, None), ("normal", "applegpu_g16s")):
+            with patch.object(gate, "combination_replay", return_value=dict(proof, schema="glimmer-adapter-receipt-v1", request=dict(policy=policy))), \
+                    self.assertRaisesRegex(ValueError, "cannot replace each other"):
+                gate.combination_receipt("adapter", LINK, target, base, draft, architecture)
         target = row("mlx", "mlx_q8", draft="bf16")
         standalone = dict(proof, adapter_digest=None, schema="glimmer-draft-receipt-v1")
         verify("draft", standalone)

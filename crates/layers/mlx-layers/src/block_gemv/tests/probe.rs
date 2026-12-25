@@ -7,6 +7,9 @@ use crate::Projection;
 use mlx_rs::ops::{indexing::TryIndexOp, matmul, quantized_matmul};
 use std::time::Instant;
 
+#[path = "../../../../../llm/test-support/glimmer_app_build.rs"]
+mod app_build;
+
 /// `(name, outputs, inputs, packed in the Q8 build)`, in the order a layer runs them.
 const LAYER: [(&str, i32, i32, bool); 8] = [
     ("q", 4096, 6656, true),
@@ -576,6 +579,7 @@ fn time_layers(
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn glimmer_block_products_against_current_routes() -> Result<()> {
+    app_build::require();
     let mut seed = 0;
     let host = std::process::Command::new("/usr/sbin/sysctl")
         .args(["-n", "hw.model", "machdep.cpu.brand_string", "hw.memsize"])

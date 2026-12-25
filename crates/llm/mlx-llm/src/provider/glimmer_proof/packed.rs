@@ -986,6 +986,23 @@ fn verify_widened_blocks() -> crate::Result<()> {
     Ok(())
 }
 
+const PACKED_PROOF: &str = "provider::glimmer_proof::glimmer_packed_native_provider";
+
+/// Check the rounding and the row independence of `mode` with the kernels of this Mac and with
+/// those of older ones. False in the processes that only do the latter.
+pub(in crate::provider) fn verify_kernels(fqn: &str, mode: Mode) -> bool {
+    super::app_build::on_every_kernel_path(fqn, || check_kernels(mode))
+}
+
+fn check_kernels(mode: Mode) {
+    super::verify_rounding().unwrap();
+    if mode == Mode::MlxQ8 {
+        verify_q8_rounding().unwrap();
+    } else {
+        verify_layers(mode).unwrap();
+    }
+}
+
 pub(super) fn run() {
     let proof = NativeProof::load("mlx").unwrap();
     let req = &proof.request;
@@ -1015,11 +1032,13 @@ pub(super) fn run() {
             .and_then(|d| d.get_type()),
         Ok(mlx_rs::DeviceType::Gpu)
     ));
-    super::verify_rounding().unwrap();
-    if *mode == Mode::MlxQ8 {
-        verify_q8_rounding().unwrap();
-    } else {
-        verify_layers(*mode).unwrap();
+    let q8_diagnostic = req["policy"] == "glimmer-q8-affine-mlx-cv-v1"
+        || req["policy"] == "glimmer-q8-equations-mlx-cv-v1";
+    if q8_diagnostic {
+        // They turn MLX's reduced FP32 products off, which the app does not, and prove no build.
+        check_kernels(*mode);
+    } else if !verify_kernels(PACKED_PROOF, *mode) {
+        return;
     }
     mlx_rs::memory::reset_peak_memory();
     let mut provider = LlamaProvider::load_glimmer(&spec, *mode).unwrap();
@@ -1056,11 +1075,10 @@ pub(super) fn run() {
     assert_eq!(model.compute_dtype(), Dtype::Bfloat16);
     let runtime = provider.glimmer.as_ref().unwrap();
     let diagnostic = req["policy"] == "glimmer-w4a8-components-mlx-v1";
+    let mut resident = Vec::new();
     let generated = if rope_diagnostic {
         None
-    } else if req["policy"] == "glimmer-q8-affine-mlx-cv-v1"
-        || req["policy"] == "glimmer-q8-equations-mlx-cv-v1"
-    {
+    } else if q8_diagnostic {
         assert_eq!((*build, *name), ("mlx_q8", "native-bf16kv"));
         assert!(!layers.is_sequential() && !vision.is_sequential());
         q8_components(&proof, &provider.tokenizer, model, runtime);
@@ -1094,6 +1112,10 @@ pub(super) fn run() {
             assert_eq!(runtime.staged_loads.get() - before, expected);
             mlx_rs::memory::clear_cache();
         }
+        for (name, least) in [("short", 2), ("window", 5)] {
+            let case = proof.reference.case(name).unwrap();
+            resident.push((case, least, super::restored_prefill(&provider, case)));
+        }
         Some(generation(&provider, &proof.reference))
     };
     if let Some(stream) = provider.stream_observation() {
@@ -1123,6 +1145,13 @@ pub(super) fn run() {
         "config_sha256":base.config_sha256(),"device":"mlx-metal","local_kv":"bf16","global_kv":global,
         "activation":activation,"layer_residency":placement(layers.is_sequential()),"offload_policy":placement(vision.is_sequential())});
     if let Some(generated) = generated {
+        if !layers.is_sequential() {
+            drop(provider);
+            mlx_rs::memory::clear_cache();
+            let streamed = LlamaProvider::load_glimmer(&proof_spec(&proof.model_path), *mode);
+            let cases = resident.try_into().ok().expect("two text prompts");
+            super::sequential_prefill(streamed.unwrap(), cases);
+        }
         proof.finish(observed, generated).unwrap();
     } else {
         serde_json::to_writer(scratch(&proof, "runtime.json"), &observed).unwrap();

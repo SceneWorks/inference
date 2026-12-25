@@ -8,6 +8,8 @@
       "target_kind": "lib",
       "execution_role": "direct",
       "fqn": "provider::glimmer_proof::glimmer_packed_native_provider",
+      "cargo_profile": "release",
+      "deployment_target": "26.2",
       "source": "crates/llm/mlx-llm/src/provider/glimmer_proof.rs",
       "cargo_features": [
         "model-inference-proof"

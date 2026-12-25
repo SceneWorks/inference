@@ -547,6 +547,7 @@ fn compare(
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn glimmer_bf16_step_against_the_batched_route() -> Result<()> {
+    crate::glimmer_app_build::require();
     compare("bf16", glimmer::source::Mode::Bf16, |noise, shape| {
         Ok(Weight::Dense(matrix(noise, shape)?))
     })?;
@@ -565,6 +566,7 @@ fn glimmer_bf16_step_against_the_batched_route() -> Result<()> {
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn glimmer_int4_step_against_the_batched_route() -> Result<()> {
+    crate::glimmer_app_build::require();
     use glimmer::{
         int4::Execution,
         source::{Kv, Mode},

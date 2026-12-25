@@ -20,6 +20,8 @@
 //! draft) and `RUN_CONVERSATIONS_BLOCK_DRAFT=<directory>` sets `LoadSpec::block_draft_source`
 //! (dedicated block draft such as DFlash2 alongside an assistant draft).
 
+#[path = "../../test-support/glimmer_app_build.rs"]
+mod app_build;
 #[cfg(target_os = "macos")]
 #[path = "../../test-support/metal_work.rs"]
 mod metal_work;
@@ -154,6 +156,13 @@ fn run_anchor(
     let mut header = Map::new();
     header.insert("backend".into(), json!("mlx"));
     header.insert("metal_device".into(), mlx_memory::metal_device()?);
+    if anchor.is_some() {
+        let build = app_build::record();
+        if let Some(reason) = app_build::refusal(&build) {
+            return Err(reason);
+        }
+        header.insert("app_build".into(), build);
+    }
     header.insert(
         "mlx_switches".into(),
         json!({

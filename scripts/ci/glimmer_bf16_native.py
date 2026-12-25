@@ -19,7 +19,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from scripts.ci import glimmer_native as base, glimmer_native_misses as misses
+from scripts.ci import glimmer_app_build as app_build, glimmer_native as base, glimmer_native_misses as misses
 from scripts.ci import glimmer_reference_artifact as bf16, glimmer_variants_artifact as variants
 from scripts.ci import model_inference_proofs as native
 from scripts.ci.sensenova_loop_assets import digest, write
@@ -28,7 +28,7 @@ from scripts.media_campaign_supervisor import canonical
 KIND = "bf16"
 SELECTION = base.selection(KIND)
 RUNNER = "scripts/ci/model_inference_proofs.py"
-SOURCES = ("scripts/ci/glimmer_bf16_native.py", base.workflow(KIND), "scripts/ci/glimmer_native.py",
+SOURCES = (*app_build.SOURCES, "scripts/ci/glimmer_bf16_native.py", base.workflow(KIND), "scripts/ci/glimmer_native.py",
            "scripts/ci/glimmer_native_misses.py", RUNNER, "scripts/ci/model-inference-proofs.json",
            "crates/llm/test-support/glimmer_reference.rs", "rust-toolchain.toml", "Cargo.lock")
 FIELDS = {"selection", "source_sha", "backend", "policy", "bf16_reference", variants.FIELD}
@@ -38,13 +38,15 @@ READER = "llm::test-support::glimmer_reference::Reference::load/reference"
 
 def proof_request(request, source):
     """The request the unchanged runner receives. MLX uses its registered Mac route."""
-    if (not isinstance(request, dict) or set(request) - {"configuration", "runner_label"} != FIELDS or request["selection"] != SELECTION
+    if (not isinstance(request, dict) or set(request) - {"configuration", "runner_label", app_build.FIELD} != FIELDS or request["selection"] != SELECTION
             or request["source_sha"] != source or request["backend"] not in list(bf16.PROOFS)):
         raise ValueError("standalone BF16 grading requires an exact source, backend, policy, reference and v2 limits")
     variants.requested(request)
     backend = request["backend"]
     if "runner_label" in request and (backend != "mlx" or request["runner_label"] != CV_LABEL):
         raise ValueError("only an MLX proof may add the registered validation runner label")
+    if app_build.requested(request) is not None and (backend != "mlx" or request.get("configuration") != "resident_decoder"):
+        raise ValueError("only the resident MLX proof may take the kernels of an older Mac")
     value = dict(selection=bf16.PROOFS[backend], policy=request["policy"], runner="nax" if backend == "mlx" else "hosted",
                  glimmer_reference=request["bf16_reference"])
     if "configuration" in request:
@@ -162,7 +164,9 @@ def verify_proof(document, proof, sealed, limits):
         result = native.verify_artifacts(proof, proof.parent, document["proof"], revision, rows, document["request"]["backend"])
     if result["accepted_model_run"] is not True:
         raise ValueError("the unchanged proof runner rejected the native run")
-    case, = misses.quant.read_json(proof / "receipt.json")["cases"]
+    receipt = misses.quant.read_json(proof / "receipt.json")
+    app_build.verify_case(proof, rows[0], receipt, app_build.requested(document["request"]))
+    case, = receipt["cases"]
     bound = [{item["provenance"].get("sha256") for item in entry["items"]} for entry in case["actual_inputs"]
              if entry["reader"] == READER]
     # One load for the synthetic cases and one for the publisher checkpoint.
@@ -197,7 +201,7 @@ def receipt_for(out, document, sealed, limits, run, attempt):
         files=files), allow_nan=False))
 
 
-def fetch(coordinate, root, source, backend):
+def fetch(coordinate, root, source, backend, architecture=None):
     """Transfer one accepted proof and replay it with both of its references."""
     out, reference = root / "native", root / "reference"
     if misses.download(coordinate, out) != (SELECTION, True, []):
@@ -206,6 +210,8 @@ def fetch(coordinate, root, source, backend):
     document = plan_for_source(receipt["request"], source)
     if document["request"]["backend"] != backend:
         raise ValueError("wrong standalone BF16 backend")
+    if app_build.requested(document["request"]) != architecture:
+        raise ValueError("a run with the kernels of an older Mac and a normal one cannot replace each other")
     target = document["request"]["bf16_reference"]
     sealed = dict(bf16=(target, reference, bf16.fetch(target, reference)))
     limits = fetch_limits(document, root / "limits", sealed)
@@ -228,7 +234,8 @@ def execute(document):
         limits = fetch_limits(document, work / "limits", sealed)
         (out / "plan.json").write_bytes(canonical(document))
         code = run_proof(document, evidence, GLIMMER_LIMITS_V2_DIR=str(limits["root"]),
-                         GLIMMER_LIMITS_V2_RECEIPT_SHA256=limits["receipt_sha256"], GLIMMER_BF16_ROWS_DIR=str(rows))
+                         GLIMMER_LIMITS_V2_RECEIPT_SHA256=limits["receipt_sha256"], GLIMMER_BF16_ROWS_DIR=str(rows),
+                         **app_build.older_environment(app_build.requested(document["request"])))
         record_rows(document, rows, sealed, limits)
         # Grade first, so a limit miss is the reported reason rather than the runner's exit code.
         grade(document, rows, sealed, limits)

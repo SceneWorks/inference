@@ -1,7 +1,9 @@
 //! Native MLX consumes the same independently generated oracle as CUDA.
 //! All learned work, including the small synthetic checkpoint, is manual.
 use super::*;
-use crate::{models::glimmer_vision::Tower, primitives::nn::to_f32_host};
+use crate::{
+    glimmer_app_build as app_build, models::glimmer_vision::Tower, primitives::nn::to_f32_host,
+};
 use core_llm::{glimmer as g, Channel, Content, Sampling, Speculative};
 
 #[cfg(feature = "model-inference-proof")]
@@ -202,6 +204,57 @@ fn bf16_spec(dir: &Path, decoder: Option<&std::ffi::OsStr>) -> LoadSpec {
         spec.layer_residency = core_llm::LayerResidency::Resident;
     }
     spec
+}
+
+#[test]
+fn a_glimmer_proof_refuses_every_build_but_the_apps() {
+    let app = |chip: &str, nax: bool| {
+        serde_json::json!({"profile": "release", "deployment_target": "26.2", "chip": chip,
+            "nax_available": nax, "metal_architecture": null, "imitates": null, "enable_tf32": null})
+    };
+    for (chip, nax) in [
+        ("Apple M5 Max", true),
+        ("Apple M6", true),
+        ("Apple M4 Max", false),
+    ] {
+        assert_eq!(app_build::refusal(&app(chip, nax)), None);
+        assert!(app_build::refusal(&app(chip, !nax)).is_some());
+        for (key, value) in [
+            ("profile", "debug"),
+            ("deployment_target", "15.0"),
+            ("metal_architecture", "applegpu_g16s"),
+            ("enable_tf32", "0"),
+        ] {
+            let mut other = app(chip, nax);
+            other[key] = value.into();
+            assert!(app_build::refusal(&other).is_some(), "{key}");
+        }
+    }
+    assert!(app_build::refusal(&app("", false)).is_some());
+
+    // A run with older kernels and a normal one never pass as each other.
+    let normal = app("Apple M5 Max", true);
+    let mut older = app("Apple M5 Max", false);
+    older["metal_architecture"] = "applegpu_g16s".into();
+    older["imitates"] = "the kernels of an M4 Max, not run on one".into();
+    let older_refusal =
+        |record: &serde_json::Value| app_build::refusal_for(record, Some("applegpu_g16s"));
+    assert_eq!(older_refusal(&older), None);
+    assert!(app_build::refusal(&older).is_some());
+    assert!(older_refusal(&normal).is_some());
+    for (key, value) in [
+        ("nax_available", true.into()),
+        ("metal_architecture", "applegpu_g13s".into()),
+        ("imitates", serde_json::Value::Null),
+    ] {
+        let mut other = older.clone();
+        other[key] = value;
+        assert!(older_refusal(&other).is_some(), "{key}");
+    }
+    // An architecture without a description proves nothing.
+    older["metal_architecture"] = "applegpu_g15s".into();
+    older["imitates"] = serde_json::Value::Null;
+    assert!(app_build::refusal_for(&older, Some("applegpu_g15s")).is_some());
 }
 
 #[test]
@@ -947,13 +1000,54 @@ fn check_layer_drains(stream: &core_llm::StreamObservation) {
     assert_eq!(stream.view_drains(), stream.layers_materialized());
 }
 
+fn bits(logits: &Array) -> Vec<u32> {
+    let values = to_f32_host(logits).unwrap();
+    values.into_iter().map(f32::to_bits).collect()
+}
+
+/// A prefill that continues from a stored prefix must give the bits of a cold one. The prefix ends
+/// at the last cut before the end of the prompt. Returns the cold logits.
+fn restored_prefill(provider: &LlamaProvider, case: &Case) -> Vec<f32> {
+    let Decoder::Causal(model) = &provider.model else {
+        panic!("Glimmer must resolve the causal provider")
+    };
+    let runtime = provider.glimmer.as_ref().unwrap();
+    let req = case.request().unwrap();
+    let (_, prompt) = glimmer::render(&req, &provider.tokenizer).unwrap();
+    assert!(prompt.media.is_empty());
+    let ids = prompt.ids.iter().map(|&id| id as i32).collect::<Vec<_>>();
+    let cut = glimmer::prefill_pieces(true, 0, ids.len())
+        .last()
+        .unwrap()
+        .start;
+    assert!(cut > 0, "{} has one piece", case.name);
+    let prefill = |cache: &mut crate::primitives::ContiguousKvCache, ids: &[i32], start| {
+        runtime.prefill(model, cache, ids, &[], start).unwrap()
+    };
+    let cold = prefill(&mut model.new_cache(), &ids, 0);
+    let mut first = model.new_cache();
+    prefill(&mut first, &ids[..cut], 0).eval().unwrap();
+    let mut stored = first.prefix(cut as i32).unwrap();
+    drop(first);
+    let restored = prefill(&mut stored, &ids, cut);
+    assert!(
+        bits(&cold) == bits(&restored),
+        "cold and restored {} prefill logits differ",
+        case.name
+    );
+    println!(
+        "Glimmer {} prefill restored at {cut} of {} tokens matched every bit",
+        case.name,
+        ids.len()
+    );
+    to_f32_host(&cold).unwrap()
+}
+
 /// One complete sequential pass opens the trunk and every single/split layer
 /// source in the shared reader contract. Compare its entire vocabulary to the
-/// prefill just checked against the independent reference, for one prompt of
-/// two pieces and one of many, longer than the local window. Each reads the
-/// layers once.
-fn sequential_prefill(dir: &Path, cases: [(&Case, Vec<f32>); 2]) {
-    let provider = LlamaProvider::load(&proof_spec(dir)).unwrap();
+/// resident prefill of the same prompt, given with its least number of pieces.
+/// Each reads the layers once.
+fn sequential_prefill(provider: LlamaProvider, cases: [(&Case, usize, Vec<f32>); 2]) {
     assert!(decodes_by_row(&provider));
     let Decoder::Causal(model) = &provider.model else {
         panic!("Glimmer must resolve the causal provider")
@@ -964,14 +1058,14 @@ fn sequential_prefill(dir: &Path, cases: [(&Case, Vec<f32>); 2]) {
     let stream = provider.stream_observation().unwrap();
     let runtime = provider.glimmer.as_ref().unwrap();
     runtime.check_source().unwrap();
-    for (i, (case, expected)) in cases.into_iter().enumerate() {
+    for (i, (case, least, expected)) in cases.into_iter().enumerate() {
         let req = case.request().unwrap();
         let (_, prompt) = glimmer::render(&req, &provider.tokenizer).unwrap();
         assert_eq!(prompt.ids, case.input_ids);
         assert!(prompt.media.is_empty());
         let ids = prompt.ids.iter().map(|&id| id as i32).collect::<Vec<_>>();
         let pieces = glimmer::prefill_pieces(true, 0, ids.len()).len();
-        assert!(pieces >= [2, 30][i], "{} has {pieces} pieces", case.name);
+        assert!(pieces >= least, "{} has {pieces} pieces", case.name);
         let mut cache = model.new_cache();
         let actual = timed_prefill(model, &case.name, ids.len(), || {
             let logits = runtime.prefill(model, &mut cache, &ids, &[], 0).unwrap();
@@ -979,7 +1073,10 @@ fn sequential_prefill(dir: &Path, cases: [(&Case, Vec<f32>); 2]) {
         });
         assert_eq!(actual.len(), g::VOCAB_SIZE);
         assert!(
-            actual == expected,
+            actual
+                .iter()
+                .map(|x| x.to_bits())
+                .eq(expected.iter().map(|x| x.to_bits())),
             "sequential and resident {} prefill logits differ",
             case.name
         );
@@ -997,6 +1094,8 @@ fn sequential_prefill(dir: &Path, cases: [(&Case, Vec<f32>); 2]) {
     }
 }
 
+const BF16_PROOF: &str = "provider::glimmer_proof::bf16_native_reference_and_generation";
+
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn bf16_native_reference_and_generation() {
@@ -1006,9 +1105,14 @@ fn bf16_native_reference_and_generation() {
     let dir =
         std::path::PathBuf::from(std::env::var_os("GLIMMER_BF16_DIR").expect("BF16 directory"));
     core_llm::template::with_template_clock(1_788_307_200, || {
-        verify_rounding().unwrap();
-        #[cfg(feature = "model-inference-proof")]
-        packed::verify_layers(core_llm::glimmer::source::Mode::Bf16).unwrap();
+        let checks = || {
+            verify_rounding().unwrap();
+            #[cfg(feature = "model-inference-proof")]
+            packed::verify_layers(core_llm::glimmer::source::Mode::Bf16).unwrap();
+        };
+        if !app_build::on_every_kernel_path(BF16_PROOF, checks) {
+            return;
+        }
         small(&root.join("tiny"));
         mlx_rs::memory::clear_cache();
         let reference = Reference::load(&root, &dir).unwrap();
@@ -1051,14 +1155,17 @@ fn bf16_native_reference_and_generation() {
         assert_eq!(model.stream_window_size(), sequential.then_some(1));
         let runtime = provider.glimmer.as_ref().unwrap();
         let mut resident = Vec::new();
+        // One prompt of two pieces and one of many, longer than the local window.
+        let compared = [("short", 2), ("long", 30)];
         for case in &reference.cases {
             let req = case.request().unwrap();
             let prompt = g::Chat::new().encode(&req, &provider.tokenizer).unwrap();
             let before = runtime.staged_loads.get();
             let needs_encoder = !prompt.media.is_empty();
             let first = compare(model, runtime, case, prompt);
-            if !sequential && ["short", "long"].contains(&case.name.as_str()) {
-                resident.push((case, first));
+            let least = compared.iter().find(|(name, _)| *name == case.name);
+            if let (false, Some((_, least))) = (sequential, least) {
+                resident.push((case, *least, first));
             }
             assert_eq!(
                 runtime.staged_loads.get() - before,
@@ -1066,6 +1173,9 @@ fn bf16_native_reference_and_generation() {
             );
             assert_eq!(provider.vision_encoder_loaded(), Some(false));
             mlx_rs::memory::clear_cache();
+        }
+        for name in ["short", "window"] {
+            restored_prefill(&provider, reference.case(name).unwrap());
         }
         runtime.check_source().unwrap();
         let oracle_passes = stream.as_ref().map_or(0, |s| s.passes());
@@ -1082,9 +1192,13 @@ fn bf16_native_reference_and_generation() {
             println!("Glimmer resident BF16 decoder, observed MLX peak allocation {peak} bytes");
             mlx_rs::memory::clear_cache();
             let cases = resident.try_into().ok().expect("two text prompts");
-            sequential_prefill(&dir, cases);
+            let provider = LlamaProvider::load(&proof_spec(&dir)).unwrap();
+            sequential_prefill(provider, cases);
         }
     });
+    if app_build::is_older_process() {
+        return;
+    }
     reference::require_limits().unwrap();
     crate::model_inference_device::record_model_inference_device();
     #[cfg(feature = "model-inference-proof")]
@@ -1096,6 +1210,9 @@ fn bf16_native_reference_and_generation() {
 #[ignore = "model inference; explicit model-proof workflow"]
 fn glimmer_packed_native_provider() {
     core_llm::template::with_template_clock(1_788_307_200, packed::run);
+    if app_build::is_older_process() {
+        return;
+    }
     crate::model_inference_device::record_model_inference_device();
     println!(
         "\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer_proof::glimmer_packed_native_provider"

@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 from scripts.release import glimmer_memory as memory
-from scripts.ci import glimmer_quant_native as native
+from scripts.ci import glimmer_app_build as app_build, glimmer_quant_native as native
 from scripts.ci.model_proof_resources import REGISTERED_CUDA_CARDS
 from scripts.media_campaign_supervisor import runtime_guarded_admission, load_policy, darwin_host_memory
 from scripts.release.qwen4_lora import CUDA_SWITCHES
@@ -90,7 +90,7 @@ class GlimmerMemoryTests(unittest.TestCase):
             hardware = {"uuid": uuid, "index": "0", "name": "synthetic", "driver_version": "synthetic",
                         "memory.total": "98304", "compute_cap": "12.0"}
         else:
-            hardware = {"model": "synthetic", "soc": "synthetic", "os_build": "synthetic", "total_bytes": str(128 * memory.GIB)}
+            hardware = {"model": "synthetic", "soc": "Apple M5 Max", "os_build": "synthetic", "total_bytes": str(128 * memory.GIB)}
         for endpoint in memory.ENDPOINTS:
             directory = root / endpoint
             directory.mkdir()
@@ -134,7 +134,7 @@ class GlimmerMemoryTests(unittest.TestCase):
                 record.update(glimmer_cuda_device={"ordinal": 0, "uuid": uuid, "visibility": uuid, "compute_capability": [12, 0]},
                               admission_told_bytes=[cap, cap-100])
             else:
-                record.update(metal_device={"active_stream": "mlx-metal"},
+                record.update(metal_device={"active_stream": "mlx-metal"}, app_build=app_build.expected("Apple M5 Max"),
                               mlx_switches=dict.fromkeys(("gdn", "pipelining", "device_sampler", "fused_rotation"), True),
                               memory_requests=[{"admission_told_bytes": cap-100}])
             memory.dump(directory / "record.json", record)
@@ -161,6 +161,9 @@ class GlimmerMemoryTests(unittest.TestCase):
                 lambda r: r["conversations"][0]["replies"][0]["decode"].update(speculative_demoted_at=1),
                 lambda r: r["conversations"][0]["replies"][0].update(timing_source="wall"),
                 lambda r: r.update(mlx_switches={}),
+                lambda r: r.pop("app_build"),
+                lambda r: r["app_build"].update(nax_available=False),
+                lambda r: r["app_build"].update(deployment_target="15.0"),
                 lambda r: r.update(device_bytes_load_peak=999 * memory.GIB),
                 lambda r: r["conversations"][0]["replies"][0].update(prompt_tokens=20001),
                 lambda r: r["conversations"][0]["replies"][0]["sample"].update(generated_tokens=95),

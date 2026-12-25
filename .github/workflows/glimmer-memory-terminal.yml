@@ -53,6 +53,7 @@ jobs:
     timeout-minutes: 300
     env:
       GLIMMER_MEMORY_REQUEST: ${{ inputs.request }}
+      MACOSX_DEPLOYMENT_TARGET: '26.2'
       CARGO_PROFILE_RELEASE_STRIP: none
       CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP: none
     steps:
