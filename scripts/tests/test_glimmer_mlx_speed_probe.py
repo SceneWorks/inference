@@ -79,7 +79,7 @@ class SpeedProbe(unittest.TestCase):
         _, limit, labels = g.exact_request('draft', proof, fixtures.SOURCE)
         _, guard, runner = g.exact_request('draft', bf16_request(), fixtures.SOURCE)
         self.assertEqual((guard, runner), (limit, [*labels, 'nax']))
-        self.assertEqual(guard['childFootprintCapBytes'], 85 << 30)
+        self.assertEqual(guard['childFootprintCapBytes'], 75 << 30)
         for change in (dict(build='mlx_q8'), dict(offload_policy='resident'), dict(layer_residency='sequential')):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'kernel probe requires'):
                 probe.route('draft', dict(bf16_request(), **change))
