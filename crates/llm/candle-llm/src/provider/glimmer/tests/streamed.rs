@@ -5,6 +5,8 @@ use crate::models::llama::tests as llama;
 #[cfg(feature = "cuda")]
 mod repeats;
 mod shortage;
+#[cfg(feature = "cuda")]
+mod timing;
 
 const LONGEST: usize = g::MAX_POSITION_EMBEDDINGS;
 

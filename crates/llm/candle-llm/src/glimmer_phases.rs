@@ -135,6 +135,30 @@ pub(crate) fn release_pool<T>(run: impl FnOnce() -> T) -> T {
     run()
 }
 
+thread_local! {
+    static WAIT_AFTER_TILES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Until the returned value drops, a streamed pass waits for the device after every tile.
+#[cfg(feature = "cuda")]
+pub(crate) fn wait_after_tiles() -> impl Drop {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            WAIT_AFTER_TILES.set(false);
+        }
+    }
+    WAIT_AFTER_TILES.set(true);
+    Reset
+}
+
+pub(crate) fn after_tile(device: &Device) -> crate::Result<()> {
+    if WAIT_AFTER_TILES.get() {
+        device.synchronize()?;
+    }
+    Ok(())
+}
+
 #[cfg(feature = "cuda")]
 pub(crate) fn pool_released() -> bool {
     POOL_RELEASED.get()
