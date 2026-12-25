@@ -41,6 +41,7 @@ use core_llm::FinishReason as CoreFinish;
 use crate::decode::stream::{default_seed, FinishReason, GenerationOutput, StreamEvent};
 use crate::decode::{record_lane_token, CancelFlag, LaneStep};
 use crate::error::{Error, Result};
+use crate::models::llama::PromptTiles;
 use crate::models::CausalLm;
 use crate::primitives::kv_cache::KvCache;
 use crate::primitives::sampler::{sample, SamplingParams, SplitMix64};
@@ -236,6 +237,12 @@ pub(crate) trait LanePrompts {
     /// `i`, or `None` if that sequence ends there without its last logits.
     fn next_tile(&mut self, i: usize, start: usize) -> Result<Option<Tensor>>;
 
+    /// How many of its next tiles request `i` runs in one pass over the layers. Every tile that
+    /// joins a pass holds its rows until the pass ends.
+    fn pass_tiles(&self, _i: usize) -> Result<usize> {
+        Ok(1)
+    }
+
     /// Request `i` failed in its layers. An error returned here fails the whole wave.
     fn end(&mut self, _i: usize, error: Error) -> Result<()> {
         Err(error)
@@ -258,9 +265,10 @@ pub(crate) struct PrefilledWave {
 }
 
 impl PrefilledWave {
-    /// Each pass over the layers takes one tile of every prompt that still has one, so streamed
-    /// layers load once per pass and not once per prompt. No product spans two prompts. Each
-    /// writes its own part of the wave cache, so nothing is copied and no second cache exists.
+    /// Each pass over the layers takes the next [`LanePrompts::pass_tiles`] tiles of every prompt
+    /// that still has some, so streamed layers load once per pass. No product spans two tiles or
+    /// prompts. Each prompt writes its own part of the wave cache, so nothing is copied and no
+    /// second cache exists.
     /// `cancels[i]` stops prompt `i` alone, also between layers.
     pub(crate) fn new(
         model: &CausalLm,
@@ -282,7 +290,7 @@ impl PrefilledWave {
             .map(|(i, lane)| Ok((i, 0, cache.lane(i, lane.pad_len as usize)?)))
             .collect::<Result<Vec<_>>>()?;
         while !reading.is_empty() {
-            let mut tiles = Vec::with_capacity(reading.len());
+            let mut passing = Vec::with_capacity(reading.len());
             let mut at = Vec::with_capacity(reading.len());
             for (i, start, own) in &mut reading {
                 if cancel.is_cancelled() {
@@ -293,25 +301,39 @@ impl PrefilledWave {
                     continue;
                 }
                 let _scope = crate::decode::cancel::cancel_scope(flag);
-                let Some(tile) = prompts.next_tile(*i, *start)? else {
+                let count = prompts.pass_tiles(*i)?;
+                let mut tiles = Vec::with_capacity(count);
+                while tiles.len() < count {
+                    let Some(tile) = prompts.next_tile(*i, *start)? else {
+                        break;
+                    };
+                    *start += tile.dim(1)?;
+                    tiles.push(tile);
+                }
+                if tiles.is_empty() || tiles.len() < count {
                     continue;
-                };
-                *start += tile.dim(1)?;
+                }
                 at.push((*i, *start));
-                tiles.push((tile, own, flag));
+                passing.push(PromptTiles {
+                    tiles,
+                    cache: own,
+                    cancel: flag,
+                    after: None,
+                });
             }
-            if tiles.is_empty() {
+            if passing.is_empty() {
                 break;
             }
-            let mut hidden = model.prefill_tiles(tiles)?.into_iter().zip(at).peekable();
+            let mut hidden = model.prefill_tiles(passing)?.into_iter().zip(at).peekable();
             let mut kept = Vec::with_capacity(reading.len());
             for lane in reading {
                 let Some((h, (i, end))) = hidden.next_if(|(_, (i, _))| *i == lane.0) else {
                     continue;
                 };
                 match h {
-                    Ok(h) if end == requests[i].prompt_ids.len() => {
-                        logits[i] = Some(model.last_position_logits(&h)?);
+                    Ok(tiles) if end == requests[i].prompt_ids.len() => {
+                        let last = tiles.last().expect("a pass has tiles");
+                        logits[i] = Some(model.last_position_logits(last)?);
                     }
                     Ok(_) => kept.push(lane),
                     // Its own cancellation ends only this sequence.

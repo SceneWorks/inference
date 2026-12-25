@@ -5,6 +5,8 @@ use crate::decode::StepRequest;
 #[path = "../../../../test-support/glimmer_draft_source.rs"]
 mod draft_source;
 
+mod streamed;
+
 fn config() -> ModelConfig {
     ModelConfig::from_json(
         &serde_json::from_str(include_str!(
@@ -287,9 +289,10 @@ fn glimmer_prefill_leaves_the_draft_context_of_a_prefill_without_skips() {
         for (&start, &end) in starts.iter().zip(ends) {
             let tile = embeds.narrow(1, start, end - start).unwrap();
             let (_, taps) = model
-                .prefill_tapped_tile(&tile, &mut cache, full.tap_layers(), false)
+                .prefill_tapped_tile(&tile, &mut cache, full.tap_layers())
                 .unwrap();
-            full.append_glimmer_tile(start, &taps, end).unwrap();
+            full.append_glimmer_tile(start..end, Some(&taps), end)
+                .unwrap();
             let first = media.first().map_or(prompt, |m| m.tokens.start);
             if end <= first && captures.contains(&end) {
                 full.capture_glimmer_boundary().unwrap();
@@ -537,26 +540,11 @@ fn glimmer_tiles_do_not_depend_on_the_prefix_cache() {
     println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::glimmer_tiles_do_not_depend_on_the_prefix_cache");
 }
 
-/// On a small model of random weights in the BF16 mode, computed in FP32 because the CPU has
-/// no BF16 product, a sequence of a wave gets the cached keys and values, the first logits
-/// and the sampled tokens of its single request, whichever sequences join it, retire before
-/// it or fail to prefill. So does a request that continues a cached prefix.
-#[test]
-#[ignore = "model inference; explicit model-proof workflow"]
-fn glimmer_synthetic_waves_match_single_requests() {
-    use crate::decode::{batch::PrefilledWave, BatchRequest, CancelFlag};
-    use crate::primitives::sampler::{sample, SplitMix64, TokenRng};
-    let cpu = &candle_core::Device::Cpu;
+/// Three local layers of the shipped model, but with this window, and a global one.
+fn four_layers(window: usize) -> ModelConfig {
     let mut cfg = config();
     cfg.num_layers = 4;
-    cfg.num_heads = 4;
-    cfg.num_kv_heads = 2;
-    cfg.head_dim = 16;
-    cfg.hidden_size = 64;
-    cfg.intermediate_size = 96;
-    cfg.vocab_size = 128;
-    // The longest prompt wraps the caches of the three local layers.
-    let schedule = serde_json::json!({"sliding_window": 40, "layer_types": [
+    let schedule = serde_json::json!({"sliding_window": window, "layer_types": [
         "sliding_attention", "sliding_attention", "sliding_attention", "full_attention"
     ]});
     cfg.uniform_sliding = core_llm::model_config::UniformSlidingAttention::from_json(
@@ -566,42 +554,83 @@ fn glimmer_synthetic_waves_match_single_requests() {
     )
     .unwrap()
     .map(Box::new);
+    cfg
+}
+
+/// The shape and random weights of a small Glimmer decoder: three local layers, whose window of 40
+/// tokens wraps on a long prompt, and a global one.
+fn synthetic() -> (ModelConfig, std::collections::HashMap<String, Tensor>) {
+    let mut cfg = four_layers(40);
+    cfg.num_heads = 4;
+    cfg.head_dim = 16;
+    cfg.hidden_size = 64;
+    let tensors = synthetic_weights(&mut cfg);
+    (cfg, tensors)
+}
+
+/// Random weights for the layers and heads of `cfg`, which gets a narrow MLP and a small
+/// vocabulary.
+fn synthetic_weights(cfg: &mut ModelConfig) -> std::collections::HashMap<String, Tensor> {
+    use crate::primitives::sampler::{SplitMix64, TokenRng};
+    cfg.intermediate_size = 96;
+    cfg.vocab_size = 128;
     let mut rng = SplitMix64::new(7689);
-    let mut random = |dims: &[usize], scale: f32| {
+    weights_of(cfg, |dims, scale| {
         let values = (0..dims.iter().product()).map(|_| (2. * rng.next_f32() - 1.) * scale);
-        let values = Tensor::from_iter(values, cpu).unwrap();
+        let values = Tensor::from_iter(values, &candle_core::Device::Cpu).unwrap();
         values.reshape(dims).unwrap()
-    };
+    })
+}
+
+/// The decoder tensors of `cfg`, each from `make(shape, scale)`.
+fn weights_of(
+    cfg: &ModelConfig,
+    mut make: impl FnMut(&[usize], f32) -> Tensor,
+) -> std::collections::HashMap<String, Tensor> {
+    let [h, inter, vocab] =
+        [cfg.hidden_size, cfg.intermediate_size, cfg.vocab_size].map(|n| n as usize);
     let mut tensors = std::collections::HashMap::from([
         (
             "model.language_model.embed_tokens.weight".into(),
-            random(&[128, 64], 1.),
+            make(&[vocab, h], 1.),
         ),
-        (
-            "model.language_model.norm.weight".into(),
-            random(&[64], 0.1),
-        ),
-        ("lm_head.weight".into(), random(&[128, 64], 0.5)),
+        ("model.language_model.norm.weight".into(), make(&[h], 0.1)),
+        ("lm_head.weight".into(), make(&[vocab, h], 0.5)),
     ]);
-    for layer in 0..4 {
+    let [q, kv] = [cfg.num_heads, cfg.num_kv_heads].map(|heads| (heads * cfg.head_dim) as usize);
+    for layer in 0..cfg.num_layers {
         for (name, dims) in [
-            ("input_layernorm", &[64][..]),
-            ("post_attention_layernorm", &[64]),
-            ("pre_feedforward_layernorm", &[64]),
-            ("post_feedforward_layernorm", &[64]),
-            ("self_attn.q_proj", &[64, 64]),
-            ("self_attn.k_proj", &[32, 64]),
-            ("self_attn.v_proj", &[32, 64]),
-            ("self_attn.gate_proj", &[64, 64]),
-            ("self_attn.o_proj", &[64, 64]),
-            ("mlp.gate_proj", &[96, 64]),
-            ("mlp.up_proj", &[96, 64]),
-            ("mlp.down_proj", &[64, 96]),
+            ("input_layernorm", &[h][..]),
+            ("post_attention_layernorm", &[h]),
+            ("pre_feedforward_layernorm", &[h]),
+            ("post_feedforward_layernorm", &[h]),
+            ("self_attn.q_proj", &[q, h]),
+            ("self_attn.k_proj", &[kv, h]),
+            ("self_attn.v_proj", &[kv, h]),
+            ("self_attn.gate_proj", &[q, h]),
+            ("self_attn.o_proj", &[h, q]),
+            ("mlp.gate_proj", &[inter, h]),
+            ("mlp.up_proj", &[inter, h]),
+            ("mlp.down_proj", &[h, inter]),
         ] {
             let key = format!("model.language_model.layers.{layer}.{name}.weight");
-            tensors.insert(key, random(dims, 0.3));
+            tensors.insert(key, make(dims, 0.3));
         }
     }
+    tensors
+}
+
+/// On a small model of random weights in the BF16 mode, computed in FP32 because the CPU has
+/// no BF16 product, a sequence of a wave gets the cached keys and values, the first logits
+/// and the sampled tokens of its single request, whichever sequences join it, retire before
+/// it or fail to prefill. So does a request that continues a cached prefix.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn glimmer_synthetic_waves_match_single_requests() {
+    use crate::decode::{batch::PrefilledWave, BatchRequest, CancelFlag};
+    use crate::primitives::sampler::{sample, SplitMix64};
+    let cpu = &candle_core::Device::Cpu;
+    let (cfg, tensors) = synthetic();
     let weights = Weights::from_map(tensors, cpu.clone());
     let model = CausalLm::from_weights_dtype(&weights, "", cfg, None, DType::F32).unwrap();
     assert!(model.decodes_waves_in_fixed_order());

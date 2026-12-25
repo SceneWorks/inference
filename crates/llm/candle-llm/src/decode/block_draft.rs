@@ -460,25 +460,32 @@ impl<'d> BlockDraftProposer<'d> {
         &self.draft.config().target_layer_ids
     }
 
-    /// Append one prefill tile. `read_at` is the first position from the
-    /// tile's end on where the context is captured or drafted from.
+    /// Whether the context needs the rows of a prefill tile that ends at `end`. `read_at` is the
+    /// first position from there on where the context is captured or drafted from.
+    pub(crate) fn needs_glimmer_tile(&self, end: usize, read_at: usize) -> bool {
+        BlockDraftContext::retains(end, self.draft.config().context_rows(), read_at)
+    }
+
+    /// Append the prefill tile at positions `tile`. Its tapped `rows` may be missing if
+    /// [`Self::needs_glimmer_tile`] is false for the same `read_at`.
     pub(crate) fn append_glimmer_tile(
         &mut self,
-        first: usize,
-        rows: &Tensor,
+        tile: std::ops::Range<usize>,
+        rows: Option<&Tensor>,
         read_at: usize,
     ) -> Result<()> {
         let keep = self.draft.config().context_rows();
         let context = self.context_mut()?;
-        if context.next_position() != first as i32 {
+        if context.next_position() != tile.start as i32 {
             return Err(Error::Msg("Glimmer DFlash2 prefill gap or overlap".into()));
         }
         // The tile keeps its row count or is left out whole: cuBLAS rounds
         // the retained rows by the number of rows projected with them.
-        if context.skip_unread(rows.dim(1)?, keep, read_at) {
+        if context.skip_unread(tile.len(), keep, read_at) {
             return Ok(());
         }
-        self.append_from(rows, first as i32)
+        let rows = rows.ok_or_else(|| Error::Msg("missing Glimmer draft rows".into()))?;
+        self.append_from(rows, tile.start as i32)
     }
 
     pub(crate) fn capture_glimmer_boundary(&mut self) -> Result<()> {

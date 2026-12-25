@@ -794,12 +794,16 @@ impl BlockDraftContext {
         self.next
     }
 
+    /// Whether the state read at `read_at` holds rows of a tile that ends at `end`.
+    pub(crate) fn retains(end: usize, keep: Option<usize>, read_at: usize) -> bool {
+        keep.is_none_or(|keep| end + keep > read_at)
+    }
+
     /// Advance past the next `n` rows without computing them when the state
     /// read at position `read_at` retains none of them. At most `keep` rows
     /// before `read_at` are retained; later appends then replace every slot.
     pub(crate) fn skip_unread(&mut self, n: usize, keep: Option<usize>, read_at: usize) -> bool {
-        let end = self.next as usize + n;
-        if keep.is_none_or(|keep| end + keep > read_at) {
+        if Self::retains(self.next as usize + n, keep, read_at) {
             return false;
         }
         if let Some(ring) = self.ring.as_mut() {
