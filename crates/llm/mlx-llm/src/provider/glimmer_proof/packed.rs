@@ -897,6 +897,7 @@ pub(in crate::provider) fn verify_layers(mode: Mode) -> crate::Result<()> {
 /// weight, and BF16 or TF32 rounding of the probability before the V dot.
 pub(in crate::provider) fn verify_q8_rounding() -> crate::Result<()> {
     use mlx_layers::attention::{AttentionOp, AttnMask};
+    use mlx_rs::ops::indexing::TryIndexOp as _;
     let bf = |v: &[f32], shape: &[i32]| Array::from_slice(v, shape).as_dtype(Dtype::Bfloat16);
     // Codes 0,1 give 1 and 1 + 2^-12, identical after BF16 or TF32 rounding.
     let matrix = mlx_layers::Projection::Quantized(mlx_layers::QuantizedLinear::from_stored(
@@ -954,11 +955,73 @@ pub(in crate::provider) fn verify_q8_rounding() -> crate::Result<()> {
                 assert!(row.iter().all(|x| *x == value));
             }
         }
+        // A prompt piece rounds as they do. It holds one sequence.
+        if mask.as_array().is_some() {
+            continue;
+        }
+        for b in 0..2i32 {
+            let one = |a: &Array| a.try_index((b..b + 1, .., .., ..));
+            let out =
+                AttentionOp::attend_prompt(&one(&q)?, &one(&k)?, &one(&v)?, 1., mask, || Ok(()))?;
+            let sign = if b == 0 { 1. } else { -1. };
+            for (index, row) in to_f32_host(&out)?.chunks_exact(128).enumerate() {
+                let value = sign * expected[index / 32][index % 2];
+                assert!(row.iter().all(|x| *x == value));
+            }
+        }
     }
+    verify_prompt_pieces()?;
     verify_widened_blocks()?;
     crate::models::llama::glimmer_row_choice::verify()?;
     verify_q8_rows()?;
     println!("Glimmer Q8 packed projection, FP32 grouped attention and mask rounding verified");
+    Ok(())
+}
+
+/// A prompt piece reads its K/V in place. Neither the buffer that holds them nor keys that no row sees
+/// may change its bits.
+fn verify_prompt_pieces() -> crate::Result<()> {
+    use mlx_layers::attention::{AttentionOp, AttnMask};
+    use mlx_rs::ops::indexing::TryIndexOp as _;
+    let bf = |v: &[f32], shape: &[i32]| Array::from_slice(v, shape).as_dtype(Dtype::Bfloat16);
+    let normal = |shape: &[i32]| -> crate::Result<Array> {
+        Ok(mlx_rs::random::normal::<f32>(shape, None, None, None)?.as_dtype(Dtype::Bfloat16)?)
+    };
+    let window = 2048;
+    let sliding = AttnMask::SlidingCausal { window };
+    for (rows, keys, mask) in [
+        (1, 129, AttnMask::Causal),
+        (384, 512, AttnMask::Causal),
+        (265, 17_161, AttnMask::Causal),
+        (265, window - 1 + 265, sliding),
+    ] {
+        let [before, after] = [77, 256];
+        let q = normal(&[1, 32, rows, 128])?;
+        let whole = [1, 2, before + keys + after, 128];
+        let (k, v) = (normal(&whole)?, normal(&whole)?);
+        let run = |from: i32, copy: bool| -> crate::Result<Vec<f32>> {
+            let held = |a: &Array| -> crate::Result<Array> {
+                let a = a.try_index((.., .., from..before + keys, ..))?;
+                Ok(if copy { a.add(bf(&[0.], &[1])?)? } else { a })
+            };
+            let out =
+                AttentionOp::attend_prompt(&q, &held(&k)?, &held(&v)?, 0.0884, mask, || Ok(()))?;
+            to_f32_host(&out)
+        };
+        let view = run(before, false)?;
+        assert_eq!(
+            view,
+            run(before, true)?,
+            "{rows} of {keys} keys in their own buffer"
+        );
+        if matches!(mask, AttnMask::SlidingCausal { .. }) {
+            assert_eq!(
+                view,
+                run(0, false)?,
+                "{rows} of {keys} keys after older ones"
+            );
+        }
+    }
     Ok(())
 }
 

@@ -1,6 +1,6 @@
 //! The SIMD width that Glimmer's kernels assume (SW-7683).
 //!
-//! [`crate::block_gemv`] and [`crate::glimmer_attention`] give each of 32 lanes its own values. A device
+//! `block_gemv`, `glimmer_attention` and `prompt_attention` give each of 32 lanes its own values. A device
 //! with another width would give wrong results without an error, so a load asks for the width first.
 
 use mlx_rs::{fast::MetalKernel, Array, Dtype, Stream};

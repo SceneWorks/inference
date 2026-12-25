@@ -1789,6 +1789,43 @@ impl AttentionOp {
         join(pieces)
     }
 
+    /// The attention of one piece of a Glimmer Q8 prompt, cut by position. Its rounding is that of
+    /// [`Self::attend_grouped_fp32`]: FP32 sums on every Mac and one BF16 rounding, without a wait and
+    /// without widened copies. A row's bits depend on its piece, so a caller that needs the bits of a
+    /// lone step takes the grouped route. It takes less memory than [`grouped_fp32_workspace`], which
+    /// still prices a piece.
+    ///
+    /// The CPU, a group and an explicit mask keep the grouped route.
+    pub fn attend_prompt(
+        queries: &Array,
+        keys: &Array,
+        values: &Array,
+        scale: f32,
+        mask: AttnMask<'_>,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<Array> {
+        let window = match mask {
+            AttnMask::Causal => i32::MAX,
+            AttnMask::SlidingCausal { window } => window,
+            _ => 0,
+        };
+        if window <= 0 || queries.shape()[0] != 1 || !crate::prompt_attention::available() {
+            return Self::attend_grouped_fp32(queries, keys, values, scale, mask, false, check);
+        }
+        check()?;
+        // The keys start with the first one that a row of the piece sees, so older keys that a cache
+        // still holds cannot move the blocks of keys.
+        let (rows, width) = (queries.shape()[2], keys.shape()[2]);
+        let start = (width.saturating_sub(rows) + 1)
+            .saturating_sub(window)
+            .max(0);
+        let seen = |a: &Array| match start {
+            0 => Ok(a.clone()),
+            _ => a.try_index((.., .., start.., ..)),
+        };
+        crate::prompt_attention::attention(queries, &seen(keys)?, &seen(values)?, scale, window)
+    }
+
     /// Kernel-aware LLM attention over `[B, H, Sq, D]` with native GQA and prefill tiling
     /// (sc-20676 / sc-24442).
     pub fn attend_llm(
@@ -2380,6 +2417,37 @@ mod tests {
     use std::sync::Mutex;
 
     static CHUNK_PROBE_LOCK: Mutex<()> = Mutex::new(());
+
+    /// The CPU has no kernel for a prompt piece, and an explicit mask has none anywhere.
+    #[test]
+    fn prompt_pieces_keep_the_grouped_route_on_the_cpu() -> Result<()> {
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let noise = |shape: &[i32]| -> Result<Array> {
+                let a = mlx_rs::random::normal::<f32>(shape, None, None, None)?;
+                Ok(a.as_dtype(Dtype::Bfloat16)?)
+            };
+            let q = noise(&[1, 32, 5, 128])?;
+            let (k, v) = (noise(&[1, 2, 9, 128])?, noise(&[1, 2, 9, 128])?);
+            let zeros = Array::zeros::<half::bf16>(&[1, 1, 5, 9])?;
+            for mask in [
+                AttnMask::Causal,
+                AttnMask::SlidingCausal { window: 3 },
+                AttnMask::Additive(&zeros),
+            ] {
+                let calls = std::cell::Cell::new(0);
+                let check = || {
+                    calls.set(calls.get() + 1);
+                    Ok(())
+                };
+                let piece = AttentionOp::attend_prompt(&q, &k, &v, 0.1, mask, check)?;
+                let grouped =
+                    AttentionOp::attend_grouped_fp32(&q, &k, &v, 0.1, mask, false, || Ok(()))?;
+                assert!(piece.array_eq(&grouped, None)?.item::<bool>());
+                assert_eq!(calls.get(), 1);
+            }
+            Ok(())
+        })
+    }
 
     #[test]
     fn grouped_fp32_tiles_cover_live_prefix_and_bound_workspace() {
