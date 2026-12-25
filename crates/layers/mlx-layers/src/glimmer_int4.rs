@@ -83,6 +83,17 @@ pub fn decode_fractional(codes: &Array, scales: &Array, offsets: &Array) -> Resu
     )
 }
 
+#[cfg(any(test, feature = "model-inference-proof"))]
+thread_local! {
+    static TILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The weight tiles this thread has unpacked for products.
+#[cfg(any(test, feature = "model-inference-proof"))]
+pub fn tiles_unpacked() -> usize {
+    TILES.get()
+}
+
 /// The values of packed operands, rounded to BF16 and stored in `dtype`: that, or FP32.
 fn unpacked(
     (format, group): (Format, usize),
@@ -507,59 +518,89 @@ impl Packed {
         }
         Ok(())
     }
+    /// [`Self::forward`] for several inputs, which share one unpacking of each weight tile. Every input
+    /// keeps a product of its own, so its bits are those of a call of its own.
+    pub fn forward_each(&self, xs: &[Array]) -> Result<Vec<Array>> {
+        if self.in_place > 0 {
+            return xs.iter().map(|x| self.forward(x)).collect();
+        }
+        self.products(xs, self.bias.as_ref(), false)
+    }
     /// `by_row` takes the fixed-order kernel in place of MLX's.
     fn product(&self, x: &Array, bias: Option<&Array>, by_row: bool) -> Result<Array> {
-        self.check(x, bias)?;
+        let mut out = self.products(std::slice::from_ref(x), bias, by_row)?;
+        Ok(out.remove(0))
+    }
+    fn products(&self, xs: &[Array], bias: Option<&Array>, by_row: bool) -> Result<Vec<Array>> {
         let n = self.shape()[0];
-        let (input, scale) = if self.matrix.dynamic_input() {
-            let (codes, s) = quantize_activation(x)?;
-            (
-                codes.as_dtype(Dtype::Float32)?,
-                Some(s.as_dtype(Dtype::Float32)?),
-            )
-        } else {
-            (x.clone(), None)
-        };
+        let inputs = xs
+            .iter()
+            .map(|x| {
+                self.check(x, bias)?;
+                if !self.matrix.dynamic_input() {
+                    return Ok((x.clone(), None));
+                }
+                let (codes, s) = quantize_activation(x)?;
+                let codes = codes.as_dtype(Dtype::Float32)?;
+                Ok((codes, Some(s.as_dtype(Dtype::Float32)?)))
+            })
+            .collect::<Result<Vec<_>>>()?;
         self.read_pending()?;
         // MLX's product with FP32 codes takes FP32 weights.
-        let dtype = if scale.is_some() && !by_row {
+        let dtype = if self.matrix.dynamic_input() && !by_row {
             Dtype::Float32
         } else {
             Dtype::Bfloat16
         };
-        let mut parts = Vec::new();
+        let mut parts = vec![Vec::new(); xs.len()];
         let mut unfinished = Unfinished::new(tiles_ahead(TILES_AHEAD));
         for tile in self.matrix.tiles(n as usize) {
             let range = tile.start as i32..tile.end as i32;
+            #[cfg(any(test, feature = "model-inference-proof"))]
+            TILES.set(TILES.get() + 1);
             let w = self.decode_rows(dtype, |p| p.try_index((range.clone(), ..)))?;
-            let y = match (bias, &scale) {
-                (Some(b), _) => addmm(b.try_index(range)?, &input, w.t(), 1., 1.)?,
-                (_, Some(s)) => {
-                    let sums = if by_row {
-                        // BF16 holds the weights and the codes, at most 127, exactly.
-                        let codes = input.as_dtype(Dtype::Bfloat16)?;
-                        crate::block_gemv::dense_rows_as(&w, &codes, Dtype::Float32)?
-                    } else {
-                        matmul(&input, w.t())?
-                    };
-                    sums.multiply(s)?.as_dtype(Dtype::Bfloat16)?
-                }
-                _ if by_row => crate::block_gemv::dense_rows(&w, &input)?,
-                _ => matmul(&input, w.t())?,
-            };
+            let ys = inputs
+                .iter()
+                .map(|(input, scale)| {
+                    Ok(match (bias, scale) {
+                        (Some(b), _) => addmm(b.try_index(range.clone())?, input, w.t(), 1., 1.)?,
+                        (_, Some(s)) => {
+                            let sums = if by_row {
+                                // BF16 holds the weights and the codes, at most 127, exactly.
+                                let codes = input.as_dtype(Dtype::Bfloat16)?;
+                                crate::block_gemv::dense_rows_as(&w, &codes, Dtype::Float32)?
+                            } else {
+                                matmul(input, w.t())?
+                            };
+                            sums.multiply(s)?.as_dtype(Dtype::Bfloat16)?
+                        }
+                        _ if by_row => crate::block_gemv::dense_rows(&w, input)?,
+                        _ => matmul(input, w.t())?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
             // Break the lazy graph at tile boundaries. Otherwise the full
             // expanded lm_head (and every intermediate) can remain live.
-            unfinished.submit([&y], &y)?;
-            parts.push(y);
+            if let Some(last) = ys.last() {
+                unfinished.submit(&ys, last)?;
+            }
+            for (parts, y) in parts.iter_mut().zip(ys) {
+                parts.push(y);
+            }
         }
         // The price holds the tiles and the rows' scratch of one matrix.
         unfinished.finish()?;
-        let output = concatenate_axis(&parts, -1)?;
+        let outputs = parts
+            .iter()
+            .map(|parts| Ok(concatenate_axis(parts, -1)?))
+            .collect::<Result<Vec<_>>>()?;
         #[cfg(feature = "model-inference-proof")]
-        if let Some(s) = &scale {
-            self.observe(x, &input, s, &output)?;
+        for ((x, (input, scale)), output) in xs.iter().zip(&inputs).zip(&outputs) {
+            if let Some(s) = scale {
+                self.observe(x, input, s, output)?;
+            }
         }
-        Ok(output)
+        Ok(outputs)
     }
 }
 
@@ -706,6 +747,64 @@ mod tests {
                     assert_eq!(DENSE_CALLS.get(), taken, "{limit}");
                 }
             }
+            Ok(())
+        })
+    }
+
+    /// Inputs of several lengths unpack a matrix once between them, and each one keeps its own bits,
+    /// with and without a LoRA. A matrix that reads in place unpacks nothing to share.
+    #[test]
+    fn several_inputs_share_one_unpacking() -> Result<()> {
+        use crate::block_gemv::projection_each;
+        use crate::{AdaptableLinear, NativeProjection, Projection};
+        use core_llm::glimmer::int4::Execution;
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let noise = |shape: &[i32], step: i32| {
+                let n = shape.iter().product::<i32>();
+                let v: Vec<f32> = (0..n)
+                    .map(|i| ((i * step) % 83) as f32 / 40. - 1.)
+                    .collect();
+                Array::from_slice(&v, shape)
+            };
+            let bits = |a: &Array| {
+                let a = a.as_slice::<bf16>().iter().map(|x| x.to_bits());
+                a.collect::<Vec<_>>()
+            };
+            let xs = [3, 1, 4].map(|rows| noise(&[1, rows, 512], 17 + rows));
+            let xs = xs.map(|x| x.as_dtype(Dtype::Bfloat16).unwrap());
+            for execution in [Execution::W4A8, Execution::W4A16] {
+                let codes: Vec<u8> = (0..3 * 256u32).map(|i| (i * 37 % 251) as u8).collect();
+                let table = |step| noise(&[3, 2], step).as_dtype(Dtype::Float16);
+                let codes = Array::from_slice(&codes, &[3, 256]);
+                let mut packed = Packed::synthetic(execution, [codes, table(29)?, table(31)?]);
+                let native = |p: &Packed| NativeProjection::GlimmerInt4(Box::new(p.clone()));
+                let mut adapted = AdaptableLinear::from_native(native(&packed));
+                adapted.push_peft_lora_fp32(noise(&[512, 2], 7), noise(&[2, 3], 11), 1.);
+                for p in [
+                    Projection::Native(native(&packed)),
+                    Projection::Adapted(Box::new(adapted)),
+                ] {
+                    let start = tiles_unpacked();
+                    let alone = xs.each_ref().map(|x| p.forward(x).unwrap());
+                    assert_eq!(tiles_unpacked() - start, 3);
+                    let together = projection_each(&p, &xs)?.expect("an INT4 matrix");
+                    assert_eq!(tiles_unpacked() - start, 4);
+                    for (a, b) in alone.iter().zip(&together) {
+                        assert_eq!(a.shape(), b.shape());
+                        assert_eq!(bits(a), bits(b));
+                    }
+                }
+                packed.read_in_place(4);
+                let one = packed.forward_each(&xs)?;
+                for (x, y) in xs.iter().zip(&one) {
+                    assert_eq!(bits(&packed.forward(x)?), bits(y));
+                }
+            }
+            let dense = Projection::Dense {
+                weight: noise(&[3, 512], 5),
+                bias: None,
+            };
+            assert!(projection_each(&dense, &xs)?.is_none());
             Ok(())
         })
     }

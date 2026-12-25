@@ -893,6 +893,23 @@ pub(in crate::provider) fn verify_layers(mode: Mode) -> crate::Result<()> {
     Ok(())
 }
 
+/// Small INT4 layers with a LoRA on the CPU. The step test repeats this at full size on Metal.
+#[test]
+fn glimmer_int4_pieces_keep_their_bits_when_they_share_an_unpacking() {
+    use crate::models::llama::glimmer_row_choice::{check_shared_pieces, Prompt};
+    use g::int4::Execution::{W4A16, W4A8};
+    mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+        let prompts: [(_, _, Prompt); 2] = [
+            (W4A8, g::source::Kv::Int4, (128, &[384, 64, 1])),
+            (W4A16, g::source::Kv::Bf16, (0, &[128, 384, 1])),
+        ];
+        for (activation, kv, prompt) in prompts {
+            let dims = [g::NUM_HEADS, g::KV_HEADS, g::HEAD_DIM, 256].map(|n| n as i32);
+            check_shared_pieces(Mode::Int4 { activation, kv }, dims, 512, &[prompt]).unwrap();
+        }
+    });
+}
+
 /// Manual device witnesses only. Detect BF16 rounding of the decoded
 /// weight, and BF16 or TF32 rounding of the probability before the V dot.
 pub(in crate::provider) fn verify_q8_rounding() -> crate::Result<()> {

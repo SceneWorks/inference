@@ -481,6 +481,67 @@ fn time(
     Ok(())
 }
 
+/// The time, the longest wait of a cancelled request and the memory above the inputs for four
+/// 512-row pieces of a prompt in four layers, with one, two and four pieces sharing an unpacking.
+fn time_pieces(step: &Step, noise: &mut Noise, label: &str, cached: i32) -> Result<()> {
+    const PIECE: i32 = 512;
+    const SAMPLES: usize = 5;
+    let xs = (0..4)
+        .map(|_| noise.next(&[1, PIECE, HIDDEN], Dtype::Bfloat16))
+        .collect::<Result<Vec<_>>>()?;
+    let ropes = (0..4)
+        .map(|n| {
+            let (cos, sin) = step
+                .rope
+                .cos_sin(PIECE, cached + n * PIECE, Dtype::Float32)?;
+            Ok(RopeTables::uniform(cos, sin))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let run = |most: usize, cache: &mut ContiguousKvCache| -> Result<()> {
+        let _piece = PrefillPiece::begin();
+        for (xs, ropes) in xs.chunks(most).zip(ropes.chunks(most)) {
+            let mut hs = xs.to_vec();
+            for (i, window) in PATTERN.iter().enumerate() {
+                let layer = match window {
+                    Some(_) => &step.local,
+                    None => &step.global,
+                };
+                hs = layer.forward_pieces(&hs, ropes, cache, i)?;
+            }
+        }
+        Ok(())
+    };
+    let mut first = None;
+    for most in [1, 2, 4] {
+        let mut times = Vec::new();
+        let (mut wait, mut memory) = (0f64, 0);
+        for sample in 0..=SAMPLES {
+            let mut cache = step.cache(noise, cached)?;
+            mlx_rs::memory::clear_cache();
+            let before = mlx_rs::memory::get_active_memory();
+            mlx_rs::memory::reset_peak_memory();
+            let started = Instant::now();
+            let (out, longest) = crate::decode::cancel::waits::longest(|| run(most, &mut cache));
+            out?;
+            // The first turn compiles the kernels.
+            if sample > 0 {
+                times.push(started.elapsed().as_secs_f64() * 1e3);
+                wait = wait.max(longest.as_secs_f64() * 1e3);
+                memory = memory.max(mlx_rs::memory::get_peak_memory() - before);
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        let time = times[SAMPLES / 2];
+        println!(
+            "glimmer_step pieces {label} cached={cached} together={most} four_layers_ms={time:.1} \
+             vs_one={:.3} longest_wait_ms={wait:.1} peak_mb={}",
+            time / *first.get_or_insert(time),
+            memory / 1_000_000
+        );
+    }
+    Ok(())
+}
+
 /// The projections of a layer.
 const SHAPES: [[i32; 2]; 8] = [
     [HEADS, HIDDEN],
@@ -500,6 +561,7 @@ fn compare(
     mut matrix: impl FnMut(&mut Noise, [i32; 2]) -> Result<Weight>,
 ) -> Result<()> {
     mlx_rs::memory::reset_peak_memory();
+    let mut peak = 0;
     let mut noise = Noise(0);
     let mut weights =
         || -> Result<Vec<Weight>> { SHAPES.iter().map(|s| matrix(&mut noise, *s)).collect() };
@@ -532,12 +594,15 @@ fn compare(
                 time(&steps, &mut noise, &label, cached, rows, shape, SAMPLES)?;
             }
         }
+        peak = peak.max(mlx_rs::memory::get_peak_memory());
+        if int4 {
+            for cached in CACHED {
+                time_pieces(&now, &mut noise, &label, cached)?;
+            }
+        }
         mlx_rs::memory::clear_cache();
     }
-    println!(
-        "glimmer_step memory: {name} peak {} bytes",
-        mlx_rs::memory::get_peak_memory()
-    );
+    println!("glimmer_step memory: {name} peak {peak} bytes");
     crate::model_inference_device::record_model_inference_device();
     Ok(())
 }
@@ -633,8 +698,9 @@ fn check_draft(noise: &mut Noise) -> Result<()> {
 /// products, for the layers and the head, and both K/V formats of the four INT4 builds. The norms of
 /// every build come first, then the unpacking of every format, then the attention over packed K/V: its
 /// bits in every form that a row takes, and its error against FP64. The draft's products follow, see
-/// [`check_draft`]. Products and unpacking are compared bit for bit with MLX's operations. Times of
-/// packed K/V are beside those of the attention over unpacked tiles. It needs about 8 GB and no files.
+/// [`check_draft`]. Products and unpacking are compared bit for bit with MLX's operations. The
+/// pieces of a prompt keep their bits when one, two or four of them share an unpacking, and
+/// [`time_pieces`] prints what that saves. Times of packed K/V are beside those of the attention over unpacked tiles. It needs about 8 GB and no files.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn glimmer_int4_step_against_the_batched_route() -> Result<()> {
@@ -660,6 +726,15 @@ fn glimmer_int4_step_against_the_batched_route() -> Result<()> {
         ("int4 w4a16-bf16kv", Execution::W4A16, Kv::Bf16),
     ] {
         let mode = Mode::Int4 { activation, kv };
+        let dims = [glimmer::NUM_HEADS as i32, glimmer::KV_HEADS as i32];
+        let dims = [dims[0], dims[1], HEAD_DIM, HIDDEN];
+        let prompts: [Prompt; 3] = [
+            (0, &[128, 384, 512, 512, 512, 1]),
+            (1536, &[512, 512, 1]),
+            (16_896, &[512, 512, 512, 512]),
+        ];
+        check_shared_pieces(mode, dims, INTER, &prompts)?;
+        mlx_rs::memory::clear_cache();
         compare(name, mode, |noise, shape| {
             let packed = int4(activation, shape, |shape, dtype| noise.next(shape, dtype))?;
             Ok(Weight::Int4(packed))

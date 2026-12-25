@@ -441,8 +441,31 @@ impl Drop for PrefillPiece {
     }
 }
 
+fn materialize_piece(x: &Array) -> Result<()> {
+    use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+    Ok(mlx_layers::exec_policy::MlxExecPolicy::new().materialize(x)?)
+}
+
 /// One embedded piece of a prefill and its first position.
 pub(crate) type Tile = (Array, usize);
+
+/// Consecutive pieces with at most [`shared_rows`] rows between them.
+pub(crate) fn together(tiles: &[Tile]) -> Vec<std::ops::Range<usize>> {
+    let most = shared_rows() as i32;
+    let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut rows = 0;
+    for (n, (x, _)) in tiles.iter().enumerate() {
+        rows += x.shape()[1];
+        match groups.last_mut() {
+            Some(group) if rows <= most => group.end = n + 1,
+            _ => {
+                rows = x.shape()[1];
+                groups.push(n..n + 1);
+            }
+        }
+    }
+    groups
+}
 
 /// The layers whose output rows a pass keeps, and how many of its last rows (all by default).
 type Taps<'a> = Option<(&'a [usize], Option<usize>)>;
@@ -2978,6 +3001,11 @@ impl CausalLm {
         self.glimmer_mode
     }
 
+    /// Whether resident layers gain from several prompt pieces in one pass ([`Self::run_tiles`]).
+    pub(crate) fn shares_prefill(&self) -> bool {
+        shares_unpacking(self.glimmer_mode)
+    }
+
     /// Whether a decode step gives a sequence the same bits alone and in a group (every MLX
     /// build of Glimmer).
     pub(crate) fn decodes_by_row(&self) -> bool {
@@ -3880,10 +3908,14 @@ impl CausalLm {
     /// loaded layer runs all of them, in order, before the next layer loads. A piece still computes
     /// alone, over the K/V that the pieces before it left in that layer, so its bits are those of a
     /// pass of its own. The rows of every piece stay alive between two layers, and the caller bounds
-    /// them. Resident layers take one piece at a time.
+    /// them.
+    ///
+    /// An INT4 layer, streamed or resident, unpacks its weights once for as many consecutive pieces
+    /// as [`shared_rows`] holds. Resident layers of the other builds have nothing to share and take
+    /// one piece at a time.
     fn run_tiles(
         &self,
-        mut tiles: Vec<Tile>,
+        tiles: Vec<Tile>,
         cache: &mut dyn KvCache,
         taps: Taps<'_>,
     ) -> Result<Vec<(Array, Option<Array>)>> {
@@ -3897,55 +3929,59 @@ impl CausalLm {
                 .run_decoder_stack_tapped_with_policy(x, cache, &ropes, masks, None, taps)
                 .map(|out| vec![out]);
         }
-        let Stack::Sequential(stream) = &self.stack else {
-            return Err(Error::Msg(
-                "resident layers take one prefill piece at a time".into(),
-            ));
-        };
         self.check_glimmer_cache(cache)?;
         let ropes = tiles
             .iter()
             .map(|(x, left)| self.stack_rope(x.shape()[1], *left as i32))
             .collect::<Result<Vec<_>>>()?;
         let mut slots = vec![vec![None; taps.map_or(0, |(l, _)| l.len())]; tiles.len()];
-        let mut shared: Vec<_> = tiles.iter().map(|_| SharedKv::default()).collect();
-        let n_layers = stream.max_layers();
-        let window = stream.window_size();
-        let mut pass = stream.open_pass(n_layers)?;
-        for i in 0..n_layers {
-            crate::layer_gate::before_layer(i)?;
-            crate::decode::cancel::check_prefill()?;
-            let flush_window = (i + 1) % window == 0 || i + 1 == n_layers;
-            stream.run_tiles_in_pass(&mut pass, &self.cfg, i, flush_window, |layer| {
-                for (n, (h, _)) in tiles.iter_mut().enumerate() {
-                    // A piece returns its scratch before the next one runs, as between two passes.
-                    if n > 0 {
-                        mlx_rs::memory::clear_cache();
-                    }
-                    crate::decode::cancel::check_prefill()?;
-                    *h = layer.forward(
-                        h,
-                        &ropes[n],
-                        AttnMask::Causal,
-                        MaskNarrowing::Causal,
-                        Some(&mut *cache),
-                        i,
-                        &mut shared[n],
-                    )?;
-                    {
-                        use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
-                        mlx_layers::exec_policy::MlxExecPolicy::new().materialize(h)?;
-                    }
-                    record_tap(taps, i, h, &mut slots[n])?;
+        let groups = together(&tiles);
+        let mut hs: Vec<_> = tiles.into_iter().map(|(x, _)| x).collect();
+        let mut run = |layer: &LlamaLayer, i: usize| -> Result<()> {
+            for (n, group) in groups.iter().enumerate() {
+                if n > 0 {
+                    mlx_rs::memory::clear_cache();
                 }
-                Ok(())
-            })?;
+                let (pieces, ropes) = (&hs[group.clone()], &ropes[group.clone()]);
+                let out = layer.forward_pieces(pieces, ropes, &mut *cache, i)?;
+                for (n, h) in group.clone().zip(out) {
+                    record_tap(taps, i, &h, &mut slots[n])?;
+                    hs[n] = h;
+                }
+            }
+            Ok(())
+        };
+        match &self.stack {
+            Stack::Resident(layers) if self.shares_prefill() => {
+                for (i, layer) in layers.iter().enumerate() {
+                    crate::layer_gate::before_layer(i)?;
+                    crate::decode::cancel::check_prefill()?;
+                    run(layer, i)?;
+                }
+            }
+            Stack::Resident(_) => {
+                return Err(Error::Msg(
+                    "resident layers of this build take one prefill piece at a time".into(),
+                ))
+            }
+            Stack::Sequential(stream) => {
+                let n_layers = stream.max_layers();
+                let window = stream.window_size();
+                let mut pass = stream.open_pass(n_layers)?;
+                for i in 0..n_layers {
+                    crate::layer_gate::before_layer(i)?;
+                    crate::decode::cancel::check_prefill()?;
+                    let flush_window = (i + 1) % window == 0 || i + 1 == n_layers;
+                    stream.run_tiles_in_pass(&mut pass, &self.cfg, i, flush_window, |layer| {
+                        run(layer, i)
+                    })?;
+                }
+                stream.observation().record_pass(n_layers);
+            }
         }
-        stream.observation().record_pass(n_layers);
-        tiles
-            .into_iter()
+        hs.into_iter()
             .zip(slots)
-            .map(|((h, _), slots)| Ok((h, self.join_taps(taps, slots)?)))
+            .map(|(h, slots)| Ok((h, self.join_taps(taps, slots)?)))
             .collect()
     }
 
@@ -4854,6 +4890,70 @@ impl LlamaLayer {
         self.combine_ffn_inner(x, &attn, by_row, capture_gemma4)
     }
 
+    /// [`Self::forward`] for consecutive pieces of one prompt, each with the rows' positions in
+    /// `ropes`. Every piece leaves with the bits, and the K/V, of a pass of its own. The matrices of
+    /// an INT4 layer take the pieces together; other layers take them one by one.
+    fn forward_pieces(
+        &self,
+        xs: &[Array],
+        ropes: &[RopeTables],
+        cache: &mut dyn KvCache,
+        layer_idx: usize,
+    ) -> Result<Vec<Array>> {
+        let parts = match (&self.attn, &self.ffn, &self.pre_ff_ln, &self.post_ff_ln) {
+            (Attention::Gqa(attn), Ffn::Dense(mlp), Some(pre_ff), Some(post_ff))
+                if xs.len() > 1
+                    && attn.glimmer_gate.is_some()
+                    && self.layer_scalar.is_none()
+                    && shares_unpacking(attn.product_mode()) =>
+            {
+                Some((attn, mlp, pre_ff, post_ff))
+            }
+            _ => None,
+        };
+        // Its trace follows one piece through a layer.
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let parts = parts.filter(|_| !glimmer_components::tracing());
+        let Some((attn, mlp, pre_ff, post_ff)) = parts else {
+            let mut out = Vec::with_capacity(xs.len());
+            for (n, (x, ropes)) in xs.iter().zip(ropes).enumerate() {
+                // A piece returns its scratch before the next one runs, as between two passes.
+                if n > 0 {
+                    mlx_rs::memory::clear_cache();
+                }
+                crate::decode::cancel::check_prefill()?;
+                let y = self.forward(
+                    x,
+                    ropes,
+                    AttnMask::Causal,
+                    MaskNarrowing::Causal,
+                    Some(&mut *cache),
+                    layer_idx,
+                    &mut SharedKv::default(),
+                )?;
+                materialize_piece(&y)?;
+                out.push(y);
+            }
+            return Ok(out);
+        };
+        let norm = |xs: &[Array], weight, eps| -> Result<Vec<Array>> {
+            xs.iter().map(|x| self.block_norm(x, weight, eps)).collect()
+        };
+        let sum = |xs: &[Array], ys: Vec<Array>| -> Result<Vec<Array>> {
+            xs.iter().zip(&ys).map(|(x, y)| Ok(add(x, y)?)).collect()
+        };
+        let ropes: Vec<_> = ropes.iter().map(|r| r.get(self.rope_slot)).collect();
+        let normed = norm(xs, &self.input_ln, self.eps)?;
+        let ys = attn.forward_pieces(&normed, &ropes, cache, layer_idx)?;
+        let hs = sum(xs, norm(&ys, &self.post_ln, self.post_eps)?)?;
+        let ys = mlp.forward_pieces(&norm(&hs, pre_ff, self.eps)?)?;
+        let out = sum(&hs, norm(&ys, post_ff, self.post_eps)?)?;
+        for y in &out {
+            materialize_piece(y)?;
+        }
+        Ok(out)
+    }
+
     pub(crate) fn forward_per_seq(
         &self,
         x: &Array,
@@ -5237,6 +5337,50 @@ fn project(
     p.forward(x)
 }
 
+/// [`project`] for several pieces of one prompt. An INT4 matrix unpacks its weights once for all of
+/// them, and every piece keeps a product of its own, so its bits are those of a call of its own. A
+/// piece of one row takes the kernel of one row, which has nothing to share.
+fn project_each(
+    mode: Option<glimmer::source::Mode>,
+    upcast: bool,
+    p: &Projection,
+    xs: &[Array],
+) -> Result<Vec<Array>> {
+    crate::decode::cancel::check_prefill()?;
+    let alone = |x: &Array| project(mode, upcast, p, x, false);
+    let (long, short): (Vec<_>, Vec<_>) = xs.iter().cloned().partition(|x| x.shape()[1] > 1);
+    if long.len() < 2 || !shares_unpacking(mode) || upcast {
+        return xs.iter().map(alone).collect();
+    }
+    let Some(long) = mlx_layers::block_gemv::projection_each(p, &long)? else {
+        return xs.iter().map(alone).collect();
+    };
+    let (mut long, mut short) = (long.into_iter(), short.iter());
+    xs.iter()
+        .map(|x| match x.shape()[1] {
+            1 => short.next().map(alone),
+            _ => long.next().map(Ok),
+        })
+        .map(|y| y.ok_or_else(|| Error::Msg("a prompt piece lost its product".into()))?)
+        .collect()
+}
+
+/// Whether resident layers of this build take several prompt pieces together ([`project_each`]).
+fn shares_unpacking(mode: Option<glimmer::source::Mode>) -> bool {
+    matches!(mode, Some(glimmer::source::Mode::Int4 { .. }))
+}
+
+/// The rows of the prompt pieces that go through a layer together. The request's price counts the
+/// scratch of a forward of this many rows, and a request short of memory is priced for one piece.
+pub(crate) fn shared_rows() -> usize {
+    let rows = crate::models::qwen35::qwen4::prefill_tokens() as usize;
+    #[cfg(test)]
+    if let Some(most) = glimmer_row_choice::shared_rows() {
+        return rows.min(most);
+    }
+    rows
+}
+
 impl LlamaAttention {
     fn attend(
         &self,
@@ -5532,23 +5676,30 @@ impl LlamaAttention {
 
     /// Project the attended output `[b, heads, s, head_dim]` back to `[b, s, hidden]` through `o`.
     fn output(&self, attn: &Array, x: &Array, by_row: bool) -> Result<Array> {
-        let sh = attn.shape(); // [b, heads, s, head_dim]
-        let (b, s) = (sh[0], sh[2]);
-        let merged =
-            attn.transpose_axes(&[0, 2, 1, 3])?
-                .reshape(&[b, s, self.num_heads * self.head_dim])?;
+        let merged = self.merge_heads(attn)?;
         let merged = if let Some(gate) = &self.glimmer_gate {
-            let g = self.proj_forward(gate, x, by_row)?;
-            let gate = if self.glimmer_training {
-                mlx_layers::strict_training::sigmoid_bf16(&g)?
-            } else {
-                crate::primitives::nn::sigmoid_fp32(&g)?
-            };
-            multiply(&merged, gate)?
+            self.gated(&merged, &self.proj_forward(gate, x, by_row)?)?
         } else {
             merged
         };
         self.proj_forward(&self.o, &merged, by_row)
+    }
+
+    fn merge_heads(&self, attn: &Array) -> Result<Array> {
+        let sh = attn.shape(); // [b, heads, s, head_dim]
+        let (b, s) = (sh[0], sh[2]);
+        Ok(attn
+            .transpose_axes(&[0, 2, 1, 3])?
+            .reshape(&[b, s, self.num_heads * self.head_dim])?)
+    }
+
+    fn gated(&self, merged: &Array, g: &Array) -> Result<Array> {
+        let gate = if self.glimmer_training {
+            mlx_layers::strict_training::sigmoid_bf16(g)?
+        } else {
+            crate::primitives::nn::sigmoid_fp32(g)?
+        };
+        Ok(multiply(merged, gate)?)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5564,7 +5715,24 @@ impl LlamaAttention {
         shared: &mut SharedKv,
     ) -> Result<Array> {
         let by_row = narrowing == MaskNarrowing::CausalByRow;
-        let (q, kv_opt) = self.project_qkv(x, cos, sin, by_row)?;
+        let (q, kv) = self.project_qkv(x, cos, sin, by_row)?;
+        let out = self.attended(q, kv, mask, narrowing, cache, layer_idx, shared)?;
+        self.output(&out, x, by_row)
+    }
+
+    /// The attention of projected rows, `[b, heads, s, head_dim]`. It adds their K/V to `cache`.
+    #[allow(clippy::too_many_arguments)]
+    fn attended(
+        &self,
+        q: Array,
+        kv_opt: Option<(Array, Array)>,
+        mask: AttnMask<'_>,
+        narrowing: MaskNarrowing,
+        cache: Option<&mut dyn KvCache>,
+        layer_idx: usize,
+        shared: &mut SharedKv,
+    ) -> Result<Array> {
+        let by_row = narrowing == MaskNarrowing::CausalByRow;
         if self.glimmer_training {
             if cache.is_some() || !matches!(mask, AttnMask::Causal) || self.stores_kv {
                 return Err(Error::Config(
@@ -5574,7 +5742,7 @@ impl LlamaAttention {
             let (k, v) =
                 kv_opt.ok_or_else(|| Error::Config("missing Glimmer training Q/K/V".into()))?;
             let out = glimmer_training_attention::attend(&q, &k, &v, self.sliding_window)?;
-            return self.output(&out, x, by_row);
+            return Ok(out);
         }
         // A KV-sharing tail layer neither projects nor caches K/V — it reads the full-length K/V the
         // last earlier layer of its type stored. Everything else projects and optionally updates
@@ -5613,7 +5781,7 @@ impl LlamaAttention {
                                         self.scale,
                                         self.stores_kv,
                                     )? {
-                                        return self.output(&out, x, by_row);
+                                        return Ok(out);
                                     }
                                 }
                             }
@@ -5626,7 +5794,7 @@ impl LlamaAttention {
                                 self.scale,
                                 self.stores_kv,
                             )? {
-                                return self.output(&out, x, by_row);
+                                return Ok(out);
                             }
                         } else if let Some(softcap) = self.softcap {
                             let reason = format!(
@@ -5665,17 +5833,70 @@ impl LlamaAttention {
         #[cfg(all(test, feature = "model-inference-proof"))]
         if let Some(result) = geometry::attention(&q, &k_all, &v_all, self.scale, mask, layer_idx)?
         {
-            return self.output(&result, x, by_row);
+            return Ok(result);
         }
         #[cfg(all(test, feature = "model-inference-proof"))]
         if let Some(result) = glimmer_q8_equations::attention(&q, &k_all, &v_all, mask, layer_idx)?
         {
-            return self.output(&result, x, by_row);
+            return Ok(result);
         }
         let out = self.attend(&q, &k_all, &v_all, mask, by_row)?;
         #[cfg(all(test, feature = "model-inference-proof"))]
         glimmer_components::attention(&q, &k_all, &v_all, &out);
-        self.output(&out, x, by_row)
+        Ok(out)
+    }
+
+    /// [`Self::forward`] for consecutive pieces of one prompt. The matrices take them together and
+    /// each piece attends alone, in order, over the K/V that the pieces before it left.
+    fn forward_pieces(
+        &self,
+        xs: &[Array],
+        ropes: &[(&Array, &Array)],
+        cache: &mut dyn KvCache,
+        layer_idx: usize,
+    ) -> Result<Vec<Array>> {
+        let QkvWeights::Separate { q, kv: Some(kv) } = &self.qkv else {
+            return Err(Error::Config("missing Glimmer Q/K/V projections".into()));
+        };
+        let value = kv
+            .value()
+            .ok_or_else(|| Error::Config("missing Glimmer value projection".into()))?;
+        let [q, k, v] = [
+            self.project_pieces(q, xs)?,
+            self.project_pieces(kv.key(), xs)?,
+            self.project_pieces(value, xs)?,
+        ];
+        let mut merged = Vec::with_capacity(xs.len());
+        for ((((x, q), k), v), &(cos, sin)) in xs.iter().zip(q).zip(k).zip(v).zip(ropes) {
+            crate::decode::cancel::check_prefill()?;
+            let (b, s) = (x.shape()[0], x.shape()[1]);
+            let q = self.project_q_raw(q, b, s, cos, sin)?;
+            let kv = self.project_kv_raw(k, v, b, s, cos, sin)?;
+            let out = self.attended(
+                q,
+                Some(kv),
+                AttnMask::Causal,
+                MaskNarrowing::Causal,
+                Some(&mut *cache),
+                layer_idx,
+                &mut SharedKv::default(),
+            )?;
+            let out = self.merge_heads(&out)?;
+            // The next piece extends this layer's K/V, so this one must have read them.
+            materialize_piece(&out)?;
+            merged.push(out);
+        }
+        if let Some(gate) = &self.glimmer_gate {
+            let gates = self.project_pieces(gate, xs)?;
+            for (merged, gate) in merged.iter_mut().zip(gates) {
+                *merged = self.gated(merged, &gate)?;
+            }
+        }
+        self.project_pieces(&self.o, &merged)
+    }
+
+    fn project_pieces(&self, p: &Projection, xs: &[Array]) -> Result<Vec<Array>> {
+        project_each(self.product_mode(), self.upcast, p, xs)
     }
 
     pub(crate) fn forward_per_seq(
@@ -6107,12 +6328,29 @@ impl LlamaMlp {
                 (parts[0].clone(), parts[1].clone())
             }
         };
-        let gated = match self.activation {
-            DenseActivation::Gelu(role) => multiply(&gelu_tanh(&g, role)?, &up)?,
-            DenseActivation::Silu => multiply(&silu(&g)?, &up)?,
-            DenseActivation::SiluFp32 => silu_times_fp32(&g, &up)?,
+        self.proj_forward(&self.down, &self.gated(&g, &up)?, by_row)
+    }
+
+    fn gated(&self, g: &Array, up: &Array) -> Result<Array> {
+        Ok(match self.activation {
+            DenseActivation::Gelu(role) => multiply(&gelu_tanh(g, role)?, up)?,
+            DenseActivation::Silu => multiply(&silu(g)?, up)?,
+            DenseActivation::SiluFp32 => silu_times_fp32(g, up)?,
+        })
+    }
+
+    /// [`Self::forward`] for several pieces of one prompt ([`project_each`]).
+    fn forward_pieces(&self, xs: &[Array]) -> Result<Vec<Array>> {
+        let GateUp::Separate { gate, up } = &self.gate_up else {
+            return xs.iter().map(|x| self.forward(x, false)).collect();
         };
-        self.proj_forward(&self.down, &gated, by_row)
+        let each = |p, xs: &[Array]| project_each(self.glimmer_mode, self.upcast, p, xs);
+        let gated = each(gate, xs)?
+            .iter()
+            .zip(&each(up, xs)?)
+            .map(|(g, up)| self.gated(g, up))
+            .collect::<Result<Vec<_>>>()?;
+        each(&self.down, &gated)
     }
 }
 

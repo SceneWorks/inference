@@ -12,7 +12,46 @@ thread_local! {
     static SEEN: RefCell<Option<Vec<(bool, bool)>>> = const { RefCell::new(None) };
 }
 
+thread_local! {
+    static SHARED_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn shared_rows() -> Option<usize> {
+    SHARED_ROWS.get()
+}
+
+/// Run `f` with at most `rows` prompt rows together in a layer, to compare and time other groups.
+pub(crate) fn with_shared_rows<T>(rows: usize, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SHARED_ROWS.set(self.0);
+        }
+    }
+    let _restore = Restore(SHARED_ROWS.replace(Some(rows)));
+    f()
+}
+
+thread_local! {
+    /// A request to cancel, and the products and attentions that still run before that.
+    static CANCEL: RefCell<Option<(usize, core_llm::CancelFlag)>> = const { RefCell::new(None) };
+}
+
+/// Set `flag` while the `n`th product or attention from here runs.
+pub(crate) fn cancel_at(n: usize, flag: &core_llm::CancelFlag) {
+    CANCEL.set(Some((n, flag.clone())));
+}
+
 pub(super) fn note(by_row: bool) -> bool {
+    CANCEL.with_borrow_mut(|c| {
+        if let Some((n, flag)) = c {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                flag.cancel();
+                *c = None;
+            }
+        }
+    });
     SEEN.with_borrow_mut(|seen| {
         seen.as_mut()
             .map(|s| s.push((by_row, PrefillPiece::active())))
@@ -367,5 +406,164 @@ pub(crate) fn compare_group(
     println!(
         "Glimmer {name}: blocks of up to {most} rows and groups of up to 4 repeat their lone steps"
     );
+    Ok(())
+}
+
+/// The rows in the K/V before a prompt, and those of each of its pieces.
+#[cfg(feature = "model-inference-proof")]
+pub(crate) type Prompt = (i32, &'static [i32]);
+
+/// [`compare_pieces`] over seeded matrices of these `[heads, K/V heads, head width, hidden]` and this
+/// MLP width, each with a LoRA.
+#[cfg(feature = "model-inference-proof")]
+pub(crate) fn check_shared_pieces(
+    mode: glimmer::source::Mode,
+    dims: [i32; 4],
+    inter: i32,
+    prompts: &[Prompt],
+) -> Result<()> {
+    let glimmer::source::Mode::Int4 { activation, .. } = mode else {
+        return Err(Error::Config("only INT4 pieces share an unpacking".into()));
+    };
+    let seed = std::cell::Cell::new(0);
+    let noise = |shape: &[i32], dtype: Dtype| -> Result<Array> {
+        seed.set(seed.get() + 1);
+        let key = mlx_rs::random::key(seed.get())?;
+        let x = mlx_rs::random::normal::<f32>(shape, None, None, Some(&key))?.as_dtype(dtype)?;
+        x.eval()?;
+        Ok(x)
+    };
+    let [q, kv, hidden] = [dims[0] * dims[2], dims[1] * dims[2], dims[3]];
+    let shapes = [
+        [q, hidden],
+        [kv, hidden],
+        [kv, hidden],
+        [q, hidden],
+        [hidden, q],
+        [inter, hidden],
+        [inter, hidden],
+        [hidden, inter],
+    ];
+    let build = || {
+        let projections = shapes
+            .iter()
+            .map(|&[n, k]| {
+                let packed = Box::new(int4(activation, [n, k], noise)?);
+                let mut base = mlx_layers::AdaptableLinear::from_native(
+                    mlx_layers::NativeProjection::GlimmerInt4(packed),
+                );
+                base.push_peft_lora_fp32(
+                    noise(&[k, 16], Dtype::Float32)?,
+                    noise(&[16, n], Dtype::Float32)?,
+                    1.,
+                );
+                Ok(Projection::Adapted(Box::new(base)))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(projections.try_into().expect("eight projections"))
+    };
+    let rows = |shape: &[i32]| noise(shape, Dtype::Bfloat16);
+    compare_pieces(&format!("{mode:?}"), mode, dims, prompts, build, rows)
+}
+
+/// Two layers, one local and one global, over a prompt in pieces: however many of them share an
+/// unpacking, every piece leaves with the bits, taps and K/V of a pass of its own, cold and after a
+/// restored prefix. `build` gives the eight matrices of a layer.
+#[cfg(feature = "model-inference-proof")]
+pub(crate) fn compare_pieces(
+    name: &str,
+    mode: glimmer::source::Mode,
+    dims: [i32; 4],
+    prompts: &[Prompt],
+    mut build: impl FnMut() -> Result<[Projection; 8]>,
+    noise: impl Fn(&[i32]) -> Result<Array>,
+) -> Result<()> {
+    use mlx_layers::glimmer_int4::tiles_unpacked;
+    let [heads, kv_heads, width, hidden] = dims;
+    let window = glimmer::SLIDING_WINDOW as i32;
+    let windows = [Some(window), None];
+    let mut model =
+        crate::provider::tests::synthetic_causal_model(hidden, 2, heads, kv_heads, width);
+    model.stack = Stack::Resident(
+        windows
+            .iter()
+            .map(|w| layer(Some(mode), build()?, dims, *w))
+            .collect::<Result<_>>()?,
+    );
+    model.glimmer_mode = Some(mode);
+    let kv = |n| {
+        let shape = [1, kv_heads, n, width];
+        Ok::<_, Error>([noise(&shape)?, noise(&shape)?])
+    };
+    let bits = |a: &Array| -> Result<Vec<u32>> {
+        let a = a.as_dtype(Dtype::Float32)?;
+        Ok(a.reshape(&[-1])?
+            .as_slice::<f32>()
+            .iter()
+            .map(|x| x.to_bits())
+            .collect())
+    };
+    for &(start, lengths) in prompts {
+        let prefix = (start > 0).then(|| kv(start)).transpose()?;
+        let mut left = start as usize;
+        let tiles = lengths
+            .iter()
+            .map(|&n| {
+                left += n as usize;
+                Ok((noise(&[1, n, hidden])?, left - n as usize))
+            })
+            .collect::<Result<Vec<Tile>>>()?;
+        let step = noise(&[1, 1, hidden])?;
+        // The rows of every piece with their taps, and of a step over the K/V that they left.
+        let run = |groups: &[usize]| -> Result<(Vec<Vec<u32>>, usize)> {
+            let mut cache = empty_cache(Some(mode), windows.to_vec());
+            if let Some([k, v]) = &prefix {
+                for (i, w) in windows.iter().enumerate() {
+                    append(&mut cache, i, w.is_none(), [k, v])?;
+                }
+            }
+            let mut out = Vec::new();
+            let before = tiles_unpacked();
+            let mut rest = tiles.clone();
+            for &n in groups {
+                let _piece = PrefillPiece::begin();
+                let pass = rest.drain(..n).collect();
+                for (h, taps) in model.run_tiles(pass, &mut cache, Some((&[0, 1], None)))? {
+                    out.push(bits(&h)?);
+                    out.push(bits(&taps.expect("two taps"))?);
+                }
+            }
+            let tiles = tiles_unpacked() - before;
+            let next = (step.clone(), cache.offset() as usize);
+            let (h, _) = model.run_tiles(vec![next], &mut cache, None)?.remove(0);
+            out.push(bits(&h)?);
+            Ok((out, tiles))
+        };
+        let (alone, unpacked) = run(&vec![1; tiles.len()])?;
+        assert!(alone.iter().flatten().any(|x| *x != 0));
+        assert!(alone
+            .iter()
+            .flatten()
+            .all(|x| f32::from_bits(*x).is_finite()));
+        let mut last = None;
+        for rows in [512, 1024, 2048] {
+            let groups = with_shared_rows(rows, || together(&tiles));
+            if last.replace(groups.clone()).as_ref() == Some(&groups) {
+                continue;
+            }
+            // A piece of one row has nothing to share.
+            let several = |group: &std::ops::Range<usize>| {
+                let lengths = &lengths[group.clone()];
+                lengths.iter().filter(|&&n| n > 1).count() > 1
+            };
+            let shares = groups.iter().any(several);
+            let (together, shared) = with_shared_rows(rows, || run(&[tiles.len()]))?;
+            for (i, (a, b)) in alone.iter().zip(&together).enumerate() {
+                assert!(a == b, "{name}: output {i} after {start} keys, {rows} rows");
+            }
+            println!("glimmer_pieces {name}: {rows} rows together after {start} keys exact, {shared} tiles unpacked instead of {unpacked}");
+            assert_eq!(shared < unpacked, shares, "{name}: {rows} rows");
+        }
+    }
     Ok(())
 }

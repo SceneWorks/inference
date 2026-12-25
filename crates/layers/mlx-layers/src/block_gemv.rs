@@ -146,6 +146,25 @@ pub fn projection(p: &Projection, x: &Array) -> Result<Array> {
     }
 }
 
+/// [`Projection::forward`] for several inputs of a Glimmer INT4 matrix, which unpacks each weight tile
+/// once for all of them ([`forward_each`](crate::glimmer_int4::Packed::forward_each)). Every input keeps
+/// the bits it has alone. `None` for a matrix of another kind.
+pub fn projection_each(p: &Projection, xs: &[Array]) -> Result<Option<Vec<Array>>> {
+    Ok(Some(match p {
+        Projection::Native(NativeProjection::GlimmerInt4(p)) => p.forward_each(xs)?,
+        Projection::Adapted(a) => match &a.base {
+            LinearBase::GlimmerInt4(p) => p
+                .forward_each(xs)?
+                .into_iter()
+                .zip(xs)
+                .map(|(base, x)| a.apply_adapters_with_scales(x, base, None))
+                .collect::<Result<_>>()?,
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    }))
+}
+
 /// [`dense`] for `x: [batch, rows, k]`, on any device. Every row has the bits it has alone, and up to
 /// eight rows share one read of the weight.
 pub fn dense_rows(weight: &Array, x: &Array) -> Result<Array> {

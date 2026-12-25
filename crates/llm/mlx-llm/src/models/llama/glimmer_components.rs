@@ -87,6 +87,10 @@ fn capture_at(image: bool, packed: bool, forward: impl FnOnce()) -> (Value, Vec<
     )
 }
 
+pub(super) fn tracing() -> bool {
+    TRACE.with(|slot| slot.borrow().is_some())
+}
+
 fn active(f: impl FnOnce(&mut Trace)) {
     TRACE.with(|slot| {
         if let Some(t) = slot.borrow_mut().as_mut().filter(|t| t.active) {

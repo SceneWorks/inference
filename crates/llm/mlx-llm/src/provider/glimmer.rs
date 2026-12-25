@@ -487,9 +487,10 @@ impl Runtime {
         Ok(logits)
     }
 
-    /// The pieces that run through the decoder together. Resident layers take one at a time.
-    /// Streamed layers are read from disk in every pass, so a pass takes as many as the request's
-    /// price holds the rows of, with those of `taps` layers beside them.
+    /// The pieces that run through the decoder together. Streamed layers are read from disk in every
+    /// pass, so a pass takes as many as the request's price holds the rows of, with those of `taps`
+    /// layers beside them. Resident INT4 layers unpack their weights in every pass, so it takes the
+    /// pieces that share one unpacking. Resident layers of the other builds take one at a time.
     pub(super) fn passes(
         &self,
         model: &CausalLm,
@@ -498,6 +499,7 @@ impl Runtime {
     ) -> Vec<Vec<Range<usize>>> {
         let most = match model.stream_window_size() {
             Some(_) => streamed_rows(taps),
+            None if model.shares_prefill() => crate::models::llama::shared_rows(),
             None => 0,
         };
         let mut passes: Vec<Vec<Range<usize>>> = Vec::new();
@@ -1179,6 +1181,7 @@ mod tests {
                 assert_eq!(run(drafted, 128, 129), [1]);
                 assert_eq!(run(drafted, 0, 140), [128, 12]);
                 assert_eq!(run(drafted, 128, 140), [12]);
+                assert_eq!(run(drafted, 0, 1100), [128, 384, 512, 76]);
             }
         };
         mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
@@ -1277,6 +1280,80 @@ mod tests {
         });
     }
 
+    /// Resident INT4 layers take as many pieces together as the price has rows for: 2,048, or the 512
+    /// of a request short of memory. The other builds keep one piece.
+    #[test]
+    fn glimmer_int4_pieces_share_a_layer_inside_the_priced_rows() {
+        use crate::models::llama::glimmer_row_choice::{lazy_model, with_shared_rows};
+        use crate::models::llama::together;
+        let runtime = Runtime::tiny_staged();
+        let passes = |mode, start, end| {
+            let model = crate::provider::tests::synthetic_causal_model(8, 1, 2, 1, 4);
+            let model = lazy_model(model, mode).unwrap();
+            let pieces = prefill_pieces(true, start, end);
+            let passes = [0, 5].map(|taps| runtime.passes(&model, pieces.clone(), taps));
+            assert_eq!(passes[0], passes[1]);
+            assert_eq!(passes[0].concat(), pieces);
+            let [passes, _] = passes;
+            let most = passes.iter().map(|p| p.last().unwrap().end - p[0].start);
+            assert!(most.max().unwrap() <= prefill_rows(end, 0).max(CUT));
+            passes.iter().map(Vec::len).collect::<Vec<_>>()
+        };
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            for mode in int4_modes() {
+                assert_eq!(passes(mode, 0, 4097), [5, 4, 1]);
+                assert_eq!(passes(mode, 512, 4096), [4, 3]);
+                assert_eq!(passes(mode, 0, 17_161).len(), 9);
+                with_shared_rows(1024, || assert_eq!(passes(mode, 0, 2048), [3, 2]));
+                // A streamed pass holds more pieces than a layer may take together.
+                let row = |n: usize| Array::zeros::<half::bf16>(&[1, n as i32, 1]).unwrap();
+                let tiles = prefill_pieces(true, 0, 4097).into_iter();
+                let tiles: Vec<_> = tiles.map(|p| (row(p.len()), p.start)).collect();
+                assert_eq!(together(&tiles), [0..5, 5..9, 9..10]);
+                let _small = qwen4::SmallPieces::begin();
+                assert_eq!(passes(mode, 0, 2048), [2, 1, 1, 1]);
+            }
+            for mode in [g::source::Mode::Bf16, g::source::Mode::MlxQ8] {
+                assert_eq!(passes(mode, 0, 2048), [1; 5]);
+            }
+        });
+    }
+
+    /// A cancelled prompt runs no matrix for further pieces and starts no other matrix or attention,
+    /// however many pieces go together.
+    #[test]
+    fn glimmer_int4_pieces_stop_after_one_matrix() {
+        use crate::models::llama::glimmer_row_choice::{cancel_at, lazy_model, record_pieces};
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let model = crate::provider::tests::synthetic_causal_model(8, 1, 2, 1, 4);
+            let model = lazy_model(model, int4_modes()[0]).unwrap();
+            let runtime = Runtime::tiny_staged();
+            let ids = vec![1; 2048];
+            let passes = runtime.passes(&model, prefill_pieces(true, 0, ids.len()), 0);
+            let [pieces] = passes.as_slice() else {
+                panic!("one pass of five pieces")
+            };
+            let n = pieces.len();
+            // q, k and v, one attention for each piece, the gate, o and the MLP's three.
+            let ends: Vec<_> = (1..=3)
+                .map(|i| i * n)
+                .chain((1..=n).map(|i| 3 * n + i))
+                .chain((5..=9).map(|i| i * n))
+                .collect();
+            for at in 1..=8 * n {
+                let cancel = core_llm::CancelFlag::new();
+                let _watch = crate::decode::cancel::watch_prefill(&cancel);
+                cancel_at(at, &cancel);
+                let mut cache = model.new_cache();
+                let (out, seen) =
+                    record_pieces(|| runtime.prefill(&model, &mut cache, &ids, &[], 0));
+                assert!(matches!(out, Err(crate::Error::Canceled)), "{at}");
+                let end = ends.iter().find(|&&end| end >= at).unwrap();
+                assert_eq!(seen.len(), *end, "{at}");
+            }
+        });
+    }
+
     /// The rows that a streamed pass holds fit beside one layer's scratch in what the request's
     /// price has for the scratch of a window of layers. A resident decoder keeps one piece a pass.
     #[test]
@@ -1295,6 +1372,11 @@ mod tests {
                 assert!(price(prompt, 2) + prompt as u64 * row <= price(prompt, 52));
             }
             assert!(price(CUT, 2) + streamed_rows(taps) as u64 * row <= price(CUT, 52));
+            // Pieces that go through a layer together hold the scratch of all of their rows.
+            for rows in [CUT + 1, 1024, 2048] {
+                let held = rows.max(streamed_rows(taps)) as u64;
+                assert!(price(rows, 2) + held * row <= price(rows, 52));
+            }
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -1338,17 +1420,23 @@ mod tests {
             (W4A16, Kv::Int4),
         ] {
             let mode = Mode::Int4 { activation, kv };
-            for total in [CUT, 17_161, g::MAX_POSITION_EMBEDDINGS] {
+            for (total, active) in [
+                (CUT, CUT),
+                (17_161, CUT),
+                (17_161, 2048),
+                (g::MAX_POSITION_EMBEDDINGS, CUT),
+                (g::MAX_POSITION_EMBEDDINGS, 2048),
+            ] {
                 let price = |layers, packed| {
                     let geometry = LlmMemoryGeometry {
                         layers,
                         ..proof_geometry()
                     };
-                    phase_bytes(&cfg, total as u64, CUT, geometry, 0, 0, None, packed).unwrap()
+                    phase_bytes(&cfg, total as u64, active, geometry, 0, 0, None, packed).unwrap()
                 };
                 let full = price(
                     g::NUM_LAYERS as u64,
-                    packed::workspace(mode, CUT, total as u64).unwrap(),
+                    packed::workspace(mode, active, total as u64).unwrap(),
                 );
                 let mut tiles = crate::models::llama::INT4_SCRATCH;
                 if kv == Kv::Int4 {
