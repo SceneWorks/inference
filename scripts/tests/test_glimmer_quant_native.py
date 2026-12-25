@@ -1571,6 +1571,49 @@ class NativeQuantTests(unittest.TestCase):
                     'unaccepted.json': b'{"accepted":false}', 'body.stderr.log': b'error',
                     'discovery.events.jsonl': b'{"n":1}\n'})
 
+    def test_candle_w4a8_plan_binds_its_grader(self):
+        candle = dict(self.request, backend='candle-cuda', policy='glimmer-quant-native-gpu0-v1', build='int4', mode='w4a8-q4kv')
+        with mock.patch.object(ctrl,'verify_reference_ancestry',side_effect=lambda req,_:({}, formats.pinned_model(req['build'],self.manifest))):
+            files = {name: ctrl.plan_for_source(req, dict(revision=self.source, tree='d'*40))['native_files'] for name, req in
+                     (('w4a8', candle), ('w4a16', dict(candle, mode='w4a16-q4kv')), ('mlx', self.request))}
+        self.assertTrue(set(ctrl.misses.SOURCES) <= set(files['w4a8']))
+        self.assertTrue(all(set(ctrl.misses.SOURCES).isdisjoint(files[name]) for name in ('w4a16', 'mlx')))
+
+    def test_candle_w4a8_receipt_is_never_complete_alone_and_takes_no_v2_limits(self):
+        coordinate = self.request['bf16_reference']
+        def receipt(req, **changes):
+            doc = self.document(req)
+            doc['native_files'] = {'rust-toolchain.toml':'5'*64}
+            fields = dict.fromkeys(('plan_sha256','quant_reference_receipt_sha256','bf16_reference_receipt_sha256','compiled',
+                                    'build_preparation','model_path','discovery','discovery_argv','body_argv','supervision',
+                                    'execution','input_assessment','result','files'))
+            value = dict(fields, schema='glimmer-quant-native-receipt-v1', source=doc['source'], run_id=7, run_attempt=1, request=req,
+                         proof=doc['proof'], model=doc['model'], policy=doc['policy'], staged_model=doc['staged_model'],
+                         executable_sha256='4'*64, toolchain=dict(declaration_sha256='5'*64), **changes)
+            with tempfile.TemporaryDirectory() as directory:
+                out = Path(directory)
+                (out/'plan.json').write_bytes(canonical(doc))
+                (out/'receipt.json').write_bytes(canonical(value))
+                ctrl.verify_directory(out, doc, None, None, 7, 1)
+        pending = dict(accepted=False, whole_model_limits=ctrl.WHOLE_MODEL)
+        candle = [dict(self.request, backend='candle-cuda', policy='glimmer-quant-native-gpu0-v1', build='int4', mode=mode)
+                  for mode in ('w4a8-q4kv', 'w4a8-bf16kv')]
+        mlx = [dict(req, backend='mlx', policy='glimmer-quant-native-mlx-nax-packed-resident-v1') for req in candle]
+        for req, good, wrong in (*((req, pending, dict(accepted=True)) for req in candle),
+                                 *((req, dict(accepted=True), pending) for req in (*mlx, dict(candle[0], mode='w4a16-q4kv')))):
+            with self.subTest(backend=req['backend'], mode=req['mode']):
+                with self.assertRaisesRegex(ValueError, 'evidence digest differs'):  # Past the identity check.
+                    receipt(req, **good)
+                for bad in (wrong, dict(pending, accepted=True), dict(accepted=False), dict(good, accepted=int(good['accepted']))):
+                    with self.assertRaisesRegex(ValueError, 'receipt identity'):
+                        receipt(req, **bad)
+                limited = dict(req, limits_reference=coordinate)
+                if req in candle:
+                    with self.assertRaisesRegex(ValueError, 'takes no v2 limits'):
+                        ctrl.exact_request(limited, self.source)
+                else:
+                    ctrl.exact_request(limited, self.source)
+
     def test_supervision_and_cross_gpu_receipts_refused(self):
         doc=self.document(dict(self.request,backend='candle-cuda',policy='glimmer-quant-native-gpu1-v1',build='int4',mode='w4a16-bf16kv'))
         policy=doc['policy']; uuid=policy['cudaDeviceUuid']

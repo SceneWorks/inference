@@ -173,6 +173,24 @@ def native_receipt(link, row, build, source):
         require(digest == link["receipt_sha256"], "replayed native receipt digest differs")
 
 
+def step_receipt(link, build, source):
+    """The accepted step check that stands in for the whole-model limits of one Candle W4A8 mode."""
+    from scripts.ci import glimmer_quant_native as native
+    request = link["request"]
+    plan = native.plan_for_source(request, source)
+    require(plan["model"]["repo"] == build["repository"] and plan["model"]["revision"] == build["revision"],
+            "wrong W4A8 step check base")
+    receipt, raw = artifact(link, REAL, f'glimmer-w4a8-components-{source["revision"]}', "diagnostic.json", ("plan.json",))
+    require(raw["plan.json"] == native.canonical(plan), "the W4A8 step receipt has another plan")
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        bf16 = actions.fetch(request["bf16_reference"], root / "bf16")
+        quant = oracle.fetch(request["quant_reference"], root / "quant", root / "bf16", request["build"], request["mode"],
+                             source["revision"])
+    native.verify_step_receipt(plan, receipt, link["run_id"], link["run_attempt"],
+                               dict(quant_reference_receipt_sha256=quant, bf16_reference_receipt_sha256=bf16))
+
+
 def combination_replay(kind, link):
     # Only the producer knows the raw matrix and rollback member schema.
     # A summary cannot substitute for the producer's authenticated replay.
@@ -255,7 +273,35 @@ def _select_rows(doc, assistants, *, candidate):
     return result, required
 
 
-def _replay(result, builds, assistants):
+def _select_steps(doc, rows):
+    """One step receipt beside the native proof of each Candle W4A8 mode, from the same source and references."""
+    from scripts.ci import glimmer_quant_native as native
+    links = doc.get("step_proofs", [])
+    require(isinstance(links, list), "wrong W4A8 step inventory")
+    steps = {}
+    for link in links:
+        coordinate(link, packed=True)
+        request = link["request"]
+        scope = tuple(request.get(key) for key in ("backend", "build", "mode"))
+        require(native.step_checked(request) and request.get("policy") in native.components.STEP_POLICIES,
+                "this link does not select the W4A8 step check")
+        require(scope not in steps, "duplicate W4A8 step receipt")
+        steps[scope] = link
+    proofs = [(identity[:3], row["proofs"]["native"]) for identity, row in rows.items() if identity[:3] in native.STEP_CHECKED]
+    require(steps.keys() <= {scope for scope, _ in proofs}, "a W4A8 step receipt belongs to a mode without native evidence")
+    used = [link["artifact_id"] for row in rows.values() for link in row["proofs"].values()]
+    for scope, proof in proofs:
+        require(scope in steps, f"missing W4A8 step receipt for {scope[2]}")
+        link = steps[scope]
+        require(link["source_sha"] == proof["source_sha"], "the W4A8 step receipt has another source than the native proof")
+        require(all(link["request"].get(key) == proof["request"].get(key) for key in ("quant_reference", "bf16_reference")),
+                "the W4A8 step receipt used other references than the native proof")
+    ids = [link["artifact_id"] for link in steps.values()]
+    require(len(set(ids)) == len(ids) and not set(ids) & set(used), "Glimmer artifact reused outside its verified scope")
+    return steps
+
+
+def _replay(result, builds, assistants, steps):
     sources = {sha: check_revision(sha) for sha in sorted({link["source_sha"] for row in result.values()
                                                          for link in row["proofs"].values()})}
     verified = set()
@@ -278,6 +324,8 @@ def _replay(result, builds, assistants):
                 continue
             if kind == "native":
                 native_receipt(link, row, builds[key], sources[link["source_sha"]])
+                if scope in steps:
+                    step_receipt(steps[scope], builds[key], sources[link["source_sha"]])
             elif kind == "memory":
                 memory_receipt(link, row, builds[key], draft)
             else:
@@ -289,12 +337,13 @@ def validate(doc, builds, assistants, *, online):
     """The release path always requires memory and grants no offline qualification."""
     from scripts.release import glimmer_training as training
     result, required = _select_rows(doc, assistants, candidate=False)
+    steps = _select_steps(doc, result)
     if not online:
         training.select(doc, result, complete=False)
         return dict.fromkeys(result)
     require(result.keys() == required, f"unqualified Glimmer release, missing {len(required - result.keys())} combinations")
     trainers = training.select(doc, result, complete=True)
-    _replay(result, builds, assistants)
+    _replay(result, builds, assistants, steps)
     training.replay(trainers, result, assistants)
     return result
 
@@ -310,17 +359,19 @@ def verify_candidate(expected, path):
             and proposed["qualifications"], "empty Glimmer candidate evidence")
     # Compare JSON types as well as values (true must never stand in for 1).
     def inventory_bytes(value):
-        return json.dumps(value | {"qualifications": [], "training_qualifications": []}, sort_keys=True, allow_nan=False)
+        return json.dumps(value | {"qualifications": [], "training_qualifications": [], "step_proofs": []}, sort_keys=True, allow_nan=False)
     require(inventory_bytes(proposed) == inventory_bytes(doc), "candidate changed the sealed Glimmer inventory")
     from scripts.release import glimmer_training as training
     rows, _ = _select_rows(proposed, assistants, candidate=True)
+    steps = _select_steps(proposed, rows)
     trainers = training.select(proposed, rows, complete=False)
-    _replay(rows, builds, assistants)
+    _replay(rows, builds, assistants, steps)
     training.replay(trainers, rows, assistants)
     require(repository_identity(expected) == source and path.read_bytes() == data,
             "candidate evidence or source changed during proof replay")
     return {"source": source, "candidate_sha256": hashlib.sha256(data).hexdigest(),
             "verified_rows": list(rows.values()),
+            **({"verified_steps": list(steps.values())} if steps else {}),
             **({"verified_training": list(trainers.values())} if trainers else {})}
 
 

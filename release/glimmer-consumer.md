@@ -60,6 +60,18 @@ in the versioned companion before cutting the candidate.
   The gate authenticates the independent references and replays the original
   raw native artifact verifiers. Keep the producer artifacts and both sets
   of independent reference artifacts available for candidate and final checks.
+* For CUDA `int4` with `w4a8-q4kv` or `w4a8-bf16kv`, the native receipt alone is not
+  complete. The [step check](../crates/llm/testdata/glimmer/quant_native.md#whole-model-limits-replaced-by-this-check)
+  replaces its whole-model limits. Add one link per mode to the top-level array
+  `step_proofs`, beside `qualifications`. The link has the same fields as a packed native link.
+  It names the `glimmer-w4a8-components-<source>-<run>-<attempt>` artifact,
+  `receipt_sha256` is the digest of its `diagnostic.json`, and `request` is the
+  exact step request. The gate requires the native proof's `source_sha`,
+  `quant_reference` and `bf16_reference`, rebuilds the plan and replays the report.
+  A missing, refused, repeated or foreign step receipt fails the gate. The array is
+  not inside `proofs` because the runtime admission refuses unknown links there.
+  The runtime does not read `step_proofs`. Only this gate enforces it. Omit the array
+  when no such row is present.
 * The memory link names the SW-7636 artifact containing the plan, raw
   `resident` and `optimized` request, policy, scenario, run and record JSON
   files, and `glimmer-memory-receipt.json`. The verifier replays both anchors
@@ -89,7 +101,8 @@ in the versioned companion before cutting the candidate.
 
 After the dedicated native proofs succeed, the coordinator copies
 `release/glimmer-evidence.json` to a task-owned path outside the checkout.
-Set `CANDIDATE_EVIDENCE` to that file. Edit only `qualifications` in the copy.
+Set `CANDIDATE_EVIDENCE` to that file. Edit only `qualifications` and, for the CUDA
+W4A8 modes, `step_proofs` in the copy.
 Keep the source checkout clean and supply an Actions read token in `GH_TOKEN`.
 
 ```sh

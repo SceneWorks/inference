@@ -2,6 +2,7 @@
 import base64
 from contextlib import redirect_stdout
 from copy import deepcopy
+import hashlib
 import importlib.util
 import io
 import json
@@ -167,6 +168,68 @@ class Protocol(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'pack kv_offset'):
                     ctrl.components.verify_report(plan, bad, 'd'*64, None)
 
+
+    def test_published_receipt_binds_source_mode_run_references_and_verdict(self):
+        value = request()
+        proof, policy = ctrl.exact_request(value, SOURCE)
+        model = formats.pinned_model('int4', json.loads((ctrl.ROOT / oracle.MODEL_FILES).read_bytes()))
+        plan = dict(request=value, proof=proof, policy=policy, source=dict(revision=SOURCE, tree='d'*40), model=model,
+                    staged_model=ctrl.snapshots.staged_model('int4'))
+        sha = hashlib.sha256(ctrl.canonical(plan)).hexdigest()
+        bindings = dict(quant_reference_receipt_sha256='1'*64, bf16_reference_receipt_sha256='2'*64)
+        root = 'C:\\models\\int4'
+
+        def item(name):
+            path = f'{root}\\{name}'
+            return dict(absolute_lexical_path=dict(display=path, os_encoded_hex=path.encode().hex()))
+
+        inputs = [dict(role='model-weights', items=[item(name) for name in plan['staged_model']['sha256'] if name.endswith('.safetensors')]),
+                  dict(role='tokenizer', items=[item('tokenizer.json')]), dict(role='artifact-input', items=[item('config.json')])]
+        receipt = dict(
+            schema=ctrl.components.SCHEMA, accepted=False, source=plan['source'], request=value, run_id=7, run_attempt=1, plan_sha256=sha,
+            **bindings, compiled=dict(executable='t.exe', features=proof['cargo_features']), executable_sha256='3'*64, discovery={},
+            body_argv=['t.exe', proof['fqn'], '--exact', '--ignored', '--nocapture', '--test-threads=1'], supervision={},
+            execution=dict(actual_devices=['candle-cuda'], body_completed=1, parent_completed=None, successful_libtest_summaries=1),
+            input_assessment=dict(actual_inputs=inputs), independent_supervision={},
+            independent_argv=['python', '-I', 'D:\\src\\' + ctrl.components.SCRIPT.replace('/', '\\'), 'plan', root, 'quant', 'rows', 'out'],
+            runtime=dict(build='int4', mode=value['mode'], repo=model['repo'], revision=model['revision'], config_sha256=model['sha256']['config.json'],
+                         device='candle-cuda', local_kv='bf16', global_kv='q4', activation='w4a8', layer_residency='resident',
+                         offload_policy='resident', host_required_bytes=1, device_required_bytes=1, cuda_ordinal=0,
+                         cuda_visibility=policy['cudaDeviceUuid']),
+            comparison=dict(schema=steps.SCHEMA, accepted=True, plan_sha256=sha, torch='2.11.0+cu130', mode=value['mode'],
+                            device_uuid=policy['cudaDeviceUuid'], peak_allocated_bytes=1, peak_reserved_bytes=2, cases=passing(True),
+                            failures=dict(count=0, first=[]), files=dict.fromkeys(steps.sizes(True), 'e'*64),
+                            samples={f'long.{layer}.{key}': base64.b64encode(bytes(size)).decode()
+                                     for layer in steps.LAYERS for key, size in steps.sample_sizes().items()}))
+        with mock.patch.object(ctrl, 'verify_process') as process, mock.patch.object(ctrl, 'verify_supervision') as supervision:
+            def verify(value=receipt, document=plan, run=7):
+                ctrl.verify_step_receipt(document, value, run, 1, bindings)
+            verify()
+            process.assert_called_once()
+            self.assertEqual([call.args[2] for call in supervision.call_args_list], [receipt['body_argv'], receipt['independent_argv']])
+            identity, body = 'another source, mode, package or run', 'registered native body'
+            tampered = deepcopy(receipt['comparison'])
+            tampered['cases']['long']['0']['spans']['17135-17167']['native']['q_rope'][0] = 1
+            for message, change in (
+                    (identity, dict(source=dict(revision='f'*40, tree='d'*40))), (identity, dict(request=request('w4a8-bf16kv'))),
+                    (identity, dict(run_id=8)), (identity, dict(plan_sha256='0'*64)), (identity, dict(quant_reference_receipt_sha256='0'*64)),
+                    (identity, dict(accepted=True)), (identity, dict(accepted=0)), (identity, dict(extra=1)),
+                    ('refused this source', dict(comparison=dict(receipt['comparison'], accepted=False))),
+                    ('step check failed', dict(comparison=tampered)),
+                    (body, dict(body_argv=['t.exe'])), (body, dict(execution=dict(receipt['execution'], body_completed=0))),
+                    (body, dict(executable_sha256='x')), (body, dict(compiled=dict(executable='t.exe', features=[]))),
+                    (body, dict(independent_argv=['python', '-I', 'other.py', *receipt['independent_argv'][3:]])),
+                    ('packed runtime', dict(runtime=dict(receipt['runtime'], global_kv='bf16'))),
+                    ('sealed source shards', dict(input_assessment=dict(actual_inputs=[dict(inputs[0], items=inputs[0]['items'][1:]), *inputs[1:]])))):
+                with self.subTest(message, change=sorted(change)), self.assertRaisesRegex(ValueError, message):
+                    verify(receipt | change)
+            with self.assertRaisesRegex(ValueError, identity):
+                verify(run=8)
+            with self.assertRaisesRegex(ValueError, 'does not select'):
+                verify(document=dict(plan, request=dict(value, policy='glimmer-quant-native-gpu0-v1')))
+            for name in ('verify_process', 'verify_supervision'):
+                with mock.patch.object(ctrl, name, side_effect=ValueError('guard')), self.assertRaisesRegex(ValueError, 'guard'):
+                    verify()
 
     def test_failed_check_prints_its_whole_report_and_stays_red(self):
         fake = SimpleNamespace(torch=SimpleNamespace(

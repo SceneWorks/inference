@@ -20,7 +20,7 @@ def pack(values):
     return struct.pack(f"<{len(values)}f", *values)
 
 
-class Forward(unittest.TestCase):
+class Tiny:
     """The real quant controller and frozen verifier over two tiny matrices."""
 
     def setUp(self):
@@ -86,6 +86,20 @@ class Forward(unittest.TestCase):
         return misses.regrade(folder, COORDINATE, lambda: quant_native.limit_misses(
             self.document, folder / "rows", self.sealed, self.bf16, bound), bound)
 
+    def accepted(self, limits=None, **changed):
+        """The published folder of an accepted proof, which has a receipt and no miss table."""
+        self.run_native(limits, **changed)
+        folder = self.root / "accepted"
+        shutil.copytree(self.output, folder / "rows")
+        (folder / "plan.json").write_bytes(misses.canonical(self.document))
+        (folder / "body.stdout.log").write_text("log", encoding="utf-8")
+        files = {path.relative_to(folder).as_posix(): misses.quant.file_digest(path) for path in folder.rglob("*") if path.is_file()}
+        (folder / "receipt.json").write_text(json.dumps(dict(accepted=True, source=self.document["source"], run_id=7, run_attempt=1,
+                                                             request=self.document["request"], files=files)), encoding="utf-8")
+        return folder
+
+
+class Forward(Tiny, unittest.TestCase):
     def test_a_pass_never_collects(self):
         with patch.object(misses, "explain") as explain:
             result = self.run_native()
@@ -146,18 +160,6 @@ class Forward(unittest.TestCase):
             report = self.regrade(folder, scale)
             self.assertEqual(report["missed"], dict(v1=len(record["misses"]), v2=remaining))
             self.assertEqual((report["report_only"], report["run_accepted"]), (True, False))
-
-    def accepted(self, limits=None, **changed):
-        """The published folder of an accepted proof, which has a receipt and no miss table."""
-        self.run_native(limits, **changed)
-        folder = self.root / "accepted"
-        shutil.copytree(self.output, folder / "rows")
-        (folder / "plan.json").write_bytes(misses.canonical(self.document))
-        (folder / "body.stdout.log").write_text("log", encoding="utf-8")
-        files = {path.relative_to(folder).as_posix(): misses.quant.file_digest(path) for path in folder.rglob("*") if path.is_file()}
-        (folder / "receipt.json").write_text(json.dumps(dict(accepted=True, source=self.document["source"], run_id=7, run_attempt=1,
-                                                             request=self.document["request"], files=files)), encoding="utf-8")
-        return folder
 
     def test_accepted_rows_can_be_regraded(self):
         folder = self.accepted(tap37=[4., 1.75, 0., 4., 1., 0.])
@@ -264,6 +266,104 @@ class Forward(unittest.TestCase):
         self.assertFalse((folder / "rows").exists())
         with self.assertRaisesRegex(ValueError, "kept no raw rows"):
             misses.verify_retained(folder, COORDINATE)
+
+
+class StepChecked(Tiny, unittest.TestCase):
+    """Candle W4A8: the step check replaces the whole-model limits and nothing else."""
+
+    def setUp(self):
+        super().setUp()
+        self.select("candle-cuda", "w4a8-q4kv")
+
+    def select(self, backend, mode, build="int4"):
+        self.document["request"].update(backend=backend, build=build, mode=mode)
+        self.plan_sha = misses.quant.hashlib.sha256(misses.canonical(self.document)).hexdigest()
+
+    def test_only_the_two_candle_modes_record_a_v1_miss_instead_of_refusing(self):
+        changed = dict(tap37=[4., 2.5, 0., 4., 1., 3.])
+        for mode in ("w4a8-q4kv", "w4a8-bf16kv"):
+            self.select("candle-cuda", mode)
+            result = self.run_native(**changed)
+            table = result["whole_model_misses"]
+            self.assertEqual(table, misses.forward(self.output, "", self.sealed, ("primary", "shadow"), None))
+            self.assertEqual([(e["matrix"], e["row"], e["value"], e["limits"]) for e in table if e["metric"] == "max_abs"],
+                             [("tap37", 0, 1.5, dict(v1=1.)), ("tap37", 1, 3., dict(v1=1.))])
+            self.assertEqual((result["cases"][0]["tap37"]["errors"]["max_abs"], result["cases"][0]["tap37"]["limits"]["max_abs"]), (3., 1.))
+            self.assertEqual(quant_native.acceptance(self.document["request"]), dict(accepted=False, whole_model_limits=dict(
+                limits="v1", verdict="replaced", requires="glimmer-w4a8-steps-v1")))
+        others = [("mlx", "int4", "w4a8-q4kv"), ("mlx", "int4", "w4a8-bf16kv"), ("candle-cuda", "int4", "w4a16-q4kv"),
+                  ("candle-cuda", "int4", "w4a16-bf16kv"), ("candle-cuda", "nvfp4", "mixed-nvfp4kv"),
+                  ("candle-cuda", "nvfp4", "mixed-bf16kv"), ("candle-cuda", "candle_q8", "w8a16-bf16kv"), ("mlx", "mlx_q8", "native-bf16kv")]
+        for backend, build, mode in others:
+            with self.subTest(backend=backend, mode=mode):
+                self.select(backend, mode, build)
+                self.assertTrue(str(self.reject(**changed)).startswith("short.tap37 native row 0: max_abs 1.5 > 1.0"))
+                self.assertEqual(quant_native.acceptance(self.document["request"]), dict(accepted=True))
+                self.assertNotIn("whole_model_misses", self.run_native())
+
+    def test_within_v1_the_values_equal_the_v1_proof(self):
+        changed = dict(tap37=[4., 1.75, 0., 4., 1., 0.], logits=[4., 1.5, .25])
+        recorded = self.run_native(**changed)
+        self.assertEqual(recorded.pop("whole_model_misses"), [])
+        self.select("mlx", "w4a8-q4kv")
+        self.assertEqual(recorded, self.run_native(**changed))
+
+    def test_every_other_refusal_stays(self):
+        # The invalid value sits behind a recorded miss.
+        for bad, message in ((math.nan, "nonfinite"), (math.inf, "nonfinite")):
+            self.assertIn(message, str(self.reject(tap37=[4., 2.5, 0., 4., 1., bad])))
+        self.assertIn("undefined", str(self.reject(tap37=[4., 2.5, 0., 0., 0., 0.])))
+        self.assertIn("undefined", str(self.reject(logits=[0., 0., 0.])))
+        # Reference margin 3 and permitted gap 2.
+        self.assertIn("top ID 1 is 3.0 below", str(self.reject(logits=[1., 4., 0.])))
+        # A row whose reference margin is too small for the stable top ID check still cannot take any token.
+        for name in ("primary", "shadow"):
+            (self.sealed / f"short.logits.{name}.f32le").write_bytes(pack([4., 3., 0.] if name == "primary" else [4., 3.5, 0.]))
+        self.assertTrue(self.run_native(logits=[3., 8., 0.])["whole_model_misses"])
+        self.assertIn("top ID 2 is 4.0 below", str(self.reject(logits=[3., 2., 8.])))
+
+    def test_missing_extra_or_misshapen_rows_refuse(self):
+        self.run_native()
+        path = self.output / "short.tap37.native.f32le"
+        raw = path.read_bytes()
+        path.write_bytes(raw[:-4])
+        with self.assertRaisesRegex(ValueError, "hash or exact shape"):
+            self.verify()
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "matrix inventory"):
+            self.verify()
+        path.write_bytes(raw)
+        (self.output / "extra.native.f32le").write_bytes(raw)
+        with self.assertRaisesRegex(ValueError, "matrix inventory"):
+            self.verify()
+
+    def test_the_vision_tower_output_keeps_its_v1_limit(self):
+        for folder, name in ((self.sealed, "primary"), (self.bf16, "bf16"), (self.sealed, "shadow")):
+            (folder / f"short.projection.{name}.f32le").write_bytes(pack([4., 1.5 if name == "shadow" else 1., 0.]))
+        self.primary["projection"] = [4., 1., 0.]
+        with patch.dict(SHAPES, projection=[1, 3]):
+            self.assertEqual(self.run_native()["whole_model_misses"], [])
+            error = self.reject(tap37=[4., 2.5, 0., 4., 1., 0.], projection=[4., 2.5, 0.])
+        self.assertIn("short.projection native row 0: max_abs 1.5 > 1.0", str(error))
+        self.assertEqual({entry["matrix"] for entry in error.limit_misses}, {"tap37", "projection"})
+
+    def test_a_completed_proof_is_regraded_but_never_reported_as_accepted(self):
+        result = self.run_native(tap37=[4., 2.5, 0., 4., 1., 0.])
+        folder = self.accepted(tap37=[4., 2.5, 0., 4., 1., 0.])
+        path = folder / "receipt.json"
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+        with self.assertRaisesRegex(ValueError, "does not follow"):  # An ordinary acceptance cannot carry the miss.
+            self.regrade(folder, 2.)
+        receipt.update(quant_native.acceptance(self.document["request"]), result=dict(whole_model_misses=result["whole_model_misses"]))
+        path.write_text(json.dumps(receipt), encoding="utf-8")
+        report = self.regrade(folder, 2.)
+        self.assertEqual((report["run_accepted"], report["missed"]["v1"]), (False, len(result["whole_model_misses"])))
+        path.write_text(json.dumps(receipt | dict(result=dict(whole_model_misses=[]))), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "do not follow"):
+            self.regrade(folder, 2.)
+        path.write_text(json.dumps(receipt | dict(accepted=True)), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "not an accepted"):
+            self.regrade(folder, 2.)
 
 
 class FixedLimits(unittest.TestCase):

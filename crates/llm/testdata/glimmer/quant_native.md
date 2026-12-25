@@ -69,6 +69,8 @@ runtime mode, cache, source, load estimates and ordinary short generation
 result. The parent recomputes each comparison from the independent stored
 primary/shadow rows with the frozen limits and checks Q8's BF16 fidelity gate.
 QAD fidelity remains report-only against the separately optimized BF16 source.
+For the two Candle CUDA W4A8 modes, the
+[step check replaces the whole-model limits](#whole-model-limits-replaced-by-this-check).
 
 The uploaded `glimmer-quant-native-<sha>-<run>-<attempt>` archive includes the
 plan, exact child receipt, native rows, discovery and body supervision logs
@@ -239,8 +241,7 @@ refuse that defect on 1 of 44 matrices. For the adapter modes they refuse it on
 none, and its worst result is 0.888 of the limit. The limits from eight
 accumulation orders refuse it on none. This check adds a test of each decoder step
 on the inputs that the native step itself received. It changes no whole-model
-limit, sealed reference or earlier verdict, and does not replace the whole-model
-proof.
+limit, sealed reference or earlier verdict. The whole-model proof must still run.
 
 This method was written after the existing W4A8 whole-model results, including the
 missed RoPE defect, were known. An independent review of the first version then found
@@ -249,6 +250,46 @@ check, its controls and the retained evidence were added in response. No run of
 either version had been made. Every limit
 below comes from the arithmetic, not from an observed native error. A change to a
 bound, case, layer or control after a run needs a recorded reason and a new run.
+
+### Whole-model limits replaced by this check
+
+On 2026-12-24 the owner decided that, for the two Candle CUDA W4A8 modes
+(`int4` with `w4a8-q4kv` or `w4a8-bf16kv`), this check replaces the whole-model
+numerical limits, and that the generation checks must still pass. The reference
+variants for these modes failed their own controls, so no v2 limits exist, and the
+v1 limits do not reliably catch the RoPE defect described above.
+
+One v1 miss was known before the grading code for this decision was written. Run
+51697350084 (`w4a8-q4kv`, source `e25d851de`) completed its native body and missed
+one limit: `window.tap37` row 0, `max_abs` 15.75 against 12.878. The decision is
+older than that miss. That run stays refused, and a new source needs new runs.
+
+The whole-model proof of these two modes now works as follows:
+
+- It computes every v1 value and lists every v1 miss in `result.whole_model_misses`.
+  A miss of a logit or tap limit does not refuse by itself.
+- Its receipt has `accepted: false` and `whole_model_limits` with `verdict: replaced`
+  and `requires: glimmer-w4a8-steps-v1`. It counts only together with an accepted step
+  receipt. The [release check](../../../../release/glimmer-consumer.md) requires both.
+- It takes no `limits_reference`.
+- Missing, extra, misshapen, nonfinite and all-zero rows, identity, hashes,
+  generation, cancellation, cache, device and memory checks refuse as before.
+
+Two checks held only because of a v1 limit. They stay as checks of their own:
+
+- **Top token.** On every logit row, the reference logit of the native top token may be
+  at most `2 * max_abs` (the v1 limit of that matrix) below the reference top. A row
+  within v1 cannot break this. It includes the earlier check of stable top tokens,
+  which covers a row only if its reference margin exceeds the same value. That was
+  1 of the 48 rows for `w4a8-q4kv`. The permitted gap is wide, 14.5 to 24.6 for that
+  mode, so this check refuses only gross errors.
+- **Vision tower output.** The `projection` rows of the image and video cases keep
+  their v1 limits, because no decoder step covers the vision tower.
+
+This decision does not cover MLX W4A8, where the v1 limits still refuse, or any
+other build or mode, the Q8 fidelity limits, training, or the draft and adapter
+rules. The adapter, draft and combined proofs of the two Candle modes keep their
+own whole-model limits.
 
 ### Procedure
 
@@ -412,7 +453,8 @@ range, its accumulator control fails and the run stays red.
 ### Not covered
 
 - The other 48 decoder layers. They run the same code with other weights.
-- Embedding, final norm, output head and vision tower.
+- Embedding, final norm, output head and vision tower. The whole-model proof keeps a
+  limit for the vision tower. The other three have only the top token check.
 - Positions outside the table, except keys, values and Q4 KV bytes as inputs.
 - Batches, padding, verifier and draft paths, and sequential residency.
 - Small attention errors at long context. The attention bound stays worst case. On
@@ -440,7 +482,8 @@ the quantizer, one projection, RMSNorm and RoPE to be recomputed from the publis
 weights. A failed check prints the same report, with `accepted` false, the number of
 failures and the first 100, to `components.stdout.log`. The failed job keeps that log
 in its diagnostic artifact. The outer `accepted` stays false because this check alone cannot
-qualify the model. No release check reads this result.
+qualify the model. The release check reads this result beside the whole-model proof
+of the same source, mode and references.
 
 ## Candle W8A16 window diagnostic
 

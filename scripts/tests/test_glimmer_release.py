@@ -41,6 +41,12 @@ def row(backend, key, adapter=None, draft=None, mode=None):
                 capabilities=gate.CAPABILITIES + kinds, proofs=proofs)
 
 
+def step(mode, **changes):
+    """The step receipt link that belongs to row("candle-cuda", "int4", mode=mode)."""
+    return dict(LINK, artifact_id=300 + len(mode), run_id=91, **changes, request=dict(
+        backend="candle-cuda", build="int4", mode=mode, policy="glimmer-w4a8-steps-gpu0-v1"))
+
+
 def turn(device, first):
     decode = dict(path="step_model", proposer="none", sampler="device", kv_cache="growing", attention="gqa",
                   fallbacks=[], cuda_graphs=False, graph_path="none", graph_reason=None, target_forwards=43,
@@ -75,6 +81,16 @@ class GlimmerReleaseTests(unittest.TestCase):
                 self.assertEqual(build["source"], self.builds["bf16"]["source"])
                 self.assertIn("PRECISION.json", files)
         self.assertIn(release.PROBE, self.seals)
+
+    def test_step_proofs_are_the_only_optional_inventory_field(self):
+        for name, accepted in (("step_proofs", True), ("other", False)):
+            with patch.object(release, "read", side_effect=lambda path, name=name: json.loads(path.read_bytes()) | (
+                    {name: []} if path.name == "glimmer-evidence.json" else {})):
+                if accepted:
+                    self.assertEqual(release.inventory(ROOT)[0][name], [])
+                else:
+                    with self.assertRaisesRegex(ValueError, "unsealed"):
+                        release.inventory(ROOT)
 
     def test_mutated_tagged_inventory_and_adapter(self):
         with TemporaryDirectory() as folder:
@@ -191,10 +207,12 @@ class GlimmerReleaseTests(unittest.TestCase):
         self.assertEqual(len(consumers), 4)
         trainers = [trainer(backend) for backend in gate.DEVICES]
         def verify(entries, evidence=trainers):
-            return gate.validate(self.document | {"qualifications": entries, "training_qualifications": evidence},
+            modes = sorted({entry["mode"] for entry in entries if entry["backend"] == "candle-cuda" and entry["mode"].startswith("w4a8")})
+            return gate.validate(self.document | {"qualifications": entries, "training_qualifications": evidence,
+                                                  "step_proofs": [step(mode) for mode in modes]},
                                  self.builds, self.assistants, online=True)
         with patch.object(training, "replay") as replay, patch.object(gate, "check_revision") as check, \
-                patch.object(gate, "native_receipt") as native, \
+                patch.object(gate, "native_receipt") as native, patch.object(gate, "step_receipt") as steps, \
                 patch.object(gate, "memory_receipt") as memory, patch.object(gate, "combination_receipt") as paired:
             for subset in [consumers] + [rows[:i] + rows[i+1:] for i in range(len(rows))]:
                 with self.assertRaisesRegex(ValueError, "unqualified"):
@@ -207,9 +225,80 @@ class GlimmerReleaseTests(unittest.TestCase):
             self.assertEqual(replay.call_args.args[0].keys(), gate.DEVICES.keys())
             check.assert_called_once_with(SHA)
             self.assertEqual((native.call_count, memory.call_count, paired.call_count), (14, 28, 56))
+            self.assertEqual({call.args[0]["request"]["mode"] for call in steps.call_args_list}, {"w4a8-bf16kv", "w4a8-q4kv"})
+            self.assertEqual(steps.call_count, 2)
             memory.side_effect = ValueError("wrong anchors")
             with self.assertRaisesRegex(ValueError, "wrong anchors"):
                 verify(rows)
+
+    def offline(self, target, links):
+        doc = self.document | {"qualifications": [target]} | ({} if links is None else {"step_proofs": links})
+        return gate.validate(doc, self.builds, self.assistants, online=False)
+
+    def test_candle_w4a8_counts_only_beside_its_own_step_receipt(self):
+        def check(rows, links, refusal=None):
+            with patch.object(gate, "check_revision", return_value=dict(revision=SHA)), patch.object(gate, "native_receipt"), \
+                    patch.object(gate, "memory_receipt"), patch.object(gate, "combination_receipt"), \
+                    patch.object(gate, "step_receipt", side_effect=refusal) as replay:
+                doc = self.document | {"qualifications": rows} | ({} if links is None else {"step_proofs": links})
+                with TemporaryDirectory() as folder, patch("scripts.ci.model_inference_proofs.repository_identity", return_value={}):
+                    path = Path(folder) / "candidate.json"
+                    path.write_text(json.dumps(doc), encoding="utf-8")
+                    result = gate.verify_candidate(SHA, path)
+                return result, replay
+        for mode, other in (("w4a8-q4kv", "w4a8-bf16kv"), ("w4a8-bf16kv", "w4a8-q4kv")):
+            target = row("candle-cuda", "int4", mode=mode)
+            result, replay = check([target], [step(mode)])
+            replay.assert_called_once_with(step(mode), self.builds["int4"], dict(revision=SHA))
+            self.assertEqual(result["verified_steps"], [step(mode)])
+            refs = deepcopy(step(mode))
+            refs["request"]["quant_reference"] = dict(run_id=5)
+            whole = deepcopy(step(mode))
+            whole["request"]["policy"] = "glimmer-quant-native-gpu0-v1"
+            foreign = deepcopy(step(mode))
+            foreign["request"]["backend"] = "mlx"
+            for links, message in ((None, f"missing W4A8 step receipt for {mode}"), ([], "missing W4A8 step receipt"),
+                                   ({}, "step inventory"), ([step(other)], "mode without native evidence"),
+                                   ([step(mode), step(other)], "mode without native evidence"),
+                                   ([step(mode), step(mode)], "duplicate"), ([refs], "other references"),
+                                   ([step(mode) | {"source_sha": "b" * 40}], "another source"),
+                                   ([step(mode) | {"artifact_id": 41}], "reused"),
+                                   ([whole], "does not select"), ([foreign], "does not select"),
+                                   ([{k: v for k, v in step(mode).items() if k != "receipt_sha256"}], "receipt seal")):
+                with self.subTest(mode=mode, message=message), self.assertRaisesRegex(ValueError, message):
+                    check([target], links)
+                with self.assertRaisesRegex(ValueError, message):
+                    self.offline(target, links)
+            with self.assertRaisesRegex(ValueError, "step check refused"):
+                check([target], [step(mode)], ValueError("step check refused"))
+        # Every other route keeps its evidence format, and takes no step receipt.
+        for backend, key, mode in (("mlx", "int4", "w4a8-q4kv"), ("mlx", "int4", "w4a8-bf16kv"), ("candle-cuda", "int4", "w4a16-q4kv"),
+                                   ("candle-cuda", "nvfp4", None), ("mlx", "mlx_q8", None)):
+            result, replay = check([row(backend, key, mode=mode)], None)
+            replay.assert_not_called()
+            self.assertNotIn("verified_steps", result)
+            with self.assertRaisesRegex(ValueError, "mode without native evidence"):
+                check([row(backend, key, mode=mode)], [step("w4a8-q4kv")])
+
+    def test_step_receipt_is_fetched_from_its_exact_run_plan_and_references(self):
+        from scripts.ci import glimmer_quant_native as native
+        link, build, source = step("w4a8-q4kv"), self.builds["int4"], dict(revision=SHA)
+        link["request"].update(bf16_reference={}, quant_reference={})
+        plan = dict(request=link["request"], model=dict(repo=build["repository"], revision=build["revision"]))
+        raw = {"plan.json": native.canonical(plan)}
+        with patch.object(native, "plan_for_source", return_value=plan), \
+                patch.object(gate, "artifact", return_value=({"accepted": False}, raw)) as fetch, \
+                patch.object(gate.actions, "fetch", return_value="1" * 64), patch.object(gate.oracle, "fetch", return_value="2" * 64), \
+                patch.object(native, "verify_step_receipt") as verify:
+            gate.step_receipt(link, build, source)
+            fetch.assert_called_once_with(link, gate.REAL, f"glimmer-w4a8-components-{SHA}", "diagnostic.json", ("plan.json",))
+            verify.assert_called_once_with(plan, {"accepted": False}, 91, 2, dict(
+                quant_reference_receipt_sha256="2" * 64, bf16_reference_receipt_sha256="1" * 64))
+            raw["plan.json"] += b" "
+            with self.assertRaisesRegex(ValueError, "another plan"):
+                gate.step_receipt(link, build, source)
+            with self.assertRaisesRegex(ValueError, "step check base"):
+                gate.step_receipt(link, self.builds["nvfp4"], source)
 
     def test_candidate_replays_only_proposed_rows_and_any_supplied_memory(self):
         target = row("mlx", "int4", self.adapter, "int4")
