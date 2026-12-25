@@ -1,4 +1,5 @@
-//! Global Glimmer INT4 attention. Visit each packed key tile in absolute
+//! Global Glimmer INT4 attention. One kernel reads the packed K/V of a decode step's rows in place. A
+//! longer piece of a prompt, a padded batch and the CPU visit each packed key tile in absolute
 //! order and merge its unnormalized probabilities into FP32 row sums.
 use super::{ContiguousKvCache, GlimmerPackedKv, PackedAttentionMask};
 use crate::error::{Error, Result};
@@ -70,13 +71,36 @@ impl ContiguousKvCache {
         )?;
         crate::decode::cancel::check_prefill()?;
         let rows = self.append_glimmer_global(layer, k, v)?;
-        if by_row {
-            rows.attend_by_row(q, start, scale)
+        let in_place = reads_in_place(by_row, queries, additive.is_some());
+        #[cfg(test)]
+        IN_PLACE.with_borrow_mut(|seen| seen.push(in_place));
+        if in_place && mlx_layers::glimmer_attention::available() {
+            rows.attend_in_place(q, start, scale, q.dtype())
+        } else if by_row {
+            rows.attend_by_row(q, start, scale, q.dtype())
         } else {
-            rows.attend(q, start, additive, scale)
+            rows.attend(q, start, additive, scale, q.dtype())
         }
         .map(Some)
     }
+}
+
+/// Whether the rows of this pass take the kernel that reads packed K/V in place: a block or a group, and
+/// the one row of an ordinary step, which must have the same bits. A piece of a prompt has more rows,
+/// and a padded batch has a mask.
+fn reads_in_place(by_row: bool, queries: i32, masked: bool) -> bool {
+    by_row || (queries == 1 && !masked)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The [`reads_in_place`] of each global attention on this thread.
+    static IN_PLACE: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_in_place() -> Vec<bool> {
+    IN_PLACE.take()
 }
 
 /// The key tiles whose arrays may be alive at a time: at most eight, and at most the bytes that every
@@ -86,7 +110,7 @@ pub(crate) const TILE_BYTES: usize = 48 << 20;
 
 /// The key tiles that may be unfinished while the next one is built, for `queries` queries of each of
 /// `batch` sequences.
-pub(crate) fn tiles_ahead(batch: usize, queries: usize) -> usize {
+fn tiles_ahead(batch: usize, queries: usize) -> usize {
     // Two FP32 planes of scores, since most operations write into their operand, then K and V: packed,
     // in BF16 and in FP32.
     let planes = 2 * queries * NUM_HEADS * 4;
@@ -180,11 +204,64 @@ fn fold(q: &Array, rows: std::ops::Range<i32>) -> Result<Array> {
         .as_dtype(Dtype::Float32)?)
 }
 
+/// The rows of each launch of [`GlimmerPackedKv::attend_in_place`] over `cached` keys and `queries` rows,
+/// and how many of them may be unfinished: their sums stay inside [`TILE_BYTES`].
+fn launches(cached: usize, queries: usize) -> (Vec<std::ops::Range<i32>>, usize) {
+    use mlx_layers::glimmer_attention::{launch_rows, ROW_BYTES};
+    let rows = launch_rows(cached + queries, TILE_BYTES / ROW_BYTES);
+    let parts = (0..queries)
+        .step_by(rows)
+        .map(|a| a as i32..queries.min(a + rows) as i32)
+        .collect();
+    (parts, TILE_BYTES / (rows * ROW_BYTES))
+}
+
 impl GlimmerPackedKv {
+    /// Each row over the keys of its ordinary one-row step, in the kernel that reads them in place.
+    fn attend_in_place(&self, q: &Array, offset: i32, scale: f32, dtype: Dtype) -> Result<Array> {
+        let launches = launches(offset as usize, q.shape()[2] as usize);
+        self.attend_parts(q, offset, scale, dtype, launches)
+    }
+
+    /// [`Self::attend_in_place`] in the given launches, at most `most` of them unfinished.
+    fn attend_parts(
+        &self,
+        q: &Array,
+        offset: i32,
+        scale: f32,
+        dtype: Dtype,
+        (parts, most): (Vec<std::ops::Range<i32>>, usize),
+    ) -> Result<Array> {
+        let batch = q.shape()[0];
+        let mut sequences = Vec::new();
+        let mut waiting = 0;
+        for i in 0..batch {
+            let mut rows = Vec::new();
+            for part in &parts {
+                crate::decode::cancel::check_prefill()?;
+                if waiting == most {
+                    mlx_layers::exec_policy::materialize_all(rows.iter().chain(&sequences))?;
+                    waiting = 0;
+                }
+                let tokens = ..offset + part.end;
+                rows.push(mlx_layers::glimmer_attention::attention(
+                    &q.try_index((i..i + 1, .., part.clone(), ..))?,
+                    &self.codes.try_index((i..i + 1, .., tokens, ..))?,
+                    &self.metadata.try_index((i..i + 1, .., tokens, ..))?,
+                    scale,
+                    dtype,
+                )?);
+                waiting += 1;
+            }
+            sequences.push(concatenate_axis(&rows, 2)?);
+        }
+        Ok(concatenate_axis(&sequences, 0)?)
+    }
+
     /// Every query sees the keys up to its own position, over the key tiles
     /// and in the products of its ordinary one-row step. The rows share the
     /// decoding of a tile that they all see whole.
-    fn attend_by_row(&self, q: &Array, offset: i32, scale: f32) -> Result<Array> {
+    fn attend_by_row(&self, q: &Array, offset: i32, scale: f32, dtype: Dtype) -> Result<Array> {
         let (n, tile) = (q.shape()[2], KV_TILE as i32);
         let scale = Array::from_f32(scale);
         let queries = (0..n)
@@ -217,13 +294,20 @@ impl GlimmerPackedKv {
         }
         let rows = sums
             .iter()
-            .map(|s| s.finish(q.dtype()))
+            .map(|s| s.finish(dtype))
             .collect::<Result<Vec<_>>>()?;
         unfinished.submit(&rows, &rows[0])?;
         Ok(concatenate_axis(&rows, 2)?)
     }
 
-    fn attend(&self, q: &Array, offset: i32, mask: Option<&Array>, scale: f32) -> Result<Array> {
+    fn attend(
+        &self,
+        q: &Array,
+        offset: i32,
+        mask: Option<&Array>,
+        scale: f32,
+        dtype: Dtype,
+    ) -> Result<Array> {
         let n = q.shape()[2];
         let scale = Array::from_f32(scale);
         let blocked = Array::from_f32(f32::NEG_INFINITY);
@@ -254,7 +338,7 @@ impl GlimmerPackedKv {
                 // Break the lazy graph before visiting another decoded tile.
                 unfinished.submit(sums.arrays(), &sums.mass)?;
             }
-            let result = sums.finish(q.dtype())?;
+            let result = sums.finish(dtype)?;
             unfinished.submit([&result], &result)?;
             output.push(result);
         }
@@ -262,9 +346,47 @@ impl GlimmerPackedKv {
     }
 }
 
+#[cfg(all(test, feature = "model-inference-proof"))]
+pub(crate) mod probe;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A row has the kernel of its ordinary step in every shape that decoding gives it.
+    #[test]
+    fn decode_rows_read_packed_keys_in_place_and_prompts_do_not() {
+        for (by_row, queries, masked, expected) in [
+            (false, 1, false, true),
+            (true, 1, false, true),
+            (true, 13, false, true),
+            (false, 2, false, false),
+            (false, 512, false, false),
+            (false, 1, true, false),
+        ] {
+            let what = format!("{by_row} {queries} {masked}");
+            assert_eq!(reads_in_place(by_row, queries, masked), expected, "{what}");
+        }
+    }
+
+    /// The launches cover the rows in order. What waits holds no more than the priced bytes.
+    #[test]
+    fn in_place_launches_fit_the_price_of_the_key_tiles() {
+        use mlx_layers::glimmer_attention::ROW_BYTES;
+        for (cached, queries, count) in [
+            (0, 1, 1),
+            (17_161, 13, 1),
+            (17_161, 40, 2),
+            ((1 << 20) - 13, 13, 4),
+        ] {
+            let (parts, most) = launches(cached, queries);
+            assert_eq!(parts.len(), count, "{cached} {queries}");
+            assert!(parts.iter().cloned().flatten().eq(0..queries as i32));
+            let widest = parts.iter().map(|p| p.len()).max().unwrap();
+            assert!(most >= 1 && most * widest * ROW_BYTES <= TILE_BYTES);
+        }
+    }
+
     /// One step's tiles are small, a prompt's are not, and neither passes the priced bytes.
     #[test]
     fn unfinished_key_tiles_fit_their_price() {

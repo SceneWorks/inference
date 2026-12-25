@@ -226,8 +226,8 @@ pub(in crate::provider) fn workspace(mode: Mode, active: usize, keys: u64) -> Op
     }
     // A prefill waits for the weight tiles of a matrix before the next one. Its global attention can
     // leave up to seven K/V tiles unfinished while it builds the next, and all of them fit the
-    // attention bytes below. So the tiles of one layer are alive at a time. A step reads the packed weights in place and holds a
-    // few layers' rows instead. Waiting frees a tile's buffers but leaves them in MLX's cache until the
+    // attention bytes below. So the tiles of one layer are alive at a time. A step reads the packed weights and
+    // K/V in place. It holds a few layers' rows and, for each row, two megabytes of attention sums. Waiting frees a tile's buffers but leaves them in MLX's cache until the
     // periodic release. Tiles that repeat their size reuse them, and those of the last keys grow with
     // the reply. `drafted_steps_stay_inside_the_price` counts both.
     let Mode::Int4 { activation, kv } = mode else {
@@ -420,6 +420,15 @@ mod tests {
             assert!(bytes(rows + 1) - bytes(rows) > tile);
         }
         assert!(bytes(block + 1) - bytes(block) < tile);
+        // The price of a step holds what each row's attention keeps between its two launches.
+        let dense = Mode::Int4 {
+            activation: W4A8,
+            kv: Kv::Bf16,
+        };
+        for rows in 1..=block {
+            let held = rows * mlx_layers::glimmer_attention::ROW_BYTES;
+            assert!(bytes(rows) - workspace(dense, rows, 2048).unwrap() >= held as u64);
+        }
         assert_eq!(
             cost(W4A8, Kv::Int4) - cost(W4A16, Kv::Int4),
             cost(W4A8, Kv::Bf16) - base

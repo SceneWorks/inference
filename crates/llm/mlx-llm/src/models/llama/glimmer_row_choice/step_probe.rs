@@ -2,6 +2,7 @@
 //! asserted, the times are printed for a decision and have no limit here. INT4 is also compared with
 //! the operations that its kernels replace.
 use super::*;
+use crate::primitives::kv_cache::glimmer_attention_probe as attention;
 use mlx_rs::ops::indexing::TryIndexOp as _;
 use std::time::Instant;
 
@@ -20,8 +21,12 @@ const ROWS: i32 = 4;
 /// The anchor and the most drafts a block may hold.
 const MOST: i32 = core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH as i32 + 1;
 const SAMPLES: usize = 15;
-/// INT4's comparison route takes seconds for a step.
-const INT4_SAMPLES: usize = 5;
+/// The keys around every boundary of the packed global attention: its parts, key tiles, storage blocks,
+/// a local window and MLX's own 4,096.
+const ATTENTION_ROWS: [i32; 16] = [
+    0, 1, 2, 115, 127, 128, 129, 243, 255, 256, 600, 2035, 2047, 2048, 4095, 4096,
+];
+const ATTENTION_KEYS: [i32; 10] = [1, 2, 127, 129, 257, 600, 2049, 4097, 8193, 17_162];
 /// The rows of a drafted block, of today's prompt pieces and of the longer ones before them.
 const PIECES: [i32; 3] = [16, 512, 2048];
 const NORM_BLOCKS: usize = 64;
@@ -97,11 +102,19 @@ fn projection(noise: &mut Noise, weight: &Weight, adapted: bool) -> Result<Proje
     Ok(Projection::Adapted(Box::new(base)))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Route {
+    Now,
+    /// Unpack INT4 operands with MLX's operations and wait for every tile, as before SW-7683's
+    /// kernels. The attention of a decode step stays the present one.
+    Operations,
+    /// Global attention over unpacked key tiles, as before the kernel that reads packed K/V in place.
+    Tiles,
+}
+
 /// The local and the global layer of one route, and its head.
 struct Step {
-    /// Unpack INT4 operands with MLX's operations and wait for every tile, as before SW-7683's
-    /// kernels.
-    operations: bool,
+    route: Route,
     local: LlamaLayer,
     global: LlamaLayer,
     head: Projection,
@@ -146,7 +159,7 @@ impl Step {
         };
         let (local, global) = (build(&weights[0], Some(WINDOW))?, build(&weights[1], None)?);
         Ok(Self {
-            operations: false,
+            route: Route::Now,
             local,
             global,
             head: projection(noise, head, false)?,
@@ -169,15 +182,15 @@ impl Step {
 
     /// Four layers over `x`, `[1, rows, hidden]` for a block and `[rows, 1, hidden]` for a group.
     fn layers(&self, x: &Array, shape: Shape, caches: &mut [ContiguousKvCache]) -> Result<Array> {
-        self.route(|| self.layers_here(x, shape, caches))
+        self.on_route(|| self.layers_here(x, shape, caches))
     }
 
-    fn route<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        if self.operations {
+    fn on_route<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        match self.route {
+            Route::Now => f(),
             // Those operations waited for every tile, so evaluate inside this route too.
-            mlx_layers::glimmer_int4::by_operations(f)
-        } else {
-            f()
+            Route::Operations => mlx_layers::glimmer_int4::by_operations(f),
+            Route::Tiles => mlx_layers::glimmer_attention::by_tiles(f),
         }
     }
 
@@ -234,7 +247,7 @@ impl Step {
     }
 
     fn logits(&self, x: &Array) -> Result<Array> {
-        self.route(|| {
+        self.on_route(|| {
             if fixed_order(self.mode) {
                 Ok(mlx_layers::block_gemv::projection(&self.head, x)?)
             } else {
@@ -385,8 +398,22 @@ fn check_operations(old: &Step, step: &Step, noise: &mut Noise, label: &str) -> 
     Ok(())
 }
 
-/// Median milliseconds of the four layers and of the head for each route, the routes taking turns.
-/// Every sample appends to the route's own cache, as decoding does.
+/// The seconds this thread has run. It builds each step and encodes its launches, and waits for the
+/// device without running.
+fn thread_seconds() -> f64 {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the clock writes one `timespec`.
+    let status = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+    assert_eq!(status, 0);
+    t.tv_sec as f64 + t.tv_nsec as f64 * 1e-9
+}
+
+/// Median milliseconds of the four layers and of the head for each route, the routes taking turns, and
+/// the part of a step that this thread runs rather than waits. Every sample appends to the route's own
+/// cache, as decoding does.
 fn time(
     steps: &[(&str, &Step)],
     noise: &mut Noise,
@@ -409,38 +436,43 @@ fn time(
                 .collect::<Result<Vec<_>>>()
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut seconds = vec![[Vec::new(), Vec::new()]; steps.len()];
+    let mut seconds = vec![[Vec::new(), Vec::new(), Vec::new(), Vec::new()]; steps.len()];
     for sample in 0..=samples {
         for (((_, step), caches), seconds) in steps.iter().zip(&mut caches).zip(&mut seconds) {
-            let started = Instant::now();
+            let (started, cpu) = (Instant::now(), thread_seconds());
             let h = step.layers(&x, shape, caches)?;
             h.eval()?;
-            let layers = started.elapsed().as_secs_f64();
-            let started = Instant::now();
+            let layers = [started.elapsed().as_secs_f64(), thread_seconds() - cpu];
+            let (started, cpu) = (Instant::now(), thread_seconds());
             // Only the last row of a prompt piece reaches the head.
             let last = match shape {
                 Shape::Piece => h.try_index((.., rows - 1..rows, ..))?,
                 _ => h,
             };
             step.logits(&last)?.eval()?;
-            let head = started.elapsed().as_secs_f64();
+            let head = [started.elapsed().as_secs_f64(), thread_seconds() - cpu];
             // The first turn compiles the kernels.
             if sample > 0 {
-                seconds[0].push(layers);
-                seconds[1].push(head);
+                for (all, one) in seconds
+                    .iter_mut()
+                    .zip([layers[0], head[0], layers[1], head[1]])
+                {
+                    all.push(one);
+                }
             }
         }
     }
     let mut first = None;
     for ((route, _), seconds) in steps.iter().zip(&mut seconds) {
-        let [layers, head] = seconds.each_mut().map(|s| {
+        let [layers, head, cpu, head_cpu] = seconds.each_mut().map(|s| {
             s.sort_by(f64::total_cmp);
             s[samples / 2] * 1e3
         });
         let whole = layers * REPEATS as f64 + head;
+        let cpu = cpu * REPEATS as f64 + head_cpu;
         println!(
             "glimmer_step time {label} cached={cached} rows={rows} {shape:?} route={route} \
-             four_layers_ms={layers:.3} head_ms={head:.3} step_ms={whole:.1} ms_per_row={:.1} \
+             four_layers_ms={layers:.3} head_ms={head:.3} step_ms={whole:.1} cpu_ms={cpu:.1} ms_per_row={:.1} \
              vs_first={:.3}",
             whole / f64::from(rows),
             whole / *first.get_or_insert(whole)
@@ -485,22 +517,19 @@ fn compare(
         let other = if int4 { Some(mode) } else { None };
         let mut before = Step::new(&mut noise, other, mode, &weights, &head, adapted)?;
         if int4 {
-            before.operations = true;
+            before.route = Route::Operations;
             check_operations(&before, &now, &mut noise, &label)?;
+            before.route = Route::Tiles;
         }
         let steps = [("before", &before), ("now", &now)];
-        let samples = if int4 { INT4_SAMPLES } else { SAMPLES };
         for cached in CACHED {
             for (rows, shape) in [
                 (1, Shape::Block),
                 (ROWS, Shape::Block),
+                (MOST, Shape::Block),
                 (ROWS, Shape::Group),
             ] {
-                time(&steps, &mut noise, &label, cached, rows, shape, samples)?;
-            }
-            for rows in PIECES.into_iter().filter(|_| int4) {
-                time(&steps, &mut noise, &label, cached, rows, Shape::Piece, 3)?;
-                mlx_rs::memory::clear_cache();
+                time(&steps, &mut noise, &label, cached, rows, shape, SAMPLES)?;
             }
         }
         mlx_rs::memory::clear_cache();
@@ -527,11 +556,12 @@ fn glimmer_bf16_step_against_the_batched_route() -> Result<()> {
     Ok(())
 }
 
-/// Manual only. W4A8 products with packed global K/V, as INT4 serves, and W4A16 products with BF16
-/// K/V. Together they cover both products, for the layers and the head, and both K/V formats of the
-/// four INT4 builds. The norms of every build come first, then the unpacking of every format. Each
-/// route is compared bit for bit with the one that unpacks with MLX's operations. It needs about 8 GB
-/// and no files.
+/// Manual only. Both products with packed global K/V, and W4A16 with BF16 K/V. Together they cover both
+/// products, for the layers and the head, and both K/V formats of the four INT4 builds. The norms of
+/// every build come first, then the unpacking of every format, then the attention over packed K/V: its
+/// bits in every form that a row takes, and its error against FP64. Products and unpacking are compared
+/// bit for bit with MLX's operations. Times of packed K/V are beside those of the attention over
+/// unpacked tiles. It needs about 8 GB and no files.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn glimmer_int4_step_against_the_batched_route() -> Result<()> {
@@ -543,10 +573,15 @@ fn glimmer_int4_step_against_the_batched_route() -> Result<()> {
     check_norms(&mut noise, Mode::Bf16, "bf16 build")?;
     // MLX Q8 and the four INT4 builds share one norm.
     check_norms(&mut noise, Mode::MlxQ8, "q8 and int4 builds")?;
+    mlx_layers::simd_width::check_simd_width()?;
     mlx_layers::glimmer_int4::check_unpacking()?;
     println!("glimmer_step int4: unpacking of the language, vision and K/V formats exact");
+    let mut rows = |shape: &[i32]| noise.next(shape, Dtype::Bfloat16);
+    attention::check_rows(&mut rows, &ATTENTION_ROWS)?;
+    attention::check_accuracy(&mut rows, &ATTENTION_KEYS)?;
     for (name, activation, kv) in [
         ("int4 w4a8-q4kv", Execution::W4A8, Kv::Int4),
+        ("int4 w4a16-q4kv", Execution::W4A16, Kv::Int4),
         ("int4 w4a16-bf16kv", Execution::W4A16, Kv::Bf16),
     ] {
         let mode = Mode::Int4 { activation, kv };

@@ -3063,6 +3063,9 @@ impl LlamaProvider {
         } else {
             None
         };
+        if glimmer_base.is_some() {
+            mlx_layers::simd_width::check_simd_width().map_err(|e| to_core(e.into()))?;
+        }
         let glimmer_shards = glimmer_base
             .as_ref()
             .map(|base| base.shards().map(Path::to_owned).collect::<Vec<_>>());

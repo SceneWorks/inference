@@ -20,6 +20,7 @@ pub mod block_stack;
 pub mod convrot_int8;
 pub mod error;
 pub mod exec_policy;
+pub mod glimmer_attention;
 pub mod glimmer_int4;
 pub mod glimmer_q8;
 pub mod int8_gemm;
@@ -36,6 +37,7 @@ pub mod prism;
 pub mod qkv;
 pub mod quant;
 pub mod rope;
+pub mod simd_width;
 pub mod strict_training;
 #[cfg(test)]
 mod test_device;
