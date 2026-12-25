@@ -89,6 +89,10 @@ in the versioned companion before cutting the candidate.
   modes and the drafting proofs, and on MLX the kernels of older Macs too. The gate
   replays the published receipt for that exact test. A missing or refused run, or one of
   another source or test, fails the gate. The runtime does not read `attention_proofs`.
+  The request for `glimmer_attention_kernels` in `model-inference-proofs.yml` must set
+  `"runner":"nax-cv-validation"`. Without it the job goes to a GitHub-hosted Mac, which has too
+  little memory: the job stops at the memory check before the test runs. The CUDA request takes
+  no `runner`.
 * For CUDA `nvfp4` with `mixed-bf16kv` and an adapter without a drafter, the adapter receipt alone
   is not complete. It says `"accepted": false` and names the
   [layer check](../crates/llm/testdata/glimmer/nvfp4_lora_layers_v1.md#1-what-it-replaces-and-disclosure)
