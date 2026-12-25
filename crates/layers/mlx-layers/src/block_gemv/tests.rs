@@ -173,6 +173,9 @@ fn affine_noise(seed: &mut u64, n: i32, k: i32) -> Result<QuantizedLinear> {
 /// [`reference`], also for counts no tile divides.
 #[test]
 fn block_products_have_the_bits_of_the_row_contract() -> Result<()> {
+    if crate::test_device::without_metal() {
+        return Ok(());
+    }
     let (n, k, most, mut seed) = (37, 768, 35, 0);
     let weight = dense_noise(&mut seed, n, k)?;
     let packed = affine_noise(&mut seed, n, k)?;
@@ -218,6 +221,9 @@ fn block_products_have_the_bits_of_the_row_contract() -> Result<()> {
 /// The FP32 products of a LoRA, for ranks that fill no lane, one lane in part, or several.
 #[test]
 fn fp32_products_have_the_bits_of_the_row_contract_at_any_width() -> Result<()> {
+    if crate::test_device::without_metal() {
+        return Ok(());
+    }
     let host = |a: &Array| -> Result<Vec<f32>> {
         a.eval()?;
         Ok(a.as_slice::<f32>().to_vec())
@@ -250,6 +256,9 @@ fn fp32_products_have_the_bits_of_the_row_contract_at_any_width() -> Result<()> 
 /// Rows past one dispatch keep their bits and their order.
 #[test]
 fn block_products_split_long_inputs_without_a_change() -> Result<()> {
+    if crate::test_device::without_metal() {
+        return Ok(());
+    }
     let (n, k, rows, mut seed) = (5, 64, 2 * DISPATCH_ROWS + 3, 0);
     let w = dense_noise(&mut seed, n, k)?;
     let x = row_noise(&mut seed, rows, k)?;
@@ -269,6 +278,9 @@ fn block_products_split_long_inputs_without_a_change() -> Result<()> {
 /// compiler does cancel it when it may.
 #[test]
 fn block_kernels_compile_in_safe_math_mode() -> Result<()> {
+    if crate::test_device::without_metal() {
+        return Ok(());
+    }
     let run = |name: &str, header: &str| -> Result<Vec<f32>> {
         let kernel = MetalKernel::with_options(
             name,
@@ -302,6 +314,9 @@ fn block_kernels_compile_in_safe_math_mode() -> Result<()> {
 /// Shapes and formats the kernel has no arithmetic for are refused before a launch.
 #[test]
 fn block_products_refuse_other_operands() -> Result<()> {
+    if crate::test_device::without_metal() {
+        return Ok(());
+    }
     let bf = |shape: &[i32]| Array::zeros::<bf16>(shape);
     let weight = bf(&[4, 64])?;
     for x in [
