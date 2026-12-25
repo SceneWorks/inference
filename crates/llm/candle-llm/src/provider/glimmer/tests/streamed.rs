@@ -2,6 +2,9 @@
 use super::*;
 use crate::models::llama::tests as llama;
 
+#[cfg(feature = "cuda")]
+mod pool;
+
 const LONGEST: usize = g::MAX_POSITION_EMBEDDINGS;
 
 /// A captured prefix, and that of the draft.
@@ -545,8 +548,7 @@ fn every_kv_format_matches(device: &Device) {
 /// Five layers of the full width, one of them global, with generated BF16 weights.
 #[cfg(feature = "cuda")]
 fn full_width_weights() -> (ModelConfig, TensorMap) {
-    let mut cfg = first_layers(5, g::SLIDING_WINDOW);
-    cfg.vocab_size = 128;
+    let cfg = full_width_config();
     // One tensor for each shape, because random values for all of them would take minutes.
     let mut made = std::collections::HashMap::new();
     let tensors = weights_of(&cfg, |dims, scale| {
@@ -559,6 +561,13 @@ fn full_width_weights() -> (ModelConfig, TensorMap) {
         made.entry(dims.to_vec()).or_insert_with(make).clone()
     });
     (cfg, tensors)
+}
+
+#[cfg(feature = "cuda")]
+fn full_width_config() -> ModelConfig {
+    let mut cfg = first_layers(5, g::SLIDING_WINDOW);
+    cfg.vocab_size = 128;
+    cfg
 }
 
 /// A prefill of [`full_width_weights`].
