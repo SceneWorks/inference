@@ -1016,10 +1016,20 @@ fn verify_prompt_pieces() -> crate::Result<()> {
     use mlx_rs::ops::indexing::TryIndexOp as _;
     let bf = |v: &[f32], shape: &[i32]| Array::from_slice(v, shape).as_dtype(Dtype::Bfloat16);
     let seed = std::cell::Cell::new(200);
-    let normal = |shape: &[i32]| -> crate::Result<Array> {
-        seed.set(seed.get() + 1);
-        let a = seeded_normal(shape, seed.get())?.as_dtype(Dtype::Bfloat16)?;
+    // MLX's random numbers take many times their own bytes, so a long K/V is made in parts.
+    let normal = |[b, heads, tokens, dim]: [i32; 4]| -> crate::Result<Array> {
+        let mut parts = Vec::new();
+        for start in (0..tokens).step_by(1 << 16) {
+            seed.set(seed.get() + 1);
+            let shape = [b, heads, (tokens - start).min(1 << 16), dim];
+            let part = seeded_normal(&shape, seed.get())?.as_dtype(Dtype::Bfloat16)?;
+            part.eval()?;
+            mlx_rs::memory::clear_cache();
+            parts.push(part);
+        }
+        let a = mlx_rs::ops::concatenate_axis(&parts.iter().collect::<Vec<_>>(), 2)?;
         a.eval()?;
+        drop(parts);
         mlx_rs::memory::clear_cache();
         Ok(a)
     };
@@ -1030,9 +1040,9 @@ fn verify_prompt_pieces() -> crate::Result<()> {
             false => AttnMask::Causal,
         };
         let [before, after] = [77, 256];
-        let q = normal(&[1, 32, rows, 128])?;
+        let q = normal([1, 32, rows, 128])?;
         let whole = [1, 2, before + keys + after, 128];
-        let (k, v) = (normal(&whole)?, normal(&whole)?);
+        let (k, v) = (normal(whole)?, normal(whole)?);
         let run = |from: i32, copy: bool, pairs: Option<usize>, launches: u64| {
             let held = |a: &Array| -> crate::Result<Array> {
                 let a = a.try_index((.., .., from..before + keys, ..))?;
