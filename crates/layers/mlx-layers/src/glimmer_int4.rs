@@ -218,6 +218,8 @@ pub struct Packed {
     scales: Array,
     shift: Option<Array>,
     bias: Option<Array>,
+    /// See [`Packed::read_in_place`].
+    in_place: usize,
 }
 
 /// A manual proof can inspect the *actual* W4A8 GEMM inputs and output.
@@ -266,6 +268,7 @@ impl Packed {
                 .map(|s| operand(s, Dtype::Float16, matrix.groups()))
                 .transpose()?,
             bias: None,
+            in_place: 0,
         };
         if bias {
             p.set_bias(w.require(&format!("{base}.bias"))?.clone())?;
@@ -274,7 +277,7 @@ impl Packed {
     }
 
     /// Synthetic operands: codes `[n, k / 2]`, FP16 scales and offsets `[n, k / 256]`.
-    #[cfg(any(test, feature = "model-inference-proof"))]
+    #[cfg(any(test, feature = "test-support", feature = "model-inference-proof"))]
     pub fn synthetic(
         execution: core_llm::glimmer::int4::Execution,
         [codes, scales, offsets]: [Array; 3],
@@ -292,6 +295,7 @@ impl Packed {
             scales,
             shift: Some(offsets),
             bias: None,
+            in_place: 0,
         }
     }
 
@@ -371,7 +375,19 @@ impl Packed {
         Ok(concatenate_axis(&parts, 0)?.reshape(&shape)?)
     }
     pub fn forward(&self, x: &Array) -> Result<Array> {
+        if (1..=self.in_place).contains(&(x.size() / self.shape()[1] as usize)) {
+            return self.forward_rows(x);
+        }
         self.forward_with_bias(x, self.bias.as_ref())
+    }
+    /// Let [`Self::forward`] take [`Self::forward_rows`] for at most `rows` rows. Unpacking the matrix
+    /// costs more than the product of so few. A target chooses by the kind of its pass instead.
+    pub fn read_in_place(&mut self, rows: usize) {
+        self.in_place = rows;
+    }
+    /// The rows of [`Self::read_in_place`].
+    pub fn rows_in_place(&self) -> usize {
+        self.in_place
     }
     pub fn forward_with_bias(&self, x: &Array, bias: Option<&Array>) -> Result<Array> {
         self.product(x, bias, false)
@@ -402,6 +418,71 @@ impl Packed {
         #[cfg(feature = "model-inference-proof")]
         self.observe(x, &codes, &scale, &output)?;
         Ok(output)
+    }
+    /// THE ACCURACY RULE of the draft's products, fixed before their first Metal run. For the rows
+    /// `x: [rows, k]` of zero-mean values, the root of the mean squared error of the FP32 sums against
+    /// FP64 is at most one and a half times what independent roundings give in the kernel's order, and
+    /// the result is each sum rounded once to BF16. A lane adds `k / 32` products and the lanes join in
+    /// five additions, so a sum whose squared products add to `s` has the variance
+    /// `(k / 64 + 5) s u^2 / 3` at most, with `u = 2^-24`. One chain over all `k` products would give
+    /// about 5.7 times the deviation. The errors of the operations are only printed.
+    ///
+    /// The rule bounds the error. It does not verify the order of the sums: another order with errors
+    /// as small passes too. That a row alone and in a block has the same bits is checked apart.
+    #[cfg(feature = "model-inference-proof")]
+    pub fn check_sums(&self, x: &Array) -> Result<()> {
+        let [n, k] = self.shape().map(|i| i as usize);
+        let fp = Dtype::Float32;
+        let offsets = self.shift.as_ref().ok_or("missing Glimmer offsets")?;
+        let weights = self.decode_rows(fp, |p| Ok(p.clone()))?;
+        let now = if kernels() {
+            crate::block_gemv::fractional_as([&self.codes, &self.scales, offsets], x, fp)?
+        } else {
+            let weights = weights.as_dtype(Dtype::Bfloat16)?;
+            crate::block_gemv::dense_rows_as(&weights, &x.expand_dims(0)?, fp)?
+        };
+        let host = |a: &Array| -> Result<Vec<f32>> {
+            let a = a.reshape(&[-1])?.as_dtype(fp)?;
+            a.eval()?;
+            Ok(a.as_slice::<f32>().to_vec())
+        };
+        let rounded = host(&now.as_dtype(Dtype::Bfloat16)?)?;
+        let out = host(&self.forward_rows(&x.expand_dims(0)?)?)?;
+        // The CPU has no kernel, and its BF16 product is another one.
+        let differ = rounded
+            .iter()
+            .zip(&out)
+            .any(|(a, b)| a.to_bits() != b.to_bits());
+        if kernels() && differ {
+            return Err("a packed product does not round once".into());
+        }
+        let before = host(&matmul(x.as_dtype(fp)?, weights.t())?)?;
+        let (now, w, x) = (host(&now)?, host(&weights)?, host(x)?);
+        let (mut squares, mut products) = ([0f64; 2], 0f64);
+        for (row, x) in x.chunks_exact(k).enumerate() {
+            for (output, w) in w.chunks_exact(k).enumerate() {
+                let mut sum = 0f64;
+                for (w, x) in w.iter().zip(x) {
+                    let product = f64::from(*w) * f64::from(*x);
+                    sum += product;
+                    products += product * product;
+                }
+                let at = row * n + output;
+                let errors = [now[at], before[at]].map(|y| (f64::from(y) - sum).abs());
+                squares = [0, 1].map(|i| squares[i] + errors[i] * errors[i]);
+            }
+        }
+        let count = now.len() as f64;
+        let [now, before] = squares.map(|s| (s / count).sqrt());
+        let unit = f64::from(f32::EPSILON) / 2.;
+        let limit = 1.5 * unit * ((k as f64 / 64. + 5.) * products / count / 3.).sqrt();
+        println!(
+            "glimmer_step draft error k={k}: rms {now:.3e} of at most {limit:.3e}, operations {before:.3e}"
+        );
+        if now.is_nan() || now > limit {
+            return Err("a packed product has a larger error than its order of additions".into());
+        }
+        Ok(())
     }
     /// A read inside a command buffer could outlast the GPU watchdog.
     fn read_pending(&self) -> Result<()> {
@@ -616,6 +697,14 @@ mod tests {
                 assert_eq!(bits(&rows), bits(&alone));
                 assert_eq!(DENSE_CALLS.get(), 1, "the other route takes none");
                 assert!(packed.forward_rows(&x.reshape(&[4, 512])?).is_err());
+                // A matrix that reads in place does so up to its number of rows.
+                for (limit, taken) in [(3, 0), (4, 1)] {
+                    let mut packed = packed.clone();
+                    packed.read_in_place(limit);
+                    DENSE_CALLS.set(0);
+                    packed.forward(&x)?;
+                    assert_eq!(DENSE_CALLS.get(), taken, "{limit}");
+                }
             }
             Ok(())
         })

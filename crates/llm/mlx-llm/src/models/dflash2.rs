@@ -459,6 +459,7 @@ impl DFlash2Draft {
             ));
         }
         draft.official = Some(verified.identity().clone());
+        draft.read_in_place();
         w.materialize_groups(&draft.param_groups())
             .map_err(tensors)?;
         verified.ensure_unchanged().map_err(refused)?;
@@ -552,6 +553,57 @@ impl DFlash2Draft {
             identity: OnceLock::new(),
             official: None,
         })
+    }
+
+    /// Let the packed INT4 matrices of a block and of the context rows of one step be read in place. A
+    /// prompt's context has more rows and keeps its unpacked tiles.
+    fn read_in_place(&mut self) {
+        let rows = self.cfg.block_size;
+        let bodies = self.layers.iter_mut().map(|l| &mut l.body);
+        for p in bodies
+            .flat_map(|b| {
+                [
+                    &mut b.q_proj,
+                    &mut b.k_proj,
+                    &mut b.v_proj,
+                    &mut b.o_proj,
+                    &mut b.gate_proj,
+                    &mut b.up_proj,
+                    &mut b.down_proj,
+                ]
+            })
+            .chain([&mut self.fc])
+        {
+            if let Projection::Native(mlx_layers::NativeProjection::GlimmerInt4(p)) = p {
+                p.read_in_place(rows);
+            }
+        }
+    }
+
+    /// The rows that each packed INT4 matrix reads in place, in no particular order.
+    #[cfg(test)]
+    pub(crate) fn rows_in_place(&self) -> Vec<usize> {
+        let bodies = self.layers.iter().map(|l| &l.body);
+        bodies
+            .flat_map(|b| {
+                [
+                    &b.q_proj,
+                    &b.k_proj,
+                    &b.v_proj,
+                    &b.o_proj,
+                    &b.gate_proj,
+                    &b.up_proj,
+                    &b.down_proj,
+                ]
+            })
+            .chain([&self.fc])
+            .filter_map(|p| match p {
+                Projection::Native(mlx_layers::NativeProjection::GlimmerInt4(p)) => {
+                    Some(p.rows_in_place())
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// Lightweight immutable identity fingerprint for prefix-cache isolation.

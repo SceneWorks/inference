@@ -1543,8 +1543,13 @@ pub fn measured_block_draft_depth(
         // plain 123.9 / 126.7, depth 4 70.8 / 67.2, 6 68.7 / 67.0, 8 72.3 / 67.8, 12 76.6 / 68.8.
         // Depth 6 is fastest on both prompts, by 5% and 1% over the bf16 default of 8.
         (Backend::Mlx, BlockDraftFamily::Glimmer, Format::DFlash2, R::Dense) => Some(6),
-        // INT4 keeps one draft until its depths are timed.
-        (Backend::Mlx, BlockDraftFamily::Glimmer, Format::DFlash2, R::Bits(4)) => Some(1),
+        // INT4 W4A8 on the M5 Max, decode ms per token image / long: with BF16 K/V, run 51769126664,
+        // plain 53.2 / 54.6, depth 1 42.1 / 41.1, 2 35.1 / 32.1, 3 33.9 / 31.2, 4 32.6 / 32.2,
+        // 6 36.9 / 35.9, 8 59.7 / 51.9, 12 62.7 / 56.9; with Q4 K/V, run 51769130054, plain 54.0 / 56.2,
+        // depth 1 42.2 / 44.7, 2 33.2 / 36.7, 3 32.0 / 34.9, 4 32.2 / 35.6, 6 34.0 / 37.4, 8 58.2 / 58.9,
+        // 12 59.3 / 64.0. Depths 3 and 4 tie, at 33.0 and 33.2 on average, and 3 drafts fewer tokens.
+        // W4A16 was not timed with this draft and takes W4A8's depth.
+        (Backend::Mlx, BlockDraftFamily::Glimmer, Format::DFlash2, R::Bits(4)) => Some(3),
         _ => None,
     }
 }
