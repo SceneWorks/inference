@@ -96,40 +96,42 @@ pub(in crate::provider) fn observe(
         Ok(())
     };
     let mut cache = model.new_cache();
-    runtime
-        .for_each_tile(
-            model,
-            &ids,
-            &prompt.media,
-            0,
-            runtime.passes(
+    timed_prefill(model, &case.name, ids.len(), || {
+        runtime
+            .for_each_tile(
                 model,
-                glimmer::prefill_pieces(model.decodes_by_row(), 0, ids.len()),
-                TAPS.len(),
-            ),
-            |_, a| {
-                projected.extend(to_f32_host(a)?);
-                Ok(())
-            },
-            |mut tiles, end| {
-                assert_eq!(cache.offset() as usize, tiles[0].1);
-                for (x, _) in &mut tiles {
-                    if let Some(replacement) = proof.diagnostic_projection(model, &ids, x) {
-                        *x = replacement;
+                &ids,
+                &prompt.media,
+                0,
+                runtime.passes(
+                    model,
+                    glimmer::prefill_pieces(model.decodes_by_row(), 0, ids.len()),
+                    TAPS.len(),
+                ),
+                |_, a| {
+                    projected.extend(to_f32_host(a)?);
+                    Ok(())
+                },
+                |mut tiles, end| {
+                    assert_eq!(cache.offset() as usize, tiles[0].1);
+                    for (x, _) in &mut tiles {
+                        if let Some(replacement) = proof.diagnostic_projection(model, &ids, x) {
+                            *x = replacement;
+                        }
+                        chunks.push(x.shape()[1] as usize);
                     }
-                    chunks.push(x.shape()[1] as usize);
-                }
-                if end == ids.len() {
-                    let mut pieces =
-                        model.forward_tapped_tiles(tiles, &mut cache, &TAPS, Some(1))?;
-                    record(pieces.pop().unwrap())?;
-                } else {
-                    model.decode_logits_from_tiles(tiles, &mut cache)?.eval()?;
-                }
-                Ok(())
-            },
-        )
-        .unwrap();
+                    if end == ids.len() {
+                        let mut pieces =
+                            model.forward_tapped_tiles(tiles, &mut cache, &TAPS, Some(1))?;
+                        record(pieces.pop().unwrap())?;
+                    } else {
+                        model.decode_logits_from_tiles(tiles, &mut cache)?.eval()?;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap()
+    });
     for &id in &case.forced_ids {
         let pos = cache.offset();
         positions.push(pos as u32);

@@ -25,6 +25,24 @@ pub(super) const BF16_DRAFT_CAP: u64 = 75 << 30;
 // cap minus every allocation still required after loading both decoders.
 pub(super) const BF16_DRAFT_SETTLED_MAX: u64 = 63_066_205_568;
 
+/// Run a prefill to its last value, and print its time and how often it read streamed layers.
+pub(super) fn timed_prefill<T>(
+    model: &CausalLm,
+    name: &str,
+    tokens: usize,
+    run: impl FnOnce() -> T,
+) -> T {
+    let passes = || model.stream_observation().map_or(0, |s| s.passes());
+    let (before, start) = (passes(), std::time::Instant::now());
+    let result = run();
+    println!(
+        "Glimmer prefill {name}: {tokens} tokens, {} streamed layer passes, {:.1} s",
+        passes() - before,
+        start.elapsed().as_secs_f64()
+    );
+    result
+}
+
 fn compare(
     model: &CausalLm,
     runtime: &glimmer::Runtime,
@@ -40,14 +58,18 @@ fn compare(
     let mut projected = Vec::new();
     let mut cache = model.new_cache();
     let mut positions = (0..ids.len() as u32).collect::<Vec<_>>();
-    let logits = runtime
-        .prefill_with(model, &mut cache, &ids, &prompt.media, 0, |a| {
-            assert_eq!(a.dtype(), model.compute_dtype());
-            assert_eq!(a.shape()[1], model.config().hidden_size);
-            projected.extend(to_f32_host(a)?);
-            Ok(())
-        })
-        .unwrap();
+    let logits = timed_prefill(model, &case.name, ids.len(), || {
+        let logits = runtime
+            .prefill_with(model, &mut cache, &ids, &prompt.media, 0, |a| {
+                assert_eq!(a.dtype(), model.compute_dtype());
+                assert_eq!(a.shape()[1], model.config().hidden_size);
+                projected.extend(to_f32_host(a)?);
+                Ok(())
+            })
+            .unwrap();
+        logits.eval().unwrap();
+        logits
+    });
     case.verify_projection(&projected).unwrap();
     let mut observed = to_f32_host(&logits).unwrap();
     assert_eq!(observed.len(), model.config().vocab_size as usize);
@@ -908,8 +930,10 @@ fn check_layer_drains(stream: &core_llm::StreamObservation) {
 
 /// One complete sequential pass opens the trunk and every single/split layer
 /// source in the shared reader contract. Compare its entire vocabulary to the
-/// short prefill just checked against the independent reference.
-fn sequential_prefill(dir: &Path, case: &Case, expected: &[f32]) {
+/// prefill just checked against the independent reference, for one prompt of
+/// two pieces and one of many, longer than the local window. Each reads the
+/// layers once.
+fn sequential_prefill(dir: &Path, cases: [(&Case, Vec<f32>); 2]) {
     let provider = LlamaProvider::load(&proof_spec(dir)).unwrap();
     assert!(decodes_by_row(&provider));
     let Decoder::Causal(model) = &provider.model else {
@@ -921,27 +945,37 @@ fn sequential_prefill(dir: &Path, case: &Case, expected: &[f32]) {
     let stream = provider.stream_observation().unwrap();
     let runtime = provider.glimmer.as_ref().unwrap();
     runtime.check_source().unwrap();
-    let req = case.request().unwrap();
-    let (_, prompt) = glimmer::render(&req, &provider.tokenizer).unwrap();
-    assert_eq!(prompt.ids, case.input_ids);
-    assert!(prompt.media.is_empty());
-    let ids = prompt.ids.iter().map(|&id| id as i32).collect::<Vec<_>>();
-    let mut cache = model.new_cache();
-    let logits = runtime.prefill(model, &mut cache, &ids, &[], 0).unwrap();
-    let actual = to_f32_host(&logits).unwrap();
-    assert_eq!(actual.len(), g::VOCAB_SIZE);
-    assert!(
-        actual == expected,
-        "sequential and resident short prefill logits differ"
-    );
-    assert_eq!(cache.offset() as usize, ids.len());
-    runtime.check_source().unwrap();
-    assert_eq!(stream.passes(), 1);
-    check_layer_drains(stream);
-    println!(
-        "Glimmer sequential short prefill matched all {} resident logits, {stream:?}",
-        actual.len()
-    );
+    for (i, (case, expected)) in cases.into_iter().enumerate() {
+        let req = case.request().unwrap();
+        let (_, prompt) = glimmer::render(&req, &provider.tokenizer).unwrap();
+        assert_eq!(prompt.ids, case.input_ids);
+        assert!(prompt.media.is_empty());
+        let ids = prompt.ids.iter().map(|&id| id as i32).collect::<Vec<_>>();
+        let pieces = glimmer::prefill_pieces(true, 0, ids.len()).len();
+        assert!(pieces >= [2, 30][i], "{} has {pieces} pieces", case.name);
+        let mut cache = model.new_cache();
+        let actual = timed_prefill(model, &case.name, ids.len(), || {
+            let logits = runtime.prefill(model, &mut cache, &ids, &[], 0).unwrap();
+            to_f32_host(&logits).unwrap()
+        });
+        assert_eq!(actual.len(), g::VOCAB_SIZE);
+        assert!(
+            actual == expected,
+            "sequential and resident {} prefill logits differ",
+            case.name
+        );
+        assert_eq!(cache.offset() as usize, ids.len());
+        runtime.check_source().unwrap();
+        assert_eq!(stream.passes(), i + 1);
+        check_layer_drains(stream);
+        println!(
+            "Glimmer sequential {} prefill of {pieces} pieces matched all {} resident logits, {stream:?}",
+            case.name,
+            actual.len()
+        );
+        drop(cache);
+        mlx_rs::memory::clear_cache();
+    }
 }
 
 #[test]
@@ -997,15 +1031,15 @@ fn bf16_native_reference_and_generation() {
         assert_eq!(model.compute_dtype(), Dtype::Bfloat16);
         assert_eq!(model.stream_window_size(), sequential.then_some(1));
         let runtime = provider.glimmer.as_ref().unwrap();
-        let mut short = None;
+        let mut resident = Vec::new();
         for case in &reference.cases {
             let req = case.request().unwrap();
             let prompt = g::Chat::new().encode(&req, &provider.tokenizer).unwrap();
             let before = runtime.staged_loads.get();
             let needs_encoder = !prompt.media.is_empty();
             let first = compare(model, runtime, case, prompt);
-            if !sequential && case.name == "short" {
-                short = Some(first);
+            if !sequential && ["short", "long"].contains(&case.name.as_str()) {
+                resident.push((case, first));
             }
             assert_eq!(
                 runtime.staged_loads.get() - before,
@@ -1028,7 +1062,8 @@ fn bf16_native_reference_and_generation() {
         } else {
             println!("Glimmer resident BF16 decoder, observed MLX peak allocation {peak} bytes");
             mlx_rs::memory::clear_cache();
-            sequential_prefill(&dir, reference.case("short").unwrap(), &short.unwrap());
+            let cases = resident.try_into().ok().expect("two text prompts");
+            sequential_prefill(&dir, cases);
         }
     });
     reference::require_limits().unwrap();
