@@ -1539,6 +1539,10 @@ pub fn measured_block_draft_depth(
         (Backend::Mlx, BlockDraftFamily::Glimmer, Format::DFlash2, R::Bits(8) | R::Unknown) => {
             Some(3)
         }
+        // The same model in bf16 on the M5 Max, run 51702155593, decode ms per token image / long:
+        // plain 123.9 / 126.7, depth 4 70.8 / 67.2, 6 68.7 / 67.0, 8 72.3 / 67.8, 12 76.6 / 68.8.
+        // Depth 6 is fastest on both prompts, by 5% and 1% over the bf16 default of 8.
+        (Backend::Mlx, BlockDraftFamily::Glimmer, Format::DFlash2, R::Dense) => Some(6),
         // INT4 keeps one draft until its depths are timed.
         (Backend::Mlx, BlockDraftFamily::Glimmer, Format::DFlash2, R::Bits(4)) => Some(1),
         _ => None,
