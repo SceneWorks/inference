@@ -1559,22 +1559,22 @@ mod tests {
         }
     }
 
-    /// Codes and metadata of `rows` positions in three sequences of two KV heads, 32 wide.
-    pub(super) fn packed_cache(rows: usize, metadata: DType) -> (Tensor, Tensor) {
-        let cells = 3 * 2 * rows;
-        let codes: Vec<_> = (0..cells * 32).map(|i| (i * 73 + i / 7) as u8).collect();
-        let codes = Tensor::from_vec(codes, (3, 2, rows, 32), &Device::Cpu).unwrap();
-        let shape = (3, 2, rows, 4);
+    /// Codes and metadata of `rows` positions in three sequences of two KV heads, `dim` wide.
+    pub(super) fn packed_cache(rows: usize, dim: usize, metadata: DType) -> (Tensor, Tensor) {
+        let bytes = 3 * 2 * rows * dim;
+        let codes: Vec<_> = (0..bytes).map(|i| (i * 73 + i / 7) as u8).collect();
+        let codes = Tensor::from_vec(codes, (3, 2, rows, dim), &Device::Cpu).unwrap();
         let metadata = if metadata == DType::F16 {
-            let pairs = (0..cells * 4).map(|i| match i % 2 {
+            let pairs = (0..bytes / 8).map(|i| match i % 2 {
                 0 => half::f16::from_f32(0.013 + (i % 11) as f32 / 90.),
                 _ => half::f16::from_f32(-7.3 - (i % 5) as f32 / 3.),
             });
             Tensor::from_iter(pairs, &Device::Cpu)
         } else {
-            Tensor::from_iter((0..cells * 4).map(|i| 0x28 + (i % 17) as u8), &Device::Cpu)
+            Tensor::from_iter((0..bytes / 8).map(|i| 0x28 + (i % 17) as u8), &Device::Cpu)
         };
-        (codes, metadata.unwrap().reshape(shape).unwrap())
+        let metadata = metadata.unwrap().reshape((3, 2, rows, dim / 8)).unwrap();
+        (codes, metadata)
     }
 
     /// The lower nibble comes first, K before V, and each group has its own parameters.
@@ -1612,7 +1612,7 @@ mod tests {
     fn packed_caches_refuse_other_layouts() {
         let q = ramp(&[3, 4, 2, 32], 3, 1.0).to_dtype(DType::BF16).unwrap();
         for dtype in [DType::F16, DType::U8] {
-            let (codes, metadata) = packed_cache(70, dtype);
+            let (codes, metadata) = packed_cache(70, 32, dtype);
             let check = |q: &Tensor, codes: &Tensor, metadata: &Tensor| {
                 check_packed(
                     q,
@@ -1648,92 +1648,130 @@ mod tests {
         }
     }
 
+    /// A cache of `columns` columns and the queries at its end.
+    pub(super) struct RingShape {
+        pub heads: usize,
+        pub dim: usize,
+        pub queries: usize,
+        pub columns: usize,
+        /// The first column of the cache with a window. Without one it is 0.
+        pub first: usize,
+        pub window: usize,
+    }
+
     /// Queries over a ring, whose first column lies in any row, get the bits of the same queries
-    /// over the columns in their order: `(at, rows)` of 100 columns, dense and packed.
-    pub(super) fn rings_match_their_ordered_columns(device: &Device) {
-        const COLUMNS: usize = 100;
+    /// over the columns in their order. The caches are BF16, INT4 and NVFP4; the packed ones are
+    /// compared with the BF16 cache of their decoded rows. Three sequences, also with different
+    /// left paddings, get the bits that each gets alone.
+    pub(super) fn rings_match_their_ordered_columns(shape: RingShape, device: &Device) {
+        let RingShape {
+            heads,
+            dim,
+            queries,
+            columns,
+            first,
+            window,
+        } = shape;
         let bf16 = |t: Tensor| t.to_dtype(DType::BF16).unwrap();
-        let q = bf16(ramp(&[3, 4, 2, 32], 3, 1.0));
-        let (k, v) = (
-            bf16(ramp(&[3, 2, COLUMNS, 32], 5, 1.0)),
-            bf16(ramp(&[3, 2, COLUMNS, 32], 7, 1.0)),
-        );
-        let caches = [DType::F16, DType::U8].map(|dtype| packed_cache(COLUMNS, dtype));
-        let pads = Tensor::new(&[0u32, 5, 70], &Device::Cpu).unwrap();
-        let on = |t: &Tensor| t.to_device(device).unwrap();
+        let on = |t: &Tensor| t.contiguous().unwrap().to_device(device).unwrap();
         let bits = |t: Tensor| {
             let t = t.to_dtype(DType::F32).unwrap().flatten_all().unwrap();
             let values = t.to_vec1::<f32>().unwrap();
             values.into_iter().map(f32::to_bits).collect::<Vec<_>>()
         };
-        for (at, rows) in [(0, 100), (17, 130), (60, 101), (99, 100), (129, 130)] {
-            let held = HeldColumns { at, len: COLUMNS };
+        let q = on(&bf16(ramp(&[3, heads, queries, dim], 3, 1.0)));
+        let kv = |seed| bf16(ramp(&[3, 2, columns, dim], seed, 1.0));
+        let mut caches = vec![(false, (kv(5), kv(7)), (kv(5), kv(7)))];
+        for dtype in [DType::F16, DType::U8] {
+            let (codes, metadata) = packed_cache(columns, dim, dtype);
+            let decoded = unpack_reference(&codes, &metadata).unwrap();
+            caches.push((true, (codes, metadata), decoded));
+        }
+        for (at, rows) in [
+            (0, columns),
+            (17, columns + 30),
+            (columns / 2, columns + 1),
+            (columns - 1, columns),
+            (columns + 29, columns + 30),
+        ] {
+            let held = HeldColumns { at, len: columns };
             // A row without a column holds another column's values.
-            let columns = (0..rows).map(|row| ((row + rows - at) % rows % COLUMNS) as u32);
-            let columns = Tensor::from_iter(columns, &Device::Cpu).unwrap();
-            let ring = |t: &Tensor| on(&t.index_select(&columns, 2).unwrap());
-            for (window, pads) in [(None, None), (Some(40), None), (None, Some(&pads))] {
-                let spec = DecodeAttnSpec {
-                    scale: 0.17,
-                    softcap: None,
-                    window,
-                };
-                let first = if pads.is_some() { 0 } else { 30 };
-                let start = on(&start((first + COLUMNS - 2) as u32));
-                let (q, pads) = (on(&q), pads.map(on));
-                let pads = pads.as_ref();
-                let got = decode_attention_stored(
-                    &q,
-                    &ring(&k),
-                    &ring(&v),
-                    held,
-                    &start,
-                    first,
-                    pads,
-                    spec,
-                );
-                let want = decode_attention_from(&q, &on(&k), &on(&v), &start, first, pads, spec);
-                assert_eq!(
-                    bits(got.unwrap()),
-                    bits(want.unwrap()),
-                    "{held:?} of {rows}, {window:?}"
-                );
-                if first > 0 {
-                    continue;
-                }
-                for (codes, metadata) in &caches {
-                    let all = HeldColumns { at: 0, ..held };
-                    let of = |codes: &Tensor, metadata: &Tensor, held| {
+            let order = (0..rows).map(|row| ((row + rows - at) % rows % columns) as u32);
+            let order = Tensor::from_iter(order, &Device::Cpu).unwrap();
+            let ring = |t: &Tensor| on(&t.index_select(&order, 2).unwrap());
+            for (packed, stored, ordered) in &caches {
+                let (a, b) = (ring(&stored.0), ring(&stored.1));
+                let (k, v) = (on(&ordered.0), on(&ordered.1));
+                for (window, padded) in [
+                    (None, false),
+                    (None, true),
+                    (Some(window), false),
+                    (Some(window), true),
+                ] {
+                    let first = window.map_or(0, |_| first);
+                    if *packed && window.is_some() {
+                        // A packed cache keeps every column.
+                        continue;
+                    }
+                    let spec = DecodeAttnSpec {
+                        scale: 0.17,
+                        softcap: None,
+                        window,
+                    };
+                    let start = on(&start((first + columns - queries) as u32));
+                    let pads = [0, first as u32 + 5, first as u32 + 70];
+                    let pads = padded.then(|| on(&Tensor::new(&pads, &Device::Cpu).unwrap()));
+                    let attend = |sequence: usize, count: usize| {
+                        let part = |t: &Tensor| t.narrow(0, sequence, count).unwrap();
+                        let (q, a, b) = (part(&q), part(&a), part(&b));
+                        let pads = pads.as_ref().map(part);
+                        let pads = pads.as_ref();
                         bits(
-                            decode_attention_packed(&q, codes, metadata, held, &start, pads, spec)
-                                .unwrap(),
+                            if *packed {
+                                decode_attention_packed(&q, &a, &b, held, &start, pads, spec)
+                            } else {
+                                decode_attention_stored(&q, &a, &b, held, &start, first, pads, spec)
+                            }
+                            .unwrap(),
                         )
                     };
-                    assert_eq!(
-                        of(&ring(codes), &ring(metadata), held),
-                        of(&on(codes), &on(metadata), all),
-                        "{held:?} of {rows}, {:?}",
-                        metadata.dtype()
-                    );
+                    let want =
+                        decode_attention_from(&q, &k, &v, &start, first, pads.as_ref(), spec);
+                    let group = attend(0, 3);
+                    let case = format!("{held:?} of {rows}, {window:?}, {padded}, {:?}", b.dtype());
+                    assert!(group == bits(want.unwrap()), "{case}");
+                    let alone: Vec<_> = (0..3).flat_map(|sequence| attend(sequence, 1)).collect();
+                    assert!(alone == group, "alone: {case}");
                 }
             }
         }
-        let (short, held) = (bf16(ramp(&[3, 2, 99, 32], 5, 1.0)), HeldColumns::all(&k));
-        let check = |k: &Tensor, v: &Tensor, held| {
-            check_stored(&q, k, v, held, &start(98), 0, None).map(|plan| plan.capacity)
-        };
-        assert_eq!(check(&k, &v, held.unwrap()).unwrap(), COLUMNS);
-        assert_eq!(check(&k, &v, HeldColumns { at: 70, len: 99 }).unwrap(), 99);
-        assert!(check(&k, &short, HeldColumns { at: 0, len: 99 }).is_err());
-        assert!(check(&k, &v, HeldColumns { at: 100, len: 1 }).is_err());
-        assert!(check(&k, &v, HeldColumns { at: 0, len: 101 }).is_err());
-        let wide = k.to_dtype(DType::F32).unwrap();
-        assert!(check(&wide, &wide, HeldColumns { at: 0, len: 9 }).is_err());
     }
 
     #[test]
     fn a_ring_is_read_in_the_order_of_its_columns() {
-        rings_match_their_ordered_columns(&Device::Cpu);
+        let shape = RingShape {
+            heads: 4,
+            dim: 32,
+            queries: 2,
+            columns: 100,
+            first: 30,
+            window: 40,
+        };
+        rings_match_their_ordered_columns(shape, &Device::Cpu);
+        let cache = |columns| ramp(&[3, 2, columns, 32], 5, 1.0);
+        let bf16 = |t: Tensor| t.to_dtype(DType::BF16).unwrap();
+        let (q, k) = (bf16(ramp(&[3, 4, 2, 32], 3, 1.0)), bf16(cache(100)));
+        let (short, held) = (bf16(cache(99)), HeldColumns::all(&k));
+        let check = |k: &Tensor, v: &Tensor, held| {
+            check_stored(&q, k, v, held, &start(98), 0, None).map(|plan| plan.capacity)
+        };
+        assert_eq!(check(&k, &k, held.unwrap()).unwrap(), 100);
+        assert_eq!(check(&k, &k, HeldColumns { at: 70, len: 99 }).unwrap(), 99);
+        assert!(check(&k, &short, HeldColumns { at: 0, len: 99 }).is_err());
+        assert!(check(&k, &k, HeldColumns { at: 100, len: 1 }).is_err());
+        assert!(check(&k, &k, HeldColumns { at: 0, len: 101 }).is_err());
+        let wide = k.to_dtype(DType::F32).unwrap();
+        assert!(check(&wide, &wide, HeldColumns { at: 0, len: 9 }).is_err());
     }
 
     /// The kernel finds each group's parameters by the widths that the host checks.
@@ -1938,6 +1976,7 @@ mod tests {
 
 #[cfg(all(test, feature = "cuda"))]
 mod cuda_tests {
+    use super::tests::{rings_match_their_ordered_columns as rings_match, RingShape};
     use super::*;
 
     fn device() -> Option<Device> {
@@ -2145,7 +2184,7 @@ mod cuda_tests {
         };
         let pads = Tensor::new(&[0u32, 5, 70], &dev).unwrap();
         for dtype in [DType::F16, DType::U8] {
-            let (codes, metadata) = super::tests::packed_cache(200, dtype);
+            let (codes, metadata) = super::tests::packed_cache(200, 32, dtype);
             let (k, v) = unpack_reference(&codes, &metadata).unwrap();
             let whole = |t: Tensor| on(&t.contiguous().unwrap());
             for queries in [1, 2, 8] {
@@ -2170,7 +2209,34 @@ mod cuda_tests {
     #[test]
     #[ignore = "CUDA compute: run by the validation workflow, not CI"]
     fn rings_match_their_ordered_columns() {
-        super::tests::rings_match_their_ordered_columns(&Device::new_cuda(0).unwrap());
+        let device = Device::new_cuda(0).unwrap();
+        // The width and heads of Muse Glimmer: a wrapped local layer far into a prompt, and a
+        // global layer, which wraps nowhere in the model.
+        for (queries, columns, first) in [(1, 2303, 14_866), (8, 2303, 14_859), (8, 600, 0)] {
+            let shape = RingShape {
+                heads: 32,
+                dim: 128,
+                queries,
+                columns,
+                first,
+                window: 2048,
+            };
+            rings_match(shape, &device);
+        }
+        let q = ramp(&[1, 4, 1, 32], 3, &device, DType::BF16);
+        let kv = ramp(&[1, 2, 9, 32], 5, &device, DType::BF16);
+        let held = HeldColumns { at: 7, len: 9 };
+        let start = Tensor::new(&[8u32], &device).unwrap();
+        let spec = DecodeAttnSpec {
+            scale: 0.17,
+            softcap: None,
+            window: None,
+        };
+        let out = decode_attention_stored(&q, &kv, &kv, held, &start, 0, None, spec);
+        __model_proof_output!(out).unwrap();
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED decode_attention::cuda_tests::rings_match_their_ordered_columns");
     }
 
     /// sc-24441: a partial block serving a tile of the query heads that share a KV head runs

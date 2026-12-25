@@ -324610,5 +324610,75 @@
       "source_identity": "crates/kernels/candle-quant-kernels/src/block_gemv.rs::block_gemv::cuda_tests::kernels_repeat_the_reference_bits",
       "requirements": []
     }
+  },
+  {
+    "package": "candle-quant-kernels",
+    "target": "candle_quant_kernels",
+    "target_kind": "lib",
+    "fqn": "decode_attention::cuda_tests::rings_match_their_ordered_columns",
+    "source": "crates/kernels/candle-quant-kernels/src/decode_attention.rs",
+    "cargo_target_metadata": {
+      "name": "candle_quant_kernels",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/kernels/candle-quant-kernels/src/decode_attention.rs::decode_attention::cuda_tests::rings_match_their_ordered_columns; source setup helpers=rings_match_their_ordered_columns,RingShape,ramp,packed_cache; generated BF16, INT4 and NVFP4 caches of 600 and 2303 columns in rings of up to 30 more rows, 32 heads of 128, 3 sequences with equal and different paddings, together and alone, 1 and 8 queries",
+    "configuration_source": "crates/kernels/candle-quant-kernels/src/decode_attention.rs::decode_attention::cuda_tests::rings_match_their_ordered_columns",
+    "required_environment": [],
+    "device_witness": "Successful BF16 attention over a wrapped ring on the CUDA device after every ring is compared with its ordered copy",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/kernels/candle-quant-kernels/src/decode_attention.rs::decode_attention::cuda_tests::rings_match_their_ordered_columns",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "models::llama::glimmer_rms::tests::glimmer_heads_match_the_separate_operations_on_cuda",
+    "source": "crates/llm/candle-llm/src/models/llama/glimmer_rms.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/models/llama/glimmer_rms.rs::models::llama::glimmer_rms::tests::glimmer_heads_match_the_separate_operations_on_cuda; source setup helpers=heads,bits; generated Q of 32 heads and K of 2 heads, 1 to 3 sequences, 1 to 256 tokens, positions up to the last one of the model",
+    "configuration_source": "crates/llm/candle-llm/src/models/llama/glimmer_rms.rs::models::llama::glimmer_rms::tests::glimmer_heads_match_the_separate_operations_on_cuda",
+    "required_environment": [],
+    "device_witness": "Successful normalized and rotated Q and K on the CUDA device before their bits are compared with the separate operations",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/models/llama/glimmer_rms.rs::models::llama::glimmer_rms::tests::glimmer_heads_match_the_separate_operations_on_cuda",
+      "requirements": []
+    }
   }
 ]

@@ -224,7 +224,7 @@ mod tests {
                 let own = (grid(cos)?, grid(sin)?);
                 for tables in [None, Some(&shared), Some(&own)] {
                     let tables = tables.map(|(cos, sin)| (cos, sin));
-                    let got = arrange(&q, &k, &unit, tables, 1e-5)?;
+                    let got = __model_proof_output!(arrange(&q, &k, &unit, tables, 1e-5), pair)?;
                     let want = glimmer_separate_qk(&q, &k, &unit, tables, 1e-5)?;
                     let case = format!("{batch} x {tokens} from {first}");
                     assert_eq!(bits(&got.0)?, bits(&want.0)?, "Q, {case}");
@@ -232,6 +232,9 @@ mod tests {
                 }
             }
         }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED models::llama::glimmer_rms::tests::glimmer_heads_match_the_separate_operations_on_cuda");
         Ok(())
     }
 
