@@ -155,6 +155,37 @@ class AppBuild(unittest.TestCase):
                 with self.subTest(name), self.assertRaises(ValueError):
                     app.verify_folder(root / name)
 
+    def test_a_refused_proof_keeps_its_evidence(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            publish(root / "good")
+            self.assertEqual(app.verify_or_set_aside(root / "good", root / "unused")["app"]["chip"], CHIP)
+            self.assertFalse((root / "unused").exists())
+            publish(root / "bad", build_preparation=dict(prebuilt="source fallback"))
+            with self.assertRaisesRegex(ValueError, "not linked with the app's MLX"):
+                app.verify_or_set_aside(root / "bad", root / "diagnostic")
+            self.assertFalse((root / "bad").exists())
+            self.assertEqual({path.name for path in (root / "diagnostic").iterdir()},
+                             {"refused-build-receipt.json", "body.stdout.log", "body.stderr.log"})
+
+    def test_the_mlx_build_is_checked_before_the_model_runs(self):
+        app.require_prepared(self.row, PREPARED)
+        app.require_prepared(dict(self.row, backend="candle-cuda"), dict(prebuilt="not applicable"))
+        for wrong in (None, dict(prebuilt="source fallback"), dict(PREPARED, build_type="Debug"), dict(PREPARED, deployment_target="15.0")):
+            with self.assertRaisesRegex(ValueError, "not linked with the app's MLX"):
+                app.require_prepared(self.row, wrong)
+        for name in ("glimmer_native.py", "glimmer_native_training.py"):
+            text = (app.ROOT / "scripts/ci" / name).read_text(encoding="utf-8").replace(" ", "")
+            self.assertIn("native.prepare_build(proof,env)\napp_build.require_prepared(proof,preparation)\n", text)
+        # The sealed controllers of these two cannot check it themselves.
+        fetch = f"scripts/fetch-prebuilt-mlx.sh --deployment-target {app.APP['deployment_target']} --build-type Release\n"
+        for name, proof in (("quant", '"scripts/ci/$GLIMMER_CONTROLLER.py" --execute'), ("bf16", "scripts/ci/glimmer_bf16_native.py --execute")):
+            text = (app.ROOT / f".github/workflows/glimmer-{name}-native.yml").read_text(encoding="utf-8")
+            self.assertEqual(text.count(fetch), 1)
+            self.assertLess(text.index(fetch), text.index(proof))
+        text = (app.ROOT / packed.WORKFLOW).read_text(encoding="utf-8")
+        self.assertEqual(text.count("glimmer-quant-native-diagnostic-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"), 1)
+
 
 class OlderMac(unittest.TestCase):
     source = "a" * 40

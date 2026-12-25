@@ -68,6 +68,13 @@ def check_record(record, architecture=None):
 def verify(proof, preparation, text, architecture=None):
     """The build records of one MLX proof, or None for another backend. `architecture` is what its request names."""
     if proof["backend"] != "mlx":
+def require_prepared(proof, preparation):
+    """Before anything is built or run: without the app's MLX no check of the log can pass."""
+    if proof["backend"] == "mlx" and (not isinstance(preparation, dict)
+                                      or any(preparation.get(key) != value for key, value in PREPARED.items())):
+        raise ValueError(f"the native proof was not linked with the app's MLX: {preparation}")
+
+
         if architecture is not None:
             raise ValueError("only an MLX proof can take the kernels of an older Mac")
         return None
@@ -75,8 +82,7 @@ def verify(proof, preparation, text, architecture=None):
         raise ValueError("this proof has no run of the whole model with the kernels of an older Mac")
     if any(proof.get(key) != value for key, value in APP.items()):
         raise ValueError("the native proof is not registered with the app's build")
-    if not isinstance(preparation, dict) or any(preparation.get(key) != value for key, value in PREPARED.items()):
-        raise ValueError(f"the native proof was not linked with the app's MLX: {preparation}")
+    require_prepared(proof, preparation)
 
     def records(marker):
         return [json.loads(line[len(marker):]) for line in text.splitlines() if line.startswith(marker)]
@@ -105,6 +111,19 @@ def verify_folder(folder):
 def verify_case(folder, row, receipt, architecture=None):
     """The only case of an authenticated model-proof receipt."""
     case, = receipt["cases"]
+def verify_or_set_aside(folder, diagnostic):
+    """Keep the evidence of a refused proof, under the name that the workflow uploads after a failure.
+
+    Its receipt still says that the numbers passed, so it gets a name that no replay reads.
+    """
+    try:
+        return verify_folder(folder)
+    except Exception:
+        folder.rename(diagnostic)
+        (diagnostic / "receipt.json").rename(diagnostic / "refused-build-receipt.json")
+        raise
+
+
     text = body(folder / "00000") if row["backend"] == "mlx" else ""
     return verify(row, case.get("build_preparation"), text, architecture)
 
@@ -112,4 +131,6 @@ def verify_case(folder, row, receipt, architecture=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
-    print(json.dumps(verify_folder(parser.parse_args().folder), sort_keys=True))
+    parser.add_argument("--diagnostic", required=True, type=Path, help="where a refused proof goes")
+    args = parser.parse_args()
+    print(json.dumps(verify_or_set_aside(args.folder, args.diagnostic), sort_keys=True))

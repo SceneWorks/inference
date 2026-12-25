@@ -1365,6 +1365,7 @@ def execute(kind,document):
         for key in list(env):
             if key.startswith('GLIMMER_NATIVE_'):
                 env.pop(key)
+        app_build.require_prepared(proof,preparation)
         if backend=='candle-cuda':
             env['RUSTC_WRAPPER']='';env['CANDLE_LLM_CUDA_STREAM']='own';env.pop('CANDLE_LLM_DEVICE',None)
         metadata_policy=metadata_policy_payload(policy)

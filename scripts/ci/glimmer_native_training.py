@@ -779,6 +779,7 @@ def execute(doc):
     build.prepare(request, env)
     tools = native.verified_toolchain(env, root=ROOT)
     preparation = native.prepare_build(proof, env)
+    app_build.require_prepared(proof, preparation)
     write(work / 'toolchain.json', dict(tools=tools, preparation=preparation))
     with stage('discovery'):
         discovery = metadata(native.command(proof, True), ROOT, env, policy, work, 'discovery')
