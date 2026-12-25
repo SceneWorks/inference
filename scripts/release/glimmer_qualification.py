@@ -267,6 +267,32 @@ def drafting_step_checked(identity):
     return identity[:3] in native.STEP_CHECKED and identity[3] is not None and identity[4] is None
 
 
+def layer_checked(identity):
+    """An adapter without a draft model in the one mode whose whole-model limits the layer check replaces."""
+    from scripts.ci.glimmer_native import LAYER_CHECKED
+    return identity[:3] == LAYER_CHECKED and identity[3] is None and identity[4] is not None
+
+
+def layer_receipt(link, row, build, source, adapter):
+    """The accepted layer check that decides for LoRA on NVFP4 with BF16 K/V (nvfp4_lora_layers_v1.md, section 11).
+
+    `adapter` is the replayed receipt of the ordinary adapter run, which only records its misses. Equal logits
+    show that the layer check graded the same output.
+    """
+    from scripts.ci import glimmer_nvfp4_lora_native as native
+    receipt, digest = native.fetch_verified_receipt(coordinate(link, packed=True), link["request"], source)
+    require(digest == link["receipt_sha256"], "replayed layer check receipt digest differs")
+    plan = receipt["plan"]
+    require(receipt["accepted"] is True and plan["model"]["repo"] == build["repository"]
+            and plan["model"]["revision"] == build["revision"] and plan["adapter"] == row["adapter_digest"],
+            "the layer check refused native code, or it belongs to another base or adapter")
+    # The replay above has checked that the capture names exactly the outputs of the locked cases.
+    captured = receipt["captured_files"]["fixture"]
+    for case in sorted(name.removesuffix(".logits") for name in captured if name.endswith(".logits")):
+        require(captured[f"{case}.logits"] == adapter["files"].get(f"rows/target.{case}.logits.native.f32le"),
+                f"the layer check and the adapter proof have different logits, first {case}")
+
+
 def combination_receipt(kind, link, row, build, draft, architecture=None, step=None):
     # Explicit interface for the adapter and drafter qualification producers.
     # Successful memory observations never grant either capability.
@@ -278,14 +304,20 @@ def combination_receipt(kind, link, row, build, draft, architecture=None, step=N
     receipt = combination_replay(kind, link)
     require(app_build.requested(receipt["request"]) == architecture, MIXED_KERNELS)
     schemas = {f"glimmer-{name}-receipt-v1" for name in components}
-    require(receipt["schema"] in schemas and receipt["accepted"] is (step is None)
-            and receipt.get("whole_model_limits") == (None if step is None else native.WHOLE_MODEL)
+    # Such a run records its misses against the whole-model limits. Only its layer or step check can accept the component.
+    from scripts.ci.glimmer_native import WHOLE_MODEL
+    replaced = layer_checked((backend, row["build"], row["mode"], draft, row["adapter_digest"]))
+    require(not replaced or all(receipt["request"].get(key) == "resident" for key in ("layer_residency", "offload_policy")),
+            "whole-model limits are replaced only for resident LoRA on NVFP4 with BF16 K/V")
+    recorded = WHOLE_MODEL if replaced else native.WHOLE_MODEL if step is not None else None
+    require(receipt["schema"] in schemas and receipt["accepted"] is (recorded is None)
+            and receipt.get("whole_model_limits") == recorded
             and all(receipt[k] == link[k] for k in ("source_sha", "run_id", "run_attempt"))
             and all(receipt[k] == row[k] for k in ("build", "backend", "mode", "adapter_digest"))
             and receipt["base_revision"] == build["revision"]
             and receipt["base_config_sha256"] == files_by_name(build["files"])["config.json"]["sha256"]
             and receipt["draft_revision"] == (draft and draft["revision"])
-            and receipt["device"] == DEVICES[backend] and receipt["target_parity"] is (step is None)
+            and receipt["device"] == DEVICES[backend] and receipt["target_parity"] is (recorded is None)
             and receipt["cache_isolation"] is True and receipt["body_completed"] is True,
             f"missing native Glimmer {kind} acceptance")
     # Either producer can seal a paired run. Each replay must prove every active component.
@@ -404,6 +436,27 @@ def _select_attention(doc, rows, steps):
     return attention
 
 
+def _select_layers(doc, rows):
+    """The layer check beside the adapter proof of LoRA on NVFP4 with BF16 K/V, from the same source."""
+    from scripts.ci import glimmer_nvfp4_lora_native as native
+    links = doc.get("layer_proofs", [])
+    require(isinstance(links, list) and len(links) < 2, "wrong layer check inventory")
+    proofs = {identity: row["proofs"]["adapter"] for identity, row in rows.items() if layer_checked(identity)}
+    require(len(links) <= len(proofs), "a layer check receipt belongs to a mode without native evidence")
+    layers = {}
+    for identity, proof in proofs.items():
+        require(links, "missing layer check receipt for LoRA on " + identity[2])
+        link, = links
+        coordinate(link, packed=True)
+        require(link["request"].get("selection") == native.SELECTION, "this link does not select the layer check")
+        require(link["source_sha"] == proof["source_sha"], "the layer check receipt has another source than the adapter proof")
+        layers[identity] = link
+    used = [link["artifact_id"] for row in rows.values() for link in row["proofs"].values()]
+    used += [link["artifact_id"] for name in ("step_proofs", "attention_proofs", "older_mac_proofs") for link in doc.get(name, [])]
+    require(not {link["artifact_id"] for link in links} & set(used), "Glimmer artifact reused outside its verified scope")
+    return layers
+
+
 def _select_older(doc, rows):
     """One more generation proof beside that of each MLX build and mode, with the kernels of an older Mac.
     The link marked `"proof": "adapter"` is that of the Q8 build with its adapter alone.
@@ -447,7 +500,7 @@ def _select_older(doc, rows):
     return older
 
 
-def _replay(result, builds, assistants, steps, older, attention):
+def _replay(result, builds, assistants, steps, older, attention, layers):
     from scripts.ci import glimmer_quant_native as native
     sources = {sha: check_revision(sha) for sha in sorted({link["source_sha"] for row in result.values()
                                                          for link in row["proofs"].values()})}
@@ -491,6 +544,8 @@ def _replay(result, builds, assistants, steps, older, attention):
                     step_receipt(step, builds[key], sources[link["source_sha"]],
                                  {name: receipt["files"]["rows/target." + name] for name in names},
                                  receipt["result"]["target"]["whole_model_misses"])
+                if identity in layers:
+                    layer_receipt(layers[identity], row, builds[key], sources[link["source_sha"]], receipt)
                 if kind == "adapter" and draft is None and identity[:3] == ADAPTED_Q8[:3]:
                     link = {name: value for name, value in older[ADAPTED_Q8].items() if name != "proof"}
                     forced = combination_receipt(kind, link, row, builds[key], None, app_build.FULL_MODEL_ARCHITECTURE)
@@ -508,12 +563,13 @@ def validate(doc, builds, assistants, *, online):
     older = _select_older(doc, result)
     steps = _select_steps(doc, result, older)
     attention = _select_attention(doc, result, steps)
+    layers = _select_layers(doc, result)
     if not online:
         training.select(doc, result, complete=False)
         return dict.fromkeys(result)
     require(result.keys() == required, f"unqualified Glimmer release, missing {len(required - result.keys())} combinations")
     trainers = training.select(doc, result, complete=True)
-    _replay(result, builds, assistants, steps, older, attention)
+    _replay(result, builds, assistants, steps, older, attention, layers)
     training.replay(trainers, result, assistants)
     return result
 
@@ -530,15 +586,16 @@ def verify_candidate(expected, path):
     # Compare JSON types as well as values (true must never stand in for 1).
     def inventory_bytes(value):
         return json.dumps(value | {"qualifications": [], "training_qualifications": [], "step_proofs": [], "older_mac_proofs": [],
-                                   "attention_proofs": []}, sort_keys=True, allow_nan=False)
+                                   "attention_proofs": [], "layer_proofs": []}, sort_keys=True, allow_nan=False)
     require(inventory_bytes(proposed) == inventory_bytes(doc), "candidate changed the sealed Glimmer inventory")
     from scripts.release import glimmer_training as training
     rows, _ = _select_rows(proposed, assistants, candidate=True)
     older = _select_older(proposed, rows)
     steps = _select_steps(proposed, rows, older)
     attention = _select_attention(proposed, rows, steps)
+    layers = _select_layers(proposed, rows)
     trainers = training.select(proposed, rows, complete=False)
-    _replay(rows, builds, assistants, steps, older, attention)
+    _replay(rows, builds, assistants, steps, older, attention, layers)
     training.replay(trainers, rows, assistants)
     require(repository_identity(expected) == source and path.read_bytes() == data,
             "candidate evidence or source changed during proof replay")
@@ -546,6 +603,7 @@ def verify_candidate(expected, path):
             "verified_rows": list(rows.values()),
             **({"verified_steps": list(steps.values())} if steps else {}),
             **({"verified_attention": list(attention.values())} if attention else {}),
+            **({"verified_layers": list(layers.values())} if layers else {}),
             **({"verified_older_mac": list(older.values())} if older else {}),
             **({"verified_training": list(trainers.values())} if trainers else {})}
 

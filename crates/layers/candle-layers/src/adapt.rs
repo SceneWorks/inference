@@ -186,6 +186,8 @@ pub fn scaled_lora(
         &up_buf
     };
     let rank = apply_factor(x_work, down_work)?;
+    #[cfg(feature = "model-inference-proof")]
+    candle_quant_kernels::block_gemv::lora_proof::keep(&rank);
     let up = up_work;
     if is_reference_math() {
         return apply_factor(&rank, up)? * scale;

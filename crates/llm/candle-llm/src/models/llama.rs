@@ -7344,6 +7344,8 @@ impl LlamaAttention {
     ) -> Result<Tensor> {
         #[cfg(all(test, feature = "model-inference-proof"))]
         let _phase = crate::glimmer_phases::scope(crate::glimmer_phases::Phase::Attention);
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        glimmer_components::steps::attended("dense");
         let mut mask_buf = None;
         let mask = self.layer_mask(mask, narrowing, q, k.dim(2)?, &mut mask_buf)?;
         if let AttnMask::SlidingCausal { window } = mask {
@@ -7389,6 +7391,8 @@ impl LlamaAttention {
     ) -> Result<Tensor> {
         #[cfg(all(test, feature = "model-inference-proof"))]
         let _phase = crate::glimmer_phases::scope(crate::glimmer_phases::Phase::Attention);
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        glimmer_components::steps::attended("stored");
         let (rows, retained) = (q.dim(2)?, kv.held.len);
         if rows > 1 {
             // A verified block can stop between its layers. The caller takes back its rows.

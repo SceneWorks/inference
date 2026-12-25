@@ -770,3 +770,51 @@ fn metadata_probe_rejects_truncated_factors_and_unpinned_qad_substitution() {
         assert!(probe_adapter(&pinned, variant).is_err());
     }
 }
+
+/// Every rank and alpha of the generated adapter resolves as section 4 of `nvfp4_lora_layers_v1.md`
+/// says. Python writes the same file (`scripts/tests/test_glimmer_nvfp4_lora_native.py`).
+#[test]
+fn the_layer_check_adapter_resolves_to_its_registered_ranks() {
+    let raw = include_str!("nvfp4_layer_check_config.json");
+    let cfg = PeftLoraConfig::from_json_value(&serde_json::from_str(raw).unwrap()).unwrap();
+    let targets = Variant::Nvfp4.declared_targets(&cfg).unwrap();
+    assert_eq!(targets.len(), 416);
+    let resolved = cfg
+        .resolve_rank_and_alpha_for_targets(true, &targets)
+        .unwrap();
+    let classes = [(2, 3.), (2, 5.), (4, 3.), (8, 5.), (16, 3.)];
+    for target in targets {
+        let (layer, projection) = target;
+        let place = match projection {
+            Projection::SelfAttnQProj => 0,
+            Projection::SelfAttnKProj => 1,
+            Projection::SelfAttnVProj => 2,
+            Projection::SelfAttnGateProj => 3,
+            Projection::SelfAttnOProj => 4,
+            Projection::MlpGateProj | Projection::MlpUpProj | Projection::MlpDownProj => 0,
+        };
+        assert_eq!(
+            resolved[&target],
+            classes[(layer + place) % 5],
+            "{target:?}"
+        );
+    }
+}
+
+/// The product refuses the generated adapter. A proof build admits it only under the guard, and
+/// only for an NVFP4 base.
+#[test]
+fn the_layer_check_adapter_needs_its_guard() {
+    let digest = "sha256:e8b3aecc0ea8f9db57f7528bbe842eb041574c968c930e302f81b4b41408490f";
+    assert!(check_pairing(Variant::Nvfp4, digest).is_err());
+    #[cfg(feature = "model-inference-proof")]
+    {
+        assert_eq!(layer_check::ADAPTER_DIGEST, digest);
+        let admission = layer_check::admit();
+        assert!(check_pairing(Variant::Nvfp4, digest).is_ok());
+        assert!(check_pairing(Variant::Nvfp4, &format!("sha256:{}", "a".repeat(64))).is_err());
+        assert!(check_pairing(Variant::Int4, digest).is_err());
+        drop(admission);
+        assert!(check_pairing(Variant::Nvfp4, digest).is_err());
+    }
+}

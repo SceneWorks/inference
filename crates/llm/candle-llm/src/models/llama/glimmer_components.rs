@@ -6,7 +6,7 @@ use super::{DType, Result, Tensor};
 use half::{bf16, f16};
 use std::{cell::RefCell, fs::OpenOptions, io::Write, path::PathBuf};
 
-mod steps;
+pub(crate) mod steps;
 
 const SCHEMA_ROWS: usize = 215;
 const SCHEMA_FIRST_PREDICTOR: usize = 205;
@@ -786,6 +786,36 @@ pub(super) fn rms_norm_unscaled(x: &Tensor, scale: &Tensor, eps: f64) -> Result<
         }
         Ok(y)
     })
+}
+
+/// Production attention over prescribed BF16 rows `[1, heads, rows, head_dim]`, for the probe of
+/// `nvfp4_lora_layers_v1.md`. A `windowed` probe runs in the first local layer, any other in the
+/// first global one. `prompt` selects the prompt path instead of the one-token kernel.
+pub(crate) fn probe_attention(
+    model: &super::CausalLm,
+    [q, k, v]: [&Tensor; 3],
+    windowed: bool,
+    prompt: bool,
+) -> super::Result<Tensor> {
+    let layer = &model.stack.resident_layers().unwrap()[if windowed { 0 } else { 3 }];
+    let super::Attention::Gqa(a) = &layer.attn else {
+        panic!("expected resident Glimmer attention")
+    };
+    assert_eq!(a.sliding_window.is_some(), windowed);
+    if prompt {
+        let _prefill = crate::primitives::prefill_scope(true);
+        let (mask, narrowing) = (super::AttnMask::Causal, super::MaskNarrowing::Causal);
+        return a.attend_glimmer_dense(q, k, v, mask, narrowing, model.glimmer_mode());
+    }
+    let (rows, keys) = (q.dim(2)?, k.dim(2)?);
+    let starts = super::glimmer_attention_starts(keys - rows, rows, q.device())?;
+    a.attend_glimmer_fixed(
+        q,
+        &super::StoredKv::whole(k, v)?,
+        keys - rows,
+        &starts,
+        None,
+    )
 }
 
 /// Reuse the actual resident projections with the stock layer-zero operands.

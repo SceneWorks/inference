@@ -93,6 +93,16 @@ in the versioned companion before cutting the candidate.
   `"runner":"nax-cv-validation"`. Without it the job goes to a GitHub-hosted Mac, which has too
   little memory: the job stops at the memory check before the test runs. The CUDA request takes
   no `runner`.
+* For CUDA `nvfp4` with `mixed-bf16kv` and an adapter without a drafter, the adapter receipt alone
+  is not complete. It says `"accepted": false` and names the
+  [layer check](../crates/llm/testdata/glimmer/nvfp4_lora_layers_v1.md#1-what-it-replaces-and-disclosure)
+  that decides instead of its whole-model limits. Add one link to the top-level array
+  `layer_proofs`, with the same fields as a packed native link. It names the
+  `glimmer-nvfp4-lora-native-<source>-<run>-<attempt>` artifact, and `request` is its exact request.
+  The gate requires the adapter proof's `source_sha`, a resident adapter run, and an accepted layer
+  check of the same base and adapter. It replays the check from its published report. The logits of
+  all seven cases must have the same SHA-256 digest in both runs, so run both on the same card model.
+  The runtime does not read this array. Omit it when no such row is present.
 * Each MLX build and mode needs a second generation proof, because M1 to M4 run the same app
   without MLX's accelerator kernels. Add its link to the top-level array `older_mac_proofs`,
   with the fields of the native link. The gate requires the same `source_sha`, references and
@@ -136,8 +146,8 @@ in the versioned companion before cutting the candidate.
 After the dedicated native proofs succeed, the coordinator copies
 `release/glimmer-evidence.json` to a task-owned path outside the checkout.
 Set `CANDIDATE_EVIDENCE` to that file. Edit only `qualifications`,
-`older_mac_proofs` and, for the CUDA W4A8 modes, `step_proofs` and
-`attention_proofs` in the copy.
+`older_mac_proofs`, for the W4A8 modes `step_proofs` and `attention_proofs`, and for LoRA on CUDA
+`mixed-bf16kv` `layer_proofs` in the copy.
 Keep the source checkout clean and supply an Actions read token in `GH_TOKEN`.
 
 ```sh

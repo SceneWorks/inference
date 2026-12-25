@@ -170807,6 +170807,120 @@
     "package": "candle-llm",
     "target": "nvfp4_gemv",
     "target_kind": "test",
+    "fqn": "gemv_and_cublaslt_errors_stay_inside_the_glimmer_bound",
+    "source": "crates/llm/candle-llm/tests/nvfp4_gemv.rs",
+    "cargo_target_metadata": {
+      "name": "nvfp4_gemv",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/tests/nvfp4_gemv.rs::gemv_and_cublaslt_errors_stay_inside_the_glimmer_bound; source setup helpers=stage_nvfp4; source-bound asset/control facts below",
+    "configuration_source": "crates/llm/candle-llm/tests/nvfp4_gemv.rs::gemv_and_cublaslt_errors_stay_inside_the_glimmer_bound",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/tests/nvfp4_gemv.rs::gemv_and_cublaslt_errors_stay_inside_the_glimmer_bound",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "provider::glimmer::tests::glimmer_nvfp4_lora_layers",
+    "source": "crates/llm/candle-llm/src/provider/glimmer/tests.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "The NVFP4 checkpoint of Muse Glimmer 1.5 30B, the registered and the generated adapter, and the probe operands that scripts/ci/glimmer_nvfp4_lora_native.py writes",
+    "configuration_source": "crates/llm/candle-llm/src/provider/glimmer/tests.rs::provider::glimmer::tests::glimmer_nvfp4_lora_layers",
+    "required_environment": [
+      "GLIMMER_NVFP4_LORA_ADAPTER",
+      "GLIMMER_NVFP4_LORA_ADAPTER_PATH",
+      "GLIMMER_NVFP4_LORA_MODEL",
+      "GLIMMER_NVFP4_LORA_OUTPUT",
+      "GLIMMER_NVFP4_LORA_PLAN",
+      "GLIMMER_NVFP4_LORA_PROBE"
+    ],
+    "device_witness": "The native capture of every decoder layer on CUDA. The dedicated controller grades it in PyTorch.",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests.rs::provider::glimmer::tests::glimmer_nvfp4_lora_layers",
+      "requirements": [
+        {
+          "slot": "sealed-model-shards",
+          "role": "model-weights",
+          "readers": [
+            "candle-llm::models::block_draft::BlockDraft::load_glimmer",
+            "candle-llm::models::block_draft::DraftSource::open_glimmer_shard",
+            "candle-llm::primitives::Weights::from_dir",
+            "candle-llm::primitives::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "core-llm::tokenizer::Tokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-config",
+          "role": "artifact-input",
+          "readers": [
+            "crates/llm/candle-llm/src/provider.rs::read_json::std::fs::read_to_string@267613"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "nvfp4_gemv",
+    "target_kind": "test",
     "fqn": "gemv_compiles_once_per_device_through_the_seam",
     "source": "crates/llm/candle-llm/tests/nvfp4_gemv.rs",
     "cargo_target_metadata": {

@@ -33,6 +33,29 @@ impl LinearFactors {
     }
 }
 
+/// Hand the base product, `A x`, the residual and the output of `run` to the NVFP4 LoRA layer check.
+#[cfg(all(test, feature = "model-inference-proof"))]
+fn observed_peft(
+    target: (usize, core_llm::adapter::glimmer::Projection),
+    products: Products,
+    base: &Tensor,
+    run: impl FnOnce() -> candle_core::Result<(Tensor, Tensor)>,
+) -> candle_core::Result<(Tensor, Tensor)> {
+    use crate::models::llama::glimmer_components::steps;
+    if !steps::wants_adapter() {
+        return run();
+    }
+    let (outcome, h) = candle_quant_kernels::block_gemv::lora_proof::capture(run);
+    let (result, residual) = outcome?;
+    let products = match products {
+        Products::Ordinary => "ordinary",
+        Products::FixedOrder => "fixed-order",
+    };
+    let h = h.expect("the adapter's own rank-sized product");
+    steps::adapted(target, products, [base, &h, &residual, &result]);
+    Ok((result, residual))
+}
+
 #[derive(Default)]
 pub(crate) struct LinearAdapters<const N: usize>(Option<Box<[Option<LinearFactors>; N]>>);
 
@@ -91,18 +114,22 @@ impl<const N: usize> LinearAdapters<N> {
     ) -> Result<Tensor> {
         match self.0.as_ref().and_then(|slots| slots[index].as_ref()) {
             Some(f) => {
-                let (result, _residual) = match products {
+                let run = || match products {
                     Products::Ordinary => crate::candle_layers::adapt::add_peft_lora_with_residual(
                         x, &y, &f.a, &f.b, f.scale,
-                    )?,
+                    ),
                     Products::FixedOrder => candle_quant_kernels::block_gemv::peft_lora(
                         x,
                         &y,
                         &f.a,
                         &f.b,
                         f.scale as f32,
-                    )?,
+                    ),
                 };
+                #[cfg(all(test, feature = "model-inference-proof"))]
+                let (result, _residual) = observed_peft(target, products, &y, run)?;
+                #[cfg(not(all(test, feature = "model-inference-proof")))]
+                let (result, _residual) = run()?;
                 #[cfg(test)]
                 crate::glimmer_witness::adapter(target, x, &y, &_residual, &result);
                 #[cfg(all(test, feature = "model-inference-proof"))]
