@@ -6,8 +6,11 @@ no limits, always records accepted=false, and cannot be read as a proof.
 """
 import json
 import math
+import shutil
 import statistics
 
+from scripts.ci import glimmer_mlx_exact_probe as mlx_exact
+from scripts.ci import glimmer_mlx_speed_probe as mlx_speed
 from scripts.ci import glimmer_nvfp4_draft_parity as parity
 from scripts.ci import glimmer_quant_reference_artifact as raw
 from scripts.ci import model_inference_proofs as native
@@ -165,7 +168,14 @@ def placement(policy):
     return POLICIES[policy][:4] if policy in POLICIES else (PACKED_POLICIES | POOL_POLICIES | WORK_POLICIES).get(policy)
 
 
+# The probes of the MLX builds, and the registered guard of each.
+MLX = {**{policy: mlx_speed for policy in mlx_speed.BUILDS}, mlx_exact.POLICY: mlx_exact}
+MLX_GUARDS = {**mlx_speed.GUARDS, mlx_exact.POLICY: mlx_exact.GUARD}
+
+
 def route(kind, request):
+    if request['policy'] in MLX:
+        return MLX[request['policy']].route(kind, request)
     expected = placement(request['policy'])
     if expected is None:
         return None
@@ -192,8 +202,26 @@ def caches(build):
     return [] if build == 'nvfp4' else list(CACHES)
 
 
+def guard_policy(policy):
+    return MLX_GUARDS[policy] if policy in MLX else f'glimmer-quant-native-gpu{placement(policy)[0]}-v1'
+
+
+def build(proof, policy):
+    """The proof as this probe builds it. Only a release timing is built as the app is, and not as the proofs are."""
+    return dict(proof, **mlx_speed.APP_BUILD) if mlx_speed.release(policy) else proof
+
+
+def extra_labels(policy):
+    return MLX[policy].LABELS if policy in MLX else ()
+
+
+def sources(policy):
+    return MLX[policy].SOURCES if policy in MLX else SOURCES
+
+
 def active(document):
-    return FIELD in document or placement(document.get('request', {}).get('policy')) is not None
+    policy = document.get('request', {}).get('policy')
+    return FIELD in document or policy in MLX or placement(policy) is not None
 
 
 def refuse(document):
@@ -576,6 +604,8 @@ def read_packed_attention(result, name):
 
 def summarize(request, generation):
     """Check every measured value and reduce it. This never decides anything."""
+    if request['policy'] in MLX:
+        return MLX[request['policy']].summarize(request, generation)
     plan = route('draft', request)
     packed_probe = request['policy'] in PACKED_POLICIES
     exact(generation, ('accepted', 'one_matrix', 'requests'), 'generation')
@@ -628,10 +658,26 @@ def verify_child(document, child, bindings, plan_sha):
     if any(child[k] != value for k, value in expected.items()):
         raise ValueError('kernel probe child source, reference or scope changed')
     runtime = child['runtime']
-    parity.exact_keys(runtime, parity.RUNTIME_STRINGS | parity.RUNTIME_INTEGERS-{'parity_extra_bytes'} | parity.RUNTIME_NULLS, 'kernel probe runtime')
+    if request['policy'] in MLX:
+        mlx_speed.verify_runtime(runtime)
+    else:
+        parity.exact_keys(runtime, parity.RUNTIME_STRINGS | parity.RUNTIME_INTEGERS-{'parity_extra_bytes'} | parity.RUNTIME_NULLS, 'kernel probe runtime')
     g.quant_native.verify_identity(document, runtime)
     g.verify_pair(document, runtime)
     return summarize(request, child['generation'])
+
+
+def retain(out, folder, error):
+    """Keep the measurements of a refused run beside its logs. Never masks the refusal."""
+    path = out/'rows/native.json'
+    try:
+        if not path.exists():
+            return
+        if native.linked(path) or not path.is_file() or path.stat().st_size > REPORT_BYTES:
+            raise ValueError('unsafe or oversized measurements')
+        shutil.copyfile(path, folder/'native.json')
+    except (OSError, ValueError) as problem:
+        error.add_note(f'Kernel probe measurements not retained: {type(problem).__name__}: {problem}')
 
 
 def seal(out, document, run, attempt, *, bindings, plan_sha, **execution):
@@ -642,6 +688,8 @@ def seal(out, document, run, attempt, *, bindings, plan_sha, **execution):
             or digest(out/'plan.json') != plan_sha or (out/'receipt.json').exists()):
         raise ValueError('kernel probe may publish only its measurements')
     result = verify_child(document, raw.read_json(path), bindings, plan_sha)
+    if document['request']['policy'] in mlx_speed.BUILDS:
+        mlx_speed.verify_build(document['request']['policy'], execution['build_preparation'])
     files = g.proof_files(out)
     if set(files) != g.BASE_OUTPUTS or sum((out/name).stat().st_size for name in files) > REPORT_BYTES:
         raise ValueError('kernel probe has foreign or oversized output')

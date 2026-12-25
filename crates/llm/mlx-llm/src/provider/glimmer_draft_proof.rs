@@ -1,7 +1,7 @@
 //! Dedicated sealed MLX proof. All captures observe the same model and
 //! generation paths as the normal provider. The controller grades the rows.
 use super::glimmer_proof::glimmer_native::{second_witness_prompt, DraftInput, NativeProof};
-use super::glimmer_proof::{packed, proof_spec, reference};
+use super::glimmer_proof::{packed, proof_spec, record, reference};
 use super::*;
 use crate::models::BlockDraft;
 use crate::primitives::nn::to_f32_host;
@@ -17,6 +17,7 @@ mod body;
 pub(super) mod image;
 mod serving;
 pub(crate) use body::{attention, context, context_layer, layer_row, peft_observe, qk, selector};
+pub(crate) use serving::exact::product;
 pub(crate) use serving::q8_parity;
 pub(crate) use serving::{
     committed, draft_commit, prompt, raw_tokens, restore, target_commit, target_probabilities,
@@ -160,6 +161,15 @@ fn run(selection: &str) {
         draft.is_some()
     );
     let parity = proof.plan.get("mlx_q8_parity").is_some();
+    let probe = proof.plan.get("kernel_probe").is_some();
+    let compares = req["policy"] == serving::exact::POLICY;
+    let times = serving::speed::probe(req["policy"].as_str().unwrap());
+    // A timing of an optimized build must be one, and the others stay comparable with the proofs.
+    assert!(times.is_none_or(|(_, release)| release != cfg!(debug_assertions)));
+    let times = times.map(|(policy, _)| policy);
+    let times_bf16 = times == Some(serving::speed::BF16_POLICY);
+    let times_int4 = times == Some(serving::speed::INT4_POLICY);
+    assert_eq!(probe, compares || times.is_some());
     let mut estimate = runtime.admission.unwrap().required_bytes;
     let mut settled = None;
     if let Some(verified) = draft {
@@ -188,7 +198,7 @@ fn run(selection: &str) {
             assert!((1..=BF16_DRAFT_SETTLED_MAX).contains(&bytes));
             settled = Some(bytes);
         }
-        if !parity {
+        if !parity && !probe {
             body::draft(&proof, model, block);
             mlx_rs::memory::clear_cache();
         }
@@ -233,6 +243,19 @@ fn run(selection: &str) {
         );
         q8_parity::diagnostic(&provider, &proof);
         None
+    } else if probe {
+        assert!(draft.is_some() && adapter.is_none() && !layers.is_sequential());
+        assert!(match mode {
+            Mode::Bf16 => times_bf16,
+            Mode::Int4 { .. } => times_int4,
+            mode => mode == Mode::MlxQ8 && !times_bf16 && !times_int4,
+        });
+        assert_eq!(vision.is_sequential(), times_bf16);
+        Some(if compares {
+            serving::exact::diagnostic(&provider, &proof)
+        } else {
+            serving::speed::diagnostic(&provider, &proof)
+        })
     } else if diagnostic {
         assert!(adapter.is_some() && draft.is_none() && mode == Mode::Bf16);
         assert!(!layers.is_sequential() && vision.is_sequential());
@@ -309,15 +332,35 @@ fn run(selection: &str) {
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     });
-    let observation = json!({"build":build,"mode":name,"repo":base.repository(),"revision":base.revision(),
-        "load_required_bytes":estimate,"working_room_bytes":runtime.admission.unwrap().working_room_bytes,
-        "peak_allocated_bytes":mlx_rs::memory::get_peak_memory(),"settled_load_footprint_bytes":settled,
-        "config_sha256":base.config_sha256(),"device":"mlx-metal","local_kv":"bf16","global_kv":global,
-        "activation":activation,"layer_residency":placement(layers.is_sequential()),"offload_policy":placement(vision.is_sequential()),
-        "draft_precision":precision,"draft_sha256":weights,"draft_revision":draft.map(|d|&d.plan().tier().artifact().revision),
-        "supports_lora_adapter":provider.descriptor().capabilities.supports_lora_adapter,
-        "bf16_transfer":transfer,"adapter_transfer_refusal":refusal,"adapter_digest":adapter.map(|a|&a.adapter_digest),"adapter_origin":origin,"adapter_base_revision":adapter.map(|_|base.origin().revision())});
-    if let Some(generation) = generation {
+    let observation = record::Observation {
+        build,
+        mode: name,
+        repo: base.repository(),
+        revision: base.revision(),
+        config_sha256: base.config_sha256(),
+        load_required_bytes: estimate,
+        working_room_bytes: runtime.admission.unwrap().working_room_bytes,
+        peak_allocated_bytes: mlx_rs::memory::get_peak_memory(),
+        settled_load_footprint_bytes: settled,
+        global_kv: global,
+        activation,
+        layer_residency: placement(layers.is_sequential()),
+        offload_policy: placement(vision.is_sequential()),
+        draft_precision: precision,
+        draft_sha256: weights,
+        draft_revision: draft.map(|d| d.plan().tier().artifact().revision.as_str()),
+        supports_lora_adapter: provider.descriptor().capabilities.supports_lora_adapter,
+        bf16_transfer: transfer,
+        adapter_transfer_refusal: refusal,
+        adapter_digest: adapter.map(|a| a.adapter_digest.as_str()),
+        adapter_origin: origin,
+        adapter_base_revision: adapter.map(|_| base.origin().revision()),
+    }
+    .json();
+    if let (true, Some(generation)) = (probe, &generation) {
+        record::speed::publish("runtime", &observation);
+        proof.finish_speed(observation, generation.clone()).unwrap();
+    } else if let Some(generation) = generation {
         proof.finish(observation, generation).unwrap();
     } else {
         image::finish(&proof, &observation);
