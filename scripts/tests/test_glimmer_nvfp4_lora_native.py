@@ -1,4 +1,5 @@
 """Native run of the NVFP4 LoRA layer check: request, plan, operands, replay, and synthetic grading (SW-7687)."""
+import contextlib
 from copy import deepcopy
 import hashlib
 import importlib.util
@@ -7,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -17,15 +19,21 @@ from unittest import mock
 import zipfile
 
 from scripts.ci import glimmer_nvfp4_lora as tables
+from scripts.ci import glimmer_nvfp4_lora_method as locked
 from scripts.ci import glimmer_nvfp4_lora_native as controller
 from scripts.tests import test_glimmer_nvfp4_lora as base
 
 ROOT, SOURCE = controller.ROOT, 'a' * 40
-REFERENCE = dict(source_sha='b'*40, run_id=5, run_attempt=1, artifact_id=6, artifact_sha256='c'*64)
+REFERENCE = dict(source_sha=controller.LOCK_COMMIT, run_id=5, run_attempt=1, artifact_id=6, artifact_sha256='c'*64)
 
 
 def request(**change):
     return dict(selection=controller.SELECTION, source_sha=SOURCE, gpu=1, download_missing=True, reference=REFERENCE) | change
+
+
+def inline(tree, command, **values):
+    """A command of the locked process without a process. The tests of the locked tree start the real one."""
+    return json.loads(json.dumps(locked.COMMANDS[command](**json.loads(json.dumps(values)))))
 
 
 def paths(adapter):
@@ -34,26 +42,34 @@ def paths(adapter):
     for name, case in tables.frozen(adapter).items():
         prompt = tables.prompt(case)
         pieces = [(0, 1), (1, prompt-1)] + [(row, 1) for row in range(prompt, len(case['position_ids']))]
-        result[name] = [dict(first=at, rows=rows, products=controller.PRODUCT_PATHS[at >= prompt][0],
-                             attention=controller.PRODUCT_PATHS[at >= prompt][1]) for at, rows in pieces]
+        result[name] = [dict(first=at, rows=rows, products=locked.PRODUCT_PATHS[at >= prompt][0],
+                             attention=locked.PRODUCT_PATHS[at >= prompt][1]) for at, rows in pieces]
     return result
 
 
 class Native(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        with (mock.patch.object(controller.reference, 'require_lock'), mock.patch.object(controller.actions, 'verify_ancestry')):
-            cls.document = json.loads(controller.canonical(controller.plan_for_source(request(), dict(revision=SOURCE, tree='d'*40))))
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        cls.tree = controller.locked_tree(Path(folder.name))
+        cls.document = json.loads(controller.canonical(controller.plan_for_source(request(), dict(revision=SOURCE, tree='d'*40), cls.tree)))
+
+    def setUp(self):
+        patch = mock.patch.object(controller, 'method', inline)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.method = patch.temp_original
 
     def test_exact_request(self):
-        policies = controller.exact_request(request(), SOURCE)
+        policies = locked.exact_request(request(), SOURCE)
         self.assertEqual(set(policies), set(controller.STAGES))
         self.assertEqual(len({policy['cudaDeviceUuid'] for policy in policies.values()}), 1)
-        self.assertNotEqual(policies['full']['cudaDeviceUuid'], controller.exact_request(request(gpu=0), SOURCE)['full']['cudaDeviceUuid'])
+        self.assertNotEqual(policies['full']['cudaDeviceUuid'], locked.exact_request(request(gpu=0), SOURCE)['full']['cudaDeviceUuid'])
         for change in (dict(gpu=2), dict(gpu=True), dict(source_sha='b'*40), dict(download_missing=False), dict(extra=1),
                        dict(reference=None), dict(reference=REFERENCE | dict(run_id=0)), dict(selection='glimmer-nvfp4-lora-reference')):
             with self.subTest(change), self.assertRaises((ValueError, TypeError)):
-                controller.exact_request(request(**change), SOURCE)
+                locked.exact_request(request(**change), SOURCE)
 
     def test_registered_caller(self):
         text = (ROOT / controller.CALLER).read_text(encoding='utf-8')
@@ -64,36 +80,151 @@ class Native(unittest.TestCase):
             with self.subTest(new), self.assertRaises(ValueError):
                 controller.caller_route(text.replace(old, new))
 
-    def test_plan_needs_the_lock_and_binds_every_native_file(self):
-        with (mock.patch.object(controller.reference, 'require_lock', side_effect=ValueError('no lock')) as lock,
-              self.assertRaisesRegex(ValueError, 'no lock')):
-            controller.plan_for_source(request(), dict(revision=SOURCE))
-        self.assertEqual(lock.call_args.args[0], dict(rehearsal=False))
-        self.assertEqual(self.document['files'], controller.reference.closure())
+    def test_plan_binds_the_locked_and_every_native_file(self):
+        self.assertEqual(self.document['files'], json.loads((ROOT / controller.LOCK).read_bytes())['files'])
         self.assertLessEqual({*controller.SOURCES, f'{controller.CALLER}#{controller.SELECTION}'}, set(self.document['native_files']))
         self.assertTrue(all(self.document['native_files'].values()))
         self.assertFalse(set(controller.SOURCES) & set(self.document['files']))
         self.assertEqual((self.document['proofs']['layers']['fqn'], self.document['full_adapter']), (controller.FQN, tables.FULL_DIGEST))
+        self.assertEqual((controller.BUILD, controller.MODE, controller.ADAPTERS, controller.SELECTION, controller.REFERENCE),
+                         (tables.BUILD, tables.MODE, tables.ADAPTERS, locked.SELECTION, locked.reference.SELECTION))
+        with self.assertRaisesRegex(ValueError, 'another source than the locked commit'):
+            controller.plan_for_source(request(reference=REFERENCE | dict(source_sha='b'*40)), dict(revision=SOURCE), self.tree)
+
+    def test_the_tree_holds_exactly_the_locked_bytes(self):
+        files = json.loads((ROOT / controller.LOCK).read_bytes())['files']
+        for name, value in files.items():
+            if '#' not in name:
+                self.assertEqual(controller.digest(self.tree / name), value, name)
+
+    def test_a_checkout_without_the_locked_commit_gets_the_same_bytes(self):
+        """In a repository of its own, because a fetch changes the repository."""
+        with tempfile.TemporaryDirectory() as folder:
+            origin = Path(folder) / 'origin'
+            def git(root, *args):
+                return subprocess.run(['git', '-c', 'user.name=x', '-c', 'user.email=x@example.com', *args], cwd=root, check=True,
+                                      capture_output=True, text=True).stdout.strip()
+            def commit(name, data):
+                (origin / name).write_bytes(data)
+                git(origin, 'add', '-A')
+                git(origin, 'commit', '-qm', name)
+                return git(origin, 'rev-parse', 'HEAD')
+            texts = {'scripts/ci/a.py': b'a\nb\n', 'scripts/x.cmd': b'echo\r\n', controller.CALLER: b'on:\n'}
+            files = {name: hashlib.sha256(data).hexdigest() for name, data in texts.items()} | {controller.CALLER + '#x': '0'}
+            lock = json.dumps(dict(files=files)).encode('ascii')
+            for name, data in {**texts, controller.LOCK: lock, 'scripts/ci/helper.py': b'1\n'}.items():
+                (origin / name).parent.mkdir(parents=True, exist_ok=True)
+                (origin / name).write_bytes(data)
+            git(origin, 'init', '-q')
+            commit('.gitattributes', b'* text=auto\n')
+            commit('other.txt', b'\n')
+            locked_commit = commit('other.txt', b'x\n')
+            commit('scripts/ci/a.py', b'later\n')
+            # One commit, as in CI, and a complete clone that has only an older branch.
+            git(origin, 'branch', 'old', locked_commit + '~1')
+            for index, options in enumerate((['--depth=1'], ['--single-branch', '--branch=old'])):
+                clone, tree = Path(folder) / f'clone{index}', Path(folder) / f'tree{index}'
+                git(Path(folder), 'clone', '-q', '-c', 'core.autocrlf=true', *options, origin.as_uri(), clone.name)
+                self.assertIn(b'\r\n', (clone / 'scripts/ci/a.py').read_bytes())
+                with self.assertRaises(subprocess.CalledProcessError):
+                    git(clone, 'cat-file', '-e', locked_commit)
+                (clone / controller.LOCK).write_bytes(lock)
+                with mock.patch.multiple(controller, ROOT=clone, LOCK_COMMIT=locked_commit):
+                    controller.locked_tree(tree)
+                    self.assertEqual({path.relative_to(tree).as_posix(): path.read_bytes() for path in tree.rglob('*') if path.is_file()},
+                                     {**texts, controller.LOCK: lock, 'scripts/ci/helper.py': b'1\n'})
+                    self.assertEqual(git(clone, 'rev-parse', '--is-shallow-repository'), 'false' if index else 'true')
+                    (clone / controller.LOCK).write_text(json.dumps(dict(files=files | {'scripts/ci/a.py': '0'*64})))
+                    with tempfile.TemporaryDirectory() as target, self.assertRaisesRegex(ValueError, 'lock.json of the locked commit differs'):
+                        controller.locked_tree(Path(target))
+            # A commit that does not hold what its own lock says.
+            commit('scripts/ci/a.py', texts['scripts/ci/a.py'])
+            for name, message in (('scripts/ci/a.py', 'a.py of the locked commit differs'), ('scripts/x.cmd', 'x.cmd of the locked commit differs'),
+                                  ('missing', 'lacks a locked file')):
+                wrong = commit(controller.LOCK, json.dumps(dict(files=files | {name: '0'*64})).encode('ascii'))
+                with (self.subTest(name), tempfile.TemporaryDirectory() as target, mock.patch.multiple(controller, ROOT=origin, LOCK_COMMIT=wrong),
+                      self.assertRaisesRegex(ValueError, message)):
+                    controller.locked_tree(Path(target))
+
+    def test_a_changed_shared_helper_neither_breaks_the_method_nor_reaches_it(self):
+        """The real process, started from a checkout whose shared helpers and even arithmetic would all fail."""
+        with tempfile.TemporaryDirectory() as folder:
+            changed = Path(folder)
+            shutil.copytree(ROOT / 'scripts', changed / 'scripts', ignore=lambda path, names: [
+                name for name in names if not (name.endswith('.py') or (Path(path) / name).is_dir())])
+            for path in changed.rglob('*.py'):
+                if path.relative_to(changed).as_posix() not in controller.SOURCES:
+                    path.write_text('raise RuntimeError("the changed checkout")\n')
+            environment = dict(os.environ, PYTHONPATH=str(changed), GH_TOKEN='secret')
+            with mock.patch.object(controller, 'ROOT', changed), mock.patch.dict(os.environ, environment), contextlib.chdir(changed):
+                facts = self.method(self.tree, 'describe', request=request(), source=SOURCE)
+                self.assertEqual(facts, {key: self.document[key] for key in facts})
+                with controller.published(self.members()) as members:
+                    self.assertIs(self.method(self.tree, 'judge', folder=str(members))['accepted'], True)
+                # The grading child starts from the same tree. It stops here because this is no Windows job, or for want of PyTorch.
+                grade = subprocess.run([sys.executable, '-I', str(changed / controller.METHOD), str(self.tree), 'grade', *'abc'],
+                                       capture_output=True, text=True)
+                self.assertRegex(grade.stderr, "manual Windows CUDA grading only|No module named '(torch|safetensors)'")
+                self.assertNotIn('the changed checkout', grade.stderr)
+                # Pointed at the changed checkout, the process fails.
+                with self.assertRaisesRegex(ValueError, 'the changed checkout'):
+                    self.method(changed, 'describe', request=request(), source=SOURCE)
+
+    def test_the_process_refuses_a_tree_that_differs_from_the_lock_or_a_module_from_elsewhere(self):
+        for name in ('scripts/ci/glimmer_quant_native.py', 'scripts/ci/glimmer_nvfp4_lora_steps.py', controller.LOCK):
+            path = self.tree / name
+            original = path.read_bytes()
+            path.write_bytes(original + b'\n#' if name.endswith('.py') else b'{}')
+            try:
+                with self.subTest(name), self.assertRaisesRegex(ValueError, 'not locked in this form'):
+                    self.method(self.tree, 'describe', request=request(), source=SOURCE)
+            finally:
+                path.write_bytes(original)
+        with mock.patch.object(locked.reference, 'require_lock'), self.assertRaisesRegex(ValueError, 'does not come from the locked tree'):
+            locked.require_locked(self.tree)
+
+    def test_the_controller_imports_no_part_of_the_method(self):
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); import scripts.ci.glimmer_nvfp4_lora_native; "
+                "print([name for name in sys.modules if 'nvfp4_lora' in name])")
+        result = subprocess.run([sys.executable, '-I', '-c', code, str(ROOT)], capture_output=True, text=True, check=True)
+        self.assertEqual(result.stdout.strip(), "['scripts.ci.glimmer_nvfp4_lora_native']")
+
+    def test_only_shared_helpers_may_change_after_the_lock(self):
+        controller.require_unchanged()
+        files = json.loads((ROOT / controller.LOCK).read_bytes())['files']
+        digest = controller.digest
+        for name, refused in ((tables.DOCUMENT, True), ('crates/llm/candle-llm/tests/nvfp4_gemv.rs', True),
+                              ('crates/llm/testdata/glimmer/reference_inputs.json', True), *((name, True) for name in controller.ARITHMETIC),
+                              ('scripts/ci/glimmer_quant_native.py', False), ('scripts/ci/model_inference_proofs.py', False)):
+            self.assertIn(name, files)
+            with self.subTest(name), mock.patch.object(controller, 'digest', side_effect=lambda path: '0' if path == ROOT / name else digest(path)):
+                if refused:
+                    with self.assertRaisesRegex(ValueError, 'changed after the lock'):
+                        controller.require_unchanged()
+                    with self.assertRaisesRegex(ValueError, 'changed after the lock'):
+                        controller.plan_for_source(request(), dict(revision=SOURCE), self.tree)
+                else:
+                    controller.require_unchanged()
 
     def test_rust_and_python_use_the_same_adapter_config_and_plan_schema(self):
         path = ROOT / 'crates/contracts/core-llm/src/adapter/glimmer/nvfp4_layer_check_config.json'
         self.assertEqual(path.read_bytes(), tables.config())
         rust = ''.join(path.read_text(encoding='utf-8') for path in (ROOT / 'crates/llm/candle-llm/src').rglob('*.rs'))
-        self.assertIn(f'"{controller.NATIVE_PLAN}"', rust)
-        plan = controller.native_plan(self.document, 'full')
+        self.assertIn(f'"{locked.NATIVE_PLAN}"', rust)
+        plan = locked.native_plan(self.document, 'full')
         self.assertEqual({name: tuple(value) for name, value in plan['probe'].items()},
                          {name: (total, window or 0) for name, (_, total, window) in tables.PROBE.items()})
 
     def test_every_row_needs_its_production_path(self):
         for adapter in tables.ADAPTERS:
-            controller.verify_paths(adapter, paths(adapter))
+            locked.verify_paths(adapter, paths(adapter))
         name = next(iter(tables.frozen('fixture')))
         prompt = tables.prompt(tables.frozen('fixture')[name])
         def change(edit):
             value = paths('fixture')
             edit(value)
             with self.assertRaises(ValueError):
-                controller.verify_paths('fixture', value)
+                locked.verify_paths('fixture', value)
         change(lambda value: value.pop(name))
         change(lambda value: value[name].pop())
         change(lambda value: value[name].pop(0))
@@ -114,10 +245,13 @@ class Native(unittest.TestCase):
         with mock.patch.object(controller.guard, 'verify_identity'):
             runtime = dict(adapter_digest=self.document['adapter'], targets=len(tables.targets('fixture')), capture_changed_output=False,
                            paths=paths('fixture'))
-            controller.verify_runtime(self.document, 'fixture', runtime)
+            def verify(value):
+                with controller.published({'fixture.runtime.json': controller.canonical(value)}) as folder:
+                    controller.verify_runtime(self.document, 'fixture', folder, None)
+            verify(runtime)
             for bad in (dict(adapter_digest=tables.FULL_DIGEST), dict(targets=1), dict(capture_changed_output=True), dict(capture_changed_output=None)):
                 with self.subTest(bad), self.assertRaises(ValueError):
-                    controller.verify_runtime(self.document, 'fixture', runtime | bad)
+                    verify(runtime | bad)
 
     def members(self, report=None):
         """Every published file of a passed run. The guards of the shared modules are replaced in the tests that use it."""
@@ -140,10 +274,14 @@ class Native(unittest.TestCase):
         change(value)
         return members | {name: controller.canonical(value)}
 
+    def judge(self, members):
+        with controller.published(members) as folder:
+            return controller.judge(self.document, folder, None)
+
     def test_published_files_decide(self):
         with mock.patch.object(controller.guard, 'verify_identity'):
             members = self.members()
-            result = controller.judge(self.document, members)
+            result = self.judge(members)
             self.assertEqual((result['accepted'], result['failures']), (True, []))
             for name, change in (
                     ('rounding.json', lambda value: value.update(rows=[])), ('rounding.json', lambda value: value['failures'].append('x')),
@@ -153,14 +291,24 @@ class Native(unittest.TestCase):
                     ('report.json', lambda value: value['files']['full'].popitem()), ('report.json', lambda value: value['files'].update(probe={})),
                     ('report.json', lambda value: value['places']['full'].popitem())):
                 with self.subTest(name=name), self.assertRaises(ValueError):
-                    controller.judge(self.document, self.edit(members, name, change))
+                    self.judge(self.edit(members, name, change))
             report = base.passing()
             place = next(name for name in report['full'] if 'o.residual' in report['full'][name]['native'])
             report['full'][place]['native']['o.residual'][0] = 1
-            result = controller.judge(self.document, self.members(report))
+            result = self.judge(self.members(report))
             self.assertFalse(result['accepted'])
             self.assertEqual(len(result['failures']), 1)
             self.assertIn('o.residual', result['failures'][0])
+
+    def test_the_identity_of_both_native_runs_is_verified(self):
+        members = self.members()
+        with mock.patch.object(controller.guard, 'verify_identity') as identity:
+            self.judge(members)
+        self.assertEqual([call.args for call in identity.call_args_list], [
+            (controller.stage_document(self.document, adapter), json.loads(members[f'{adapter}.runtime.json'])) for adapter in tables.ADAPTERS])
+        # These members name no model, cache mode or device.
+        with self.assertRaisesRegex(ValueError, 'wrong observed packed runtime'):
+            self.judge(members)
 
     def test_a_receipt_is_replayed_from_its_files(self):
         document, members = self.document, self.members()
@@ -169,13 +317,13 @@ class Native(unittest.TestCase):
               mock.patch.object(controller.guard, 'verify_process') as process, mock.patch.object(controller.guard, 'verify_supervision') as supervision):
             receipt = dict(schema=controller.SCHEMA, plan=document, plan_sha256=controller.quant.plan_sha256(document), run_id=7, run_attempt=1,
                            reference_receipt_sha256='e'*64, files={name: hashlib.sha256(data).hexdigest() for name, data in members.items()},
-                           **controller.judge(document, members), stages={name: dict(stage) for name in controller.STAGES[:-1]},
+                           **self.judge(members), stages={name: dict(stage) for name in controller.STAGES[:-1]},
                            toolchain=dict(declaration_sha256=controller.digest(ROOT / 'rust-toolchain.toml')),
                            discovery=dict(layers={}, rounding={}), grading=dict(argv=[], supervision={}))
             def verify(change=lambda value: None, files=members, reference='e'*64, run=7):
                 value = deepcopy(receipt)
                 change(value)
-                return controller.verify_receipt(document, files | {'receipt.json': controller.canonical(value)}, run, 1, reference)
+                return controller.verify_receipt(document, files | {'receipt.json': controller.canonical(value)}, run, 1, reference, None)
             self.assertTrue(verify()['accepted'])
             self.assertEqual((stages.call_count, process.call_count, supervision.call_count), (3, 2, 1))
             for change in (lambda value: value.update(accepted=False), lambda value: value.update(extra=1), lambda value: value.pop('grading'),
@@ -240,13 +388,14 @@ class Native(unittest.TestCase):
                 with (mock.patch.object(controller, 'os', SimpleNamespace(name='nt', environ=environment)), mock.patch('builtins.print'),
                       mock.patch.multiple(controller, **quiet, checkout=lambda *args: (7, 1), plan=lambda *args: self.document,
                                           offline_environment=lambda: dict(CANDLE_LLM_NVFP4_GEMV='0', CANDLE_LLM_DEVICE='cpu'),
-                                          fetch_reference=lambda *args: 'e'*64, probe_operands=lambda name: (b'k', b'v'), grading_environment=dict,
+                                          fetch_reference=lambda *args: 'e'*64, locked_tree=lambda tree: tree, grading_environment=dict,
                                           build=lambda *args: (compiled, {}), verify_stage=lambda *args: {}, guarded=process),
-                      mock.patch.object(controller.reference.custody, 'parent', return_value=ledger),
+                      mock.patch.object(controller.custody, 'parent', return_value=ledger),
                       mock.patch.object(controller.native, 'require_host'), mock.patch.object(controller.snapshots, 'stage', return_value=temp),
                       mock.patch.object(controller.native, 'verified_toolchain',
                                         return_value=dict(declaration_sha256=controller.digest(ROOT / 'rust-toolchain.toml'))),
-                      mock.patch.object(controller.tables, 'generate', return_value=tables.FULL_DIGEST), mock.patch.object(controller.tables, 'verify_full'),
+                      mock.patch.object(locked.tables, 'generate', return_value=tables.FULL_DIGEST), mock.patch.object(locked.tables, 'verify_full'),
+                      mock.patch.object(locked, 'probe_operands', return_value=(b'k', b'v')),
                       mock.patch.object(controller.guard, 'verify_identity'), mock.patch.object(controller.guard, 'verify_supervision'),
                       mock.patch.object(controller.quant, 'verify_source_bytes')):
                     try:
@@ -325,8 +474,9 @@ class Native(unittest.TestCase):
             change(receipt)
             receipt.setdefault('plan_sha256', controller.quant.plan_sha256(receipt['plan']))
             raw = controller.canonical(receipt)
-            self.assertEqual(controller.verify_reference({'receipt.json': raw, 'report.json': data}, REFERENCE, self.document['files']),
-                             hashlib.sha256(raw).hexdigest())
+            with mock.patch.object(controller, 'download', return_value={'receipt.json': raw, 'report.json': data}) as download:
+                self.assertEqual(controller.fetch_reference(self.document, None), hashlib.sha256(raw).hexdigest())
+            download.assert_called_once_with(REFERENCE, 'glimmer-nvfp4-lora-reference', controller.REFERENCE_FILES)
         verify()
         for change in (lambda value: value.update(accepted=False), lambda value: value.update(rehearsal=True), lambda value: value.update(run_id=6),
                        lambda value: value['plan']['request'].update(rehearsal=True), lambda value: value['plan']['files'].popitem(),
@@ -349,9 +499,9 @@ class Native(unittest.TestCase):
             return data.getvalue()
         def fetch(data, run=None, meta=None):
             coordinate = REFERENCE | dict(artifact_sha256=hashlib.sha256(data).hexdigest())
-            answers = {'runs/5/attempts/1': dict(id=5, run_attempt=1, head_sha='b'*40, event='workflow_dispatch', path=controller.CALLER, status='completed',
+            answers = {'runs/5/attempts/1': dict(id=5, run_attempt=1, head_sha=REFERENCE['source_sha'], event='workflow_dispatch', path=controller.CALLER, status='completed',
                                                  conclusion='success', head_repository=dict(full_name='SceneWorks/inference')) | (run or {}),
-                       'artifacts/6': dict(id=6, expired=False, name=f'x-{"b"*40}-5-1', workflow_run=dict(id=5, head_sha='b'*40),
+                       'artifacts/6': dict(id=6, expired=False, name=f"x-{REFERENCE['source_sha']}-5-1", workflow_run=dict(id=5, head_sha=REFERENCE['source_sha']),
                                            digest='sha256:' + coordinate['artifact_sha256']) | (meta or {})}
             with mock.patch.object(controller.actions, 'api', side_effect=lambda path, archive=False: data if archive else answers[path]):
                 return controller.download(coordinate, 'x', {'a', 'b'})
@@ -372,7 +522,7 @@ class Native(unittest.TestCase):
             for name in ('short.4.q', 'short.4.q.base', 'short.40.q', 'short.51.tap', 'short.logits', 'short.head.norm', 'short.0.input', 'short.0.q'):
                 (folder / name).write_bytes(b'1')
             def kept(line):
-                controller.keep_refused([line], dict(full=folder), out)
+                locked.keep_refused([line], dict(full=folder), out)
                 return {path.name for path in (out / 'refused/full').iterdir()} if (out / 'refused').exists() else set()
             self.assertEqual(kept('reference full short 4 0-8: q 1 of 2'), set())
             self.assertEqual(kept('native full short 4 0-8: q 1 of 2'), {'short.4.q', 'short.4.q.base'})
@@ -437,7 +587,7 @@ class Synthetic(unittest.TestCase):
     def test_probe_operands_equal_those_of_the_reference(self):
         for name in tables.PROBE:
             _, *expected, _ = self.check.probe_operands(self.torch, self.q.DEVICE, name)
-            for data, value in zip(controller.probe_operands(name), expected, strict=True):
+            for data, value in zip(locked.probe_operands(name), expected, strict=True):
                 self.assertEqual(data, value.contiguous().view(self.torch.uint8).numpy().tobytes(), name)
 
     def test_correct_captures_pass_and_the_marker_precedes_every_result(self):

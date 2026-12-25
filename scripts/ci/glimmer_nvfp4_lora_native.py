@@ -1,11 +1,15 @@
 """Plan, supervise and grade the native run of the NVFP4 LoRA layer check (SW-7687).
 
 One job: the accumulation test of section 8, one native capture for each adapter, and the PyTorch grading of both captures.
-It needs the committed lock file and the passed reference receipt of the same locked files. A result stands (section 11).
+It needs the passed reference receipt of the locked files. A result stands (section 11).
+
+This controller only runs and guards processes. Every conclusion comes from glimmer_nvfp4_lora_method.py, which runs apart with
+the files of the commit that locked the method. So the shared helpers of this checkout may change after the lock.
 """
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import asdict
 import hashlib
 import io
@@ -14,70 +18,122 @@ import os
 from pathlib import Path
 import re
 import shutil
-import struct
+import subprocess
 import sys
+import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from scripts.ci import glimmer_model_snapshot as snapshots, glimmer_native as shared, glimmer_nvfp4_lora as tables
-from scripts.ci import glimmer_nvfp4_lora_reference as reference, glimmer_quant_native as guard
-from scripts.ci import glimmer_quant_reference as quant, glimmer_reference as bf16, glimmer_reference_artifact as actions
+from scripts.ci import glimmer_adapter_reference as adapter_ctrl, glimmer_model_snapshot as snapshots, glimmer_native as shared
+from scripts.ci import glimmer_pass_rules_rows as custody, glimmer_quant_native as guard, glimmer_quant_reference as quant
+from scripts.ci import glimmer_reference_artifact as actions
 from scripts.ci import model_inference_proofs as native
 from scripts.ci.glimmer_source_closure import SOURCE_CLOSURE_PATHS
 from scripts.ci.model_proof_inputs import assess_inputs, validate_contract
-from scripts.ci.model_proof_resources import REGISTERED_CUDA_CARDS, metadata_policy_payload
+from scripts.ci.model_proof_resources import metadata_policy_payload
 from scripts.ci.sensenova_loop_assets import digest, guarded, offline_environment, write
 from scripts.media_campaign_supervisor import SupervisionError, canonical, load_policy, run_guarded, write_unaccepted_record
 from scripts.release.ensure_model_snapshot import runner_hub_cache
 
 SELECTION = 'glimmer-nvfp4-lora-native'
 SCHEMA = SELECTION + '-receipt-v1'
-CALLER, FIELD = reference.CALLER, reference.FIELD
+CALLER, FIELD = quant.CALLER_WORKFLOW, 'glimmer_qualification_request'
 WORKFLOW = f'.github/workflows/{SELECTION}.yml'
-REGISTRY = f'scripts/ci/{SELECTION}-proofs.json'
-CHILD = 'scripts/ci/glimmer_nvfp4_lora_grade.py'
-SOURCES = (WORKFLOW, REGISTRY, CHILD, 'scripts/ci/glimmer_nvfp4_lora_native.py', 'scripts/ci/model-inference-proofs.json')
-FIELDS = {'selection', 'source_sha', 'gpu', 'download_missing', 'reference'}
+REGISTRY = 'scripts/ci/model-inference-proofs.json'
+METHOD = 'scripts/ci/glimmer_nvfp4_lora_method.py'
+SOURCES = (WORKFLOW, REGISTRY, METHOD, 'scripts/ci/glimmer_nvfp4_lora_grade.py', 'scripts/ci/glimmer_nvfp4_lora_native.py')
+# The commit that locked the document and its code. The reference run has this source.
+LOCK_COMMIT = '39d086c158b2f76e0980d1268c0c233850c9ff10'
+LOCK = 'crates/llm/testdata/glimmer/nvfp4_lora_layers_v1.lock.json'
+ARITHMETIC = {f'scripts/ci/glimmer_nvfp4_lora{part}.py' for part in ('', '_steps', '_model')}
+REFERENCE = 'glimmer-nvfp4-lora-reference'
+BUILD, MODE, ADAPTERS = 'nvfp4', 'mixed-bf16kv', ('fixture', 'full')
 FQN = 'provider::glimmer::tests::glimmer_nvfp4_lora_layers'
 ROUNDING = 'gemv_and_cublaslt_errors_stay_inside_the_glimmer_bound'
 ENVIRONMENT = 'GLIMMER_NVFP4_LORA_'
-NATIVE_PLAN = 'glimmer-nvfp4-lora-native-plan-v1'  # The schema that the Rust test expects.
-PRODUCT_PATHS = {False: ('ordinary', 'dense'), True: ('fixed-order', 'stored')}  # Prompt rows, one-token rows.
 REFERENCE_FILES = {'receipt.json', 'report.json', 'places.jsonl', 'device.json'}
-STAGES = ('rounding', *tables.ADAPTERS, 'grading')
+STAGES = ('rounding', *ADAPTERS, 'grading')
 LOGS = {f'{stage}.{stream}.log' for stage in STAGES for stream in ('stdout', 'stderr')}
 OUTPUTS = LOGS | {'plan.json', 'rounding.json', 'fixture.runtime.json', 'full.runtime.json', 'graded.json', 'places.jsonl',
                   'report.json', 'device.json'}
 MAX_FILE = 64 * 1024**2
 
 
+# The locked files
+
+
+def object_bytes(command, data=b''):
+    return subprocess.run(['git', *command], cwd=ROOT, input=data, capture_output=True, check=True).stdout
+
+
+def locked_tree(tree):
+    """Write the locked files and the Python helpers of their commit to the new folder `tree`.
+
+    Git objects do not depend on the line-ending settings of this host. A batch file is checked out with CRLF everywhere,
+    and the lock has the digest of that form. A checkout without the commit fetches it, and its ID authenticates it.
+    """
+    lock = (ROOT / LOCK).read_bytes()
+    files = {name: value for name, value in json.loads(lock)['files'].items() if '#' not in name}
+    if subprocess.run(['git', 'cat-file', '-e', LOCK_COMMIT + '^{tree}'], cwd=ROOT, capture_output=True).returncode:
+        # Only a checkout of one commit stays shallow. In another repository a depth would cut the history of this commit.
+        single = object_bytes(['rev-list', '--count', '--max-count=2', 'HEAD']).strip() == b'1'
+        object_bytes(['fetch', '--quiet', '--no-tags', *(['--depth=1'] if single else []), 'origin', LOCK_COMMIT])
+    entries = {}
+    for entry in object_bytes(['ls-tree', '-r', '-z', LOCK_COMMIT]).decode('utf-8').split('\0')[:-1]:
+        (mode, _, blob), name = entry.split('\t')[0].split(), entry.split('\t')[1]
+        if name in files or name in (LOCK, CALLER) or name.startswith('scripts/') and name.endswith('.py'):
+            if mode not in ('100644', '100755'):
+                raise ValueError(f'{name} is not a regular file of the locked commit')
+            entries[name] = blob
+    data, at = object_bytes(['cat-file', '--batch'], '\n'.join([*entries.values(), '']).encode('ascii')), 0
+    for name, blob in entries.items():
+        end = data.index(b'\n', at)
+        found, kind, size = data[at:end].decode('ascii').split()
+        content, at = data[end+1:end+1+int(size)], end + int(size) + 2
+        if name.endswith('.cmd'):
+            content = content.replace(b'\n', b'\r\n')
+        if ((found, kind) != (blob, 'blob') or name in files and hashlib.sha256(content).hexdigest() != files[name]
+                or name == LOCK and content != lock):
+            raise ValueError(f'{name} of the locked commit differs from the lock')
+        target = tree / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        write_bytes(target, content)
+    if not {*files, LOCK, CALLER} <= set(entries):
+        raise ValueError('the locked commit lacks a locked file')
+    return tree
+
+
+def require_unchanged():
+    """The native tests, their inputs, the document and the arithmetic are still the locked ones. Shared helpers may differ."""
+    files = json.loads((ROOT / LOCK).read_bytes())['files']
+    for name in sorted(name for name in files if name.startswith('crates/') or name in ARITHMETIC):
+        if not (ROOT / name).is_file() or digest(ROOT / name) != files[name]:
+            raise ValueError(f'{name} changed after the lock')
+
+
+def method(tree, command, **values):
+    """One conclusion from the locked files, in a process that cannot import a module of this checkout."""
+    result = subprocess.run([sys.executable, '-I', str(ROOT / METHOD), str(tree), command], input=json.dumps(values).encode('ascii'),
+                            env={key: value for key, value in os.environ.items() if key != 'GH_TOKEN'}, capture_output=True)
+    if result.returncode:
+        lines = result.stderr.decode('utf-8', 'replace').strip().splitlines() or ['no message']
+        raise ValueError(f'{command}: ' + lines[-1].removeprefix('ValueError: '))
+    return json.loads(result.stdout)
+
+
 # Request and plan
-
-
-def exact_request(request, source):
-    if (not isinstance(request, dict) or set(request) != FIELDS or request['selection'] != SELECTION
-            or not isinstance(source, str) or not re.fullmatch('[0-9a-f]{40}', source) or request['source_sha'] != source
-            or type(request['gpu']) is not int or request['gpu'] not in (0, 1) or request['download_missing'] is not True):
-        raise ValueError('the native NVFP4 LoRA check requires an exact source, GPU and reference receipt')
-    reference.adapter.validate_coordinate(request['reference'])
-    uuid, = [card for card, index in REGISTERED_CUDA_CARDS.items() if index == request['gpu']]
-    base = dict(bf16.POLICY, cudaDeviceUuid=uuid)
-    small = dict(base, childFootprintCapBytes=16*1024**3, childGpuCapBytes=8*1024**3)
-    return dict(rounding=small, fixture=base, full=base, grading=dict(base, deadlineSeconds=reference.DEADLINE))
 
 
 def proofs(root=ROOT):
     """The registered capture test and the registered accumulation test."""
-    document = json.loads((root / REGISTRY).read_bytes())
-    row, = document['proofs']
-    if (document['schema_version'], row['package'], row['fqn'], row['cargo_features'], row['expected_devices'], row['target_kind'],
-            row['execution_role'], row['builds']) != (1, 'candle-llm', FQN, ['cuda', 'model-inference-proof'], ['candle-cuda'], 'lib',
-                                                       'direct', [tables.BUILD]):
+    rows = json.loads((root / REGISTRY).read_bytes())
+    row, = [item for item in rows if (item['package'], item['fqn']) == ('candle-llm', FQN)]
+    rounding, = [item for item in rows if (item['package'], item['target'], item['fqn']) == ('candle-llm', 'nvfp4_gemv', ROUNDING)]
+    if (row['cargo_features'], row['expected_devices'], row['target_kind'], row['execution_role']) != (
+            ['cuda', 'model-inference-proof'], ['candle-cuda'], 'lib', 'direct'):
         raise ValueError('the registry differs from the native NVFP4 LoRA capture')
-    rounding, = [item for item in json.loads((root / 'scripts/ci/model-inference-proofs.json').read_bytes())
-                 if (item['package'], item['target'], item['fqn']) == ('candle-llm', 'nvfp4_gemv', ROUNDING)]
     for item in (row, rounding):
         validate_contract(item, required=True)
     return dict(layers=row, rounding=rounding)
@@ -99,25 +155,22 @@ def caller_route(text):
     return dict(call=call, queue=group)
 
 
-def plan_for_source(request, source):
+def plan_for_source(request, source, tree):
     """`source` is a verified revision and tree. A release replay passes the identity that it has checked."""
-    policies = exact_request(request, source['revision'])
-    files = reference.closure()
-    reference.require_lock(dict(rehearsal=False), files)
-    actions.verify_ancestry(request['reference']['source_sha'], source['revision'])
-    manifest, fmt = json.loads((ROOT / bf16.MODEL_FILES).read_bytes()), tables.fmt
-    factors = fmt.binding(tables.BUILD, tables.BUILD, fmt.FIXTURE_DIGESTS[tables.BUILD], manifest)
+    require_unchanged()
+    facts = method(tree, 'describe', request=request, source=source['revision'])
+    if request['reference']['source_sha'] != LOCK_COMMIT:
+        raise ValueError('the reference run has another source than the locked commit')
     sources = {name: digest(ROOT / name) for name in SOURCES}
     sources.update({name + '#git-object': shared.git('ls-tree', 'HEAD', '--', name) for name in SOURCE_CLOSURE_PATHS})
     sources[f'{CALLER}#{SELECTION}'] = quant.plan_sha256(caller_route((ROOT / CALLER).read_text(encoding='utf-8')))
-    return dict(schema=SELECTION + '-plan-v1', source=source, request=request, policies=policies, runner=native.RUNNERS['candle-cuda'],
-                files=files, native_files=sources, proofs=proofs(), model=fmt.model_for(tables.BUILD, manifest),
-                bf16_model=bf16.pinned_build(manifest), staged_model=snapshots.staged_model(tables.BUILD),
-                adapter=factors['adapter_digest'], full_adapter=tables.FULL_DIGEST)
+    return dict(schema=SELECTION + '-plan-v1', source=source, request=request, runner=native.RUNNERS['candle-cuda'], locked_commit=LOCK_COMMIT,
+                native_files=sources, proofs=proofs(), staged_model=snapshots.staged_model(BUILD), **facts)
 
 
 def plan(request, source):
-    return plan_for_source(request, native.repository_identity(source))
+    with tempfile.TemporaryDirectory() as folder:
+        return plan_for_source(request, native.repository_identity(source), locked_tree(Path(folder)))
 
 
 def require_caller(env, request, source):
@@ -133,6 +186,15 @@ def require_caller(env, request, source):
 
 
 # The passed reference run
+
+
+@contextmanager
+def published(members):
+    """The members of a verified artifact as files."""
+    with tempfile.TemporaryDirectory() as folder:
+        for name, data in members.items():
+            write_bytes(Path(folder) / name, data)
+        yield Path(folder)
 
 
 def download(coordinate, selection, expected, optional=()):
@@ -157,53 +219,10 @@ def download(coordinate, selection, expected, optional=()):
         return {name: archive.read(name) for name in names}
 
 
-def verify_reference(members, coordinate, files):
-    """The one reference run of exactly these locked files passed. Returns the digest of its receipt."""
-    receipt, report = json.loads(members['receipt.json']), json.loads(members['report.json'])
-    document = receipt['plan']
-    if ((receipt['schema'], receipt['accepted'], receipt['rehearsal'], receipt['run_id'], receipt['run_attempt'])
-            != (tables.SCHEMA, True, False, coordinate['run_id'], coordinate['run_attempt'])
-            or receipt['plan_sha256'] != quant.plan_sha256(document) or document['files'] != files
-            or document['request']['rehearsal'] is not False or document['source']['revision'] != coordinate['source_sha']
-            or receipt['report_sha256'] != hashlib.sha256(members['report.json']).hexdigest()
-            or tables.verdict(report['places']) != ([], receipt['exempt']) or receipt['failures'] != []):
-        raise ValueError('the reference run did not pass, or it belongs to other files')
-    return hashlib.sha256(members['receipt.json']).hexdigest()
-
-
-def fetch_reference(document):
+def fetch_reference(document, tree):
     coordinate = document['request']['reference']
-    return verify_reference(download(coordinate, reference.SELECTION, REFERENCE_FILES), coordinate, document['files'])
-
-
-# The operands and the plan of the native test
-
-
-def bf16_bytes(values):
-    """Little-endian BF16. Every probe value is exact, so a value that would be rounded is an error."""
-    out = bytearray()
-    for value in values:
-        single = struct.pack('<f', value)
-        if single[:2] != b'\0\0':
-            tables.fail('a probe operand is not a BF16 value')
-        out += single[2:]
-    return bytes(out)
-
-
-def probe_operands(name):
-    """The keys and values of check.probe_operands, which the grading child derives again with PyTorch."""
-    count = tables.PROBE[name][1]*2*128
-    data = hashlib.shake_256(f'glimmer-nvfp4-lora-probe-v1/{name}'.encode('utf-8')).digest(2*count)
-    def value(byte):
-        return byte % 255 - 127 if name.startswith('exact') else 1 + (byte % 128)/128
-    # One table for the 256 bytes, because the longest probe has 8.8 million values.
-    keys, values = ([bf16_bytes([make(byte)]) for byte in range(256)] for make in (lambda byte: (byte - 127.5)/64, value))
-    return b''.join(keys[byte] for byte in data[:count]), b''.join(values[byte] for byte in data[count:])
-
-
-def native_plan(document, adapter):
-    return dict(schema=NATIVE_PLAN, policy=document['policies'][adapter], adapter=document['adapter'],
-                full_adapter=document['full_adapter'], probe={name: [total, window or 0] for name, (_, total, window) in tables.PROBE.items()})
+    with published(download(coordinate, REFERENCE, REFERENCE_FILES)) as folder:
+        return method(tree, 'verify_reference', folder=str(folder), coordinate=coordinate, files=document['files'])
 
 
 # What the native runs must show
@@ -211,36 +230,15 @@ def native_plan(document, adapter):
 
 def stage_document(document, stage):
     """The view of one capture that the shared guards of the packed native proofs read."""
-    return dict(request=dict(backend='candle-cuda', build=tables.BUILD, mode=tables.MODE, policy=SELECTION, layer_residency='resident',
+    return dict(request=dict(backend='candle-cuda', build=BUILD, mode=MODE, policy=SELECTION, layer_residency='resident',
                              offload_policy='resident'),
                 model=document['model'], staged_model=document['staged_model'], proof=document['proofs']['layers'],
                 policy=document['policies'][stage], draft=None, adapter=document['adapter'])
 
 
-def verify_paths(adapter, paths):
-    """Prompt rows take the prompt path, and every later row takes the one-token path of production."""
-    cases = tables.frozen(adapter)
-    if not isinstance(paths, dict) or set(paths) != set(cases):
-        raise ValueError('the native run does not name the path of every case')
-    for name, case in cases.items():
-        at, prompt, total = 0, tables.prompt(case), len(case['position_ids'])
-        for forward in paths[name]:
-            single = at >= prompt
-            if (set(forward) != {'first', 'rows', 'products', 'attention'} or forward['first'] != at or type(forward['rows']) is not int
-                    or forward['rows'] < 1 or (forward['rows'] != 1 if single else at + forward['rows'] > prompt)
-                    or (forward['products'], forward['attention']) != PRODUCT_PATHS[single]):
-                raise ValueError(f'{adapter} {name} row {at} did not take the production path')
-            at += forward['rows']
-        if at != total:
-            raise ValueError(f'{adapter} {name} has rows without a path')
-
-
-def verify_runtime(document, adapter, runtime):
-    guard.verify_identity(stage_document(document, adapter), runtime)
-    expected = document['adapter' if adapter == 'fixture' else 'full_adapter'], len(tables.targets(adapter)), False
-    if (runtime['adapter_digest'], runtime['targets'], runtime['capture_changed_output']) != expected:
-        raise ValueError('the native run used another adapter, or the capture changed its output')
-    verify_paths(adapter, runtime['paths'])
+def verify_runtime(document, adapter, folder, tree):
+    guard.verify_identity(stage_document(document, adapter), json.loads((folder / f'{adapter}.runtime.json').read_bytes()))
+    method(tree, 'verify_runtime', document=document, adapter=adapter, folder=str(folder))
 
 
 def verify_rounding(table):
@@ -274,31 +272,23 @@ def verify_stage(document, stage, record, text):
     return dict(execution=execution, input_assessment=inputs)
 
 
-def judge(document, members):
+def judge(document, folder, tree):
     """Every conclusion that follows from the published files. The job and the release replay share it."""
-    def read(name):
-        return json.loads(members[name])
-    verify_rounding(read('rounding.json'))
-    for adapter in tables.ADAPTERS:
-        verify_runtime(document, adapter, read(f'{adapter}.runtime.json'))
-    verify_device(document, read('device.json'))
-    report, captured = read('report.json'), {adapter: set(tables.sizes(adapter)) for adapter in tables.ADAPTERS}
-    captured['probe'] = {f'{name}.{rows}' for name in tables.PROBE for rows in tables.PROBE_ROWS}
-    if report['schema'] != tables.SCHEMA or any(
-            set(report['files'][adapter]) != names or not all(re.fullmatch('[0-9a-f]{64}', value) for value in report['files'][adapter].values())
-            for adapter, names in captured.items()):
-        raise ValueError('the report does not name every captured file')
-    found, exempt = tables.verdict(report['places'])
-    return json.loads(canonical(dict(accepted=not found, failures=found, exempt=exempt, exempt_places=tables.exemptions(exempt),
-                                     captured_files=report['files'])))
+    verify_rounding(json.loads((folder / 'rounding.json').read_bytes()))
+    for adapter in ADAPTERS:
+        verify_runtime(document, adapter, folder, tree)
+    verify_device(document, json.loads((folder / 'device.json').read_bytes()))
+    return method(tree, 'judge', folder=str(folder))
 
 
-def verify_receipt(document, members, run, attempt, reference_sha):
+def verify_receipt(document, members, run, attempt, reference_sha, tree):
     """Replay everything that a published receipt states, except the captured operands, which are too large to publish."""
     receipt = json.loads(members['receipt.json'])
     files = {name: hashlib.sha256(data).hexdigest() for name, data in members.items() if name != 'receipt.json'}
+    with published(members) as folder:
+        result = judge(document, folder, tree)
     expected = dict(schema=SCHEMA, plan=document, plan_sha256=quant.plan_sha256(document), run_id=run, run_attempt=attempt,
-                    reference_receipt_sha256=reference_sha, files=files, **judge(document, members))
+                    reference_receipt_sha256=reference_sha, files=files, **result)
     if (set(receipt) != {*expected, 'toolchain', 'discovery', 'stages', 'grading'} or any(receipt[key] != value for key, value in expected.items())
             or members['plan.json'] != canonical(document) or set(receipt['stages']) != set(STAGES[:-1])
             or json.loads(members['graded.json']) != dict(source=document['source']['revision'], run_id=run, run_attempt=attempt)
@@ -316,13 +306,15 @@ def verify_receipt(document, members, run, attempt, reference_sha):
 
 def fetch_verified_receipt(coordinate, request, source):
     """For the release gate: `source` is the identity that it has checked against the current checkout."""
-    reference.adapter.validate_coordinate(coordinate)
-    document = plan_for_source(request, source)
-    if coordinate['source_sha'] != source['revision']:
-        raise ValueError('the native receipt has another source')
-    members = download(coordinate, SELECTION, OUTPUTS | {'receipt.json'})
-    return verify_receipt(document, members, coordinate['run_id'], coordinate['run_attempt'], fetch_reference(document)), \
-        hashlib.sha256(members['receipt.json']).hexdigest()
+    adapter_ctrl.validate_coordinate(coordinate)
+    with tempfile.TemporaryDirectory() as folder:
+        tree = locked_tree(Path(folder))
+        document = plan_for_source(request, source, tree)
+        if coordinate['source_sha'] != source['revision']:
+            raise ValueError('the native receipt has another source')
+        members = download(coordinate, SELECTION, OUTPUTS | {'receipt.json'})
+        receipt = verify_receipt(document, members, coordinate['run_id'], coordinate['run_attempt'], fetch_reference(document, tree), tree)
+    return receipt, hashlib.sha256(members['receipt.json']).hexdigest()
 
 
 # The job
@@ -367,24 +359,14 @@ def build(document, work, env):
     return compiled, records
 
 
-def keep_refused(found, captures, out):
-    """The operands of every place where native code was refused, so that its bound can be computed again."""
-    for line in found:
-        side, adapter, case, place = line.replace(':', '').split()[:4]
-        if side != 'native':
-            continue
-        stems = {place: [f'{case}.{place}']} if adapter == 'probe' else {'embedding': [f'{case}.0.input'], 'head': [f'{case}.head.', f'{case}.logits', f'{case}.{tables.DECODER_LAYERS-1}.tap']}
-        for path in captures[adapter].iterdir():
-            if path.name.startswith(tuple(stems.get(place, [f'{case}.{place}.']))):
-                target = out / 'refused' / adapter / path.name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                if not target.exists():
-                    shutil.copyfile(path, target)
-
-
 def marker_path(ledger, document):
     """The record that this source has a result for these locked files."""
     return ledger / f"nvfp4-lora-native-{quant.plan_sha256(document['files'])}-{document['source']['revision']}.json"
+
+
+def used_up(marker, run):
+    """Whether this run created the marker. Another run may have created it first."""
+    return marker.exists() and json.loads(marker.read_bytes()) == run
 
 
 def unused(marker):
@@ -405,7 +387,7 @@ def repeat(out, marker, run, stage):
     if has_result(out) and not marker.exists():
         write(marker, run)
     return dict(stage=stage, graded=(out / 'graded.json').exists(), kinds_missing=(out / 'missing.json').exists(),
-                marker_created=reference.used_up(marker, run), may_repeat=not marker.exists())
+                marker_created=used_up(marker, run), may_repeat=not marker.exists())
 
 
 def summary(result):
@@ -430,7 +412,7 @@ def execute(document):
     out = native.owned_output(temp / f'{SELECTION}-{run_id}-{attempt}', temp)
     run, stage, captures = dict(source=source, run_id=run_id, run_attempt=attempt), 'preparation', {}
     policies = {name: work / f'{name}-policy-input.json' for name in STAGES}
-    marker = marker_path(reference.custody.parent(os.environ), document)
+    marker = marker_path(custody.parent(os.environ), document)
 
     def keep(name):
         for stream in ('stdout', 'stderr'):
@@ -448,17 +430,13 @@ def execute(document):
 
     try:
         unused(marker)
-        reference_sha = fetch_reference(document)
+        tree = locked_tree(work / 'locked')
+        reference_sha = fetch_reference(document, tree)
         write_bytes(out / 'plan.json', canonical(document))
         snapshot = snapshots.stage(document['staged_model'])
-        adapters = dict(fixture=tables.fmt.DATA / 'peft' / tables.BUILD, full=work / 'full-adapter')
-        if tables.generate(adapters['full']) != tables.FULL_DIGEST:
-            raise ValueError('the generated adapter differs from its registered digest')
         probe = work / 'probe-operands'
-        probe.mkdir()
-        for name in tables.PROBE:
-            for key, data in zip('kv', probe_operands(name)):
-                write_bytes(probe / f'{name}.{key}', data)
+        ready = method(tree, 'prepare', document=document, full=str(work / 'full-adapter'), probe=str(probe))
+        adapters = ready['adapters']
         env = offline_environment()
         for key in [key for key in env if key.startswith(ENVIRONMENT)] + ['MODEL_INFERENCE_CASE_FQN']:
             env.pop(key, None)
@@ -479,39 +457,40 @@ def execute(document):
         stage = 'rounding'
         test('rounding', dict(GLIMMER_NVFP4_ROUNDING_OUTPUT=str(out / 'rounding.json')), None)
         verify_rounding(json.loads((out / 'rounding.json').read_bytes()))
-        for stage in tables.ADAPTERS:
+        for stage in ADAPTERS:
             output, native_file = work / stage, work / f'{stage}-native-plan.json'
             output.mkdir()
-            write(native_file, native_plan(document, stage))
+            write(native_file, ready['plans'][stage])
             values = dict(PLAN=native_file, ADAPTER=stage, MODEL=snapshot, ADAPTER_PATH=adapters[stage], OUTPUT=output, PROBE=probe)
             captures[stage] = output / 'capture'
-            test(stage, {ENVIRONMENT + key: str(value) for key, value in values.items()}, dict(model=str(snapshot), adapter=str(adapters[stage])))
+            test(stage, {ENVIRONMENT + key: str(value) for key, value in values.items()}, dict(model=str(snapshot), adapter=adapters[stage]))
             shutil.copyfile(output / 'runtime.json', out / f'{stage}.runtime.json')
-            verify_runtime(document, stage, json.loads((out / f'{stage}.runtime.json').read_bytes()))
+            verify_runtime(document, stage, out, tree)
         stage = 'grading'
         captures['probe'] = work / 'fixture/probe'
-        write(work / 'paths.json', dict(snapshot=str(snapshot), adapters={key: str(value) for key, value in adapters.items()},
+        write(work / 'paths.json', dict(snapshot=str(snapshot), adapters=adapters,
                                         captures={key: str(value) for key, value in captures.items()}, marker=str(marker), run=run))
-        argv = [sys.executable, '-I', str(ROOT / CHILD), str(out / 'plan.json'), str(work / 'paths.json'), str(out)]
+        argv = [sys.executable, '-I', str(ROOT / METHOD), str(tree), 'grade', str(out / 'plan.json'), str(work / 'paths.json'), str(out)]
         supervision = supervise('grading', argv, grading_environment())
-        reference.require_every_kind(out)
-        if not reference.used_up(marker, run):
+        if (out / 'missing.json').exists():
+            raise ValueError('no required place, nothing was graded: ' + '; '.join(json.loads((out / 'missing.json').read_bytes())))
+        if not used_up(marker, run):
             raise ValueError('the child graded values without its marker')
         quant.verify_source_bytes(snapshot, document['staged_model'], runner_hub_cache({}).resolve())
-        tables.verify_full(adapters['full'])
+        method(tree, 'verify_full', full=adapters['full'])
         if plan(request, source) != document or any(digest(Path(value['executable'])) != binaries[key] for key, value in compiled.items()):
             raise ValueError('the source or a compiled test changed during execution')
         members = {name: (out / name).read_bytes() for name in OUTPUTS}
-        result = judge(document, members)
+        result = judge(document, out, tree)
         write(out / 'receipt.json', dict(
             schema=SCHEMA, plan=document, plan_sha256=quant.plan_sha256(document), run_id=run_id, run_attempt=attempt,
             reference_receipt_sha256=reference_sha, files={name: hashlib.sha256(data).hexdigest() for name, data in members.items()}, **result,
             toolchain=toolchain, discovery=discovery, stages=stages, grading=dict(argv=argv, supervision=supervision)))
-        keep_refused(result['failures'], captures, out)
+        method(tree, 'keep_refused', failures=result['failures'], captures={key: str(value) for key, value in captures.items()}, out=str(out))
         with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as stream:
             stream.write(summary(result))
         members['receipt.json'] = (out / 'receipt.json').read_bytes()
-        verify_receipt(document, members, run_id, attempt, reference_sha)
+        verify_receipt(document, members, run_id, attempt, reference_sha, tree)
         if result['failures']:
             raise ValueError(f"the check refused native code {len(result['failures'])} times: {result['failures'][0]}")
     except Exception as error:
@@ -524,7 +503,7 @@ def execute(document):
         write(out / 'repeat.json', repeat(out, marker, run, stage))
         raise
     finally:
-        for path in [*captures.values(), work / 'full-adapter', work / 'probe-operands']:
+        for path in [*captures.values(), work / 'full-adapter', work / 'probe-operands', work / 'locked']:
             shutil.rmtree(path, ignore_errors=True)
         for path in sorted(work.glob('*.log')):
             print(path.name, path.read_text(encoding='utf-8', errors='replace')[-4000:], sep='\n')

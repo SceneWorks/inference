@@ -493,6 +493,10 @@ class GlimmerReleaseTests(unittest.TestCase):
                 check([deepcopy(target)], links)
         with self.assertRaisesRegex(ValueError, "layer check refused"):
             check([deepcopy(target)], [layer()], ValueError("layer check refused"))
+        for name in ("step_proofs", "attention_proofs", "older_mac_proofs"):
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "reused"):
+                gate._select_layers({"layer_proofs": [layer()], name: [attention(artifact_id=layer()["artifact_id"])]},
+                                    {("candle-cuda", "nvfp4", "mixed-bf16kv", None, digest): target})
         # The mode without an adapter, with a draft model, and the other NVFP4 mode keep their limits.
         for entry in (row("candle-cuda", "nvfp4", mode="mixed-bf16kv"), row("candle-cuda", "nvfp4", digest, "nvfp4", mode="mixed-bf16kv"),
                       row("candle-cuda", "nvfp4", digest, mode="mixed-nvfp4kv")):
@@ -512,7 +516,8 @@ class GlimmerReleaseTests(unittest.TestCase):
 
         def verify(seal="d" * 64, ordinary=logits, **change):
             adapter = dict(files={f"rows/target.{case}.logits.native.f32le": value for case, value in ordinary.items()})
-            receipt = dict(accepted=True, captured_files=dict(fixture={f"{case}.logits": value for case, value in logits.items()}), plan=dict(model=dict(repo=build["repository"], revision=build["revision"]), adapter=digest)) | change
+            receipt = dict(accepted=True, captured_files=dict(fixture={"short.0.input": "9" * 64, **{f"{case}.logits": value for case, value in logits.items()}}),
+                           plan=dict(model=dict(repo=build["repository"], revision=build["revision"]), adapter=digest)) | change
             with patch.object(native, "fetch_verified_receipt", return_value=(receipt, seal)) as fetch:
                 gate.layer_receipt(layer(), target, build, source, adapter)
             coordinate = {key: value for key, value in layer().items() if key not in ("request", "receipt_sha256")}
@@ -520,8 +525,9 @@ class GlimmerReleaseTests(unittest.TestCase):
         verify()
         # Every case counts: the ordinary run must have returned the logits that the layer check graded.
         for case in cases:
-            with self.assertRaisesRegex(ValueError, f"different logits, first {case}$"):
-                verify(ordinary=logits | {case: "f" * 64})
+            for ordinary in (logits | {case: "f" * 64}, {name: value for name, value in logits.items() if name != case}):
+                with self.assertRaisesRegex(ValueError, f"different logits, first {case}$"):
+                    verify(ordinary=ordinary)
         model = dict(repo=build["repository"], revision=build["revision"])
         for change in (dict(seal="e" * 64), dict(accepted=False), dict(accepted=1), dict(plan=dict(model=model, adapter="sha256:" + "0" * 64)),
                        dict(plan=dict(model=model | {"revision": SHA}, adapter=digest)), dict(plan=dict(model=model | {"repo": "x"}, adapter=digest))):

@@ -2,6 +2,7 @@
 
 Every number comes from the locked arithmetic in glimmer_nvfp4_lora_steps.py, on the operands that native code exported.
 This file adds only the first refused value of each native step, which section 11 asks to publish.
+glimmer_nvfp4_lora_method.py starts it, so that every scripts module comes from the locked files.
 """
 from __future__ import annotations
 
@@ -11,9 +12,6 @@ from pathlib import Path
 import sys
 from uuid import UUID
 import weakref
-
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
 
 import torch
 
@@ -159,7 +157,3 @@ def main(plan_path, paths_path, out):
         cuda=torch.version.cuda, compute_capability=list(cap), total_bytes=info.total_memory, tensor_count=len(weights),
         allocated_after_load_bytes=loaded, peak_allocated_bytes=torch.cuda.max_memory_allocated(),
         peak_reserved_bytes=torch.cuda.max_memory_reserved()))
-
-
-if __name__ == '__main__':
-    main(*(Path(arg) for arg in sys.argv[1:]))

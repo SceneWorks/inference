@@ -279,15 +279,17 @@ def layer_receipt(link, row, build, source, adapter):
     `adapter` is the replayed receipt of the ordinary adapter run, which only records its misses. Equal logits
     show that the layer check graded the same output.
     """
-    from scripts.ci import glimmer_nvfp4_lora as tables, glimmer_nvfp4_lora_native as native
+    from scripts.ci import glimmer_nvfp4_lora_native as native
     receipt, digest = native.fetch_verified_receipt(coordinate(link, packed=True), link["request"], source)
     require(digest == link["receipt_sha256"], "replayed layer check receipt digest differs")
     plan = receipt["plan"]
     require(receipt["accepted"] is True and plan["model"]["repo"] == build["repository"]
             and plan["model"]["revision"] == build["revision"] and plan["adapter"] == row["adapter_digest"],
             "the layer check refused native code, or it belongs to another base or adapter")
-    for case in tables.frozen("fixture"):
-        require(receipt["captured_files"]["fixture"][f"{case}.logits"] == adapter["files"][f"rows/target.{case}.logits.native.f32le"],
+    # The replay above has checked that the capture names exactly the outputs of the locked cases.
+    captured = receipt["captured_files"]["fixture"]
+    for case in sorted(name.removesuffix(".logits") for name in captured if name.endswith(".logits")):
+        require(captured[f"{case}.logits"] == adapter["files"].get(f"rows/target.{case}.logits.native.f32le"),
                 f"the layer check and the adapter proof have different logits, first {case}")
 
 
