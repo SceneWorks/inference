@@ -103,6 +103,30 @@ pub(crate) fn selector(hidden: &Array) {
     active(|c| c.save("selector_hidden".into(), hidden, hidden.shape()[0] as usize));
 }
 
+pub(super) fn start(end: usize) -> usize {
+    end.saturating_sub(g::SLIDING_WINDOW - 1)
+}
+
+/// The frozen target rows of `input` before `end`.
+pub(super) fn taps(input: &DraftInput, block: &BlockDraft, end: usize) -> Array {
+    let layers = [1, 13, 25, 37, 49];
+    let start = start(end);
+    let mut taps = Vec::with_capacity((end - start) * layers.len() * g::HIDDEN_SIZE);
+    for p in start..end {
+        for layer in layers {
+            for f in 0..g::HIDDEN_SIZE {
+                taps.push(input.tap(p, layer, f));
+            }
+        }
+    }
+    Array::from_slice(
+        &taps,
+        &[1, (end - start) as i32, block.config().tap_width() as i32],
+    )
+    .as_dtype(Dtype::Bfloat16)
+    .unwrap()
+}
+
 pub(super) fn draft(proof: &NativeProof, model: &CausalLm, block: &BlockDraft) {
     let BlockDraft::DFlash2(draft) = block else {
         panic!("expected DFlash2")
@@ -111,22 +135,8 @@ pub(super) fn draft(proof: &NativeProof, model: &CausalLm, block: &BlockDraft) {
     assert_eq!(block.config().target_layer_ids, layers);
     let input = DraftInput::new(proof.second_input);
     for (name, end, len, anchor) in input.cases {
-        let start = end.saturating_sub(g::SLIDING_WINDOW - 1);
-        let mut taps = Vec::with_capacity((end - start) * layers.len() * g::HIDDEN_SIZE);
-        for p in start..end {
-            for layer in layers {
-                for f in 0..g::HIDDEN_SIZE {
-                    taps.push(input.tap(p, layer, f));
-                }
-            }
-        }
-        let x = Array::from_slice(
-            &taps,
-            &[1, (end - start) as i32, block.config().tap_width() as i32],
-        )
-        .as_dtype(Dtype::Bfloat16)
-        .unwrap();
-        drop(taps);
+        let start = start(end);
+        let x = taps(&input, block, end);
         let mut ctx = block.new_context(start as i32);
         begin();
         block.append_context(&mut ctx, &x).unwrap();

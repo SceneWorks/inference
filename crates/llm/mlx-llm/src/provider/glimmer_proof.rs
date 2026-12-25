@@ -6,7 +6,6 @@ use crate::{
 };
 use core_llm::{glimmer as g, Channel, Content, Sampling, Speculative};
 
-#[cfg(feature = "model-inference-proof")]
 #[path = "../../../test-support/glimmer_native.rs"]
 pub(super) mod glimmer_native;
 #[cfg(feature = "model-inference-proof")]
@@ -18,6 +17,8 @@ mod quant_native;
 pub(super) mod reference;
 use reference::{Case, Reference};
 mod memory;
+// Without the proof feature only its fixture test uses the record.
+pub(super) mod record;
 
 /// The footprint caps of the BF16 adapter proof and of the BF16 draft proof, with or without the
 /// adapter. `memory` derives what each needs.
