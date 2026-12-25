@@ -152,10 +152,11 @@ fn products(proof: &NativeProof, model: &CausalLm, block: &BlockDraft) -> Vec<Va
         panic!("expected DFlash2")
     };
     let mut out = Vec::new();
-    for (case, end, len, anchor) in super::super::body::CASES {
+    let input = DraftInput::new(proof.second_input);
+    for (case, end, len, anchor) in input.cases {
         assert!(CASES.contains(&case));
         PRODUCTS.set(Some(Vec::new()));
-        let taps = super::super::body::taps(block, end);
+        let taps = super::super::body::taps(&input, block, end);
         let mut ctx = block.new_context(super::super::body::start(end) as i32);
         block.append_context(&mut ctx, &taps).unwrap();
         materialize_all(ctx.arrays()).unwrap();

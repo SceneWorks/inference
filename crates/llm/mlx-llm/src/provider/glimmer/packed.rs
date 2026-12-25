@@ -224,8 +224,9 @@ pub(in crate::provider) fn workspace(mode: Mode, active: usize, keys: u64) -> Op
             mlx_layers::attention::grouped_fp32_workspace(rows, keys, heads, kv_heads, dim)?,
         ]);
     }
-    // A prefill waits for the weight tiles of a matrix before the next one and for every K/V tile, so
-    // the tiles of one layer are alive at a time. A step reads the packed weights in place and holds a
+    // A prefill waits for the weight tiles of a matrix before the next one. Its global attention can
+    // leave up to seven K/V tiles unfinished while it builds the next, and all of them fit the
+    // attention bytes below. So the tiles of one layer are alive at a time. A step reads the packed weights in place and holds a
     // few layers' rows instead. Waiting frees a tile's buffers but leaves them in MLX's cache until the
     // periodic release. Tiles that repeat their size reuse them, and those of the last keys grow with
     // the reply. `drafted_steps_stay_inside_the_price` counts both.

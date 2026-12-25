@@ -80,14 +80,7 @@ pub(crate) fn check_live(demand: CarryDemand, device: &Device) -> Result<()> {
     let host = host_available()?;
     #[cfg(feature = "cuda")]
     if device.is_cuda() {
-        let cuda = device
-            .as_cuda_device()
-            .map_err(candle_gen::CandleError::from)?;
-        cuda.cuda_stream()
-            .context()
-            .bind_to_thread()
-            .map_err(|error| Error::Msg(error.to_string()))?;
-        let (free, total) = candle_gen::cuda_mempool::mem_info().ok_or_else(|| {
+        let memory = candle_gen::cuda_mempool::device_memory(device).ok_or_else(|| {
             Error::Unsupported(
                 "ltx: continuity could not read live CUDA memory availability".into(),
             )
@@ -95,8 +88,8 @@ pub(crate) fn check_live(demand: CarryDemand, device: &Device) -> Result<()> {
         demand.check(
             host,
             MemoryBudget {
-                total_bytes: total,
-                committed_bytes: total.saturating_sub(free),
+                total_bytes: memory.total,
+                committed_bytes: memory.total.saturating_sub(memory.usable),
                 reclaimable_bytes: 0,
                 reserved_headroom_bytes: 0,
             },

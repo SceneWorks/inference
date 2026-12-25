@@ -194,6 +194,20 @@ fn finish(mut t: Trainer, before: &str, rows: &mut Rows) {
     release(t);
 }
 
+/// The fused kernel sums in FP32. Its math record is only true while this holds.
+#[cfg(feature = "model-inference-proof")]
+fn verify_norm_accumulator() -> Result<()> {
+    use core_llm::math_record::{accumulates_f32, rms_probe};
+    let device = crate::device::select_glimmer_device()?;
+    for width in [g::HEAD_DIM, g::HIDDEN_SIZE] {
+        let x = Tensor::from_vec(rms_probe(width), (1, width), &device)?.to_dtype(DType::BF16)?;
+        let unit = Tensor::ones(width, DType::F32, &device)?;
+        let y = super::super::glimmer_rms::apply(&x, &unit, 1e-6)?;
+        assert!(accumulates_f32(values(&y)?[0]));
+    }
+    Ok(())
+}
+
 fn numerical(i: &Inputs) {
     {
         let device = crate::device::select_glimmer_device().unwrap();
@@ -205,6 +219,11 @@ fn numerical(i: &Inputs) {
         println!("Glimmer training attention tile grouping, mask and BF16 adjoints verified");
     }
     let p = i.numerical();
+    #[cfg(feature = "model-inference-proof")]
+    if i.pass_rules() {
+        verify_norm_accumulator().unwrap();
+        core_llm::math_record::begin();
+    }
     let mut rows = Rows::new();
     let t = Trainer::supervised(
         &i.root,
@@ -267,6 +286,10 @@ fn numerical(i: &Inputs) {
     t.optimize_group(staged, 4, 0.5, turns.iter().zip(p.advantages))
         .unwrap();
     finish(t, &frozen, &mut rows);
+    #[cfg(feature = "model-inference-proof")]
+    if i.pass_rules() {
+        i.write_math_record(core_llm::math_record::finish());
+    }
     i.write_numerical(rows);
 }
 

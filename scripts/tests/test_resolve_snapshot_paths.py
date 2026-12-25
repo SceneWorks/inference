@@ -21,6 +21,14 @@ REPORT_SCRIPT = "scripts/ci/report_runner_disk_headroom.sh"
 REPORT_SCRIPT_PATH = Path(__file__).resolve().parents[2] / REPORT_SCRIPT
 
 
+# SW-7611 packs Glimmer Q8 on either Mac that stores the LLM set. Only publishing needs the second label.
+GLIMMER_Q8_ROUTE = (
+    "${{ fromJSON(toJSON(fromJSON(inputs.glimmer_q8_request).publish) == 'true' && "
+    """'["self-hosted","macOS","ARM64","rw-llm","cv-validation"]' || """
+    """'["self-hosted","macOS","ARM64","rw-llm"]') }}"""
+)
+
+
 class ResolveTests(unittest.TestCase):
     def test_leading_tilde_resolves_against_the_runner_home(self) -> None:
         self.assertEqual(
@@ -78,6 +86,11 @@ class WorkflowWiringTests(unittest.TestCase):
         for name, job in self.workflow["jobs"].items():
             runs_on = job.get("runs-on") or []
             if "macOS" not in runs_on:
+                continue
+            if runs_on == GLIMMER_Q8_ROUTE:
+                # Its one variable is a model root, which stage_pinned_hub_snapshots.resolve_hub_root expands itself.
+                self.assertEqual((name, [key for key, value in job["env"].items() if "vars." in value]),
+                                 ("glimmer-q8", ["MODEL_PROOF_HUB_ROOT"]))
                 continue
             names = {
                 key
@@ -363,6 +376,12 @@ def weight_set_label_errors(workflow: dict) -> list[str]:
 
     for name, job in macos.items():
         runs_on = job.get("runs-on") or []
+        if name == "glimmer-q8":
+            if runs_on != GLIMMER_Q8_ROUTE or job.get("if") != (
+                "github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-q8'"
+            ):
+                errors.append(f"{name} changed its bounded weight-set dispatch route")
+            continue
         if name == "mlx-qwen-image-2-1":
             # Expand only this exact dispatch choice. Other expressions still fail below.
             expected = ["self-hosted", "macOS", "ARM64",

@@ -4,9 +4,8 @@
 use super::{validate_blocks, Error, Execution, Matrix, Result};
 use crate::attention::EAGER_ATTN_QUERY_CHUNK_SIZE as TOKENS;
 use candle_core::{quantized::QTensor, DType, Device, Tensor};
-use candle_quant_kernels::moe_gemv::{IndexedExperts, MoeRows};
+use candle_quant_kernels::block_gemv;
 use core_llm::glimmer::{HIDDEN_SIZE as K, INTERMEDIATE_SIZE as N};
-use std::sync::Arc;
 
 /// The manual operator diagnostic observes the actual FP32 accumulator
 /// before the ordinary BF16 cast. A full-width result identifies GEMV.
@@ -23,11 +22,10 @@ pub fn w8a16_witness(witness: Option<W8A16Witness>) {
     WITNESS.with(|slot| assert_ne!(slot.replace(witness).is_some(), witness.is_some()));
 }
 
-const DECODE_ROWS: usize = 8;
+/// Rows the fixed-order product serves in one launch. Longer inputs are prefill tiles.
+const DECODE_ROWS: usize = block_gemv::MAX_ROWS;
 const OUTPUT_ROWS: usize = 1024;
 
-/// One packed pointer and the fixed zero indices used by the indexed GEMV.
-pub const W8A16_AUX_BYTES: u64 = (8 + DECODE_ROWS * 4) as u64;
 /// Temporary tensor bytes per active projection, excluding the returned
 /// output and any allocator or cuBLAS overhead. Prefill dominates decode.
 pub const W8A16_WORKSPACE_BYTES: u64 =
@@ -36,21 +34,14 @@ pub const W8A16_WORKSPACE_BYTES: u64 =
 #[cfg(feature = "cuda")]
 pub(super) fn require(dev: &candle_core::CudaDevice) -> Result<()> {
     use candle_core::cuda_backend::kernels;
-    use candle_quant_kernels::{device_compute_cap, moe_gemv::MOE_GEMV_SRC};
+    use candle_quant_kernels::device_compute_cap;
     if device_compute_cap(dev).map_err(Error::Unsupported)? < (8, 0) {
         return Err(Error::Unsupported(
             "Glimmer W8A16 requires BF16 CUDA".into(),
         ));
     }
     require_fp32()?;
-    let module = MOE_GEMV_SRC
-        .compiled(dev)
-        .map_err(|e| Error::Unsupported(e.to_string()))?;
-    for dtype in ["f32", "bf16", "f16"] {
-        module
-            .function(&format!("moe_gemv_q8_0_{dtype}"))
-            .map_err(|e| Error::Unsupported(e.to_string()))?;
-    }
+    block_gemv::require(dev).map_err(|e| Error::Unsupported(e.to_string()))?;
     for (module, symbol) in [
         (&kernels::QUANTIZED, "dequantize_block_q8_0_f32"),
         (&kernels::FILL, "copy2d_bf16"),
@@ -97,9 +88,7 @@ fn check_rows(x: &Tensor) -> candle_core::Result<usize> {
 }
 
 pub(super) struct Linear {
-    matrix: Arc<QTensor>,
-    gemv: IndexedExperts,
-    indices: Tensor,
+    matrix: QTensor,
 }
 
 impl Linear {
@@ -116,18 +105,8 @@ impl Linear {
         }
         validate_blocks(matrix.name(), matrix.dims(), blocks)?;
         Execution::W8A16.require(device)?;
-        let matrix = Arc::new(crate::from_ggml_block_tensor(blocks, device)?);
-        // One entry selects this projection for every input row. The
-        // Q8Dequant kernel reads the same resident blocks in registers.
-        let gemv = IndexedExperts::ggml(std::slice::from_ref(&matrix), true)
-            .map_err(|e| Error::Unsupported(e.to_string()))?;
-        gemv.available()
-            .map_err(|e| Error::Unsupported(e.to_string()))?;
-        let indices = Tensor::zeros((DECODE_ROWS, 1), DType::U32, device)?;
         Ok(Self {
-            matrix,
-            gemv,
-            indices,
+            matrix: crate::from_ggml_block_tensor(blocks, device)?,
         })
     }
 
@@ -137,22 +116,20 @@ impl Linear {
         *shape.last_mut().unwrap() = N;
         let x = x.reshape((rows, K))?;
         if rows <= DECODE_ROWS {
-            let y = self
-                .gemv
-                .forward(
-                    &x.to_dtype(DType::F32)?,
-                    &self.indices.narrow(0, 0, rows)?,
-                    MoeRows::PerToken,
-                )
-                .map_err(candle_core::Error::wrap)?;
             #[cfg(feature = "model-inference-proof")]
             if let Some(observe) = WITNESS.with(std::cell::Cell::get) {
-                observe(&self.matrix, 0, &y.reshape((rows, N))?);
+                observe(
+                    &self.matrix,
+                    0,
+                    &block_gemv::q8_0_unrounded(&self.matrix, &x)?,
+                );
                 // Same data and width, changing only the kernel. The replay
                 // is never fed back into the model.
                 let _ = self.tiled(&x)?;
             }
-            return y.to_dtype(DType::BF16)?.reshape(shape);
+            // Each packed block is read once for all rows, and no row's bits
+            // depend on the others.
+            return block_gemv::q8_0(&self.matrix, &x)?.reshape(shape);
         }
         self.tiled(&x)?.reshape(shape)
     }
@@ -208,7 +185,6 @@ mod tests {
 
     #[test]
     fn bounded_workspace_and_tail_coverage() {
-        assert_eq!(W8A16_AUX_BYTES, 40);
         assert_eq!(W8A16_WORKSPACE_BYTES, 34 << 20);
         assert_eq!(tiles(257, TOKENS).collect::<Vec<_>>(), [(0, 256), (256, 1)]);
         let rows: Vec<_> = tiles(N, OUTPUT_ROWS).collect();

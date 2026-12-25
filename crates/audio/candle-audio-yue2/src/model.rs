@@ -1996,17 +1996,8 @@ fn effective_cuda_graph_budget(device: &Device, explicit: Option<u64>) -> Option
         .ok()
         .flatten();
     #[cfg(feature = "cuda")]
-    let live_free = if device.is_cuda() {
-        device.as_cuda_device().ok().and_then(|d| {
-            let stream = d.cuda_stream();
-            let context = stream.context();
-            context.bind_to_thread().ok()?;
-            let (free, _total) = context.mem_get_info().ok()?;
-            Some((free as u64).saturating_sub(256 * 1024 * 1024))
-        })
-    } else {
-        None
-    };
+    let live_free = candle_quant_kernels::cuda_mempool::device_memory(device)
+        .map(|memory| memory.usable.saturating_sub(256 * 1024 * 1024));
     #[cfg(not(feature = "cuda"))]
     let live_free: Option<u64> = {
         let _ = device;

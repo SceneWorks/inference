@@ -2055,14 +2055,12 @@ impl Ltx23PositionGrids {
     }
 }
 
-fn available_device_bytes() -> u64 {
+fn available_device_bytes(device: &Device) -> u64 {
     #[cfg(feature = "cuda")]
-    {
-        use candle_gen::candle_core::cuda_backend::cudarc::driver::result as cuda;
-        if let Ok((free, _)) = cuda::mem_get_info() {
-            return free as u64;
-        }
+    if let Some(memory) = candle_gen::cuda_mempool::device_memory(device) {
+        return memory.usable;
     }
+    let _ = device;
     // CPU/Metal tests use a conservative 64 GiB logical budget; production candle LTX is CUDA.
     64 * 1024 * 1024 * 1024
 }
@@ -3508,7 +3506,7 @@ impl FlowMatchTrainer for LtxTrainer {
             )));
         }
         if !req.config.gradient_checkpointing {
-            preflight_against_budget(&req.config, available_device_bytes())?;
+            preflight_against_budget(&req.config, available_device_bytes(&self.device))?;
         }
         // Epic 2123 E7: the depth-anchoring models on BOTH paths (no-op with nothing enabled), sized
         // by the route's own geometry (2.3 buckets / 2.5 prepared video grid).
@@ -3516,9 +3514,11 @@ impl FlowMatchTrainer for LtxTrainer {
             TrainingRoute::Ltx23 { .. } => preflight_aux_against_budget(
                 &req.config,
                 req.items.len(),
-                available_device_bytes(),
+                available_device_bytes(&self.device),
             )?,
-            TrainingRoute::Ltx25 { .. } => preflight_aux_ltx25(req, available_device_bytes())?,
+            TrainingRoute::Ltx25 { .. } => {
+                preflight_aux_ltx25(req, available_device_bytes(&self.device))?
+            }
         }
         if matches!(self.route, TrainingRoute::Ltx25 { .. }) {
             Ltx25ConditioningPlan::from_request(req)?;

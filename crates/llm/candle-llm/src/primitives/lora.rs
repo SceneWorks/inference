@@ -2,7 +2,7 @@
 //! native representation, then adds the residual before consuming the projection's output.
 use crate::candle_layers::adapt::{effective_lora_dtype, scaled_lora};
 use crate::error::{Error, Result};
-use crate::primitives::projection::WeightCensus;
+use crate::primitives::projection::{Products, WeightCensus};
 use candle_core::{DType, Tensor};
 use candle_quant_kernels::{IndexedExperts, MoeRows};
 
@@ -80,18 +80,29 @@ impl<const N: usize> LinearAdapters<N> {
 
     /// PEFT combines FP32 residuals with the base in FP32. Keep this distinct
     /// from the existing Qwen path, which casts the residual before adding.
+    /// Fixed-order products give each row of a block its one-row bits.
     pub fn add_peft(
         &self,
         index: usize,
         x: &Tensor,
         y: Tensor,
+        products: Products,
         #[cfg(test)] target: (usize, core_llm::adapter::glimmer::Projection),
     ) -> Result<Tensor> {
         match self.0.as_ref().and_then(|slots| slots[index].as_ref()) {
             Some(f) => {
-                let (result, _residual) = crate::candle_layers::adapt::add_peft_lora_with_residual(
-                    x, &y, &f.a, &f.b, f.scale,
-                )?;
+                let (result, _residual) = match products {
+                    Products::Ordinary => crate::candle_layers::adapt::add_peft_lora_with_residual(
+                        x, &y, &f.a, &f.b, f.scale,
+                    )?,
+                    Products::FixedOrder => candle_quant_kernels::block_gemv::peft_lora(
+                        x,
+                        &y,
+                        &f.a,
+                        &f.b,
+                        f.scale as f32,
+                    )?,
+                };
                 #[cfg(test)]
                 crate::glimmer_witness::adapter(target, x, &y, &_residual, &result);
                 #[cfg(all(test, feature = "model-inference-proof"))]

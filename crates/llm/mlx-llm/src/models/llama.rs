@@ -3908,6 +3908,7 @@ impl CausalLm {
         let mut pass = stream.open_pass(n_layers)?;
         for i in 0..n_layers {
             crate::layer_gate::before_layer(i)?;
+            crate::decode::cancel::check_prefill()?;
             let flush_window = (i + 1) % window == 0 || i + 1 == n_layers;
             stream.run_tiles_in_pass(&mut pass, &self.cfg, i, flush_window, |layer| {
                 for (n, (h, _)) in tiles.iter_mut().enumerate() {

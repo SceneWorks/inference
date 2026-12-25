@@ -1288,7 +1288,7 @@ def configure_native_darwin_build(env, rustc, *, root, system):
     flags += ["-C", "linker-flavor=ld64.lld", "-C", "linker=" + str(linker)]
     selected = env.copy()
     selected["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
-    for profile in ("DEV", "TEST", "RELEASE"):
+    for profile in ("DEV", "TEST"):
         selected[f"CARGO_PROFILE_{profile}_STRIP"] = "none"
         selected[f"CARGO_PROFILE_{profile}_BUILD_OVERRIDE_STRIP"] = "none"
     sdk, sdk_preflight = select_native_darwin_sdk(rustc, selected, root=root)

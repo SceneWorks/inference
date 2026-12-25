@@ -220,20 +220,20 @@ class SpeedProbe(unittest.TestCase):
         slot = root/'slot'
         slot.mkdir()
         test_binary = slot/'test'
-        test_binary.write_text('binary')
+        test_binary.write_text('binary', encoding='utf-8')
         reference = root/'reference'
         reference.mkdir()
 
         def discovery(argv, *, stdout_path, stderr_path, **_):
-            stdout_path.write_text('discovered\n')
-            stderr_path.write_text('')
+            stdout_path.write_text('discovered\n', encoding='utf-8')
+            stderr_path.write_text('', encoding='utf-8')
             return SimpleNamespace()
 
         def body(argv, backend, policy, work, env, label):
-            (work/'body.stdout.log').write_text('GLIMMER_SPEED_PROBE steps '+json.dumps(record()['generation']['steps'])+'\n')
-            (work/'body.stderr.log').write_text('')
+            (work/'body.stdout.log').write_text('GLIMMER_SPEED_PROBE steps '+json.dumps(record()['generation']['steps'])+'\n', encoding='utf-8')
+            (work/'body.stderr.log').write_text('', encoding='utf-8')
             child = native_record(doc, env['GLIMMER_NATIVE_PLAN_SHA256'], change)
-            (Path(env['GLIMMER_NATIVE_OUTPUT'])/'native.json').write_text(json.dumps(child, indent=2))
+            (Path(env['GLIMMER_NATIVE_OUTPUT'])/'native.json').write_text(json.dumps(child, indent=2), encoding='utf-8')
             return {}
 
         env = dict(RUNNER_TEMP=str(root), CARGO_TARGET_DIR=str(slot),
@@ -262,7 +262,7 @@ class SpeedProbe(unittest.TestCase):
             root = Path(folder).resolve()
             doc = self.execute(root)
             out = root/'glimmer-draft-native-7-1'
-            report = json.loads((out/'diagnostic.json').read_text())
+            report = json.loads((out/'diagnostic.json').read_text(encoding='utf-8'))
             self.assertEqual((report['schema'], report['accepted'], report['run_id'], report['request']), (probe.SCHEMA, False, 7, doc['request']))
             self.assertEqual(set(report['files']), g.BASE_OUTPUTS)
             self.assertEqual(report['result'], json.loads(json.dumps(probe.summarize(request(), generation()))))
@@ -283,9 +283,9 @@ class SpeedProbe(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.execute(root, change)
                 kept = root/'glimmer-draft-native-diagnostic-7-1'
-                self.assertIs(json.loads((kept/'unaccepted.json').read_text())['accepted'], False)
-                self.assertEqual(json.loads((kept/'native.json').read_text())['generation']['steps'], generation()['steps'])
-                line, = (kept/'body.stdout.log').read_text().splitlines()
+                self.assertIs(json.loads((kept/'unaccepted.json').read_text(encoding='utf-8'))['accepted'], False)
+                self.assertEqual(json.loads((kept/'native.json').read_text(encoding='utf-8'))['generation']['steps'], generation()['steps'])
+                line, = (kept/'body.stdout.log').read_text(encoding='utf-8').splitlines()
                 self.assertEqual(json.loads(line.removeprefix('GLIMMER_SPEED_PROBE steps ')), generation()['steps'])
                 self.assertFalse((root/'glimmer-draft-native-7-1/diagnostic.json').exists())
         body = (g.ROOT/speed.SOURCES[-1]).read_text(encoding='utf-8')

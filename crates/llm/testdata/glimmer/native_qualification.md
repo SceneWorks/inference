@@ -154,3 +154,28 @@ proof may qualify both kinds only when every raw and runtime proof for both
 components actually passed. There is no source-only or summary-only acceptance.
 The controller accepts a bounded native artifact (384 MiB), never embeds full
 checkpoint weights, and publishes separate unaccepted diagnostics on failure.
+
+## The v3 pass rules
+
+[pass_rules_v3.md](pass_rules_v3.md) defines new limits for the draft matrices and the
+adapter witnesses. The limits above stay in force until a request names sealed, valid v3 limits
+in the optional `pass_rules` field:
+
+```json
+"pass_rules": {"input": "first", "limits": {"draft": {"source_sha": "<commit>", "run_id": 1, "run_attempt": 1,
+               "artifact_id": 1, "artifact_sha256": "<64 lowercase hex digits>"}}}
+```
+
+- Name the limits of `draft`, `adapter` or both, exactly as the request uses them.
+- With `"limits": null` the job only records its rows and ends red without a verdict. Add the run to a committed
+  list `docs/evidence/glimmer/pass_rules_native_runs.json` with `scripts/ci/glimmer_pass_rules_grade.py describe`,
+  commit the list, run `grade`, and commit its `outcomes.json` beside the list as `pass_rules_native_outcomes.json`.
+- With `"input": "second"` the proof runs the confirmation input of section 10.2. Its limits must already be
+  sealed, and the run is always graded from the list.
+- A refusal stands for every later run of the same build. A proof job publishes it as the artifact
+  `glimmer-pass-rules-refusal`. To close it, add a `fixed` entry with the repairing commit to the outcomes file, or
+  confirm it on the second input.
+- When the campaign of one component failed its validation, the job reports the other component and the old verdict
+  of this one. It never accepts the run.
+
+The whole-model rows and the generation checks keep their own limits.

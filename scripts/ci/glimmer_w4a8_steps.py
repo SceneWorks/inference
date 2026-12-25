@@ -15,16 +15,22 @@ from scripts.ci import glimmer_w4a8_components as components
 from scripts.ci.model_inference_proofs import linked
 from scripts.media_campaign_supervisor import canonical
 
-SCHEMA = 'glimmer-w4a8-steps-v1'
-LAYERS = (0, 3, 49, 51)
-TAP = 49  # Also a whole-model tap: binds the captured rows to the ordinary output.
+SCHEMA = 'glimmer-w4a8-steps-v2'
+DECODER_LAYERS = 52
+LAYERS = (0, 3, 37, 49, 51)
+TAPS = artifact.fmt.TAP_LAYERS  # Whole-model taps bind the captured rows to the ordinary output.
 SPANS = {'short': ((0, 32), (129, 161)), 'window': ((2032, 2064), (2335, 2367)),
          'long': ((8192, 8224), (16368, 16400), (17135, 17167)), 'image': ((132, 164),),
          'video': ((149, 181),), 'tool': ((697, 729),), 'schema': ((183, 215),)}
+# Rows saved for every layer, so that each layer shows its own weights and scales.
+EVERY_LAYER = {'short': ((153, 161),)}
 WIDTHS = {key: width for key, width in components.WIDTHS.items() if key not in ('codes', 'scale')}
 HISTORY = ('k_rope', 'v')
 PACK = {'kv_codes': 256, 'kv_meta': 64}  # Bytes per token.
 INPUT = {key: before for key, (_, before) in components.PROJECTIONS.items()}
+# The final norm output and the activation of the output head, for every predictor row.
+HEAD = {'norm': 6656, 'codes': 6656, 'scale': 1}
+VOCABULARY = 202048
 KV_TILE = 256
 # Raw rows kept in the report: the last position of the long case, for each layer.
 SAMPLES = ('norm', 'k.codes', 'k.scale', 'k', 'k_norm', 'k_rope', 'v', 'q_norm', 'q_rope', 'attention')
@@ -48,13 +54,26 @@ def layer_global(layer):
     return layer % 4 == 3
 
 
+def layers(name):
+    return range(DECODER_LAYERS) if name in EVERY_LAYER else LAYERS
+
+
+def spans_of(name, layer):
+    return SPANS[name] if layer in LAYERS else EVERY_LAYER[name]
+
+
+def predictors(case):
+    return 1 + len(case['forced_ids'])
+
+
 def sizes(q4):
     """Every captured file and its byte length."""
     files = {}
     for name, case in frozen().items():
-        total, rows = len(case['position_ids']), sum(b-a for a, b in SPANS[name])
-        for layer in LAYERS:
-            stem = f'{name}.{layer}.'
+        total = len(case['position_ids'])
+        files.update({f'{name}.head.{key}': 2*width*predictors(case) for key, width in HEAD.items()})
+        for layer in layers(name):
+            rows, stem = sum(b-a for a, b in spans_of(name, layer)), f'{name}.{layer}.'
             files.update({stem+key: 2*width*(total if key in HISTORY else rows) for key, width in WIDTHS.items()})
             for key, before in INPUT.items():
                 files.update({f'{stem}{key}.codes': 2*WIDTHS[before]*rows, f'{stem}{key}.scale': 2*rows})
@@ -90,23 +109,57 @@ def verify_scratch(root):
         raise ValueError('W4A8 step runtime record changed')
 
 
+def row_names():
+    """Every whole-model matrix that the native proof also writes, in its order."""
+    return [f'{name}.{key}.native.f32le' for name, case in frozen().items() for key in artifact.matrix_shapes(case)]
+
+
 def verify_binding(plan, plan_sha, root):
-    """The capture belongs to this plan and to the ordinary whole-model rows beside it."""
+    """The capture belongs to this plan and to the ordinary whole-model rows beside it.
+
+    Returns the digest of each of those rows. The release check requires them in the native proof.
+    """
     native = artifact.read_json(root / 'native.json')
     if (native['plan_sha256'] != plan_sha or native['request'] != plan['request']
             or set(native['inputs']) != set(SPANS)):
         raise ValueError('W4A8 step capture belongs to another plan')
+    digests = {name: artifact.file_digest(root / name) for name in row_names()}
+    if {name: row['sha256'] for name, row in native['rows'].items()} != digests:
+        raise ValueError('W4A8 step run has other whole-model rows than it recorded')
+
+    def saved(name, layer, key, rows):
+        return (root / 'steps' / f'{name}.{layer}.{key}').read_bytes()[-rows*WIDTHS[key]*2:]
+
+    def same(whole, narrow):
+        # BF16 is the high half of its little-endian FP32 value.
+        return (len(whole) == 2*len(narrow) and not any(whole[::4]) and not any(whole[1::4])
+                and whole[2::4] == narrow[::2] and whole[3::4] == narrow[1::2])
+
     for name, case in frozen().items():
         observed = native['inputs'][name]
         if any(observed[key] != case[key] for key in ('input_ids', 'position_ids')):
             raise ValueError('W4A8 step capture used other inputs')
-        tail = (1 + len(case['forced_ids'])) * WIDTHS['tap'] * 2
-        saved = (root / 'steps' / f'{name}.{TAP}.tap').read_bytes()[-tail:]
-        whole = (root / f'{name}.tap{TAP}.native.f32le').read_bytes()
-        # BF16 is the high half of its little-endian FP32 value.
-        if (len(whole) != 2*tail or any(whole[::4]) or any(whole[1::4])
-                or whole[2::4] != saved[::2] or whole[3::4] != saved[1::2]):
-            raise ValueError('captured steps are not from the whole-model output: ' + name)
+        for layer in set(TAPS) & set(layers(name)):
+            if not same((root / f'{name}.tap{layer}.native.f32le').read_bytes(), saved(name, layer, 'tap', predictors(case))):
+                raise ValueError(f'captured steps are not from the whole-model output: {name} layer {layer}')
+        rows = sum(b-a for a, b in EVERY_LAYER.get(name, ()))
+        for layer in layers(name)[:-1] if rows else ():
+            if saved(name, layer, 'tap', rows) != saved(name, layer+1, 'input', rows):
+                raise ValueError(f'the input of {name} layer {layer+1} is not the output of layer {layer}')
+        if case['media']:
+            # The decoder reads the vision tower output that the whole-model proof limits.
+            whole = (root / f'{name}.projection.native.f32le').read_bytes()
+            rows, size = [row for start, stop in SPANS[name] for row in range(start, stop)], WIDTHS['input']*2
+            data = saved(name, 0, 'input', len(rows))
+            for index, row in enumerate(media_rows(case)):
+                at = rows.index(row)*size
+                if not same(whole[2*index*size:2*(index+1)*size], data[at:at+size]):
+                    raise ValueError(f'the input of {name} row {row} is not the vision tower output')
+    return digests
+
+
+def media_rows(case):
+    return [row for item in case['media'] for start, stop in item['token_ranges'] for row in range(start, stop)]
 
 
 def power(torch, exponent):
@@ -138,12 +191,12 @@ def differs(torch, actual, target):
     return ~(actual.double().reshape(target.shape) == target.double())
 
 
-def rms_limit(torch, x, eps, weight=None):
+def rms_limit(torch, x, eps, weight=None, offset=1):
     x = x.double()
     n = x.shape[-1]
     exact = x * (x.square().mean(-1, keepdim=True) + eps).rsqrt()
     if weight is not None:
-        exact = exact * (weight.double() + 1)
+        exact = exact * (weight.double() + offset)
     # n-1 adds, the mean factor and its product, epsilon and its add. Three more roundings follow.
     relative = (1-gamma(n+3))**-.5 * (1+MATH) * (1+U)**3 - 1
     return exact, exact.abs()*relative
@@ -349,6 +402,72 @@ def tally(bad):
     return [int(bad.sum()), bad.numel()]
 
 
+def check_embedding(q, ref, x, tokens):
+    """x holds the first decoder input of consecutive text tokens."""
+    torch, eps = q.torch, ref.text['rms_norm_eps']
+    embedded = ref.embedding(tokens)
+    limit = rms_limit(torch, embedded, eps)
+    wrong = q.rms(ref.embedding((tokens+1) % VOCABULARY), eps)
+    return dict(native=dict(input=tally(refused(torch, x, limit))),
+                reference=dict(input=tally(refused(torch, q.rms(embedded, eps), limit))),
+                controls={'next-token.input': tally(refused(torch, finite(wrong), limit))})
+
+
+def logit_limit(torch, head, multiplier, cap):
+    """FP32 logits of BF16 head outputs. No BF16 rounding follows.
+
+    The argument has four roundings: both constants and both products. For a relative error e,
+    tanh(z(1+e)) is within |e| of tanh(z), because tanh is concave above zero.
+    """
+    exact = cap * (head.double()*multiplier/cap).tanh()
+    return exact, exact.abs()*((1+gamma(4))*(1+MATH)*(1+U) - 1) + TINY
+
+
+def outside(actual, limit):
+    return ~((actual.double() - limit[0]).abs() <= limit[1])
+
+
+def check_head(q, ref, x):
+    """Final norm, output head, multiplier and cap of the predictor rows.
+
+    The head output is not captured. It is the BF16 value whose logit is closest, and that logit must match.
+    """
+    torch, cfg = q.torch, ref.text
+    eps, multiplier, cap = cfg['rms_norm_eps'], cfg['output_multiplier'], cfg['final_logit_softcapping']
+    weight = ref.weight('model.language_model.norm.weight')
+
+    def logits(head, factor):
+        return cap * (head.float()*factor/cap).tanh()
+
+    def recover(value):
+        return bf16(torch, (value.double()/cap).atanh() * cap/multiplier)
+
+    norm = rms_limit(torch, x['tap'], eps, weight, 0)
+    bound, size, wrong = projection(torch, q, ref, 'lm_head', x['codes'], x['scale'])
+    head, sealed = recover(x['logits']), ref.linear(x['norm'], 'lm_head')
+    codes, scale = q.per_token_int8(x['norm'])
+    normed = q.rms(x['tap'], eps, weight)
+    limit = logit_limit(torch, head, multiplier, cap)
+    rounded = bf16(torch, bound[0])
+    permitted, expected = rounding_limit(torch, bound[0], size, x['codes'].shape[-1])
+    # A multiplier rounded to BF16, and a norm that is one BF16 step per unit too large.
+    other = finite(logits(sealed, float(torch.tensor(multiplier).bfloat16())))
+    controls = {'norm-scaled.norm': tally(refused(torch, finite((normed.float()*(1+2**-7)).bfloat16()), norm)),
+                'multiplier-bf16.logits': tally(outside(other, logit_limit(torch, recover(other), multiplier, cap)))}
+    for control, (bad, factor) in wrong_activations(torch, x['norm']).items():
+        controls[f'{control}.head'] = tally(differs(torch, finite(bad), codes) | differs(torch, finite(factor), scale))
+    return dict(
+        native={'norm': tally(refused(torch, x['norm'], norm)), 'head': tally(refused(torch, head, bound)),
+                'logits': tally(outside(x['logits'], limit)), 'head.codes': tally(differs(torch, x['codes'], codes)),
+                'head.scale': tally(differs(torch, x['scale'], scale))},
+        reference={'norm': tally(refused(torch, normed, norm)), 'head': tally(refused(torch, sealed, bound)),
+                   'logits': tally(outside(logits(sealed, multiplier), logit_limit(torch, sealed, multiplier, cap)))},
+        controls=controls,
+        rounding={'head': dict(values=rounded.numel(), permitted=permitted, expected=expected,
+                               native=tally(differs(torch, head, rounded))[0], reference=tally(differs(torch, sealed, rounded))[0],
+                               controls={name: tally(differs(torch, finite(value), rounded))[0] for name, value in wrong.items()})})
+
+
 def check_span(q, ref, x, layer, start, history):
     """x holds the captured span rows; history holds every K and V row up to its end."""
     torch = q.torch
@@ -430,6 +549,26 @@ def load(q, folder, name, layer, q4):
     return x
 
 
+def check_ends(q, ref, folder, case):
+    """The decoder's first input from the token IDs, and the logits from its last output."""
+    torch, name = q.torch, case['name']
+    tokens, media = torch.tensor(case['input_ids'] + case['forced_ids'], device=q.DEVICE), set(media_rows(case))
+
+    def read(path, dtype, width):
+        return torch.frombuffer(bytearray(path.read_bytes()), dtype=dtype).reshape(-1, width).to(q.DEVICE)
+
+    first, embedding, saved = read(folder / f'{name}.0.input', torch.bfloat16, WIDTHS['input']), {}, 0
+    for start, stop in SPANS[name]:
+        rows = [row for row in range(start, stop) if row not in media]
+        embedding[f'{start}-{stop}'] = check_embedding(q, ref, first[[saved+row-start for row in rows]], tokens[rows])
+        saved += stop-start
+    x = {key: read(folder / f'{name}.head.{key}', torch.float16 if key == 'scale' else torch.bfloat16, width)
+         for key, width in HEAD.items()}
+    x['tap'] = read(folder / f'{name}.{LAYERS[-1]}.tap', torch.bfloat16, WIDTHS['tap'])[-predictors(case):]
+    x['logits'] = read(folder.parent / f'{name}.logits.native.f32le', torch.float32, VOCABULARY)
+    return dict(embedding=dict(spans=embedding), head=dict(spans=dict(predictors=check_head(q, ref, x))))
+
+
 def check_layer(q, ref, x, layer, spans):
     """One case and layer. K, V and their packed bytes hold every row, other steps only the spans."""
     history = tuple(x[key].reshape(len(x[key]), -1, 128) for key in HISTORY)
@@ -447,10 +586,21 @@ def check_layer(q, ref, x, layer, spans):
 def expected_counts(q4):
     """Every step and control that must have run, with its number of values."""
     result = {}
-    for name, spans in SPANS.items():
-        result[name] = {}
-        for layer in LAYERS:
-            packed, blocks = q4 and layer_global(layer), {}
+    for name, case in frozen().items():
+        width, media, rows = WIDTHS['input'], media_rows(case), predictors(case)
+        text = {f'{start}-{stop}': width*(stop-start - sum(start <= row < stop for row in media)) for start, stop in SPANS[name]}
+        logits = rows*VOCABULARY
+        result[name] = dict(
+            embedding=dict(spans={span: dict(native=dict(input=n), reference=dict(input=n), controls={'next-token.input': n})
+                                  for span, n in text.items()}),
+            head=dict(spans=dict(predictors=dict(
+                native={'norm': rows*width, 'head': logits, 'logits': logits, 'head.codes': rows*width, 'head.scale': rows},
+                reference={'norm': rows*width, 'head': logits, 'logits': logits},
+                controls={'norm-scaled.norm': rows*width, 'multiplier-bf16.logits': logits,
+                          'codes-truncated.head': rows*width, 'scale-128.head': rows*width},
+                rounding=dict(head=logits)))))
+        for layer in layers(name):
+            packed, spans, blocks = q4 and layer_global(layer), spans_of(name, layer), {}
             for start, stop in spans:
                 n = stop-start
                 steps = {key: n*width for key, width in WIDTHS.items() if key != 'input'}
@@ -466,7 +616,7 @@ def expected_counts(q4):
                                                  rounding={key: steps[key] for key in INPUT})
             result[name][str(layer)] = dict(spans=blocks)
             if packed:
-                total = spans[-1][1]
+                total = len(case['position_ids'])
                 result[name][str(layer)]['pack'] = dict(kv_codes=total*512, kv_scale=total*16, kv_offset=total*16)
     return result
 
@@ -503,10 +653,10 @@ def failures(cases, q4):
     expected = expected_counts(q4)
     if set(cases) != set(expected):
         raise ValueError('W4A8 step report lacks a case')
-    for name, layers in expected.items():
-        if set(cases[name]) != set(layers):
+    for name, blocks in expected.items():
+        if set(cases[name]) != set(blocks):
             raise ValueError('W4A8 step report lacks a layer')
-        for layer, counts in layers.items():
+        for layer, counts in blocks.items():
             actual = cases[name][layer]
             if set(actual) != set(counts) or set(actual['spans']) != set(counts['spans']):
                 raise ValueError('W4A8 step report lacks a span')
@@ -547,13 +697,14 @@ def verify_report(plan, report, plan_sha):
                   device_uuid=plan['policy']['cudaDeviceUuid'], mode=plan['request']['mode'])
     memory = ('peak_allocated_bytes', 'peak_reserved_bytes')
     q4 = plan['request']['mode'].endswith('-q4kv')
-    if (set(report) != {*fields, *memory, 'cases', 'failures', 'files', 'samples'} or report['accepted'] is not True
+    if (set(report) != {*fields, *memory, 'cases', 'failures', 'files', 'rows', 'samples'} or report['accepted'] is not True
             or any(report[key] != value for key, value in fields.items())
             or any(type(report[key]) is not int for key in memory)
             or not 0 < report[memory[0]] <= report[memory[1]] <= plan['policy']['childGpuCapBytes']):
         raise ValueError('wrong W4A8 step report identity')
     samples = {f'long.{layer}.{key}': size for layer in LAYERS for key, size in sample_sizes().items()}
-    if (set(report['files']) != set(sizes(q4)) or any(not re.fullmatch('[0-9a-f]{64}', value) for value in report['files'].values())
+    if (set(report['files']) != set(sizes(q4)) or set(report['rows']) != set(row_names())
+            or any(not re.fullmatch('[0-9a-f]{64}', value) for value in (*report['files'].values(), *report['rows'].values()))
             or {name: len(base64.b64decode(value, validate=True)) for name, value in report['samples'].items()} != samples
             or report['failures'] != dict(count=0, first=[])):
         raise ValueError('wrong W4A8 step report evidence')
@@ -564,23 +715,24 @@ def verify_report(plan, report, plan_sha):
 
 def main(plan, plan_sha, q, uuid, checkpoint, scratch, report_path):
     torch, mode = q.torch, plan['request']['mode']
-    verify_binding(plan, plan_sha, scratch)
+    rows = verify_binding(plan, plan_sha, scratch)
     cfg, weights, scalars, _, _ = checkpoint
     text = cfg['text_config']
     if any((text['layer_types'][i] == 'full_attention') != layer_global(i)
-           or bool(text['layer_rope_theta'][i]) == layer_global(i) for i in LAYERS):
+           or bool(text['layer_rope_theta'][i]) == layer_global(i) for i in range(DECODER_LAYERS)):
         raise ValueError('W4A8 step layers have another attention kind')
     ref = q.QuantReference(cfg, weights, torch.bfloat16, 'int4', mode, scalars)
     q4, cases = mode.endswith('-q4kv'), {}
     with torch.inference_mode():
-        for name, spans in SPANS.items():
-            cases[name] = {str(layer): check_layer(q, ref, load(q, scratch / 'steps', name, layer, q4), layer, spans)
-                           for layer in LAYERS}
+        for name, case in frozen().items():
+            cases[name] = check_ends(q, ref, scratch / 'steps', case) | {
+                str(layer): check_layer(q, ref, load(q, scratch / 'steps', name, layer, q4), layer, spans_of(name, layer))
+                for layer in layers(name)}
     found = failures(cases, q4)
     report = canonical(dict(
         schema=SCHEMA, accepted=not found, plan_sha256=plan_sha, device_uuid=uuid, mode=mode, torch=str(torch.__version__),
         peak_allocated_bytes=torch.cuda.max_memory_allocated(), peak_reserved_bytes=torch.cuda.max_memory_reserved(),
-        failures=dict(count=len(found), first=found[:100]), cases=cases, **evidence(scratch / 'steps', q4)))
+        failures=dict(count=len(found), first=found[:100]), cases=cases, rows=rows, **evidence(scratch / 'steps', q4)))
     if found:
         # A failed run keeps this log as an artifact, but no comparison file.
         sys.stdout.write(report.decode('ascii'))

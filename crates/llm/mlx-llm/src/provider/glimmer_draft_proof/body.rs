@@ -103,28 +103,19 @@ pub(crate) fn selector(hidden: &Array) {
     active(|c| c.save("selector_hidden".into(), hidden, hidden.shape()[0] as usize));
 }
 
-/// The frozen draft cases: name, context end, block rows and anchor.
-pub(super) const CASES: [(&str, usize, usize, i32); 3] = [
-    ("short", 11, 16, 2391),
-    ("budget", 37, 5, 51),
-    ("window", 2060, 16, 200008),
-];
-
 pub(super) fn start(end: usize) -> usize {
     end.saturating_sub(g::SLIDING_WINDOW - 1)
 }
 
-/// The frozen target rows before `end`.
-pub(super) fn taps(block: &BlockDraft, end: usize) -> Array {
+/// The frozen target rows of `input` before `end`.
+pub(super) fn taps(input: &DraftInput, block: &BlockDraft, end: usize) -> Array {
     let layers = [1, 13, 25, 37, 49];
     let start = start(end);
     let mut taps = Vec::with_capacity((end - start) * layers.len() * g::HIDDEN_SIZE);
     for p in start..end {
         for layer in layers {
             for f in 0..g::HIDDEN_SIZE {
-                taps.push(
-                    (((17 * p + 31 * layer + 13 * f + p * f % 97) % 257) as f32 - 128.) / 128.,
-                );
+                taps.push(input.tap(p, layer, f));
             }
         }
     }
@@ -142,9 +133,10 @@ pub(super) fn draft(proof: &NativeProof, model: &CausalLm, block: &BlockDraft) {
     };
     let layers = [1, 13, 25, 37, 49];
     assert_eq!(block.config().target_layer_ids, layers);
-    for (name, end, len, anchor) in CASES {
+    let input = DraftInput::new(proof.second_input);
+    for (name, end, len, anchor) in input.cases {
         let start = start(end);
-        let x = taps(block, end);
+        let x = taps(&input, block, end);
         let mut ctx = block.new_context(start as i32);
         begin();
         block.append_context(&mut ctx, &x).unwrap();
@@ -186,14 +178,8 @@ pub(super) fn draft(proof: &NativeProof, model: &CausalLm, block: &BlockDraft) {
                 &receivers,
             )
             .unwrap();
-        let frozen = std::fs::read(
-            proof
-                .draft_reference_path
-                .as_ref()
-                .unwrap()
-                .join(candidate_file),
-        )
-        .unwrap();
+        let frozen =
+            std::fs::read(proof.candidates_path.as_ref().unwrap().join(candidate_file)).unwrap();
         assert_eq!(frozen.len(), n * 16 * 4);
         let canonical = frozen
             .chunks_exact(4)

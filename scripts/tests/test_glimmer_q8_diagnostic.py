@@ -33,7 +33,7 @@ class CandleDiagnostic(unittest.TestCase):
         headers = d.adapter.fmt.quant.expected_headers("candle_q8")
         self.assertEqual(d.PACKED, sorted(n.removesuffix(".weight") for n, (dtype, _) in headers.items() if dtype == "U8"))
         self.assertEqual(len(d.PACKED), 104)
-        self.assertEqual(d.adapter.caller_route((d.ROOT / d.adapter.CALLER).read_text())["call"][0].strip(),
+        self.assertEqual(d.adapter.caller_route((d.ROOT / d.adapter.CALLER).read_text(encoding="utf-8"))["call"][0].strip(),
                          d.adapter.SELECTION + ":")
 
     def test_no_ordinary_acceptance_and_no_alternate_inputs(self):
@@ -47,7 +47,7 @@ class CandleDiagnostic(unittest.TestCase):
                 d.plan(self.req | changes, self.source)
 
     def test_only_the_manual_caller_can_select_the_diagnostic(self):
-        text = (d.ROOT / d.adapter.CALLER).read_text()
+        text = (d.ROOT / d.adapter.CALLER).read_text(encoding="utf-8")
         call = d.quant.mapping_block(text, "  " + d.NAME + ":")
         self.assertIn(f"    if: github.event_name == 'workflow_dispatch' && inputs.profile == '{d.NAME}'", call)
         self.assertIn(f"    uses: ./{d.WORKFLOW}", call)
@@ -59,11 +59,11 @@ class CandleDiagnostic(unittest.TestCase):
                        GITHUB_EVENT_NAME="workflow_dispatch",
                        GITHUB_WORKFLOW_REF=f"SceneWorks/inference/{d.adapter.CALLER}@refs/heads/story")
             inputs = {"profile": d.NAME, d.adapter.FIELD: json.dumps(self.req)}
-            path.write_text(json.dumps({"inputs": inputs}))
+            path.write_text(json.dumps({"inputs": inputs}), encoding="utf-8")
             d.require_caller(env, self.req, self.source)
             with self.assertRaises(ValueError):
                 d.require_caller(env | {"GITHUB_EVENT_NAME": "push"}, self.req, self.source)
-            path.write_text(json.dumps({"inputs": inputs | {"profile": d.adapter.SELECTION}}))
+            path.write_text(json.dumps({"inputs": inputs | {"profile": d.adapter.SELECTION}}), encoding="utf-8")
             with self.assertRaises(ValueError):
                 d.require_caller(env, self.req, self.source)
 
@@ -78,7 +78,7 @@ class CandleDiagnostic(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "inventory"):
                 d.report(root, {}, 1, 1, {}, None, None)
             observed = dict(supervision={}, accepted=True)
-            (root / "diagnostic.json").write_text(json.dumps(observed))
+            (root / "diagnostic.json").write_text(json.dumps(observed), encoding="utf-8")
             with (patch.object(d, "plan"), patch.object(d, "report", return_value=observed | {"accepted": False}),
                   self.assertRaisesRegex(ValueError, "raw replay")):
                 d.verify_directory(root, self.req, self.source, 1, 1, None, None)

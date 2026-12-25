@@ -107,7 +107,7 @@ class Nvfp4BodyDiagnosticTests(unittest.TestCase):
             self.assertEqual(rows[0]['relative_rmse'],0.)
             self.assertGreater(rows[1]['relative_rmse'],.08)
             self.assertEqual(body.matrix_summary(rows,body.fmt.limits_for('block_hidden'))['first_failed_row'],1)
-            output=path/'output';output.mkdir();file=output/'x.f32le';file.write_bytes(actual.read_bytes());(output/'native.json').write_text('{}')
+            output=path/'output';output.mkdir();file=output/'x.f32le';file.write_bytes(actual.read_bytes());(output/'native.json').write_text('{}', encoding='utf-8')
             child=dict(rows={file.name:dict(shape=[2,2],sha256=digest(file))})
             self.assertEqual(body.check_raw(output,child),16)
             (output/'foreign.raw').write_bytes(b'foreign')
@@ -117,7 +117,7 @@ class Nvfp4BodyDiagnosticTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d);document={body.FIELD:body.route('draft',request()),'request':request()};bindings={}
             plan=root/'plan.json';plan.write_bytes(body.canonical(document));rows=root/'rows';rows.mkdir()
-            (rows/'native.json').write_text('{}');(rows/'short.block_hidden.f32le').write_bytes(b'raw')
+            (rows/'native.json').write_text('{}', encoding='utf-8');(rows/'short.block_hidden.f32le').write_bytes(b'raw')
             with mock.patch.object(g,'reference_binding',return_value=bindings):
                 with self.assertRaisesRegex(ValueError,'only child digest metadata'):
                     body.evidence(root,document,{},bindings,digest(plan),[])

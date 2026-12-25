@@ -64,6 +64,64 @@ fn check_reference(root: Option<&Path>, coordinate: &Value, binding: &Value) -> 
     }
 }
 
+/// The draft fixture of one pass rule input: `(name, context end, block rows,
+/// anchor)` and the tap formula. The second input is fixed by section 10.2 of
+/// `pass_rules_v3.md`. The normal proof always uses the first.
+pub struct DraftInput {
+    pub cases: [(&'static str, usize, usize, i32); 3],
+    factors: [usize; 4],
+}
+
+impl DraftInput {
+    pub fn new(second: bool) -> Self {
+        let (anchors, factors) = if second {
+            ([1133, 6304, 200022], [19, 29, 11, 89])
+        } else {
+            ([2391, 51, 200008], [17, 31, 13, 97])
+        };
+        let [short, budget, window] = anchors;
+        Self {
+            cases: [
+                ("short", 11, 16, short),
+                ("budget", 37, 5, budget),
+                ("window", 2060, 16, window),
+            ],
+            factors,
+        }
+    }
+
+    pub fn tap(&self, row: usize, layer: usize, feature: usize) -> f32 {
+        let [p, l, f, m] = self.factors;
+        let code = (p * row + l * layer + f * feature + row * feature % m) % 257;
+        (code as f32 - 128.) / 128.
+    }
+}
+
+/// The second adapter witness prompt: case `short` without its first two tokens.
+pub fn second_witness_prompt(prompt: &[u32], forced: &[u32]) -> Result<Vec<u32>> {
+    let ids = prompt.get(2..).unwrap_or_default().to_vec();
+    let text: Vec<_> = ids.iter().chain(forced).map(u32::to_string).collect();
+    require(
+        ids.len() == 154
+            && core_llm::sha256_bytes_hex(text.join(",").as_bytes())
+                == "49c54e490549bfe12e518477ed5a362febf495acdd65f4c610e5d4d833aaf05d",
+        "the second adapter witness input changed",
+    )?;
+    Ok(ids)
+}
+
+/// Which pass rule input a request names. Without the field it is the first.
+fn second_input(request: &Value) -> Result<bool> {
+    match &request["pass_rules"] {
+        Value::Null => Ok(false),
+        rules => match rules["input"].as_str() {
+            Some("first") => Ok(false),
+            Some("second") => Ok(true),
+            _ => Err("unknown pass rule input".into()),
+        },
+    }
+}
+
 pub struct NativeProof {
     pub plan: Value,
     pub request: Value,
@@ -77,6 +135,10 @@ pub struct NativeProof {
     pub adapter_reference_path: Option<PathBuf>,
     pub adapted_bf16_reference_path: Option<PathBuf>,
     pub reference: Reference,
+    /// The run uses the second pass rule input. Its rows never qualify a proof.
+    pub second_input: bool,
+    /// The candidate IDs at which every implementation scores the selector.
+    pub candidates_path: Option<PathBuf>,
     output: PathBuf,
     plan_sha256: String,
     bindings: Value,
@@ -195,6 +257,14 @@ impl NativeProof {
                 )?,
             }
         }
+        let second_input = second_input(&request)?;
+        let rules = optional_path("GLIMMER_NATIVE_PASS_RULES")?;
+        require(
+            rules.is_some() == (second_input && draft_path.is_some())
+                && rules.as_deref().is_none_or(Path::is_dir),
+            "a second draft input needs the candidate IDs of its own campaign",
+        )?;
+        let candidates_path = rules.or_else(|| draft_reference_path.clone());
         let manifest = read(&bf16_reference_path.join("manifest.json"))?;
         let entries = manifest["cases"]
             .as_array()
@@ -238,6 +308,8 @@ impl NativeProof {
             adapter_reference_path,
             adapted_bf16_reference_path,
             reference: Reference { cases },
+            second_input,
+            candidates_path,
             output,
             plan_sha256,
             bindings,
@@ -552,4 +624,36 @@ pub(crate) fn plain_reason<'a>(
         .iter()
         .find(|s| s.as_str() == reason)
         .map(String::as_str)
+}
+
+#[test]
+fn glimmer_second_inputs_match_the_locked_document() {
+    let cases: Value =
+        serde_json::from_str(include_str!("../testdata/glimmer/reference_inputs.json")).unwrap();
+    let short = &cases[0];
+    assert_eq!(short["name"], "short");
+    let ids = |key: &str| serde_json::from_value::<Vec<u32>>(short[key].clone()).unwrap();
+    let (prompt, forced) = (ids("input_ids"), ids("forced_ids"));
+    let second = second_witness_prompt(&prompt, &forced).unwrap();
+    assert_eq!(second[0], 15651);
+    assert!(second_witness_prompt(&prompt[1..], &forced).is_err());
+    let (first, other) = (DraftInput::new(false), DraftInput::new(true));
+    let anchors = |input: &DraftInput| input.cases.map(|case| case.3);
+    assert_eq!(anchors(&first), [2391, 51, 200008]);
+    assert_eq!(anchors(&other), [1133, 6304, 200022]);
+    for (p, l, f) in [(0, 1, 0), (2059, 49, 6655), (12, 13, 200)] {
+        let a = (17 * p + 31 * l + 13 * f + (p * f) % 97) % 257;
+        let b = (19 * p + 29 * l + 11 * f + (p * f) % 89) % 257;
+        assert_eq!(first.tap(p, l, f), (a as f32 - 128.) / 128.);
+        assert_eq!(other.tap(p, l, f), (b as f32 - 128.) / 128.);
+    }
+    for (request, expected) in [
+        (json!({}), Some(false)),
+        (json!({"pass_rules":{"input":"first"}}), Some(false)),
+        (json!({"pass_rules":{"input":"second"}}), Some(true)),
+        (json!({"pass_rules":{"input":"third"}}), None),
+        (json!({"pass_rules":{}}), None),
+    ] {
+        assert_eq!(second_input(&request).ok(), expected);
+    }
 }
