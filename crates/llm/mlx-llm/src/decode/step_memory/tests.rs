@@ -84,8 +84,7 @@ impl Cache {
         self.free(live);
     }
 
-    /// An INT4 step submits a few layers and a few tiles of global keys ahead. A finished tile leaves
-    /// its buffers in the cache, and tiles differ in size.
+    /// An INT4 step submits a few layers ahead.
     fn int4_step(&mut self, mode: Mode, rows: u64, keys: u64, window: u64) {
         let Mode::Int4 { activation, kv } = mode else {
             unreachable!("not an INT4 build")
@@ -108,39 +107,11 @@ impl Cache {
             }
             products.extend([4, 2].map(|b| self.alloc(b * outputs)));
         }
-        // The whole tiles, then those that the rows of the block end in. A row decodes the part of a
-        // tile that its own step has; rows that see the whole tile share one decoding.
-        let cached = keys - rows;
-        let ahead = crate::primitives::kv_cache::glimmer_tiles_ahead(1, rows as usize);
-        let mut tiles = std::collections::VecDeque::new();
-        for first in (0..keys).step_by(KEYS as usize).filter(|_| kv == Kv::Int4) {
-            if tiles.len() > ahead {
-                self.free(tiles.pop_front().unwrap());
-            }
-            let seen: Vec<_> = (cached + 1..=keys)
-                .filter(|&end| end > first)
-                .map(|end| (end - first).min(KEYS))
-                .collect();
-            let mut decoded = seen.clone();
-            decoded.dedup();
-            let mut live = Vec::new();
-            for keys in decoded {
-                // K and V: codes, scales and offsets in one copy and in two, BF16 values, then both
-                // widened.
-                for bytes in [256, 64, 32, 32, 1024, 1024, 1024] {
-                    live.push(self.alloc(bytes * keys));
-                }
-            }
-            for keys in seen {
-                // Scores, masked and normalized, and the weights that multiply V.
-                for _ in 0..5 {
-                    live.push(self.alloc(128 * keys));
-                }
-            }
-            tiles.push_back(live);
-        }
+        // The sums between the two launches of a global attention. Of three layers one is global.
+        let sums = (kv == Kv::Int4)
+            .then(|| self.alloc(rows * mlx_layers::glimmer_attention::ROW_BYTES as u64));
         self.bf16_step(rows, keys, window);
-        self.free(tiles.into_iter().flatten().collect());
+        self.free(sums.into_iter().collect());
         self.free(products);
     }
 

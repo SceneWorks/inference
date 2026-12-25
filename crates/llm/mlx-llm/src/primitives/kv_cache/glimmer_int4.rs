@@ -154,8 +154,8 @@ fn pack(k: &Array, v: &Array) -> Result<(Array, Array)> {
 /// Live packed global rows. Drop after the step so the next append can
 /// donate the block buffers. A surviving view keeps copy-on-write semantics.
 pub struct GlimmerPackedKv {
-    codes: Array,
-    metadata: Array,
+    pub(super) codes: Array,
+    pub(super) metadata: Array,
 }
 
 impl GlimmerPackedKv {

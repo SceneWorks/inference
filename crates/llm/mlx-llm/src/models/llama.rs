@@ -6811,7 +6811,8 @@ mod tests {
     }
 
     /// The products are recorders; the CPU reads a few keys of zeros. The rows of a block decode the
-    /// keys of their own steps, so the tiles show whether the packed attention got the choice.
+    /// keys of their own steps, so the tiles show whether the packed attention got the choice. A lone
+    /// step, a block and a group choose the kernel that reads packed keys in place, a prompt does not.
     #[test]
     fn glimmer_int4_global_attention_takes_the_row_choice_of_its_layer() -> Result<()> {
         mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
@@ -6833,6 +6834,7 @@ mod tests {
                 (MaskNarrowing::CausalByRow, vec![0..255, 0..256, 256..257]),
                 (MaskNarrowing::Causal, vec![0..256, 256..257]),
             ] {
+                crate::primitives::kv_cache::take_in_place();
                 let mut cache = ContiguousKvCache::glimmer_int4_windows(vec![None]);
                 let prompt = Array::zeros::<half::bf16>(&[1, kv_heads, 254, dim])?;
                 cache.append_glimmer_global(0, &prompt, &prompt)?;
@@ -6852,6 +6854,40 @@ mod tests {
                 assert_eq!(out?.shape(), x.shape());
                 let decoded = ContiguousKvCache::take_decoded_tiles();
                 assert_eq!(decoded, tiles, "{narrowing:?}");
+                let block = narrowing == MaskNarrowing::CausalByRow;
+                assert_eq!(crate::primitives::kv_cache::take_in_place(), [block]);
+            }
+            let ropes = RopeTables::uniform(unread.clone(), unread.clone());
+            for group in 1..=3 {
+                let cache = || ContiguousKvCache::glimmer_int4_windows(vec![None]);
+                let mut caches: Vec<_> = (0..group).map(|_| cache()).collect();
+                let mut caches: Vec<_> = caches.iter_mut().map(|c| c as &mut dyn KvCache).collect();
+                let x = Array::zeros::<half::bf16>(&[group, 1, 8])?;
+                let (out, _) = glimmer_row_choice::record(|| {
+                    layer.forward_per_seq(&x, &ropes, &mut caches, 0)
+                });
+                assert_eq!(out?.shape(), x.shape());
+                let chosen = crate::primitives::kv_cache::take_in_place();
+                assert_eq!(chosen, vec![true; group as usize]);
+            }
+            let mut cache = ContiguousKvCache::glimmer_int4_windows(vec![None]);
+            let row = Array::zeros::<half::bf16>(&[1, 1, 8])?;
+            for step in 0..2 {
+                let (out, _) = glimmer_row_choice::record(|| {
+                    attention.forward(
+                        &row,
+                        &unread,
+                        &unread,
+                        AttnMask::Causal,
+                        MaskNarrowing::Causal,
+                        Some(&mut cache),
+                        0,
+                        &mut SharedKv::default(),
+                    )
+                });
+                assert_eq!(out?.shape(), row.shape());
+                let chosen = crate::primitives::kv_cache::take_in_place();
+                assert_eq!(chosen, [true], "step {step}");
             }
             Ok(())
         })

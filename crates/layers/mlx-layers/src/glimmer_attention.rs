@@ -1,0 +1,202 @@
+//! Glimmer's global attention over its packed Q4 K/V, read in place (SW-7683).
+//!
+//! Every query row of a decode step, a verified block or a group attends the keys of its own step in an
+//! order that only their count fixes (see the row contract in `glimmer_attention.metal`). So a row has
+//! the bits it has alone. A prompt's longer pieces keep the operations over unpacked key tiles.
+
+use std::cell::OnceCell;
+use std::thread::LocalKey;
+
+use core_llm::glimmer::{
+    int4::{KV_GROUP, KV_METADATA},
+    HEAD_DIM, KV_HEADS, NUM_HEADS,
+};
+use mlx_rs::{fast::MetalKernel, Array, Dtype, Stream};
+
+use crate::{Error, KernelLaunch, Result};
+
+const HEADER: &str = include_str!("glimmer_attention.metal");
+/// As in the kernel's source: the parts a row's keys are dealt to, what a part keeps for each head, and
+/// the heads of one SIMD group.
+const PARTS: usize = 128;
+const STATE: usize = HEAD_DIM + 2;
+const SHARED: usize = 4;
+const _: () = assert!(NUM_HEADS == 32 && KV_HEADS == 2 && HEAD_DIM == 128 && KV_GROUP == 32);
+
+/// What one row holds between the kernel's two launches.
+pub const ROW_BYTES: usize = NUM_HEADS * PARTS * STATE * size_of::<f32>();
+
+/// The pairs of a row and a key that one launch may take. By operation count that is below 0.1 s on an M5
+/// Max and 0.4 s on a base chip. MLX ends a command buffer once its inputs pass 40 Mi or 50 Mi elements,
+/// by the chip's class. A view of 160 Ki tokens passes both, so launches near this limit do not share a
+/// buffer, and those of fewer tokens are short.
+const LAUNCH_PAIRS: usize = 4 << 20;
+
+type KernelCell = OnceCell<std::result::Result<MetalKernel, String>>;
+
+thread_local! {
+    static PART: KernelCell = const { OnceCell::new() };
+    static JOIN: KernelCell = const { OnceCell::new() };
+}
+
+#[cfg(feature = "model-inference-proof")]
+thread_local! {
+    static BY_TILES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with the attention over unpacked key tiles that this kernel replaced. Only a proof that
+/// compares the two calls this.
+#[cfg(feature = "model-inference-proof")]
+pub fn by_tiles<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BY_TILES.set(self.0);
+        }
+    }
+    let _restore = Restore(BY_TILES.replace(true));
+    f()
+}
+
+/// Whether [`attention`] runs here. The CPU has no such kernel.
+pub fn available() -> bool {
+    #[cfg(feature = "model-inference-proof")]
+    if BY_TILES.get() {
+        return false;
+    }
+    crate::prism::stream_is_gpu(&Stream::task_local_or_default())
+}
+
+/// The rows of one launch whose last row sees `keys` keys, at most `most`.
+pub fn launch_rows(keys: usize, most: usize) -> usize {
+    (LAUNCH_PAIRS / keys.max(1)).clamp(1, most.max(1))
+}
+
+/// The attention of BF16 queries `[1, heads, rows, dim]` over the packed K/V of `tokens` positions: codes
+/// `[1, K/V heads, tokens, dim]` and the FP16 scale and offset of each group. The last row sees every
+/// position and each row before it one less. The result is rounded to `dtype`: BF16, or FP32 for the
+/// quotients themselves.
+pub fn attention(
+    q: &Array,
+    codes: &Array,
+    table: &Array,
+    scale: f32,
+    dtype: Dtype,
+) -> Result<Array> {
+    let (heads, kv_heads, dim) = (NUM_HEADS as i32, KV_HEADS as i32, HEAD_DIM as i32);
+    let rows = q.shape().get(2).copied().unwrap_or(0);
+    let tokens = codes.shape().get(2).copied().unwrap_or(0);
+    if rows <= 0
+        || rows > tokens
+        || q.shape() != [1, heads, rows, dim]
+        || codes.shape() != [1, kv_heads, tokens, dim]
+        || table.shape() != [1, kv_heads, tokens, KV_METADATA as i32]
+        || (q.dtype(), codes.dtype(), table.dtype())
+            != (Dtype::Bfloat16, Dtype::Uint8, Dtype::Float16)
+        || !matches!(dtype, Dtype::Bfloat16 | Dtype::Float32)
+    {
+        return Err("invalid packed Glimmer attention operands".into());
+    }
+    let scale = Array::from_f32(scale);
+    let parts = launch(
+        &PART,
+        "sceneworks_glimmer_attention_part",
+        (
+            &["q", "codes", "metadata", "scale"],
+            &[q, codes, table, &scale],
+        ),
+        "attention_part(q, q_strides, codes, codes_strides, metadata, metadata_strides, scale, \
+         q_shape[2], codes_shape[2], out, int(thread_position_in_grid.z) % PARTS, \
+         int(thread_position_in_grid.y), int(thread_position_in_grid.z) / PARTS, \
+         ushort(thread_index_in_simdgroup));",
+        (
+            vec![rows, heads, PARTS as i32, STATE as i32],
+            Dtype::Float32,
+        ),
+        // The SIMD groups of a thread group read the same keys.
+        [32, heads / SHARED as i32, rows * PARTS as i32],
+        [32, heads / SHARED as i32, 1],
+    )?;
+    launch(
+        &JOIN,
+        "sceneworks_glimmer_attention_join",
+        (&["parts"], &[&parts]),
+        "attention_join(parts, out, parts_shape[0], int(thread_position_in_grid.y), \
+         int(thread_position_in_grid.z) % HEADS, int(thread_position_in_grid.z) / HEADS, \
+         ushort(thread_index_in_simdgroup));",
+        (vec![1, heads, rows, dim], dtype),
+        [32, 4, rows * heads],
+        [32, 4, 1],
+    )
+}
+
+/// One launch on the current stream. The inputs keep their strides: K and V are a view of a buffer
+/// with room for later tokens, and a copy would cost what the kernel saves.
+fn launch(
+    cell: &'static LocalKey<KernelCell>,
+    name: &'static str,
+    (names, inputs): (&[&'static str], &[&Array]),
+    body: &'static str,
+    (shape, dtype): (Vec<i32>, Dtype),
+    grid: [i32; 3],
+    group: [i32; 3],
+) -> Result<Array> {
+    cell.with(|cell| {
+        let kernel = cell
+            .get_or_init(|| {
+                MetalKernel::with_options(name, names, &["out"], body, HEADER, false, false)
+                    .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|e| Error::Msg(format!("{name}: {e}")))?;
+        kernel
+            .apply()
+            .inputs(inputs.iter().copied())
+            .output_shape(shape, dtype)
+            .launch(name, inputs, grid, group)?
+            .run_device(Stream::task_local_or_default())?
+            .pop()
+            .ok_or_else(|| Error::Msg(format!("{name}: no output")))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_contexts_split_a_block_into_bounded_launches() {
+        assert_eq!(ROW_BYTES, 2_129_920);
+        for (keys, most, rows) in [
+            (1, 13, 13),
+            (17_161, 13, 13),
+            (1 << 19, 13, 8),
+            (1 << 20, 13, 4),
+            (1 << 30, 13, 1),
+            (9, 0, 1),
+        ] {
+            assert_eq!(launch_rows(keys, most), rows, "{keys} {most}");
+        }
+    }
+
+    /// Every operand is checked before the stream is, so this runs nothing.
+    #[test]
+    fn operands_of_another_layout_are_refused() -> Result<()> {
+        let q = |shape: &[i32]| Array::zeros::<half::bf16>(shape);
+        let codes = Array::zeros::<u8>(&[1, 2, 5, 128])?;
+        let table = Array::zeros::<half::f16>(&[1, 2, 5, 16])?;
+        let bf16 = Dtype::Bfloat16;
+        for shape in [
+            [1, 32, 6, 128],
+            [2, 32, 1, 128],
+            [1, 16, 1, 128],
+            [1, 32, 1, 64],
+        ] {
+            assert!(attention(&q(&shape)?, &codes, &table, 1., bf16).is_err());
+        }
+        let q = q(&[1, 32, 1, 128])?;
+        assert!(attention(&q, &table, &codes, 1., bf16).is_err());
+        assert!(attention(&q, &codes, &table, 1., Dtype::Float16).is_err());
+        Ok(())
+    }
+}
