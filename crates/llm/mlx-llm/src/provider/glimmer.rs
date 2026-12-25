@@ -1248,7 +1248,7 @@ mod tests {
                 out.unwrap();
                 assert_eq!((seen, end), (drafted, prompt), "{mode:?}");
             }
-            // A cancelled request runs no piece of the layer it has loaded.
+            // A cancelled request loads no further layer.
             let cancel = core_llm::CancelFlag::new();
             let _watch = crate::decode::cancel::watch_prefill(&cancel);
             let before = [stream.passes(), stream.layers_materialized()];
@@ -1268,11 +1268,12 @@ mod tests {
             );
             assert!(matches!(out, Err(crate::Error::Canceled)));
             assert_eq!(cache.offset(), 0);
-            assert_eq!([stream.passes(), stream.layers_materialized() - 1], before);
+            assert_eq!([stream.passes(), stream.layers_materialized()], before);
         };
         mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
             check(g::source::Mode::Bf16);
             check(g::source::Mode::MlxQ8);
+            int4_modes().into_iter().for_each(check);
         });
     }
 

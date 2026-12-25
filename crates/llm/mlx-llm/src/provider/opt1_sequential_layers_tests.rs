@@ -981,7 +981,8 @@ fn mlx_opt1_causal_vlm_starcoder_sequential_parity_and_observation() {
         }
     }
 
-    // 5. The same through Glimmer's prefill, with a draft that reads each piece's rows in order.
+    // 5. The same through Glimmer's prefill, with a draft that reads each piece's rows in order, for
+    //    pieces that share one pass and for the same pieces in two.
     {
         use crate::models::dflash2::tests::{tiny_config, tiny_draft_with};
         let mut config = tiny_config();
@@ -994,7 +995,7 @@ fn mlx_opt1_causal_vlm_starcoder_sequential_parity_and_observation() {
         let runtime = glimmer::Runtime::tiny_staged();
         let _pieces = crate::models::qwen35::qwen4::SmallPieces::begin();
         let ids: Vec<i32> = (0..1300).map(|i| i * 7 % 32).collect();
-        let [resident, sequential] = models.each_ref().map(|model| {
+        let run = |model: &CausalLm, segments: &[usize]| {
             let mut cache = model.new_cache();
             let mut prefill = glimmer::draft::Prefill {
                 draft: &draft,
@@ -1002,9 +1003,16 @@ fn mlx_opt1_causal_vlm_starcoder_sequential_parity_and_observation() {
                 captured: Vec::new(),
                 retain: false,
             };
-            let out = prefill
-                .segment(&runtime, model, &mut cache, &ids, &[], 0..ids.len())
-                .unwrap();
+            let mut out = None;
+            for range in segments.windows(2) {
+                let range = range[0]..range[1];
+                out = Some(
+                    prefill
+                        .segment(&runtime, model, &mut cache, &ids, &[], range)
+                        .unwrap(),
+                );
+            }
+            let out = out.unwrap();
             assert_eq!(cache.offset(), 1300);
             assert_eq!(prefill.context.next_position(), 1024);
             let hidden = out.hidden.unwrap();
@@ -1016,9 +1024,13 @@ fn mlx_opt1_causal_vlm_starcoder_sequential_parity_and_observation() {
             kept.into_iter()
                 .map(|a| to_f32_host(a).unwrap())
                 .collect::<Vec<_>>()
-        });
-        assert_eq!(models[1].stream_observation().unwrap().passes(), 1);
-        assert!(resident == sequential);
+        };
+        let stream = models[1].stream_observation().unwrap();
+        let resident = run(&models[0], &[0, 1300]);
+        assert!(run(&models[1], &[0, 1300]) == resident);
+        assert_eq!(stream.passes(), 1);
+        assert!(run(&models[1], &[0, 512, 1300]) == resident);
+        assert_eq!(stream.passes(), 3);
     }
 
     #[cfg(feature = "model-inference-proof")]
