@@ -457,7 +457,9 @@ fn glimmer_q8_prompt_attention_routes() -> Result<()> {
         return Ok(());
     }
     crate::model_inference_device::record_model_inference_device();
-    println!("\nMODEL_INFERENCE_BODY_COMPLETED {FQN}");
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED attention::q8_prompt_probe::glimmer_q8_prompt_attention_routes"
+    );
     Ok(())
 }
 
