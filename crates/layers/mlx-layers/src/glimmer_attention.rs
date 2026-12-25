@@ -179,6 +179,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_kernel_has_the_same_constants() {
+        for (name, value) in [
+            ("HEADS", NUM_HEADS),
+            ("KV_HEADS", KV_HEADS),
+            ("DIM", HEAD_DIM),
+            ("GROUP", KV_GROUP),
+            ("PARTS", PARTS),
+            ("SHARED", SHARED),
+        ] {
+            let line = format!("constant constexpr int {name} = {value};");
+            assert!(HEADER.contains(&line), "{line}");
+        }
+        assert!(HEADER.contains("int STATE = DIM + 2;"));
+    }
+
     /// Every operand is checked before the stream is, so this runs nothing.
     #[test]
     fn operands_of_another_layout_are_refused() -> Result<()> {
