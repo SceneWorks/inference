@@ -304,6 +304,40 @@ fn tool_components(
     serde_json::to_writer(scratch(proof, "components.json"), &observed).unwrap();
 }
 
+/// The rows of a pass that saves its steps. They must equal the ordinary rows of this load.
+struct Again<'a>(&'a NativeProof);
+
+impl TargetProof for Again<'_> {
+    fn inputs(&self, case: &Case, ids: &[u32], positions: &[u32], media: &[[usize; 2]]) {
+        case.verify_inputs(ids, positions, media).unwrap();
+    }
+    fn row(&self, case: &Case, key: &str, values: &[f32]) {
+        let name = format!("{}.{key}.native.f32le", case.name);
+        let ordinary = std::fs::read(self.0.output.join(&name)).unwrap();
+        assert!(
+            same_bits(&ordinary, values),
+            "the step capture changed {name}"
+        );
+    }
+}
+
+fn same_bits(ordinary: &[u8], values: &[f32]) -> bool {
+    ordinary.len() == 4 * values.len()
+        && ordinary
+            .chunks_exact(4)
+            .zip(values)
+            .all(|(a, b)| a == b.to_le_bytes())
+}
+
+#[test]
+fn a_captured_row_must_equal_the_ordinary_row_in_every_bit() {
+    let ordinary: Vec<u8> = [1f32, 0.].iter().flat_map(|v| v.to_le_bytes()).collect();
+    assert!(same_bits(&ordinary, &[1., 0.]));
+    for values in [&[1., -0.][..], &[1.0000001, 0.], &[1.], &[1., 0., 0.]] {
+        assert!(!same_bits(&ordinary, values), "{values:?}");
+    }
+}
+
 fn scratch(proof: &NativeProof, name: &str) -> std::fs::File {
     std::fs::OpenOptions::new()
         .write(true)
@@ -1530,6 +1564,16 @@ pub(super) fn run() {
     let runtime = provider.glimmer.as_ref().unwrap();
     let diagnostic = req["policy"] == "glimmer-w4a8-components-mlx-v1";
     let mut resident = Vec::new();
+    let steps = req["policy"]
+        .as_str()
+        .unwrap()
+        .starts_with("glimmer-w4a8-steps-mlx-")
+        .then(|| {
+        assert!(!layers.is_sequential() && !vision.is_sequential());
+        let root = proof.output.join("steps");
+        std::fs::create_dir(&root).unwrap();
+        root
+    });
     let generated = if rope_diagnostic {
         None
     } else if q8_diagnostic {
@@ -1565,17 +1609,29 @@ pub(super) fn run() {
             observe(&proof, case, model, runtime, prompt);
             assert_eq!(runtime.staged_loads.get() - before, expected);
             mlx_rs::memory::clear_cache();
+            if let Some(root) = &steps {
+                let prompt = g::Chat::new().encode(&input, &provider.tokenizer).unwrap();
+                crate::models::llama::glimmer_components::steps::capture(&case.name, root, || {
+                    observe(&Again(&proof), case, model, runtime, prompt)
+                });
+                mlx_rs::memory::clear_cache();
+            }
         }
-        for (name, least) in [("short", 2), ("window", 5)] {
-            let case = proof.reference.case(name).unwrap();
-            let (cold, launches) = mlx_layers::prompt_attention::count_launches(None, || {
-                super::restored_prefill(&provider, case)
-            });
-            assert_eq!(launches, prompt_launches(case.input_ids.len()));
-            println!("Glimmer {name} prefills launched the prompt kernel {launches} times");
-            resident.push((case, least, cold));
-        }
-        Some(generation(&provider, &proof.reference))
+        // The ordinary proof owns the generation and streaming checks. The step check claims none.
+        Some(if steps.is_some() {
+            Value::Null
+        } else {
+            for (name, least) in [("short", 2), ("window", 5)] {
+                let case = proof.reference.case(name).unwrap();
+                let (cold, launches) = mlx_layers::prompt_attention::count_launches(None, || {
+                    super::restored_prefill(&provider, case)
+                });
+                assert_eq!(launches, prompt_launches(case.input_ids.len()));
+                println!("Glimmer {name} prefills launched the prompt kernel {launches} times");
+                resident.push((case, least, cold));
+            }
+            generation(&provider, &proof.reference)
+        })
     };
     if let Some(stream) = provider.stream_observation() {
         assert!(stream.passes() > proof.reference.cases.len());
@@ -1604,7 +1660,7 @@ pub(super) fn run() {
         "config_sha256":base.config_sha256(),"device":"mlx-metal","local_kv":"bf16","global_kv":global,
         "activation":activation,"layer_residency":placement(layers.is_sequential()),"offload_policy":placement(vision.is_sequential())});
     if let Some(generated) = generated {
-        if !layers.is_sequential() {
+        if !layers.is_sequential() && steps.is_none() {
             drop(provider);
             mlx_rs::memory::clear_cache();
             let streamed = LlamaProvider::load_glimmer(&proof_spec(&proof.model_path), *mode);
