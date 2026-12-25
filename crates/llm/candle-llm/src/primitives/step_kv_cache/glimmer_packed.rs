@@ -82,9 +82,11 @@ impl KvLayout {
         batch: usize,
         capacity: usize,
     ) -> Result<usize> {
+        // Tests at the full width run the first layers of the model alone.
+        let some_layers = cfg!(test) && self.layers.len() < NUM_LAYERS;
         if config.tier() != tier
             || self.dtype != DType::BF16
-            || self.layers.len() != NUM_LAYERS
+            || (self.layers.len() != NUM_LAYERS && !some_layers)
             || batch == 0
             || !(1..=MAX_POSITION_EMBEDDINGS).contains(&capacity)
         {
