@@ -420,8 +420,12 @@ def verdict(report):
                     judged((adapter, control, layer, group_of(place, prompts)),
                            enough['focus' if kind in FOCUS else 'spread'], bad > 0, label)
                 elif kind in RARE:
-                    far = tally(result['moved'][control], counts['moved'][control], f'{where} {control}')
-                    judged((adapter, control, group_of(place, prompts)), far > 0, bad > 0, label)
+                    *far, largest = result['moved'][control]
+                    far = tally(far, counts['moved'][control], f'{where} {control}')
+                    if type(largest) is not float or not math.isfinite(largest) or (largest > 1) != (far > 0):
+                        fail(f'inconsistent movement of h: {where} {control}')
+                    judged((adapter, control, group_of(place, prompts)), far > 0, bad > 0,
+                           f'{label}, h moves by at most {largest:.3f} of both bounds')
                 elif not bad:
                     found.append(f'accepted {label}')
             same(result['rounding'], counts['rounding'], where)
@@ -435,7 +439,8 @@ def verdict(report):
                 if (any(type(value) is not int or not 0 <= value <= total for value in numbers)
                         or type(row['factor']) is not float or not 0 < row['factor'] < math.inf
                         or not isinstance(row['expected'], (int, float)) or not 0 <= row['expected'] < row['permitted']+1
-                        or steps.refusal(row['permitted']+1, row['expected']) > math.log(steps.REFUSAL)):
+                        or (row['permitted'] < total
+                            and steps.refusal(row['permitted']+1, row['expected']) > math.log(steps.REFUSAL))):
                     fail('wrong count: ' + label)
                 for side in ('native', 'reference'):
                     if row[side] > row['permitted']:

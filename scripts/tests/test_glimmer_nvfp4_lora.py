@@ -18,6 +18,7 @@ from unittest import mock
 from scripts.ci import glimmer_nvfp4_lora as tables
 from scripts.ci import glimmer_nvfp4_lora_reference as controller
 from scripts.ci import glimmer_w4a8_steps as steps
+from scripts.ci.glimmer_w4a8_steps import U, bf16
 
 SYNTHETIC = 'GLIMMER_NVFP4_LORA_SYNTHETIC'  # Set only in the child process that may import PyTorch.
 SOURCE = 'a' * 40
@@ -38,7 +39,7 @@ def passing():
                 result['rounding'][key] = dict(permitted=total//20, expected=total/250, factor=.3, native=1, reference=0,
                                                controls=dict.fromkeys(names, total//4))
             if 'moved' in counts:
-                result['moved'] = {name: [1, total] for name, total in counts['moved'].items()}
+                result['moved'] = {name: [1, total, 1.5] for name, total in counts['moved'].items()}
             result.update({name: [counts[name]]*2 for name in ('spread', 'focus') if name in counts})
             report[adapter][place] = result
     return report
@@ -153,7 +154,8 @@ class Tables(unittest.TestCase):
         place = 'short 26 156-161'
         for change in (lambda r: r['native'].pop('tap'), lambda r: r['native']['tap'].__setitem__(1, 7), lambda r: r['controls'].popitem(),
                        lambda r: r['rounding'].pop('q'), lambda r: r['rounding']['q'].update(expected=1e9), lambda r: r.pop('spread'),
-                       lambda r: r.pop('focus'), lambda r: r['moved'].popitem(), lambda r: r['moved']['a-tf32.q'].__setitem__(1, 7), lambda r: r['rounding']['q'].update(factor=0.), lambda r: r['rounding']['q'].pop('factor'),
+                       lambda r: r.pop('focus'), lambda r: r['moved'].popitem(), lambda r: r['moved']['a-tf32.q'].__setitem__(1, 7),
+                       lambda r: r['moved']['a-tf32.q'].__setitem__(2, .5), lambda r: r['moved']['a-tf32.q'].pop(), lambda r: r['rounding']['q'].update(factor=0.), lambda r: r['rounding']['q'].pop('factor'),
                        lambda r: r['native']['tap'].__setitem__(0, True), lambda r: r['rounding']['q']['controls'].popitem()):
             with self.assertRaisesRegex(ValueError, 'layer check'):
                 self.edited('full', place, change)
@@ -222,7 +224,7 @@ class Tables(unittest.TestCase):
             for place in ('short 4 153-156', 'short 9 156-161'):
                 report['full'][place] = row = deepcopy(report['full'][place])
                 row['focus'][0] = 7
-                row['moved']['a-tf32.down'][0] = row['moved']['a-bf16.down'][0] = 0
+                row['moved'].update({name: [0, row['moved'][name][1], .5] for name in ('a-tf32.down', 'a-bf16.down')})
                 row['controls']['a-tf32.down'][0] = 0
             row['rounding']['q'].update(factor=1.)
         found, exempt = self.verdict(change)
@@ -236,17 +238,27 @@ class Tables(unittest.TestCase):
         self.assertIn('extra-adapter', counts['fixture'])
         self.assertIn(f'| full | a-tf32 | {8*places-2} | 0 | 2 |', controller.summary(request(), found, exempt))
 
+    def test_a_place_that_permits_every_change_is_exempt_and_not_an_error(self):
+        place = 'short 26 156-161'
+        total = tables.expected('full')[place]['rounding']['q']
+        found, exempt = self.edited('full', place, lambda r: r['rounding']['q'].update(permitted=total, expected=.95*total))
+        self.assertEqual((found, len(exempt)), ([], 2))
+        with self.assertRaisesRegex(ValueError, 'wrong count'):
+            self.edited('full', place, lambda r: r['rounding']['q'].update(permitted=total-1, expected=.95*total))
+
     def test_only_the_movement_of_h_exempts_a_rounded_factor(self):
         place = 'short 4 153-156'
         for control in ('a-tf32.down', 'a-bf16.down'):
             def put(row, far, refused):
-                row['moved'][control][0], row['controls'][control][0] = far, refused
+                row['moved'][control] = [far, row['moved'][control][1], .5+far]
+                row['controls'][control][0] = refused
             # One value beyond both bounds: the place must refuse, and a count of 0 fails the run.
-            self.assertEqual(self.edited('full', place, lambda r: put(r, 1, 0)), ([f'accepted full {place} {control}: 0 of 19968'], []))
+            why = 'h moves by at most {:.3f} of both bounds'.format
+            self.assertEqual(self.edited('full', place, lambda r: put(r, 1, 0)), ([f'accepted full {place} {control}: 0 of 19968, {why(1.5)}'], []))
             self.assertEqual(self.edited('full', place, lambda r: put(r, 1, 5)), ([], []))
             # No such value: the place is exempt whatever the count is.
             for refused, end in ((0, 'accepted'), (5, 'refused anyway')):
-                self.assertEqual(self.edited('full', place, lambda r: put(r, 0, refused)), ([], [f'full {place} {control}: {refused} of 19968, {end}']))
+                self.assertEqual(self.edited('full', place, lambda r: put(r, 0, refused)), ([], [f'full {place} {control}: {refused} of 19968, {why(.5)}, {end}']))
 
             def still(report, keep, refused):
                 for name, row in report['full'].items():
@@ -456,7 +468,7 @@ class Synthetic(unittest.TestCase):
         a, b = torch.ones(2, 6)*.1, torch.ones(4, 2)*.1
         x = torch.ones(3, 6).bfloat16()
         self.assertEqual(check.judge(torch, x, (a, b, 1.), torch.full((3, 2), math.nan), torch.full((3, 4), math.nan)), [12, 12])
-        row = check.rounding(torch, (exact, exact*0), exact, 6, 1.5, exact.bfloat16(), exact.bfloat16(), {'sum-bf16': bad})
+        row = check.rounding(torch, (exact, exact*0), exact, 6, check.W4A16, 1.5, exact.bfloat16(), exact.bfloat16(), {'sum-bf16': bad})
         self.assertEqual(row['controls']['sum-bf16'], 12)
 
     def test_sealed_steps_pass_and_every_broken_version_is_refused(self):
@@ -560,18 +572,76 @@ class Synthetic(unittest.TestCase):
         # One input, one rank: the bound of h is 9*u*sqrt(2)*(abs(y) + norm(p)) = 18*sqrt(2)*u*y, so 1.52e-6 for y = 1.
         x, a = torch.ones(1, 1).bfloat16(), torch.ones(1, 1)
         for wrong, far in ((1 + 2.9e-6, 0), (1 + 3.2e-6, 1), (1 - 3.2e-6, 1)):
-            self.assertEqual(check.moved(torch, x, a, torch.full((1, 1), wrong)), [far, 1])
+            with mock.patch.object(check, 'rounded_a', lambda torch, a: {'a-tf32': torch.full((1, 1), wrong), 'a-bf16': a}):
+                self.assertEqual([check.moved(torch, x, a, name)[:2] for name in ('a-tf32', 'a-bf16')], [[far, 1], [0, 1]])
         random, seen = torch.Generator().manual_seed(3), {name: set() for name in tables.RARE}
         for _ in range(60):
             a = (torch.rand((2, 19968), generator=random)*2 - 1)*tables.AMPLITUDE
             b = (torch.rand((4, 2), generator=random)*2 - 1)*tables.AMPLITUDE
             x = torch.randn((3, 19968), generator=random).bfloat16()
             for name, wrong in check.rounded_a(torch, a).items():
-                far = check.moved(torch, x, a, wrong)[0]
+                far = check.moved(torch, x, a, name)[0]
                 seen[name].add(far > 0)
                 if far:
                     self.assertTrue(check.outside(x.float() @ wrong.T, check.h_limit(torch, x, a)).any())
         self.assertEqual(seen, {'a-bf16': {True}, 'a-tf32': {True, False}})
+
+    def test_lean_limit_against_hand_computed_chains(self):
+        torch, u = self.torch, 2.**-24
+        size, norm = torch.tensor([3., 0.], dtype=torch.float64), torch.tensor([0., 2.], dtype=torch.float64)
+        # Two chains of two instructions: shares 1/4 and 1/2, so squares 5/32 and s*(1-s) 7/32.
+        got = self.check.lean_limit(size, norm, 64, (16, 2))
+        wanted = [2*u*4*3*math.sqrt(5/32), 2*u*4*2*math.sqrt(7/32*64/63)]
+        for value, limit in zip(got.tolist(), wanted):
+            self.assertAlmostEqual(value/limit, 1, places=12)
+        self.assertEqual((self.check.W4A16, self.check.W4A4), ((16, 8), (64, 1)))
+
+    def test_reach_includes_the_lean(self):
+        # At y = norm = 1 and 6,656 inputs: 4*sqrt(6655)*2 + 6 = 659 without the lean, 869 with it, in units of 2^-24.
+        torch, midpoint = self.torch, 1 + 2**-8
+        exact = torch.tensor([midpoint - far*U for far in (640, 760, 840, 890)], dtype=torch.float64)
+        with mock.patch.object(steps, 'REFUSAL', 1.):  # No allowance beyond the values within reach.
+            self.assertEqual(self.check.rounding_limit(torch, exact, torch.ones_like(exact), 6656, self.check.W4A16)[0], 3)
+
+    def test_the_permitted_count_stops_at_the_number_of_values(self):
+        torch = self.torch
+        exact = torch.randn(768, generator=torch.Generator().manual_seed(2), dtype=torch.float64)*1e-3
+        permitted, expected = self.check.rounding_limit(torch, exact, torch.ones_like(exact), 19968, self.check.W4A4)
+        self.assertEqual(permitted, 768)
+        self.assertLessEqual(expected, 768)
+
+    def test_truncating_chains_stay_inside_the_count_and_a_rounded_sum_does_not(self):
+        torch, check = self.torch, self.check
+        random = torch.Generator().manual_seed(17)
+
+        def cut(value):
+            mantissa, exponent = torch.frexp(value)
+            return torch.ldexp((mantissa*2**24).trunc()/2**24, exponent)
+        for k, chains in ((4096, check.W4A16), (6656, check.W4A16), (6656, check.W4A4), (19968, check.W4A4)):
+            products, lanes = chains
+            # Products with a common sign lean most: nothing cancels.
+            for shift in (0., .5):
+                p = (torch.rand((3, 256, k), generator=random, dtype=torch.float64)-.5+shift).float().double()
+                p *= torch.exp2(torch.randint(-6, 3, (3, 256, k), generator=random).double())
+                exact, norm = p.sum(-1), p.square().sum(-1).sqrt()
+                groups = p.reshape(3, 256, -1, lanes, products).sum(-1)
+                lane = torch.zeros(3, 256, lanes, dtype=torch.float64)
+                for step in range(groups.shape[2]):
+                    lane = cut(lane + groups[:, :, step])
+                total = torch.zeros(3, 256, dtype=torch.float64)
+                for value in lane.unbind(-1):
+                    total = cut(total + value)
+                self.assertTrue(((total - exact).abs() <= U*4*math.sqrt(k-1)*(exact.abs()+norm)
+                                 + check.lean_limit(exact.abs(), norm, k, chains)).all())
+                scale = .0123
+                target = exact*scale
+                bound = target, target.abs()
+                native, wrong = bf16(torch, cut(total*scale)), bf16(torch, bf16(torch, total)*scale)
+                row = check.rounding(torch, bound, norm*scale, k, chains, scale, native, native, {'sum-bf16': wrong})
+                self.assertLessEqual(row['native'], row['permitted'])
+                if shift:
+                    self.assertLess(((total-exact)/exact).mean(), 0)
+                    self.assertGreater(row['controls']['sum-bf16'], row['permitted'])
 
     def test_attention_accepts_flushed_weights_and_counts_spread_queries(self):
         torch, check = self.torch, self.check

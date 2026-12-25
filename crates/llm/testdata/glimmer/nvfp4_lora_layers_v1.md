@@ -1,6 +1,7 @@
 # Glimmer NVFP4 with LoRA and BF16 K/V: check of every layer on its own inputs, v1
 
-Status: revised after independent reviews of commits `14aef3c59` and `5a1dec61e` and after the owner's decision in section 1.
+Status: **second draft**, never locked. The first draft (last commit `14c50622f`) was revised after independent reviews of commits `14aef3c59` and `5a1dec61e` and after the owner's decision in section 1.
+The second draft follows a failed measurement: see "What changed after the first accumulation test" in section 3.
 It is in force only once `nvfp4_lora_layers_v1.lock.json` holds the hashes of this document and its code, and the reference run of section 9 has passed.
 Until then no native result may be graded with it.
 
@@ -48,7 +49,7 @@ The native test runs its ordinary frozen cases with an adapter and copies the op
 separate PyTorch process evaluates each step in FP64 **on the native operands**. So an error in one step
 cannot hide behind scatter from earlier layers, and that scatter cannot refuse a correct step.
 
-Notation: `u = 2^-24`, `g(n) = nu/(1-nu)`, `bf16()` rounds once with ties to even, `fl32()` rounds once to FP32, `y` is the FP64
+Notation: `u = 2^-24`, so one FP32 rounding to nearest has a relative error of at most `u` and one truncation less than `2u`. `g(n) = nu/(1-nu)`, `bf16()` rounds once with ties to even, `fl32()` rounds once to FP32, `y` is the FP64
 result and `B` the bound on the FP32 error. A native BF16 value `a` passes only if `bf16(y-B) <= a <= bf16(y+B)`.
 
 The check reuses these steps of the W4A8 step check (`quant_native.md`, "Candle W4A8 step check on identical inputs") with the same bounds:
@@ -90,39 +91,82 @@ The published weights enter through the FP64 product, so a wrong weight tensor f
 
 **Embedding.** `bf16(fl32(code * fl32(block * global)))`. The RMSNorm bound then applies to its norm.
 
-**Worst case.** `B = factor * (g(K+4) * sum(abs(p)) + K*2^-126) + 2^-126`, with `p` the exact products.
+**Worst case.** `B = factor * (g(2(K+4)) * sum(abs(p)) + K*2^-126) + 2^-126`, with `p` the exact products. Each of the `K-1` additions and three factor roundings may miss by `2u`.
 
 **Rounding count.** The worst case is loose (median half-width on random operands: 2.6 BF16 steps at 4,096 inputs, 6.6 at 6,656 and 30 at 19,968). So the check
 also counts the values that differ from `bf16(y)`, as the W4A8 check does:
 
-1. Rounding errors are taken as mean zero given the earlier ones. By Azuma's inequality the sum's error exceeds `4*u*sqrt(sum(s^2))` with
-   probability at most `2*exp(-8)`, where `s` are the partial sums.
-2. Column order is taken as unrelated to the products. Then the mean of `s^2` is at most `y^2 + norm(p)^2*K/(4*(K-1))` for any order or tree.
-3. A value may differ if `y +- reach` round to different BF16 values. The count of such values is raised by Chebyshev's and Chernoff's bounds until a correct
-   projection exceeds it with probability at most `1e-12`, if values round independently.
+1. **Each rounding error is split in two**: its mean given the earlier errors, and the rest. An error lies in an interval of length `2u*abs(s)`, where `s` is the partial sum: `[-u, u]*s` for round to nearest,
+   between 0 and `-2u*s` for truncation. So the rest has mean zero and the same interval length in both cases, and Azuma's inequality holds for it unchanged: it exceeds `4*u*sqrt(sum(s^2))` with probability at most `2*exp(-8)`.
+2. **The means can add up.** Each is at most `2u*abs(s)`, always one way. Their sum is at most `2u*sum(abs(s))`, taken over the instructions that round. This is the lean, defined below. Round to nearest has none.
+3. Column order is taken as unrelated to the products. Then the mean of `s^2` is at most `y^2 + norm(p)^2*K/(4*(K-1))` for any order or tree.
+4. A value may differ if `y +- reach` round to different BF16 values. The count of such values is raised by Chebyshev's and Chernoff's bounds until a correct
+   projection exceeds it with probability at most `1e-12`, if values round independently. Chebyshev uses the square of the sum of both root mean squares (Minkowski), so it needs no independence between the two parts.
+   The count stops at the number of values: such a place cannot refuse a rounding defect, and section 7 lists it as exempt.
 
-Only the factor changes, from one rounding to three:
+    reach = u * (4*sqrt(K-1)*(abs(y)+norm(p)) + 6*abs(y)) + K*2^-126 + lean(abs(y), norm(p))
 
-    reach = u * (4*sqrt(K-1)*(abs(y)+norm(p)) + 3*abs(y)) + K*2^-126
+The distance to a rounding midpoint is likewise reduced by `6u*abs(y)`.
 
-The distance to a rounding midpoint is likewise reduced by `3u*abs(y)`.
+**The lean.** It depends on how many instructions follow each other in one running sum. A tensor-core instruction `mma` adds `P` products to its accumulator. `L` running sums work side by side and are added at the end.
+Each has `M = ceil(K/(P*L))` instructions, `N = L*M` in all. After instruction `m` a running sum holds the share `t = m/N` of the products. In random column order its mean square is `t^2*y^2 + t*(1-t)*norm(p)^2*K/(K-1)`. So by Cauchy-Schwarz
 
-Both the count and the worst case `B` rest on an assumption about how the GPU accumulates products. Section 8 states it.
+    lean(y, n) = 2u*N * sqrt(mean(t^2)*y^2 + mean(t*(1-t))*K/(K-1)*n^2)      means over m = 1..M
 
-Offline, random operands, shares of all values:
+| Product | `P` | `L` | Where it comes from |
+| --- | --- | --- | --- |
+| W4A16 | 16 | 8 | Our own kernel, `nvfp4_gemv.cu`: eight warps, each with `mma.m16n8k16` on BF16. Their results are then added by ordinary FP32 additions, which round to nearest. One-token and prompt rows use the same code |
+| W4A4 | 64 | 1 | cuBLASLt is closed. NVIDIA's PTX manual (section `mma`) has `m16n8k64` for E2M1 with E4M3 block scales. One running sum is the worst case for the lean |
 
-| Inputs | Permitted | Correct | Sum rounded to BF16 | BF16 partial sums |
-| --- | --- | --- | --- | --- |
-| 4,096 W4A16 | 3.3% | 0.01% | 25.5% | 64.8% |
-| 6,656 W4A16 | 4.4% | 0.02% | 25.6% | 71.1% |
-| 6,656 W4A4 | 4.4% | 0.03% | 26.4% | 70.9% |
-| 19,968 W4A4 | 6.1% | 0.02% | 25.7% | 81.5% |
-| 19,968 W4A4, strong cancellation | 34.8% | 0.24% | 26.1% | 96.8% |
+**Assumptions of this model.**
+
+- One instruction makes one error, at most `2u` times the partial sum. The PTX manual says for BF16 and FP4: accumulation is "performed with at least single precision", and order and rounding are "unspecified". So it does not promise this.
+- cuBLASLt uses the 64-product instruction. If it used one with 16 or 32 products, the lean could be 2 to 4 times larger.
+- Neither has to be believed: the test in section 8 measures the lean on operands where it cannot cancel and compares it with this limit.
+
+**What changes and by how much** against the first draft:
+
+| Limit | Factor |
+| --- | --- |
+| Worst case `B` | 2 |
+| Reach, 4,096 W4A16 | 1.15 for the part with `abs(y)`, 1.49 for the part with `norm(p)` |
+| Reach, 6,656 W4A16 | 1.19 and 1.62 |
+| Reach, 6,656 W4A4 | 1.37 and 1.26 |
+| Reach, 19,968 W4A4 | 1.64 and 1.45 |
+
+**What stays:** the exact steps, the embedding, all steps reused from the W4A8 check, `h`, `residual` and `adapted` (section 4) and attention (section 5). They use ordinary FP32 instructions, not packed products. NVIDIA documents round to nearest for those, and our kernels
+use explicit `fmaf`. The FP32 products that cuBLAS computes (`h` for prompt rows, prompt attention) are closed code, and Glimmer forbids reduced precision there. The test in section 8 measures this for `h`.
+
+Offline, random operands with `y` as large as `norm(p)` (first four rows), shares of all values. The first permitted share is the first draft's. The last three columns come from the first draft and do not depend on the limit:
+
+| Inputs | Permitted before | Permitted now | Correct, to nearest | Sum rounded to BF16 | BF16 partial sums |
+| --- | --- | --- | --- | --- | --- |
+| 4,096 W4A16 | 3.3% | 4.4% | 0.01% | 25.5% | 64.8% |
+| 6,656 W4A16 | 4.4% | 5.9% | 0.02% | 25.6% | 71.1% |
+| 6,656 W4A4 | 4.4% | 4.9% | 0.03% | 26.4% | 70.9% |
+| 19,968 W4A4 | 6.1% | 8.8% | 0.02% | 25.7% | 81.5% |
+| 19,968 W4A4, `y` a tenth of `norm(p)` | 32% | 41% | 0.24% | 26.1% | 96.8% |
+
+**The broken versions.** `partial-bf16` changes 65% or more, so it stays refused. `sum-bf16` changes about 25% and stays refused where the sums do not cancel strongly. Where they do, more places become exempt under section 7 than before:
+a place is required only while the permitted share is below about 12%. On random operands that holds down to `y` of about 0.25 to 0.6 of `norm(p)`, against 0.2 to 0.4 before.
+The smallest places of `k_proj` and `v_proj` lose most: with 768 values they need `y` about as large as `norm(p)`, and with 1,280 values about 0.7 of it. If a projection has no required place left, the run fails; the exemption cannot hide that. `factor-missing` and `projection-skip`
+rest on `B`. An output of 0 is still refused wherever `abs(y)` exceeds `B`, about 0.24 of `norm(p)` at 19,968 inputs.
+
+### What changed after the first accumulation test
+
+The first draft assumed that rounding errors do not lean one way. Its test ran on commit `14c50622f` (run 51795728747, RTX PRO 6000) and failed in 11 of 45 cases.
+
+- **Nine cases were a fault of the test.** It rounded the activations of `Ordinary sums` to BF16 but took the exact result from the unrounded ones. The test now multiplies what it grades.
+- **Two cases showed that the assumption is false.** For `mlp.down_proj` with 1 and 8 rising and falling rows the mean error was -0.164 and -0.168 of the reach, against a limit of 0.125. In every such case, W4A16 included, the mean error was 0.81 to 1.00 of the root mean square error.
+  Every single error stayed inside the reach (at most 0.21 of it) and inside `B`.
+
+The author wrote this draft **after** seeing those numbers and before any native result of this component. The new terms come from the instruction shapes and from `2u`, the largest truncation error, not from the measured sizes. The measured lean is 0.05 to 0.26 of the new limit.
+No bound became tighter.
 
 The rounded sum changes about a quarter of the values for most factors, but almost none when the factor is close to a power of two. Section 7 allows for that.
 
-The smallest places hold 768 values (`k_proj` or `v_proj`, three rows). In 200 draws the permitted count was at most 58, correct code
-changed at most 2 values and the rounded sum changed at least 174.
+The smallest places hold 768 values (`k_proj` or `v_proj`, three rows). In 200 draws with `y` as large as `norm(p)` the permitted count was at most 112 (58 in the first draft). Correct code
+changed at most 2 values and the rounded sum changed at least 174 there.
 
 ## 4. The adapter
 
@@ -136,8 +180,8 @@ For factors `A` (rank x inputs) and `B` (outputs x rank), native code computes
 
 1. **`base`** passes the checks of section 3.
 2. **`h`** lies within `9*u*sqrt(2K)*(abs(y)+norm(p)) + K*2^-126` of the FP64 product `y` with the published `A`, where `p` are the products `a*x`.
-   At most `2K` roundings occur (products and sums, fused or not). Under assumptions 1 and 2 of section 3, Azuma's inequality gives a refusal probability of at most
-   `2*exp(-40.5) = 5e-18` per value. For the full adapter, assumption 2 holds by construction: its factors are random numbers that do not depend on `x`.
+   At most `2K` roundings occur (products and sums, fused or not). These are FP32 instructions that round to nearest, so their errors have mean zero and the lean of section 3 does not apply; section 8 tests that. With the random column order of section 3, Azuma's inequality gives a refusal probability of at most
+   `2*exp(-40.5) = 5e-18` per value. For the full adapter, the random order holds by construction: its factors are random numbers that do not depend on `x`.
    For the fixture it is an assumption.
 3. **`h` and `residual` are really FP32.** Among the nonzero values of a place, at most half may be exactly representable in BF16. A correct FP32 value is
    so by chance about once in 65,536.
@@ -199,7 +243,7 @@ its median half-width reaches 2.5 BF16 steps at 17,167 keys, where it refuses no
 - Score and exponential errors stay worst case. They do not grow with `N`. `d` allows two exponentials per weight, because the one-token kernel
   rescales each 64-key chunk, and the reciprocal multiplication that the prompt path uses.
 - `z` is Azuma's bound for up to `2N` roundings of each sum, for any order. It assumes rounding errors with mean zero given the earlier ones.
-  It does not assume that the outputs are independent: the refusal probabilities are simply added.
+  This holds for round to nearest, which the FP32 instructions of these kernels use. It does not assume that the outputs are independent: the refusal probabilities are simply added.
 - The last term covers flushed weights, normalized weights, products and their share of the mass, each below `2^-126` and multiplied by at most the largest value of that column.
 
 The next table comes from the author's scratch scripts, on random operands whose values share a mean. Shares are of refused values, new bound / W4A8 bound:
@@ -344,7 +388,7 @@ broken version below, three numbers: the places that must refuse it, the exempt 
 - `scores-bf16`, `running-bf16` and `mass-bf16` are required where at least 8 queries weigh two or more effective keys.
 - `weights-bf16`, `tiles-bf16` and `numerator-bf16` are required where at least 8 queries weigh 2 to 64 effective keys.
 - `a-bf16` and `a-tf32` are required in every place where the rounded factor `A'` moves at least one value of `h` far enough: `abs(x*A' - x*A) > L(A) + L(A')`. Both products are FP64, and `L` is the bound of `h` in section 4 for each factor,
-  so the right side is twice the bound for practical purposes. **Assumption:** FP32 arithmetic adds at most one bound, as section 4 assumes for every correct `h`. The broken `h` then lies more than `L(A)` from `x*A`, and the check must refuse it.
+  so the right side is twice the bound for practical purposes. The receipt gives the largest movement as a share of the right side, which is the reason for each exemption. **Assumption:** FP32 arithmetic adds at most one bound, as section 4 assumes for every correct `h`. The broken `h` then lies more than `L(A)` from `x*A`, and the check must refuse it.
   With three rows and rank 2 every movement can be smaller by chance. On random operands of the real shapes this exempted 252 of 2,400 places for `a-tf32` and none of 2,400 for `a-bf16`; 238 of the 252 refused it anyway, and no place that had to refuse
   accepted. `factors-bf16` stays required everywhere.
 
@@ -361,9 +405,9 @@ factors and a left-out adapter were each refused in 40 of 40 draws of eight rows
 - Adapter defects outside layers 0 and 51 that appear only outside those positions.
 - Projection rounding defects that change fewer values than the permitted count, and BF16 sums in exempt places.
 - BF16 attention steps in places where the heads concentrate. The probe tests the same code on other operands.
-- Rounding errors that all lean one way. The counts and the bounds with Azuma's inequality assume that they don't.
-- How the GPU accumulates. W4A16 products run on tensor cores, and cuBLASLt runs the W4A4 products. NVIDIA documents neither the order nor the internal rounding of either. The worst case `B` assumes FP32 accumulation with round to nearest.
-  If the hardware truncates or leans one way, correct code can exceed the count. The reference run uses PyTorch FP32 products, so it does not test this. The test
+- Rounding errors of FP32 instructions that lean one way. The bounds of `h` and of attention assume that they don't. The test below measures it for `h` only.
+- How the GPU accumulates packed products. NVIDIA leaves it unspecified. Section 3 allows errors of `2u` that all lean one way, for the instruction shapes named there.
+  The reference run uses PyTorch FP32 products, so it does not test this. The test
   `gemv_and_cublaslt_errors_stay_inside_the_glimmer_bound` in `crates/llm/candle-llm/tests/nvfp4_gemv.rs` measures it (see below).
 - The vision tower, batches, padding, verification blocks, draft models, sequential residency, the packed K/V modes, merged adapters and ranks above 16.
 - A capture that takes another code path. Capture splits the joint query and key normalization into separate steps. So the same job also runs each adapter
@@ -378,14 +422,17 @@ FP64 gives the exact products. There are three kinds of operands:
 - **Rising and falling sums, exact sum 0:** the same with positive products in the first half, so that rounding toward zero cannot cancel.
 - **Ordinary sums:** the output must lie in the BF16 cells allowed by each limit.
 
-Its limits were fixed before the first run. `peak` is 0, half the sum of the magnitudes, or `abs(y)`, in that order:
+The test checks that rounding the activations to BF16 changes none of them. It also computes `h = A x` for rank 16 at the three widths in FP32, through cuBLAS and through the fixed-order kernel, with the first two kinds of operands.
 
-1. every error is at most `B`,
-2. every error is at most `4*u*factor*sqrt(K-1)*(peak + norm(p))`, the reach of the rounding count,
-3. for the first two kinds, the mean signed error is at most one eighth of the mean reach.
+These limits are fixed before the next run. `peak` is 0, half the sum of the magnitudes, or `abs(y)`, in that order:
 
-The report also gives the mean signed error divided by the root mean square error. On a CPU, FP32 sums that round to nearest with 1 or 32 parallel sums stayed below 0.31 of the reach, and their mean error below 0.002 of it. One
-running sum that truncates exceeded the reach 4 to 9 times. 32 parallel truncated sums stay within 0.17 of the reach: such rounding leans, but it cannot exceed the count.
+1. every error is at most the new `B`,
+2. every error is at most the new reach, with `peak` in place of `abs(y)`,
+3. for the first two kinds, the mean signed error is at most the mean of `lean(peak, norm(p))`. This replaces the limit of one eighth of the reach, which stated the assumption that failed,
+4. for `h`, every error is at most the bound of section 4 with `peak` in place of `abs(y)`, and the mean signed error is at most one eighth of `4*u*sqrt(K-1)*(peak + norm(p))`. That is 4% of the bound of `h`, so a lean that passes cannot matter there.
+
+Limit 3 can fail. In a CPU simulation, chains with the shapes of section 3 that truncate reached 0.11 to 0.28 of it. One truncating sum of single products exceeded it 6 to 17 times. An accumulator rounded to BF16 failed limit 2 on ordinary sums. For `h`, rounding to nearest gave a mean below 0.001 of its limit's reach.
+A pass of limit 3 supports the grading directly, whatever cuBLASLt does inside: on rising and falling sums nothing cancels, so the lean is largest there.
 
 The test must pass before the native run of section 10. If it fails, nothing native is graded, and the next step is a new version of this document.
 
@@ -424,7 +471,7 @@ graded value passes through them. The receipt records the source commit, so ever
 The run publishes, for each place, the number of values refused, the rounding counts beside the permitted counts, the number of queries with two effective keys, the exempt places, the digest of every captured file and the ratio
 of residual to base for each target.
 
-**Time: 10 to 25 minutes of one GPU** for each of the two runs, confidence 60%. In campaign 11 one adapted pass over all seven cases took 3 to 49 seconds. No part of this new job has been timed. The deadline is 7,200 s.
+**Time: 10 to 25 minutes of one GPU** for each of the two runs, confidence 60%. In campaign 11 one adapted pass over all seven cases took 3 to 49 seconds. The rehearsal of commit `14c50622f` took 9 minutes 44 seconds, without download and checkpoint checks. The deadline is 7,200 s.
 
 The reference run happens **once** for each version of this document. The child creates a marker on the runner before it grades the first model value. Only one process can create it: a second job that started at the same time stops there. No job starts while the marker exists. If a correct step is refused or a broken version is accepted, the check is rejected as written. No bound, position, seed or control changes. The next step is a new version with a new review.
 

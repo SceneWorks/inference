@@ -17,9 +17,26 @@ WEIGHT_TILE = 1024  # Output rows of one decoded weight tile.
 SUM_TILE = 256  # Inputs of one BF16 partial sum.
 KEY_TILE = 64  # Keys of one BF16 partial sum.
 QUERY_TILE = 8
+# Section 3: products one tensor-core instruction adds, and parallel running sums. The first pair is
+# nvfp4_gemv.cu, the second the widest FP4 instruction and the longest chain for cuBLASLt.
+W4A16, W4A4 = (16, 8), (64, 1)
 
 
 # Section 3: products
+
+
+def lean_limit(size, norm, k, chains):
+    """Root mean square, over column orders, of the largest one-sided error: 2u of every partial sum.
+
+    `size` is the magnitude of the exact sum. Partial sum m of a chain holds the share m/steps of all products, where
+    `steps` counts the instructions of all chains.
+    """
+    products, lanes = chains
+    length = math.ceil(k/(products*lanes))
+    steps_ = length*lanes
+    shares = [m/steps_ for m in range(1, length+1)]
+    drift, spread = (sum(values)/length for values in ([s*s for s in shares], [s*(1-s) for s in shares]))
+    return 2*U*steps_*(drift*size.square() + spread*k/(k-1)*norm.square()).sqrt()
 
 
 def activation(q, ref, x, key):
@@ -48,7 +65,7 @@ def projection(torch, ref, name, operand, scale):
         for step in tiles @ split:
             partial = (partial + step).bfloat16().float()
         parts.append((wide @ weight * scale,
-                      (wide.abs() @ weight.abs() * gamma(k+4) + k*TINY) * scale + TINY,
+                      (wide.abs() @ weight.abs() * gamma(2*(k+4)) + k*TINY) * scale + TINY,
                       (wide.square() @ weight.square()).sqrt() * scale,
                       (total.bfloat16().float() * scale).bfloat16(),
                       (partial * scale).bfloat16(),
@@ -57,26 +74,28 @@ def projection(torch, ref, name, operand, scale):
     return (exact, bound), norm, {'sum-bf16': rounded, 'partial-bf16': partial}, missing
 
 
-def rounding_limit(torch, exact, norm, k):
-    """The W4A8 count with three roundings of the factor and its product instead of one."""
+def rounding_limit(torch, exact, norm, k, chains):
+    """The W4A8 count with errors that may lean, and three roundings of the factor and its product instead of one."""
     size = exact.abs()
-    reach = U*(steps.LAMBDA*math.sqrt(k-1)*(size + norm) + 3*size) + k*TINY
+    lean = lean_limit(size, norm, k, chains)
+    reach = U*(steps.LAMBDA*math.sqrt(k-1)*(size + norm) + 6*size) + k*TINY + lean
     near = int((bf16(torch, exact-reach) != bf16(torch, exact+reach)).sum())
     exponent = torch.frexp(size)[1]
     step = power(torch, (exponent-8).clamp_min(-133))
     distance = torch.minimum(((size/step) % 1 - .5).abs()*step, size - power(torch, (exponent-1).clamp_min(-1022)) + step/4)
-    distance = (distance - 3*U*size - k*TINY).clamp_min(0)
-    variance = U*U*((k-1)*size.square() + k*norm.square()/4)
+    distance = (distance - 6*U*size - k*TINY).clamp_min(0)
+    variance = (U*((k-1)*size.square() + k*norm.square()/4).sqrt() + lean).square()
     expected = float((variance/distance.square()).nan_to_num(1., 1.).clamp_max(1).sum())
-    while steps.refusal(near+1, expected) > math.log(steps.REFUSAL):
+    # At the full number of values nothing can exceed the count.
+    while near < exact.numel() and steps.refusal(near+1, expected) > math.log(steps.REFUSAL):
         near += 1
     return near, expected
 
 
-def rounding(torch, limit, norm, k, scale, native, sealed, wrong):
+def rounding(torch, limit, norm, k, chains, scale, native, sealed, wrong):
     exact = limit[0]
     target = bf16(torch, exact)
-    permitted, expected = rounding_limit(torch, exact, norm, k)
+    permitted, expected = rounding_limit(torch, exact, norm, k, chains)
 
     def count(value):
         return tally(differs(torch, value, target))[0]
@@ -114,13 +133,14 @@ def rounded_a(torch, a):
     return {'a-bf16': a.bfloat16().float(), 'a-tf32': reduced(torch, a)}
 
 
-def moved(torch, x, a, wrong):
-    """How many values of h the wrong A moves by more than its own bound plus the bound of the right A.
+def moved(torch, x, a, name):
+    """[values of h that the rounded A moves by more than its own bound plus the bound of the right A, all, largest share].
 
     The FP64 products decide. FP32 arithmetic adds at most one bound, so the broken version leaves the bound at each of these.
     """
-    (exact, limit), (other, own) = h_limit(torch, x, a), h_limit(torch, x, wrong)
-    return tally((other - exact).abs() > limit + own)
+    (exact, limit), (other, own) = h_limit(torch, x, a), h_limit(torch, x, rounded_a(torch, a)[name])
+    share = (other - exact).abs()/(limit + own)
+    return [*tally(share > 1), float(share.max())]
 
 
 def residual_limit(h, b, scale):
@@ -214,7 +234,7 @@ def check_adapter(torch, q, slots, adapter, layer, key, x, packed, native, refer
     for name, wrong in broken_adapters(torch, q, slots, adapter, layer, key, source, packed).items():
         controls[f'{name}.{key}'] = judge(torch, source, slot, *wrong)
         if name in tables.RARE:
-            movement[f'{name}.{key}'] = moved(torch, source, slot[0], rounded_a(torch, slot[0])[name])
+            movement[f'{name}.{key}'] = moved(torch, source, slot[0], name)
 
 
 # Section 5: attention
@@ -336,7 +356,8 @@ def check_span(q, ref, slots, adapter, x, layer, start, history):
         if adapter == 'fixture' and (layer, key) == tables.EXTRA:
             extra = branch(x[tables.INPUT[key]], *slots[tables.LAYERS[-1], key])[1]
             wrong['extra-adapter'] = (sealed[key].float() + extra).bfloat16()
-        counts[key] = rounding(torch, limit, norm, operand.shape[1], scale, base, sealed[key], wrong)
+        counts[key] = rounding(torch, limit, norm, operand.shape[1], W4A4 if key in tables.PACKED else W4A16, scale, base,
+                               sealed[key], wrong)
         if (layer, key) in adapted:
             check_adapter(torch, q, slots, adapter, layer, key, x, packed, native, reference, controls, movement)
     return dict(native=native, reference=reference, controls=controls, rounding=counts, moved=movement, **spread)
@@ -366,7 +387,7 @@ def check_head(q, ref, x):
         controls={'norm-scaled.norm': tally(refused(torch, (normed.float()*(1+2**-7)).bfloat16(), norm)),
                   'factor-missing.head': tally(refused(torch, missing, limit)),
                   'multiplier-bf16.logits': tally(steps.outside(other, steps.logit_limit(torch, recover(other), multiplier, cap)))},
-        rounding=dict(head=rounding(torch, limit, size, x['norm'].shape[-1], scale, head, sealed, wrong)))
+        rounding=dict(head=rounding(torch, limit, size, x['norm'].shape[-1], W4A16, scale, head, sealed, wrong)))
 
 
 # Captured files

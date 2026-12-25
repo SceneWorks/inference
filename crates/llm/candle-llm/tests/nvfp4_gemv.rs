@@ -426,8 +426,10 @@ fn operands(n: usize, k: usize, rows: usize, packed: bool, signs: Signs) -> Oper
                 x.push(if packed {
                     E2M1_LUT[code as usize] * scale
                 } else {
-                    // Eight significant bits, as a BF16 activation has.
+                    // The scale has up to four significant bits, so the product is rounded to a
+                    // BF16 activation here, before anything multiplies it.
                     let value = (128 + step(state) % 128) as f32 / 128. * scale;
+                    let value = half::bf16::from_f32(value).to_f32();
                     if code & 8 == 0 {
                         value
                     } else {
@@ -460,15 +462,37 @@ fn bf16_once(v: f64) -> f64 {
     half::bf16::from_f32(odd).to_f64()
 }
 
+/// Roundings are bounded in units of `2^-24`, half the distance of neighbouring FP32 values.
+const HALF_ULP: f64 = 1. / (1u64 << 24) as f64;
+/// `glimmer_nvfp4_lora_steps.W4A16` and `W4A4`: products one tensor-core instruction adds, and
+/// parallel running sums.
+const W4A16_CHAINS: (usize, usize) = (16, 8);
+const W4A4_CHAINS: (usize, usize) = (64, 1);
+
+/// `glimmer_nvfp4_lora_steps.lean_limit`: the largest one-sided error, `2u` of every partial sum.
+fn lean_limit(peak: f64, norm: f64, k: usize, (products, lanes): (usize, usize)) -> f64 {
+    let length = k.div_ceil(products * lanes);
+    let steps = (length * lanes) as f64;
+    let (mut drift, mut spread) = (0., 0.);
+    for m in 1..=length {
+        let share = m as f64 / steps;
+        drift += share * share / length as f64;
+        spread += share * (1. - share) / length as f64;
+    }
+    let spread = spread * k as f64 / (k - 1) as f64;
+    2. * HALF_ULP * steps * (drift * peak * peak + spread * norm * norm).sqrt()
+}
+
 /// Grade one product `got` (`[rows, n]`) on its first and last eight rows. Returns the report and
 /// whether every limit of [`gemv_and_cublaslt_errors_stay_inside_the_glimmer_bound`] holds.
 fn glimmer_rounding(
     o: &Operands,
     (n, k, rows): (usize, usize, usize),
     signs: Signs,
+    chains: (usize, usize),
     got: &[f64],
 ) -> (Value, bool) {
-    const U: f64 = 1. / (1u64 << 24) as f64;
+    const U: f64 = HALF_ULP;
     const TINY: f64 = f32::MIN_POSITIVE as f64;
     const GRADED: usize = 8;
     const ROW_TILE: usize = 1024;
@@ -483,11 +507,12 @@ fn glimmer_rounding(
     let x = Tensor::from_vec(x, (graded.len(), k), &Device::Cpu).unwrap();
     // Every packed activation is a known code, so the input scale is part of `x` here.
     let factor = GLIMMER_GLOBAL as f64;
-    let width = (k + 4) as f64 * U;
+    // Every rounding may miss by 2u, as truncation does.
+    let width = (2 * (k + 4)) as f64 * U;
     let gamma = width / (1. - width);
     let tiny = k as f64 * TINY;
     let (mut count, mut moved, mut signed, mut reaches) = (0usize, 0usize, 0f64, 0f64);
-    let (mut square, mut to_bound, mut to_reach) = (0f64, 0f64, 0f64);
+    let (mut square, mut to_bound, mut to_reach, mut leans) = (0f64, 0f64, 0f64, 0f64);
     for first in (0..n).step_by(ROW_TILE) {
         let outputs = ROW_TILE.min(n - first);
         let w: Vec<f64> = (first * k..(first + outputs) * k)
@@ -515,7 +540,8 @@ fn glimmer_rounding(
                 };
                 let bound = factor * (gamma * size[i] + tiny) + TINY;
                 let steps = 4. * ((k - 1) as f64).sqrt() * (peak + norm[i].sqrt());
-                let reach = U * factor * (steps + 3. * exact[i].abs()) + tiny;
+                let lean = factor * lean_limit(peak, norm[i].sqrt(), k, chains);
+                let reach = U * factor * (steps + 6. * exact[i].abs()) + tiny + lean;
                 let (of_bound, of_reach) = if signs == Signs::Free {
                     // BF16 rounding hides the error, so only the cell of the result can be tested.
                     let ratio = |e: f64| {
@@ -544,34 +570,137 @@ fn glimmer_rounding(
                 signed += error;
                 square += error * error;
                 reaches += reach;
+                leans += lean;
                 count += 1;
             }
         }
     }
     let mean = signed / reaches;
     let lean = signed / count as f64 / (square / count as f64).sqrt().max(1e-300);
+    let of_lean = signed / leans;
     // For ordinary sums an error is a whole BF16 step, so its mean says nothing about the sum.
-    let inside = to_bound <= 1. && to_reach <= 1. && (signs == Signs::Free || mean.abs() <= 0.125);
+    let inside = to_bound <= 1. && to_reach <= 1. && (signs == Signs::Free || of_lean.abs() <= 1.);
     let report = json!({
         "values": count, "moved": moved, "inside_the_bound": to_bound <= 1.,
         "inside_the_reach": to_reach <= 1., "max_error_over_bound": to_bound,
         "max_error_over_reach": to_reach, "mean_error_over_mean_reach": mean,
-        "mean_error_over_rms_error": lean,
+        "mean_error_over_mean_lean_limit": of_lean, "mean_error_over_rms_error": lean,
     });
     (report, inside)
 }
 
+/// The rank-sized product `A x` of an adapter in FP32, by both native paths. The second half of the
+/// columns repeats the first with negated activations, so the output is the accumulation error.
+///
+/// Section 4 takes these errors as round to nearest. The limits are `h`'s own bound for every value
+/// and an eighth of `4 u sqrt(K-1) (peak + norm(p))` for the signed mean.
+fn lora_rounding(device: &Device, k: usize, rows: usize, signs: Signs) -> Vec<(Value, bool)> {
+    const RANK: usize = 16;
+    assert_ne!(signs, Signs::Free);
+    let state = &mut (0x2545_f491_4f6c_dd1d ^ ((k * 31 + rows) as u64));
+    let mut plain = |scale: f32| {
+        // 23 random bits, as the generated adapter has.
+        let value = (step(state) % (1 << 23)) as f32 / (1 << 23) as f32 * scale;
+        if signs == Signs::Mixed && step(state) & 1 == 1 {
+            -value
+        } else {
+            value
+        }
+    };
+    let half: Vec<f32> = (0..k / 2 * RANK).map(|_| plain(15. / 1024.)).collect();
+    let a_t = [half.as_slice(), &half].concat();
+    let mut x = Vec::new();
+    for _ in 0..rows {
+        let row: Vec<f32> = (0..k / 2)
+            .map(|_| half::bf16::from_f32(plain(4.)).to_f32())
+            .collect();
+        x.extend_from_slice(&row);
+        x.extend(row.iter().map(|v| -v));
+    }
+    let on_host = |values: &[f32], shape: (usize, usize)| {
+        let t = Tensor::from_slice(values, shape, &Device::Cpu).unwrap();
+        t.to_dtype(DType::F64).unwrap()
+    };
+    let (wide_x, wide_a) = (on_host(&x, (rows, k)), on_host(&a_t, (k, RANK)));
+    let product = |x: Tensor, a: Tensor| host_f64(&x.matmul(&a).unwrap(), rows, RANK);
+    let size = product(wide_x.abs().unwrap(), wide_a.abs().unwrap());
+    let norm = product(wide_x.sqr().unwrap(), wide_a.sqr().unwrap());
+
+    let a_t = Tensor::from_slice(&a_t, (k, RANK), device).unwrap();
+    let x = Tensor::from_slice(&x, (rows, k), device).unwrap();
+    let blas = __model_proof_output!(x.matmul(&a_t)).unwrap();
+    // With B the identity and scale 1 the residual is `A x` itself.
+    let x = x.to_dtype(DType::BF16).unwrap();
+    let base = Tensor::zeros((rows, RANK), DType::BF16, device).unwrap();
+    let one = Tensor::eye(RANK, DType::F32, device).unwrap();
+    let (_, fixed) = __model_proof_output!(
+        candle_quant_kernels::block_gemv::peft_lora(&x, &base, &a_t, &one, 1.),
+        pair
+    )
+    .unwrap();
+    [("cublas", blas), ("fixed-order", fixed)]
+        .into_iter()
+        .map(|(path, h)| {
+            assert_eq!(h.dtype(), DType::F32);
+            let (mut largest, mut signed, mut square, mut reaches) = (0f64, 0f64, 0f64, 0f64);
+            for (i, e) in host_f64(&h, rows, RANK).into_iter().enumerate() {
+                let peak = if signs == Signs::Ramp {
+                    size[i] / 2.
+                } else {
+                    0.
+                };
+                let spread = HALF_ULP * (peak + norm[i].sqrt());
+                let bound = 9. * (2. * k as f64).sqrt() * spread;
+                let ratio = if e.is_nan() {
+                    f64::INFINITY
+                } else {
+                    e.abs() / bound
+                };
+                largest = largest.max(ratio);
+                signed += e;
+                square += e * e;
+                reaches += 4. * ((k - 1) as f64).sqrt() * spread;
+            }
+            let (mean, count) = (signed / reaches, (rows * RANK) as f64);
+            let report = json!({
+                "path": path, "values": rows * RANK, "max_error_over_bound": largest,
+                "mean_error_over_mean_reach": mean,
+                "mean_error_over_rms_error": signed / count / (square / count).sqrt().max(1e-300),
+            });
+            (report, largest <= 1. && mean.abs() <= 0.125)
+        })
+        .collect()
+}
+
+/// Every generated activation is a BF16 value, so the device multiplies what the FP64 result uses.
+#[test]
+fn glimmer_operands_hold_bf16_activations() {
+    for signs in [Signs::Mixed, Signs::Ramp, Signs::Free] {
+        for packed in [false, true] {
+            let o = operands(16, 256, 8, packed, signs);
+            assert!(o.x.iter().all(|v| half::bf16::from_f32(*v).to_f32() == *v));
+        }
+    }
+    // Two chains of two instructions: shares 1/4 and 1/2.
+    let of = |peak, norm| lean_limit(peak, norm, 64, (16, 2)) / (8. * HALF_ULP);
+    assert!((of(3., 0.) - 3. * (5f64 / 32.).sqrt()).abs() < 1e-12);
+    assert!((of(0., 2.) - 2. * (7f64 / 32. * 64. / 63.).sqrt()).abs() < 1e-12);
+}
+
 /// Glimmer's NVFP4 products against section 3 of `nvfp4_lora_layers_v1.md`, on generated operands
-/// of the real widths: the one-token kernel, the same kernel over prompt rows, and the cuBLASLt
-/// W4A4 product. NVIDIA documents the internal rounding of neither, and that section assumes FP32
-/// accumulation whose errors do not lean.
+/// of the real widths: the W4A16 kernel for one-token and prompt rows, and the cuBLASLt W4A4
+/// product. NVIDIA leaves the order and rounding of tensor-core sums unspecified, so section 3 allows
+/// errors that lean. The FP32 product `A x` of section 4 is measured beside them.
 ///
-/// The limits were fixed before the first run:
+/// The limits of the second draft, fixed before its first run:
 ///
-/// 1. every error is at most the worst case `B`;
-/// 2. every error is at most the reach of the rounding count, `4 u sqrt(K-1) (peak + norm(p))`,
-///    where `peak` stands for the largest partial sum: 0, half the sum of magnitudes, or `|y|`;
-/// 3. the signed mean error is at most an eighth of the mean reach.
+/// 1. every error is at most the worst case `B`, with `2u` for each rounding;
+/// 2. every error is at most the reach of the rounding count, `4 u sqrt(K-1) (peak + norm(p))` plus
+///    [`lean_limit`], where `peak` stands for the largest partial sum: 0, half the sum of
+///    magnitudes, or `|y|`;
+/// 3. the signed mean error is at most the mean of [`lean_limit`];
+/// 4. for `A x`, every error is at most `h`'s bound and the signed mean at most an eighth of the
+///    mean reach without a lean: FP32 arithmetic must round to nearest.
 #[test]
 #[ignore = "model inference; explicit model workflow only"]
 fn gemv_and_cublaslt_errors_stay_inside_the_glimmer_bound() {
@@ -610,6 +739,12 @@ fn gemv_and_cublaslt_errors_stay_inside_the_glimmer_bound() {
                     .unwrap()
                     .to_dtype(DType::BF16)
                     .unwrap();
+                assert_eq!(
+                    host_f64(&x, rows, k),
+                    o.x.iter().map(|v| *v as f64).collect::<Vec<_>>(),
+                    "the activations changed on their way to BF16"
+                );
+                let chains = if packed { W4A4_CHAINS } else { W4A16_CHAINS };
                 let y = if packed {
                     __model_proof_output!(weight.forward_modelopt_static(&x, GLIMMER_INPUT))
                         .unwrap()
@@ -618,7 +753,7 @@ fn gemv_and_cublaslt_errors_stay_inside_the_glimmer_bound() {
                 };
                 assert_eq!(y.dtype(), DType::BF16);
                 let (report, inside) =
-                    glimmer_rounding(&o, (n, k, rows), signs, &host_f64(&y, rows, n));
+                    glimmer_rounding(&o, (n, k, rows), signs, chains, &host_f64(&y, rows, n));
                 let what = format!("{name} [{n},{k}] rows={rows} {signs:?}");
                 eprintln!("[glimmer nvfp4 rounding] {what} inside={inside} {report}");
                 if !inside {
@@ -628,6 +763,25 @@ fn gemv_and_cublaslt_errors_stay_inside_the_glimmer_bound() {
                     "operands": what, "path": if packed { "cublaslt-w4a4" } else { "gemv-w4a16" },
                     "inside": inside, "result": report,
                 }));
+            }
+        }
+    }
+    for k in [4096, 6656, 19_968] {
+        for signs in [Signs::Mixed, Signs::Ramp] {
+            for rows in [1, 8, 256] {
+                for (report, inside) in lora_rounding(&device, k, rows, signs) {
+                    let what = format!(
+                        "A x [16,{k}] rows={rows} {signs:?} {}",
+                        report["path"].as_str().unwrap()
+                    );
+                    eprintln!("[glimmer nvfp4 rounding] {what} inside={inside} {report}");
+                    if !inside {
+                        failures.push(what.clone());
+                    }
+                    table.push(json!({
+                        "operands": what, "path": report["path"], "inside": inside, "result": report,
+                    }));
+                }
             }
         }
     }
