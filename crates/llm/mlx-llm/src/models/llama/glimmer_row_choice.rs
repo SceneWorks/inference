@@ -161,6 +161,61 @@ pub(crate) fn lazy_model(mut model: CausalLm, mode: glimmer::source::Mode) -> Re
     Ok(model)
 }
 
+/// Four layers of the `mode` build with the model's attention, two of them global, over seeded weights of a
+/// small width, and an empty cache for them.
+#[cfg(feature = "model-inference-proof")]
+pub(crate) fn seeded_model(
+    mode: glimmer::source::Mode,
+    noise: &mut dyn FnMut(&[i32]) -> Result<Array>,
+) -> Result<(CausalLm, impl Fn() -> ContiguousKvCache)> {
+    const HIDDEN: i32 = 64;
+    let [heads, kv_heads, dim] =
+        [glimmer::NUM_HEADS, glimmer::KV_HEADS, glimmer::HEAD_DIM].map(|n| n as i32);
+    let (q, kv, inter) = (heads * dim, kv_heads * dim, 2 * HIDDEN);
+    let local = Some(glimmer::SLIDING_WINDOW as i32);
+    let windows = vec![local, None, local, None];
+    let layers = windows
+        .iter()
+        .map(|&window| {
+            let shapes = [
+                [q, HIDDEN],
+                [kv, HIDDEN],
+                [kv, HIDDEN],
+                [q, HIDDEN],
+                [HIDDEN, q],
+                [inter, HIDDEN],
+                [inter, HIDDEN],
+                [HIDDEN, inter],
+            ];
+            let projections = shapes
+                .iter()
+                .map(|shape| -> Result<Projection> {
+                    Ok(Projection::Dense {
+                        weight: noise(shape)?,
+                        bias: None,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let projections = projections.try_into().expect("eight projections");
+            layer(
+                Some(mode),
+                projections,
+                [heads, kv_heads, dim, HIDDEN],
+                window,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut model = crate::provider::tests::synthetic_causal_model(HIDDEN, 1, heads, kv_heads, dim);
+    model.stack = Stack::Resident(layers);
+    model.glimmer_mode = Some(mode);
+    let packed = mode.kv(glimmer::Attention::Global) == glimmer::source::Kv::Int4;
+    let cache = move || match packed {
+        true => ContiguousKvCache::glimmer_int4_windows(windows.clone()),
+        false => ContiguousKvCache::with_windows(windows.clone()),
+    };
+    Ok((model, cache))
+}
+
 /// The MLX Q8 build at full size, without a model file. Its layers share the arrays of one local and one
 /// global layer, and its vocabulary is small.
 #[cfg(feature = "model-inference-proof")]

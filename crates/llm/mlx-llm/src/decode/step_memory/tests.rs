@@ -482,7 +482,7 @@ fn short_requests_hold_their_attention_sums_inside_the_price() {
             (17_161, 1),
             (17_161, 256),
         ] {
-            for rows in [1, 2, 4, 13] {
+            for rows in 1..=13 {
                 let width = rows as u32 - 1;
                 let price =
                     crate::provider::glimmer::test_step_price(mode, prompt, new, width, None);

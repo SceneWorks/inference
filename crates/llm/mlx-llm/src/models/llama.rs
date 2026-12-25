@@ -3151,7 +3151,8 @@ impl CausalLm {
         self.before_step(s, caches.iter().map(|c| c.offset()))?;
         let ropes = self.stack_rope_at(positions, b, s)?;
         let mut h = self.embed(input_ids)?;
-        let mut ahead = LayersAhead::new(self.glimmer_mode, &h);
+        let by_row = row_narrowing(self.glimmer_mode, 0, sh) == MaskNarrowing::CausalByRow;
+        let mut ahead = LayersAhead::new(self.glimmer_mode, &h, by_row);
         match &self.stack {
             Stack::Resident(layers) => {
                 for (i, layer) in layers.iter().enumerate() {
@@ -3799,7 +3800,8 @@ impl CausalLm {
             }
         };
         let mut shared = SharedKv::default();
-        let mut ahead = LayersAhead::new(self.glimmer_mode, &h);
+        let by_row = mask_for(0).1 == MaskNarrowing::CausalByRow;
+        let mut ahead = LayersAhead::new(self.glimmer_mode, &h, by_row);
         match &self.stack {
             Stack::Resident(layers) => {
                 let checkpoint_prefill = input_embeds.shape()[1] > SDPA_EVAL_GROUP_QLEN;
@@ -5194,11 +5196,11 @@ pub(crate) fn bf16_layers_ahead(rows: i32) -> Option<usize> {
 struct LayersAhead(Option<Unfinished>);
 
 impl LayersAhead {
-    fn new(mode: Option<glimmer::source::Mode>, x: &Array) -> Self {
+    fn new(mode: Option<glimmer::source::Mode>, x: &Array, by_row: bool) -> Self {
         let [sequences, rows] = [x.shape()[0], x.shape()[1]];
         let ahead = if mode == Some(glimmer::source::Mode::Bf16) {
-            // A piece of a prompt has no such sums.
-            bf16_layers_ahead(rows).filter(|_| !PrefillPiece::active())
+            // Other passes, pieces of a prompt among them, have no such sums.
+            bf16_layers_ahead(rows).filter(|_| by_row)
         } else {
             int4_layers_ahead(mode, sequences * rows)
         };
@@ -5309,7 +5311,7 @@ impl LlamaAttention {
         }
         let rows = q.shape()[2];
         // A step's rows keep FP32 sums at every key count. MLX's one-row attention has BF16 partial sums
-        // from 1,024 keys on.
+        // from 1,024 keys on with a Max or Ultra chip and from 4,096 on with the others.
         if (by_row || rows == 1) && fixed_order(self.product_mode()) {
             use mlx_layers::glimmer_attention as steps;
             let window = match mask {

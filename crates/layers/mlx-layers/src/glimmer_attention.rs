@@ -29,10 +29,13 @@ const _: () = assert!(NUM_HEADS == 32 && KV_HEADS == 2 && HEAD_DIM == 128 && KV_
 pub const ROW_BYTES: usize = NUM_HEADS * PARTS * STATE * size_of::<f32>();
 
 /// The pairs of a row and a key that one launch may take. Over packed K/V that took 22 ms on an M5 Max (run
-/// 51785482814). A base chip should stay below 0.2 s, which is an estimate. MLX ends a command buffer once
-/// its inputs pass 40 Mi elements on a base or Pro chip and 50 Mi on a Max or Ultra chip. A token of the
-/// view counts as 288 elements, so the view alone passes them from about 146 Ki and 182 Ki tokens. Launches
-/// near this limit read more than that and do not share a buffer. Those of fewer tokens can, and are short.
+/// 51785482814). Over BF16 K/V five rows of 1,048,576 keys, in launches of four and of one, took 33 ms there,
+/// and one row 7 ms (run 51791938173). A base chip should stay below 0.2 s, which is an estimate.
+///
+/// The rest is about packed K/V. MLX ends a command buffer once its inputs pass 40 Mi elements on a base or
+/// Pro chip and 50 Mi on a Max or Ultra chip. A token of the view counts as 288 elements, so the view alone
+/// passes them from about 146 Ki and 182 Ki tokens. Launches near this limit read more than that and do not
+/// share a buffer. Those of fewer tokens can, and are short.
 const LAUNCH_PAIRS: usize = 4 << 20;
 
 type KernelCell = OnceCell<std::result::Result<MetalKernel, String>>;
@@ -46,6 +49,7 @@ thread_local! {
 #[cfg(feature = "model-inference-proof")]
 thread_local! {
     static BY_TILES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(LAUNCH_PAIRS) };
 }
 
 /// Run `f` with the attention that this kernel and [`crate::prompt_attention`] replaced: over unpacked key
@@ -71,8 +75,10 @@ pub fn available() -> bool {
     crate::prism::stream_is_gpu(&Stream::task_local_or_default())
 }
 
-/// The most rows of a sequence's BF16 decode step whose sums may be held for its unfinished layers.
-/// `drafted_steps_stay_inside_the_price` counts them.
+/// A block of BF16 rows submits as many layers at a time as have this many rows, or one. MLX can still hold
+/// the sums of one finished layer beside them. That makes at most 40 rows, those of five layers of eight or
+/// four of ten: 85 MB. `short_requests_hold_their_attention_sums_inside_the_price` counts them for every
+/// block up to 13 rows.
 pub const STEP_ROWS: usize = 32;
 
 /// The launches of `rows` rows whose last one sees `keys` keys. Each has a power of two rows, so launches
@@ -168,7 +174,25 @@ fn concatenate(mut arrays: Vec<Array>, axis: i32) -> Result<Array> {
 
 /// The rows of one launch whose last row sees `keys` keys, at most `most`.
 pub fn launch_rows(keys: usize, most: usize) -> usize {
-    (LAUNCH_PAIRS / keys.max(1)).clamp(1, most.max(1))
+    #[cfg(feature = "model-inference-proof")]
+    let pairs = PAIRS.get();
+    #[cfg(not(feature = "model-inference-proof"))]
+    let pairs = LAUNCH_PAIRS;
+    (pairs / keys.max(1)).clamp(1, most.max(1))
+}
+
+/// Run `f` with launches of at most `pairs` pairs. Only a proof calls this: it stops a step between two
+/// launches without a long context.
+#[cfg(feature = "model-inference-proof")]
+pub fn with_launch_pairs<T>(pairs: usize, f: impl FnOnce() -> T) -> T {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PAIRS.set(self.0);
+        }
+    }
+    let _restore = Restore(PAIRS.replace(pairs));
+    f()
 }
 
 /// The attention of BF16 queries `[1, heads, rows, dim]` over the packed K/V of `tokens` positions: codes

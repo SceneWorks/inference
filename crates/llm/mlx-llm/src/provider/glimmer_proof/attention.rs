@@ -381,6 +381,85 @@ fn cancelled(normal: Normal<'_>) -> crate::Result<()> {
     Ok(())
 }
 
+/// A decode step that is cancelled at any of its checks, between two launches and between two layers, over
+/// either K/V, leaves the work before it submitted. After the wait that ends its request the next step has
+/// the bits that it has alone.
+fn cancelled_steps(normal: Normal<'_>) -> crate::Result<()> {
+    use crate::decode::cancel::cancelled_after;
+    use crate::models::llama::PrefillPiece;
+    use crate::primitives::{ContiguousKvCache, KvCache};
+    const CACHED: i32 = 40;
+    type Run<'a> = &'a dyn Fn(&mut [ContiguousKvCache]) -> crate::Result<Array>;
+    let ids = |shape: &[i32]| {
+        let ids: Vec<i32> = (0..shape.iter().product()).map(|i| i % 31).collect();
+        Array::from_slice(&ids, shape)
+    };
+    for kv in [Kv::Bf16, Kv::Int4] {
+        let mode = match kv {
+            Kv::Bf16 => Mode::Bf16,
+            _ => Mode::Int4 {
+                activation: W4A8,
+                kv,
+            },
+        };
+        let mut noise = |shape: &[i32]| {
+            let weight = normal(&[1, 1, shape[0], shape[1]], 0.1)?;
+            Ok(weight.reshape(shape)?)
+        };
+        let (model, empty) = glimmer_row_choice::seeded_model(mode, &mut noise)?;
+        let started = |sequences: usize| -> crate::Result<Vec<ContiguousKvCache>> {
+            let _piece = PrefillPiece::begin();
+            (0..sequences)
+                .map(|_| {
+                    let mut cache = empty();
+                    let prompt = ids(&[1, CACHED]);
+                    model.decode_logits(&prompt, &mut cache, 0)?.eval()?;
+                    Ok(cache)
+                })
+                .collect()
+        };
+        let lone: Run<'_> = &|c| model.decode_logits_all(&ids(&[1, 1]), &mut c[0], CACHED);
+        let block: Run<'_> = &|c| model.decode_logits_all(&ids(&[1, 4]), &mut c[0], CACHED);
+        let group: Run<'_> = &|c| {
+            let mut c: Vec<_> = c.iter_mut().map(|c| c as &mut dyn KvCache).collect();
+            model.decode_logits_per_seq_dyn(&ids(&[2, 1]), &mut c, &[CACHED; 2])
+        };
+        // A lone step and a block check before each of four layers, and every row has a launch.
+        for (name, sequences, run, expected) in [
+            ("a lone step", 1, lone, 4 + 4),
+            ("a block", 1, block, 4 + 4 * 4),
+            ("a group", 2, group, 4 * 2),
+        ] {
+            let what = format!("{name} over {kv:?} K/V");
+            let step = |checks: Option<usize>| -> crate::Result<_> {
+                let mut caches = started(sequences)?;
+                let mut run =
+                    || mlx_layers::glimmer_attention::with_launch_pairs(1, || run(&mut caches));
+                Ok(match checks {
+                    Some(checks) => cancelled_after(checks, run),
+                    None => (run(), false),
+                })
+            };
+            let alone = to_f32_host(&step(None)?.0?)?;
+            for checks in 0.. {
+                let (out, cancelled) = step(Some(checks))?;
+                if !cancelled {
+                    assert_eq!(to_f32_host(&out?)?, alone, "{what}");
+                    println!("Glimmer attention: {what} was cancelled at each of {checks} checks");
+                    assert!(checks == expected || !mlx_layers::glimmer_attention::available());
+                    break;
+                }
+                let ended = super::super::glimmer::settled(out.map(drop));
+                assert!(ended.is_err(), "{what}, {checks} checks");
+                let next = to_f32_host(&step(None)?.0?)?;
+                assert_eq!(next, alone, "{what}, {checks} checks");
+            }
+        }
+        clear_cache();
+    }
+    Ok(())
+}
+
 /// `(rows, keys, sliding window)` of the decode steps. The rows see their last keys only. Over packed K/V,
 /// which only global layers have, those without a window run too.
 const STEPS: [(i32, i32, bool); 11] = [
@@ -481,7 +560,7 @@ fn verify_steps() -> crate::Result<()> {
         let grouped = to_f32_host(&of(&both)?)?;
         assert_eq!(to_f32_host(&alone)?, grouped, "sequence {i}");
     }
-    Ok(())
+    cancelled_steps(&mut normal)
 }
 
 /// The rows of a block over packed K/V, `[rows, keys]`, together and alone.

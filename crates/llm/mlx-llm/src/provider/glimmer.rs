@@ -610,11 +610,11 @@ impl Runtime {
     }
 }
 
-/// A pass that failed or was cancelled can leave a product and a launch of attention unfinished. MLX
-/// keeps the error of a command buffer until a wait on the stream reports it, and the next request of a
-/// group shares that stream. So wait here, for what little was submitted, and keep only the pass's own
-/// error.
-fn settled<T>(pass: crate::Result<T>) -> crate::Result<T> {
+/// A pass of a prompt or a request that failed or was cancelled can leave products, launches of attention
+/// and whole layers unfinished. MLX keeps the error of a command buffer until a wait on the stream reports
+/// it, and the next request on that stream would get it. So wait here, for what little was submitted, and
+/// keep only the pass's own error.
+pub(super) fn settled<T, E>(pass: std::result::Result<T, E>) -> std::result::Result<T, E> {
     if pass.is_err() {
         #[cfg(test)]
         if tests::recorded(EndPrefill::Wait) {
@@ -653,7 +653,7 @@ pub(super) fn end_prefill(kept: &[&Array]) -> crate::Result<()> {
             EndPrefill::Evaluate(_) => settled(
                 policy
                     .materialize_all(kept.iter().copied())
-                    .map_err(Into::into),
+                    .map_err(crate::Error::from),
             )?,
             EndPrefill::Wait => policy.synchronize()?,
             EndPrefill::Release => {
@@ -1555,6 +1555,72 @@ mod tests {
             );
             assert!(matches!(out, Err(crate::Error::Canceled)));
             assert_eq!(ENDS.take().unwrap(), [EndPrefill::Wait]);
+        });
+    }
+
+    /// Requests with and without drafts, a group and a comparison that are cancelled at any check of their
+    /// decode steps wait for the stream before they return, so nothing that a step submitted reaches the
+    /// next request. One that finishes has no such wait. The CPU computes a few zeros.
+    #[test]
+    fn a_cancelled_glimmer_step_waits_for_its_unfinished_work() {
+        use crate::decode::cancel::cancelled_after;
+        use crate::models::llama::glimmer_row_choice::lazy_model;
+        use crate::provider::tests::{synthetic_causal_model, word_tokenizer};
+        use core_llm::{Message, Speculative, SpeculativeProposer, TextLlm as _};
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let model = synthetic_causal_model(8, 1, 2, 1, 4);
+            let model = lazy_model(model, g::source::Mode::MlxQ8).unwrap();
+            let mut provider = LlamaProvider::from_parts(model, word_tokenizer(24), vec![]);
+            provider.glimmer = Some(Box::new(Runtime::tiny_staged()));
+            let request = |speculative| {
+                let mut request = TextLlmRequest::new(vec![Message::user("t1 t2")], 12);
+                request.speculative = Some(speculative);
+                request
+            };
+            let plain = request(Speculative::Off);
+            let drafted = request(Speculative::proposer(SpeculativeProposer::PromptLookup, 2));
+            let ends: [(&str, &dyn Fn() -> CoreResult<()>); 4] = [
+                ("steps", &|| {
+                    provider.generate(&plain, &mut |_| {}).map(drop)
+                }),
+                ("blocks", &|| {
+                    let out = provider.generate(&drafted, &mut |_| {})?;
+                    let decode = out.decode.expect("a report");
+                    assert!(decode.proposed_tokens > 0);
+                    Ok(())
+                }),
+                ("group", &|| {
+                    let both = [plain.clone(), plain.clone()];
+                    let outs = provider.generate_batch(&both, &mut |_, _| {});
+                    outs.into_iter().try_for_each(|out| out.map(drop))
+                }),
+                ("comparison", &|| {
+                    provider
+                        .sequence_logits(&plain, &[1, 2, 3], &mut |_| {})
+                        .map(drop)
+                }),
+            ];
+            for (name, run) in ends {
+                let mut after_the_prompt = 0;
+                for checks in 0.. {
+                    ENDS.set(Some(Vec::new()));
+                    let (out, cancelled) = cancelled_after(checks, run);
+                    let ends = ENDS.take().unwrap();
+                    let released = ends.iter().rposition(|&e| e == EndPrefill::Release);
+                    if !cancelled {
+                        out.unwrap();
+                        assert_eq!(released, Some(ends.len() - 1), "{name}: {ends:?}");
+                        break;
+                    }
+                    assert!(out.is_err(), "{name}, {checks} checks");
+                    // A prompt that is cancelled before its first pass has submitted nothing.
+                    if released.is_some() {
+                        assert_eq!(ends.last(), Some(&EndPrefill::Wait), "{name}, {checks}");
+                        after_the_prompt += 1;
+                    }
+                }
+                assert!(after_the_prompt > 1, "{name}");
+            }
         });
     }
 

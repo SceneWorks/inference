@@ -218,7 +218,8 @@ impl Step {
             _ => row_narrowing(self.mode, offsets[0], x.shape()),
         };
         let _piece = (shape == Shape::Piece).then(PrefillPiece::begin);
-        let mut ahead = LayersAhead::new(self.mode, x);
+        let by_row = narrowing == MaskNarrowing::CausalByRow;
+        let mut ahead = LayersAhead::new(self.mode, x, by_row);
         let mut x = x.clone();
         for (i, window) in PATTERN.iter().enumerate() {
             let layer = if window.is_some() {
@@ -482,9 +483,10 @@ fn time(
     Ok(())
 }
 
-/// Median milliseconds of all 52 layers of a BF16 verified block in one graph, which the four layers of
-/// [`time`] do not have: submitted a few layers at a time as the model does it, submitted whole, and whole
-/// with MLX's attention. The routes take turns over one cache, which each leaves as it found it.
+/// Median milliseconds of all 52 layers of a BF16 step or verified block in one graph, which the four
+/// layers of [`time`] do not have: submitted a few layers at a time as the model does it, submitted whole,
+/// and whole with MLX's attention. The model submits one row whole, so its first two routes are the same.
+/// The routes take turns over one cache, which each leaves as it found it.
 fn time_submission(step: &Step, noise: &mut Noise, cached: i32, rows: i32) -> Result<()> {
     const ROUTES: [&str; 3] = ["few layers", "whole", "whole, MLX's attention"];
     let layers = || PATTERN.iter().cycle().take(glimmer::NUM_LAYERS).copied();
@@ -501,7 +503,8 @@ fn time_submission(step: &Step, noise: &mut Noise, cached: i32, rows: i32) -> Re
     let narrowing = row_narrowing(step.mode, cached, x.shape());
     let mut run = |route: usize| -> Result<Array> {
         cache.begin_speculation()?;
-        let mut ahead = LayersAhead::new(step.mode, &x);
+        let by_row = narrowing == MaskNarrowing::CausalByRow;
+        let mut ahead = LayersAhead::new(step.mode, &x, by_row);
         if route > 0 {
             ahead = LayersAhead(None);
         }
@@ -550,7 +553,7 @@ fn time_submission(step: &Step, noise: &mut Noise, cached: i32, rows: i32) -> Re
             }
         }
     }
-    let [few, whole, _] = seconds.each_mut().map(|s| {
+    let [few, whole, fused] = seconds.each_mut().map(|s| {
         s.sort_by(f64::total_cmp);
         s[SAMPLES / 2]
     });
@@ -565,8 +568,10 @@ fn time_submission(step: &Step, noise: &mut Noise, cached: i32, rows: i32) -> Re
         );
     }
     println!(
-        "glimmer_step submission cached={cached} rows={rows}: few layers take {:+.2} percent",
-        (few / whole - 1.) * 100.
+        "glimmer_step submission cached={cached} rows={rows}: few layers take {:+.2} percent, \
+         {:+.2} ms against MLX's attention",
+        (few / whole - 1.) * 100.,
+        few - fused
     );
     Ok(())
 }
@@ -612,9 +617,9 @@ fn compare(
             before.route = Route::Tiles;
         }
         if mode == glimmer::source::Mode::Bf16 && !adapted {
-            // A block of the default six drafts is the case in question.
+            // An ordinary step, and blocks. The default six drafts make seven rows.
             for cached in CACHED {
-                for rows in [3, ROWS, 7, MOST] {
+                for rows in [1, 3, ROWS, 7, MOST] {
                     time_submission(&now, &mut noise, cached, rows)?;
                 }
             }

@@ -7,8 +7,9 @@
 //! `M` for a partial sum of `w v` and of `w`, and `y` for the result:
 //!
 //! 1. A score is made in 32 lanes. A lane adds four products with `fma`, one rounding each, and `simd_sum`
-//!    adds the lanes. Its order is not documented, so the longest one is taken: one lane after the other.
-//!    The scale rounds once. The subtraction of the part's maximum so far rounds once, and the exponential
+//!    adds the lanes. Its order is not documented, so this takes the longest one, one lane after the other
+//!    in their order. That is a model and not a strict bound: another order can have larger partial sums
+//!    when terms cancel. The scale rounds once. The subtraction of the part's maximum so far rounds once, and the exponential
 //!    follows. An error `e` of `w` moves the result by `e (v - y) / W`.
 //! 2. The key belongs to one of 128 parts. A part adds `w v` and `w` with one rounding each a key.
 //! 3. A new maximum in a part multiplies the part's sums by one exponential of a difference. That error is
