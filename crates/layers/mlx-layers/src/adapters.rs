@@ -612,6 +612,13 @@ pub enum Adapter {
     LokrStructured { factors: LokrFactors },
 }
 
+/// `x · A · B` for LoRA factors `A: [in, rank]` and `B: [rank, out]`.
+pub(crate) type LoraProduct = fn(&Array, &Array, &Array) -> Result<Array>;
+
+fn lora_product(x: &Array, a: &Array, b: &Array) -> Result<Array> {
+    Ok(matmul(&matmul(x, a)?, b)?)
+}
+
 impl Adapter {
     /// Evaluate only this residual's adapter-owned payload arrays.
     ///
@@ -674,8 +681,12 @@ impl Adapter {
 
     /// Evaluate this adapter's residual under a request-scoped `override_scale` (`PIPE-14`).
     pub fn residual_with_scale(&self, x: &Array, override_scale: f32) -> Result<Array> {
+        self.residual_by(x, override_scale, lora_product)
+    }
+
+    fn residual_by(&self, x: &Array, override_scale: f32, lora: LoraProduct) -> Result<Array> {
         let (r, scale) = match self {
-            Adapter::Lora { a, b, .. } => (matmul(&matmul(x, a)?, b)?, override_scale),
+            Adapter::Lora { a, b, .. } => (lora(x, a, b)?, override_scale),
             Adapter::Lokr { delta, .. } => {
                 let d = delta.as_dtype(x.dtype())?;
                 (matmul(x, d.t())?, override_scale)
@@ -1786,8 +1797,19 @@ impl AdaptableLinear {
     pub(crate) fn apply_adapters_with_scales(
         &self,
         x: &Array,
+        out: Array,
+        scales: Option<&ScaleContext<'_>>,
+    ) -> Result<Array> {
+        self.apply_adapters_by(x, out, scales, lora_product)
+    }
+
+    /// [`Self::apply_adapters_with_scales`] with another kernel for the two products of a LoRA.
+    pub(crate) fn apply_adapters_by(
+        &self,
+        x: &Array,
         mut out: Array,
         scales: Option<&ScaleContext<'_>>,
+        lora: LoraProduct,
     ) -> Result<Array> {
         let base_dtype = out.dtype();
         let pass = scales.map_or_else(|| self.active_pass.get(), |ctx| ctx.pass);
@@ -1832,7 +1854,7 @@ impl AdaptableLinear {
                 None => adapter.default_scale(),
             };
             let eff_scale = scales.map_or(base_scale, |ctx| ctx.scale_for(idx, base_scale));
-            out = self.accumulate_residual(x, out, adapter, eff_scale)?;
+            out = self.accumulate_residual(x, out, adapter, eff_scale, lora)?;
         }
         self.finish_adapters(out, base_dtype)
     }
@@ -1865,6 +1887,7 @@ impl AdaptableLinear {
         out: Array,
         adapter: &Adapter,
         scale: f32,
+        lora: LoraProduct,
     ) -> Result<Array> {
         if self.training_residual {
             return Ok(add(&out, &adapter.residual_with_scale(x, scale)?)?);
@@ -1893,7 +1916,7 @@ impl AdaptableLinear {
             };
             crate::strict_training::lora_residual(adapter_x, a, b, scale)?
         } else {
-            adapter.residual_with_scale(adapter_x, scale)?
+            adapter.residual_by(adapter_x, scale, lora)?
         };
         let residual = if matches!(
             self.peft_precision,
@@ -1929,7 +1952,8 @@ impl AdaptableLinear {
         let base_dtype = out.dtype();
         for index in selected_adapter_indices(self.phase_bindings(), selection) {
             let adapter = &self.adapters[index];
-            out = self.accumulate_residual(x, out, adapter, adapter.default_scale())?;
+            let scale = adapter.default_scale();
+            out = self.accumulate_residual(x, out, adapter, scale, lora_product)?;
         }
         self.finish_adapters(out, base_dtype)
     }

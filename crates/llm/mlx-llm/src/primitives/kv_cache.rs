@@ -21,6 +21,10 @@
 //! in-between steps update it in place, so the freed-buffer set stays bounded.
 
 mod glimmer_attention;
+#[cfg(test)]
+pub(crate) use glimmer_attention::tiles_ahead as glimmer_tiles_ahead;
+#[cfg(test)]
+pub(crate) use glimmer_attention::TILE_BYTES as GLIMMER_KEY_TILE_BYTES;
 mod glimmer_int4;
 pub use glimmer_int4::GlimmerPackedKv;
 
@@ -336,22 +340,24 @@ struct LayerSlot {
 
 impl LayerSlot {
     /// Compact to independent buffers. Slices alone pin the entire prefill tile.
-    fn retain_window(&mut self, width: i32, end: i32) -> Result<()> {
+    fn retain_window(&mut self, width: i32, end: i32, block: i32) -> Result<()> {
         let begin = (end - width).max(0);
         if begin < self.start || end > self.start + self.offset {
             return Err(crate::Error::Msg(
                 "windowed KV rollback needs evicted history".into(),
             ));
         }
-        if begin != self.start || end != self.start + self.offset {
-            let range = begin - self.start..end - self.start;
+        let room = window_room(end - begin, width, block);
+        if begin != self.start || self.capacity() > room {
+            let first = begin - self.start;
+            let range = first..(first + room).min(self.capacity());
             self.keys = materialize(&self.keys.try_index((.., .., range.clone(), ..))?)?;
             self.values = materialize(&self.values.try_index((.., .., range, ..))?)?;
             use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
             mlx_layers::exec_policy::MlxExecPolicy::new().async_eval([&self.keys, &self.values])?;
             self.start = begin;
-            self.offset = end - begin;
         }
+        self.offset = end - begin;
         Ok(())
     }
 
@@ -366,6 +372,12 @@ impl LayerSlot {
             self.values.try_index((.., .., ..self.offset, ..))?,
         ))
     }
+}
+
+/// The capacity of a local layer that holds `len` rows: whole blocks up to its `width`, so a window
+/// that fills does not leave a buffer of every size behind.
+pub(crate) fn window_room(len: i32, width: i32, block: i32) -> i32 {
+    ((len + block - 1) / block * block).min(width).max(len)
 }
 
 /// A row-contiguous copy of `a` holding only `a`'s own elements. A `[.., ..offset]` view keeps
@@ -455,19 +467,27 @@ impl ContiguousKvCache {
                 s.offset.min(width - 1)
             }
         });
-        let append = |a: &Array, b: &Array, offset: i32| -> Result<Array> {
+        let spare = window_room(keep + n, width, self.block) - (keep + n);
+        let append = |old: Option<(&Array, i32)>, new: &Array| -> Result<Array> {
+            let mut parts = Vec::with_capacity(3);
+            if let Some((a, offset)) = old {
+                parts.push(a.try_index((.., .., offset - keep..offset, ..))?);
+            }
+            parts.push(new.clone());
+            if spare > 0 {
+                parts.push(self.zero_block(new, spare)?);
+            }
+            if parts.len() == 1 {
+                return Ok(parts.remove(0));
+            }
             Ok(concatenate_axis(
-                &[&a.try_index((.., .., offset - keep..offset, ..))?, b],
+                &parts.iter().collect::<Vec<_>>(),
                 SEQ_AXIS,
             )?)
         };
-        let (k, v) = match old {
-            Some(slot) if keep > 0 => (
-                append(&slot.keys, keys, slot.offset)?,
-                append(&slot.values, values, slot.offset)?,
-            ),
-            _ => (keys.clone(), values.clone()),
-        };
+        let old = old.filter(|_| keep > 0);
+        let k = append(old.map(|s| (&s.keys, s.offset)), keys)?;
+        let v = append(old.map(|s| (&s.values, s.offset)), values)?;
         let mut slot = LayerSlot {
             keys: k,
             values: v,
@@ -477,11 +497,11 @@ impl ContiguousKvCache {
         };
         let skip = (keep - width + 1).max(0);
         let live = (
-            slot.keys.try_index((.., .., skip.., ..))?,
-            slot.values.try_index((.., .., skip.., ..))?,
+            slot.keys.try_index((.., .., skip..keep + n, ..))?,
+            slot.values.try_index((.., .., skip..keep + n, ..))?,
         );
         if !self.speculative {
-            slot.retain_window(width, end + n)?;
+            slot.retain_window(width, end + n, self.block)?;
         }
         let bytes = array_bytes(&slot.keys)? + array_bytes(&slot.values)?;
         self.note(CacheEvent {
@@ -957,6 +977,7 @@ impl KvCache for ContiguousKvCache {
             values,
             mask,
             None,
+            false,
             scale,
             retained_for_sharing,
         )
@@ -1016,7 +1037,7 @@ impl KvCache for ContiguousKvCache {
                 if let Some(slot) = slot {
                     let end = len.min(slot.start + slot.offset);
                     if let Some(width) = width {
-                        slot.retain_window(*width, end)?;
+                        slot.retain_window(*width, end, self.block)?;
                     } else {
                         slot.offset = end;
                     }
@@ -1129,6 +1150,9 @@ pub(crate) mod testing {
     /// parallel (overlapping scopes restored out of order leave the CPU the default for whoever
     /// runs next — the sc-24439 greedy-parity flake), and a global CPU default under another
     /// thread's task-local GPU stream has livelocked MLX's stream threads.
+    ///
+    /// `try_index` is not covered: mlx-rs issues it on the default device whatever this stream is.
+    /// Set `SCENEWORKS_TEST_MLX_CPU=1` for a run that must not touch the GPU.
     pub(crate) fn on_cpu<R>(f: impl FnOnce() -> R) -> R {
         mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), f)
     }
@@ -1264,6 +1288,55 @@ mod tests {
             );
             cache.reset().unwrap();
             assert_eq!(cache.offset(), 0);
+        });
+    }
+
+    /// A window that fills takes one new buffer size per block, and none once it is full.
+    #[test]
+    fn a_growing_local_window_changes_size_once_per_block() {
+        on_cpu(|| {
+            let mut cache = ContiguousKvCache::with_windows(vec![Some(2048), None]);
+            let mut sizes = std::collections::BTreeSet::new();
+            let end = 2100;
+            for at in 0..end {
+                let k = Array::from_slice(&[at as f32], &[1, 1, 1, 1]);
+                let (local, _) = cache.update(0, &k, &k).unwrap();
+                cache.update(1, &k, &k).unwrap();
+                assert_eq!(local.shape()[2], (at + 1).min(2048));
+                sizes.insert(cache.layers[0].as_ref().unwrap().capacity());
+            }
+            let want: Vec<_> = (1..=8).map(|n| n * KV_BLOCK_TOKENS).collect();
+            assert_eq!(sizes.into_iter().collect::<Vec<_>>(), want);
+            let live = host(&cache.peek(0).unwrap().unwrap().0);
+            assert!((end - 2048..end).map(|i| i as f32).eq(live));
+        });
+    }
+
+    /// The largest verified block, at every count of accepted drafts, on both sides of a full window.
+    #[test]
+    fn glimmer_local_tiles_roll_back_the_largest_verified_block() {
+        on_cpu(|| {
+            let range = |a: i32, b: i32| (a..b).map(|i| i as f32).collect::<Vec<_>>();
+            let rows = core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH as i32 + 1;
+            for cached in [9, 2040, 2047, 2048, 3000] {
+                for committed in 1..=rows {
+                    let mut cache = ContiguousKvCache::with_windows(vec![Some(2048), None]);
+                    let append = |cache: &mut ContiguousKvCache, a: i32, b: i32| {
+                        let k = Array::from_slice(&range(a, b), &[1, 1, b - a, 1]);
+                        let (local, _) = cache.update(0, &k, &k).unwrap();
+                        let (global, _) = cache.update(1, &k, &k).unwrap();
+                        assert_eq!(host(&local), range((a - 2047).max(0), b));
+                        assert_eq!(host(&global), range(0, b));
+                    };
+                    append(&mut cache, 0, cached);
+                    cache.begin_speculation().unwrap();
+                    append(&mut cache, cached, cached + rows);
+                    let end = cached + committed;
+                    cache.truncate(end).unwrap();
+                    assert_eq!(cache.offset(), end);
+                    append(&mut cache, end, end + 1);
+                }
+            }
         });
     }
 

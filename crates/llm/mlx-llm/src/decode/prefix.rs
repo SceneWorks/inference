@@ -1598,6 +1598,11 @@ where
 /// **token-for-token identical** to a cold [`generate`](crate::decode::generate) of the same
 /// prompt.
 ///
+/// On MLX Q8 Muse Glimmer the prompt takes the one-row product of a decode step, as in
+/// [`generate`](crate::decode::generate). That is slower than the provider's prompt product and
+/// rounds some values differently. The provider's product needs pieces cut at fixed positions, and
+/// a prefix stored here can end inside a piece.
+///
 /// Returns [`Error::Canceled`] if `cancel` is already set before any inference.
 pub fn generate_cached(
     model: &CausalLm,

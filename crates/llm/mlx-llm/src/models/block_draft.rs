@@ -17,7 +17,7 @@ use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
 use mlx_layers::KernelLaunch;
 use mlx_rs::fast::MetalKernel;
 use mlx_rs::ops::indexing::{argmax_axis, TryIndexOp};
-use mlx_rs::ops::{concatenate_axis, multiply};
+use mlx_rs::ops::{broadcast_to, concatenate_axis, multiply};
 use mlx_rs::{Array, Dtype, Stream};
 
 use core_llm::{
@@ -27,7 +27,8 @@ use core_llm::{
 use crate::error::{Error, Result};
 use crate::models::{DFlash2Draft, DSpineDraft};
 use crate::primitives::attention::{sdpa, AttnMask};
-use crate::primitives::nn::{rms_norm, silu};
+use crate::primitives::kv_cache::{window_room, KV_BLOCK_TOKENS};
+use crate::primitives::nn::{rms_norm, rms_norm_vector, silu, silu_times_fp32};
 use crate::primitives::projection::{Projection, QuantSpec};
 use crate::primitives::rope::{apply_glimmer_rope, apply_rope, Rope};
 use crate::primitives::Weights;
@@ -47,24 +48,78 @@ pub(crate) fn rows_from(a: &Array, start: i32, axis: i32) -> Result<Array> {
     Ok(a.take_axis(&idx, axis)?)
 }
 
-pub(crate) fn uses_glimmer_rope(cfg: &BlockDraftConfig) -> bool {
+/// The capacity of K/V arrays that hold `rows` context and block rows, of which `block` are the
+/// block's. A step writes them into new arrays. MLX cannot reuse an array of an earlier step for a
+/// larger one, so Glimmer's grow by whole blocks ([`window_room`]). Its price holds that room.
+pub(crate) fn kv_room(cfg: &BlockDraftConfig, rows: i32, block: i32) -> i32 {
+    match cfg.context_rows() {
+        Some(keep) if glimmer_arithmetic(cfg) => {
+            window_room(rows, keep as i32 + block, KV_BLOCK_TOKENS)
+        }
+        _ => rows,
+    }
+}
+
+/// `parts` in turn along the K/V's row axis, then zeros up to `room` rows.
+fn join_rows(mut parts: Vec<Array>, room: i32) -> Result<Array> {
+    let rows: i32 = parts.iter().map(|p| p.shape()[2]).sum();
+    if room > rows {
+        let mut shape = parts[0].shape().to_vec();
+        shape[2] = room - rows;
+        // One zero seen `shape` times: it takes no memory of its own.
+        let zero = Array::from_f32(0.0).as_dtype(parts[0].dtype())?;
+        parts.push(broadcast_to(&zero, &shape)?);
+    }
+    if parts.len() == 1 {
+        return Ok(parts.remove(0));
+    }
+    Ok(concatenate_axis(&parts.iter().collect::<Vec<_>>(), 2)?)
+}
+
+/// A layer's context keys or values joined to the block's, with [`kv_room`].
+pub(crate) fn join_block(cfg: &BlockDraftConfig, context: Array, block: Array) -> Result<Array> {
+    let t = block.shape()[2];
+    let room = kv_room(cfg, context.shape()[2] + t, t);
+    join_rows(vec![context, block], room)
+}
+
+/// The first `rows` rows of a K/V array.
+fn live_rows(a: &Array, rows: i32) -> Result<Array> {
+    if a.shape()[2] == rows {
+        return Ok(a.clone());
+    }
+    Ok(a.try_index((.., .., ..rows, ..))?)
+}
+
+/// Whether `cfg` is the official Glimmer draft's. Only that draft rotates in FP32 and rounds each
+/// norm, SiLU and kernel projection once, as its reference does (SW-7690). The norm's FP32 sum
+/// also has its reference's order, except for fewer than 16 rows of the hidden width.
+pub(crate) fn glimmer_arithmetic(cfg: &BlockDraftConfig) -> bool {
     cfg.verifier_family == Some(core_llm::BlockDraftFamily::Glimmer)
         && cfg.head_dim == core_llm::glimmer::HEAD_DIM
         && cfg.rope_theta == core_llm::glimmer::ROPE_THETA as f32
 }
 
+/// A draft's RMS norm. MLX's BF16 kernel rounds twice, before and after the learned scale.
+pub(crate) fn draft_norm(cfg: &BlockDraftConfig, x: &Array, weight: &Array) -> Result<Array> {
+    if glimmer_arithmetic(cfg) {
+        return rms_norm_vector(x, Some(&f32(weight)?), cfg.rms_norm_eps);
+    }
+    rms_norm(x, weight, cfg.rms_norm_eps)
+}
+
 /// The pinned Glimmer draft reference rotates Q/K in FP32 before narrowing.
 /// Generic draft formats retain their existing BF16 tables and rotation.
 pub(crate) fn draft_rope_dtype(cfg: &BlockDraftConfig) -> Dtype {
-    if uses_glimmer_rope(cfg) {
+    if glimmer_arithmetic(cfg) {
         Dtype::Float32
     } else {
         Dtype::Bfloat16
     }
 }
 
-fn rotate(cfg: &BlockDraftConfig, x: &Array, cos: &Array, sin: &Array) -> Result<Array> {
-    if uses_glimmer_rope(cfg) {
+pub(crate) fn rotate(cfg: &BlockDraftConfig, x: &Array, cos: &Array, sin: &Array) -> Result<Array> {
+    if glimmer_arithmetic(cfg) {
         apply_glimmer_rope(x, cos, sin)
     } else {
         apply_rope(x, cos, sin, false)
@@ -185,22 +240,21 @@ impl DraftLayer {
         &self,
         cfg: &BlockDraftConfig,
         x: &Array,
-        context: Option<(&Array, &Array)>,
+        context: Option<(Array, Array)>,
         cos: &Array,
         sin: &Array,
         mask: AttnMask<'_>,
     ) -> Result<Array> {
         let t = x.shape()[1];
-        let eps = cfg.rms_norm_eps;
-        let q = rms_norm(
+        let q = draft_norm(
+            cfg,
             &heads(cfg, &self.q_proj.forward(x)?, cfg.num_attention_heads)?,
             &self.q_norm,
-            eps,
         )?;
-        let k = rms_norm(
+        let k = draft_norm(
+            cfg,
             &heads(cfg, &self.k_proj.forward(x)?, cfg.num_key_value_heads)?,
             &self.k_norm,
-            eps,
         )?;
         let v = heads(cfg, &self.v_proj.forward(x)?, cfg.num_key_value_heads)?;
         #[cfg(all(test, feature = "model-inference-proof"))]
@@ -213,10 +267,13 @@ impl DraftLayer {
         let k = k.transpose_axes(&[0, 2, 1, 3])?;
         let v = v.transpose_axes(&[0, 2, 1, 3])?;
         let (k, v) = match context {
-            Some((ck, cv)) => (
-                concatenate_axis(&[ck, &k], 2)?,
-                concatenate_axis(&[cv, &v], 2)?,
-            ),
+            Some((ck, cv)) => {
+                let rows = ck.shape()[2] + t;
+                (
+                    live_rows(&join_block(cfg, ck, k)?, rows)?,
+                    live_rows(&join_block(cfg, cv, v)?, rows)?,
+                )
+            }
             None => (k, v),
         };
         let scale = (cfg.head_dim as f32).powf(-0.5);
@@ -227,11 +284,14 @@ impl DraftLayer {
     }
 
     /// The SwiGLU MLP over already-normalized rows.
-    pub(crate) fn mlp(&self, normed: &Array) -> Result<Array> {
-        self.down_proj.forward(&multiply(
-            &silu(&self.gate_proj.forward(normed)?)?,
-            &self.up_proj.forward(normed)?,
-        )?)
+    pub(crate) fn mlp(&self, cfg: &BlockDraftConfig, normed: &Array) -> Result<Array> {
+        let gate = self.gate_proj.forward(normed)?;
+        let up = self.up_proj.forward(normed)?;
+        self.down_proj.forward(&if glimmer_arithmetic(cfg) {
+            silu_times_fp32(&gate, &up)?
+        } else {
+            multiply(&silu(&gate)?, &up)?
+        })
     }
 }
 
@@ -245,8 +305,10 @@ pub(crate) fn heads(cfg: &BlockDraftConfig, x: &Array, heads: usize) -> Result<A
 /// at most [`BlockDraftConfig::context_rows`] of them (E5).
 #[derive(Clone, Debug, Default)]
 pub struct BlockDraftContext {
+    /// Per layer, arrays with room for [`kv_room`] rows. The first `rows` are real.
     pub(crate) keys: Vec<Array>,
     pub(crate) values: Vec<Array>,
+    pub(crate) rows: i32,
     /// The absolute position the next context row (and so the next block's anchor) occupies.
     pub(crate) next: i32,
 }
@@ -258,6 +320,7 @@ impl BlockDraftContext {
         Self {
             keys: Vec::new(),
             values: Vec::new(),
+            rows: 0,
             next: start,
         }
     }
@@ -269,10 +332,10 @@ impl BlockDraftContext {
 
     /// Context rows held (bounded by the window).
     pub fn rows(&self) -> i32 {
-        self.keys.first().map_or(0, |k| k.shape()[2])
+        self.rows
     }
 
-    /// Every layer's keys then values (equivalence tests compare these).
+    /// Every layer's keys then values, with their room (equivalence tests compare these).
     pub fn arrays(&self) -> impl Iterator<Item = &Array> {
         self.keys.iter().chain(&self.values)
     }
@@ -288,8 +351,11 @@ impl BlockDraftContext {
     }
 
     /// Layer `i`'s `(keys, values)`, `None` before the first row.
-    pub(crate) fn layer(&self, i: usize) -> Option<(&Array, &Array)> {
-        self.keys.get(i).zip(self.values.get(i))
+    pub(crate) fn layer(&self, i: usize) -> Result<Option<(Array, Array)>> {
+        let layer = self.keys.get(i).zip(self.values.get(i));
+        layer
+            .map(|(k, v)| Ok((live_rows(k, self.rows)?, live_rows(v, self.rows)?)))
+            .transpose()
     }
 }
 
@@ -658,7 +724,7 @@ impl ContextWriter<'_> {
         let fed = taps.shape()[1];
         let skipped = n - fed;
         let fc = self.fc.forward(&bf16(&taps)?)?;
-        let x = rms_norm(&fc, self.hidden_norm, cfg.rms_norm_eps)?;
+        let x = draft_norm(cfg, &fc, self.hidden_norm)?;
         #[cfg(all(test, feature = "model-inference-proof"))]
         crate::provider::glimmer_draft_proof::context(&fc, &x);
 
@@ -668,11 +734,18 @@ impl ContextWriter<'_> {
         let kv = cfg.num_key_value_heads;
         let mut keys = Vec::with_capacity(self.layers.len());
         let mut values = Vec::with_capacity(self.layers.len());
+        // The rows of the old context that a later block can still see.
+        let kept = match cfg.context_rows() {
+            Some(keep) => ctx.rows().min(keep as i32 - fed),
+            _ => ctx.rows(),
+        };
+        let rows = kept + fed;
+        let room = kv_room(cfg, rows, 0);
         for (i, layer) in self.layers.iter().enumerate() {
-            let k = rms_norm(
+            let k = draft_norm(
+                cfg,
                 &heads(cfg, &layer.k_proj.forward(&x)?, kv)?,
                 &layer.k_norm,
-                cfg.rms_norm_eps,
             )?;
             let rotated = rotate(cfg, &k, &cos, &sin)?;
             let v = heads(cfg, &layer.v_proj.forward(&x)?, kv)?;
@@ -680,25 +753,23 @@ impl ContextWriter<'_> {
             crate::provider::glimmer_draft_proof::context_layer(i, &k, &rotated, &v);
             let k = rotated.transpose_axes(&[0, 2, 1, 3])?;
             let v = v.transpose_axes(&[0, 2, 1, 3])?;
-            let (k, v) = match ctx.layer(i) {
-                Some((old_k, old_v)) => (
-                    concatenate_axis(&[old_k, &k], 2)?,
-                    concatenate_axis(&[old_v, &v], 2)?,
-                ),
-                _ => (k, v),
-            };
-            let (k, v) = match cfg.context_rows() {
-                Some(keep) if k.shape()[2] > keep as i32 => {
-                    let start = k.shape()[2] - keep as i32;
-                    (rows_from(&k, start, 2)?, rows_from(&v, start, 2)?)
-                }
-                _ => (k, v),
-            };
-            keys.push(k);
-            values.push(v);
+            if i == 0 && glimmer_arithmetic(cfg) {
+                let block = cfg.block_size as i32;
+                let joined = kv_room(cfg, rows + block, block);
+                crate::decode::step_memory::before_draft_keys(room as u64, joined as u64)?;
+            }
+            let (mut k, mut v) = (vec![k], vec![v]);
+            if kept > 0 {
+                let old = ctx.rows() - kept..ctx.rows();
+                k.insert(0, ctx.keys[i].try_index((.., .., old.clone(), ..))?);
+                v.insert(0, ctx.values[i].try_index((.., .., old, ..))?);
+            }
+            keys.push(join_rows(k, room)?);
+            values.push(join_rows(v, room)?);
         }
         ctx.keys = keys;
         ctx.values = values;
+        ctx.rows = rows;
         ctx.next += n;
         Ok(())
     }
@@ -762,6 +833,46 @@ impl BlockDraft {
             .checked_add(crate::primitives::weights::MATERIALIZE_PACE_SLACK_BYTES)
     }
 
+    /// The draft's own request, which holds three copies of the context's K/V, plus the block's rows
+    /// in the copy that a block joins them to, plus [`Self::glimmer_block_bytes`].
+    pub fn glimmer_request_bytes(
+        plan: &core_llm::glimmer::draft::DraftPlan,
+        max_new_tokens: u32,
+    ) -> Option<u64> {
+        let (_, key) = plan.step_bytes()?;
+        plan.request_bytes(max_new_tokens)?
+            .checked_add(key.checked_mul(plan.config().block_size as u64)?)?
+            .checked_add(Self::glimmer_block_bytes(plan, max_new_tokens)?)
+    }
+
+    /// The FP32 kernel projections of one proposed block. No prefill holds them, and they are gone
+    /// before the target verifies the block. The kernels read the BF16 weight and hold only the
+    /// copies of split rows, for the whole lazily built block. With them switched off, MLX widens
+    /// the weight, and each norm evaluates the block so far (`rms_norm_vector`), so one widened
+    /// projection is live at a time.
+    pub(crate) fn glimmer_block_bytes(
+        plan: &core_llm::glimmer::draft::DraftPlan,
+        max_new_tokens: u32,
+    ) -> Option<u64> {
+        let rows = u64::from(max_new_tokens.min(plan.config().max_depth())) + 1;
+        let tensors = plan.tensors();
+        let shapes = tensors
+            .iter()
+            .filter(|(name, _)| name.ends_with(".kernel_projection.weight"))
+            .map(|(_, (_, shape))| (shape[0] as u64, shape[1] as u64));
+        if crate::switches::GDN_KERNEL.enabled() {
+            Some(
+                shapes
+                    .map(|(out, input)| rows * (2 * input + 4 * out))
+                    .sum(),
+            )
+        } else {
+            shapes
+                .map(|(out, input)| 4 * (out * input + rows * (input + out)))
+                .max()
+        }
+    }
+
     /// The parsed config.
     pub fn config(&self) -> &BlockDraftConfig {
         match self {
@@ -802,9 +913,11 @@ impl BlockDraft {
     pub fn snapshot_context(&self, ctx: &BlockDraftContext) -> Result<BlockDraftPrefixSnapshot> {
         let mut keys = Vec::with_capacity(ctx.keys.len());
         let mut values = Vec::with_capacity(ctx.values.len());
-        for (k, v) in ctx.keys.iter().zip(&ctx.values) {
-            keys.push(crate::primitives::contiguous(k)?);
-            values.push(crate::primitives::contiguous(v)?);
+        for i in 0..ctx.keys.len() {
+            if let Some((k, v)) = ctx.layer(i)? {
+                keys.push(crate::primitives::contiguous(&k)?);
+                values.push(crate::primitives::contiguous(&v)?);
+            }
         }
         MlxExecPolicy::new().materialize_all(keys.iter().chain(&values))?;
         Ok(BlockDraftPrefixSnapshot {
@@ -847,6 +960,7 @@ impl BlockDraft {
             }
         }
         Ok(BlockDraftContext {
+            rows: keys.first().map_or(0, |k| k.shape()[2]),
             keys,
             values,
             next: snap.next,

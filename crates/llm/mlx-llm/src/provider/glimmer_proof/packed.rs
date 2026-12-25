@@ -96,39 +96,42 @@ pub(in crate::provider) fn observe(
         Ok(())
     };
     let mut cache = model.new_cache();
-    runtime
-        .for_each_tile(
-            model,
-            &ids,
-            &prompt.media,
-            0,
-            |_, a| {
-                projected.extend(to_f32_host(a)?);
-                Ok(())
-            },
-            |x, left| {
-                assert_eq!(cache.offset() as usize, left);
-                let replacement = proof.diagnostic_projection(model, &ids, x);
-                let x = replacement.as_ref().unwrap_or(x);
-                chunks.push(x.shape()[1] as usize);
-                if left + x.shape()[1] as usize == ids.len() {
-                    record(model.forward_tapped_embeds(
-                        x,
-                        &mut cache,
-                        left as i32,
-                        &TAPS,
-                        Some(1),
-                        false,
-                    )?)?;
-                } else {
-                    model
-                        .decode_logits_from_embeds(x, &mut cache, left as i32)?
-                        .eval()?;
-                }
-                Ok(())
-            },
-        )
-        .unwrap();
+    timed_prefill(model, &case.name, ids.len(), || {
+        runtime
+            .for_each_tile(
+                model,
+                &ids,
+                &prompt.media,
+                0,
+                runtime.passes(
+                    model,
+                    glimmer::prefill_pieces(model.decodes_by_row(), 0, ids.len()),
+                    TAPS.len(),
+                ),
+                |_, a| {
+                    projected.extend(to_f32_host(a)?);
+                    Ok(())
+                },
+                |mut tiles, end| {
+                    assert_eq!(cache.offset() as usize, tiles[0].1);
+                    for (x, _) in &mut tiles {
+                        if let Some(replacement) = proof.diagnostic_projection(model, &ids, x) {
+                            *x = replacement;
+                        }
+                        chunks.push(x.shape()[1] as usize);
+                    }
+                    if end == ids.len() {
+                        let mut pieces =
+                            model.forward_tapped_tiles(tiles, &mut cache, &TAPS, Some(1))?;
+                        record(pieces.pop().unwrap())?;
+                    } else {
+                        model.decode_logits_from_tiles(tiles, &mut cache)?.eval()?;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap()
+    });
     for &id in &case.forced_ids {
         let pos = cache.offset();
         positions.push(pos as u32);
@@ -185,7 +188,7 @@ pub(in crate::provider) fn observe(
     assert_eq!(
         bytes,
         13 * capacity * global
-            + 39 * end.min(g::SLIDING_WINDOW as u64) * Kv::Bf16.row_bytes() as u64
+            + 39 * capacity.min(g::SLIDING_WINDOW as u64) * Kv::Bf16.row_bytes() as u64
     );
     if packed && case.name == "window" {
         // Reject one provisional draw across a full local window, then replay
@@ -223,8 +226,8 @@ fn generation(provider: &LlamaProvider, reference: &Reference) -> Value {
     let mut req = request(reference, "short");
     req.capture_policy_trace = true;
     let mut events = Vec::new();
-    let out = provider
-        .generate_with_strict_tool_completion(&req, &mut |e| events.push(e))
+    let run = || provider.generate_with_strict_tool_completion(&req, &mut |e| events.push(e));
+    let out = timed(run, |r| r.iter().map(|r| &r.output).collect())
         .unwrap()
         .output;
     check_stream(&out, &events);
@@ -571,14 +574,22 @@ fn q8_components(
     }
 }
 
-/// A verified two-row block must repeat two one-token steps bit for bit. Dense
-/// operands have the real `o` and `down` shapes; every operand is seeded noise.
-/// The printed count shows how far the batched products are from those steps.
+/// Seeded codes of a packed `[n, k]` matrix.
+fn q8_words(n: i32, k: i32) -> Array {
+    let words: Vec<u32> = (0..(n * k / 4) as u32)
+        .map(|i| i.wrapping_mul(0x9e37_79b1) ^ (i >> 7))
+        .collect();
+    Array::from_slice(&words, &[n, k / 4])
+}
+
+/// A verified two-row block, and a group of two, three or four sequences, must
+/// repeat its one-token steps bit for bit. Dense operands have the real `o` and
+/// `down` shapes; every operand is seeded noise. The printed count shows how
+/// far the batched products are from those steps.
 fn verify_q8_rows() -> crate::Result<()> {
-    use crate::models::llama::{head_logits, MaskNarrowing};
     use mlx_layers::{
         attention::{AttentionOp, AttnMask},
-        glimmer_q8::{decoder_projection, one_row},
+        glimmer_q8::{decoder_projection, one_row, prefill_projection},
         AdaptableLinear, Projection, QuantizedLinear,
     };
     use mlx_rs::ops::{concatenate_axis, indexing::TryIndexOp};
@@ -591,18 +602,18 @@ fn verify_q8_rows() -> crate::Result<()> {
         x.eval()?;
         Ok(x)
     };
-    let check = |name: &str, block: &Array, steps: [Array; 2], batched: &Array, axis: i32| {
+    let check = |name: &str, block: &Array, steps: &[Array], batched: &Array, axis: i32| {
         let bits = |a: &Array| -> crate::Result<Vec<u32>> {
             Ok(to_f32_host(a)?.iter().map(|x| x.to_bits()).collect())
         };
-        let steps = concatenate_axis(&[&steps[0], &steps[1]], axis)?;
+        let steps = concatenate_axis(&steps.iter().collect::<Vec<_>>(), axis)?;
         assert_eq!(block.shape(), steps.shape(), "{name}");
         let (block, steps, batched) = (bits(block)?, bits(&steps)?, bits(batched)?);
         let differ = |a: &[u32]| a.iter().zip(&steps).filter(|(a, b)| a != b).count();
         assert!(steps.iter().all(|x| f32::from_bits(*x).is_finite()));
         assert_eq!(differ(&block), 0, "{name}: a verified row left its step");
         println!(
-            "Glimmer Q8 {name}: verified rows exact; batched differs in {} of {}",
+            "Glimmer Q8 {name}: exact; the other route differs in {} of {}",
             differ(&batched),
             steps.len()
         );
@@ -612,11 +623,14 @@ fn verify_q8_rows() -> crate::Result<()> {
     let hidden = g::HIDDEN_SIZE as i32;
     let (heads, inter) = (4096, 19_968);
     let dense = |n: i32, k: i32| noise(&[n, k], BF16);
-    let words: Vec<u32> = (0..(heads * hidden / 4) as u32)
-        .map(|i| i.wrapping_mul(0x9e37_79b1) ^ (i >> 7))
-        .collect();
-    let words = Array::from_slice(&words, &[heads, hidden / 4]);
-    let (scales, biases) = (dense(heads, hidden / 32)?, dense(heads, hidden / 32)?);
+    let affine = |n: i32| -> crate::Result<[Array; 3]> {
+        Ok([
+            q8_words(n, hidden),
+            dense(n, hidden / 32)?,
+            dense(n, hidden / 32)?,
+        ])
+    };
+    let [words, scales, biases] = affine(heads)?;
     let lora = |mut base: AdaptableLinear, n: i32, k: i32| -> crate::Result<Projection> {
         base.push_peft_lora_fp32(
             noise(&[k, 16], Dtype::Float32)?,
@@ -626,6 +640,7 @@ fn verify_q8_rows() -> crate::Result<()> {
         Ok(Projection::Adapted(Box::new(base)))
     };
     let bare = |weight| Projection::Dense { weight, bias: None };
+    let sequences = |x: &Array, range: std::ops::Range<i32>| x.try_index((range, .., ..));
     for (name, p, k) in [
         ("o", bare(dense(hidden, heads)?), heads),
         ("down", bare(dense(hidden, inter)?), inter),
@@ -656,32 +671,68 @@ fn verify_q8_rows() -> crate::Result<()> {
         ),
     ] {
         let x = noise(&[1, 2, k], BF16)?;
-        let step = |row| -> crate::Result<Array> {
-            Ok(decoder_projection(&p, &one_row(&x, row)?, false)?)
-        };
+        let step =
+            |row| -> crate::Result<Array> { Ok(decoder_projection(&p, &one_row(&x, row)?)?) };
         check(
             name,
-            &decoder_projection(&p, &x, true)?,
-            [step(0)?, step(1)?],
-            &decoder_projection(&p, &x, false)?,
+            &decoder_projection(&p, &x)?,
+            &[step(0)?, step(1)?],
+            &prefill_projection(&p, &x)?,
             1,
         )?;
+        let x = noise(&[4, 1, k], BF16)?;
+        let steps = (0..4)
+            .map(|i| Ok(decoder_projection(&p, &sequences(&x, i..i + 1)?)?))
+            .collect::<crate::Result<Vec<_>>>()?;
+        for group in 2..=4 {
+            let x = sequences(&x, 0..group)?;
+            check(
+                &format!("{name}, group of {group}"),
+                &decoder_projection(&p, &x)?,
+                &steps[..group as usize],
+                &prefill_projection(&p, &x)?,
+                0,
+            )?;
+        }
     }
 
     let head = Projection::Quantized(QuantizedLinear::from_stored(
         words, scales, biases, 32, 8, None, BF16,
     )?);
-    let x = noise(&[1, 2, hidden], BF16)?;
-    check(
-        "head",
-        &head_logits(&x, MaskNarrowing::CausalByRow, |x| head.forward(x))?,
-        [
-            head.forward(&one_row(&x, 0)?)?,
-            head.forward(&one_row(&x, 1)?)?,
-        ],
-        &head.forward(&x)?,
-        1,
-    )?;
+    // The first piece of a prompt, and short last ones. A piece repeats its bits
+    // wherever its rows lie in a buffer.
+    for rows in [1, 57, 128] {
+        let x = noise(&[1, rows + 3, hidden], BF16)?;
+        let inside = x.try_index((.., 3.., ..))?;
+        let alone = Array::from_slice(&to_f32_host(&inside)?, &[1, rows, hidden]).as_dtype(BF16)?;
+        check(
+            &format!("packed prefill piece of {rows}"),
+            &prefill_projection(&head, &inside)?,
+            &[prefill_projection(&head, &alone)?],
+            &decoder_projection(&head, &alone)?,
+            1,
+        )?;
+    }
+    // The head takes the same route.
+    let x = noise(&[4, 1, hidden], BF16)?;
+    let steps = (0..4)
+        .map(|i| Ok(decoder_projection(&head, &sequences(&x, i..i + 1)?)?))
+        .collect::<crate::Result<Vec<_>>>()?;
+    for rows in 2..=4 {
+        let group = sequences(&x, 0..rows)?;
+        for (name, x) in [
+            ("block", group.transpose_axes(&[1, 0, 2])?),
+            ("group", group.clone()),
+        ] {
+            check(
+                &format!("head, {name} of {rows}"),
+                &decoder_projection(&head, &x)?.reshape(&[rows, 1, heads])?,
+                &steps[..rows as usize],
+                &prefill_projection(&head, &x)?,
+                0,
+            )?;
+        }
+    }
 
     // A full local window, whose later row drops one key, and a global prefix
     // that crosses the 4096-key kernels between its two rows.
@@ -710,11 +761,134 @@ fn verify_q8_rows() -> crate::Result<()> {
         check(
             name,
             &attend(&q, &k, &v, true)?,
-            [step(0)?, step(1)?],
+            &[step(0)?, step(1)?],
             &attend(&q, &k, &v, false)?,
             2,
         )?;
     }
+    mlx_rs::memory::clear_cache();
+
+    verify_layers(Mode::MlxQ8)
+}
+
+/// Every projection of a full-size layer: q, k, v, gate, o, MLP gate, up, down.
+/// Blocks and groups must repeat the lone steps of a build that decodes by row.
+pub(in crate::provider) fn verify_layers(mode: Mode) -> crate::Result<()> {
+    use crate::models::llama::glimmer_row_choice;
+    use mlx_layers::{
+        glimmer_int4::Packed, AdaptableLinear, NativeProjection, Projection, QuantizedLinear,
+    };
+    const BF16: Dtype = Dtype::Bfloat16;
+    let seed = std::cell::Cell::new(100);
+    let noise = |shape: &[i32], dtype: Dtype| -> crate::Result<Array> {
+        seed.set(seed.get() + 1);
+        let key = mlx_rs::random::key(seed.get())?;
+        let x = mlx_rs::random::normal::<f32>(shape, None, None, Some(&key))?.as_dtype(dtype)?;
+        x.eval()?;
+        Ok(x)
+    };
+    let hidden = g::HIDDEN_SIZE as i32;
+    let (heads, inter) = (4096, 19_968);
+    let dense = |n: i32, k: i32| noise(&[n, k], BF16);
+    let affine = |n: i32| -> crate::Result<[Array; 3]> {
+        Ok([
+            q8_words(n, hidden),
+            dense(n, hidden / 32)?,
+            dense(n, hidden / 32)?,
+        ])
+    };
+    let lora = |mut base: AdaptableLinear, n: i32, k: i32| -> crate::Result<Projection> {
+        base.push_peft_lora_fp32(
+            noise(&[k, 16], Dtype::Float32)?,
+            noise(&[16, n], Dtype::Float32)?,
+            1.,
+        );
+        Ok(Projection::Adapted(Box::new(base)))
+    };
+    let kv = (g::KV_HEADS * g::HEAD_DIM) as i32;
+    let int4 = |n, k| -> crate::Result<Option<Packed>> {
+        let Mode::Int4 { activation, .. } = mode else {
+            return Ok(None);
+        };
+        glimmer_row_choice::int4(activation, [n, k], noise).map(Some)
+    };
+    let packed = |n| {
+        let operand = match mode {
+            Mode::Int4 { .. } => Vec::new(),
+            Mode::MlxQ8 => affine(n)?.to_vec(),
+            _ => vec![dense(n, hidden)?],
+        };
+        Ok((n, hidden, operand, int4(n, hidden)?))
+    };
+    let plain = |k| {
+        let int4 = int4(hidden, k)?;
+        let operand = if int4.is_some() {
+            Vec::new()
+        } else {
+            vec![dense(hidden, k)?]
+        };
+        Ok((hidden, k, operand, int4))
+    };
+    type Operand = (i32, i32, Vec<Array>, Option<Packed>);
+    let operands: Vec<crate::Result<Operand>> = vec![
+        packed(heads),
+        packed(kv),
+        packed(kv),
+        packed(heads),
+        plain(heads),
+        packed(inter),
+        packed(inter),
+        plain(inter),
+    ];
+    let operands = operands.into_iter().collect::<crate::Result<Vec<_>>>()?;
+    for adapted in [false, true] {
+        for local in [true, false] {
+            let projections = operands
+                .iter()
+                .map(|(n, k, operand, int4)| -> crate::Result<Projection> {
+                    if let Some(p) = int4 {
+                        let p = NativeProjection::GlimmerInt4(Box::new(p.clone()));
+                        return if adapted {
+                            lora(AdaptableLinear::from_native(p), *n, *k)
+                        } else {
+                            Ok(Projection::Native(p))
+                        };
+                    }
+                    let operand = operand.clone();
+                    Ok(match (<[Array; 3]>::try_from(operand), adapted) {
+                        (Ok([w, s, b]), true) => {
+                            let base = AdaptableLinear::from_quantized_parts(w, s, b, None, 32, 8);
+                            lora(base, *n, *k)?
+                        }
+                        (Ok([w, s, b]), false) => {
+                            let q = QuantizedLinear::from_stored(w, s, b, 32, 8, None, BF16)?;
+                            Projection::Quantized(q)
+                        }
+                        (Err(w), true) => lora(AdaptableLinear::dense(w[0].clone(), None), *n, *k)?,
+                        (Err(w), false) => Projection::Dense {
+                            weight: w[0].clone(),
+                            bias: None,
+                        },
+                    })
+                })
+                .collect::<crate::Result<Vec<_>>>()?;
+            let name = format!(
+                "{mode:?} {} layer{}",
+                if local { "local" } else { "global" },
+                if adapted { " with LoRA" } else { "" }
+            );
+            crate::primitives::nn::lone_rsqrt::on_cpu(|| {
+                glimmer_row_choice::compare_group(
+                    &name,
+                    mode,
+                    projections.try_into().expect("eight projections"),
+                    local,
+                    |shape| noise(shape, BF16),
+                )
+            })?;
+        }
+    }
+    drop(operands);
     mlx_rs::memory::clear_cache();
     Ok(())
 }
@@ -725,7 +899,7 @@ pub(in crate::provider) fn verify_q8_rounding() -> crate::Result<()> {
     use mlx_layers::attention::{AttentionOp, AttnMask};
     let bf = |v: &[f32], shape: &[i32]| Array::from_slice(v, shape).as_dtype(Dtype::Bfloat16);
     // Codes 0,1 give 1 and 1 + 2^-12, identical after BF16 or TF32 rounding.
-    let matrix = mlx_layers::QuantizedLinear::from_stored(
+    let matrix = mlx_layers::Projection::Quantized(mlx_layers::QuantizedLinear::from_stored(
         Array::from_slice(&vec![0x100u32; 256 * 128], &[256, 128]),
         bf(&vec![1. / 4096.; 256 * 16], &[256, 16])?,
         bf(&vec![1.; 256 * 16], &[256, 16])?,
@@ -733,12 +907,12 @@ pub(in crate::provider) fn verify_q8_rounding() -> crate::Result<()> {
         8,
         None,
         Dtype::Bfloat16,
-    )?;
+    )?);
     let mut x = [0.; 512];
     x[..2].copy_from_slice(&[1., -1.]);
-    for rows in [1, 2, 128, mlx_layers::glimmer_q8::VECTOR_ROWS as usize + 1] {
+    for rows in [1, 2, 128, 2049] {
         let input = bf(&x.repeat(rows), &[1, rows as i32, 512])?;
-        let y = mlx_layers::glimmer_q8::decoder_affine(&matrix, &input)?;
+        let y = mlx_layers::glimmer_q8::decoder_projection(&matrix, &input)?;
         assert_eq!(to_f32_host(&y)?, vec![-1. / 4096.; rows * 256]);
     }
 
@@ -781,9 +955,34 @@ pub(in crate::provider) fn verify_q8_rounding() -> crate::Result<()> {
             }
         }
     }
+    verify_widened_blocks()?;
     crate::models::llama::glimmer_row_choice::verify()?;
     verify_q8_rows()?;
     println!("Glimmer Q8 packed projection, FP32 grouped attention and mask rounding verified");
+    Ok(())
+}
+
+/// A step reads its keys from a block of 256. It must repeat the products over K/V of exactly its
+/// width, on both sides of the block and of the 4,096 key kernels.
+fn verify_widened_blocks() -> crate::Result<()> {
+    use mlx_layers::attention::{AttentionOp, AttnMask};
+    let [heads, kv, dim] = [32, 2, 128];
+    let normal = |shape: &[i32]| -> crate::Result<Array> {
+        Ok(mlx_rs::random::normal::<f32>(shape, None, None, None)?.as_dtype(Dtype::Bfloat16)?)
+    };
+    for width in [1, 255, 256, 257, 2047, 2049, 4095, 4097, 19_211] {
+        let q = normal(&[1, heads, 1, dim])?;
+        let [k, v] = [normal(&[1, kv, width, dim])?, normal(&[1, kv, width, dim])?];
+        let mask = AttnMask::Causal;
+        let step = AttentionOp::attend_grouped_fp32(&q, &k, &v, 0.0884, mask, true, || Ok(()))?;
+        let exact = AttentionOp::attend_gemv_fp32_post_scale_bhsd(
+            &q.reshape(&[1, kv, heads / kv, dim])?,
+            &k.as_dtype(Dtype::Float32)?,
+            &v.as_dtype(Dtype::Float32)?,
+            0.0884,
+        )?;
+        assert_eq!(to_f32_host(&step)?, to_f32_host(&exact)?, "{width} keys");
+    }
     Ok(())
 }
 
@@ -819,11 +1018,14 @@ pub(super) fn run() {
     super::verify_rounding().unwrap();
     if *mode == Mode::MlxQ8 {
         verify_q8_rounding().unwrap();
+    } else {
+        verify_layers(*mode).unwrap();
     }
     mlx_rs::memory::reset_peak_memory();
     let mut provider = LlamaProvider::load_glimmer(&spec, *mode).unwrap();
     let actual = provider.glimmer_mode().unwrap();
     assert_eq!(actual, *mode);
+    decodes_by_row(&provider);
     let (build, name, _) = MODES.iter().find(|(_, _, m)| *m == actual).unwrap();
     let (layers, vision) = provider.glimmer_residency().unwrap();
     assert_eq!(

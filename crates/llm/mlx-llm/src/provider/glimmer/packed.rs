@@ -142,15 +142,73 @@ pub(crate) fn admit(spec: &LoadSpec, requested: Option<Mode>) -> CoreResult<Opti
     }))
 }
 
+/// One decoder layer in four attends to every key, the others to a window.
+const GLOBAL_EVERY: u64 = 4;
+
+/// What the MLX Q8 products and attentions of a decode step of `rows` rows hold.
+///
+/// A step only submits them. MLX waits once more than ten unfinished command buffers have reached
+/// its size limit, and the buffer that ends a submission does not count. The size is the number of
+/// elements that the kernels bind (`needs_commit`): more than 50 Mi, or 40 Mi on a base chip. The
+/// fixed-order kernel binds the arrays of MLX's own product: 39.6 Mi for the largest packed matrix
+/// of a layer, which ends its own submission, and 126.8 Mi for `down`. Only `down` is sure to reach
+/// the limit in every layer, so the layers of a whole window can be alive. Keep the BF16 inputs and
+/// outputs of their packed projections, twice for the layouts, and their attentions. The kernel has
+/// no other scratch.
+pub(in crate::provider) fn step_workspace(rows: u64, keys: u64) -> Option<u64> {
+    let layers = MLX_EVAL_BUFFER_WINDOW;
+    let [h, n] = [g::HIDDEN_SIZE, g::INTERMEDIATE_SIZE].map(|n| n as u64);
+    let [heads, kv_heads, dim] = [g::NUM_HEADS, g::KV_HEADS, g::HEAD_DIM].map(|n| n as u64);
+    let outputs = checked_sum([2 * n, 2 * heads * dim, 2 * kv_heads * dim])?;
+    let products = checked_product([rows, checked_sum([6 * h, outputs])?, 2, 2, layers])?;
+    let attention =
+        |keys| mlx_layers::attention::grouped_fp32_workspace(rows, keys, heads, kv_heads, dim);
+    let window = keys.min((g::SLIDING_WINDOW as u64).checked_add(rows)?);
+    let global = layers.div_ceil(GLOBAL_EVERY);
+    checked_sum([
+        products,
+        checked_product([global, attention(keys)?])?,
+        checked_product([layers - global, attention(window)?])?,
+    ])
+}
+
+/// The K/V of every local layer at `keys` keys. A step writes them into new buffers.
+pub(in crate::provider) fn window_bytes(keys: u64) -> Option<u64> {
+    let layers = g::NUM_LAYERS as u64;
+    let locals = layers - layers.div_ceil(GLOBAL_EVERY);
+    checked_product([locals, 2, 2, g::KV_HEADS as u64, g::HEAD_DIM as u64, keys])
+}
+
+/// `[widened, outgrown, window, rest]`: the widened K/V of [`step_workspace`], the global K/V that a
+/// cache frees when it grows to `keys`, the local K/V and the rest of the workspace.
+pub(in crate::provider) fn step_parts(rows: u64, keys: u64) -> Option<[u64; 4]> {
+    let [kv_heads, dim] = [g::KV_HEADS, g::HEAD_DIM].map(|n| n as u64);
+    let layers = MLX_EVAL_BUFFER_WINDOW;
+    let global = layers.div_ceil(GLOBAL_EVERY);
+    let window = keys.min((g::SLIDING_WINDOW as u64).checked_add(rows)?);
+    let widened = |keys| mlx_layers::attention::grouped_fp32_key_bytes(keys, kv_heads, dim);
+    let widened = checked_sum([
+        checked_product([global, widened(keys)?])?,
+        checked_product([layers - global, widened(window)?])?,
+    ])?;
+    let rest = step_workspace(rows, keys)?.checked_sub(widened)?;
+    let globals = (g::NUM_LAYERS as u64).div_ceil(GLOBAL_EVERY);
+    let outgrown = checked_product([globals, 2, 2, kv_heads, dim, keys])?;
+    let window = window_bytes(keys.min(g::SLIDING_WINDOW as u64))?;
+    Some([widened, outgrown, window, rest])
+}
+
 /// Price the peak bounded weight tile, activation conversion and online
-/// attention intermediates in addition to the ordinary BF16 decoder.
+/// attention intermediates in addition to the ordinary BF16 decoder. On MLX Q8
+/// this is a prefill piece's; [`step_workspace`] prices a step.
 pub(in crate::provider) fn workspace(mode: Mode, active: usize, keys: u64) -> Option<u64> {
     if mode == Mode::MlxQ8 {
         let h = g::HIDDEN_SIZE as u64;
         let n = g::INTERMEDIATE_SIZE as u64;
-        // The MLP expansion has the largest output and group table. Each
-        // projection materializes its narrowed output before the next call.
-        // The existing decoder estimate owns the BF16 activations and KV.
+        // The MLP expansion has the largest output and group table. In a
+        // prefill each projection materializes its narrowed output before the
+        // next call. The existing decoder estimate owns the BF16 activations
+        // and KV.
         let table = checked_product([h / g::q8::MLX_GROUP_SIZE as u64, n, 2, 4])?;
         let rows = active as u64;
         let limit = mlx_layers::glimmer_q8::VECTOR_ROWS as u64;
@@ -158,22 +216,27 @@ pub(in crate::provider) fn workspace(mode: Mode, active: usize, keys: u64) -> Op
         // Allow for flattening non-contiguous BF16 inputs and reassembling
         // the narrowed outputs if a batch spans several vector windows.
         let reshape = checked_product([rows, if rows > limit { h + n } else { h }, 2])?;
-        let attention = mlx_layers::attention::grouped_fp32_workspace(
-            rows,
-            keys,
-            g::NUM_HEADS as u64,
-            g::KV_HEADS as u64,
-            g::HEAD_DIM as u64,
-        )?;
-        return checked_sum([table, activations, reshape, attention]);
+        let [heads, kv_heads, dim] = [g::NUM_HEADS, g::KV_HEADS, g::HEAD_DIM].map(|n| n as u64);
+        return checked_sum([
+            table,
+            activations,
+            reshape,
+            mlx_layers::attention::grouped_fp32_workspace(rows, keys, heads, kv_heads, dim)?,
+        ]);
     }
+    // A prefill waits for the weight tiles of a matrix before the next one. Its global attention can
+    // leave up to seven K/V tiles unfinished while it builds the next, and all of them fit the
+    // attention bytes below. So the tiles of one layer are alive at a time. A step reads the packed weights in place and holds a
+    // few layers' rows instead. Waiting frees a tile's buffers but leaves them in MLX's cache until the
+    // periodic release. Tiles that repeat their size reuse them, and those of the last keys grow with
+    // the reply. `drafted_steps_stay_inside_the_price` counts both.
     let Mode::Int4 { activation, kv } = mode else {
         return Some(0);
     };
     let rows = active as u64;
-    // Packed::tiles limits a single FP32 plane to 16 MiB. Include nibble
-    // split, scale/offset, BF16 cast, FP32 GEMM view and materialized output.
-    let weights = 8 * 16 * 1024 * 1024;
+    // Packed::tiles limits a single FP32 plane to 16 MiB. Four are alive at a time, with their
+    // products and the tiles of other sizes that MLX keeps.
+    let weights = crate::models::llama::INT4_SCRATCH;
     let dynamic = if activation == g::int4::Execution::W4A8 {
         checked_product([rows, g::INTERMEDIATE_SIZE as u64, 4, 8])?
     } else {
@@ -181,12 +244,21 @@ pub(in crate::provider) fn workspace(mode: Mode, active: usize, keys: u64) -> Op
     };
     let attention = if kv == g::source::Kv::Int4 {
         let tile = g::int4::KV_TILE as u64;
+        // Each row of a block decodes its own part of the last key tile.
+        let block = u64::from(core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH) + 1;
+        let row_tiles = [
+            rows.min(block),
+            tile,
+            g::KV_HEADS as u64,
+            g::HEAD_DIM as u64,
+        ];
         // FP32 logits, masking, exponentials, sums, decoded K/V and
         // numerator accumulation. Packed codes are stored by the cache.
         checked_sum([
             checked_product([rows.min(tile), tile, g::NUM_HEADS as u64, 4, 6])?,
             checked_product([rows, g::KV_HEADS as u64, g::HEAD_DIM as u64, 2, 4, 12])?,
             checked_product([tile, g::NUM_HEADS as u64, g::HEAD_DIM as u64, 4, 4])?,
+            checked_product(row_tiles.into_iter().chain([2, 4, 4]))?,
         ])?
     } else {
         0
@@ -307,14 +379,47 @@ mod tests {
         let cost = |activation, kv| workspace(Mode::Int4 { activation, kv }, 256, 2048).unwrap();
         let base = cost(W4A16, Kv::Bf16);
         assert_eq!(workspace(Mode::Bf16, 256, 2048), Some(0));
-        assert_eq!(workspace(Mode::MlxQ8, 256, 2048), Some(131_006_464));
+        let q8 = |rows| workspace(Mode::MlxQ8, rows, 2048);
+        assert_eq!(q8(1), Some(43_373_568));
+        assert_eq!(q8(256), Some(131_006_464));
+        assert_eq!(q8(512), Some(161_677_312));
         assert!(workspace(Mode::MlxQ8, usize::MAX, 1).is_none());
         assert!(workspace(Mode::MlxQ8, 1, u64::MAX).is_none());
+        // Eleven consecutive layers never hold more than three global ones.
+        let raw = include_str!("../../../../../contracts/core-llm/src/glimmer/config.json");
+        let cfg = g::Config::parse(&serde_json::from_str(raw).unwrap()).unwrap();
+        let global = |i: usize| cfg.attention(i).unwrap() == g::Attention::Global;
+        let window = MLX_EVAL_BUFFER_WINDOW as usize;
+        let most = (0..=g::NUM_LAYERS - window)
+            .map(|first| (first..first + window).filter(|&i| global(i)).count())
+            .max();
+        assert_eq!(
+            most,
+            Some(MLX_EVAL_BUFFER_WINDOW.div_ceil(GLOBAL_EVERY) as usize)
+        );
+        assert_eq!(step_workspace(1, 2048), Some(114_194_432));
+        assert_eq!(step_workspace(1, 19_210), Some(364_661_248));
+        assert_eq!(step_workspace(16, 19_210), Some(731_471_872));
+        assert!(step_workspace(1, u64::MAX).is_none());
+        assert!(step_workspace(u64::MAX, 1).is_none());
         assert_eq!(
             cost(W4A8, Kv::Bf16) - base,
             256 * g::INTERMEDIATE_SIZE as u64 * 4 * 8
         );
         assert!(cost(W4A8, Kv::Int4) > cost(W4A8, Kv::Bf16));
+        let serving = Mode::Int4 {
+            activation: W4A8,
+            kv: Kv::Int4,
+        };
+        let block = core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH as usize + 1;
+        // K and V of two heads, decoded through four FP32 copies.
+        let tile = [2, g::KV_HEADS, g::int4::KV_TILE, g::HEAD_DIM, 4, 4];
+        let tile = tile.into_iter().product::<usize>() as u64;
+        let bytes = |rows| workspace(serving, rows, 2048).unwrap();
+        for rows in 1..block {
+            assert!(bytes(rows + 1) - bytes(rows) > tile);
+        }
+        assert!(bytes(block + 1) - bytes(block) < tile);
         assert_eq!(
             cost(W4A8, Kv::Int4) - cost(W4A16, Kv::Int4),
             cost(W4A8, Kv::Bf16) - base

@@ -2683,15 +2683,27 @@ impl LlamaProvider {
                 },
             },
         };
+        let depths = self.draft_model_depths();
         let (draft, report) = core_llm::settle_draft(
             source,
             outcome,
             &mut self.descriptor.capabilities,
             &mut self.load_report.fallbacks,
-            recommended_depths(),
+            &depths,
         );
         self.draft = draft;
         self.load_report.draft = Some(report);
+    }
+
+    /// The backend's depths, with a draft model at one draft where each row of a block has the bits
+    /// of a step: that was the most such a target ran, and no deeper block of it has been timed.
+    fn draft_model_depths(&self) -> core_llm::RecommendedDepths {
+        let by_row = matches!(&self.model, Decoder::Causal(m) if m.decodes_by_row());
+        let depths = *recommended_depths();
+        core_llm::RecommendedDepths {
+            draft_model: if by_row { 1 } else { depths.draft_model },
+            ..depths
+        }
     }
 
     fn has_gemma4_assistant(&self) -> bool {
@@ -3199,16 +3211,12 @@ impl LlamaProvider {
                 ModelConfig::from_selected_json(&cfg_value, packed.map(|p| (spec, p.plan.mode())))
                     .map_err(to_core)?;
             let mut descriptor = descriptor_for(&cfg);
-            let m = if let Some(source) = stream_source.clone() {
-                CausalLm::build_sequential_lazy(&weights, source, "", cfg, quant, 1)
-                    .map_err(to_core)?
-            } else {
-                CausalLm::build_lazy(&weights, "", cfg, quant).map_err(to_core)?
-            };
+            let m = causal_decoder(&weights, stream_source.clone(), cfg, quant)?;
             materialize_decoder(&mut weights, &m.param_groups())?;
             if stream_layers {
                 descriptor.capabilities.supports_lora_adapter = false;
             }
+            raise_verify_bound(&mut descriptor.capabilities, m.decodes_by_row());
             let m = m.with_weights_identity(snapshot_weights_identity(dir));
             (Decoder::Causal(Box::new(m)), descriptor)
         };
@@ -6097,6 +6105,10 @@ impl LlamaProvider {
             admitted_prompt: usize,
             multimodal: bool,
         }
+        // The price of every Glimmer build's fixed prefill pieces ([`glimmer::prefill_pieces`]).
+        let _small_pieces = model
+            .decodes_by_row()
+            .then(crate::models::qwen35::qwen4::SmallPieces::begin);
         let mut results = Vec::new();
         let mut admitted: Vec<AdmittedCausalSlot<'_>> = Vec::new();
         let available = core_llm::operational_memory_override().and_then(|operational| {
@@ -6123,6 +6135,7 @@ impl LlamaProvider {
                     if let Some(runtime) = &self.glimmer {
                         runtime.check_source()?;
                         let (_, p) = glimmer::render(req, &self.tokenizer)?;
+                        let ids: Vec<i32> = p.ids.iter().map(|&id| id as i32).collect();
                         stream = Some(core_llm::glimmer::ReplyStream::new(
                             &self.tokenizer,
                             req,
@@ -6130,7 +6143,7 @@ impl LlamaProvider {
                         )?);
                         media = p.media;
                         (
-                            p.ids.iter().map(|&id| id as i32).collect(),
+                            ids,
                             false,
                             p.ids.len(),
                             runtime.vision_workspace(&media)?,
@@ -6288,6 +6301,23 @@ impl LlamaProvider {
                 Option<core_llm::KvCacheReport>,
             )>,
         >;
+        let step_memory = self.step_memory(
+            admitted
+                .iter()
+                .map(|s| (s.admitted_prompt, reqs[s.orig_index].max_new_tokens)),
+            SpeculativeRoute::Plain,
+        );
+        let _step_memory = match step_memory {
+            Ok(held) => held,
+            Err(error) => {
+                let message = error.to_string();
+                results.extend(admitted.into_iter().map(|s| {
+                    let error = CoreError::InvalidRequest(message.clone());
+                    (s.orig_index, Err(error))
+                }));
+                return results;
+            }
+        };
         let outcomes: CoreResult<BatchSlotOutcomes> = if any_multimodal {
             let slots = admitted
                 .iter()
@@ -6559,7 +6589,7 @@ impl LlamaProvider {
             reply.kv_cache = kv_cache;
             reply.finish_reason = Some(finish);
             let prefill_forwards = if self.glimmer.is_some() {
-                crate::models::qwen35::qwen4::prefill_pieces(prompt_len as i32).count() as u64
+                glimmer::prefill_pieces(model.decodes_by_row(), 0, prompt_len).len() as u64
             } else {
                 u64::from(s.multimodal)
             };
@@ -8147,6 +8177,14 @@ impl LlamaProvider {
         {
             plan.candidates.push(core_llm::AutoCandidate::plain());
         }
+        if let Decoder::Causal(m) = &self.model {
+            if m.decodes_by_row() {
+                let measured = speculative_max_depth(causal_attention_geometries(m.config()));
+                let dense =
+                    self.model.resident_quantization() == core_llm::ResidentQuantization::Dense;
+                hold_auto_depth(&mut plan, measured, dense);
+            }
+        }
         let Some(limit) = flags.depth_limit else {
             return plan;
         };
@@ -8201,8 +8239,11 @@ impl LlamaProvider {
             ));
         }
         let _cancel = crate::decode::cancel::watch_prefill(&req.cancel);
-        let _small_pieces = (flags.small_pieces || self.offload_policy.is_sequential())
-            .then(crate::models::qwen35::qwen4::SmallPieces::begin);
+        // Every Glimmer build prefills in the small pieces whatever memory is free.
+        let fixed_pieces = matches!(&self.model, Decoder::Causal(m) if m.decodes_by_row());
+        let _small_pieces =
+            (flags.small_pieces || fixed_pieces || self.offload_policy.is_sequential())
+                .then(crate::models::qwen35::qwen4::SmallPieces::begin);
         // The fused-primitive routes the whole request builds — the vision tower and a prefill
         // run outside the engine included — are what its report names (E3).
         let fused_start = crate::primitives::fused::fused_tally();
@@ -8579,27 +8620,20 @@ impl LlamaProvider {
             prompt_ids.len()
         };
         let boundary_candidates = if prefix_store {
-            let (mut cands, mut doc_unaligned) = self.boundaries_with_chat(
+            let (mut cands, doc_unaligned) = self.boundary_candidates(
                 messages,
                 req,
                 &prompt_ids,
                 checkpoint_policy,
                 chat.as_ref(),
+                fused,
+                mm_prefix_candidate.then_some(raw_pre_vision_len),
             );
-            if fused {
-                cands.conversation_end = prompt_ids.len().checked_sub(1);
-                cands.conversation_lasts = true;
-            } else if mm_prefix_candidate {
-                cands.document = cands.document.filter(|&p| p <= raw_pre_vision_len);
-                if checkpoint_policy.document.is_some() && cands.document.is_none() {
-                    doc_unaligned = true;
-                }
-                cands.shared_root = cands.shared_root.filter(|&p| p < raw_pre_vision_len);
-                cands.prev_message = cands.prev_message.filter(|&p| p <= raw_pre_vision_len);
-                cands.conversation_end = Some(raw_pre_vision_len);
-            }
             if doc_unaligned {
                 checkpoint_fallbacks.push(PREFIX_DOCUMENT_UNALIGNED.to_string());
+            }
+            if fixed_pieces {
+                glimmer::align_to_cuts(&mut cands, checkpoint_policy, glimmer_media);
             }
             cands
         } else {
@@ -8620,6 +8654,10 @@ impl LlamaProvider {
             },
             Decoder::Qwen35(_) => prefix.peek_match::<Qwen35Cache>(lookup_prompt, check_mtp),
         };
+        let mut near_tail = NearTailConfig::default();
+        if fixed_pieces {
+            near_tail.align = glimmer::CUT;
+        }
         let build_plan = |prefix: &PrefixCache, reused: usize, include_draft: bool| {
             let mut plan = core_llm::plan_prefix_boundaries_with_exact(
                 effective_prompt_len,
@@ -8627,16 +8665,11 @@ impl LlamaProvider {
                 reuse_mode,
                 checkpoint_policy,
                 boundary_candidates,
-                NearTailConfig::default(),
+                near_tail,
                 |pos| pos <= prefix_key.len() && prefix.contains_exact(&prefix_key[..pos]),
             );
             if fused {
-                plan.captures.retain(|b| {
-                    b.position >= glimmer::draft::MEDIA_HEADER
-                        && !glimmer_media
-                            .iter()
-                            .any(|m| m.tokens.start < b.position && b.position < m.tokens.end)
-                });
+                glimmer::draft::retain_outside_media(&mut plan.captures, glimmer_media);
             }
             let mut items = Vec::with_capacity(plan.captures.len() + 1);
             for &b in &plan.captures {
@@ -8941,6 +8974,7 @@ impl LlamaProvider {
             // prefill and tiled vision attention (`SW-7429` / `OPT-2`).
             if matches!(error, CoreError::RequestResourceExhausted(_))
                 && !flags.small_pieces
+                && !fixed_pieces
                 && !self.offload_policy.is_sequential()
             {
                 drop(compressed_outcome);
@@ -9255,6 +9289,8 @@ impl LlamaProvider {
         } else {
             crate::decode::Pipelining::Auto
         };
+        let _step_memory =
+            self.step_memory([(admitted_prompt, req.max_new_tokens)], admission_route)?;
         let mut run = {
             let mut sink = |ev: StreamEvent| {
                 if let StreamEvent::Token { id, .. } = ev {
@@ -10774,6 +10810,36 @@ impl LlamaProvider {
         )
     }
 
+    /// [`Self::boundaries_with_chat`], moved for a prompt with media: a `fused` one keys the whole
+    /// prompt, any other only the text before `media_start`.
+    #[allow(clippy::too_many_arguments)]
+    fn boundary_candidates(
+        &self,
+        messages: &[Message],
+        req: &TextLlmRequest,
+        prompt_ids: &[i32],
+        policy: PrefixCheckpointPolicy,
+        chat: Option<&core_llm::glimmer::Chat>,
+        fused: bool,
+        media_start: Option<usize>,
+    ) -> (BoundaryCandidates, bool) {
+        let (mut cands, mut doc_unaligned) =
+            self.boundaries_with_chat(messages, req, prompt_ids, policy, chat);
+        if fused {
+            cands.conversation_end = prompt_ids.len().checked_sub(1);
+            cands.conversation_lasts = true;
+        } else if let Some(start) = media_start {
+            cands.document = cands.document.filter(|&p| p <= start);
+            if policy.document.is_some() && cands.document.is_none() {
+                doc_unaligned = true;
+            }
+            cands.shared_root = cands.shared_root.filter(|&p| p < start);
+            cands.prev_message = cands.prev_message.filter(|&p| p <= start);
+            cands.conversation_end = Some(start);
+        }
+        (cands, doc_unaligned)
+    }
+
     fn causal_prefix_slice_bytes(&self, positions: usize) -> Option<u64> {
         let Decoder::Causal(m) = &self.model else {
             return None;
@@ -10846,6 +10912,45 @@ impl LlamaProvider {
             (Decoder::Qwen35(m), Some(b)) => m.config().prefix_snapshot_bytes(b, mtp),
             _ => Some(0),
         }
+    }
+
+    /// Hold the decode steps of the admitted `(prompt, new)` requests, which run on this thread,
+    /// inside their price. `None` unless their build submits steps without waiting (MLX Q8 Glimmer).
+    fn step_memory(
+        &self,
+        requests: impl IntoIterator<Item = (usize, u32)>,
+        route: SpeculativeRoute,
+    ) -> CoreResult<Option<crate::decode::step_memory::StepMemory>> {
+        let (Some(runtime), Decoder::Causal(model)) = (self.glimmer.as_deref(), &self.model) else {
+            return Ok(None);
+        };
+        if model.glimmer_kernels() != Some(core_llm::glimmer::source::Mode::MlxQ8) {
+            return Ok(None);
+        }
+        let overflow = || CoreError::InvalidRequest("Glimmer step memory overflow".into());
+        let width = u32::try_from(route.width()).map_err(|_| overflow())?;
+        let draft = runtime
+            .draft
+            .as_ref()
+            .filter(|_| matches!(route, SpeculativeRoute::BlockDraft { .. }))
+            .map(|d| d.plan());
+        let mut smallest: Option<crate::decode::step_memory::Prices> = None;
+        for (prompt, new) in requests {
+            let prices = glimmer::step_prices(
+                model.config(),
+                prompt,
+                new,
+                self.model.memory_geometry(),
+                width,
+                Some(runtime),
+                draft,
+            )
+            .ok_or_else(overflow)?;
+            if smallest.is_none_or(|s| prices.limit < s.limit) {
+                smallest = Some(prices);
+            }
+        }
+        Ok(smallest.map(crate::decode::step_memory::StepMemory::begin))
     }
 
     /// The request's admission price under its speculative route. Prompt lookup and a draft
@@ -11013,7 +11118,7 @@ impl LlamaProvider {
                     ])?;
                     return checked_sum([
                         target,
-                        draft.request_bytes(max_new_tokens)?,
+                        crate::models::BlockDraft::glimmer_request_bytes(draft, max_new_tokens)?,
                         raw_head,
                         taps,
                     ]);
@@ -11838,6 +11943,54 @@ fn resident_quantization(quantized: bool, bits: Option<i32>) -> core_llm::Reside
         (false, _) => core_llm::ResidentQuantization::Dense,
         (true, Some(bits)) => core_llm::ResidentQuantization::Bits(bits),
         (true, None) => core_llm::ResidentQuantization::Unknown,
+    }
+}
+
+/// How deep `auto` may draft on a target with a raised verify bound ([`raise_verify_bound`]). A block
+/// draft starts at its recommended depth and never goes past it, except beside a `dense` target,
+/// where it may grow through the whole range. Other proposers stay within `measured`. Deeper blocks
+/// are priced and run only for a request that names its depth.
+fn hold_auto_depth(plan: &mut core_llm::AutoSpeculativePlan, measured: u32, dense: bool) {
+    for c in &mut plan.candidates {
+        let most = match c.proposer {
+            ProposerKind::None => continue,
+            ProposerKind::BlockDraft if dense => continue,
+            ProposerKind::BlockDraft => c.recommended_depth,
+            _ => measured,
+        };
+        c.max_depth = c.max_depth.min(most);
+        c.recommended_depth = c.recommended_depth.min(c.max_depth);
+    }
+}
+
+/// Build the decoder over the opened `weights`, which are read later.
+fn causal_decoder(
+    weights: &Weights,
+    stream: Option<crate::residency::StreamedWeightsSource>,
+    cfg: ModelConfig,
+    quant: Option<QuantSpec>,
+) -> CoreResult<CausalLm> {
+    match stream {
+        Some(source) => CausalLm::build_sequential_lazy(weights, source, "", cfg, quant, 1),
+        None => CausalLm::build_lazy(weights, "", cfg, quant),
+    }
+    .map_err(to_core)
+}
+
+/// Raise the verify bound of a target that computes each verified row by itself
+/// ([`CausalLm::decodes_by_row`]). The width of MLX's vector attention kernel
+/// ([`speculative_max_depth`]) does not bind it, so every proposer may verify as many drafts as a
+/// dense target. The recommended depth stays: a slower depth is the caller's choice.
+fn raise_verify_bound(capabilities: &mut TextLlmCapabilities, by_row: bool) {
+    if !by_row {
+        return;
+    }
+    for c in &mut capabilities.speculative {
+        if c.proposer == SpeculativeProposer::PromptLookup {
+            c.max_depth = c
+                .max_depth
+                .max(core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH);
+        }
     }
 }
 

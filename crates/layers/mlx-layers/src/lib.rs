@@ -15,6 +15,7 @@ mod model_proof;
 pub mod adaln;
 pub mod adapters;
 pub mod attention;
+pub mod block_gemv;
 pub mod block_stack;
 pub mod convrot_int8;
 pub mod error;
@@ -36,6 +37,8 @@ pub mod qkv;
 pub mod quant;
 pub mod rope;
 pub mod strict_training;
+#[cfg(test)]
+mod test_device;
 pub mod timestep;
 pub mod w4a8_int8;
 pub mod weight_plan;

@@ -75,7 +75,7 @@ use mlx_rs::Array;
 
 use crate::config::ModelConfig;
 use crate::error::{Error, Result};
-use crate::models::llama::{LayerPlan, MaskNarrowing, RopeTables, SharedKv};
+use crate::models::llama::{LayerPlan, LlamaLayer, MaskNarrowing, RopeTables, SharedKv};
 use crate::primitives::projection::QuantSpec;
 use crate::primitives::{AttnMask, KvCache, Weights};
 
@@ -850,6 +850,16 @@ impl SequentialStack {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn layer_plan(&self) -> &LayerPlan {
+        &self.plan
+    }
+
+    #[cfg(test)]
+    pub(crate) fn layer_plan_mut(&mut self) -> &mut LayerPlan {
+        &mut self.plan
+    }
+
     pub(crate) fn max_layers(&self) -> usize {
         self.max_layers
     }
@@ -906,6 +916,29 @@ impl SequentialStack {
                 let out = layer.forward(h, ropes, mask, narrowing, cache, i, shared)?;
                 let carry = vec![out.clone()];
                 Ok((out, carry))
+            },
+        )
+    }
+
+    /// Materialize layer `i` through `pass` once for `run`, which evaluates all that it keeps, then
+    /// drop the layer and drain its tensors.
+    pub(crate) fn run_tiles_in_pass(
+        &self,
+        pass: &mut PassView<'_>,
+        cfg: &ModelConfig,
+        i: usize,
+        flush_window: bool,
+        run: impl FnOnce(&LlamaLayer) -> Result<()>,
+    ) -> Result<()> {
+        self.plan.check_adapter_shards(&self.shard_plan, i)?;
+        pass.run_layer(
+            i,
+            &self.observation,
+            flush_window,
+            |view| self.plan.load(view, cfg, self.quant, i),
+            |layer| {
+                self.plan.check_adapter_shards(&self.shard_plan, i)?;
+                Ok((run(layer)?, Vec::new()))
             },
         )
     }

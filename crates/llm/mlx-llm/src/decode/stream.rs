@@ -1404,6 +1404,12 @@ mod tests {
     #[test]
     #[allow(clippy::arc_with_non_send_sync)]
     fn compressed_cache_observation_reports_packed_storage_and_dense_reconstruction() {
+        // The packed reader is a Metal kernel, which MLX refuses to run on the CPU.
+        let device = mlx_rs::Stream::default().get_device().unwrap();
+        if matches!(device.get_type().unwrap(), mlx_rs::DeviceType::Cpu) {
+            println!("skipped: SCENEWORKS_TEST_MLX_CPU=1 leaves no Metal device");
+            return;
+        }
         use crate::primitives::{
             select_decoder_cache_with_reader, CompiledKernelHandle, PackedAttentionMask,
             PackedCacheRequest, PackedMetalKernel, PACKED_METAL_QUANT_GROUP_SIZE,

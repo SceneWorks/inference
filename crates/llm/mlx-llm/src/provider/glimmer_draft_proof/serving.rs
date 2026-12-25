@@ -1,5 +1,7 @@
 use super::super::glimmer_proof::glimmer_native::plain_reason;
-use super::super::glimmer_proof::{check_stream, media_batch_with, request};
+use super::super::glimmer_proof::{
+    check_stream, decodes_by_row, media_batch_with, request, timed, MEDIA_BATCH,
+};
 use super::*;
 pub(crate) mod q8_parity;
 use core_llm::{Content, Sampling, Speculative, SpeculativeVerify};
@@ -89,6 +91,22 @@ pub(crate) fn target_probabilities(probs: &Array, history: &[i32]) {
         }
     });
 }
+/// The log probability of `token` under the rule MLX's device sampler draws `row` with. It keeps
+/// every token tied with the last kept one. The host rule does not, so a row that the host draws
+/// is refused here.
+fn drawn_logprob(row: &[f32], token: i32, sampling: &Sampling) -> f64 {
+    use crate::primitives::sampler::{sampler_path, shape_probs_rows_device, SamplingParams};
+    let params = SamplingParams::from(sampling);
+    assert_eq!(
+        sampler_path(&params, false),
+        core_llm::SamplerPath::Device,
+        "a sampled proof row was drawn on the host"
+    );
+    assert!(!params.is_penalized());
+    let row = Array::from_slice(row, &[1, row.len() as i32]);
+    let probs = to_f32_host(&shape_probs_rows_device(&row, &params).unwrap()).unwrap();
+    f64::from(probs[token as usize]).ln()
+}
 fn decision_row(position: usize, history: &[i32], token: i32, logprob: f64, source: &str) -> Value {
     assert!(logprob.is_finite());
     json!({"position":position,"history":history,"token_id":token,"processed_logprob":logprob,"source":source})
@@ -115,15 +133,8 @@ pub(crate) fn verify_rows(
                 let (lp, source) = if let Some(p) = &target {
                     (f64::from(p[offset + token as usize]).ln(), "actual_verify")
                 } else {
-                    let lp = core_llm::processed_token_logprob_f64(
-                        &values[offset..offset + g::VOCAB_SIZE],
-                        token as u32,
-                        &prior,
-                        s.sampling.as_ref().unwrap(),
-                        s.prompt.len(),
-                        None,
-                    )
-                    .unwrap();
+                    let row = &values[offset..offset + g::VOCAB_SIZE];
+                    let lp = drawn_logprob(row, token, s.sampling.as_ref().unwrap());
                     (
                         lp,
                         if s.decisions.is_empty() {
@@ -170,8 +181,9 @@ fn observe(
     let stream = mlx_rs::Stream::task_local_or_default();
     crate::primitives::synchronize_stream(&stream).unwrap();
     let start = Instant::now();
-    let out = provider
-        .generate_with_strict_tool_completion(req, &mut |event| events.push(event))
+    let run =
+        || provider.generate_with_strict_tool_completion(req, &mut |event| events.push(event));
+    let out = timed(run, |r| r.iter().map(|r| &r.output).collect())
         .unwrap()
         .output;
     crate::primitives::synchronize_stream(&stream).unwrap();
@@ -289,15 +301,7 @@ fn sampled(provider: &LlamaProvider, proof: &NativeProof, mode: Speculative) -> 
                 i += 1;
                 if i >= prompt.len() {
                     let token = ids[i - prompt.len()];
-                    let lp = core_llm::processed_token_logprob_f64(
-                        row,
-                        token,
-                        &history,
-                        &req.sampling,
-                        prompt.len(),
-                        None,
-                    )
-                    .unwrap();
+                    let lp = drawn_logprob(row, token as i32, &req.sampling);
                     rows.push(decision_row(
                         i - 1,
                         &history[prompt.len()..],
@@ -474,6 +478,73 @@ fn prefix(
     )
 }
 
+/// A second turn gives the same tokens from the stored prefix as from an empty cache: plain, in a
+/// group and, with a draft, drafted. The prefix ends past the 2,047 keys of a local layer.
+fn second_turn(provider: &LlamaProvider, proof: &NativeProof, mode: Speculative) {
+    const STORED: i32 = 2048;
+    let mut first = request(&proof.reference, "window");
+    let mut next = first.clone();
+    provider.clear_prefix_cache();
+    let answer = observe(provider, &first, false).0;
+    next.messages.extend(answer.assistant_messages);
+    next.messages
+        .push(Message::user("Give the code for record 0001."));
+    let warm = run(provider, &next, false).0;
+    assert_eq!(warm["prefix_hit_tokens"], STORED);
+    let group = [next.clone(), request(&proof.reference, "short")];
+    let batch = || provider.generate_batch(&group, &mut |_, _| {});
+    let grouped = timed(batch, |r| r.iter().flatten().collect());
+    provider.clear_prefix_cache();
+    let cold = run(provider, &next, false).0;
+    assert_eq!(cold["prefix_hit_tokens"], 0);
+    assert_eq!(warm["token_ids"], cold["token_ids"]);
+    assert_eq!(cold["text"], grouped[0].as_ref().unwrap().text);
+    if mode != Speculative::Off {
+        provider.clear_prefix_cache();
+        first.speculative = Some(mode);
+        next.speculative = Some(mode);
+        run(provider, &first, false);
+        let drafted = run(provider, &next, false).0;
+        assert_eq!(drafted["prefix_hit_tokens"], STORED);
+        assert_eq!(drafted["token_ids"], cold["token_ids"]);
+    }
+}
+
+/// Each proposer at its largest depth, and prompt lookup asked for one draft more, gives the tokens
+/// of plain decoding. The `window` prompt holds the record that the answer repeats.
+fn largest_depth(provider: &LlamaProvider, proof: &NativeProof, mode: Speculative) {
+    let mut req = request(&proof.reference, "window");
+    provider.clear_prefix_cache();
+    let plain = run(provider, &req, false).0;
+    let most = core_llm::verify_depth_bound(&provider.descriptor.capabilities);
+    assert_eq!(most, core_llm::BLOCK_DRAFT_BF16_MAX_RECOMMENDED_DEPTH);
+    for depth in [most, most + 1] {
+        provider.clear_prefix_cache();
+        req.speculative = Some(Speculative::proposer(
+            SpeculativeProposer::PromptLookup,
+            depth,
+        ));
+        let (out, observed, _, _) = observe(provider, &req, false);
+        let report = out.decode.as_ref().unwrap();
+        println!(
+            "prompt lookup depth {depth}: {} verified, {} of {} drafts kept",
+            report.verify_steps, report.accepted_tokens, report.proposed_tokens
+        );
+        assert_eq!(plain["token_ids"], json!(observed.tokens));
+        assert_eq!(report.proposer, ProposerKind::PromptLookup);
+        assert_eq!(report.draft_tokens, Some(most));
+        assert!(report.proposed_tokens > 0 && report.verify_steps > 0);
+        let clamped = report.fallbacks.iter().any(|f| f.contains("clamped"));
+        assert_eq!(clamped, depth > most, "{:?}", report.fallbacks);
+    }
+    if mode != Speculative::Off {
+        provider.clear_prefix_cache();
+        req.speculative = Some(Speculative::proposer(SpeculativeProposer::BlockDraft, most));
+        let drafted = run(provider, &req, false).0;
+        assert_eq!(drafted["token_ids"], plain["token_ids"]);
+    }
+}
+
 fn fallback(provider: &LlamaProvider, proof: &NativeProof, mode: Speculative) -> Value {
     let mut req = request(&proof.reference, "short");
     req.speculative = Some(block(provider));
@@ -614,11 +685,20 @@ pub(super) fn generation(provider: &LlamaProvider, proof: &NativeProof) -> Value
     };
     let fallback = fallback(provider, proof, mode);
     let cancellation = cancel(provider, proof, mode);
+    let alone = MEDIA_BATCH.map(|name| {
+        let row = greedy.iter().find(|row| row["case"] == name).unwrap();
+        row["baseline"]["text"].as_str().unwrap().to_owned()
+    });
     media_batch_with(
         provider,
         &proof.reference,
         (mode != Speculative::Off).then_some(mode),
+        decodes_by_row(provider).then_some(alone),
     );
+    if decodes_by_row(provider) {
+        second_turn(provider, proof, mode);
+        largest_depth(provider, proof, mode);
+    }
     let mut req = request(&proof.reference, "short");
     provider.clear_prefix_cache();
     let baseline = run(provider, &req, false).0;

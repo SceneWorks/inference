@@ -187,6 +187,7 @@ fn the_block_mask_is_non_causal_over_the_block_and_windowed_over_the_context() {
     let row = Array::zeros::<f32>(&[1, 1, 7, 32]).unwrap();
     ctx.keys = vec![row.clone(), row.clone()];
     ctx.values = vec![row.clone(), row];
+    ctx.rows = 7;
     let mask = draft.mask(&ctx, 3).unwrap().unwrap();
     assert_eq!(mask.shape(), [1, 1, 3, 10]);
     // The block's queries are BF16 (`bf16` of the embeddings); the fused kernel needs a mask that
@@ -285,6 +286,8 @@ fn the_selector_table_is_the_reference_edge_score() {
     let logits = host(&head(&rows).unwrap());
     let hidden = host(&draft.selector.forward(&rows).unwrap());
     let (pred, succ) = (host(&draft.predecessor), host(&draft.successor));
+    // On the CPU the candidates lie column by column in memory.
+    let cand = crate::primitives::contiguous(&cand).unwrap();
     let cand: Vec<i32> = cand.as_slice::<i32>().to_vec();
     let table = host(&table);
     let r = 8usize;
@@ -487,15 +490,15 @@ fn glimmer_official_metadata_refuses_generic_conversion() {
     )))
     .unwrap();
     let plan = DraftPlan::new(Variant::Bf16, DecodeBackend::Mlx, DraftTier::Bf16, &raw).unwrap();
-    assert!(uses_glimmer_rope(plan.config()));
+    assert!(glimmer_arithmetic(plan.config()));
     assert_eq!(draft_rope_dtype(plan.config()), Dtype::Float32);
     let mut generic = plan.config().clone();
     generic.verifier_family = None;
-    assert!(!uses_glimmer_rope(&generic));
+    assert!(!glimmer_arithmetic(&generic));
     assert_eq!(draft_rope_dtype(&generic), Dtype::Bfloat16);
     let mut tiny = plan.config().clone();
     tiny.head_dim = 16;
-    assert!(!uses_glimmer_rope(&tiny));
+    assert!(!glimmer_arithmetic(&tiny));
     assert_eq!(draft_rope_dtype(&tiny), Dtype::Bfloat16);
     assert!(crate::models::BlockDraft::glimmer_load_bytes(&plan).unwrap() > plan.payload_bytes());
     let mut w = Weights::from_map(HashMap::new());
@@ -525,4 +528,451 @@ fn glimmer_official_metadata_refuses_generic_conversion() {
         original,
         identity_from_config(plan.config(), None, 0, Some(changed))
     );
+}
+
+/// The norm, `silu(gate) * up` and kernel projection of a draft, written out.
+struct Arithmetic {
+    norm: fn(&Array, &Array) -> Array,
+    gated: fn(&Array, &Array) -> Array,
+    kernel: fn(&Array, &Array) -> Array,
+}
+
+const EPS: f32 = 1e-6;
+
+/// MLX's own BF16 operations, which every draft but Glimmer's runs.
+const STOCK: Arithmetic = Arithmetic {
+    norm: |x, w| mlx_rs::fast::rms_norm(x, w, EPS).unwrap(),
+    gated: |gate, up| multiply(mlx_rs::nn::silu(gate).unwrap(), up).unwrap(),
+    kernel: |x, w| matmul(x, w.swap_axes(0, 1).unwrap()).unwrap(),
+};
+
+/// The same three in FP32 with one rounding each. The norm sums 32 lanes, as PyTorch does for
+/// rows of 128 values and for 16 or more rows of 6,656. It gives fewer such rows 64 to 512 lanes.
+const ROUNDS_ONCE: Arithmetic = Arithmetic {
+    norm: |x, w| crate::primitives::nn::rms_norm_vector(x, Some(&f32(w).unwrap()), EPS).unwrap(),
+    gated: |gate, up| {
+        let silu = mlx_rs::nn::silu(f32(gate).unwrap()).unwrap();
+        multiply(bf16(&silu).unwrap(), up).unwrap()
+    },
+    kernel: |x, w| {
+        let w = f32(w).unwrap().swap_axes(0, 1).unwrap();
+        bf16(&matmul(f32(x).unwrap(), &w).unwrap()).unwrap()
+    },
+};
+
+fn bits(a: &Array) -> Vec<u32> {
+    let a = f32(a).unwrap();
+    a.eval().unwrap();
+    a.as_slice::<f32>().iter().map(|v| v.to_bits()).collect()
+}
+
+fn rows_of(seed: u64, rows: i32, width: usize) -> Array {
+    let mut rng = SplitMix64::new(seed);
+    let data: Vec<f32> = (0..rows * width as i32)
+        .map(|_| rng.next_f32() - 0.5)
+        .collect();
+    bf16(&Array::from_slice(&data, &[1, rows, width as i32])).unwrap()
+}
+
+impl Arithmetic {
+    fn heads(&self, cfg: &BlockDraftConfig, p: &Projection, x: &Array, norm: &Array) -> Array {
+        let y = p.forward(x).unwrap();
+        let heads = [1, x.shape()[1], -1, cfg.head_dim as i32];
+        (self.norm)(&y.reshape(&heads).unwrap(), norm)
+    }
+
+    fn attend(
+        &self,
+        cfg: &BlockDraftConfig,
+        layer: &DraftLayer,
+        x: &Array,
+        ctx: (&Array, &Array),
+        rope: (&Array, &Array),
+    ) -> Array {
+        use crate::models::block_draft::rotate;
+        let rotated = |p, norm| {
+            let y = self.heads(cfg, p, x, norm);
+            let y = rotate(cfg, &y, rope.0, rope.1).unwrap();
+            y.transpose_axes(&[0, 2, 1, 3]).unwrap()
+        };
+        let q = rotated(&layer.q_proj, &layer.q_norm);
+        let k = rotated(&layer.k_proj, &layer.k_norm);
+        let shape = [1, x.shape()[1], -1, cfg.head_dim as i32];
+        let v = layer.v_proj.forward(x).unwrap().reshape(&shape).unwrap();
+        let v = v.transpose_axes(&[0, 2, 1, 3]).unwrap();
+        let k = concatenate_axis(&[ctx.0, &k], 2).unwrap();
+        let v = concatenate_axis(&[ctx.1, &v], 2).unwrap();
+        let scale = (cfg.head_dim as f32).powf(-0.5);
+        let y = crate::primitives::attention::sdpa(&q, &k, &v, scale, AttnMask::None).unwrap();
+        let y = y.transpose_axes(&[0, 2, 1, 3]).unwrap();
+        let y = y.reshape(&[1, x.shape()[1], -1]).unwrap();
+        layer.o_proj.forward(&y).unwrap()
+    }
+
+    fn mlp(&self, layer: &DraftLayer, x: &Array) -> Array {
+        let gate = layer.gate_proj.forward(x).unwrap();
+        let up = layer.up_proj.forward(x).unwrap();
+        layer.down_proj.forward(&(self.gated)(&gate, &up)).unwrap()
+    }
+
+    /// The whole block forward of `draft` over an unmasked context.
+    fn block(&self, draft: &DFlash2Draft, ctx: &BlockDraftContext, embeds: &Array) -> Array {
+        let cfg = &draft.cfg;
+        let t = embeds.shape()[1];
+        let rope = draft
+            .rope
+            .cos_sin(t, ctx.next, draft_rope_dtype(cfg))
+            .unwrap();
+        let conv = |c: &DynamicConv, x: &Array, inner: &dyn Fn(&Array) -> Array| {
+            let Projection::Dense { weight, bias: None } = &c.kernel_projection else {
+                panic!("a dense kernel projection")
+            };
+            let groups = x.shape()[2] / draft.group_size as i32;
+            let taps = (self.kernel)(x, weight);
+            let taps = taps.reshape(&[1, t, 2, 2, groups]).unwrap();
+            let run = |x: &Array, stage: i32| {
+                let taps = at(&taps, stage, 2).unwrap();
+                let base = c.base_kernel.try_index(stage).unwrap();
+                convolve(x, &taps, &base, draft.group_size).unwrap()
+            };
+            run(&inner(&run(x, 0)), 1)
+        };
+        let mut x = bf16(embeds).unwrap();
+        for (i, l) in draft.layers.iter().enumerate() {
+            let y = (self.norm)(&x, &l.body.input_layernorm);
+            let y = conv(&l.attention_conv, &y, &|h| {
+                let (k, v) = ctx.layer(i).unwrap().unwrap();
+                let context = (&k, &v);
+                self.attend(cfg, &l.body, h, context, (&rope.0, &rope.1))
+            });
+            x = add(&x, &y).unwrap();
+            let y = (self.norm)(&x, &l.body.post_attention_layernorm);
+            let y = conv(&l.mlp_conv, &y, &|h| self.mlp(&l.body, h));
+            x = add(&x, &y).unwrap();
+        }
+        let rows = rows_from(&x, 1, 1).unwrap();
+        let y = (self.norm)(&rows, &draft.norm);
+        y.reshape(&[t - 1, -1]).unwrap()
+    }
+}
+
+/// The context after steps of several sizes holds the last rows of each step's own K/V, and a block
+/// reads it as if it had no room.
+fn a_growing_context_keeps_its_bits(mut draft: DFlash2Draft, own: &Arithmetic) {
+    draft.cfg.sliding_window = Some(601);
+    let mut ctx = BlockDraftContext::new(0);
+    let mut fed: Vec<Vec<Array>> = Vec::new();
+    for (i, rows) in [200, 13, 1, 60, 230, 7, 13, 150].into_iter().enumerate() {
+        let taps = rows_of(10 + i as u64, rows, draft.cfg.tap_width());
+        let mut alone = BlockDraftContext::new(ctx.next_position());
+        draft.append_context(&mut alone, &taps).unwrap();
+        let live = |c: &BlockDraftContext| -> Vec<Array> {
+            (0..draft.layers.len())
+                .flat_map(|i| <[Array; 2]>::from(c.layer(i).unwrap().unwrap()))
+                .collect()
+        };
+        fed.push(live(&alone));
+        draft.append_context(&mut ctx, &taps).unwrap();
+        for (i, got) in live(&ctx).iter().enumerate() {
+            let parts: Vec<_> = fed.iter().map(|f| &f[i]).collect();
+            let all = concatenate_axis(&parts, 2).unwrap();
+            let want = rows_from(&all, all.shape()[2] - ctx.rows(), 2).unwrap();
+            assert!(bits(got) == bits(&want), "array {i} at {} rows", ctx.rows());
+        }
+        if ctx.rows() < 590 {
+            let embeds = rows_of(2, 5, draft.cfg.hidden_size);
+            let got = bits(&draft.block(&ctx, &embeds).unwrap());
+            assert!(got == bits(&own.block(&draft, &ctx, &embeds)));
+        }
+    }
+    assert_eq!(ctx.rows(), 600);
+}
+
+/// A tiny DFlash2 draft with learned-looking norms: unit norms would hide the second rounding.
+fn arithmetic_draft(family: Option<core_llm::BlockDraftFamily>) -> DFlash2Draft {
+    let mut v = tiny_config_json();
+    v["head_dim"] = core_llm::glimmer::HEAD_DIM.into();
+    v["hidden_size"] = 128.into();
+    v["rope_parameters"]["rope_theta"] = core_llm::glimmer::ROPE_THETA.into();
+    let mut cfg = BlockDraftConfig::from_json(&v).unwrap();
+    cfg.verifier_family = family;
+    let w = Weights::from_map(uneven_norms(tiny_tensors(&cfg)));
+    let groups = cfg.load_groups();
+    DFlash2Draft::build(&w, cfg, None, &groups).unwrap()
+}
+
+fn uneven_norms(mut tensors: HashMap<String, Array>) -> HashMap<String, Array> {
+    for (name, array) in &mut tensors {
+        if name.ends_with("norm.weight") {
+            let n = array.shape()[0];
+            let data: Vec<f32> = (0..n).map(|i| 0.7 + 0.013 * i as f32).collect();
+            *array = Array::from_slice(&data, &[n]);
+        }
+    }
+    tensors
+}
+
+/// SW-7690: the draft asks before its context grows and before a block, so that the buffers it leaves
+/// behind stay inside the request's price. Nothing is computed.
+#[test]
+fn a_glimmer_draft_asks_before_its_arrays_change_size() {
+    use crate::decode::step_memory::{recorded, StepMemory};
+    mlx_rs::with_new_default_stream(Stream::cpu(), || {
+        let mut draft = arithmetic_draft(Some(core_llm::BlockDraftFamily::Glimmer));
+        draft.cfg.sliding_window = Some(512);
+        let mut prices = crate::provider::glimmer::test_step_prices(20, 64, 4, None);
+        // Nothing fits beside another size.
+        (prices.limit, prices.draft_row, prices.draft_key) = (1, 1, 1);
+        let _held = StepMemory::begin(prices);
+        let once = ["wait", "clear"];
+        let mut ctx = BlockDraftContext::new(0);
+        let mut append = |rows| {
+            let taps = rows_of(1, rows, draft.cfg.tap_width());
+            let (out, asked) = recorded(|| draft.append_context(&mut ctx, &taps));
+            out.unwrap();
+            asked
+        };
+        assert!(append(1).is_empty());
+        // The arrays keep their size until the context fills a block of 256 rows.
+        assert!(append(1).is_empty());
+        assert!(append(200).is_empty());
+        assert_eq!(append(64), once);
+        let block = |rows| {
+            let embeds = rows_of(2, rows, draft.cfg.hidden_size);
+            let (out, asked) = recorded(|| draft.block(&ctx, &embeds));
+            out.unwrap();
+            asked
+        };
+        assert_eq!(block(3), once);
+        assert!(block(3).is_empty());
+        assert_eq!(block(4), once);
+    });
+}
+
+/// SW-7690: the K/V of a Glimmer draft change size once per 256 rows and then stay at the window's.
+/// An array for every length would leave each smaller one in MLX's cache. Other drafts are priced
+/// by their exact rows. Nothing is computed.
+#[test]
+fn a_glimmer_draft_context_grows_by_whole_blocks() {
+    use crate::models::block_draft::join_block;
+    use core_llm::BlockDraftFamily::{Glimmer, Qwen35};
+    mlx_rs::with_new_default_stream(Stream::cpu(), || {
+        for (family, rounds) in [(Glimmer, true), (Qwen35, false)] {
+            let mut draft = arithmetic_draft(Some(family));
+            draft.cfg.sliding_window = Some(601);
+            let mut ctx = BlockDraftContext::new(0);
+            let [mut context, mut joined] = [(); 2].map(|()| std::collections::BTreeSet::new());
+            let mut fed = 0;
+            for rows in [20, 1, 13, 2, 7, 4].into_iter().cycle().take(120) {
+                let taps = rows_of(1, rows, draft.cfg.tap_width());
+                draft.append_context(&mut ctx, &taps).unwrap();
+                fed += rows;
+                assert_eq!((ctx.rows(), ctx.next_position()), (fed.min(600), fed));
+                context.extend(ctx.arrays().map(|a| a.shape()[2]));
+                let (k, _) = ctx.layer(0).unwrap().unwrap();
+                assert_eq!(k.shape()[2], ctx.rows());
+                let block = Array::zeros::<f32>(&[1, 1, 6, k.shape()[3]]).unwrap();
+                joined.insert(join_block(&draft.cfg, k, block).unwrap().shape()[2]);
+            }
+            if rounds {
+                assert_eq!(Vec::from_iter(context), [256, 512, 600]);
+                assert_eq!(Vec::from_iter(joined), [256, 512, 606]);
+            } else {
+                assert!(context.len() > 50 && joined.len() > 50);
+            }
+        }
+    });
+}
+
+/// SW-7690: only the Glimmer draft rounds its norms, SiLU and kernel projections once. A DFlash2
+/// draft of any other family keeps MLX's own BF16 operations, bit for bit, through a whole block.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn only_a_glimmer_dflash2_draft_rounds_its_arithmetic_once() {
+    use core_llm::BlockDraftFamily::{Gemma4, Glimmer, Qwen35};
+    mlx_rs::with_new_default_stream(Stream::cpu(), || {
+        for family in [None, Some(Gemma4), Some(Qwen35), Some(Glimmer)] {
+            let draft = arithmetic_draft(family);
+            let cfg = &draft.cfg;
+            let (own, other) = if family == Some(Glimmer) {
+                (&ROUNDS_ONCE, &STOCK)
+            } else {
+                (&STOCK, &ROUNDS_ONCE)
+            };
+            let taps = rows_of(1, 3, cfg.tap_width());
+            let mut ctx = BlockDraftContext::new(0);
+            draft.append_context(&mut ctx, &taps).unwrap();
+            let rope = draft.rope.cos_sin(3, 0, draft_rope_dtype(cfg)).unwrap();
+            for (i, layer) in draft.layers.iter().enumerate() {
+                let keys = |a: &Arithmetic| {
+                    let x = (a.norm)(&draft.fc.forward(&taps).unwrap(), &draft.hidden_norm);
+                    let k = a.heads(cfg, &layer.body.k_proj, &x, &layer.body.k_norm);
+                    let k = crate::models::block_draft::rotate(cfg, &k, &rope.0, &rope.1).unwrap();
+                    bits(&k.transpose_axes(&[0, 2, 1, 3]).unwrap())
+                };
+                let got = bits(&ctx.layer(i).unwrap().unwrap().0);
+                assert!(got == keys(own), "{family:?} layer {i} context keys");
+                assert!(got != keys(other), "{family:?} layer {i} context keys");
+            }
+            let embeds = rows_of(2, 5, cfg.hidden_size);
+            let got = bits(&draft.block(&ctx, &embeds).unwrap());
+            assert!(got == bits(&own.block(&draft, &ctx, &embeds)), "{family:?}");
+            // The norm and the SiLU each change the block alone. MLX's CPU product already rounds
+            // once, so the kernel projection is told apart by the kernel it asks for.
+            let norm = Arithmetic {
+                norm: other.norm,
+                ..*own
+            };
+            let gated = Arithmetic {
+                gated: other.gated,
+                ..*own
+            };
+            for mixed in [norm, gated] {
+                assert!(
+                    got != bits(&mixed.block(&draft, &ctx, &embeds)),
+                    "{family:?}"
+                );
+            }
+            a_growing_context_keeps_its_bits(arithmetic_draft(family), own);
+            for l in &draft.layers {
+                for conv in [&l.attention_conv, &l.mlp_conv] {
+                    let before = decode_kernels::testing::asked();
+                    conv.project(&embeds).unwrap();
+                    let asked = decode_kernels::testing::asked() - before;
+                    assert_eq!(asked, usize::from(family == Some(Glimmer)), "{family:?}");
+                }
+            }
+        }
+        crate::model_inference_device::record_model_inference_device();
+    });
+    println!("MODEL_INFERENCE_BODY_COMPLETED models::dflash2::tests::only_a_glimmer_dflash2_draft_rounds_its_arithmetic_once");
+}
+
+/// SW-7690: only a Glimmer draft is built to widen its kernel projections. This builds the drafts
+/// and runs none of them; the two model proofs beside it compare whole blocks.
+#[test]
+fn only_a_glimmer_dflash2_draft_is_built_to_round_once() {
+    use core_llm::BlockDraftFamily::{Gemma4, Glimmer, Qwen35};
+    mlx_rs::with_new_default_stream(Stream::cpu(), || {
+        for family in [None, Some(Gemma4), Some(Qwen35), Some(Glimmer)] {
+            let draft = arithmetic_draft(family);
+            let once = family == Some(Glimmer);
+            for l in &draft.layers {
+                assert_eq!([l.attention_conv.fp32, l.mlp_conv.fp32], [once; 2]);
+            }
+            let (x, w) = (rows_of(5, 4, 128), &draft.layers[0].body.input_layernorm);
+            let got = bits(&crate::models::block_draft::draft_norm(&draft.cfg, &x, w).unwrap());
+            let [stock, rounded] = [STOCK, ROUNDS_ONCE].map(|a| bits(&(a.norm)(&x, w)));
+            assert_ne!(stock, rounded);
+            assert!(got == if once { rounded } else { stock }, "{family:?}");
+        }
+    });
+}
+
+/// SW-7690: a DSpine draft shares the layer body and keeps its stock arithmetic.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn a_dspine_draft_keeps_the_stock_layer_arithmetic() {
+    use crate::models::dspine::tests as dspine;
+    mlx_rs::with_new_default_stream(Stream::cpu(), || {
+        let cfg = dspine::tiny_config();
+        let w = Weights::from_map(uneven_norms(dspine::tiny_tensors(&cfg)));
+        let groups = cfg.load_groups();
+        let reader = GroupReader {
+            w: &w,
+            // Group 0 holds DSpine's version markers.
+            tensors: &groups[1].tensors,
+        };
+        let layer = DraftLayer::load(&reader, 0, None).unwrap();
+        let x = rows_of(3, 4, cfg.hidden_size);
+        let rope = Rope::standard(cfg.head_dim as i32, cfg.rope_theta);
+        let (cos, sin) = rope.cos_sin(4, 2, draft_rope_dtype(&cfg)).unwrap();
+        let shape = [1, cfg.num_key_value_heads as i32, 2, cfg.head_dim as i32];
+        let context = rows_of(4, 2, cfg.num_key_value_heads * cfg.head_dim);
+        let context = context.reshape(&shape).unwrap();
+        let ctx = (&context, &context);
+        let own = (context.clone(), context.clone());
+        let got = layer
+            .attend(&cfg, &x, Some(own), &cos, &sin, AttnMask::None)
+            .unwrap();
+        let stock = STOCK.attend(&cfg, &layer, &x, ctx, (&cos, &sin));
+        assert_eq!(bits(&got), bits(&stock));
+        let got = layer.mlp(&cfg, &x).unwrap();
+        assert_eq!(bits(&got), bits(&STOCK.mlp(&layer, &x)));
+        assert_ne!(bits(&got), bits(&ROUNDS_ONCE.mlp(&layer, &x)));
+        crate::model_inference_device::record_model_inference_device();
+    });
+    println!("MODEL_INFERENCE_BODY_COMPLETED models::dflash2::tests::a_dspine_draft_keeps_the_stock_layer_arithmetic");
+}
+
+/// SW-7690: the request of a Glimmer draft covers the kernel projections' FP32 products: split
+/// rows beside the BF16 weight, or one widened weight when the fused kernels are off.
+#[test]
+fn a_glimmer_draft_request_prices_its_fp32_kernel_projections() {
+    use core_llm::adapter::glimmer::Variant;
+    use core_llm::glimmer::draft::{DraftPlan, DraftTier};
+    for (target, tier, raw) in [
+        (
+            Variant::MlxQ8,
+            DraftTier::Bf16,
+            include_str!("../../../../../contracts/core-llm/src/glimmer/draft/bf16.json"),
+        ),
+        (
+            Variant::Int4,
+            DraftTier::Int4,
+            include_str!("../../../../../contracts/core-llm/src/glimmer/draft/int4.json"),
+        ),
+    ] {
+        let raw = serde_json::from_str(raw).unwrap();
+        let plan = DraftPlan::new(target, core_llm::DecodeBackend::Mlx, tier, &raw).unwrap();
+        // Two projections in each of the five layers, 6656 -> 1664.
+        for (new, rows) in [(1, 2_u64), (3, 4), (15, 16), (2048, 16)] {
+            let added = |fused| {
+                let request = || crate::models::BlockDraft::glimmer_request_bytes(&plan, new);
+                crate::switches::GDN_KERNEL.scoped(fused, request).unwrap()
+                    - plan.request_bytes(new).unwrap()
+            };
+            // The 16 rows that a block adds to one copy of the context's K/V.
+            let joined = 16 * 5 * 2 * 2 * 8 * 128;
+            assert_eq!(added(true), joined + 10 * rows * (2 * 6656 + 2 * 2 * 1664));
+            assert_eq!(
+                added(false),
+                joined + 4 * (1664 * 6656 + rows * (6656 + 1664))
+            );
+        }
+    }
+}
+
+/// SW-7690: a block of any depth splits into the row counts the few-rows kernel takes.
+#[test]
+fn a_draft_block_splits_into_two_to_eight_rows() {
+    for rows in 2..=64 {
+        let tiles: Vec<_> = decode_kernels::block_tiles(rows).collect();
+        assert_eq!((tiles[0].start, tiles.last().unwrap().end), (0, rows));
+        assert!(tiles.windows(2).all(|t| t[0].end == t[1].start));
+        assert!(tiles.iter().all(|t| (2..=8).contains(&t.len())), "{rows}");
+    }
+}
+
+/// SW-7690: the split kernel equals one FP32 product with one rounding. Every sum is exact in
+/// FP32, so its order cannot matter, and is too wide for BF16.
+#[test]
+fn split_block_rows_on_metal_round_once() {
+    mlx_rs::with_new_default_stream(Stream::gpu(), || {
+        let dyadic = |seed: u64, shape: &[i32]| {
+            let mut rng = SplitMix64::new(seed);
+            let n: i32 = shape.iter().product();
+            let data: Vec<f32> = (0..n)
+                .map(|_| (rng.next_f32() * 255.0).floor() / 64.0 - 2.0)
+                .collect();
+            bf16(&Array::from_slice(&data, shape)).unwrap()
+        };
+        let w = dyadic(1, &[48, 128]);
+        for rows in [2, 8, 9, 16] {
+            let x = dyadic(rows as u64, &[1, rows, 128]);
+            let got = decode_kernels::block_rows(&x, &w).unwrap().unwrap();
+            assert_eq!(got.shape(), &[1, rows, 48]);
+            assert_eq!(bits(&got), bits(&(ROUNDS_ONCE.kernel)(&x, &w)), "{rows}");
+        }
+    });
 }

@@ -98,7 +98,7 @@ pub(crate) mod glimmer_rms_diagnostic;
 use glimmer_rms_diagnostic::{observe as observe_rms, Site as RmsSite};
 #[cfg(all(test, feature = "model-inference-proof"))]
 pub(crate) mod glimmer_rope_diagnostic;
-#[cfg(all(test, feature = "model-inference-proof"))]
+#[cfg(test)]
 pub(crate) mod glimmer_row_choice;
 
 pub(crate) mod glimmer_training_attention;
@@ -407,27 +407,103 @@ pub(crate) enum MaskNarrowing {
     Bidirectional,
     /// Caller owns the complete explicit mask (do not inject a causal sliding triangle).
     Explicit,
-    /// [`Self::Causal`] over a verified block of drafted tokens whose every row takes the products
-    /// of an ordinary one-token step (see [`verify_narrowing`]).
+    /// [`Self::Causal`] over a verified block of drafted tokens, or one token of each sequence in a
+    /// group, whose every row takes the products of an ordinary one-token step (see [`row_narrowing`]).
     CausalByRow,
 }
 
-/// How an all-logits pass over `[batch, rows, ..]` treats its rows after `cached` positions.
+thread_local! {
+    static PREFILL_PIECE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, the target passes of this thread are one piece of a prompt that Glimmer's
+/// runtime cut by position. On MLX Q8 their packed products take MLX's kernel for several rows.
+/// Only the runtime can say so: a piece of one token has the shape of a decode step.
+pub(crate) struct PrefillPiece {
+    before: bool,
+}
+
+impl PrefillPiece {
+    pub(crate) fn begin() -> Self {
+        Self {
+            before: PREFILL_PIECE.replace(true),
+        }
+    }
+
+    fn active() -> bool {
+        PREFILL_PIECE.get()
+    }
+}
+
+impl Drop for PrefillPiece {
+    fn drop(&mut self) {
+        PREFILL_PIECE.set(self.before);
+    }
+}
+
+/// One embedded piece of a prefill and its first position.
+pub(crate) type Tile = (Array, usize);
+
+/// The layers whose output rows a pass keeps, and how many of its last rows (all by default).
+type Taps<'a> = Option<(&'a [usize], Option<usize>)>;
+
+fn record_tap(taps: Taps<'_>, layer: usize, h: &Array, slots: &mut [Option<Array>]) -> Result<()> {
+    let Some((layers, keep)) = taps else {
+        return Ok(());
+    };
+    if !layers.contains(&layer) {
+        return Ok(());
+    }
+    let s = h.shape()[1];
+    let slice = match keep {
+        Some(k) if s > k as i32 => {
+            let idx = Array::arange::<i32, i32>(s - k as i32, s, None)?;
+            h.take_axis(&idx, 1)?
+        }
+        _ => h.clone(),
+    };
+    for (slot, &want) in slots.iter_mut().zip(layers) {
+        if want == layer {
+            *slot = Some(slice.clone());
+        }
+    }
+    Ok(())
+}
+
+/// How a pass over `[batch, rows, ..]` treats its rows after `cached` positions.
 ///
-/// Several rows after cached history are a verified draft. MLX chooses a kernel, and with it a
-/// rounding order, from the row count, so on MLX Q8 every such row must take the kernels of
-/// ordinary decode, or its K/V and its greedy token drift from it. A cold pass stays batched, and
-/// so do the other modes, which have the same exposure.
-fn verify_narrowing(
-    mode: Option<glimmer::source::Mode>,
-    cached: i32,
-    shape: &[i32],
-) -> MaskNarrowing {
-    if strict_glimmer_q8(mode) && cached > 0 && matches!(shape, [1, rows, ..] if *rows > 1) {
+/// Several rows after cached history are a verified draft, and one row of each of several sequences
+/// is a group's decode step. MLX chooses a kernel, and with it a rounding order, from the row count
+/// (it folds a batch into rows), so in every MLX build every such row must take the
+/// kernels of ordinary decode, or its K/V and its greedy token drift from it. A cold pass stays
+/// batched, and so do the other modes, which have the same exposure.
+fn row_narrowing(mode: Option<glimmer::source::Mode>, cached: i32, shape: &[i32]) -> MaskNarrowing {
+    let by_row = match *shape {
+        [1, rows, ..] => cached > 0 && rows > 1,
+        [_, 1, ..] => true,
+        _ => false,
+    };
+    if by_row && glimmer_decodes_by_row(mode) {
         MaskNarrowing::CausalByRow
     } else {
         MaskNarrowing::Causal
     }
+}
+
+/// The Glimmer build whose arithmetic a decoder takes. A packed build names itself in its plan. The
+/// BF16 build is loaded without one, because its tensors need no preparation, so its config does.
+fn glimmer_build(
+    plan: Option<&glimmer::source::Plan>,
+    cfg: &ModelConfig,
+    quant: Option<QuantSpec>,
+    weight_dtype: Dtype,
+) -> Option<glimmer::source::Mode> {
+    let dense = cfg.architecture == Architecture::Glimmer
+        && cfg.quantization.is_none()
+        && quant.is_none()
+        && weight_dtype == Dtype::Bfloat16;
+    plan.map(glimmer::source::Plan::mode)
+        .or(dense.then_some(glimmer::source::Mode::Bf16))
 }
 
 /// A loaded causal decoder.
@@ -464,6 +540,8 @@ pub struct CausalLm {
     weights_identity: String,
     // Keep the seal through lazy materialization even after the source map drops.
     glimmer_plan: Option<std::sync::Arc<glimmer::source::Plan>>,
+    /// See [`glimmer_build`]. The layers hold the same mode.
+    glimmer_mode: Option<glimmer::source::Mode>,
     glimmer_adapter: Option<Box<(String, core_llm::adapter::glimmer::Base)>>,
     /// Gemma scales token embeddings by √hidden; `None` ⇒ no scaling.
     embed_scale: Option<f32>,
@@ -1150,6 +1228,8 @@ impl CausalLm {
         );
         plan.glimmer_lora = w.glimmer_lora.clone();
         plan.glimmer_plan = w.glimmer_plan.clone();
+        let glimmer_mode = glimmer_build(w.glimmer_plan.as_deref(), &cfg, quant, weight_dtype);
+        plan.glimmer_mode = glimmer_mode;
         let (stack, sequential_native_projections) = match stream_source {
             None => {
                 let mut layers = Vec::with_capacity(num_layers_to_load);
@@ -1214,6 +1294,7 @@ impl CausalLm {
             load_quant: quant,
             weights_identity: String::new(),
             glimmer_plan: w.glimmer_plan.clone(),
+            glimmer_mode,
             glimmer_adapter: w
                 .glimmer_lora
                 .as_ref()
@@ -1360,9 +1441,9 @@ impl CausalLm {
         quantize_embeddings: bool,
         cast_embed_to_bf16: bool,
     ) -> Result<()> {
-        if self.glimmer_adapter.is_some() || self.glimmer_plan.is_some() {
+        if self.glimmer_adapter.is_some() || self.glimmer_mode.is_some() {
             return Err(Error::Unsupported(
-                "cannot requantize a sealed Glimmer adapter base".into(),
+                "cannot requantize a Glimmer decoder".into(),
             ));
         }
         if quantize_embeddings {
@@ -1802,6 +1883,8 @@ impl CausalLm {
                 plan.mode(),
                 plan.base().revision()
             ));
+        } else if let Some(mode) = self.glimmer_mode {
+            described.push_str(&format!("|glimmer={mode:?}"));
         }
         if let Some((identity, _)) = self.glimmer_adapter.as_deref() {
             described.push_str(&format!("|glimmer_lora={identity}"));
@@ -1888,15 +1971,7 @@ impl CausalLm {
         #[cfg(all(test, feature = "model-inference-proof"))]
         glimmer_q8_equations::embedding(&self.embed_tokens, input_ids, &e)?;
         if self.cfg.architecture == Architecture::Glimmer {
-            let y = glimmer_text_rms(
-                &e,
-                None,
-                self.cfg.rms_norm_eps,
-                self.glimmer_plan
-                    .as_deref()
-                    .map(glimmer::source::Plan::mode),
-                false,
-            )?;
+            let y = glimmer_text_rms(&e, None, self.cfg.rms_norm_eps, self.glimmer_mode, false)?;
             #[cfg(all(test, feature = "model-inference-proof"))]
             let y = observe_rms(RmsSite::Embed, &e, None, self.cfg.rms_norm_eps, y)?;
             return Ok(y);
@@ -2260,9 +2335,7 @@ impl CausalLm {
         keep: Option<usize>,
         all_logits: bool,
     ) -> Result<(Array, Array)> {
-        let sh = embeds.shape();
-        let (b, s) = (sh[0], sh[1]);
-        let ropes = self.stack_rope(s, offset)?;
+        let ropes = self.stack_rope(embeds.shape()[1], offset)?;
         let narrowing = if all_logits {
             self.verify_narrowing(cache, embeds)
         } else {
@@ -2283,9 +2356,7 @@ impl CausalLm {
         let logits = if all_logits {
             self.project_rows(&h, narrowing)?.1
         } else {
-            let last_h = take_last(&h, s)?;
-            self.project_logits(&last_h)?
-                .reshape(&[b, self.cfg.vocab_size])?
+            self.last_logits(&h)?
         };
         Ok((taps, logits))
     }
@@ -2477,23 +2548,22 @@ impl CausalLm {
         self.each_projected_row(&h, s, on_row)
     }
 
-    /// Score one causal prefill tile, projecting the final row on its own
-    /// exactly as generation does before the first draw.
+    /// Score consecutive causal prefill tiles, projecting the final row of each
+    /// on its own exactly as generation does before the first draw.
     pub(crate) fn each_logits_causal_tile(
         &self,
-        x: &Array,
+        tiles: Vec<Tile>,
         cache: &mut dyn KvCache,
-        offset: i32,
         on_row: &mut dyn FnMut(&[f32]),
     ) -> Result<()> {
         use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
-        let n = x.shape()[1];
-        let ropes = self.stack_rope(n, offset)?;
-        let h = self.run_decoder_stack(x, cache, &ropes, AttnMask::Causal)?;
-        mlx_layers::exec_policy::MlxExecPolicy::new().materialize(&h)?;
-        self.each_projected_row(&h, n - 1, on_row)?;
-        let logits = self.project_logits(&take_last(&h, n)?)?;
-        on_row(&crate::primitives::nn::to_f32_host(&logits)?);
+        for (h, _) in self.run_tiles(tiles, cache, None)? {
+            let n = h.shape()[1];
+            mlx_layers::exec_policy::MlxExecPolicy::new().materialize(&h)?;
+            self.each_projected_row(&h, n - 1, on_row)?;
+            let logits = self.project_logits(&take_last(&h, n)?)?;
+            on_row(&crate::primitives::nn::to_f32_host(&logits)?);
+        }
         Ok(())
     }
 
@@ -2885,8 +2955,27 @@ impl CausalLm {
     }
 
     fn verify_narrowing(&self, cache: &dyn KvCache, embeds: &Array) -> MaskNarrowing {
-        let mode = self.glimmer_plan.as_deref().map(|plan| plan.mode());
-        verify_narrowing(mode, cache.offset(), embeds.shape())
+        row_narrowing(self.glimmer_kernels(), cache.offset(), embeds.shape())
+    }
+
+    /// Keep the buffers that decode steps leave behind inside the request's price. A prefill piece
+    /// has its own price and release.
+    fn before_step(&self, rows: i32, cached: impl IntoIterator<Item = i32>) -> Result<()> {
+        if PrefillPiece::active() || !self.decodes_by_row() {
+            return Ok(());
+        }
+        let keys: Vec<_> = cached.into_iter().map(|n| (n + rows) as u64).collect();
+        crate::decode::step_memory::before_step(rows as u64, &keys)
+    }
+
+    pub(crate) fn glimmer_kernels(&self) -> Option<glimmer::source::Mode> {
+        self.glimmer_mode
+    }
+
+    /// Whether a decode step gives a sequence the same bits alone and in a group (every MLX
+    /// build of Glimmer).
+    pub(crate) fn decodes_by_row(&self) -> bool {
+        glimmer_decodes_by_row(self.glimmer_kernels())
     }
 
     /// Verify a candidate tree in one forward (feature SW-F328): `input_ids` `[1, rows]` are the
@@ -3007,6 +3096,9 @@ impl CausalLm {
     /// dense paged sequences with paged compressed ones. The compressed sequences of one page pool
     /// attend through one fused paged dispatch per layer (a page table and per-sequence lengths,
     /// no padding mask); every other sequence attends on its own as before.
+    ///
+    /// Generation feeds one token per sequence. Only such a step repeats a lone step's bits on MLX
+    /// Q8 Glimmer; several tokens of several sequences share a batched product.
     pub fn decode_logits_per_seq_dyn(
         &self,
         input_ids: &Array,
@@ -3031,12 +3123,15 @@ impl CausalLm {
                 positions.len()
             )));
         }
+        self.before_step(s, caches.iter().map(|c| c.offset()))?;
         let ropes = self.stack_rope_at(positions, b, s)?;
         let mut h = self.embed(input_ids)?;
+        let mut ahead = LayersAhead::new(self.glimmer_mode, &h);
         match &self.stack {
             Stack::Resident(layers) => {
                 for (i, layer) in layers.iter().enumerate() {
                     h = layer.forward_per_seq(&h, &ropes, caches, i)?;
+                    ahead.submit(&h)?;
                 }
             }
             Stack::Sequential(stream) => {
@@ -3054,6 +3149,7 @@ impl CausalLm {
                         caches,
                         flush_window,
                     )?;
+                    ahead.submit(&h)?;
                 }
                 stream.observation().record_pass(n_layers);
             }
@@ -3656,34 +3752,13 @@ impl CausalLm {
         taps: Option<(&[usize], Option<usize>)>,
     ) -> Result<(Array, Option<Array>)> {
         self.check_glimmer_cache(cache)?;
+        self.before_step(input_embeds.shape()[1], [cache.offset()])?;
         let mut h = input_embeds.clone();
         if let Some(sink) = collect.as_deref_mut() {
             sink.push(h.clone());
         }
         let mut tapped_slots: Vec<Option<Array>> =
             taps.map_or_else(Vec::new, |(l, _)| vec![None; l.len()]);
-        let record_tap = |layer_idx: usize, h: &Array, slots: &mut [Option<Array>]| -> Result<()> {
-            let Some((layers, keep)) = taps else {
-                return Ok(());
-            };
-            if !layers.contains(&layer_idx) {
-                return Ok(());
-            }
-            let s = h.shape()[1];
-            let slice = match keep {
-                Some(k) if s > k as i32 => {
-                    let idx = Array::arange::<i32, i32>(s - k as i32, s, None)?;
-                    h.take_axis(&idx, 1)?
-                }
-                _ => h.clone(),
-            };
-            for (slot_idx, &want) in layers.iter().enumerate() {
-                if want == layer_idx {
-                    slots[slot_idx] = Some(slice.clone());
-                }
-            }
-            Ok(())
-        };
         let mask_for = |i: usize| -> (AttnMask<'_>, MaskNarrowing) {
             match masks {
                 StackMaskPolicy::Uniform { mask, narrowing } => (mask, narrowing),
@@ -3699,6 +3774,7 @@ impl CausalLm {
             }
         };
         let mut shared = SharedKv::default();
+        let mut ahead = LayersAhead::new(self.glimmer_mode, &h);
         match &self.stack {
             Stack::Resident(layers) => {
                 let checkpoint_prefill = input_embeds.shape()[1] > SDPA_EVAL_GROUP_QLEN;
@@ -3726,10 +3802,11 @@ impl CausalLm {
                             mlx_layers::exec_policy::MlxExecPolicy::new().materialize(&h)?;
                         }
                     }
+                    ahead.submit(&h)?;
                     if let Some(sink) = collect.as_deref_mut() {
                         sink.push(h.clone());
                     }
-                    record_tap(i, &h, &mut tapped_slots)?;
+                    record_tap(taps, i, &h, &mut tapped_slots)?;
                 }
             }
             Stack::Sequential(stream) => {
@@ -3756,30 +3833,157 @@ impl CausalLm {
                         &mut shared,
                         flush_window,
                     )?;
+                    ahead.submit(&h)?;
                     if let Some(sink) = collect.as_deref_mut() {
                         sink.push(h.clone());
                     }
-                    record_tap(i, &h, &mut tapped_slots)?;
+                    record_tap(taps, i, &h, &mut tapped_slots)?;
                 }
                 stream.observation().record_pass(n_layers);
             }
         }
-        let tapped = if let Some((layers, _)) = taps {
-            let mut picked = Vec::with_capacity(layers.len());
-            for (slot_idx, slot) in tapped_slots.into_iter().enumerate() {
-                picked.push(slot.ok_or_else(|| {
-                    Error::Config(format!(
-                        "tapped layer {} out of range for {}-layer CausalLm",
-                        layers[slot_idx], self.cfg.num_layers
-                    ))
-                })?);
-            }
-            let refs: Vec<&Array> = picked.iter().collect();
-            Some(concatenate_axis(&refs, -1)?)
-        } else {
-            None
-        };
+        let tapped = self.join_taps(taps, tapped_slots)?;
         Ok((h, tapped))
+    }
+
+    /// The tapped rows of every layer in `taps`, side by side.
+    fn join_taps(&self, taps: Taps<'_>, slots: Vec<Option<Array>>) -> Result<Option<Array>> {
+        let Some((layers, _)) = taps else {
+            return Ok(None);
+        };
+        let picked = slots
+            .into_iter()
+            .zip(layers)
+            .map(|(slot, layer)| {
+                slot.ok_or_else(|| {
+                    Error::Config(format!(
+                        "tapped layer {layer} out of range for {}-layer CausalLm",
+                        self.cfg.num_layers
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let refs: Vec<&Array> = picked.iter().collect();
+        Ok(Some(concatenate_axis(&refs, -1)?))
+    }
+
+    /// The decoder stack over consecutive pieces of one causal prefill, each an embedded piece and
+    /// its first position. Returns each piece's rows and its taps.
+    ///
+    /// Streamed layers read their weights from disk in every pass, so several pieces share one: a
+    /// loaded layer runs all of them, in order, before the next layer loads. A piece still computes
+    /// alone, over the K/V that the pieces before it left in that layer, so its bits are those of a
+    /// pass of its own. The rows of every piece stay alive between two layers, and the caller bounds
+    /// them. Resident layers take one piece at a time.
+    fn run_tiles(
+        &self,
+        mut tiles: Vec<Tile>,
+        cache: &mut dyn KvCache,
+        taps: Taps<'_>,
+    ) -> Result<Vec<(Array, Option<Array>)>> {
+        if let [(x, left)] = tiles.as_slice() {
+            let ropes = self.stack_rope(x.shape()[1], *left as i32)?;
+            let masks = StackMaskPolicy::Uniform {
+                mask: AttnMask::Causal,
+                narrowing: MaskNarrowing::Causal,
+            };
+            return self
+                .run_decoder_stack_tapped_with_policy(x, cache, &ropes, masks, None, taps)
+                .map(|out| vec![out]);
+        }
+        let Stack::Sequential(stream) = &self.stack else {
+            return Err(Error::Msg(
+                "resident layers take one prefill piece at a time".into(),
+            ));
+        };
+        self.check_glimmer_cache(cache)?;
+        let ropes = tiles
+            .iter()
+            .map(|(x, left)| self.stack_rope(x.shape()[1], *left as i32))
+            .collect::<Result<Vec<_>>>()?;
+        let mut slots = vec![vec![None; taps.map_or(0, |(l, _)| l.len())]; tiles.len()];
+        let mut shared: Vec<_> = tiles.iter().map(|_| SharedKv::default()).collect();
+        let n_layers = stream.max_layers();
+        let window = stream.window_size();
+        let mut pass = stream.open_pass(n_layers)?;
+        for i in 0..n_layers {
+            crate::layer_gate::before_layer(i)?;
+            crate::decode::cancel::check_prefill()?;
+            let flush_window = (i + 1) % window == 0 || i + 1 == n_layers;
+            stream.run_tiles_in_pass(&mut pass, &self.cfg, i, flush_window, |layer| {
+                for (n, (h, _)) in tiles.iter_mut().enumerate() {
+                    // A piece returns its scratch before the next one runs, as between two passes.
+                    if n > 0 {
+                        mlx_rs::memory::clear_cache();
+                    }
+                    crate::decode::cancel::check_prefill()?;
+                    *h = layer.forward(
+                        h,
+                        &ropes[n],
+                        AttnMask::Causal,
+                        MaskNarrowing::Causal,
+                        Some(&mut *cache),
+                        i,
+                        &mut shared[n],
+                    )?;
+                    {
+                        use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+                        mlx_layers::exec_policy::MlxExecPolicy::new().materialize(h)?;
+                    }
+                    record_tap(taps, i, h, &mut slots[n])?;
+                }
+                Ok(())
+            })?;
+        }
+        stream.observation().record_pass(n_layers);
+        tiles
+            .into_iter()
+            .zip(slots)
+            .map(|((h, _), slots)| Ok((h, self.join_taps(taps, slots)?)))
+            .collect()
+    }
+
+    /// [`Self::decode_logits_from_embeds`] over consecutive pieces of a prefill: the logits after
+    /// the last one.
+    pub(crate) fn decode_logits_from_tiles(
+        &self,
+        tiles: Vec<Tile>,
+        cache: &mut dyn KvCache,
+    ) -> Result<Array> {
+        if let [(x, left)] = tiles.as_slice() {
+            return self.decode_logits_from_embeds(x, cache, *left as i32);
+        }
+        let (h, _) = self
+            .run_tiles(tiles, cache, None)?
+            .pop()
+            .ok_or_else(|| Error::Msg("empty prefill".into()))?;
+        self.last_logits(&h)
+    }
+
+    /// [`Self::forward_tapped_embeds`] over consecutive pieces of a prefill: each one's taps and
+    /// the logits after it.
+    pub(crate) fn forward_tapped_tiles(
+        &self,
+        tiles: Vec<Tile>,
+        cache: &mut dyn KvCache,
+        layers: &[usize],
+        keep: Option<usize>,
+    ) -> Result<Vec<(Array, Array)>> {
+        self.run_tiles(tiles, cache, Some((layers, keep)))?
+            .into_iter()
+            .map(|(h, taps)| {
+                let taps = taps.ok_or_else(|| Error::Msg("missing tapped rows".into()))?;
+                Ok((taps, self.last_logits(&h)?))
+            })
+            .collect()
+    }
+
+    /// The logits `[batch, vocab]` after the last of the rows `h`.
+    fn last_logits(&self, h: &Array) -> Result<Array> {
+        let (b, s) = (h.shape()[0], h.shape()[1]);
+        Ok(self
+            .project_logits(&take_last(h, s)?)?
+            .reshape(&[b, self.cfg.vocab_size])?)
     }
 
     /// Run a single resident decoder layer `layer_idx` cache-free over `hidden`
@@ -3913,21 +4117,40 @@ impl CausalLm {
 
     /// Final RMSNorm + `lm_head` (+ Gemma-2 logit soft-cap) over hidden states `[batch, n, hidden]`.
     fn project_hidden_and_logits(&self, h: &Array) -> Result<(Array, Array)> {
-        self.project_rows(h, MaskNarrowing::Causal)
+        self.project_rows(h, row_narrowing(self.glimmer_kernels(), 0, h.shape()))
     }
 
     /// [`Self::project_hidden_and_logits`] with one head product per row of a
     /// [`MaskNarrowing::CausalByRow`] block.
     fn project_rows(&self, h: &Array, narrowing: MaskNarrowing) -> Result<(Array, Array)> {
+        let block = glimmer_decodes_by_row(self.glimmer_kernels()) && !self.upcast_projections;
+        self.project_rows_by(h, narrowing, block)
+    }
+
+    /// `block` takes the fixed-order head product, which gives each row its own bits however many
+    /// rows share it. It has no gradient.
+    fn project_rows_by(
+        &self,
+        h: &Array,
+        narrowing: MaskNarrowing,
+        block: bool,
+    ) -> Result<(Array, Array)> {
         let norm = self.require_norm()?;
         let lm_head = self.require_lm_head()?;
         let normed = self.final_norm(h, norm)?;
+        let narrowing = if block {
+            MaskNarrowing::Causal
+        } else {
+            narrowing
+        };
         let logits = head_logits(&normed, narrowing, |x| {
             #[cfg(all(test, feature = "model-inference-proof"))]
             if let Some(y) = geometry::projection(lm_head, x)? {
                 return Ok(y);
             }
-            if self.upcast_projections {
+            if block {
+                Ok(mlx_layers::block_gemv::projection(lm_head, x)?)
+            } else if self.upcast_projections {
                 lm_head.forward_upcast(x)
             } else {
                 lm_head.forward(x)
@@ -3949,22 +4172,28 @@ impl CausalLm {
         Ok((normed, logits))
     }
 
+    /// [`Self::project_logits`] through MLX's own product, which has a gradient.
+    pub(crate) fn project_training_logits(&self, h: &Array) -> Result<Array> {
+        self.project_rows_by(h, MaskNarrowing::Causal, false)
+            .map(|(_, logits)| logits)
+    }
+
     pub(crate) fn project_logits(&self, h: &Array) -> Result<Array> {
         self.project_hidden_and_logits(h).map(|(_, logits)| logits)
     }
 }
 
-/// Head products of `normed` `[batch, rows, hidden]`, one row at a time for a verified block.
+/// Head products of `normed` `[batch, rows, hidden]`, one row at a time for a verified block or a
+/// group's decode step.
 pub(crate) fn head_logits(
     normed: &Array,
     narrowing: MaskNarrowing,
     project: impl Fn(&Array) -> Result<Array>,
 ) -> Result<Array> {
-    use mlx_layers::glimmer_q8::{each_row, one_row};
     if narrowing != MaskNarrowing::CausalByRow {
         return project(normed);
     }
-    each_row(normed.shape()[1], |row| project(&one_row(normed, row)?))
+    mlx_layers::glimmer_q8::each_row(normed, |_, row| project(row))
 }
 
 /// Resolve `(weight_dtype, compute_dtype)` from [`ComputePrecision`].
@@ -4859,7 +5088,7 @@ struct LlamaAttention {
     qkv: QkvWeights,
     /// Muse gates the attended channels with the normalized block input.
     glimmer_gate: Option<Box<Projection>>,
-    // Copied from the same sealed plan as the embedding, including staged layers.
+    // The decoder's, also for a layer that is loaded later.
     glimmer_mode: Option<glimmer::source::Mode>,
     glimmer_training: bool,
     o: Projection,
@@ -4905,6 +5134,103 @@ fn strict_glimmer_q8(mode: Option<glimmer::source::Mode>) -> bool {
     strict
 }
 
+/// Whether the build's one-row passes take the fixed-order products of [`mlx_layers::block_gemv`]
+/// by their shape alone. MLX Q8 takes them for every pass that is not a [`PrefillPiece`].
+fn fixed_order(mode: Option<glimmer::source::Mode>) -> bool {
+    use glimmer::source::Mode;
+    matches!(mode, Some(Mode::Bf16 | Mode::Int4 { .. }))
+}
+
+/// What a price holds for the tiles of an INT4 prefill's matrix, and for the layers of an INT4 step.
+pub(crate) const INT4_SCRATCH: u64 = 128 << 20;
+/// A row's scratch in one INT4 layer: 1.4 MB for the eight W4A8 products, 0.9 MB for their LoRAs.
+const INT4_LAYER_ROW: u64 = 5 << 19;
+const INT4_LAYERS_AHEAD: u64 = 2;
+
+/// The layers of an INT4 forward of `rows` rows that may be unfinished while the next one is built.
+/// Their scratch and that layer's stay inside [`INT4_SCRATCH`]. The other builds submit whole steps
+/// and are priced for that.
+pub(crate) fn int4_layers_ahead(mode: Option<glimmer::source::Mode>, rows: i32) -> Option<usize> {
+    matches!(mode, Some(glimmer::source::Mode::Int4 { .. })).then(|| {
+        let fit = INT4_SCRATCH / (INT4_LAYER_ROW * rows.max(1) as u64);
+        fit.saturating_sub(1).min(INT4_LAYERS_AHEAD) as usize
+    })
+}
+
+/// Submits the layers of an INT4 forward as they are built.
+struct LayersAhead(Option<mlx_layers::exec_policy::Unfinished>);
+
+impl LayersAhead {
+    fn new(mode: Option<glimmer::source::Mode>, x: &Array) -> Self {
+        let rows = x.shape()[0] * x.shape()[1];
+        Self(int4_layers_ahead(mode, rows).map(mlx_layers::exec_policy::Unfinished::new))
+    }
+
+    fn submit(&mut self, h: &Array) -> Result<()> {
+        if let Some(unfinished) = &mut self.0 {
+            unfinished.submit([h], h)?;
+        }
+        Ok(())
+    }
+}
+
+/// An ordinary step takes the product its row has in a block or a group. A longer piece of a prompt
+/// keeps MLX's batched kernel.
+fn takes_fixed_order(mode: Option<glimmer::source::Mode>, by_row: bool, rows: i32) -> bool {
+    fixed_order(mode) && (by_row || rows == 1)
+}
+
+fn glimmer_decodes_by_row(mode: Option<glimmer::source::Mode>) -> bool {
+    strict_glimmer_q8(mode) || fixed_order(mode)
+}
+
+/// One attention or MLP product. Every row of a group's step gets the bits it has alone, whatever
+/// `by_row` says, so no caller in between can drop that choice.
+fn project(
+    mode: Option<glimmer::source::Mode>,
+    upcast: bool,
+    p: &Projection,
+    x: &Array,
+    by_row: bool,
+) -> Result<Array> {
+    let by_row = by_row || row_narrowing(mode, 0, x.shape()) == MaskNarrowing::CausalByRow;
+    #[cfg(test)]
+    if glimmer_row_choice::note(by_row) {
+        return glimmer_row_choice::zeros(p, x);
+    }
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    if let Some(y) = geometry::projection(p, x)? {
+        return Ok(y);
+    }
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    if let Some(y) = glimmer_q8_diagnostic::project(p, x)? {
+        return Ok(y);
+    }
+    if strict_glimmer_q8(mode) {
+        // A verified block or a group's step inside a prompt's piece would leave its one-row bits.
+        return Ok(match (PrefillPiece::active(), by_row) {
+            (true, true) => {
+                return Err(Error::Msg(
+                    "a Glimmer block or group ran inside a prefill piece".into(),
+                ))
+            }
+            (true, false) => mlx_layers::glimmer_q8::prefill_projection(p, x)?,
+            (false, _) => mlx_layers::glimmer_q8::decoder_projection(p, x)?,
+        });
+    }
+    if upcast {
+        return if by_row {
+            mlx_layers::glimmer_q8::each_row(x, |_, row| p.forward_upcast(row))
+        } else {
+            p.forward_upcast(x)
+        };
+    }
+    if takes_fixed_order(mode, by_row, x.shape()[1]) {
+        return Ok(mlx_layers::block_gemv::projection(p, x)?);
+    }
+    p.forward(x)
+}
+
 impl LlamaAttention {
     fn attend(
         &self,
@@ -4914,7 +5240,7 @@ impl LlamaAttention {
         mask: AttnMask<'_>,
         by_row: bool,
     ) -> Result<Array> {
-        #[cfg(all(test, feature = "model-inference-proof"))]
+        #[cfg(test)]
         if glimmer_row_choice::note(by_row) {
             return Ok(q.clone());
         }
@@ -4929,43 +5255,45 @@ impl LlamaAttention {
                 || crate::decode::cancel::check_prefill().map_err(Into::into),
             )?);
         }
-        sdpa_capped(q, k, v, self.scale, self.softcap, mask)
+        let rows = q.shape()[2];
+        if !by_row || rows == 1 {
+            return sdpa_capped(q, k, v, self.scale, self.softcap, mask);
+        }
+        // Each row of a block attends as its ordinary step does, over the keys that step has.
+        if !matches!(mask, AttnMask::Causal | AttnMask::SlidingCausal { .. }) {
+            return Err(Error::Msg("a row of a block needs a causal mask".into()));
+        }
+        use mlx_rs::ops::indexing::TryIndexOp as _;
+        let cached = k.shape()[2] - rows;
+        let out = (0..rows)
+            .map(|row| {
+                let q = q.try_index((.., .., row..row + 1, ..))?;
+                let seen = |a: &Array| a.try_index((.., .., ..cached + row + 1, ..));
+                sdpa_capped(&q, &seen(k)?, &seen(v)?, self.scale, self.softcap, mask)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(concatenate_axis(&out.iter().collect::<Vec<_>>(), 2)?)
+    }
+
+    /// The build whose decode products this layer takes. Training needs MLX's, which have gradients.
+    fn product_mode(&self) -> Option<glimmer::source::Mode> {
+        self.glimmer_mode.filter(|_| !self.glimmer_training)
     }
 
     fn proj_forward(&self, p: &Projection, x: &Array, by_row: bool) -> Result<Array> {
-        #[cfg(all(test, feature = "model-inference-proof"))]
-        if glimmer_row_choice::note(by_row) {
-            return glimmer_row_choice::zeros(p, x);
-        }
-        #[cfg(all(test, feature = "model-inference-proof"))]
-        if let Some(y) = geometry::projection(p, x)? {
-            return Ok(y);
-        }
-        #[cfg(all(test, feature = "model-inference-proof"))]
-        if let Some(y) = glimmer_q8_diagnostic::project(p, x)? {
-            return Ok(y);
-        }
-        if strict_glimmer_q8(self.glimmer_mode) {
-            return Ok(mlx_layers::glimmer_q8::decoder_projection(p, x, by_row)?);
-        }
-        if self.upcast {
-            p.forward_upcast(x)
-        } else {
-            p.forward(x)
-        }
+        project(self.product_mode(), self.upcast, p, x, by_row)
     }
 
     fn kv_forward(&self, kv: &KvProjection, x: &Array, by_row: bool) -> Result<(Array, Array)> {
-        let separate = strict_glimmer_q8(self.glimmer_mode);
+        let separate = glimmer_decodes_by_row(self.product_mode());
         #[cfg(all(test, feature = "model-inference-proof"))]
         let separate = separate || glimmer_q8_diagnostic::active() || geometry::active();
         if separate {
             return Ok((
                 self.proj_forward(kv.key(), x, by_row)?,
                 self.proj_forward(
-                    kv.value().ok_or_else(|| {
-                        Error::Config("missing Glimmer Q8 value projection".into())
-                    })?,
+                    kv.value()
+                        .ok_or_else(|| Error::Config("missing Glimmer value projection".into()))?,
                     x,
                     by_row,
                 )?,
@@ -5257,10 +5585,13 @@ impl LlamaAttention {
                         // tensor.
                         if self.softcap.is_none() {
                             let packed_mask = self.packed_attention_mask(mask, narrowing);
-                            // The generic mask enum only describes additive masks.
-                            // Forward the actual padding view for packed Glimmer.
-                            if let (Some(_), AttnMask::Additive(bias)) = (&self.glimmer_gate, mask)
-                            {
+                            // The generic mask enum describes neither the padding of an additive
+                            // mask nor the rows of a block. Packed Glimmer needs both.
+                            if self.glimmer_gate.is_some() {
+                                let bias = match mask {
+                                    AttnMask::Additive(bias) => Some(bias),
+                                    _ => None,
+                                };
                                 if let Some(rows) =
                                     cache.as_any_mut().downcast_mut::<ContiguousKvCache>()
                                 {
@@ -5270,7 +5601,8 @@ impl LlamaAttention {
                                         &k,
                                         &v,
                                         packed_mask,
-                                        Some(bias),
+                                        bias,
+                                        by_row,
                                         self.scale,
                                         self.stores_kv,
                                     )? {
@@ -5752,26 +6084,7 @@ impl LlamaMlp {
     }
 
     fn proj_forward(&self, p: &Projection, x: &Array, by_row: bool) -> Result<Array> {
-        #[cfg(all(test, feature = "model-inference-proof"))]
-        if glimmer_row_choice::note(by_row) {
-            return glimmer_row_choice::zeros(p, x);
-        }
-        #[cfg(all(test, feature = "model-inference-proof"))]
-        if let Some(y) = geometry::projection(p, x)? {
-            return Ok(y);
-        }
-        #[cfg(all(test, feature = "model-inference-proof"))]
-        if let Some(y) = glimmer_q8_diagnostic::project(p, x)? {
-            return Ok(y);
-        }
-        if strict_glimmer_q8(self.glimmer_mode) {
-            return Ok(mlx_layers::glimmer_q8::decoder_projection(p, x, by_row)?);
-        }
-        if self.upcast {
-            p.forward_upcast(x)
-        } else {
-            p.forward(x)
-        }
+        project(self.glimmer_mode, self.upcast, p, x, by_row)
     }
 
     fn forward(&self, x: &Array, by_row: bool) -> Result<Array> {
@@ -5824,6 +6137,9 @@ fn join(prefix: &str, suffix: &str) -> String {
 pub(crate) struct LayerPlan {
     glimmer_lora: Option<Box<crate::primitives::glimmer_lora::Factors>>,
     glimmer_plan: Option<std::sync::Arc<glimmer::source::Plan>>,
+    /// The decoder's ([`glimmer_build`]). `None` for a plan that a caller makes for its own layers,
+    /// as training does: it needs MLX's products, which have gradients.
+    pub(crate) glimmer_mode: Option<glimmer::source::Mode>,
     weight_dtype: Dtype,
     compute_dtype: Dtype,
     upcast: bool,
@@ -5865,6 +6181,7 @@ impl LayerPlan {
         Self {
             glimmer_lora: None,
             glimmer_plan: None,
+            glimmer_mode: None,
             weight_dtype,
             compute_dtype,
             upcast,
@@ -6174,10 +6491,7 @@ impl LayerPlan {
                     .then(|| proj_b(lp("self_attn.gate_proj.weight"), Some(cfg.hidden_size)))
                     .transpose()?
                     .map(Box::new),
-                glimmer_mode: self
-                    .glimmer_plan
-                    .as_deref()
-                    .map(glimmer::source::Plan::mode),
+                glimmer_mode: self.glimmer_mode,
                 glimmer_training,
                 o: proj_b(lp("self_attn.o_proj.weight"), Some(qd))?,
                 q_norm,
@@ -6236,10 +6550,8 @@ impl LayerPlan {
                 inter
             };
             Ok(LlamaMlp {
-                glimmer_mode: self
-                    .glimmer_plan
-                    .as_deref()
-                    .map(glimmer::source::Plan::mode),
+                // Training needs MLX's products, which have gradients.
+                glimmer_mode: self.glimmer_mode.filter(|_| !glimmer_training),
                 gate_up,
                 down: proj(lp("mlp.down_proj.weight"), Some(down_in))?,
                 activation: if glimmer {
@@ -6419,48 +6731,274 @@ mod tests {
     use super::*;
 
     #[test]
-    fn glimmer_verified_blocks_take_their_row_choice_from_the_mode() {
+    fn glimmer_blocks_and_groups_take_their_row_choice_from_the_mode() {
         use glimmer::{
             int4::Execution::{W4A16, W4A8},
             source::{Kv, Mode},
         };
-        let q8 = Some(Mode::MlxQ8);
         let choice = |mode, cached, shape: &[i32]| {
-            verify_narrowing(mode, cached, shape) == MaskNarrowing::CausalByRow
+            row_narrowing(mode, cached, shape) == MaskNarrowing::CausalByRow
         };
-        for rows in [2, 4] {
-            assert!(choice(q8, 1, &[1, rows, 8]));
-        }
-        // An ordinary step, a cold pass and a batch are not verified drafts.
-        assert!(!choice(q8, 9, &[1, 1, 8]));
-        assert!(!choice(q8, 0, &[1, 2, 8]));
-        assert!(!choice(q8, 9, &[2, 2, 8]));
-        let mut others = vec![None, Some(Mode::Bf16), Some(Mode::CandleQ8W8A16)];
+        let mut builds = vec![Some(Mode::MlxQ8), Some(Mode::Bf16)];
         for activation in [W4A8, W4A16] {
             for kv in [Kv::Int4, Kv::Bf16] {
-                others.push(Some(Mode::Int4 { activation, kv }));
+                builds.push(Some(Mode::Int4 { activation, kv }));
             }
         }
-        for mode in others {
+        for mode in builds {
+            for rows in [2, 4, 13] {
+                assert!(choice(mode, 1, &[1, rows, 8]));
+            }
+            for group in [2, 3, 4] {
+                assert!(choice(mode, 0, &[group, 1, 8]));
+            }
+            // An ordinary step, a cold pass and a batched prefill keep their products.
+            assert!(!choice(mode, 9, &[1, 1, 8]));
+            assert!(!choice(mode, 0, &[1, 2, 8]));
+            assert!(!choice(mode, 9, &[2, 2, 8]));
+        }
+        let nvfp4 = Some(Mode::Nvfp4 { kv: Kv::Bf16 });
+        for mode in [None, Some(Mode::CandleQ8W8A16), nvfp4] {
             assert!(!choice(mode, 9, &[1, 2, 8]), "{mode:?}");
+            assert!(!choice(mode, 9, &[2, 1, 8]), "{mode:?}");
         }
     }
 
+    /// Every product is a recorder that returns unevaluated zeros.
     #[test]
-    fn glimmer_verified_head_projects_one_row_at_a_time() -> Result<()> {
+    fn glimmer_group_products_take_one_row_whatever_the_caller_says() -> Result<()> {
         mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
-            let h = Array::zeros::<half::bf16>(&[1, 3, 8])?;
-            for (narrowing, expected) in [
-                (MaskNarrowing::Causal, vec![3]),
-                (MaskNarrowing::CausalByRow, vec![1; 3]),
+            use glimmer::source::Mode;
+            let unread = Array::ones::<f32>(&[1])?;
+            let q8 = glimmer_row_choice::lazy_layer(Mode::MlxQ8)?;
+            let bf16 = glimmer_row_choice::lazy_layer(Mode::Bf16)?;
+            let int4 = glimmer_row_choice::lazy_layer(Mode::Int4 {
+                activation: glimmer::int4::Execution::W4A8,
+                kv: glimmer::source::Kv::Int4,
+            })?;
+            let layers = [&q8, &bf16, &int4].into_iter();
+            for (layer, ([b, s], by_row, expected)) in layers.flat_map(|layer| {
+                [
+                    ([1, 1], false, false),
+                    ([1, 2], false, false),
+                    ([1, 2], true, true),
+                    ([2, 1], false, true),
+                    ([3, 1], false, true),
+                    ([4, 1], false, true),
+                    ([2, 2], false, false),
+                ]
+                .map(|case| (layer, case))
+            }) {
+                let (Attention::Gqa(attention), Ffn::Dense(mlp)) = (&layer.attn, &layer.ffn) else {
+                    unreachable!()
+                };
+                let x = Array::zeros::<half::bf16>(&[b, s, 8])?;
+                let attended = Array::zeros::<half::bf16>(&[b, 2, s, 4])?;
+                let (out, seen) = glimmer_row_choice::record(|| {
+                    attention.project_qkv(&x, &unread, &unread, by_row)?;
+                    attention.output(&attended, &x, by_row)
+                });
+                assert_eq!(out?.shape(), [b, s, 8]);
+                assert_eq!(seen, [expected; 5], "[{b}, {s}] by_row={by_row}");
+                let x = Array::zeros::<half::bf16>(&[b, s, 16])?;
+                let (out, seen) =
+                    glimmer_row_choice::record(|| mlp.proj_forward(&mlp.down, &x, by_row));
+                assert_eq!(out?.shape(), [b, s, 8]);
+                assert_eq!(seen, [expected], "[{b}, {s}] by_row={by_row}");
+            }
+            Ok(())
+        })
+    }
+
+    /// The products are recorders; the CPU reads a few keys of zeros. The rows of a block decode the
+    /// keys of their own steps, so the tiles show whether the packed attention got the choice.
+    #[test]
+    fn glimmer_int4_global_attention_takes_the_row_choice_of_its_layer() -> Result<()> {
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let (heads, kv_heads) = (glimmer::NUM_HEADS as i32, glimmer::KV_HEADS as i32);
+            let dim = glimmer::HEAD_DIM as i32;
+            let layer = glimmer_row_choice::lazy_layer_of(
+                glimmer::source::Mode::Int4 {
+                    activation: glimmer::int4::Execution::W4A8,
+                    kv: glimmer::source::Kv::Int4,
+                },
+                [heads, kv_heads, dim],
+            )?;
+            let Attention::Gqa(attention) = &layer.attn else {
+                unreachable!()
+            };
+            let unread = Array::ones::<f32>(&[1])?;
+            let x = Array::zeros::<half::bf16>(&[1, 3, 8])?;
+            for (narrowing, tiles) in [
+                (MaskNarrowing::CausalByRow, vec![0..255, 0..256, 256..257]),
+                (MaskNarrowing::Causal, vec![0..256, 256..257]),
             ] {
-                let seen = std::cell::RefCell::new(Vec::new());
-                let logits = head_logits(&h, narrowing, |x| {
-                    seen.borrow_mut().push(x.shape()[1]);
-                    Ok(Array::zeros::<half::bf16>(&[1, x.shape()[1], 5])?)
-                })?;
-                assert_eq!(logits.shape(), [1, 3, 5]);
-                assert_eq!(seen.into_inner(), expected);
+                let mut cache = ContiguousKvCache::glimmer_int4_windows(vec![None]);
+                let prompt = Array::zeros::<half::bf16>(&[1, kv_heads, 254, dim])?;
+                cache.append_glimmer_global(0, &prompt, &prompt)?;
+                ContiguousKvCache::take_decoded_tiles();
+                let (out, _) = glimmer_row_choice::record(|| {
+                    attention.forward(
+                        &x,
+                        &unread,
+                        &unread,
+                        AttnMask::Causal,
+                        narrowing,
+                        Some(&mut cache),
+                        0,
+                        &mut SharedKv::default(),
+                    )
+                });
+                assert_eq!(out?.shape(), x.shape());
+                let decoded = ContiguousKvCache::take_decoded_tiles();
+                assert_eq!(decoded, tiles, "{narrowing:?}");
+            }
+            Ok(())
+        })
+    }
+
+    /// The CPU computes two small products of zeros, a step's and a block's. Inside a piece nothing
+    /// is computed: the prefill product refuses more rows than a piece can have, which a step's
+    /// product would take.
+    #[test]
+    fn glimmer_q8_packed_products_follow_the_prefill_scope() -> Result<()> {
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let bf = |shape: &[i32]| Array::zeros::<half::bf16>(shape);
+            let packed = Projection::Quantized(mlx_layers::QuantizedLinear::from_stored(
+                Array::zeros::<u32>(&[8, 128])?,
+                bf(&[8, 16])?,
+                bf(&[8, 16])?,
+                32,
+                8,
+                None,
+                Dtype::Bfloat16,
+            )?);
+            let q8 = Some(glimmer::source::Mode::MlxQ8);
+            let run = |rows: i32, by_row: bool| {
+                project(q8, false, &packed, &bf(&[1, rows, 512])?, by_row)
+            };
+            assert_eq!(run(2, false)?.shape(), [1, 2, 8]);
+            assert_eq!(run(2, true)?.shape(), [1, 2, 8]);
+            {
+                let _piece = PrefillPiece::begin();
+                let long = run(mlx_layers::glimmer_q8::VECTOR_ROWS + 1, false);
+                assert!(long.unwrap_err().to_string().contains("too long"));
+                let block = run(2, true);
+                assert!(block.unwrap_err().to_string().contains("inside a prefill"));
+            }
+            assert!(!PrefillPiece::active());
+            Ok(())
+        })
+    }
+
+    /// A step's submitted layers and the one being built stay inside the scratch that is priced.
+    #[test]
+    fn int4_steps_submit_few_layers_ahead() {
+        use glimmer::{
+            int4::Execution::W4A8,
+            source::{Kv, Mode},
+        };
+        let mode = Some(Mode::Int4 {
+            activation: W4A8,
+            kv: Kv::Int4,
+        });
+        for (rows, ahead) in [
+            (1, 2),
+            (13, 2),
+            (17, 2),
+            (18, 1),
+            (25, 1),
+            (26, 0),
+            (512, 0),
+        ] {
+            assert_eq!(int4_layers_ahead(mode, rows), Some(ahead), "{rows}");
+            let layers = ahead as u64 + 1;
+            assert!(ahead == 0 || layers * rows as u64 * INT4_LAYER_ROW <= INT4_SCRATCH);
+        }
+        for other in [None, Some(Mode::Bf16), Some(Mode::MlxQ8)] {
+            assert_eq!(int4_layers_ahead(other, 1), None);
+        }
+    }
+
+    /// The fixed-order product has no gradient, so a training layer must never take it, not even
+    /// for a sequence of one token.
+    #[test]
+    fn only_bf16_and_int4_glimmer_builds_take_the_fixed_order_product_by_row_count() -> Result<()> {
+        use glimmer::{
+            int4::Execution::{W4A16, W4A8},
+            source::{Kv, Mode},
+        };
+        let bf16 = Some(Mode::Bf16);
+        let int4 = [W4A8, W4A16].map(|activation| {
+            let kv = Kv::Int4;
+            Some(Mode::Int4 { activation, kv })
+        });
+        for (by_row, rows, expected) in [
+            (false, 1, true),
+            (true, 1, true),
+            (true, 4, true),
+            (false, 4, false),
+            (false, 512, false),
+        ] {
+            for mode in [bf16, int4[0], int4[1]] {
+                assert_eq!(takes_fixed_order(mode, by_row, rows), expected);
+            }
+            for other in [None, Some(Mode::MlxQ8), Some(Mode::CandleQ8W8A16)] {
+                assert!(!takes_fixed_order(other, by_row, rows));
+            }
+        }
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let mut layer = glimmer_row_choice::lazy_layer(Mode::Bf16)?;
+            let Attention::Gqa(attention) = &mut layer.attn else {
+                unreachable!()
+            };
+            assert_eq!(attention.product_mode(), bf16);
+            attention.glimmer_training = true;
+            assert_eq!(attention.product_mode(), None);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn glimmer_block_and_group_heads_project_one_row_at_a_time() -> Result<()> {
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            for [b, s] in [[1, 3], [3, 1]] {
+                let h = Array::zeros::<half::bf16>(&[b, s, 8])?;
+                for (narrowing, expected) in [
+                    (MaskNarrowing::Causal, vec![[b, s]]),
+                    (MaskNarrowing::CausalByRow, vec![[1, 1]; 3]),
+                ] {
+                    let seen = std::cell::RefCell::new(Vec::new());
+                    let logits = head_logits(&h, narrowing, |x| {
+                        let lead = [x.shape()[0], x.shape()[1]];
+                        seen.borrow_mut().push(lead);
+                        Ok(Array::zeros::<half::bf16>(&[lead[0], lead[1], 5])?)
+                    })?;
+                    assert_eq!(logits.shape(), [b, s, 5]);
+                    assert_eq!(seen.into_inner(), expected);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Nothing is computed. Only the fixed-order kernel refuses rows of another type than BF16, so a
+    /// refusal shows that it got the head's rows.
+    #[test]
+    fn glimmer_q8_head_takes_the_fixed_order_product_for_every_row_count() -> Result<()> {
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let model = crate::provider::tests::synthetic_causal_model(8, 1, 2, 1, 4);
+            let mut model = glimmer_row_choice::lazy_model(model, glimmer::source::Mode::MlxQ8)?;
+            model.lm_head = Some(Projection::Dense {
+                weight: Array::zeros::<half::bf16>(&[32, 8])?,
+                bias: None,
+            });
+            for [b, s] in [[1, 1], [1, 2], [1, 13], [3, 1]] {
+                let rows = Array::zeros::<half::bf16>(&[b, s, 8])?;
+                assert_eq!(model.project_logits(&rows)?.shape(), [b, s, 32]);
+                let wide = rows.as_dtype(Dtype::Float32)?;
+                let refused = model.project_logits(&wide).unwrap_err().to_string();
+                assert!(refused.contains("fixed-order"), "{refused}");
             }
             Ok(())
         })

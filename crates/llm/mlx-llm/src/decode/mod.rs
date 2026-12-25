@@ -21,6 +21,7 @@ pub mod observe;
 pub mod prefix;
 pub mod proposers;
 pub mod speculative;
+pub(crate) mod step_memory;
 pub mod step_profile;
 pub mod stream;
 
@@ -122,7 +123,7 @@ impl BufferRelease {
 
     /// The release decision for `n` more tokens. Plain counting with no MLX calls, so the cadence
     /// is unit-testable without a device.
-    fn count(&mut self, n: usize) -> bool {
+    pub(crate) fn count(&mut self, n: usize) -> bool {
         let before = self.tokens / BUFFER_RELEASE_TOKENS;
         self.tokens += n;
         if !self.prefill_released {

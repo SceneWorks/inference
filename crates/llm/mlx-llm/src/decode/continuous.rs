@@ -22,6 +22,11 @@
 //!   per-sequence ([`CausalLm::decode_logits_per_seq`]): throughput scales with occupancy, at the
 //!   cost of sub-ULP divergence (a row *tracks* its batch-1 run, like `generate_batch`).
 //!
+//! The builds of Glimmer are the exception: their `Throughput` rows have the bits of a one-row step,
+//! so they are byte-identical to `Exact` and share only the dispatches whose bits do not depend on
+//! the row count. That covers decode steps. A prompt's bits also depend on where its prefill is cut,
+//! which each slot's prefill decides.
+//!
 //! Both modes get iteration-level admission (admit-on-retire) and per-sequence paged attention (no
 //! padding mask, no max-context reservation). The bit-exact equality assertion in `tests/batch.rs`
 //! runs against `Exact`.
@@ -2611,6 +2616,96 @@ mod hybrid_batch_cpu_tests {
             max_new_tokens,
             stop_tokens,
         }
+    }
+
+    /// Request 1 is cancelled inside its prefill, while request 0 holds a token and request 2
+    /// waits. The unpadded batch keeps every output and ends each request once.
+    #[test]
+    fn unpadded_batch_keeps_partial_output_when_a_prefill_is_cancelled() {
+        struct Driver {
+            cancel: CancelFlag,
+            errors: Vec<Option<Error>>,
+        }
+        impl<'a> ContinuousDriver<'a> for Driver {
+            type Cache = ();
+            type Logits = i32;
+            fn cancelled(&self, _: usize) -> bool {
+                self.cancel.is_cancelled()
+            }
+            fn prepare_lane(
+                &mut self,
+                ri: usize,
+                seq: SeqId,
+                _: &mut Scheduler,
+            ) -> PreparedLane<'a, (), i32> {
+                if ri == 1 {
+                    self.cancel.cancel();
+                    self.errors[ri] = Some(Error::Canceled);
+                    return Ok(None);
+                }
+                let lane = Lane {
+                    seq,
+                    req_index: ri,
+                    cache: (),
+                    rng: SplitMix64::new(1),
+                    params: SamplingParams::default(),
+                    history: Vec::new(),
+                    next_token: 0,
+                    position_delta: 0,
+                    constraint: None,
+                    should_stop: None,
+                };
+                Ok(Some((lane, 5)))
+            }
+            fn step_logits(&mut self, _: &mut [Lane<'a, ()>]) -> Result<Vec<i32>> {
+                unreachable!("cancelled before the first step")
+            }
+            fn sample_logits(
+                &self,
+                token: i32,
+                _: &[i32],
+                _: &SamplingParams,
+                _: &mut SplitMix64,
+                _: Option<&[bool]>,
+            ) -> Result<i32> {
+                Ok(token)
+            }
+        }
+        let requests = [1, 2, 3].map(|token| req(vec![token], 4, Vec::new()));
+        let cancel = CancelFlag::new();
+        let mut driver = Driver {
+            cancel: cancel.clone(),
+            errors: vec![None, None, None],
+        };
+        let mut done = Vec::new();
+        let mut on_event = |i, event| {
+            if let StreamEvent::Done { reason, generated } = event {
+                done.push((i, reason, generated));
+            }
+        };
+        let (sched, ids) =
+            run_continuous(&requests, 3, &cancel, &mut driver, &mut on_event).unwrap();
+        let slots = driver
+            .errors
+            .into_iter()
+            .zip(&ids)
+            .map(|(error, &id)| error.map_or_else(|| Ok(generation_output(&sched, id)), Err));
+        let outputs = crate::decode::batch::finish_unpadded(slots, &mut on_event).unwrap();
+        let tokens: Vec<_> = outputs.iter().map(|out| out.tokens.as_slice()).collect();
+        assert_eq!(tokens, [&[5][..], &[], &[]]);
+        assert!(outputs
+            .iter()
+            .all(|out| out.finish_reason == FinishReason::Cancelled));
+        done.sort_by_key(|&(i, ..)| i);
+        let cancelled = FinishReason::Cancelled;
+        assert_eq!(
+            done,
+            [(0, cancelled, 1), (1, cancelled, 0), (2, cancelled, 0)]
+        );
+
+        // Any other failure still fails the call.
+        let failed = [Err(Error::Msg("device".into()))].into_iter();
+        assert!(crate::decode::batch::finish_unpadded(failed, &mut |_, _| {}).is_err());
     }
 
     #[test]
