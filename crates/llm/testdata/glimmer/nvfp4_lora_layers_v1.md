@@ -1,6 +1,6 @@
 # Glimmer NVFP4 with LoRA and BF16 K/V: check of every layer on its own inputs, v1
 
-Status: **draft**, revised after independent reviews of commits `14aef3c59` and `5a1dec61e`. It is not locked and nothing here is in force.
+Status: **draft**, revised after independent reviews of commits `14aef3c59` and `5a1dec61e` and after the owner's decision in section 1. It is not locked and nothing here is in force.
 No native result may be graded with it before the document and its code are reviewed and locked together
 (`nvfp4_lora_layers_v1.lock.json` holds their hashes) and the reference run of section 9 has passed.
 
@@ -19,7 +19,14 @@ reference variants. Neither rule can grade this component.
 This check replaces that comparison of eight adapter targets with the reference's own output. The exact adapter
 arithmetic check (`verify_witnesses`) stays in force.
 
-**Whole-model limits: OPEN, the owner decides. Until then the v2 whole-model and vision tower limits of this mode stay in force.**
+**Decision of the owner, 2026-12-25: "Use the layer check".** For LoRA on NVFP4 with BF16 K/V, this check decides instead of the v2 whole-model limits.
+
+- The decision covers this one mode only: build `nvfp4`, mode `mixed-bf16kv`, with an adapter. Every other mode, and this mode without an adapter, keeps its limits.
+- Misses against the v2 whole-model limits (taps and logits) are still computed and reported. They no longer refuse the component.
+- The generation checks and the top-token check still have to pass. The top-token check: where the reference's lead over the second token is more than twice the v2 limit
+  of the largest logit difference, native code must choose the same token.
+- The v2 limits of the vision tower output (`projection` rows) still decide, because this check does not see the tower.
+- The decision was made before this document was locked and before the reference run. No native value of this mode had been seen by the author.
 
 The independent reviewer points out that the v2 limits refused 4 of 24 correct adapter variants, so they can refuse correct code.
 
@@ -352,11 +359,31 @@ factors and a left-out adapter were each refused in 40 of 40 draws of eight rows
 - BF16 attention steps in places where the heads concentrate. The probe tests the same code on other operands.
 - Rounding errors that all lean one way. The counts and the bounds with Azuma's inequality assume that they don't.
 - How the GPU accumulates. W4A16 products run on tensor cores, and cuBLASLt runs the W4A4 products. NVIDIA documents neither the order nor the internal rounding of either. The worst case `B` assumes FP32 accumulation with round to nearest.
-  If the hardware truncates or leans one way, correct code can exceed the count. The reference run uses PyTorch FP32 products, so it does not test this. `gemv_and_cublaslt_errors_stay_inside_the_glimmer_bound` in
-  `crates/llm/candle-llm/tests/nvfp4_gemv.rs` measures it on generated operands, with its limits fixed before the run.
+  If the hardware truncates or leans one way, correct code can exceed the count. The reference run uses PyTorch FP32 products, so it does not test this. The test
+  `gemv_and_cublaslt_errors_stay_inside_the_glimmer_bound` in `crates/llm/candle-llm/tests/nvfp4_gemv.rs` measures it (see below).
 - The vision tower, batches, padding, verification blocks, draft models, sequential residency, the packed K/V modes, merged adapters and ranks above 16.
 - A capture that takes another code path. Capture splits the joint query and key normalization into separate steps. So the same job also runs each adapter
   **without** capture, and its logits and taps must equal the captured run's byte for byte. A Rust test already compares the two normalizations bit for bit.
+
+### Test of the GPU's accumulation
+
+It multiplies generated weights of the real widths (4,096, 6,656 and 19,968 inputs) with 1, 8 and 256 activation rows and grades the first and last eight: W4A16 through the kernel for one-token and prompt rows, W4A4 through cuBLASLt.
+FP64 gives the exact products. There are three kinds of operands:
+
+- **Random signs, exact sum 0:** the second half of the columns repeats the first with a negated activation. The BF16 output is then the accumulation error itself.
+- **Rising and falling sums, exact sum 0:** the same with positive products in the first half, so that rounding toward zero cannot cancel.
+- **Ordinary sums:** the output must lie in the BF16 cells allowed by each limit.
+
+Its limits were fixed before the first run. `peak` is 0, half the sum of the magnitudes, or `abs(y)`, in that order:
+
+1. every error is at most `B`,
+2. every error is at most `4*u*factor*sqrt(K-1)*(peak + norm(p))`, the reach of the rounding count,
+3. for the first two kinds, the mean signed error is at most one eighth of the mean reach.
+
+The report also gives the mean signed error divided by the root mean square error. On a CPU, FP32 sums that round to nearest with 1 or 32 parallel sums stayed below 0.31 of the reach, and their mean error below 0.002 of it. One
+running sum that truncates exceeded the reach 4 to 9 times. 32 parallel truncated sums stay within 0.17 of the reach: such rounding leans, but it cannot exceed the count.
+
+The test must pass before the native run of section 10. If it fails, nothing native is graded, and the next step is a new version of this document.
 
 ## 9. Reference run
 
@@ -415,13 +442,14 @@ These are two tests in one job, because one test may save at most 1 GiB. The pro
 - `probe_adapter` in `core-llm` accepts only the registered fixture digest for an NVFP4 base. The proof test needs its own way to load the full adapter. The product must keep refusing it.
 - No native test was found that runs the prompt path above rank 2. The full adapter does, up to rank 16.
 
-The job needs the locked document and code and the passed receipt of section 9. It refuses to start without them.
+The job needs the locked document and code and the passed receipt of section 9. It refuses to start without them. It runs the accumulation test of section 8 first.
 **Time: 20 to 45 minutes**, confidence 50%, including the build. This is not measured.
 
 ## 11. Result, and what happens after a refusal
 
 The component passes only if every step passes with both adapters, the probe passes, every broken version is refused as section 7 says **on the native operands**, and all exact equalities hold.
-The whole-model limits named in section 1 as in force must pass too.
+By the decision in section 1 it also needs an ordinary native adapter run of the same source commit, with its generation checks, its top-token check, the exact adapter arithmetic check and the vision tower limits passed.
+That run reports every miss against the v2 whole-model limits, and those misses do not refuse the component.
 
 After a refusal:
 
