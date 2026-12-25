@@ -897,6 +897,7 @@ pub(in crate::provider) fn verify_layers(mode: Mode) -> crate::Result<()> {
 /// weight, and BF16 or TF32 rounding of the probability before the V dot.
 pub(in crate::provider) fn verify_q8_rounding() -> crate::Result<()> {
     use mlx_layers::attention::{AttentionOp, AttnMask};
+    use mlx_layers::prompt_attention::count_launches;
     use mlx_rs::ops::indexing::TryIndexOp as _;
     let bf = |v: &[f32], shape: &[i32]| Array::from_slice(v, shape).as_dtype(Dtype::Bfloat16);
     // Codes 0,1 give 1 and 1 + 2^-12, identical after BF16 or TF32 rounding.
@@ -961,8 +962,12 @@ pub(in crate::provider) fn verify_q8_rounding() -> crate::Result<()> {
         }
         for b in 0..2i32 {
             let one = |a: &Array| a.try_index((b..b + 1, .., .., ..));
-            let out =
-                AttentionOp::attend_prompt(&one(&q)?, &one(&k)?, &one(&v)?, 1., mask, || Ok(()))?;
+            let (q, k, v) = (one(&q)?, one(&k)?, one(&v)?);
+            let (out, launches) = count_launches(None, || {
+                AttentionOp::attend_prompt(&q, &k, &v, 1., mask, || Ok(()))
+            });
+            let out = out?;
+            assert_eq!(launches, 1, "the prompt kernel did not run");
             let sign = if b == 0 { 1. } else { -1. };
             for (index, row) in to_f32_host(&out)?.chunks_exact(128).enumerate() {
                 let value = sign * expected[index / 32][index % 2];
@@ -978,51 +983,197 @@ pub(in crate::provider) fn verify_q8_rounding() -> crate::Result<()> {
     Ok(())
 }
 
+/// The longest context, whose last rows take a launch for each block of 32.
+const LONGEST: i32 = g::MAX_POSITION_EMBEDDINGS as i32;
+/// `(rows, keys, sliding window, launches)` of the prompt pieces checked on ordinary values.
+const PROMPT_PIECES: [(i32, i32, bool, u64); 7] = [
+    (1, 129, false, 1),
+    (384, 512, false, 1),
+    (265, 2047 + 265, true, 1),
+    (512, 2047 + 512, true, 1),
+    (265, 17_161, false, 1),
+    (512, 17_408, false, 2),
+    (64, LONGEST, false, 2),
+];
+
 /// A prompt piece reads its K/V in place. Neither the buffer that holds them nor keys that no row sees
-/// may change its bits.
+/// nor the number of launches may change its bits, and its sums are those of FP64.
 fn verify_prompt_pieces() -> crate::Result<()> {
     use mlx_layers::attention::{AttentionOp, AttnMask};
+    use mlx_layers::prompt_attention::count_launches;
     use mlx_rs::ops::indexing::TryIndexOp as _;
     let bf = |v: &[f32], shape: &[i32]| Array::from_slice(v, shape).as_dtype(Dtype::Bfloat16);
     let normal = |shape: &[i32]| -> crate::Result<Array> {
-        Ok(mlx_rs::random::normal::<f32>(shape, None, None, None)?.as_dtype(Dtype::Bfloat16)?)
+        let a =
+            mlx_rs::random::normal::<f32>(shape, None, None, None)?.as_dtype(Dtype::Bfloat16)?;
+        a.eval()?;
+        mlx_rs::memory::clear_cache();
+        Ok(a)
     };
-    let window = 2048;
-    let sliding = AttnMask::SlidingCausal { window };
-    for (rows, keys, mask) in [
-        (1, 129, AttnMask::Causal),
-        (384, 512, AttnMask::Causal),
-        (265, 17_161, AttnMask::Causal),
-        (265, window - 1 + 265, sliding),
-    ] {
+    let window = g::SLIDING_WINDOW as i32;
+    for (rows, keys, sliding, launches) in PROMPT_PIECES {
+        let mask = match sliding {
+            true => AttnMask::SlidingCausal { window },
+            false => AttnMask::Causal,
+        };
         let [before, after] = [77, 256];
         let q = normal(&[1, 32, rows, 128])?;
         let whole = [1, 2, before + keys + after, 128];
         let (k, v) = (normal(&whole)?, normal(&whole)?);
-        let run = |from: i32, copy: bool| -> crate::Result<Vec<f32>> {
+        let run = |from: i32, copy: bool, pairs: Option<usize>, launches: u64| {
             let held = |a: &Array| -> crate::Result<Array> {
                 let a = a.try_index((.., .., from..before + keys, ..))?;
                 Ok(if copy { a.add(bf(&[0.], &[1])?)? } else { a })
             };
-            let out =
-                AttentionOp::attend_prompt(&q, &held(&k)?, &held(&v)?, 0.0884, mask, || Ok(()))?;
-            to_f32_host(&out)
+            let (k, v) = (held(&k)?, held(&v)?);
+            mlx_rs::Array::eval(&k)?;
+            mlx_rs::Array::eval(&v)?;
+            let start = std::time::Instant::now();
+            let (out, found) = count_launches(pairs, || {
+                AttentionOp::attend_prompt(&q, &k, &v, PROMPT_SCALE, mask, || Ok(()))
+            });
+            let out = out?;
+            out.eval()?;
+            let ms = start.elapsed().as_secs_f64() * 1e3;
+            assert_eq!(found, launches, "launches of {rows} rows of {keys} keys");
+            crate::Result::Ok((out, ms))
         };
-        let view = run(before, false)?;
-        assert_eq!(
-            view,
-            run(before, true)?,
-            "{rows} of {keys} keys in their own buffer"
-        );
-        if matches!(mask, AttnMask::SlidingCausal { .. }) {
-            assert_eq!(
-                view,
-                run(0, false)?,
-                "{rows} of {keys} keys after older ones"
-            );
+        let host = |(a, _): (Array, f64)| to_f32_host(&a);
+        let (out, _) = run(before, false, None, launches)?;
+        let view = to_f32_host(&out)?;
+        let name = format!("{rows} of {keys} keys");
+        let copy = run(before, true, None, launches)?;
+        assert_eq!(view, host(copy)?, "{name} in their own buffer");
+        if sliding {
+            let older = run(0, false, None, launches)?;
+            assert_eq!(view, host(older)?, "{name} after older ones");
         }
+        // One launch, unless that would hold the GPU for long, and one for each block of rows.
+        if keys < LONGEST {
+            let one = run(before, false, Some(usize::MAX), 1)?;
+            assert_eq!(view, host(one)?, "{name} in one launch");
+        }
+        let blocks = (rows as u64).div_ceil(32);
+        let (split, ms) = run(before, false, Some(1), blocks)?;
+        assert_eq!(view, to_f32_host(&split)?, "{name} in {blocks} launches");
+        let seen = |a: &Array| a.try_index((.., .., before..before + keys, ..));
+        let worst = beyond_fp64(&q, &seen(&k)?, &seen(&v)?, sliding.then_some(window), &out)?;
+        println!(
+            "Glimmer Q8 prompt kernel: {name}, {launches} launches, {ms:.1} ms in {blocks}; \
+             FP32 error at most {worst:.3} of its limit"
+        );
+        assert!(worst <= 1., "{name}: {worst}");
+        mlx_rs::memory::clear_cache();
     }
     Ok(())
+}
+
+const PROMPT_SCALE: f32 = 0.0884;
+
+/// How far `out` is from the FP64 attention of the same operands rounded once to BF16, beyond what that
+/// rounding explains, for some rows and heads. 1 is the limit: `4e-7 * sqrt(keys)` of the row's RMS.
+/// The sums of a full-precision kernel stay at a tenth of it. Those of the M5's reduced FP32 products
+/// pass it.
+fn beyond_fp64(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    window: Option<i32>,
+    out: &Array,
+) -> crate::Result<f64> {
+    use half::bf16;
+    use mlx_rs::ops::indexing::TryIndexOp as _;
+    let (rows, keys) = (q.shape()[2], k.shape()[2]);
+    let checked: std::collections::BTreeSet<_> = [0, rows / 3, rows - 1].into();
+    let mut worst = 0f64;
+    for group in 0..2 {
+        let of = |a: &Array| to_f32_host(&a.try_index((0, group, .., ..))?);
+        let (k, v) = (of(k)?, of(v)?);
+        for head in [16 * group, 16 * group + 11] {
+            for &row in &checked {
+                let of = |a: &Array| to_f32_host(&a.try_index((0, head, row, ..))?);
+                let (q, out) = (of(q)?, of(out)?);
+                let last = keys - rows + row;
+                let first = window.map_or(0, |w| (last + 1 - w).max(0));
+                let seen = first as usize * 128..(last as usize + 1) * 128;
+                let (k, v) = (&k[seen.clone()], &v[seen]);
+                let scores: Vec<f64> = k
+                    .chunks_exact(128)
+                    .map(|k| {
+                        let dot: f64 = (q.iter().zip(k))
+                            .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                            .sum();
+                        dot * f64::from(PROMPT_SCALE)
+                    })
+                    .collect();
+                let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let mass: f64 = scores.iter().map(|s| (s - top).exp()).sum();
+                let mut exact = [0f64; 128];
+                for (s, v) in scores.iter().zip(v.chunks_exact(128)) {
+                    let weight = (s - top).exp() / mass;
+                    for (sum, v) in exact.iter_mut().zip(v) {
+                        *sum += weight * f64::from(*v);
+                    }
+                }
+                let rms = (exact.iter().map(|x| x * x).sum::<f64>() / 128.).sqrt();
+                let limit = 4e-7 * f64::from(last + 1 - first).sqrt() * rms;
+                for (out, exact) in out.iter().zip(exact) {
+                    // The FP64 values that round to `out` reach halfway to its two neighbours.
+                    let (value, out) = (f64::from(*out), bf16::from_f32(*out));
+                    let half = |bits: u16| (f64::from(bf16::from_bits(bits)) - value).abs() / 2.;
+                    let edge = match (exact.abs() < value.abs(), out.to_bits() & 0x7fff) {
+                        (_, 0) => f64::from(bf16::from_bits(1)) / 2.,
+                        (true, _) => half(out.to_bits() - 1),
+                        (false, _) => half(out.to_bits() + 1),
+                    };
+                    worst = worst.max(((exact - value).abs() - edge) / limit);
+                }
+            }
+        }
+    }
+    Ok(worst)
+}
+
+/// The FP64 comparison accepts FP32 sums and refuses an error of the size that the M5's reduced products
+/// make. The CPU takes the grouped route.
+#[test]
+fn prompt_pieces_are_compared_with_fp64() -> crate::Result<()> {
+    use mlx_layers::attention::{AttentionOp, AttnMask};
+    mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+        let normal = |shape: &[i32], seed| -> crate::Result<Array> {
+            let key = mlx_rs::random::key(seed)?;
+            Ok(mlx_rs::random::normal::<f32>(
+                shape,
+                None,
+                None,
+                Some(&key),
+            )?)
+        };
+        let bf = |a: Array| a.as_dtype(Dtype::Bfloat16);
+        let q = bf(normal(&[1, 32, 40, 128], 1)?)?;
+        let k = bf(normal(&[1, 2, 100, 128], 2)?)?;
+        let v = bf(normal(&[1, 2, 100, 128], 3)?)?;
+        for (mask, window) in [
+            (AttnMask::Causal, None),
+            (AttnMask::SlidingCausal { window: 30 }, Some(30)),
+        ] {
+            let out = AttentionOp::attend_prompt(&q, &k, &v, PROMPT_SCALE, mask, || Ok(()))?;
+            let found = beyond_fp64(&q, &k, &v, window, &out)?;
+            // Far enough below it for the longer sums of a real prompt.
+            assert!(found < 0.5, "{found}");
+            println!("FP32 {found:.3} of the limit");
+            let error = normal(out.shape(), 4)?
+                .multiply(Array::from_f32(1.3e-4))?
+                .add(Array::from_f32(1.))?;
+            // The exact sums are not at hand, so the error is added to the FP32 sums of the CPU.
+            let wide = |a: &Array| a.as_dtype(Dtype::Float32);
+            let sums =
+                AttentionOp::attend_llm(&wide(&q)?, &wide(&k)?, &wide(&v)?, PROMPT_SCALE, mask)?;
+            let found = beyond_fp64(&q, &k, &v, window, &bf(sums.multiply(&error)?)?)?;
+            assert!(found > 1., "{found}");
+        }
+        Ok(())
+    })
 }
 
 /// A step reads its keys from a block of 256. It must repeat the products over K/V of exactly its
@@ -1047,6 +1198,20 @@ fn verify_widened_blocks() -> crate::Result<()> {
         assert_eq!(to_f32_host(&step)?, to_f32_host(&exact)?, "{width} keys");
     }
     Ok(())
+}
+
+/// The Q8 kernel checks alone, on every kernel path. They need no files and less than 8 GB.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn glimmer_q8_kernels() {
+    const FQN: &str = "provider::glimmer_proof::packed::glimmer_q8_kernels";
+    if !super::app_build::on_every_kernel_path(FQN, || verify_q8_rounding().unwrap()) {
+        return;
+    }
+    crate::model_inference_device::record_model_inference_device();
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer_proof::packed::glimmer_q8_kernels"
+    );
 }
 
 const PACKED_PROOF: &str = "provider::glimmer_proof::glimmer_packed_native_provider";

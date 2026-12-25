@@ -17,6 +17,42 @@ const NAME: &str = "sceneworks_prompt_attention";
 const DIM: i32 = 128;
 const QUERIES: i32 = 32;
 
+/// The pairs of a row and a key that one launch may take, unless a block of rows has more. That is 15 ms
+/// on an M5 Max. A block alone passes it above 262,144 keys, and takes about 60 ms there at 1,048,576.
+const LAUNCH_PAIRS: usize = 8 << 20;
+
+#[cfg(feature = "model-inference-proof")]
+thread_local! {
+    static PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(LAUNCH_PAIRS) };
+    static LAUNCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Run `f` with launches of at most `pairs` pairs. Returns its result and the launches that it built. Only
+/// a proof calls this: the CPU has no launches, and a route that left the kernel has none either.
+#[cfg(feature = "model-inference-proof")]
+pub fn count_launches<T>(pairs: Option<usize>, f: impl FnOnce() -> T) -> (T, u64) {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PAIRS.set(self.0);
+        }
+    }
+    let _restore = Restore(PAIRS.replace(pairs.unwrap_or(LAUNCH_PAIRS)));
+    let before = LAUNCHES.get();
+    let out = f();
+    (out, LAUNCHES.get() - before)
+}
+
+/// The rows of one launch over `keys` keys: whole blocks, so that no row changes its place in one.
+pub(crate) fn launch_rows(keys: i32) -> i32 {
+    #[cfg(feature = "model-inference-proof")]
+    let pairs = PAIRS.get();
+    #[cfg(not(feature = "model-inference-proof"))]
+    let pairs = LAUNCH_PAIRS;
+    let blocks = pairs / (keys.max(1) as usize * QUERIES as usize);
+    blocks.clamp(1, (i32::MAX / QUERIES) as usize) as i32 * QUERIES
+}
+
 thread_local! {
     static KERNEL: OnceCell<std::result::Result<MetalKernel, String>> = const { OnceCell::new() };
 }
@@ -69,6 +105,8 @@ pub(crate) fn attention(q: &Array, k: &Array, v: &Array, scale: f32, window: i32
             .as_ref()
             .map_err(|e| Error::Msg(format!("{NAME}: {e}")))?;
         let blocks = (rows - 1) / QUERIES + 1;
+        #[cfg(feature = "model-inference-proof")]
+        LAUNCHES.set(LAUNCHES.get() + 1);
         kernel
             .apply()
             .inputs(inputs)
@@ -89,6 +127,19 @@ mod tests {
         for (name, value) in [("DIM", DIM), ("QUERIES", QUERIES)] {
             let line = format!("constant constexpr int {name} = {value};");
             assert!(HEADER.contains(&line), "{line}");
+        }
+    }
+
+    #[test]
+    fn long_contexts_split_a_piece_into_bounded_launches() {
+        for (keys, rows) in [
+            (512, 16_384),
+            (16_384, 512),
+            (17_161, 480),
+            (1 << 18, 32),
+            (1 << 20, 32),
+        ] {
+            assert_eq!(launch_rows(keys), rows, "{keys}");
         }
     }
 
