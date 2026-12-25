@@ -405,6 +405,43 @@ class DraftingTarget(Tiny, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "max_abs 1.5 > 1.0"):
             self.target("candle-cuda", "int4", "w4a8-q4kv", "int4", **self.MISSED)
 
+    def test_a_drafting_run_is_decided_by_its_draft_limits_and_not_by_the_target_miss(self):
+        draft = misses.draft
+        case, key, shape = dict(name="short"), "layer3_mlp_pre", [1, 3]
+        with patch.object(draft.fmt, "CASES", [case]), patch.object(draft.fmt, "matrix_shapes", return_value={key: shape}):
+            name = draft.matrix_file(case, key)
+        inventory = {f"target.short.{matrix}.native.f32le": size for matrix, size in SHAPES.items()} | {name: shape}
+        reference = self.root / "draft"
+        reference.mkdir()
+        (reference / name).write_bytes(pack([1., 1., 1.]))
+        roots = dict(base_reference=self.sealed, bf16_reference=self.bf16, draft_reference=reference)
+
+        def run(build, mode, values):
+            self.target("candle-cuda", build, mode, **self.MISSED)  # Writes the rows and the request.
+            self.document["draft"] = {}
+            self.document["request"]["policy"] = "normal"
+            (self.output / name).write_bytes(pack(values))
+            rows = {file: dict(shape=size, sha256=glimmer_native.digest(self.output / file)) for file, size in inventory.items()}
+            child = dict(schema="glimmer-draft-native-child-v1", request=self.document["request"], source=self.document["source"], model={},
+                         proof={}, plan_sha256="plan", bindings={}, inputs={}, rows=rows, runtime={}, generation=dict(sampled=dict(rows=1)))
+            (self.output / "native.json").write_text(json.dumps(child), encoding="utf-8")
+            return glimmer_native.verify_child("draft", self.document, self.output, roots, {}, "plan", None)
+
+        def compare(*_):
+            return [draft.compare_native_matrix(reference / name, self.output / name, shape, key)]
+        with (patch.multiple(draft.fmt, CASES=[case], matrix_shapes=lambda _: {key: shape}),
+              patch.multiple(glimmer_native, matrix_inventory=lambda *_: inventory, expected_inputs=dict, verify_runtime=lambda *_: None,
+                             verify_generation=lambda *_: dict(rollback={}), compare_draft=compare)):
+            for mode in ("w4a8-q4kv", "w4a8-bf16kv"):
+                result = run("int4", mode, [1., 1., 1.])
+                self.assertEqual({entry["matrix"] for entry in result["target"]["whole_model_misses"]}, {"tap37"})
+                # The same run with a draft row beyond its limit. The table still lists the target miss.
+                with self.assertRaisesRegex(ValueError, "native DFlash2 layer3_mlp_pre exceeds") as failure:
+                    run("int4", mode, [1., 1., 3.])
+                self.assertEqual({entry["matrix"] for entry in failure.exception.limit_misses}, {"tap37", "draft." + key})
+            with self.assertRaisesRegex(ValueError, "short.tap37 native row 0: max_abs 1.5 > 1.0"):
+                run("int4", "w4a16-q4kv", [1., 1., 1.])
+
     def test_a_pending_drafting_proof_is_regraded_with_its_draft_limits(self):
         misses_found = self.target("candle-cuda", "int4", "w4a8-q4kv", **self.MISSED)["whole_model_misses"]
         folder = self.root / "drafted"
