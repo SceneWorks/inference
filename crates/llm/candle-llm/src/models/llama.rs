@@ -149,6 +149,11 @@ fn glimmer_verify_keys(
 // its bits at each of the 16 places beside any neighbours in the GPU probe (`tile_positions` all
 // zero, run 51650171823). That is a measurement of one cuBLASLt version, not a proof for others.
 fn glimmer_products() -> Products {
+    // The one-row probe times the products and attention that plain steps had before.
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    if crate::glimmer_phases::earlier_step() {
+        return Products::Ordinary;
+    }
     // The arithmetic diagnostics read and replace the ordinary products and attention.
     #[cfg(feature = "model-inference-proof")]
     if candle_layers::attention::gqa_diagnostic::active()
@@ -8365,6 +8370,22 @@ pub(crate) mod tests {
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED models::llama::tests::glimmer_continuations_multiply_every_matrix_once_per_eight_rows");
         Ok(())
+    }
+
+    /// The one-row probe selects the earlier products for its own steps and for nothing else.
+    #[cfg(feature = "model-inference-proof")]
+    #[test]
+    fn glimmer_earlier_steps_take_the_ordinary_products() {
+        use crate::glimmer_phases as phases;
+        phases::capture_steps(&Device::Cpu, vec![true, false], None, || {
+            assert_eq!(glimmer_products(), Products::FixedOrder, "prefill");
+            phases::first_token();
+            for products in [Products::Ordinary, Products::FixedOrder] {
+                phases::step_start();
+                assert_eq!(glimmer_products(), products);
+                phases::step_end(1, 0);
+            }
+        });
     }
 
     /// A Glimmer model of `layers` [`recorder_layer`]s and a recorded head.

@@ -35,9 +35,15 @@ const NAMES: [&str; 8] = [
     "readback",
 ];
 
+type After = Box<dyn Fn() -> Value>;
+
 struct Clock {
     device: Device,
     split: bool,
+    /// The decode steps of [`capture_steps`] that use the earlier arithmetic.
+    earlier: Vec<bool>,
+    /// What [`capture_steps`] reads after each step, outside its time.
+    after: Option<After>,
     open: bool,
     started: Instant,
     last: Instant,
@@ -121,6 +127,37 @@ fn with(f: impl FnOnce(&mut Clock)) {
 
 /// Time one request: from here to its first token, then every decode step.
 pub(crate) fn capture<T>(device: &Device, split: bool, run: impl FnOnce() -> T) -> (T, Value) {
+    record(device, split, (Vec::new(), None), run)
+}
+
+/// An unsplit [`capture`] whose decode steps use the arithmetic before SW-7689 where `earlier`
+/// says so. `after` runs when a step has ended.
+pub(crate) fn capture_steps<T>(
+    device: &Device,
+    earlier: Vec<bool>,
+    after: Option<After>,
+    run: impl FnOnce() -> T,
+) -> (T, Value) {
+    record(device, false, (earlier, after), run)
+}
+
+/// Whether the open decode step uses the earlier arithmetic.
+pub(crate) fn earlier_step() -> bool {
+    ACTIVE.with_borrow(|active| {
+        active.as_ref().is_some_and(|clock| {
+            clock.open
+                && clock.prefill.is_some()
+                && clock.earlier.get(clock.steps.len()) == Some(&true)
+        })
+    })
+}
+
+fn record<T>(
+    device: &Device,
+    split: bool,
+    (earlier, after): (Vec<bool>, Option<After>),
+    run: impl FnOnce() -> T,
+) -> (T, Value) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -132,6 +169,8 @@ pub(crate) fn capture<T>(device: &Device, split: bool, run: impl FnOnce() -> T) 
     let mut clock = Clock {
         device: device.clone(),
         split,
+        earlier,
+        after,
         open: false,
         started: now,
         last: now,
@@ -171,6 +210,10 @@ pub(crate) fn step_end(rows: usize, accepted: usize) {
         step["rows"] = json!(rows);
         step["accepted"] = json!(accepted);
         step["draft_rows"] = json!(clock.draft_rows);
+        if let Some(earlier) = clock.earlier.get(clock.steps.len()) {
+            step["earlier"] = json!(earlier);
+            step["gpu"] = json!(clock.after.as_ref().map(|read| read()));
+        }
         clock.steps.push(step);
     });
 }
@@ -258,4 +301,42 @@ fn glimmer_phase_clock_charges_the_innermost_phase_and_keeps_draft_work_whole() 
         }
     }
     assert!(ACTIVE.with_borrow(Option::is_none));
+}
+
+#[test]
+fn glimmer_earlier_steps_apply_to_their_own_decode_step() {
+    let read = std::rc::Rc::new(Cell::new(0));
+    let count = read.clone();
+    let after = move || {
+        count.set(count.get() + 1);
+        json!(count.get())
+    };
+    let plan = vec![true, false, true];
+    assert!(!earlier_step());
+    let ((), clock) = capture_steps(&Device::Cpu, plan.clone(), Some(Box::new(after)), || {
+        assert!(!earlier_step(), "prefill");
+        first_token();
+        for &earlier in plan.iter().chain(&[false]) {
+            assert!(!earlier_step(), "between steps");
+            step_start();
+            assert_eq!(earlier_step(), earlier);
+            step_end(1, 0);
+        }
+    });
+    assert!(!earlier_step());
+    assert_eq!(read.get(), 3);
+    let steps = clock["steps"].as_array().unwrap();
+    for (index, (step, earlier)) in steps.iter().zip(&plan).enumerate() {
+        assert_eq!(
+            (&step["earlier"], &step["gpu"]),
+            (&json!(earlier), &json!(index + 1))
+        );
+    }
+    assert!(steps[3].get("earlier").is_none());
+    let ((), clock) = capture_steps(&Device::Cpu, plan, None, || {
+        first_token();
+        step_start();
+        step_end(1, 0);
+    });
+    assert_eq!(clock["steps"][0]["gpu"], Value::Null);
 }

@@ -14,7 +14,7 @@ from scripts.ci import model_inference_proofs as native
 from scripts.ci.sensenova_loop_assets import digest, write
 from scripts.media_campaign_supervisor import canonical
 
-SCHEMA = 'glimmer-kernel-probe-diagnostic-v8'
+SCHEMA = 'glimmer-kernel-probe-diagnostic-v9'
 FIELD = 'kernel_probe'
 SAMPLES = 41
 INPUTS = 16
@@ -85,6 +85,21 @@ POOL_POLICIES = {
     'glimmer-draft-native-pool-probe-w4a16-q4kv-gpu1-v1': (1, 'int4', 'w4a16-q4kv', 'int4'),
     'glimmer-draft-native-pool-probe-nvfp4kv-gpu1-v1': (1, 'nvfp4', 'mixed-nvfp4kv', 'nvfp4'),
 }
+# The one-row probe (SW-7689): plain steps with the arithmetic before SW-7689 beside the present ones.
+ONE_ROW_POLICIES = {'glimmer-draft-native-one-row-probe-bf16-gpu1-v1': (1, 'bf16', 'native-bf16kv', 'bf16')}
+STEPS, VISIT, ROUNDS = 48, 6, 4
+ORDERS = ('alternate', 'visits', 'earlier', 'present')
+ONE_ROW_POOLS = ('kept', 'released')
+READINGS = ('compute_mhz', 'memory_mhz', 'state', 'limits', 'energy_mj')
+ONE_ROW_NOTES = ('Each step decodes one token. first is a step after one of the other kind, later a step after one of its own kind, and '
+                 'after_prefill the first of a request.',
+                 'compute_mhz, memory_mhz, state and limits are read from NVML when the step has ended and before the next begins. limits is '
+                 'the NVML bitmask of clock event reasons.',
+                 'watts divides the energy counter of the card by the time of the same steps, over a whole request. It leaves out the short '
+                 'time between steps, and the driver may update the counter less often than once a step.',
+                 'The runs without a reading show whether the reading itself changes a step.',
+                 'Higher clocks in the faster steps point to the speed of the card. Equal times with the kept pool point to the mapping '
+                 'of memory. When neither holds, the cause is in how the driver starts the launches.')
 PACKED_PRODUCTS = {'q_proj': (4096, 6656), 'k_proj': (256, 6656), 'o_proj': (6656, 4096), 'mlp_gate': (19968, 6656),
                    'mlp_down': (6656, 19968), 'lm_head': (202048, 6656)}
 # The W4A4 products, whose launches always have whole tiles of rows.
@@ -132,6 +147,7 @@ REPORT_BYTES = 16*1024**2
 SOURCES = ('scripts/ci/glimmer_kernel_probe.py', 'scripts/ci/glimmer_nvfp4_draft_parity.py',
            'crates/llm/candle-llm/src/glimmer_phases.rs', 'crates/llm/candle-llm/src/provider/glimmer/tests/native.rs',
            'crates/llm/candle-llm/src/provider/glimmer/tests/native/kernel_probe.rs',
+           'crates/llm/candle-llm/src/provider/glimmer/tests/native/kernel_probe/one_row.rs',
            'crates/llm/candle-llm/src/provider/glimmer/tests/native/kernel_probe/packed.rs',
            'crates/llm/candle-llm/src/provider/glimmer/tests/native/kernel_probe/pool_price.rs',
            'crates/llm/candle-llm/src/modelopt/glimmer.rs', 'crates/layers/candle-layers/src/glimmer_int4.rs',
@@ -145,7 +161,7 @@ SOURCES = ('scripts/ci/glimmer_kernel_probe.py', 'scripts/ci/glimmer_nvfp4_draft
 
 def placement(policy):
     """The card, build, mode and draft tier of a probe policy, or None."""
-    return POLICIES[policy][:4] if policy in POLICIES else (PACKED_POLICIES | POOL_POLICIES).get(policy)
+    return POLICIES[policy][:4] if policy in POLICIES else (PACKED_POLICIES | POOL_POLICIES | ONE_ROW_POLICIES).get(policy)
 
 
 def route(kind, request):
@@ -160,6 +176,8 @@ def route(kind, request):
         raise ValueError('the Glimmer kernel probe requires its exact resident draft build without an adapter')
     if request['policy'] in POOL_POLICIES:
         return dict(pool_cases=POOL_CASES)
+    if request['policy'] in ONE_ROW_POLICIES:
+        return dict(steps=STEPS, visit=VISIT, orders=list(ORDERS), pools=list(ONE_ROW_POOLS), rounds=ROUNDS)
     if request['policy'] in PACKED_POLICIES:
         return dict(products=list(PACKED_PRODUCTS), tile_products=TILE_PRODUCTS[build], cases=CASES, samples=SAMPLES, inputs=INPUTS,
                     shared_rows=SHARED_ROWS, tile=TILE, piece=PIECE, key_tiles=KEY_TILES, sweeps=SWEEPS, burst=BURST,
@@ -387,6 +405,70 @@ def read_pool_cases(values):
     return summary
 
 
+def earlier_steps(order, number):
+    """The steps of a round with the earlier arithmetic. Odd rounds swap the two kinds."""
+    return [(step+number) % 2 == 0 if order == 'alternate' else (step//VISIT+number) % 2 == 0 if order == 'visits' else order == 'earlier'
+            for step in range(STEPS)]
+
+
+def read_gpu(value, read):
+    if not read:
+        if value is not None:
+            raise ValueError('an unread step has GPU readings')
+        return
+    exact(value, READINGS, 'GPU reading')
+    for name in READINGS:
+        # The driver may not report the state, the limits or the energy.
+        if value[name] is not None or name.endswith('_mhz'):
+            count(value[name])
+
+
+def read_one_row(result):
+    """The step times of both kinds of step by order, pool and place, with the clocks of the steps that were read."""
+    exact(result, ('prompt_tokens', 'runs'), 'one-row probe')
+    count(result['prompt_tokens'], 1)
+    arms = [(order, pool, read) for order in ORDERS for pool in ONE_ROW_POOLS for read in (False, True)]
+    expected = [(number, *arms[(at+number*5) % len(arms)]) for number in range(ROUNDS) for at in range(len(arms))]
+    groups, texts, watts = {}, {}, {}
+    for (number, order, pool, read), run in zip(expected, result['runs'], strict=True):
+        exact(run, ('round', 'order', 'pool', 'read', 'token_ids', 'clock'), 'one-row run')
+        exact(run['clock'], ('split', 'prefill', 'steps'), 'run clock')
+        steps = run['clock']['steps']
+        if [run[key] for key in ('round', 'order', 'pool', 'read')] != [number, order, pool, read] or run['clock']['split'] is not False:
+            raise ValueError('wrong one-row run')
+        read_clock(run['clock']['prefill'], False)
+        previous = None
+        for earlier, step in zip(earlier_steps(order, number), steps, strict=True):
+            read_clock(step, False, ('rows', 'accepted', 'draft_rows', 'earlier', 'gpu'))
+            read_gpu(step['gpu'], read)
+            if [step[key] for key in ('rows', 'accepted', 'draft_rows', 'earlier')] != [1, 0, 0, earlier]:
+                raise ValueError('a timed step did not decode one token with its own arithmetic')
+            place = 'after_prefill' if previous is None else 'later' if previous is earlier else 'first'
+            key = (order, pool, read, 'earlier' if earlier else 'present', place)
+            groups.setdefault(key, []).append(step)
+            previous = earlier
+        # The first step with a reading opens the interval of the energy counter.
+        energy = [step['gpu']['energy_mj'] for step in steps] if read else [None]
+        if None not in energy:
+            watts.setdefault((order, pool), []).append(
+                (energy[-1]-energy[0])*1e6/sum(step['total_ns'] for step in steps[1:]))
+        texts.setdefault((order, number % 2), []).append(run['token_ids'])
+    steps = []
+    for (order, pool, read, kind, place), taken in groups.items():
+        times = sorted(step['total_ns'] for step in taken)
+        summary = dict(order=order, pool=pool, read=read, kind=kind, place=place, steps=len(times), median_ns=statistics.median(times),
+                       min_ns=times[0], max_ns=times[-1])
+        if read:
+            for name in ('compute_mhz', 'memory_mhz'):
+                values = [step['gpu'][name] for step in taken]
+                summary[name] = [min(values), statistics.median(values), max(values)]
+            for name in ('state', 'limits'):
+                summary[name] = sorted({step['gpu'][name] for step in taken} - {None})
+        steps.append(summary)
+    return dict(prompt_tokens=result['prompt_tokens'], same_tokens=all(ids == same[0] for same in texts.values() for ids in same),
+                steps=steps, watts=[dict(order=order, pool=pool, median=statistics.median(values)) for (order, pool), values in watts.items()])
+
+
 def read_case(result, case):
     exact(result, ('case', 'same_tokens', 'runs'), 'case')
     if result['case'] != case['case'] or type(result['same_tokens']) is not bool or not isinstance(result['runs'], list):
@@ -511,8 +593,8 @@ def summarize(request, generation):
     packed_probe = request['policy'] in PACKED_POLICIES
     exact(generation, ('accepted', 'one_matrix', 'requests'), 'generation')
     one = generation['one_matrix']
-    pool_probe = request['policy'] in POOL_POLICIES
-    exact(one, ('environment',) if packed_probe or pool_probe else ('environment', 'matrices', 'attention'), 'one matrix')
+    pool_probe, one_row = (request['policy'] in policies for policies in (POOL_POLICIES, ONE_ROW_POLICIES))
+    exact(one, ('environment',) if packed_probe or pool_probe or one_row else ('environment', 'matrices', 'attention'), 'one matrix')
     environment = one['environment']
     exact(environment, ('cublas_version', 'gpu', 'compute_capability'), 'environment')
     count(environment['cublas_version'], 1)
@@ -521,6 +603,8 @@ def summarize(request, generation):
         raise ValueError('wrong kernel probe result')
     for part in environment['compute_capability']:
         count(part)
+    if one_row:
+        return dict(accepted=False, environment=environment, notes=ONE_ROW_NOTES, **read_one_row(generation['requests']))
     if pool_probe:
         exact(generation['requests'], ('pool_cases', 'exits'), 'pool probe')
         return dict(accepted=False, environment=environment, phase_notes=PHASE_NOTES,

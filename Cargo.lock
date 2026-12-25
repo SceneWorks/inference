@@ -1207,6 +1207,7 @@ dependencies = [
  "core-llm",
  "core-llm-testkit",
  "half",
+ "libloading 0.9.0",
  "sceneworks-load-progress",
  "serde_json",
  "sha2",

@@ -23,7 +23,7 @@ pub(super) fn validate(proof: &NativeProof) {
     assert_eq!(proof.plan["kernel_probe"], json!({"pool_cases":cases}));
 }
 
-fn asked(proof: &NativeProof, case: &str) -> TextLlmRequest {
+pub(super) fn asked(proof: &NativeProof, case: &str) -> TextLlmRequest {
     let source = match case {
         "long_answer" => "short",
         "shrinking_group" => "long",

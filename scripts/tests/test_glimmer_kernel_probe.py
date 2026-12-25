@@ -146,9 +146,36 @@ def pool_generation():
                 requests=dict(pool_cases=cases, exits=value['requests']['exits']))
 
 
+ONE_ROW, = probe.ONE_ROW_POLICIES
+
+
+def one_row_request():
+    return dict(request(), policy=ONE_ROW)
+
+
+def one_row_generation():
+    """An earlier step takes 60 after another earlier step and 70 otherwise, a present step 69."""
+    runs = []
+    arms = [(order, pool, read) for order in probe.ORDERS for pool in probe.ONE_ROW_POOLS for read in (False, True)]
+    for number in range(probe.ROUNDS):
+        for at in range(len(arms)):
+            order, pool, read = arms[(at+number*5) % len(arms)]
+            steps, previous, energy = [], None, 100
+            for earlier in probe.earlier_steps(order, number):
+                total = 60 if earlier and previous else 70 if earlier else 69
+                energy += total
+                gpu = dict(compute_mhz=2000 if total == 60 else 1500, memory_mhz=1750, state=0, limits=4, energy_mj=energy) if read else None
+                steps.append(clock(total, False, rows=1, accepted=0, draft_rows=0, earlier=earlier, gpu=gpu))
+                previous = earlier
+            runs.append(dict(round=number, order=order, pool=pool, read=read, token_ids=[1, 2],
+                             clock=dict(split=False, prefill=clock(800, False), steps=steps)))
+    value = generation()
+    return dict(value, one_matrix=dict(environment=value['one_matrix']['environment']), requests=dict(prompt_tokens=9, runs=runs))
+
+
 class KernelProbe(unittest.TestCase):
     def test_exact_routes_use_one_guarded_card_and_refuse_other_requests(self):
-        for req in (*map(request, probe.POLICIES), *map(packed_request, PACKED), *map(pool_request, POOL)):
+        for req in (*map(request, probe.POLICIES), *map(packed_request, PACKED), *map(pool_request, POOL), one_row_request()):
             policy = req['policy']
             _, guard, runner = g.exact_request('draft', req, fixtures.SOURCE)
             self.assertEqual(g.quant_native.REGISTERED_CUDA_CARDS[guard['cudaDeviceUuid']], 1)
@@ -431,6 +458,69 @@ class KernelProbe(unittest.TestCase):
         source = text.split('const POOL_CASES: ', 1)[1].split('= ', 1)[1].split(';', 1)[0].replace('&', '')
         self.assertEqual([dict(case=name, max_new_tokens=tokens) for name, tokens in ast.literal_eval(source)], probe.POOL_CASES)
         self.assertIn(f'const READING: usize = {probe.READING};', text)
+
+    def test_the_one_row_probe_reports_each_kind_of_step_by_its_place(self):
+        value = one_row_generation()
+        read = [r['clock']['steps'][0] for r in value['requests']['runs'] if (r['order'], r['pool'], r['read']) == ('present', 'kept', True)]
+        for step, clock_rate in zip(read, (1000, 1400, 1600, 2400), strict=True):
+            step['gpu'].update(compute_mhz=clock_rate)
+        result = probe.summarize(one_row_request(), value)
+        self.assertIs(result['accepted'], False)
+        self.assertIs(result['same_tokens'], True)
+        rows = {(r['order'], r['kind'], r['place']): r for r in result['steps'] if r['pool'] == 'kept' and r['read']}
+        self.assertEqual({key: (r['steps'], r['median_ns']) for key, r in rows.items()}, {
+            ('alternate', 'earlier', 'after_prefill'): (2, 70), ('alternate', 'present', 'after_prefill'): (2, 69),
+            ('alternate', 'earlier', 'first'): (94, 70), ('alternate', 'present', 'first'): (94, 69),
+            ('visits', 'earlier', 'after_prefill'): (2, 70), ('visits', 'present', 'after_prefill'): (2, 69),
+            ('visits', 'earlier', 'first'): (14, 70), ('visits', 'present', 'first'): (14, 69),
+            ('visits', 'earlier', 'later'): (80, 60), ('visits', 'present', 'later'): (80, 69),
+            ('earlier', 'earlier', 'after_prefill'): (4, 70), ('earlier', 'earlier', 'later'): (188, 60),
+            ('present', 'present', 'after_prefill'): (4, 69), ('present', 'present', 'later'): (188, 69)})
+        self.assertEqual(rows['earlier', 'earlier', 'later']['compute_mhz'], [2000, 2000, 2000])
+        self.assertEqual(rows['present', 'present', 'after_prefill']['compute_mhz'], [1000, 1500, 2400])
+        self.assertEqual((rows['present', 'present', 'later']['compute_mhz'], rows['present', 'present', 'later']['limits']), ([1500]*3, [4]))
+        # One millijoule a nanosecond in this test.
+        self.assertEqual([(w['order'], w['pool'], w['median']) for w in result['watts'] if w['order'] == 'visits'],
+                         [('visits', 'kept', 1e6), ('visits', 'released', 1e6)])
+        self.assertNotIn('compute_mhz', next(r for r in result['steps'] if not r['read']))
+        value['requests']['runs'][-1]['token_ids'] = [3]
+        self.assertIs(probe.summarize(one_row_request(), value)['same_tokens'], False)
+
+    def test_a_card_without_an_energy_counter_reports_no_power(self):
+        value = one_row_generation()
+        for run in value['requests']['runs']:
+            for step in run['clock']['steps']:
+                if run['read']:
+                    step['gpu'].update(energy_mj=None, limits=None)
+        result = probe.summarize(one_row_request(), value)
+        self.assertEqual(result['watts'], [])
+        self.assertEqual({tuple(r['limits']) for r in result['steps'] if r['read']}, {()})
+
+    def test_wrong_one_row_measurements_refuse(self):
+        def run(v, read): return next(r for r in v['requests']['runs'] if r['read'] is read)
+        def step(v, read=True): return run(v, read)['clock']['steps'][3]
+        changes = (lambda v: v['requests']['runs'].pop(), lambda v: v['requests']['runs'][0].update(order='visits'),
+                   lambda v: v['requests']['runs'][0].update(pool='released'), lambda v: v['requests']['runs'][0].update(round=1),
+                   lambda v: v['requests']['runs'][0].update(read=True), lambda v: run(v, True)['clock']['steps'].pop(),
+                   lambda v: run(v, True)['clock'].update(split=True), lambda v: v['requests'].update(prompt_tokens=0),
+                   lambda v: step(v).update(earlier=not step(v)['earlier']), lambda v: step(v).update(rows=2),
+                   lambda v: step(v).update(gpu=None), lambda v: step(v, False).update(gpu=dict(step(v)['gpu'])),
+                   lambda v: step(v)['gpu'].update(compute_mhz=None), lambda v: step(v)['gpu'].update(energy_mj=1.5),
+                   lambda v: step(v).update(total_ns=0), lambda v: v['one_matrix'].update(matrices=[]))
+        for index, change in enumerate(changes):
+            value = one_row_generation()
+            change(value)
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                probe.summarize(one_row_request(), value)
+
+    def test_the_one_row_native_body_uses_the_same_plan(self):
+        text = (g.ROOT/'crates/llm/candle-llm/src/provider/glimmer/tests/native/kernel_probe/one_row.rs').read_text(encoding='utf-8')
+        def constant(name): return ast.literal_eval(text.split(f'const {name}: ', 1)[1].split('= ', 1)[1].split(';', 1)[0])
+        self.assertEqual(probe.route('draft', one_row_request()), dict(steps=constant('STEPS'), visit=constant('VISIT'), orders=constant('ORDERS'),
+                                                                     pools=constant('POOLS'), rounds=constant('ROUNDS')))
+        fields = text.split('json!({"compute_mhz"', 1)[1]
+        for name in probe.READINGS[1:]:
+            self.assertIn(f'"{name}":', fields)
 
     def test_wrong_measurements_refuse(self):
         def matrices(v): return v['one_matrix']['matrices']
