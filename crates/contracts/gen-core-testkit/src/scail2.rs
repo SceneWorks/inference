@@ -248,8 +248,8 @@ pub fn assert_registered_characters_and_windows(
     }
 }
 
-/// The worker selected one Resident row. A valid projection may translate its mode, overlay
-/// and revision, but may never replace its budget, selection, authority or cache state.
+/// The worker selected one row the provider can execute. A valid projection may translate its mode,
+/// overlay and revision, but may never replace its budget, selection, authority or cache state.
 pub fn assert_projected_context(
     registry: ProviderRegistry,
     generator: &dyn Generator,
@@ -299,7 +299,9 @@ pub fn assert_projected_context(
         .project_video_memory_context(&plan, req, &mut crossed)
         .is_err());
     let mut crossed = selected.clone();
+    // A bounded decode without its tile parameters is not a composition the provider can run.
     crossed.selection.strategy = gen_core::MemoryStrategy::BoundedDecode;
+    crossed.selection.parameters = gen_core::MemoryStrategyParameters::default();
     assert!(generator
         .project_video_memory_context(&plan, req, &mut crossed)
         .is_err());
@@ -331,6 +333,12 @@ pub fn assert_projected_context(
         .unwrap();
     let mut configured = req.clone();
     handle.apply_to_request(&mut configured).unwrap();
+    // The selected composition has to reach the request the engine renders.
+    let contract = generator.memory_strategy_contract().unwrap();
+    assert_eq!(
+        configured.memory,
+        contract.generation_memory(&native.selection)
+    );
     let bound = plan
         .bind_admission(spec, Some(&selected), &configured)
         .unwrap();
