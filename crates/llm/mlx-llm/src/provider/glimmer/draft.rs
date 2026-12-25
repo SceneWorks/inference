@@ -248,34 +248,31 @@ impl Prefill<'_> {
     ) -> crate::Result<crate::decode::TargetOutput> {
         let mut last = None;
         let policy = MlxExecPolicy::new();
+        let layers = &self.draft.config().target_layer_ids;
+        let pieces = super::prefill_pieces(model.decodes_by_row(), range.start, range.end);
         runtime.for_each_tile(
             model,
             &ids[..range.end],
             media,
             range.start,
-            super::prefill_pieces(model.decodes_by_row(), range.start, range.end),
+            runtime.passes(model, pieces, layers.len()),
             |_, _| Ok(()),
-            |x, left| {
-                if cache.offset() != left as i32 || self.context.next_position() != cache.offset() {
+            |tiles, _| {
+                let mut end = tiles[0].1;
+                if cache.offset() != end as i32 || self.context.next_position() != cache.offset() {
                     return Err(crate::Error::Msg(
                         "Glimmer draft and target prefill positions differ".into(),
                     ));
                 }
-                let (hidden, logits) = model.forward_tapped_embeds(
-                    x,
-                    cache,
-                    left as i32,
-                    &self.draft.config().target_layer_ids,
-                    None,
-                    false,
-                )?;
-                let end = left + x.shape()[1] as usize;
-                if end == ids.len() {
-                    last = Some(crate::decode::TargetOutput {
-                        logits,
-                        hidden: Some(hidden),
-                    });
-                } else {
+                for (hidden, logits) in model.forward_tapped_tiles(tiles, cache, layers, None)? {
+                    end += hidden.shape()[1] as usize;
+                    if end == ids.len() {
+                        last = Some(crate::decode::TargetOutput {
+                            logits,
+                            hidden: Some(hidden),
+                        });
+                        continue;
+                    }
                     self.draft.append_context(&mut self.context, &hidden)?;
                     policy.materialize_all(self.context.arrays().chain([&logits]))?;
                     if end == range.end {
@@ -287,6 +284,8 @@ impl Prefill<'_> {
                             logits,
                             hidden: None,
                         });
+                    } else {
+                        qwen4::between_pieces()?;
                     }
                 }
                 Ok(())

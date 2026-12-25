@@ -102,29 +102,29 @@ pub(in crate::provider) fn observe(
             &ids,
             &prompt.media,
             0,
-            glimmer::prefill_pieces(model.decodes_by_row(), 0, ids.len()),
+            runtime.passes(
+                model,
+                glimmer::prefill_pieces(model.decodes_by_row(), 0, ids.len()),
+                TAPS.len(),
+            ),
             |_, a| {
                 projected.extend(to_f32_host(a)?);
                 Ok(())
             },
-            |x, left| {
-                assert_eq!(cache.offset() as usize, left);
-                let replacement = proof.diagnostic_projection(model, &ids, x);
-                let x = replacement.as_ref().unwrap_or(x);
-                chunks.push(x.shape()[1] as usize);
-                if left + x.shape()[1] as usize == ids.len() {
-                    record(model.forward_tapped_embeds(
-                        x,
-                        &mut cache,
-                        left as i32,
-                        &TAPS,
-                        Some(1),
-                        false,
-                    )?)?;
+            |mut tiles, end| {
+                assert_eq!(cache.offset() as usize, tiles[0].1);
+                for (x, _) in &mut tiles {
+                    if let Some(replacement) = proof.diagnostic_projection(model, &ids, x) {
+                        *x = replacement;
+                    }
+                    chunks.push(x.shape()[1] as usize);
+                }
+                if end == ids.len() {
+                    let mut pieces =
+                        model.forward_tapped_tiles(tiles, &mut cache, &TAPS, Some(1))?;
+                    record(pieces.pop().unwrap())?;
                 } else {
-                    model
-                        .decode_logits_from_embeds(x, &mut cache, left as i32)?
-                        .eval()?;
+                    model.decode_logits_from_tiles(tiles, &mut cache)?.eval()?;
                 }
                 Ok(())
             },

@@ -3171,6 +3171,36 @@ pub(crate) fn synthetic_causal_model_with_rope(
     head_dim: i32,
     rope_theta: f32,
 ) -> CausalLm {
+    let (cfg, m) = synthetic_weights(hidden, layers, heads, kv_heads, head_dim, rope_theta);
+    CausalLm::from_weights(&Weights::from_map(m), "", cfg).unwrap()
+}
+
+/// [`synthetic_causal_model`] with its layers resident, and with them streamed from `path`.
+pub(crate) fn synthetic_streamed_model(
+    path: &std::path::Path,
+    hidden: i32,
+    layers: usize,
+    head_dim: i32,
+) -> [CausalLm; 2] {
+    let (cfg, m) = synthetic_weights(hidden, layers, 2, 1, head_dim, 10000.0);
+    Array::save_safetensors(m.iter().map(|(k, v)| (k.as_str(), v)), None, path).unwrap();
+    [
+        CausalLm::from_weights(&Weights::from_map(m), "", cfg.clone()).unwrap(),
+        CausalLm::from_file_sequential(path, "", cfg, None).unwrap(),
+    ]
+}
+
+fn synthetic_weights(
+    hidden: i32,
+    layers: usize,
+    heads: i32,
+    kv_heads: i32,
+    head_dim: i32,
+    rope_theta: f32,
+) -> (
+    crate::config::ModelConfig,
+    std::collections::HashMap<String, Array>,
+) {
     use crate::primitives::sampler::{SplitMix64, TokenRng};
     let cfg = crate::config::ModelConfig {
         hidden_size: hidden,
@@ -3236,7 +3266,7 @@ pub(crate) fn synthetic_causal_model_with_rope(
         m.insert(p("mlp.up_proj.weight"), randn(&[inter, h]));
         m.insert(p("mlp.down_proj.weight"), randn(&[h, inter]));
     }
-    CausalLm::from_weights(&Weights::from_map(m), "", cfg).unwrap()
+    (cfg, m)
 }
 
 /// sc-20671: admission prices K/V, activations and logits at the width the decoder actually

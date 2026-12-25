@@ -5,7 +5,7 @@ pub(super) mod draft;
 #[path = "../../../test-support/glimmer_draft_source.rs"]
 mod draft_source;
 pub(crate) mod packed;
-use crate::models::{glimmer_vision::Tower, qwen35::qwen4};
+use crate::models::{glimmer_vision::Tower, llama::Tile, qwen35::qwen4};
 use core_llm::glimmer as g;
 use mlx_rs::ops::indexing::TryIndexOp;
 
@@ -367,7 +367,7 @@ impl Runtime {
 
     /// A runtime for prompts without media, whose tower is never read.
     #[cfg(test)]
-    fn tiny_staged() -> Self {
+    pub(super) fn tiny_staged() -> Self {
         let config = serde_json::from_str(include_str!(
             "../../../../contracts/core-llm/src/glimmer/config.json"
         ))
@@ -467,11 +467,11 @@ impl Runtime {
             ids,
             media,
             start,
-            prefill_pieces(fixed, start, ids.len()),
+            self.passes(model, prefill_pieces(fixed, start, ids.len()), 0),
             |_, a| observe(a),
-            |x, left| {
-                let last = model.decode_logits_from_embeds(x, cache, left as i32)?;
-                if left + (x.shape()[1] as usize) < ids.len() {
+            |tiles, end| {
+                let last = model.decode_logits_from_tiles(tiles, cache)?;
+                if end < ids.len() {
                     MlxExecPolicy::new().materialize(&last)?;
                 } else {
                     logits = Some(last);
@@ -487,10 +487,34 @@ impl Runtime {
         Ok(logits)
     }
 
+    /// The pieces that run through the decoder together. Resident layers take one at a time.
+    /// Streamed layers are read from disk in every pass, so a pass takes as many as the request's
+    /// price holds the rows of, with those of `taps` layers beside them.
+    pub(super) fn passes(
+        &self,
+        model: &CausalLm,
+        pieces: Vec<Range<usize>>,
+        taps: usize,
+    ) -> Vec<Vec<Range<usize>>> {
+        let most = match model.stream_window_size() {
+            Some(_) => streamed_rows(taps),
+            None => 0,
+        };
+        let mut passes: Vec<Vec<Range<usize>>> = Vec::new();
+        for piece in pieces {
+            match passes.last_mut() {
+                Some(pass) if piece.end - pass[0].start <= most => pass.push(piece),
+                _ => passes.push(vec![piece]),
+            }
+        }
+        passes
+    }
+
     /// Serving and sequence scoring use the same ordered embedding slices.
-    /// Consume a tile before another encoder pair can displace its buffers.
-    /// `pieces` covers `start..ids.len()` ([`prefill_pieces`]). Every prefill
-    /// passes here, so this is where a target pass becomes a [`PrefillPiece`].
+    /// Consume a pass before another encoder pair can displace its buffers.
+    /// `passes` covers `start..ids.len()` ([`Self::passes`]), and `consume` gets
+    /// each one's embedded pieces and its end. Every prefill comes here, so
+    /// this is where a target pass becomes a [`PrefillPiece`].
     ///
     /// [`PrefillPiece`]: crate::models::llama::PrefillPiece
     #[allow(clippy::too_many_arguments)]
@@ -500,9 +524,9 @@ impl Runtime {
         ids: &[i32],
         media: &[g::Media<'_>],
         start: usize,
-        pieces: Vec<Range<usize>>,
+        passes: Vec<Vec<Range<usize>>>,
         mut observe: impl FnMut(&[f32], &Array) -> crate::Result<()>,
-        mut consume: impl FnMut(&Array, usize) -> crate::Result<()>,
+        mut consume: impl FnMut(Vec<Tile>, usize) -> crate::Result<()>,
     ) -> crate::Result<()> {
         crate::decode::cancel::check_prefill()?;
         let begin = media.partition_point(|m| m.tokens.end <= start);
@@ -526,46 +550,59 @@ impl Runtime {
         };
         let mut cursor = 0;
         let mut current = None;
-        for Range {
-            start: left,
-            end: right,
-        } in pieces
-        {
-            crate::decode::cancel::check_prefill()?;
-            let tokens = &ids[left..right];
-            let mut features = Vec::new();
-            while let Some(item) = media.get(cursor) {
-                if item.tokens.start >= right {
-                    break;
-                }
-                let encoded = match current.take() {
-                    Some(a) => a,
-                    None => {
-                        let (pixels, a) = tower.expect("non-empty Glimmer media").encode(item)?;
-                        observe(&pixels, &a)?;
-                        a
+        for pass in passes {
+            let mut tiles = Vec::with_capacity(pass.len());
+            let end = pass.last().map_or(0, |piece| piece.end);
+            let several = pass.len() > 1;
+            for Range {
+                start: left,
+                end: right,
+            } in pass
+            {
+                crate::decode::cancel::check_prefill()?;
+                let tokens = &ids[left..right];
+                let mut features = Vec::new();
+                while let Some(item) = media.get(cursor) {
+                    if item.tokens.start >= right {
+                        break;
                     }
-                };
-                let a = left.saturating_sub(item.tokens.start) as i32;
-                let b = (right.min(item.tokens.end) - item.tokens.start) as i32;
-                features.push(encoded.try_index((a..b, ..))?);
-                if item.tokens.end > right {
-                    current = Some(encoded);
-                    break;
+                    let encoded = match current.take() {
+                        Some(a) => a,
+                        None => {
+                            let (pixels, a) =
+                                tower.expect("non-empty Glimmer media").encode(item)?;
+                            observe(&pixels, &a)?;
+                            a
+                        }
+                    };
+                    let a = left.saturating_sub(item.tokens.start) as i32;
+                    let b = (right.min(item.tokens.end) - item.tokens.start) as i32;
+                    features.push(encoded.try_index((a..b, ..))?);
+                    if item.tokens.end > right {
+                        current = Some(encoded);
+                        break;
+                    }
+                    cursor += 1;
                 }
-                cursor += 1;
-            }
-            let mut x = model.embed_input_ids(&input_ids(tokens))?;
-            if !features.is_empty() {
-                let refs: Vec<_> = features.iter().collect();
-                let rows = concatenate_axis(&refs, 0)?;
-                x = model.splice_vision_features(&x, tokens, &rows, &self.visual_ids)?;
+                let mut x = model.embed_input_ids(&input_ids(tokens))?;
+                if !features.is_empty() {
+                    let refs: Vec<_> = features.iter().collect();
+                    let rows = concatenate_axis(&refs, 0)?;
+                    x = model.splice_vision_features(&x, tokens, &rows, &self.visual_ids)?;
+                }
+                if several {
+                    // Hold the piece's rows alone while the encoder makes those of the next one.
+                    MlxExecPolicy::new().materialize(&x)?;
+                    drop(features);
+                    qwen4::between_pieces()?;
+                }
+                tiles.push((x, left));
             }
             {
                 let _piece = crate::models::llama::PrefillPiece::begin();
-                consume(&x, left)?;
+                consume(tiles, end)?;
             }
-            if right < ids.len() {
+            if end < ids.len() {
                 qwen4::between_pieces()?;
             }
         }
@@ -833,6 +870,26 @@ fn adapter_rows(mode: g::source::Mode, active: usize, width: u32) -> Option<usiz
     Some(active.max(step))
 }
 
+/// The rows that a pass over streamed layers may keep between two layers, with those of `taps` layers
+/// beside them. The price of a full piece's scratch counts the layers of a whole evaluation window
+/// ([`MLX_EVAL_BUFFER_WINDOW`]) beside the one that runs. Streamed layers are evaluated one by one,
+/// so all but one of them are free to hold rows. A shorter prompt has room for all of its rows.
+fn streamed_rows(taps: usize) -> usize {
+    let scratch = |layers| {
+        let geometry = LlmMemoryGeometry {
+            layers,
+            ..geometry()
+        };
+        let fused = CUT.min(SDPA_MAX_FUSED_QLEN as usize) as u64;
+        mlx_runtime_request_bytes_with_kv_position(CUT, 0, 0, fused, geometry, 0, false)
+    };
+    let free = scratch(g::NUM_LAYERS as u64)
+        .zip(scratch(2))
+        .and_then(|(all, one)| all.checked_sub(one))
+        .unwrap_or(0);
+    free as usize / (2 * g::HIDDEN_SIZE * (1 + taps))
+}
+
 /// A request of `total` positions while one forward holds `active` rows and
 /// `packed` bytes of scratch for packed projections.
 #[allow(clippy::too_many_arguments)]
@@ -948,7 +1005,10 @@ pub(crate) fn test_step_price(
 }
 
 #[cfg(test)]
-pub(super) fn proof_geometry() -> LlmMemoryGeometry {
+pub(super) use geometry as proof_geometry;
+
+/// The frozen decoder's.
+pub(super) fn geometry() -> LlmMemoryGeometry {
     LlmMemoryGeometry {
         query_heads: g::NUM_HEADS as u64,
         kv_heads: g::KV_HEADS as u64,
@@ -1084,18 +1144,18 @@ mod tests {
                 let mut rows = Vec::new();
                 let ((), seen) = record_pieces(|| {
                     let pieces = prefill_pieces(true, start, end);
-                    let consume = |x: &Array, left: usize| {
-                        rows.push(x.shape()[1]);
-                        let left = left as i32;
+                    let passes = runtime.passes(&model, pieces, 0);
+                    let consume = |tiles: Vec<Tile>, _: usize| {
+                        rows.extend(tiles.iter().map(|(x, _)| x.shape()[1]));
                         if drafted {
-                            model.forward_tapped_embeds(x, &mut cache, left, &[0], None, false)?;
+                            model.forward_tapped_tiles(tiles, &mut cache, &[0], None)?;
                         } else {
-                            model.decode_logits_from_embeds(x, &mut cache, left)?;
+                            model.decode_logits_from_tiles(tiles, &mut cache)?;
                         }
                         Ok(())
                     };
                     runtime
-                        .for_each_tile(&model, &ids, &[], start, pieces, |_, _| Ok(()), consume)
+                        .for_each_tile(&model, &ids, &[], start, passes, |_, _| Ok(()), consume)
                         .unwrap();
                 });
                 // Eight projections and one attention in each piece.
@@ -1126,6 +1186,137 @@ mod tests {
             check(g::source::Mode::Bf16);
             int4_modes().into_iter().for_each(check);
         });
+    }
+
+    /// Streamed layers are read from disk in every pass, so a prompt's pieces share one. Every
+    /// product is a recorder, and the layers are tiny.
+    #[test]
+    fn glimmer_streamed_prefill_reads_the_layers_once_for_many_pieces() {
+        use crate::models::llama::glimmer_row_choice as rows;
+        let check = |mode| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("model.safetensors");
+            let [_, model] = crate::provider::tests::synthetic_streamed_model(&path, 8, 2, 4);
+            let model = rows::with_mode(model, mode);
+            let runtime = Runtime::tiny_staged();
+            let stream = model.stream_observation().unwrap().clone();
+            let passes = |run: &dyn Fn(&mut ContiguousKvCache) -> crate::Result<()>| {
+                let before = [stream.passes(), stream.layers_materialized()];
+                let mut cache = model.new_cache();
+                let (out, _) = rows::record_pieces(|| run(&mut cache));
+                let passes = stream.passes() - before[0];
+                assert_eq!(stream.layers_materialized() - before[1], 2 * passes);
+                assert_eq!(stream.view_drains(), stream.layers_materialized());
+                (out, passes, cache.offset() as usize)
+            };
+            for (prompt, plain, drafted) in [(156, 1, 1), (2048, 1, 1), (17161, 1, 3)] {
+                let ids = vec![1; prompt];
+                let (out, seen, end) = passes(&|cache| {
+                    let logits = runtime.prefill(&model, cache, &ids, &[], 0)?;
+                    assert_eq!(logits.shape(), [1, 32]);
+                    Ok(())
+                });
+                out.unwrap();
+                assert_eq!((seen, end), (plain, prompt), "{mode:?}");
+
+                // Five tapped layers hold six times the rows. Each piece's taps come in order.
+                let pieces = prefill_pieces(true, 0, prompt);
+                let groups = runtime.passes(&model, pieces.clone(), 5);
+                let (out, seen, end) = passes(&|cache| {
+                    let mut lengths = Vec::new();
+                    runtime.for_each_tile(
+                        &model,
+                        &ids,
+                        &[],
+                        0,
+                        groups.clone(),
+                        |_, _| Ok(()),
+                        |tiles, _| {
+                            let tapped = [0, 0, 0, 1, 1];
+                            let out = model.forward_tapped_tiles(tiles, cache, &tapped, None)?;
+                            lengths.extend(out.iter().map(|(taps, logits)| {
+                                assert_eq!(logits.shape(), [1, 32]);
+                                assert_eq!(taps.shape()[2], 5 * 8);
+                                taps.shape()[1] as usize
+                            }));
+                            Ok(())
+                        },
+                    )?;
+                    assert!(lengths.into_iter().eq(pieces.iter().map(Range::len)));
+                    Ok(())
+                });
+                out.unwrap();
+                assert_eq!((seen, end), (drafted, prompt), "{mode:?}");
+            }
+            // A cancelled request runs no piece of the layer it has loaded.
+            let cancel = core_llm::CancelFlag::new();
+            let _watch = crate::decode::cancel::watch_prefill(&cancel);
+            let before = [stream.passes(), stream.layers_materialized()];
+            let mut cache = model.new_cache();
+            let out = runtime.for_each_tile(
+                &model,
+                &[1; 700],
+                &[],
+                0,
+                vec![prefill_pieces(true, 0, 700)],
+                |_, _| Ok(()),
+                |tiles, _| {
+                    assert_eq!(tiles.len(), 3);
+                    cancel.cancel();
+                    model.decode_logits_from_tiles(tiles, &mut cache).map(drop)
+                },
+            );
+            assert!(matches!(out, Err(crate::Error::Canceled)));
+            assert_eq!(cache.offset(), 0);
+            assert_eq!([stream.passes(), stream.layers_materialized() - 1], before);
+        };
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            check(g::source::Mode::Bf16);
+            check(g::source::Mode::MlxQ8);
+        });
+    }
+
+    /// The rows that a streamed pass holds fit beside one layer's scratch in what the request's
+    /// price has for the scratch of a window of layers. A resident decoder keeps one piece a pass.
+    #[test]
+    fn glimmer_streamed_passes_hold_rows_inside_the_price() {
+        assert_eq!([streamed_rows(0), streamed_rows(5)], [51_456, 8_576]);
+        let geometry = proof_geometry();
+        let price = |rows: usize, layers| {
+            let geometry = LlmMemoryGeometry { layers, ..geometry };
+            let fused = rows.min(SDPA_MAX_FUSED_QLEN as usize) as u64;
+            mlx_runtime_request_bytes_with_kv_position(rows, 0, 0, fused, geometry, 0, false)
+                .unwrap()
+        };
+        for taps in [0, 5] {
+            let row = 2 * (g::HIDDEN_SIZE * (1 + taps)) as u64;
+            for prompt in 1..=CUT {
+                assert!(price(prompt, 2) + prompt as u64 * row <= price(prompt, 52));
+            }
+            assert!(price(CUT, 2) + streamed_rows(taps) as u64 * row <= price(CUT, 52));
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.safetensors");
+        let models = crate::provider::tests::synthetic_streamed_model(&path, 8, 1, 4);
+        let runtime = Runtime::tiny_staged();
+        let most = g::MAX_POSITION_EMBEDDINGS;
+        for (start, end) in [(0, 156), (512, 17_161), (0, most), (most - 1, most)] {
+            let pieces = prefill_pieces(true, start, end);
+            for taps in [0, 5] {
+                let [resident, streamed] =
+                    [&models[0], &models[1]].map(|m| runtime.passes(m, pieces.clone(), taps));
+                assert!(resident.iter().all(|pass| pass.len() == 1));
+                for passes in [resident, streamed.clone()] {
+                    assert_eq!(passes.concat(), pieces);
+                }
+                let rows = |pass: &Vec<Range<usize>>| pass.iter().map(Range::len).sum::<usize>();
+                assert!(streamed.iter().all(|p| rows(p) <= streamed_rows(taps)));
+                if (start, end) == (0, most) {
+                    assert_eq!(streamed.len(), [21, 128][taps / 5]);
+                }
+            }
+        }
     }
 
     #[test]

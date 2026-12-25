@@ -137,6 +137,15 @@ pub(crate) fn lazy_model(mut model: CausalLm, mode: glimmer::source::Mode) -> Re
     Ok(model)
 }
 
+/// `model` as the `mode` build. Its streamed layers take the mode when they load.
+pub(crate) fn with_mode(mut model: CausalLm, mode: glimmer::source::Mode) -> CausalLm {
+    model.glimmer_mode = Some(mode);
+    if let Stack::Sequential(stack) = &mut model.stack {
+        stack.layer_plan_mut().glimmer_mode = Some(mode);
+    }
+    model
+}
+
 /// The mode of each layer's attention and MLP. Layers that are loaded later take their plan's.
 pub(crate) fn layer_modes(model: &CausalLm) -> Vec<[Option<glimmer::source::Mode>; 2]> {
     match &model.stack {
