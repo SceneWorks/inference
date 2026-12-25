@@ -160,15 +160,7 @@ fn report(
 fn verify() -> crate::Result<()> {
     use mlx_layers::prompt_attention::count_launches;
     let mut seed = 1000;
-    let mut normal = |shape: &[i32], spread: f32| -> crate::Result<Array> {
-        seed += 1;
-        let a = seeded_normal(shape, seed)?
-            .multiply(Array::from_f32(spread))?
-            .as_dtype(Dtype::Bfloat16)?;
-        a.eval()?;
-        clear_cache();
-        Ok(a)
-    };
+    let mut normal = |shape: &[i32], spread| normal(&mut seed, shape, spread);
     let int4 = |activation, kv| Mode::Int4 { activation, kv };
     let modes = [
         Mode::Bf16,
@@ -215,39 +207,12 @@ fn verify() -> crate::Result<()> {
     assert_eq!(to_f32_host(&inside?)?, to_f32_host(&outside?)?);
 
     for ((rows, keys), spread) in both(Q4_PIECES) {
-        let mut piece = piece(&mut normal, rows, keys, spread)?;
-        let [now, before] = timed(|| piece.run())?;
-        // The result, the parts of it that several launches join, and the cache's own rows. The longest
-        // cache can be copied, so there the number is only printed.
-        assert!(
-            keys == LONGEST || now.2 <= 4 * now.0.nbytes() + (4 << 20),
-            "{} bytes for {rows} rows of {keys} keys",
-            now.2
-        );
+        let piece = piece(&mut normal, rows, keys, spread)?;
         let name = format!("packed K/V, {rows} rows of {keys} keys, queries times {spread}");
-        let bits = to_f32_host(&now.0)?;
-        // One launch, unless that would hold the GPU for long, and one for each block of rows.
-        let blocks = (rows as u64).div_ceil(32);
-        let all = (keys < LONGEST).then_some((usize::MAX, 1));
-        for (pairs, expected) in all.into_iter().chain([(1, blocks)]) {
-            let (out, launches) = count_launches(Some(pairs), || piece.run());
-            assert_eq!(launches, expected, "{name}");
-            assert_eq!(to_f32_host(&out?)?, bits, "{name} in {launches} launches");
-        }
-        let [q, k, v] = piece.operands()?;
-        drop(piece);
-        clear_cache();
-        // The kernel unpacks to the values that the cache gives, and then does the same sums.
-        let run = |piece| {
-            let kv = [&q, &k, &v];
-            glimmer_row_choice::attend(Mode::Bf16, kv, None, PROMPT_SCALE, [piece, false])
-        };
-        assert_eq!(to_f32_host(&run(true)?)?, bits, "{name} over unpacked K/V");
-        let exact = fp64_rows(&q, &k, &v, None, heads(keys))?;
-        report(&name, [&now, &before], &run(false)?, &exact, reduced(rows))?;
-        refuse_faults(&name, [&q, &k, &v], None, heads(keys), &exact)?;
-        clear_cache();
+        verify_packed_piece(&name, piece, [rows, keys])?;
     }
+    let piece = odd_piece(&mut normal)?;
+    verify_packed_piece("packed K/V with odd groups", piece, ODD)?;
     cancelled(&mut normal)
 }
 
@@ -277,6 +242,95 @@ impl Keys for (i32, i32, bool) {
     }
 }
 
+/// A piece of a prompt over packed K/V, `[rows, keys]`, and the same piece over unpacked ones.
+fn verify_packed_piece(name: &str, mut piece: Piece, [rows, keys]: [i32; 2]) -> crate::Result<()> {
+    use mlx_layers::prompt_attention::count_launches;
+    let [now, before] = timed(|| piece.run())?;
+    // The result, the parts of it that several launches join, and the cache's own rows. The longest
+    // cache can be copied, so there the number is only printed.
+    assert!(
+        keys == LONGEST || now.2 <= 4 * now.0.nbytes() + (4 << 20),
+        "{} bytes for {rows} rows of {keys} keys",
+        now.2
+    );
+    let bits = to_f32_host(&now.0)?;
+    // One launch, unless that would hold the GPU for long, and one for each block of rows.
+    let blocks = (rows as u64).div_ceil(32);
+    let all = (keys < LONGEST).then_some((usize::MAX, 1));
+    for (pairs, expected) in all.into_iter().chain([(1, blocks)]) {
+        let (out, launches) = count_launches(Some(pairs), || piece.run());
+        assert_eq!(launches, expected, "{name}");
+        assert_eq!(to_f32_host(&out?)?, bits, "{name} in {launches} launches");
+    }
+    let [q, k, v] = piece.operands()?;
+    drop(piece);
+    clear_cache();
+    // The kernel unpacks to the values that the cache gives, and then does the same sums.
+    let run = |piece| {
+        let kv = [&q, &k, &v];
+        glimmer_row_choice::attend(Mode::Bf16, kv, None, PROMPT_SCALE, [piece, false])
+    };
+    assert_eq!(to_f32_host(&run(true)?)?, bits, "{name} over unpacked K/V");
+    let exact = fp64_rows(&q, &k, &v, None, heads(keys))?;
+    report(name, [&now, &before], &run(false)?, &exact, reduced(rows))?;
+    refuse_faults(name, [&q, &k, &v], None, heads(keys), &exact)?;
+    clear_cache();
+    Ok(())
+}
+
+/// The `[rows, keys]` of [`odd_piece`].
+const ODD: [i32; 2] = [24, 152];
+
+/// Packed K/V in which one in four groups of 32 elements is normal, and the others are zero, constant or
+/// tiny. The scale of an all-zero group is the smallest FP16 subnormal.
+fn odd_piece(normal: Normal<'_>) -> crate::Result<Piece> {
+    let mut noise = |shape: &[i32]| {
+        let x = normal(shape, 1.)?;
+        if shape[1] == 32 {
+            return Ok(x);
+        }
+        let mut host = to_f32_host(&x)?;
+        for (i, group) in host.chunks_exact_mut(32).enumerate() {
+            // Four groups a token. Every group of a token is another kind, and so is that of the next token.
+            for x in group {
+                *x = match (i / 4 + i) % 4 {
+                    0 => *x,
+                    1 => 0.,
+                    2 => 0.75,
+                    _ => *x * 1e-6,
+                };
+            }
+        }
+        Ok(Array::from_slice(&host, shape).as_dtype(Dtype::Bfloat16)?)
+    };
+    Piece::new(&mut noise, ODD[0], ODD[1], PROMPT_SCALE)
+}
+
+/// BF16 values of `[batch, heads, rows, 128]`, at most 65,536 rows at a time: a draw needs several times
+/// the memory of its result.
+fn normal(seed: &mut u64, shape: &[i32], spread: f32) -> crate::Result<Array> {
+    const PART: i32 = 1 << 16;
+    let mut parts = Vec::new();
+    for first in (0..shape[2]).step_by(PART as usize) {
+        *seed += 1;
+        let part = [shape[0], shape[1], PART.min(shape[2] - first), shape[3]];
+        let part = seeded_normal(&part, *seed)?
+            .multiply(Array::from_f32(spread))?
+            .as_dtype(Dtype::Bfloat16)?;
+        part.eval()?;
+        clear_cache();
+        parts.push(part);
+    }
+    if parts.len() == 1 {
+        return Ok(parts.remove(0));
+    }
+    let whole = concatenate_axis(&parts.iter().collect::<Vec<_>>(), 2)?;
+    whole.eval()?;
+    drop(parts);
+    clear_cache();
+    Ok(whole)
+}
+
 type Normal<'a> = &'a mut dyn FnMut(&[i32], f32) -> crate::Result<Array>;
 
 /// Packed K/V, and queries of the given spread. Only queries have 32 heads.
@@ -285,40 +339,44 @@ fn piece(normal: Normal<'_>, rows: i32, keys: i32, spread: f32) -> crate::Result
     Piece::new(&mut noise, rows, keys, PROMPT_SCALE)
 }
 
-/// A piece that is cancelled between two launches leaves the first one submitted. After a wait the next
-/// piece has the bits that it has alone.
+/// A piece that is cancelled between two launches, over either K/V, leaves the first one submitted. After a
+/// wait the next piece has the bits that it has alone.
 fn cancelled(normal: Normal<'_>) -> crate::Result<()> {
     use mlx_layers::{
         attention::{AttentionOp, AttnMask},
         prompt_attention::count_launches,
     };
-    let q = normal(&[1, 32, 96, 128], 1.)?;
-    let (k, v) = (
-        normal(&[1, 2, 4096, 128], 1.)?,
-        normal(&[1, 2, 4096, 128], 1.)?,
-    );
-    let run = |allowed: usize| {
-        let checks = std::cell::Cell::new(0);
-        let check = || {
-            checks.set(checks.get() + 1);
-            match checks.get() <= allowed {
-                true => Ok(()),
-                false => Err("cancelled".into()),
-            }
+    let mut piece = piece(normal, 96, 4096, 1.)?;
+    let ([q, k, v], [_, codes, table]) = (piece.operands()?, piece.packed()?);
+    for packed in [false, true] {
+        let run = |allowed: usize| {
+            let checks = std::cell::Cell::new(0);
+            let check = || {
+                checks.set(checks.get() + 1);
+                match checks.get() <= allowed {
+                    true => Ok(()),
+                    false => Err("cancelled".into()),
+                }
+            };
+            count_launches(Some(1), || {
+                if packed {
+                    AttentionOp::attend_prompt_q4(&q, [&codes, &table], PROMPT_SCALE, check)
+                } else {
+                    AttentionOp::attend_prompt(&q, &k, &v, PROMPT_SCALE, AttnMask::Causal, check)
+                }
+            })
         };
-        count_launches(Some(1), || {
-            AttentionOp::attend_prompt(&q, &k, &v, PROMPT_SCALE, AttnMask::Causal, check)
-        })
-    };
-    let (alone, launches) = run(3);
-    assert_eq!(launches, 3);
-    let alone = to_f32_host(&alone?)?;
-    for allowed in 0..3 {
-        let (out, launches) = run(allowed);
-        assert!(out.unwrap_err().to_string().contains("cancelled"));
-        assert_eq!(launches, allowed as u64);
-        crate::primitives::synchronize_stream(&mlx_rs::Stream::task_local_or_default())?;
-        assert_eq!(to_f32_host(&run(3).0?)?, alone, "after {allowed} launches");
+        let (alone, launches) = run(3);
+        assert_eq!(launches, 3);
+        let alone = to_f32_host(&alone?)?;
+        for allowed in 0..3 {
+            let (out, launches) = run(allowed);
+            assert!(out.unwrap_err().to_string().contains("cancelled"));
+            assert_eq!(launches, allowed as u64);
+            crate::primitives::synchronize_stream(&mlx_rs::Stream::task_local_or_default())?;
+            let what = format!("packed K/V {packed}, after {allowed} launches");
+            assert_eq!(to_f32_host(&run(3).0?)?, alone, "{what}");
+        }
     }
     Ok(())
 }
@@ -345,15 +403,7 @@ const STEPS: [(i32, i32, bool); 11] = [
 fn verify_steps() -> crate::Result<()> {
     use mlx_rs::ops::indexing::TryIndexOp as _;
     let mut seed = 5000;
-    let mut normal = |shape: &[i32], spread: f32| -> crate::Result<Array> {
-        seed += 1;
-        let a = seeded_normal(shape, seed)?
-            .multiply(Array::from_f32(spread))?
-            .as_dtype(Dtype::Bfloat16)?;
-        a.eval()?;
-        clear_cache();
-        Ok(a)
-    };
+    let mut normal = |shape: &[i32], spread| normal(&mut seed, shape, spread);
     let int4 = Mode::Int4 {
         activation: W4A8,
         kv: Kv::Int4,
@@ -410,20 +460,11 @@ fn verify_steps() -> crate::Result<()> {
     for ((rows, keys, _), spread) in both(STEPS).filter(|((_, _, local), _)| !local) {
         let name =
             format!("steps over packed K/V, {rows} rows of {keys} keys, queries times {spread}");
-        let mut piece = piece(&mut normal, rows, keys, spread)?;
-        let [now, before] = timed(|| piece.step(0..rows))?;
-        for row in 0..rows {
-            same_row(&name, &now.0, row, &piece.step(row..row + 1)?)?;
-        }
-        let [q, k, v] = piece.operands()?;
-        drop(piece);
-        clear_cache();
-        let exact = step_rows([&q, &k, &v], None, heads(keys))?;
-        // What it replaced has FP32 sums too.
-        report(&name, [&now, &before], &before.0, &exact, false)?;
-        refuse_faults(&name, [&q, &k, &v], None, heads(keys), &exact)?;
-        clear_cache();
+        let piece = piece(&mut normal, rows, keys, spread)?;
+        verify_packed_steps(&name, piece, [rows, keys])?;
     }
+    let piece = odd_piece(&mut normal)?;
+    verify_packed_steps("steps over packed K/V with odd groups", piece, ODD)?;
     // Two sequences of equal length in one group.
     let q = normal(&[2, 32, 3, 128], 1.)?;
     let (k, v) = (
@@ -440,6 +481,23 @@ fn verify_steps() -> crate::Result<()> {
         let grouped = to_f32_host(&of(&both)?)?;
         assert_eq!(to_f32_host(&alone)?, grouped, "sequence {i}");
     }
+    Ok(())
+}
+
+/// The rows of a block over packed K/V, `[rows, keys]`, together and alone.
+fn verify_packed_steps(name: &str, mut piece: Piece, [rows, keys]: [i32; 2]) -> crate::Result<()> {
+    let [now, before] = timed(|| piece.step(0..rows))?;
+    for row in 0..rows {
+        same_row(name, &now.0, row, &piece.step(row..row + 1)?)?;
+    }
+    let [q, k, v] = piece.operands()?;
+    drop(piece);
+    clear_cache();
+    let exact = step_rows([&q, &k, &v], None, heads(keys))?;
+    // What it replaced has FP32 sums too.
+    report(name, [&now, &before], &before.0, &exact, false)?;
+    refuse_faults(name, [&q, &k, &v], None, heads(keys), &exact)?;
+    clear_cache();
     Ok(())
 }
 

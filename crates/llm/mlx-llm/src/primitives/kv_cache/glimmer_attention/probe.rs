@@ -367,6 +367,14 @@ impl Piece {
             .expect("a global layer"))
     }
 
+    /// The queries, and the codes and the scales and offsets of the K/V that the cache holds.
+    pub(crate) fn packed(&mut self) -> Result<[Array; 3]> {
+        self.cache.truncate(self.cached)?;
+        let [k, v] = &self.kv;
+        let packed = self.cache.append_glimmer_global(0, k, v)?;
+        Ok([self.q.clone(), packed.codes, packed.metadata])
+    }
+
     /// The queries, and the K and V that the cache holds, unpacked to BF16.
     pub(crate) fn operands(&mut self) -> Result<[Array; 3]> {
         self.cache.truncate(self.cached)?;

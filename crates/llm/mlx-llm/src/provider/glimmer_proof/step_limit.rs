@@ -204,6 +204,8 @@ pub(super) fn checked(
     for group in 0..2 {
         let of = |a: &Array| to_f32_host(&a.try_index((0, group, .., ..))?);
         let (k, v) = (of(k)?, of(v)?);
+        // The FP32 arrays behind them.
+        mlx_rs::memory::clear_cache();
         for head in (16 * group..16 * (group + 1)).step_by(step) {
             for &row in &checked {
                 let q = to_f32_host(&q.try_index((0, head, row, ..))?)?;
