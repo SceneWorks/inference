@@ -556,12 +556,84 @@ fn glimmer_bf16_step_against_the_batched_route() -> Result<()> {
     Ok(())
 }
 
+/// The products of the INT4 draft at full size: a row alone and in a block has the same bits, the sums
+/// keep the rule of [`Packed::check_sums`](mlx_layers::glimmer_int4::Packed::check_sums), and the times
+/// of one proposal's matrices are printed beside those of the unpacked tiles.
+fn check_draft(noise: &mut Noise) -> Result<()> {
+    use glimmer::int4::Execution::W4A16;
+    const BLOCK: i32 = 16;
+    const LAYERS: usize = 5;
+    const SAMPLES: usize = 7;
+    let mut build = |shape| int4(W4A16, shape, |shape, dtype| noise.next(shape, dtype));
+    // q, k, v, o, gate, up and down of a layer, then the matrix of a step's context rows.
+    let layer = [
+        [HEADS, HIDDEN],
+        [1024, HIDDEN],
+        [1024, HIDDEN],
+        [HIDDEN, HEADS],
+    ]
+    .into_iter()
+    .chain([[INTER, HIDDEN], [INTER, HIDDEN], [HIDDEN, INTER]]);
+    let mut matrices = layer
+        .chain([[HIDDEN, 5 * HIDDEN]])
+        .map(&mut build)
+        .collect::<Result<Vec<_>>>()?;
+    let few = [HIDDEN, HEADS, INTER, 5 * HIDDEN]
+        .map(|k| build([64, k]))
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    let mut rows = |k: i32| noise.next(&[1, BLOCK, k], Dtype::Bfloat16);
+    for p in &few {
+        p.check_sums(&rows(p.shape()[1])?.squeeze()?)?;
+    }
+    let x = matrices
+        .iter()
+        .map(|p| rows(p.shape()[1]))
+        .collect::<Result<Vec<_>>>()?;
+    // The seven products of every layer. Each waits for nothing, as in a proposal.
+    let times = |matrices: &[mlx_layers::glimmer_int4::Packed]| -> Result<f64> {
+        let mut samples = Vec::new();
+        for _ in 0..SAMPLES {
+            let started = Instant::now();
+            let mut out = Vec::new();
+            for _ in 0..LAYERS {
+                for (p, x) in matrices[..7].iter().zip(&x) {
+                    out.push(p.forward(x)?);
+                }
+            }
+            mlx_rs::transforms::eval(&out)?;
+            samples.push(started.elapsed().as_secs_f64() * 1e3);
+        }
+        samples.sort_by(f64::total_cmp);
+        Ok(samples[SAMPLES / 2])
+    };
+    let tiles = times(&matrices)?;
+    for p in &mut matrices {
+        p.read_in_place(BLOCK as usize);
+    }
+    let now = times(&matrices)?;
+    for (p, x) in matrices.iter().zip(&x) {
+        let block = p.forward(x)?;
+        for row in 0..BLOCK {
+            let one = |a: &Array| a.try_index((.., row..row + 1, ..));
+            assert!(
+                same_bits(&one(&block)?, &p.forward(&one(x)?)?)?,
+                "row {row} of a {:?} draft matrix left its bits",
+                p.shape()
+            );
+        }
+    }
+    println!("glimmer_step draft: rows of every matrix exact; five layers of {BLOCK} rows {now:.2} ms, over unpacked tiles {tiles:.2} ms");
+    mlx_rs::memory::clear_cache();
+    Ok(())
+}
+
 /// Manual only. Both products with packed global K/V, and W4A16 with BF16 K/V. Together they cover both
 /// products, for the layers and the head, and both K/V formats of the four INT4 builds. The norms of
 /// every build come first, then the unpacking of every format, then the attention over packed K/V: its
-/// bits in every form that a row takes, and its error against FP64. Products and unpacking are compared
-/// bit for bit with MLX's operations. Times of packed K/V are beside those of the attention over
-/// unpacked tiles. It needs about 8 GB and no files.
+/// bits in every form that a row takes, and its error against FP64. The draft's products follow, see
+/// [`check_draft`]. Products and unpacking are compared bit for bit with MLX's operations. Times of
+/// packed K/V are beside those of the attention over unpacked tiles. It needs about 8 GB and no files.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn glimmer_int4_step_against_the_batched_route() -> Result<()> {
@@ -579,6 +651,7 @@ fn glimmer_int4_step_against_the_batched_route() -> Result<()> {
     let mut rows = |shape: &[i32]| noise.next(shape, Dtype::Bfloat16);
     attention::check_rows(&mut rows, &ATTENTION_ROWS)?;
     attention::check_accuracy(&mut rows, &ATTENTION_KEYS)?;
+    check_draft(&mut noise)?;
     for (name, activation, kv) in [
         ("int4 w4a8-q4kv", Execution::W4A8, Kv::Int4),
         ("int4 w4a16-q4kv", Execution::W4A16, Kv::Int4),

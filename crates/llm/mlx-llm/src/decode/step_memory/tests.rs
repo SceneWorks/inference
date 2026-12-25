@@ -148,14 +148,10 @@ impl Cache {
 
     /// The draft appends `fed` rows to its context of then `context` rows and proposes `depth`
     /// drafts from its whole block. The old context is alive until the new one is computed.
-    fn propose(&mut self, fed: u64, context: u64, depth: u64, room: [u64; 2], tiles: bool) {
-        if tiles {
-            for (columns, products) in [
-                (33280, vec![6656]),
-                (6656, vec![1024, 4096, 1664, 19968]),
-                (4096, vec![6656]),
-                (19968, vec![6656]),
-            ] {
+    fn propose(&mut self, fed: u64, context: u64, depth: u64, room: [u64; 2], int4: bool) {
+        // An INT4 draft reads the matrices of a block and of few context rows in place.
+        if int4 && fed > DRAFT_BLOCK {
+            for (columns, products) in [(33280, vec![6656]), (6656, vec![1024])] {
                 self.weight_tiles(columns, &products);
             }
         }
@@ -185,7 +181,9 @@ impl Cache {
                 live.push(self.alloc(bytes * width * DRAFT_BLOCK));
             }
         }
-        for bytes in [2, 4, 4, 4, 4] {
+        // The W4A8 head also holds its FP32 sums, before and after the token's scale.
+        let head = [2, 4, 4, 4, 4, 4, 4];
+        for &bytes in &head[..if int4 { 7 } else { 5 }] {
             live.push(self.alloc(bytes * depth * core_llm::glimmer::VOCAB_SIZE as u64));
         }
         self.free(live);

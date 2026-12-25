@@ -1998,6 +1998,12 @@ impl CausalLm {
         let lm_head = self.require_lm_head()?;
         if self.upcast_projections {
             lm_head.forward_upcast(normed_rows)
+        } else if let (Some(glimmer::source::Mode::Int4 { .. }), [_, _]) =
+            (self.glimmer_mode, normed_rows.shape())
+        {
+            // A draft's rows. The packed head is read in place, as for the target's own rows.
+            let logits = mlx_layers::block_gemv::projection(lm_head, &normed_rows.expand_dims(0)?)?;
+            Ok(logits.reshape(&[normed_rows.shape()[0], -1])?)
         } else {
             lm_head.forward(normed_rows)
         }
@@ -7035,6 +7041,42 @@ mod tests {
                 let wide = rows.as_dtype(Dtype::Float32)?;
                 let refused = model.project_logits(&wide).unwrap_err().to_string();
                 assert!(refused.contains("fixed-order"), "{refused}");
+            }
+            Ok(())
+        })
+    }
+
+    /// As above, for the rows of a draft: only an INT4 head takes the fixed-order product.
+    #[test]
+    fn a_draft_reads_an_int4_head_in_place() -> Result<()> {
+        use glimmer::{
+            int4::Execution::{W4A16, W4A8},
+            source::{Kv, Mode},
+        };
+        let int4 = |activation| Mode::Int4 {
+            activation,
+            kv: Kv::Int4,
+        };
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            for (mode, fixed) in [
+                (int4(W4A8), true),
+                (int4(W4A16), true),
+                (Mode::Bf16, false),
+                (Mode::MlxQ8, false),
+            ] {
+                let model = crate::provider::tests::synthetic_causal_model(8, 1, 2, 1, 4);
+                let mut model = glimmer_row_choice::lazy_model(model, mode)?;
+                model.lm_head = Some(Projection::Dense {
+                    weight: Array::zeros::<half::bf16>(&[32, 8])?,
+                    bias: None,
+                });
+                for n in [1, 4, 12] {
+                    let rows = Array::zeros::<half::bf16>(&[n, 8])?;
+                    assert_eq!(model.lm_head_raw(&rows)?.shape(), [n, 32]);
+                    let wide = model.lm_head_raw(&rows.as_dtype(Dtype::Float32)?);
+                    let refused = wide.is_err_and(|e| e.to_string().contains("fixed-order"));
+                    assert_eq!(refused, fixed, "{mode:?}");
+                }
             }
             Ok(())
         })

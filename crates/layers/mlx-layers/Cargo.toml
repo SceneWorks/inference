@@ -8,8 +8,8 @@ description = "Lower-level MLX linear, quantization, and residual adapter primit
 
 [features]
 default = []
-# Opt-in test helpers (e.g., host comparison helpers on INT8 GEMM / W4A8).
-test-support = []
+# Opt-in test helpers (e.g., host comparison helpers on INT8 GEMM / W4A8, synthetic Glimmer INT4).
+test-support = ["core-llm/test-matrix"]
 model-inference-proof = ["sceneworks-gen-core/model-inference-proof", "core-llm/model-inference-proof"]
 
 [dependencies]
