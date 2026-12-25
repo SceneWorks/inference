@@ -29,7 +29,7 @@ const IMITATED: [(&str, &str); 3] = [
 const TF32: &str = "MLX_ENABLE_TF32";
 
 /// MLX's own answer in this process, not what the build intended.
-fn accelerator() -> bool {
+pub fn accelerator() -> bool {
     unsafe extern "C" {
         #[link_name = "_ZN3mlx4core5metal16is_nax_availableEv"]
         fn is_nax_available() -> bool;

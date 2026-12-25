@@ -17,8 +17,11 @@ const NAME: &str = "sceneworks_prompt_attention";
 const DIM: i32 = 128;
 const QUERIES: i32 = 32;
 
-/// The pairs of a row and a key that one launch may take, unless a block of rows has more. That is 15 ms
-/// on an M5 Max. A block alone passes it above 262,144 keys, and takes about 60 ms there at 1,048,576.
+/// The pairs of a row and a key that one launch may take, unless a block of rows has more. A block alone
+/// passes it above 262,144 keys.
+///
+/// Estimates for an M5 Max, in proportion to the 14.8 ms that 512 rows of 16,896 keys took there: 15 ms
+/// for a launch at the limit, and 60 ms for a block at 1,048,576 keys. The proof prints measured times.
 const LAUNCH_PAIRS: usize = 8 << 20;
 
 #[cfg(feature = "model-inference-proof")]

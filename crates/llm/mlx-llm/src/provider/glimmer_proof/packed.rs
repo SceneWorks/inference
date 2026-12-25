@@ -983,6 +983,16 @@ pub(in crate::provider) fn verify_q8_rounding() -> crate::Result<()> {
     Ok(())
 }
 
+fn seeded_normal(shape: &[i32], seed: u64) -> crate::Result<Array> {
+    let key = mlx_rs::random::key(seed)?;
+    Ok(mlx_rs::random::normal::<f32>(
+        shape,
+        None,
+        None,
+        Some(&key),
+    )?)
+}
+
 /// The longest context, whose last rows take a launch for each block of 32.
 const LONGEST: i32 = g::MAX_POSITION_EMBEDDINGS as i32;
 /// `(rows, keys, sliding window, launches)` of the prompt pieces checked on ordinary values.
@@ -1003,9 +1013,10 @@ fn verify_prompt_pieces() -> crate::Result<()> {
     use mlx_layers::prompt_attention::count_launches;
     use mlx_rs::ops::indexing::TryIndexOp as _;
     let bf = |v: &[f32], shape: &[i32]| Array::from_slice(v, shape).as_dtype(Dtype::Bfloat16);
+    let seed = std::cell::Cell::new(200);
     let normal = |shape: &[i32]| -> crate::Result<Array> {
-        let a =
-            mlx_rs::random::normal::<f32>(shape, None, None, None)?.as_dtype(Dtype::Bfloat16)?;
+        seed.set(seed.get() + 1);
+        let a = seeded_normal(shape, seed.get())?.as_dtype(Dtype::Bfloat16)?;
         a.eval()?;
         mlx_rs::memory::clear_cache();
         Ok(a)
@@ -1054,15 +1065,40 @@ fn verify_prompt_pieces() -> crate::Result<()> {
             assert_eq!(view, host(one)?, "{name} in one launch");
         }
         let blocks = (rows as u64).div_ceil(32);
-        let (split, ms) = run(before, false, Some(1), blocks)?;
-        assert_eq!(view, to_f32_host(&split)?, "{name} in {blocks} launches");
+        let split = run(before, false, Some(1), blocks)?;
+        assert_eq!(view, host(split)?, "{name} in {blocks} launches");
+        // The kernel is built and the operands are in memory by now.
+        let mut times = Vec::new();
+        for _ in 0..3 {
+            let (again, ms) = run(before, false, None, launches)?;
+            assert_eq!(view, to_f32_host(&again)?, "{name} again");
+            times.push(ms);
+        }
+        times.sort_by(f64::total_cmp);
+
         let seen = |a: &Array| a.try_index((.., .., before..before + keys, ..));
-        let worst = beyond_fp64(&q, &seen(&k)?, &seen(&v)?, sliding.then_some(window), &out)?;
+        let (k, v) = (seen(&k)?, seen(&v)?);
+        // The rows of the longest case have a million keys each, so it checks fewer heads.
+        let heads = if keys < LONGEST { 1 } else { 8 };
+        let exact = fp64_rows(&q, &k, &v, sliding.then_some(window), heads)?;
+        let kernel = beyond_fp64(&exact, &out)?;
+        // MLX's own attention. On the M5's own path its products of several rows keep less than FP32
+        // precision, and the comparison must see that. One row takes MLX's kernel for one row, and an
+        // older Mac has only FP32 products, so nothing is asked of those.
+        let fused = AttentionOp::attend_llm(&q, &k, &v, PROMPT_SCALE, mask)?;
+        let fused = beyond_fp64(&exact, &fused)?;
         println!(
-            "Glimmer Q8 prompt kernel: {name}, {launches} launches, {ms:.1} ms in {blocks}; \
-             FP32 error at most {worst:.3} of its limit"
+            "Glimmer Q8 prompt kernel: {name}: {:.2} ms in {launches} launches ({:.2} to {:.2}); \
+             beyond FP64 {kernel:.3} of the limit, MLX's fused attention {fused:.3}",
+            times[1], times[0], times[2]
         );
-        assert!(worst <= 1., "{name}: {worst}");
+        assert!(kernel <= 1., "{name}: {kernel}");
+        if rows > 1 && super::app_build::accelerator() {
+            assert!(
+                fused > 1.,
+                "{name}: the comparison accepts reduced products: {fused}"
+            );
+        }
         mlx_rs::memory::clear_cache();
     }
     Ok(())
@@ -1070,106 +1106,169 @@ fn verify_prompt_pieces() -> crate::Result<()> {
 
 const PROMPT_SCALE: f32 = 0.0884;
 
-/// How far `out` is from the FP64 attention of the same operands rounded once to BF16, beyond what that
-/// rounding explains, for some rows and heads. 1 is the limit: `4e-7 * sqrt(keys)` of the row's RMS.
-/// The sums of a full-precision kernel stay at a tenth of it. Those of the M5's reduced FP32 products
-/// pass it.
-fn beyond_fp64(
+/// The FP64 attention of one row and head, and how far the kernel's FP32 result may be from each value.
+struct Fp64Row {
+    head: i32,
+    row: i32,
+    exact: [f64; 128],
+    limit: [f64; 128],
+}
+
+/// Three rows of every `step`th head.
+///
+/// The limit follows from the kernel's arithmetic and from the operands. No measured error is in it.
+/// One FP32 rounding of `x` is taken as an independent error, uniform in `u|x|` with `u = 2^-24`, so its
+/// variance is `(ux)^2 / 3`. With `w` for a key's weight relative to the peak, `W` for their sum and `y`
+/// for the result, the variances of a value add up as follows:
+///
+/// 1. A score is 128 chained products and sums. Their partial sums `p` give it the variance
+///    `u^2/3 * scale^2 * sum(p^2)`, and the scaling at most `(2us)^2`. The subtraction of the peak gives
+///    `(u(s - peak))^2 / 3`. For `exp2` 4 units in the last place, `8u`, are assumed. An error `e` of a
+///    score moves the result by `w e (v - y) / W`. The random V do not depend on the scores, so these
+///    errors add as independent ones.
+/// 2. The sum of `w v` is rounded after each key: `u^2/3 * sum(S^2) / W^2` over its partial sums `S`.
+///    For random operands that is about `keys / 6 * (uy)^2`, and it dominates long pieces.
+/// 3. The sum of `w` is rounded after each block of 16 keys, and the division once.
+/// 4. A new peak rescales the sums so far by one `exp2`, again with an error of at most `8u`.
+///
+/// The limit is 6 standard deviations. Relative to a row's RMS it is about 4e-6 at 129 keys, 2e-5 at
+/// 17,161 and 1.3e-4 at 1,048,576.
+fn fp64_rows(
     q: &Array,
     k: &Array,
     v: &Array,
     window: Option<i32>,
-    out: &Array,
-) -> crate::Result<f64> {
-    use half::bf16;
+    step: usize,
+) -> crate::Result<Vec<Fp64Row>> {
     use mlx_rs::ops::indexing::TryIndexOp as _;
+    const U: f64 = 1. / (1u32 << 24) as f64;
+    const THIRD: f64 = U * U / 3.;
+    const EXP2: f64 = 64. * THIRD;
+    let scale = f64::from(PROMPT_SCALE);
     let (rows, keys) = (q.shape()[2], k.shape()[2]);
     let checked: std::collections::BTreeSet<_> = [0, rows / 3, rows - 1].into();
-    let mut worst = 0f64;
+    let mut found = Vec::new();
     for group in 0..2 {
         let of = |a: &Array| to_f32_host(&a.try_index((0, group, .., ..))?);
         let (k, v) = (of(k)?, of(v)?);
-        for head in [16 * group, 16 * group + 11] {
+        for head in (16 * group..16 * (group + 1)).step_by(step) {
             for &row in &checked {
-                let of = |a: &Array| to_f32_host(&a.try_index((0, head, row, ..))?);
-                let (q, out) = (of(q)?, of(out)?);
-                let last = keys - rows + row;
-                let first = window.map_or(0, |w| (last + 1 - w).max(0));
-                let seen = first as usize * 128..(last as usize + 1) * 128;
-                let (k, v) = (&k[seen.clone()], &v[seen]);
-                let scores: Vec<f64> = k
+                let q = to_f32_host(&q.try_index((0, head, row, ..))?)?;
+                let end = (keys - rows + row + 1) as usize;
+                let first = window.map_or(0, |w| end.saturating_sub(w as usize));
+                // Each score and the variance of its products.
+                let scores: Vec<(f64, f64)> = k[first * 128..end * 128]
                     .chunks_exact(128)
                     .map(|k| {
-                        let dot: f64 = (q.iter().zip(k))
-                            .map(|(a, b)| f64::from(*a) * f64::from(*b))
-                            .sum();
-                        dot * f64::from(PROMPT_SCALE)
+                        let (mut p, mut squares) = (0f64, 0f64);
+                        for (a, b) in q.iter().zip(k) {
+                            p += f64::from(*a) * f64::from(*b);
+                            squares += p * p;
+                        }
+                        let s = p * scale;
+                        let scaling = 2. * U * s;
+                        (s, THIRD * scale * scale * squares + scaling * scaling)
                     })
                     .collect();
-                let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                let mass: f64 = scores.iter().map(|s| (s - top).exp()).sum();
-                let mut exact = [0f64; 128];
-                for (s, v) in scores.iter().zip(v.chunks_exact(128)) {
-                    let weight = (s - top).exp() / mass;
-                    for (sum, v) in exact.iter_mut().zip(v) {
-                        *sum += weight * f64::from(*v);
+                let top = scores.iter().map(|s| s.0).fold(f64::NEG_INFINITY, f64::max);
+                let (mut mass, mut masses, mut errors) = (0f64, 0f64, 0f64);
+                let [mut sum, mut sums, mut linear, mut square] = [[0f64; 128]; 4];
+                let (mut peak, mut peaks) = (f64::NEG_INFINITY, Vec::new());
+                let mut at = first;
+                while at < end {
+                    // The kernel's blocks of keys start at multiples of 16.
+                    let next = (at / 16 * 16 + 16).min(end);
+                    let block = &scores[at - first..next - first];
+                    let most = block.iter().map(|s| s.0).fold(peak, f64::max);
+                    if most > peak {
+                        peaks.push((mass, sum));
+                        peak = most;
                     }
+                    for ((s, variance), v) in block.iter().zip(v[at * 128..].chunks_exact(128)) {
+                        let w = (s - top).exp();
+                        let e = w * w * (variance + EXP2 + THIRD * (s - top) * (s - top));
+                        mass += w;
+                        errors += e;
+                        for j in 0..128 {
+                            let v = f64::from(v[j]);
+                            sum[j] += w * v;
+                            sums[j] += sum[j] * sum[j];
+                            linear[j] += e * v;
+                            square[j] += e * v * v;
+                        }
+                    }
+                    masses += mass * mass;
+                    at = next;
                 }
-                let rms = (exact.iter().map(|x| x * x).sum::<f64>() / 128.).sqrt();
-                let limit = 4e-7 * f64::from(last + 1 - first).sqrt() * rms;
-                for (out, exact) in out.iter().zip(exact) {
-                    // The FP64 values that round to `out` reach halfway to its two neighbours.
-                    let (value, out) = (f64::from(*out), bf16::from_f32(*out));
-                    let half = |bits: u16| (f64::from(bf16::from_bits(bits)) - value).abs() / 2.;
-                    let edge = match (exact.abs() < value.abs(), out.to_bits() & 0x7fff) {
-                        (_, 0) => f64::from(bf16::from_bits(1)) / 2.,
-                        (true, _) => half(out.to_bits() - 1),
-                        (false, _) => half(out.to_bits() + 1),
-                    };
-                    worst = worst.max(((exact - value).abs() - edge) / limit);
-                }
+                let exact = sum.map(|s| s / mass);
+                let limit = std::array::from_fn(|j| {
+                    let y = exact[j];
+                    let scores = square[j] - 2. * y * linear[j] + y * y * errors;
+                    let rescaled: f64 = peaks.iter().map(|(m, s)| (s[j] - y * m).powi(2)).sum();
+                    let total = scores + THIRD * (sums[j] + y * y * masses) + EXP2 * rescaled;
+                    6. * (total / (mass * mass) + THIRD * y * y).sqrt()
+                });
+                found.push(Fp64Row {
+                    head,
+                    row,
+                    exact,
+                    limit,
+                });
             }
+        }
+    }
+    Ok(found)
+}
+
+/// How far `out` is from the FP64 values beyond what its one rounding to BF16 explains, in units of the
+/// limit. The FP64 values that round to a BF16 value reach halfway to its two neighbours.
+fn beyond_fp64(rows: &[Fp64Row], out: &Array) -> crate::Result<f64> {
+    use half::bf16;
+    use mlx_rs::ops::indexing::TryIndexOp as _;
+    let mut worst = 0f64;
+    for r in rows {
+        let out = to_f32_host(&out.try_index((0, r.head, r.row, ..))?)?;
+        for ((out, exact), limit) in out.iter().zip(r.exact).zip(r.limit) {
+            let (value, bits) = (f64::from(*out), bf16::from_f32(*out).to_bits());
+            let half = |bits: u16| (f64::from(bf16::from_bits(bits)) - value).abs() / 2.;
+            let edge = match (exact.abs() < value.abs(), bits & 0x7fff) {
+                (_, 0) => f64::from(bf16::from_bits(1)) / 2.,
+                (true, _) => half(bits - 1),
+                (false, _) => half(bits + 1),
+            };
+            worst = worst.max(((exact - value).abs() - edge) / limit);
         }
     }
     Ok(worst)
 }
 
-/// The FP64 comparison accepts FP32 sums and refuses an error of the size that the M5's reduced products
-/// make. The CPU takes the grouped route.
+/// The FP64 comparison accepts FP32 sums, rounded once. It refuses the error that MLX's fused attention
+/// had on an M5 over random operands: 1.2e-4 to 1.4e-4 of the RMS at 128 to 17,161 keys (run
+/// 51768275784). The limit does not use that number. The CPU takes the grouped route.
 #[test]
 fn prompt_pieces_are_compared_with_fp64() -> crate::Result<()> {
     use mlx_layers::attention::{AttentionOp, AttnMask};
     mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
-        let normal = |shape: &[i32], seed| -> crate::Result<Array> {
-            let key = mlx_rs::random::key(seed)?;
-            Ok(mlx_rs::random::normal::<f32>(
-                shape,
-                None,
-                None,
-                Some(&key),
-            )?)
-        };
         let bf = |a: Array| a.as_dtype(Dtype::Bfloat16);
-        let q = bf(normal(&[1, 32, 40, 128], 1)?)?;
-        let k = bf(normal(&[1, 2, 100, 128], 2)?)?;
-        let v = bf(normal(&[1, 2, 100, 128], 3)?)?;
+        let q = bf(seeded_normal(&[1, 32, 40, 128], 1)?)?;
+        let k = bf(seeded_normal(&[1, 2, 100, 128], 2)?)?;
+        let v = bf(seeded_normal(&[1, 2, 100, 128], 3)?)?;
         for (mask, window) in [
             (AttnMask::Causal, None),
             (AttnMask::SlidingCausal { window: 30 }, Some(30)),
         ] {
+            let exact = fp64_rows(&q, &k, &v, window, 1)?;
             let out = AttentionOp::attend_prompt(&q, &k, &v, PROMPT_SCALE, mask, || Ok(()))?;
-            let found = beyond_fp64(&q, &k, &v, window, &out)?;
-            // Far enough below it for the longer sums of a real prompt.
-            assert!(found < 0.5, "{found}");
-            println!("FP32 {found:.3} of the limit");
-            let error = normal(out.shape(), 4)?
-                .multiply(Array::from_f32(1.3e-4))?
-                .add(Array::from_f32(1.))?;
-            // The exact sums are not at hand, so the error is added to the FP32 sums of the CPU.
+            let found = beyond_fp64(&exact, &out)?;
+            assert!(found <= 1., "{found}");
             let wide = |a: &Array| a.as_dtype(Dtype::Float32);
             let sums =
                 AttentionOp::attend_llm(&wide(&q)?, &wide(&k)?, &wide(&v)?, PROMPT_SCALE, mask)?;
-            let found = beyond_fp64(&q, &k, &v, window, &bf(sums.multiply(&error)?)?)?;
+            let rms = sums.square()?.mean_axis(-1, true)?.sqrt()?;
+            let error = seeded_normal(sums.shape(), 4)?
+                .multiply(Array::from_f32(1.2e-4))?
+                .multiply(&rms)?;
+            let found = beyond_fp64(&exact, &bf(sums.add(&error)?)?)?;
             assert!(found > 1., "{found}");
         }
         Ok(())
@@ -1181,8 +1280,10 @@ fn prompt_pieces_are_compared_with_fp64() -> crate::Result<()> {
 fn verify_widened_blocks() -> crate::Result<()> {
     use mlx_layers::attention::{AttentionOp, AttnMask};
     let [heads, kv, dim] = [32, 2, 128];
+    let seed = std::cell::Cell::new(300);
     let normal = |shape: &[i32]| -> crate::Result<Array> {
-        Ok(mlx_rs::random::normal::<f32>(shape, None, None, None)?.as_dtype(Dtype::Bfloat16)?)
+        seed.set(seed.get() + 1);
+        Ok(seeded_normal(shape, seed.get())?.as_dtype(Dtype::Bfloat16)?)
     };
     for width in [1, 255, 256, 257, 2047, 2049, 4095, 4097, 19_211] {
         let q = normal(&[1, heads, 1, dim])?;
@@ -1229,6 +1330,20 @@ fn check_kernels(mode: Mode) {
     } else {
         verify_layers(mode).unwrap();
     }
+}
+
+/// The launches of the prompt kernel in [`super::restored_prefill`]. It runs every piece twice: all of
+/// them cold, then the prefix and the last one. Only the Q8 build takes the kernel, once for each layer
+/// of a piece while a launch holds a whole piece.
+fn prompt_launches(mode: Mode, tokens: usize) -> u64 {
+    if mode != Mode::MlxQ8 {
+        return 0;
+    }
+    assert!(
+        tokens <= 16_384,
+        "a piece of {tokens} tokens takes several launches"
+    );
+    (2 * glimmer::prefill_pieces(true, 0, tokens).len() * g::NUM_LAYERS) as u64
 }
 
 pub(super) fn run() {
@@ -1342,7 +1457,12 @@ pub(super) fn run() {
         }
         for (name, least) in [("short", 2), ("window", 5)] {
             let case = proof.reference.case(name).unwrap();
-            resident.push((case, least, super::restored_prefill(&provider, case)));
+            let (cold, launches) = mlx_layers::prompt_attention::count_launches(None, || {
+                super::restored_prefill(&provider, case)
+            });
+            assert_eq!(launches, prompt_launches(*mode, case.input_ids.len()));
+            println!("Glimmer {name} prefills launched the prompt kernel {launches} times");
+            resident.push((case, least, cold));
         }
         Some(generation(&provider, &proof.reference))
     };
