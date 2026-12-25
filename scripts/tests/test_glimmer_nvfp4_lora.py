@@ -1,0 +1,442 @@
+"""NVFP4 LoRA layer check: tables, adapter file, verdict, request, and synthetic arithmetic (SW-7687)."""
+from copy import deepcopy
+import hashlib
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from scripts.ci import glimmer_nvfp4_lora as tables
+from scripts.ci import glimmer_nvfp4_lora_reference as controller
+from scripts.ci import glimmer_w4a8_steps as steps
+
+SYNTHETIC = 'GLIMMER_NVFP4_LORA_SYNTHETIC'  # Set only in the child process that may import PyTorch.
+SOURCE = 'a' * 40
+ROOT = Path(tables.__file__).resolve().parents[2]
+
+
+def passing():
+    """A report in which nothing failed and every broken version was refused."""
+    report = {}
+    for adapter in (*tables.ADAPTERS, 'probe'):
+        report[adapter] = {}
+        for place, counts in tables.expected(adapter).items():
+            result = {side: {step: [0, total] for step, total in counts[side].items()} for side in ('native', 'reference')}
+            result['controls'] = {name: [1, total] for name, total in counts['controls'].items()}
+            result['rounding'] = {}
+            for key, total in counts['rounding'].items():
+                names = tables.ROUNDING[:2] if key == 'head' else tables.rounding_controls(adapter, int(place.split()[1]), key)
+                result['rounding'][key] = dict(permitted=total//20, expected=total/250, native=1, reference=0,
+                                               controls=dict.fromkeys(names, total//4))
+            if 'spread' in counts:
+                result['spread'] = [counts['spread'], counts['spread']]
+            report[adapter][place] = result
+    return report
+
+
+class Tables(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.report = passing()
+
+    def verdict(self, change):
+        report = {adapter: dict(places) for adapter, places in self.report.items()}
+        change(report)
+        return tables.verdict(report)
+
+    def edited(self, adapter, place, change):
+        def apply(report):
+            report[adapter][place] = deepcopy(report[adapter][place])
+            change(report[adapter][place])
+        return self.verdict(apply)
+
+    def test_no_wrong_scale_equals_the_right_one_in_the_full_adapter(self):
+        for rank, alpha in tables.CLASSES:
+            values = [alpha/math.sqrt(rank), alpha/rank, math.sqrt(rank), math.sqrt(alpha), alpha, 1.]
+            for i, value in enumerate(values):
+                self.assertTrue(all(abs(value/other - 1) > .03 for other in values[:i]), (rank, alpha))
+        full = tables.targets('full')
+        self.assertEqual(len(full), 416)
+        for key in tables.MODULES:
+            self.assertEqual({full[layer, key] for layer in range(52)}, set(tables.CLASSES))
+            for layer in range(52):
+                other = tables.far(layer)
+                self.assertTrue(0 <= other < 52 and other != layer and full[other, key] == full[layer, key])
+                # Both attention kinds see every rank.
+        for kind in (True, False):
+            self.assertEqual({full[layer, 'q'] for layer in range(52) if steps.layer_global(layer) is kind}, set(tables.CLASSES))
+
+    def test_fixture_targets_and_the_controls_it_cannot_show(self):
+        fixture = tables.targets('fixture')
+        self.assertEqual(len(fixture), 8)
+        self.assertEqual(fixture[0, 'gate'], (2, 2))
+        names = tables.adapter_controls('fixture', 51, 'up')
+        self.assertNotIn('scale-alpha-over-r', names)
+        self.assertNotIn('a-bf16', names)
+        gate = tables.adapter_controls('fixture', 0, 'gate')
+        self.assertIn('scale-alpha-over-r', gate)
+        self.assertNotIn('scale-sqrt-r', gate)
+        for (layer, key) in tables.targets('full'):
+            self.assertLessEqual({'scale-alpha-over-r', 'scale-sqrt-r', 'scale-sqrt-alpha', 'next-layer', 'a-bf16'},
+                                 set(tables.adapter_controls('full', layer, key)))
+
+    def test_adapter_file_is_deterministic_and_has_the_registered_config(self):
+        def value(n):
+            return (n/2**23 - 1)*15/1024
+        key = 'base_model.model.model.language_model.layers.0.self_attn.k_proj.lora_B.weight'
+        data = hashlib.shake_256(f'glimmer-nvfp4-lora-layers-v1/{key}'.encode()).digest(6)
+        expected = struct.pack('<2f', *(value(int.from_bytes(data[i:i+3], 'little')) for i in (0, 3)))
+        self.assertEqual(tables.factor_values(key, 2), expected)
+        config = json.loads(tables.config())
+        self.assertIs(config['use_rslora'], True)
+        modules = {tables.name_of(layer, k): pair for (layer, k), pair in tables.targets('full').items()}
+        for name, (rank, alpha) in modules.items():
+            self.assertTrue(re.fullmatch(config['target_modules'], name))
+            for field, wanted in (('rank_pattern', rank), ('alpha_pattern', alpha)):
+                self.assertEqual([v for p, v in config[field].items() if re.fullmatch(rf'(.*\.)?({p})', name)], [wanted])
+        for other in ('model.language_model.layers.52.mlp.up_proj', 'model.language_model.layers.1.input_layernorm',
+                      'model.vision_tower.layers.1.mlp.up_proj', 'model.language_model.layers.1.mlp'):
+            self.assertIsNone(re.fullmatch(config['target_modules'], other))
+        self.assertEqual(len(tables.header()), 832)
+        self.assertRegex(tables.FULL_DIGEST, '^sha256:[0-9a-f]{64}$')
+
+    def test_every_capture_fits_one_test_and_prompt_and_one_token_rows_are_apart(self):
+        for adapter in tables.ADAPTERS:
+            self.assertLess(sum(tables.sizes(adapter).values()), tables.CAP)
+            for name, case in tables.frozen(adapter).items():
+                for layer in tables.layers(adapter, name):
+                    wanted = tables.spans(adapter, name, layer)
+                    parts = tables.groups(case, wanted)
+                    self.assertEqual([r for a, b in parts for r in range(a, b)], [r for a, b in wanted for r in range(a, b)])
+                    self.assertFalse(any(a < tables.prompt(case) < b for a, b in parts))
+        count = sum(len(p['rounding']) for a in tables.ADAPTERS for p in tables.expected(a).values())
+        text = (ROOT / tables.DOCUMENT).read_text(encoding='utf-8')
+        self.assertIn(f'{count:,} rounding counts', text)
+        self.assertIn(tables.FULL_DIGEST[7:], text)
+
+    def test_document_defines_every_broken_version(self):
+        text = (ROOT / tables.DOCUMENT).read_text(encoding='utf-8')
+        names = {control.split('.')[0] for a in (*tables.ADAPTERS, 'probe') for p in tables.expected(a).values() for control in p['controls']}
+        for name in names | set(tables.ROUNDING):
+            self.assertIn(f'| `{name}` |', text)
+
+    def test_clean_report_passes_and_each_refusal_fails_alone(self):
+        self.assertEqual(tables.verdict(self.report), ([], []))
+        place = 'short 26 156-161'
+        for message, adapter, where, change in (
+                ('native full short 26 156-161 q.h:', 'full', place, lambda r: r['native']['q.h'].__setitem__(0, 1)),
+                ('reference full', 'full', place, lambda r: r['reference']['tap'].__setitem__(0, 1)),
+                ('native probe', 'probe', 'exact-2048 8', lambda r: r['native']['exact'].__setitem__(0, 1)),
+                ('accepted probe', 'probe', 'uneven-17167 1', lambda r: r['controls']['mass-bf16'].__setitem__(0, 0)),
+                ('accepted full', 'full', place, lambda r: r['controls']['scale-alpha-over-r.q'].__setitem__(0, 0)),
+                ('accepted full', 'full', place, lambda r: r['controls']['rope-bf16.k_rope'].__setitem__(0, 0)),
+                ('accepted full', 'full', place, lambda r: r['controls']['projection-skip.down'].__setitem__(0, 0)),
+                ('accepted fixture', 'fixture', 'short head 0-1', lambda r: r['controls']['norm-scaled.norm'].__setitem__(0, 0)),
+                ('native fixture', 'fixture', 'long 3 8192-8224', lambda r: r['rounding']['q'].update(native=r['rounding']['q']['permitted']+1)),
+                ('accepted fixture', 'fixture', 'long 3 8192-8224', lambda r: r['rounding']['q']['controls'].update({'sum-bf16': 1}))):
+            with self.subTest(message, where=where):
+                found, _ = self.edited(adapter, where, change)
+                self.assertEqual(len(found), 1)
+                self.assertIn(message, found[0])
+
+    def test_incomplete_or_inconsistent_reports_raise(self):
+        place = 'short 26 156-161'
+        for change in (lambda r: r['native'].pop('tap'), lambda r: r['native']['tap'].__setitem__(1, 7), lambda r: r['controls'].popitem(),
+                       lambda r: r['rounding'].pop('q'), lambda r: r['rounding']['q'].update(expected=1e9), lambda r: r.pop('spread'),
+                       lambda r: r['native']['tap'].__setitem__(0, True), lambda r: r['rounding']['q']['controls'].popitem()):
+            with self.assertRaisesRegex(ValueError, 'layer check'):
+                self.edited('full', place, change)
+        for change in (lambda r: r.pop('probe'), lambda r: r['full'].pop(place)):
+            with self.assertRaisesRegex(ValueError, 'layer check'):
+                self.verdict(change)
+
+    def test_exempt_places_are_listed_and_one_place_of_each_kind_stays_required(self):
+        place = 'short 26 156-161'
+        total = tables.expected('full')[place]['rounding']['q']
+
+        def cancel(row, share):
+            row['rounding']['q'].update(permitted=int(share*total), controls={'sum-bf16': 1, 'partial-bf16': int(share*total)+1})
+        found, exempt = self.edited('full', place, lambda r: cancel(r, .3))
+        self.assertEqual((found, len(exempt)), ([], 1))
+        self.assertIn('sum-bf16', exempt[0])
+        self.assertEqual(len(self.edited('full', place, lambda r: cancel(r, .19))[0]), 1)
+
+        def concentrate(row, many):
+            row['spread'][0] = many
+            for name in tables.SPREAD:
+                row['controls'][name + '.attention'][0] = 0
+        found, exempt = self.edited('full', place, lambda r: concentrate(r, 7))
+        self.assertEqual((found, len(exempt)), ([], 6))
+        self.assertEqual(len(self.edited('full', place, lambda r: concentrate(r, 8))[0]), 6)
+
+        def everywhere(report):
+            for name, row in report['full'].items():
+                if 'spread' in row:
+                    report['full'][name] = row = deepcopy(row)
+                    concentrate(row, 0)
+        found, _ = self.verdict(everywhere)
+        self.assertEqual(len(found), 24)  # Six versions, two attention kinds, two row groups.
+        self.assertTrue(all(line.startswith('no required place') for line in found))
+
+    def test_tf32_factor_needs_one_place_of_each_projection_and_row_group(self):
+        def zero(report, keep):
+            for name, row in report['full'].items():
+                if 'a-tf32.down' in row['controls'] and name not in keep:
+                    report['full'][name] = row = deepcopy(row)
+                    row['controls']['a-tf32.down'][0] = 0
+        self.assertEqual(self.verdict(lambda r: zero(r, ('short 4 153-156', 'short 9 156-161')))[0], [])
+        self.assertEqual(len(self.verdict(lambda r: zero(r, ('short 4 153-156',)))[0]), 1)
+
+
+def request(**change):
+    return dict(selection=controller.SELECTION, source_sha=SOURCE, gpu=1, download_missing=True, rehearsal=False) | change
+
+
+class Request(unittest.TestCase):
+    def test_exact_request(self):
+        self.assertEqual(controller.exact_request(request(), SOURCE)['deadlineSeconds'], controller.DEADLINE)
+        controller.exact_request(request(gpu=0, rehearsal=True), SOURCE)
+        for change in (dict(gpu=2), dict(gpu=True), dict(rehearsal=1), dict(source_sha='b'*40), dict(download_missing=False),
+                       dict(extra=1), dict(selection='glimmer-pass-rules')):
+            with self.subTest(change), self.assertRaises(ValueError):
+                controller.exact_request(request(**change), SOURCE)
+
+    def test_the_reference_run_needs_the_lock_and_happens_once(self):
+        files = controller.closure()
+        with tempfile.TemporaryDirectory() as tmp:
+            lock, ledger = Path(tmp) / 'lock.json', Path(tmp)
+            with mock.patch.object(controller, 'LOCK', lock):
+                controller.require_lock(request(rehearsal=True), files)
+                with self.assertRaisesRegex(ValueError, 'locked'):
+                    controller.require_lock(request(), files)
+                lock.write_text(json.dumps(dict(files=files)))
+                controller.require_lock(request(), files)
+                with self.assertRaisesRegex(ValueError, 'locked'):
+                    controller.require_lock(request(), files | {tables.DOCUMENT: '0'*64})
+            marker = controller.marker_path(ledger, files)
+            self.assertIsNone(controller.unused(request(rehearsal=True), ledger, files))
+            self.assertEqual(controller.unused(request(), ledger, files), marker)
+            marker.write_bytes(b'{}')
+            with self.assertRaisesRegex(ValueError, 'used up'):
+                controller.unused(request(), ledger, files)
+            # Changed code does not give a second run of the same document.
+            with self.assertRaisesRegex(ValueError, 'used up'):
+                controller.unused(request(), ledger, files | {controller.CHILD: '0'*64})
+
+    def test_only_a_refused_correct_step_fails_a_rehearsal(self):
+        found = ['native full x: 1 of 2 values refused', 'reference full x: 1 of 2 values refused', 'accepted full x: 0 of 2', 'no required place: full']
+        self.assertEqual(controller.blockers(request(rehearsal=True), found), found[:2])
+        self.assertEqual(controller.blockers(request(), found), found)
+
+    def test_registered_caller_and_closure(self):
+        files = controller.closure()
+        for name in (tables.DOCUMENT, controller.CHILD, controller.WORKFLOW, 'scripts/ci/glimmer_nvfp4_lora_steps.py',
+                     'scripts/ci/glimmer_w4a8_steps.py', 'scripts/ci/glimmer_adapter_reference_model.py'):
+            self.assertIn(name, files)
+        text = (ROOT / controller.CALLER).read_text(encoding='utf-8')
+        controller.caller_route(text)
+        for old, new in ((f'uses: ./{controller.WORKFLOW}', 'uses: ./other.yml'), (f', {controller.SELECTION},', ',')):
+            with self.assertRaises(ValueError):
+                controller.caller_route(text.replace(old, new))
+
+    def test_no_new_file_is_in_the_closure_of_a_sealed_reference(self):
+        from scripts.ci import glimmer_adapter_reference, glimmer_draft_reference, glimmer_quant_reference, glimmer_training_reference
+        from scripts.ci import glimmer_pass_rules_artifact as v3
+        sealed = set().union(glimmer_adapter_reference.CLOSURE, glimmer_quant_reference.CLOSURE, v3.CLOSURE,
+                             glimmer_draft_reference.CLOSURE, glimmer_training_reference.CLOSURE)
+        self.assertFalse({name for name in controller.OWN if name in sealed})
+
+    @unittest.skipUnless(all(importlib.util.find_spec(name) for name in ('torch', 'numpy', 'safetensors')), 'needs PyTorch')
+    def test_synthetic_arithmetic_in_its_own_process(self):
+        result = subprocess.run([sys.executable, '-m', 'unittest', 'scripts.tests.test_glimmer_nvfp4_lora.Synthetic'], cwd=ROOT,
+                                env=os.environ | {SYNTHETIC: '1'}, capture_output=True, text=True, encoding='utf-8')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('skipped', result.stderr)
+
+
+@unittest.skipUnless(SYNTHETIC in os.environ, 'runs in the child process of Request')
+class Synthetic(unittest.TestCase):
+    """The whole child on a small random decoder: 12 layers, 512 hidden values, real head size. No model weights."""
+
+    HIDDEN, MLP, LAYERS, VOCABULARY = 512, 1024, 12, 512
+
+    @classmethod
+    def setUpClass(cls):
+        import torch
+        from scripts.ci import glimmer_nvfp4_lora_model as child, glimmer_nvfp4_lora_steps as check
+        cls.torch, cls.child, cls.check = torch, child, check
+        cls.q = child.quant
+        wide = {6656: cls.HIDDEN, 19968: cls.MLP}
+        widths = {key: wide.get(width, width) for key, width in tables.WIDTHS.items()}
+        cases = {'short': dict(name='short', input_ids=list(range(5, 41)), forced_ids=[7, 8, 9, 10], position_ids=list(range(40)), media=[]),
+                 'image': dict(name='image', input_ids=list(range(60, 96)), forced_ids=[3, 4], position_ids=list(range(38)),
+                               media=[dict(kind='image', token_ranges=[[10, 25]])])}
+        cls.cases = cases
+        spans = {'short': ((0, 12), (24, 40)), 'image': ((20, 38),)}
+        targets = {name.replace('51.', f'{cls.LAYERS-1}.'): value for name, value in tables.fmt.TARGETS.items()}
+        patches = [
+            mock.patch.object(child.quant, 'DEVICE', torch.device('cpu')), mock.patch.object(child.bf16, 'DEVICE', torch.device('cpu')),
+            mock.patch.dict(tables.WIDTHS, widths), mock.patch.object(tables, 'DECODER_LAYERS', cls.LAYERS),
+            mock.patch.object(tables, 'LAYERS', (0, 3, cls.LAYERS-1)), mock.patch.object(tables, 'SPANS', spans),
+            mock.patch.object(tables, 'EVERY_LAYER', {'short': ((32, 40),)}), mock.patch.object(tables, 'SKIP', (6, 'down')),
+            mock.patch.object(tables, 'VOCABULARY', cls.VOCABULARY), mock.patch.object(steps, 'VOCABULARY', cls.VOCABULARY),
+            mock.patch.object(steps, 'frozen', lambda: cases), mock.patch.object(tables.fmt, 'TARGETS', targets),
+            mock.patch.object(child.adapted.AdaptedReference, 'project', child.random_media),
+            mock.patch.object(tables, 'PROBE', {name: value for name, value in tables.PROBE.items() if value[1] <= 2048}),
+            mock.patch.object(tables, 'PROBE_ROWS', (1, 8))]
+        for patch in patches:
+            patch.start()
+            cls.addClassCleanup(patch.stop)
+        dense = {f'{name}.weight': ('BF16', list(shape)) for name, shape in [
+            ('lm_head', (cls.VOCABULARY, cls.HIDDEN)), ('model.language_model.embed_tokens', (cls.VOCABULARY, cls.HIDDEN)),
+            *((tables.name_of(layer, key), tables.shape_of(key)) for layer in range(cls.LAYERS) for key in tables.MODULES)]}
+        patch = mock.patch.object(child.quant.fmt, 'expand', lambda build: dense)
+        patch.start()
+        cls.addClassCleanup(patch.stop)
+        shapes = {}
+        for (layer, key), (rank, _) in tables.targets('fixture').items():
+            outputs, inputs = tables.shape_of(key)
+            prefix = tables.fmt.PREFIX + tables.name_of(layer, key)
+            shapes |= {f'{prefix}.lora_A.weight': ['F32', [rank, inputs]], f'{prefix}.lora_B.weight': ['F32', [outputs, rank]]}
+        patch = mock.patch.object(tables.fmt, 'expected_header', lambda: shapes)
+        patch.start()
+        cls.addClassCleanup(patch.stop)
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.root = Path(tmp.name)
+        from safetensors.torch import save_file
+        random = torch.Generator().manual_seed(5)
+        (cls.root / 'fixture').mkdir()
+        save_file({key: torch.randint(-15, 16, shape, generator=random).float()/1024 for key, (_, shape) in shapes.items()},
+                  str(cls.root / 'fixture/adapter_model.safetensors'))
+        digest = tables.generate(cls.root / 'full')
+        patch = mock.patch.object(tables, 'FULL_DIGEST', digest)
+        patch.start()
+        cls.addClassCleanup(patch.stop)
+        text = dict(rms_norm_eps=1e-5, post_norm_eps=1e-8, qk_scale_factor=3.87, head_dim=128, sliding_window=20,
+                    output_multiplier=0.19611613513818404, final_logit_softcapping=20.,
+                    layer_rope_theta=[0 if steps.layer_global(i) else 500000. for i in range(cls.LAYERS)],
+                    layer_types=['full_attention' if steps.layer_global(i) else 'sliding_attention' for i in range(cls.LAYERS)])
+        cls.model = child.random_model(text, torch.Generator().manual_seed(1))
+        cls.folders = dict(fixture=cls.root / 'fixture', full=cls.root / 'full')
+
+    def run_child(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp, self.torch.inference_mode():
+            result = self.child.grade(*self.model, self.folders, Path(tmp), lambda: calls.append(1))
+        self.assertEqual(len(calls), 3)
+        return result
+
+    def test_sealed_steps_pass_and_every_broken_version_is_refused(self):
+        result = self.run_child()
+        found, exempt = tables.verdict(json.loads(json.dumps(result['places'])))
+        self.assertEqual(found, [], '\n'.join(found[:20]))
+        self.assertEqual(result['passes'], 6)
+        self.assertEqual(set(result['files']['full']), set(tables.sizes('full')))
+        self.assertTrue(all(1e-4 < ratio < 10 for table in result['residual_to_base'].values() for ratio in table.values()))
+        print('exempt', len(exempt), file=sys.stderr)
+
+    def capture(self, adapter, folder):
+        parts = *self.model[:2], self.torch.bfloat16, tables.BUILD, tables.MODE, self.model[2]
+        slots = self.child.load_slots(self.folders[adapter], adapter)
+        capture = self.child.Capture(*parts, slots)
+        for case in tables.frozen(adapter).values():
+            capture.begin(adapter, folder, case)
+            capture.finish(capture.forward(case))
+        short = {place: slots[tables.name_of(*place)] for place in tables.targets(adapter)}
+        return self.q.QuantReference(*parts), short
+
+    def test_each_defect_in_a_capture_is_refused_at_its_own_step(self):
+        torch = self.torch
+        with tempfile.TemporaryDirectory() as tmp, torch.inference_mode():
+            folder = Path(tmp)
+            ref, slots = self.capture('full', folder)
+            case, layer = self.cases['short'], 4
+            whole = self.check.load(self.q, folder, 'full', 'short', layer)
+            history = tuple(whole[key].reshape(40, -1, 128) for key in tables.HISTORY)
+            start, stop = tables.groups(case, tables.spans('full', 'short', layer))[1]
+            self.assertEqual((start, stop), (36, 40))
+            x = {key: value[start:stop] if key in tables.HISTORY else value if key.endswith('.globals') else value[4:]
+                 for key, value in whole.items()}
+
+            def native(**change):
+                part = self.check.check_span(self.q, ref, slots, 'full', {**x, **change}, layer, start, history)
+                bad = {key for key, (count, _) in part['native'].items() if count}
+                return bad | {f'{key}.count' for key, row in part['rounding'].items() if row['native'] > row['permitted']}
+            self.assertEqual(native(), set())
+            changed = x['o.residual'].clone()
+            changed[2, 5] *= 1 + 2**-12
+            codes = x['up.codes'].clone()
+            codes[1, 3] ^= 1
+            swapped = x['attention'].clone()
+            swapped[:, :128] = x['attention'][:, 128:256]
+            for wanted, change in (
+                    ({'o.residual'}, {'o.residual': changed}), ({'k.h', 'k.residual'}, {'k.h': x['k.h'] * (1 + 2**-10)}),
+                    ({'v.h.fp32'}, {'v.h': x['v.h'].bfloat16().float()}), ({'q.adapted', 'q.route'}, {'q.adapted': x['q.base']}),
+                    ({'gate.route'}, {'gate': x['gate.base']}), ({'up.codes'}, {'up.codes': codes}), ({'attention'}, {'attention': swapped}),
+                    ({'down.globals'}, {'down.globals': x['down.globals'] * 2}),
+                    ({'mlp_gate.scales'}, {'mlp_gate.scales': x['mlp_gate.scales'].roll(1, -1)}),
+                    ({'q.count'}, {'q.base': (x['q.base'].float() * 1.004).bfloat16()})):
+                with self.subTest(change=sorted(change)):
+                    result = native(**change)
+                    self.assertLessEqual(wanted, result)
+
+    def test_capture_binding(self):
+        with tempfile.TemporaryDirectory() as tmp, self.torch.inference_mode():
+            folder = Path(tmp)
+            self.capture('fixture', folder)
+            self.check.verify_files(folder, 'fixture')
+            self.check.verify_chain(folder, 'fixture')
+            for name, message in (('short.5.input', 'layer 5 is not the output'), ('image.projection', 'vision tower')):
+                data = (folder / name).read_bytes()
+                (folder / name).write_bytes(bytes(b ^ 1 for b in data))
+                with self.assertRaisesRegex(ValueError, message):
+                    self.check.verify_chain(folder, 'fixture')
+                (folder / name).write_bytes(data)
+            (folder / 'short.5.input').write_bytes(b'')
+            with self.assertRaisesRegex(ValueError, 'wrong-sized'):
+                self.check.verify_files(folder, 'fixture')
+            (folder / 'short.5.input').unlink()
+            with self.assertRaisesRegex(ValueError, 'incomplete'):
+                self.check.verify_files(folder, 'fixture')
+
+    def test_h_bound_separates_reduced_factors_at_the_real_widths(self):
+        torch, check = self.torch, self.check
+        random = torch.Generator().manual_seed(9)
+        for inputs in (4096, 6656, 19968):
+            a = (torch.rand((16, inputs), generator=random)*2 - 1)*tables.AMPLITUDE
+            x = torch.randn((5, inputs), generator=random).bfloat16()
+            limit = check.h_limit(torch, x, a)
+            h = x.float() @ a.T
+            self.assertFalse(check.outside(h, limit).any())
+            for wrong in (a.bfloat16().float(), check.reduced(torch, a)):
+                self.assertTrue(check.outside(x.float() @ wrong.T, limit).any())
+            self.assertEqual(check.not_fp32(torch, h)[0], 0)
+            self.assertEqual(check.not_fp32(torch, h.bfloat16().float())[0], h.numel())
+        self.assertEqual(check.not_fp32(torch, torch.zeros(4, 4))[0], 0)
+
+    def test_attention_accepts_flushed_weights_and_counts_spread_queries(self):
+        torch, check = self.torch, self.check
+        k = torch.zeros(4, 2, 128)
+        k[:, :, 0] = torch.tensor([20., 20., -20., -20.])[:, None]
+        q = torch.zeros(1, 32, 128)
+        q[..., 0] = 100.
+        v = torch.arange(4*2*128).reshape(4, 2, 128).float()
+        operands = q.bfloat16(), k.bfloat16(), v.bfloat16(), 3, None
+        limit, spread = check.attention_limit(torch, *operands)
+        self.assertEqual(spread, [32, 32])
+        self.assertFalse(steps.refused(torch, check.sealed_probe(self.q, *operands), limit).any())
+        q[..., 0], k[1] = 100., k[2]
+        self.assertEqual(check.attention_limit(torch, q.bfloat16(), k.bfloat16(), v.bfloat16(), 3, None)[1], [0, 32])
+
+
+if __name__ == '__main__':
+    unittest.main()

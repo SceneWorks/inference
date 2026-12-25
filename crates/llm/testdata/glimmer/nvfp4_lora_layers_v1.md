@@ -1,11 +1,14 @@
 # Glimmer NVFP4 with LoRA and BF16 K/V: check of every layer on its own inputs, v1
 
-Status: **draft for independent review**. It is not locked and nothing here is in force.
-No native result may be graded with it before an independent review, a lock (commit and SHA-256 of
-this file) and a passed reference run (section 9).
+Status: **draft**, revised after an independent review of commit `14aef3c59`. It is not locked and nothing here is in force.
+No native result may be graded with it before the document and its code are reviewed and locked together
+(`nvfp4_lora_layers_v1.lock.json` holds their hashes) and the reference run of section 9 has passed.
 
 It covers one component: LoRA adapters on the NVFP4 build in mode `mixed-bf16kv`, Candle CUDA.
 MLX does not run this build. `pass_rules_v3.md` is locked and this document does not change it.
+
+The code is `scripts/ci/glimmer_nvfp4_lora.py` (tables, adapter file, verdict), `glimmer_nvfp4_lora_steps.py` (arithmetic),
+`glimmer_nvfp4_lora_model.py` (reference child) and `glimmer_nvfp4_lora_reference.py` (controller).
 
 ## 1. What it replaces, and disclosure
 
@@ -13,11 +16,12 @@ The v3 campaign for this component (campaign 11, run 51682066723) rejected the s
 `projection-skip` control scored 3.13 against a limit of 4.12. The older rule refuses all 48 valid
 reference variants. Neither rule can grade this component.
 
-This check replaces that comparison of eight adapter targets with the reference's own output. These stay in force:
+This check replaces that comparison of eight adapter targets with the reference's own output. The exact adapter
+arithmetic check (`verify_witnesses`) stays in force.
 
-- the exact adapter arithmetic check (`verify_witnesses`),
-- the v2 whole-model limits for this mode, and the vision tower limits,
-- the Q8-versus-BF16 fidelity limits.
+**Whole-model limits: OPEN, the owner decides. Until then the v2 whole-model and vision tower limits of this mode stay in force.**
+
+The independent reviewer points out that the v2 limits refused 4 of 24 correct adapter variants, so they can refuse correct code.
 
 What the author knew when writing:
 
@@ -37,21 +41,21 @@ The native test runs its ordinary frozen cases with an adapter and copies the op
 separate PyTorch process evaluates each step in FP64 **on the native operands**. So an error in one step
 cannot hide behind scatter from earlier layers, and that scatter cannot refuse a correct step.
 
-Notation: `u = 2^-24`, `g(n) = nu/(1-nu)`, `bf16()` rounds once with ties to even, `y` is the FP64 result and `B` the bound
-on the FP32 error. A native BF16 value `a` passes only if `bf16(y-B) <= a <= bf16(y+B)`.
+Notation: `u = 2^-24`, `g(n) = nu/(1-nu)`, `bf16()` rounds once with ties to even, `fl32()` rounds once to FP32, `y` is the FP64
+result and `B` the bound on the FP32 error. A native BF16 value `a` passes only if `bf16(y-B) <= a <= bf16(y+B)`.
 
 The check reuses these steps of the W4A8 step check (`quant_native.md`, "Candle W4A8 step check on identical inputs") with the same bounds:
 
 - RMSNorm, query scale, RoPE, sigmoid gate, SiLU gate, residual sums, layer output,
 - final norm and logits,
-- the byte equalities: each layer's input equals the previous layer's output, captured taps equal the
-  whole-model taps, and image and video rows equal the `projection` rows.
+- each layer's input equals the previous layer's output, and image and video rows equal the `projection` rows, byte for byte.
 
 Four things differ: the products (section 3), the adapter (section 4), attention (section 5) and the row groups below.
 
 **Row groups.** Prompt rows and one-token rows use different native kernels. Every span that contains both is split
-where the forced tokens begin, and each part is graded alone. Otherwise a defect in five one-token rows could stay under the
-rounding count of a 32-row span. A *place* below means one case, layer, step and row group.
+where the forced tokens begin, and each part is graded alone. The final norm and the output head are split in the same way: the last
+prompt row, then the one-token rows. Otherwise a defect in five one-token rows could stay under the
+rounding count of a 32-row span. A *place* below means one adapter, case, layer (or embedding, or head) and row group.
 
 ## 3. NVFP4 products
 
@@ -71,20 +75,34 @@ Differences from W4A8:
 
 **Exact steps.** These must be equal byte for byte:
 
-- W4A4 activation codes, block scales and the input scale, against the sealed `nvfp4_input` on the native input. Both sides
+- W4A4 activation codes and block scales, against the sealed `nvfp4_input` on the native input. Both sides
   use only correctly rounded FP32 operations in the same order, so no tolerance applies.
-- The weight operands: the published tensors of that layer and projection.
-- The embedding, `bf16(code * fl32(block * global))`. The RMSNorm bound then applies to its norm.
+- The weight scale and the input scale that each W4A4 product used, against the checkpoint.
 
-**Worst case.** `B = factor * (g(K+4) * sum(abs(p)) + K*2^-126)`, with `p` the exact products.
+The published weights enter through the FP64 product, so a wrong weight tensor fails there.
+
+**Embedding.** `bf16(fl32(code * fl32(block * global)))`. The RMSNorm bound then applies to its norm.
+
+**Worst case.** `B = factor * (g(K+4) * sum(abs(p)) + K*2^-126) + 2^-126`, with `p` the exact products.
 
 **Rounding count.** The worst case is loose (median half-width on random operands: 2.6 BF16 steps at 4,096 inputs, 6.6 at 6,656 and 30 at 19,968). So the check
-also counts the values that differ from `bf16(y)`, as the W4A8 check does. The method and assumptions are unchanged:
-mean-zero rounding errors, Azuma's inequality, column order unrelated to the products, then Chebyshev and Chernoff to `1e-12` if values round independently. Only the factor changes, from one rounding to three:
+also counts the values that differ from `bf16(y)`, as the W4A8 check does:
 
-    reach = u * (4*sqrt(K-1)*(abs(y)+norm(p)) + 3*abs(y))
+1. Rounding errors are taken as mean zero given the earlier ones. By Azuma's inequality the sum's error exceeds `4*u*sqrt(sum(s^2))` with
+   probability at most `2*exp(-8)`, where `s` are the partial sums.
+2. Column order is taken as unrelated to the products. Then the mean of `s^2` is at most `y^2 + norm(p)^2*K/(4*(K-1))` for any order or tree.
+3. A value may differ if `y +- reach` round to different BF16 values. The count of such values is raised by Chebyshev's and Chernoff's bounds until a correct
+   projection exceeds it with probability at most `1e-12`, if values round independently.
+
+Only the factor changes, from one rounding to three:
+
+    reach = u * (4*sqrt(K-1)*(abs(y)+norm(p)) + 3*abs(y)) + K*2^-126
 
 The distance to a rounding midpoint is likewise reduced by `3u*abs(y)`.
+
+**Assumption 1 is weaker here.** W4A16 products run on tensor cores, and cuBLASLt runs the W4A4 products. NVIDIA documents neither the order nor the internal
+rounding of either. If they truncate or lean one way, correct code can exceed the count. The worst case `B` also assumes FP32 accumulation with round to nearest.
+The reference run uses PyTorch FP32 products, so it does not test this assumption.
 
 Offline, random operands, shares of all values:
 
@@ -107,61 +125,77 @@ For factors `A` (rank x inputs) and `B` (outputs x rank), native code computes
     residual = (B h) * alpha/sqrt(r)    FP32
     adapted  = bf16(fl32(base + residual))
 
-`base` is the BF16 projection output of section 3. The check needs all of `x`, `h`, `base`, `residual` and `adapted`.
+`base` is the BF16 projection output of section 3. The check needs `x`, `h`, `base`, `residual` and `adapted`.
 
 1. **`base`** passes the checks of section 3.
-2. **`h`** lies within `9*u*sqrt(2K)*(1+g(2K))*sum(abs(a*x)) + K*2^-126` of the FP64 product with the published `A`.
-   At most `2K` roundings occur (products and sums, fused or not), each at most `u*(1+g(2K))*sum(abs(a*x))`. If each has mean zero given the
-   earlier ones, Azuma's inequality gives a refusal probability of at most `2*exp(-40.5) = 5e-18` per value, for any summation order.
+2. **`h`** lies within `9*u*sqrt(2K)*(abs(y)+norm(p)) + K*2^-126` of the FP64 product `y` with the published `A`, where `p` are the products `a*x`.
+   At most `2K` roundings occur (products and sums, fused or not). Under assumptions 1 and 2 of section 3, Azuma's inequality gives a refusal probability of at most
+   `2*exp(-40.5) = 5e-18` per value. For the full adapter, assumption 2 holds by construction: its factors are random numbers that do not depend on `x`.
+   For the fixture it is an assumption.
 3. **`h` and `residual` are really FP32.** Among the nonzero values of a place, at most half may be exactly representable in BF16. A correct FP32 value is
-   so by chance about once in 65,536. This test is needed: the bound in step 2 alone missed a BF16-rounded `h` in 17 of 40 places.
+   so by chance about once in 65,536.
 4. **`residual`** lies within `scale*g(r+2)*sum(abs(b*h)) + 2^-126` of the FP64 product of the published `B`, the **native** `h` and
    `alpha/sqrt(r)`. This is a worst case. It counts `r` product and sum roundings, the rounded scale and the scale product.
 5. **`adapted`** equals `bf16(fl32(base+residual))` bit for bit.
 6. **Routing.** Every target in the adapter file produces these planes for every row. No other projection produces any. The
-   value that enters the next step equals `adapted`, or `base` where there is no adapter, byte for byte.
+   value that enters the next step equals `adapted` byte for byte. Without an adapter, that value must itself pass section 3.
 
 Steps 2 and 4 use the factors that the file stores for that layer and target. So another layer's factors, or another target's, fail directly.
+
+An earlier draft bounded `h` by `sum(abs(p))`, for any order. That missed `A` rounded to BF16 at 19,968 inputs and `A` in TF32 (11 bits) at almost every size. The
+bound above refused both in every draw of 8 rows when the factor values had mean zero, as in the full adapter. For shifted factors at 19,968 inputs it refused `A` in BF16 in 2 of 4 draws and `A` in TF32
+in none, so the fixture is not required to show them. The error of correct sums stayed below 7% of the bound on random, shifted and sparse operands. When the author sorted the columns by
+their products, one of 4 correct results at 19,968 inputs exceeded it, by a factor of 1.75. Random factors make such an order practically impossible.
+
+For places of three rows, `A` in BF16 was refused in all of 14,400 simulated places (ranks 2 to 16, three widths, normal and heavy-tailed inputs, and inputs with one dominant column). `A` in TF32 was missed in up to
+23% of those places at rank 2, and in none at ranks 8 and 16.
 
 ### Two adapters
 
 | | Fixture | Full |
 | --- | --- | --- |
-| Source | `peft/nvfp4`, already sealed | new file, generated once |
+| Source | `peft/nvfp4`, already sealed | generated by `glimmer_nvfp4_lora.generate` |
 | Targets | 8, in layers 0 and 51 | all 416 (8 in each of 52 layers) |
-| Rank, alpha | rank 1, but rank 2 at layer 0 `gate_proj` | rank 2, alpha 2 everywhere |
+| Rank and alpha | rank 1, but rank 2 at layer 0 `gate_proj` | five pairs, see below |
 | Cases | all seven | `short`, positions 153-161 |
 
-The fixture alone is not enough:
+The fixture alone is not enough: 50 layers have no adapter, `alpha/r` equals `alpha/sqrt(r)` at rank 1, and its factors are multiples of 1/1024, which are exact in BF16.
 
-- 50 layers have no adapter, so it can't test their routing.
-- `alpha/r` equals `alpha/sqrt(r)` at rank 1. Only one of its eight targets can show that error.
-- Its factors are multiples of 1/1024 and exact in BF16. Factors rounded to BF16 would give the same bits.
+**Rank and alpha of the full adapter.** Target number `i` in layer `l` uses pair `(l+i) mod 5` of `(2,3) (2,5) (4,3) (8,5) (16,3)`. `i` is 0 to 4 for `q k v gate o` and 0 for
+each MLP projection, so the MLP targets of one layer share a rank. Each projection has rank 16 in 10 or 11 layers. In every pair, `alpha/sqrt(r)`, `alpha/r`, `sqrt(r)`,
+`sqrt(alpha)`, `alpha` and 1 differ by more than 3%.
 
-The full adapter's values come from a SHA-256 counter stream with the seed text `glimmer-nvfp4-lora-layers-v1`, layer, target, factor and block number. Each
-24-bit integer `n` gives `(n/2^23 - 1) * 15/1024`, stored as FP32. The amplitude is the fixture's. The file holds about 50 MiB. Its SHA-256 is committed with the code before the reference run. The generator
-refuses to write it unless every factor differs from every other and at least 99% of the values are not representable in BF16.
+**The file.** It is a function of the code only, and the run refuses it unless its digest matches.
+
+- `adapter_config.json`: the fixture's fields, with `use_rslora: true`, `r: 2`, `lora_alpha: 3`, and other `target_modules`, `rank_pattern` and `alpha_pattern`. The target pattern is
+  `model\.language_model\.layers\.(?:[0-9]|[1-4][0-9]|5[01])\.(?:self_attn\.(?:q|k|v|gate|o)|mlp\.(?:gate|up|down))_proj`. Each pattern table has one regular expression for each pair, which lists its layers and projections.
+  The JSON has sorted keys, an indent of 2 and a final newline.
+- `adapter_model.safetensors`: 832 FP32 tensors named `base_model.model.model.language_model.layers.{l}.{module}.lora_A.weight` and `.lora_B.weight`, in sorted order, 157 MiB.
+- Values: SHAKE-256 of the UTF-8 bytes of `glimmer-nvfp4-lora-layers-v1/{tensor name}`. Each three bytes, little-endian, give an integer `n` and the value `(n/2^23 - 1) * 15/1024`, rounded once to FP32.
+- Digest over both files, as for the fixture: `sha256:e8b3aecc0ea8f9db57f7528bbe842eb041574c968c930e302f81b4b41408490f`.
+- The run also checks that no two factors are equal and that at most 1% of the values are BF16 values.
 
 ## 5. Attention
 
 **Weakness of the W4A8 bound.** It allows `g(2N+4)` for the two sums over `N` keys. That grows with `N`. On random operands
 its median half-width reaches 2.5 BF16 steps at 17,167 keys, where it refuses none of the BF16 weights, BF16 64-key sums or BF16 numerators.
 
-**Bound here.** With exact softmax weights `p`, `m = sum(p*abs(v))` and score error `e = g(131)*sum(abs(q*k))/sqrt(128)` as in W4A8:
+**Bound here.** `p` are the exact softmax weights, `m = sum(p*abs(v))`, `below` is the largest score minus the score, and
+`e = g(131)*sum(abs(q*k))/sqrt(128)` is the score error **of each key**. (The W4A8 check uses the row maximum of `e`.)
 
-    d = expm1(e + 2u*(below + 2e) + 2*(4u+2u) + 4u)      per key; below = largest score - score
+    d = expm1(e + 2u*(below + 2e) + 2*(4u+2u) + 4u)      per key
     s = sum(p*d)
     z = 9*sqrt(2N)*u*(1+g(2N))
-    B = (sum(p*d*abs(v-y)) + (1+s)*z*(m+abs(y))) / (1-s-z) + 4u*abs(y) + N*2^-126
+    B = (sum(p*d*abs(v-y)) + (1+s)*z*(m+abs(y))) / (1-s-z) + 4u*abs(y) + 4N*2^-126*max(1, max(abs(v)))
 
+- A score error per key is enough. Native code subtracts one common computed maximum, and a factor shared by all weights cancels in the division. That is also why `v-y` appears.
 - Score and exponential errors stay worst case. They do not grow with `N`. `d` allows two exponentials per weight, because the one-token kernel
   rescales each 64-key chunk, and the reciprocal multiplication that the prompt path uses.
-- `v-y` appears because an error shared by all weights cancels in the division.
-- `z` is Azuma's bound for up to `2N` roundings of each sum, for any order. It assumes rounding errors with mean zero given the earlier ones,
-  as the approved W4A8 projection rule does. It does not assume that the outputs are independent: the refusal probabilities are simply added.
+- `z` is Azuma's bound for up to `2N` roundings of each sum, for any order. It assumes rounding errors with mean zero given the earlier ones.
+  It does not assume that the outputs are independent: the refusal probabilities are simply added.
+- The last term covers flushed weights, normalized weights, products and their share of the mass, each below `2^-126` and multiplied by at most the largest value of that column.
 
-No checker code exists yet. The author measured these formulas offline with scratch scripts and CPU PyTorch, without a model, and left out the factor `1+g(2N)` (at most 0.2%).
-The operands are random and their values share a mean. Shares are of refused values, new bound / W4A8 bound:
+The next table comes from the author's scratch scripts, on random operands whose values share a mean. Shares are of refused values, new bound / W4A8 bound:
 
 | Keys | Half-width, BF16 steps | BF16 weights | BF16 64-key sums | BF16 running sum | BF16 numerator | BF16 sum of weights |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -170,23 +204,33 @@ The operands are random and their values share a mean. Shares are of refused val
 | 8,192 | 0.08 / 0.60 | 9% / 0.1% | 8% / 0.1% | 87% / 74% | 15% / 0.3% | 98% / 93% |
 | 17,167 | 0.09 / 1.10 | 7% / 0% | 5% / 0% | 94% / 83% | 16% / 0% | 100% / 98% |
 
-The correct FP32 result and a 64-key chunk kernel were never refused. BF16 scores were refused on 55% to 58% of values at every key count.
+BF16 scores were refused on 55% to 58% of values at every key count.
 
-**Strong range.** The bound refuses all these defects from 161 to 17,167 keys *when a query spreads its weight over many keys*. When one key takes nearly all
-the weight, the output is that key's value whatever the precision. In that test every defect was refused on 0.02% of values or fewer. Real heads can do this, so long
-contexts also need the probe.
+**Strong range.** The bound refuses these defects from 161 to 17,167 keys when a query spreads its weight. When one key takes nearly all
+the weight, the output is that key's value whatever the precision. The number of effective keys, `1/sum(p^2)`, measures this. In a sweep at 161 and 2,048 keys, queries with two or more effective
+keys showed each defect on 7% to 86% of their values on average, and queries below 1.02 on at most 3%. Section 7 uses this. Real heads can concentrate, so long contexts also need the probe.
 
 ### Long-context probe
 
 One extra native test calls the production attention code on prescribed operands, with 32 query heads, 2 key heads and no model weights. It covers the prompt path with its
-static cache, and the one-token kernel with 1 and 8 rows. Queries are zero, so every key gets the same weight.
+static cache (32 rows), and the one-token kernel with 1 and 8 rows. Queries are zero, so every visible key gets the same weight. Keys and values come from a SHAKE-256 stream.
 
-- **Exact part**, `N` = 128, 2,048, 8,192 and 16,384 keys. Values are integers from -127 to 127. Every weight and partial sum is exact in FP32, so the output must equal
-  `bf16(mean)` **bit for bit**, in any summation order. BF16 64-key sums changed 23% to 49% of values offline, a BF16 running sum 17% to 93%, and one missing key 84% to 98%.
-- **Uneven part**, `N` = 2,039 and 17,167. Values lie between 1 and 2, so nothing cancels, and the bound above applies. `1/N` and `N` are not BF16 values. At 17,167 keys this
-  refused BF16 weights on 17% of values, a BF16 numerator on 11% and a BF16 sum of weights on 100%.
+- **Exact part**, `N` = 128, 2,048, 8,192 and 16,384 keys, and 2,048 keys of a window over 2,367 cached rows. Values are integers from -127 to 127. For the last row every weight and partial sum is exact in FP32, so the output must equal
+  `bf16(mean)` **bit for bit**, in any summation order.
+- **Uneven part**, `N` = 2,039 and 17,167. Values lie between 1 and 2, so nothing cancels. `1/N` and `N` are not BF16 values.
+- The bound above applies to every row of both parts.
 
-The local window (2,048 keys) is tested with the cache holding 2,367 rows. The exact part then also tests both window ends.
+The operands are fixed, so the result of each broken version is known. On a CPU, of the 4,096 values of the last row:
+
+| Keys | 64-key sums | Running sum | One key short | Weights | Numerator | Sum of weights |
+| --- | --- | --- | --- | --- | --- | --- |
+| 128 | 1,200 | 832 | 4,064 | | | |
+| 2,048 | 1,696 | 3,168 | 3,824 | | | |
+| 8,192 | 1,376 | 3,424 | 3,488 | | | |
+| 16,384 | 1,392 | 3,488 | 3,360 | | | |
+| 2,048 in a window | 1,488 to 1,568 | 2,976 to 3,088 | 3,904 | | | |
+| 17,167 | | | | 1,120 | 592 | 4,096 |
+
 The probe says nothing about scores, because its queries are zero. The real operands cover them at every length.
 
 ## 6. Coverage
@@ -202,108 +246,145 @@ The probe says nothing about scores, because its queries are zero. The real oper
 | schema | 215 | 183-215 |
 
 **All 52 layers** are checked with both adapters at positions 153-161 of `short`: three prompt rows and five one-token rows. The full adapter uses only these rows.
-Layers with `layer % 4 == 3` are global (no RoPE, all keys). The others use a 2,048-key window and RoPE.
+Layers with `layer % 4 == 3` are global (no RoPE, all keys). The others use a 2,048-key window and RoPE. The embedding, final norm, head and logits are checked for every case.
 
-Correct code is refused with probability below `3e-9` over both adapters, under the stated assumptions: 2,312 rounding counts at `1e-12`, and about 10.5 million attention
-values with two sums each at `5e-18`. If the values of a rounding count are not independent, the `1e-12` does not hold; the W4A8 check has the same limit.
+Correct code is refused with probability below `3e-9` over both adapters, under the stated assumptions: 2,320 rounding counts at `1e-12`, with the output head split into two
+row groups, and about 10.5 million attention values with two sums each at `5e-18`. If the values of a rounding count are not independent, the `1e-12` does not hold; the W4A8 check has the same limit.
 
 ## 7. Broken versions that must be refused
 
-Each is the sealed step with one defect, run on the same operands in the same process. Each must have at least one refused value in **every** place listed. The run fails if one place refuses none.
-A nonfinite value is an error, not a refusal.
+Each is the sealed step with one defect, run on the same operands in the same process. Each must have at least one refused value in **every** place where it applies, except as stated under "Exempt places".
+A nonfinite value is an error, not a refusal. "Full" and "fixture" name the adapters. `s = alpha/sqrt(r)`, and `short(t)` is `t` rounded to BF16.
 
-**Adapter**
+**Adapter.** Refused by the tests on `h` and `residual`. In each formula, `h = A x` and `residual = (B h) s` unless changed.
 
-| Broken version | Where it must be refused |
-| --- | --- |
-| Scale `alpha/r` | full: all 416 targets; fixture: layer 0 `gate_proj` |
-| Adapter left out of one target | each target of both adapters, one at a time |
-| Adapter left out of one layer | each layer, full |
-| Factors of the next layer (51 uses 0) | all 416 targets, full |
-| Only `B` from the next layer | all 416 targets, full |
-| Swapped factors: `mlp.gate` and `mlp.up` exchanged | both targets, every layer, full |
-| Swapped factors: `up` uses `transpose(B)` and `transpose(A)` of `down` | every layer, full |
-| Swapped rank rows of `A` | all 416 targets, full |
-| Residual added twice, or negated | every target of both |
-| Adapter fed the packed activation | the three MLP targets, both |
-| `h`, or the residual, rounded to BF16 | every target of both |
-| Factors rounded to BF16 | all 416 targets, full |
-| Residual added to a target without an adapter | layer 1 `down_proj`, fixture |
+| Name | Defect | Applies to |
+| --- | --- | --- |
+| `scale-alpha-over-r` | `residual = (B h) alpha/r` | every target where `alpha/r != s`: all of full, and fixture layer 0 `gate_proj` |
+| `scale-sqrt-r` | `residual = (B h) sqrt(r)` | every target where that differs |
+| `scale-sqrt-alpha` | `residual = (B h) sqrt(alpha)` | every target where that differs |
+| `left-out` | `h = 0`, `residual = 0` | every target |
+| `twice` | `residual = 2 (B h) s` | every target |
+| `negated` | `residual = -(B h) s` | every target |
+| `h-bf16` | `residual = (B short(h)) s`, with `short(h)` as `h` | every target |
+| `residual-bf16` | `short((B h) s)` | every target |
+| `swapped-gate-up` | `A` and `B` of `mlp.up_proj` at `mlp.gate_proj`, and the reverse; own `s` | both targets, both adapters |
+| `transposed-down` | at `mlp.up_proj`: `A = transpose(B of down)`, `B = transpose(A of down)`; own `s` | both adapters |
+| `packed-input` | `x` replaced by its W4A4 packed value | the three MLP targets, both adapters |
+| `next-layer` | `A`, `B` and `s` of layer `(l+1) mod 52` | full |
+| `b-from-other-layer` | `B` of layer `l+5`, or `l-5` where `l+5 > 51` | full |
+| `ranks-reversed` | rows of `A` in reverse order | full |
+| `factors-bf16` | `short(A)`, `short(B)` | full |
+| `a-bf16` | `short(A)` | full |
+| `b-bf16` | `short(B)` | full |
+| `a-tf32` | `A` rounded to 11 significant bits | full, see below |
 
-A plain exchange of `A` and `B` has the wrong shape and must be refused when the adapter loads. A Rust test covers it. The table holds the versions whose shapes fit.
+An adapter left out of one whole layer is `left-out` at every target of that layer. An `h` of another rank is judged by its residual only.
+A plain exchange of `A` and `B` has the wrong shape and must be refused when the adapter loads. A Rust test covers it.
 
-**Model steps**
+**Model steps.** Refused by the bound of the named step, by the exact comparison, or by the rounding count.
 
-| Broken version | Where it must be refused |
-| --- | --- |
-| RoPE inverse frequencies rounded to BF16 | queries and keys, every local layer |
-| Projection output zero (`projection-skip`) | layer 26 `down_proj`, short |
-| One attention head zero | every attention place |
-| Activation codes truncated; block scale of the next block; input scale doubled | every W4A4 place |
-| Weight scale left out | every projection place |
-| Sum, or partial sums over 256 inputs, rounded to BF16 | rounding count, every projection place |
-| BF16 scores; BF16 running sum | every attention place |
-| BF16 weights, 64-key sums, numerator, sum of weights | attention at `short` and `window`; the probe at 17,167 keys, except 64-key sums: exact part |
-| Window one key short | probe |
-| Next token's embedding; final norm times `1+2^-7`; output multiplier in BF16 | first input; final norm; logits |
+| Name | Defect | Applies to |
+| --- | --- | --- |
+| `rope-bf16` | inverse frequencies `short(1/theta^(2i/128))` | `q_rope`, `k_rope`, every local layer |
+| `projection-skip` | output 0 | layer 26 `mlp.down_proj` |
+| `factor-missing` | `short(sum(p))`, no factor | every projection and the head |
+| `codes-truncated` | E2M1 magnitude rounded toward zero | codes of every W4A4 projection |
+| `scale-of-next-block` | block scales moved by one block | scales of every W4A4 projection |
+| `input-scale-doubled` | packing with twice the input scale | codes and scales of every W4A4 projection |
+| `sum-bf16` | `short(short(sum(p)) factor)` | rounding count, every projection and the head |
+| `partial-bf16` | the running sum over blocks of 256 inputs is rounded to BF16 after each block | rounding count, every projection and the head |
+| `extra-adapter` | `short(base + residual)` with the factors of layer 51 `down_proj` | rounding count, fixture layer 1 `down_proj` |
+| `one-head` | the first head's output is 0 | every attention place |
+| `scores-bf16` | `softmax(short(scores)) v` | every attention place |
+| `weights-bf16` | `short(weights) v`, normalized weights | every attention place; probe at 17,167 keys |
+| `tiles-bf16` | sums over 64 keys rounded to BF16, then added in FP32 | every attention place; exact part of the probe |
+| `running-bf16` | running sum rounded to BF16 after each 64 keys | every attention place; exact part of the probe |
+| `numerator-bf16` | the whole numerator rounded to BF16 before the division | every attention place; probe at 17,167 keys |
+| `mass-bf16` | running sum of the weights rounded to BF16 after each 64 keys | every attention place; probe at 17,167 keys |
+| `window-short` | the oldest key is left out | exact part of the probe |
+| `next-token` | the embedding of token `t+1` | first decoder input |
+| `norm-scaled` | final norm times `1+2^-7` | final norm |
+| `multiplier-bf16` | output multiplier 0.196289 instead of 0.196116 | logits |
 
-Offline results on random operands with rank 2 factors, five draws of each target (40 places of eight rows): scale `alpha/r`, factors of another layer, only `B` of another layer, swapped rank rows, doubled residual, BF16 residual, BF16
-factors and a left-out adapter were each refused in 40 of 40. The BF16 RoPE frequencies were refused on 33% of values at 153-161 and 65% at 17135-17167.
-On the reference's real operands of the fixture, `alpha/r` changed every residual value of layer 0 `gate_proj` and nothing at the seven rank 1 targets.
+**Exempt places.** Some defects can leave a correct-looking result for a reason that lies in the operands. The exemption is computed from `y`, `p`, the queries and the keys, never from the
+result of the broken version. The report lists every exempt place with its counts. The same conditions apply to native operands.
+
+- `sum-bf16` is required where the permitted share is below 20%. It changed 23% to 29% of the values whatever the cancellation, while the permitted share grew from 4% to 52%.
+- `partial-bf16` and `extra-adapter` are required where the permitted share is below 50%. Partial sums changed 69% of the values without cancellation and 99% with strong cancellation.
+- The six attention versions from `scores-bf16` to `mass-bf16` are required where at least 8 queries weigh two or more effective keys.
+- `a-tf32` is not required in every place: with three rows and rank 2, its error can stay below the bound by chance. The report lists the places that accept it.
+
+For each of these versions, **at least one place must be required** (for `a-tf32`: must refuse it) in each adapter, for each row group, and for each projection or attention kind (local or global) where it applies.
+If not, the run fails. No other broken version has an exemption: the reviewer's question whether others need one was checked for each row of the tables.
+
+Offline results on random operands of the real widths and rank 2: scale `alpha/r`, factors of another layer, only `B` of another layer, reversed rank rows, doubled residual, BF16 residual, BF16
+factors and a left-out adapter were each refused in 40 of 40 draws of eight rows. The BF16 RoPE frequencies were refused on 33% of values at 153-161 and 65% at 17135-17167.
 
 ## 8. What this check cannot see
 
 - `alpha/r` at a rank 1 target, and BF16 factors when the factors are already BF16 values. The results are identical, so these are not defects there. The full adapter covers both.
 - Defects in layers other than 0, 3, 37, 49 and 51 that appear only outside positions 153-161 of `short`.
-- Projection rounding defects that change fewer values than the permitted count.
-- BF16 attention weights, 64-key sums, numerators or sums of weights on real operands at more than 2,367 keys, if the heads concentrate. The run reports these shares. The probe tests the same code on other operands.
-- Rounding errors that all lean one way. The bounds with Azuma's inequality assume that they don't.
-- The vision tower, batches, padding, verification blocks, draft models, sequential residency, the packed K/V modes, merged adapters and ranks above 2.
+- Adapter defects outside layers 0 and 51 that appear only outside those positions.
+- Projection rounding defects that change fewer values than the permitted count, and BF16 sums in exempt places.
+- BF16 attention steps in places where the heads concentrate. The probe tests the same code on other operands.
+- Rounding errors that all lean one way. The counts and the bounds with Azuma's inequality assume that they don't.
+- The vision tower, batches, padding, verification blocks, draft models, sequential residency, the packed K/V modes, merged adapters and ranks above 16.
 - A capture that takes another code path. Capture splits the joint query and key normalization into separate steps. So the same job also runs each adapter
   **without** capture, and its logits and taps must equal the captured run's byte for byte. A Rust test already compares the two normalizations bit for bit.
 
 ## 9. Reference run
 
-One job on the CUDA box, before any native run is graded. It uses the PyTorch reference only.
+**Rehearsal first.** The same job runs the same code on the CUDA box with random weights of the real shapes. It shows that the code, the memory and the files work. Its numbers say nothing about the model.
+It passes when the report is complete and no correct step is refused. Broken versions that it accepts are published but do not fail it, because random weights may hide them. A rehearsal may be repeated. It needs no lock.
 
-1. The adapted PyTorch reference runs the seven cases with the fixture and `short` with the full adapter, and exports the operands of section 10.
-2. The sealed FP32 steps are graded on those operands. **Nothing may be refused.**
-3. Every broken version is graded. **Each must be refused in every place of section 7.**
-4. The probe's arithmetic runs in PyTorch: the correct result must pass and its broken versions must be refused.
+**Then one reference run**, before any native run is graded. It needs the lock file with the hashes of this document and its code, and a passed rehearsal of the same files. It uses the PyTorch reference only.
 
-The run publishes, for each place, the number of values refused, the rounding counts beside the permitted counts, the median bound in BF16 steps, and the ratio of residual to base for each target.
+1. The adapted PyTorch reference runs the seven cases with the fixture and `short` with the full adapter. Every pass runs twice, with and without capture, and all logits, taps and media rows must be equal byte for byte.
+2. The captured steps and the sealed FP32 steps on the same operands are graded. **Nothing may be refused.**
+3. Every broken version is graded. **Each must be refused as section 7 says.**
+4. The probe's arithmetic runs in PyTorch under the same two conditions.
 
-**Time: 10 to 25 minutes of one GPU**, confidence 60%. In campaign 11 one adapted pass over all seven cases took 3 to 49 seconds. Loading, hashing and FP64 grading take the rest. No part of this new job has been timed.
+The run publishes, for each place, the number of values refused, the rounding counts beside the permitted counts, the number of queries with two effective keys, the exempt places, the digest of every captured file and the ratio
+of residual to base for each target.
 
-The run happens **once**. If a correct step is refused or a broken version is accepted, the check is rejected as written. No bound, position, seed or control changes. The next step is a new version with a new review.
-The run may be repeated only if it stopped before it wrote any graded value, for a cause outside the check. The receipt records that.
+**Time: 10 to 25 minutes of one GPU** for each of the two runs, confidence 60%. In campaign 11 one adapted pass over all seven cases took 3 to 49 seconds. No part of this new job has been timed. The deadline is 7,200 s.
+
+The reference run happens **once** for each version of this document. The child writes a marker on the runner before it grades the first value, and the job refuses to start while the marker exists. If a correct step is refused or a broken version is accepted, the check is rejected as written. No bound, position, seed or control changes. The next step is a new version with a new review.
+A run that stopped before it wrote the marker may be repeated.
 
 ## 10. What native code must export
 
-For each selected layer and row, in the native dtype and without changing an operand:
+One file for each case, layer and step, named `{case}.{layer}.{step}`, with the rows of all spans in order, little-endian and in the native dtype. `glimmer_nvfp4_lora.sizes` lists every file and its size.
 
-- every step output that the W4A8 step check saves, with all earlier rows of `k_rope` and `v`,
-- `base` (BF16), `h` (FP32), `residual` (FP32) and `adapted` (BF16) of each adapted target. Today both native paths return `base`, `residual` and `adapted`. **`h` is new** in both,
-- W4A4 codes, block scales and factors of the three MLP projections (`capture_pack` saves them today),
-- embedding rows, final norm, logits, whole-model taps and media rows,
-- which product path and attention path each row used. Capture must leave the production choice in place, except for the normalization named in section 8,
-- SHA-256 of the adapter file, the plan, every captured file, the source commit and the checkpoint files.
+- Every step output that the W4A8 step check saves, without its codes and scales. `k_rope` and `v` hold all rows of the case.
+- For each adapted target `{step}.base` (BF16), `{step}.h` (FP32), `{step}.residual` (FP32) and `{step}.adapted` (BF16). Today both native paths return `base`, `residual` and `adapted`. **`h` is new** in both.
+  It must be **the buffer that production used** to compute the residual, in the prompt path and in the fixed-order kernel, never a value computed again for the capture.
+- For the three MLP projections `{step}.codes` (two codes per byte, low half first), `{step}.scales` (E4M3 bytes) and `{step}.globals` (weight scale, then input scale, FP32).
+- `{case}.head.norm`, `{case}.logits` (FP32) and `{case}.projection` for the predictor rows and media rows.
+- In the receipt: which product path and attention path each row used, and the SHA-256 of the adapter file, the plan, every captured file, the source commit and the checkpoint files. Capture must leave the production choice in place, except for the normalization named in section 8.
 
 Computed sizes:
 
 | Capture | Size |
 | --- | --- |
-| Fixture, seven cases | 864 MiB |
-| Full adapter, `short` | 278 MiB |
+| Fixture, seven cases | 942 MiB |
+| Full adapter, `short` | 332 MiB |
 
-These are two tests in one job, because one test may save at most 1 GiB. The probe should save less than 100 MiB.
+These are two tests in one job, because one test may save at most 1 GiB. The probe saves its outputs only.
 
-The job needs the locked SHA-256 of this file and the passed receipt of section 9 with the same checker code. It refuses to start without them.
+**Two native changes are needed besides the export:**
+
+- `probe_adapter` in `core-llm` accepts only the registered fixture digest for an NVFP4 base. The proof test needs its own way to load the full adapter. The product must keep refusing it.
+- No native test was found that runs the prompt path above rank 2. The full adapter does, up to rank 16.
+
+The job needs the locked document and code and the passed receipt of section 9. It refuses to start without them.
 **Time: 20 to 45 minutes**, confidence 50%, including the build. This is not measured.
 
 ## 11. Result, and what happens after a refusal
 
-The component passes only if every step passes with both adapters, the probe passes, every broken version is refused in its places **on the native operands**, and all exact equalities hold. The rules of section 1 that stay in force must pass too.
+The component passes only if every step passes with both adapters, the probe passes, every broken version is refused as section 7 says **on the native operands**, and all exact equalities hold.
+The whole-model limits named in section 1 as in force must pass too.
 
 After a refusal:
 
