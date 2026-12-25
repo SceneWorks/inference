@@ -1319,6 +1319,53 @@ mod tests {
         }
     }
 
+    /// The unfinished weight and key tiles of an INT4 prefill have their own bytes in the price, beside
+    /// those that hold the rows of a streamed pass.
+    #[test]
+    fn glimmer_int4_tiles_and_streamed_rows_fit_the_price_together() {
+        use g::int4::Execution::{W4A16, W4A8};
+        use g::source::{Kv, Mode};
+        let raw = serde_json::from_str(include_str!(
+            "../../../../contracts/core-llm/src/glimmer/config.json"
+        ))
+        .unwrap();
+        let cfg = ModelConfig::from_json(&raw).unwrap();
+        for (activation, kv) in [
+            (W4A8, Kv::Bf16),
+            (W4A8, Kv::Int4),
+            (W4A16, Kv::Bf16),
+            (W4A16, Kv::Int4),
+        ] {
+            let mode = Mode::Int4 { activation, kv };
+            for total in [CUT, 17_161, g::MAX_POSITION_EMBEDDINGS] {
+                let price = |layers, packed| {
+                    let geometry = LlmMemoryGeometry {
+                        layers,
+                        ..proof_geometry()
+                    };
+                    phase_bytes(&cfg, total as u64, CUT, geometry, 0, 0, None, packed).unwrap()
+                };
+                let full = price(
+                    g::NUM_LAYERS as u64,
+                    packed::workspace(mode, CUT, total as u64).unwrap(),
+                );
+                let mut tiles = crate::models::llama::INT4_SCRATCH;
+                if kv == Kv::Int4 {
+                    tiles += crate::primitives::kv_cache::GLIMMER_KEY_TILE_BYTES as u64;
+                }
+                for taps in [0, 5] {
+                    let held = streamed_rows(taps) * 2 * g::HIDDEN_SIZE * (1 + taps);
+                    let need = price(2, tiles) + held as u64;
+                    println!(
+                        "{mode:?} {total} {taps}: {} MB free",
+                        (full - need) / 1_000_000
+                    );
+                    assert!(need <= full, "{mode:?} {total} {taps}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn glimmer_q8_snapshots_end_on_cuts_outside_the_media() {
         let frame = ImageRef {

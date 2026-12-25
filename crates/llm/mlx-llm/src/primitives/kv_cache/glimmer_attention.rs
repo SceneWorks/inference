@@ -82,7 +82,7 @@ impl ContiguousKvCache {
 /// The key tiles whose arrays may be alive at a time: at most eight, and at most the bytes that every
 /// price of a packed global attention holds for them.
 const TILES: usize = 8;
-const TILE_BYTES: usize = 48 << 20;
+pub(crate) const TILE_BYTES: usize = 48 << 20;
 
 /// The key tiles that may be unfinished while the next one is built, for `queries` queries of each of
 /// `batch` sequences.
