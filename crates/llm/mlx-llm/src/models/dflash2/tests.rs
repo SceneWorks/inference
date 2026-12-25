@@ -959,6 +959,9 @@ fn a_draft_block_splits_into_two_to_eight_rows() {
 /// FP32, so its order cannot matter, and is too wide for BF16.
 #[test]
 fn split_block_rows_on_metal_round_once() {
+    if crate::test_device::without_metal() {
+        return;
+    }
     mlx_rs::with_new_default_stream(Stream::gpu(), || {
         let dyadic = |seed: u64, shape: &[i32]| {
             let mut rng = SplitMix64::new(seed);
