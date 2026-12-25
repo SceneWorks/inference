@@ -39,7 +39,10 @@ FULL_DIGEST = 'sha256:e8b3aecc0ea8f9db57f7528bbe842eb041574c968c930e302f81b4b414
 SUM_LIMIT, PARTIAL_LIMIT = .2, .5
 ROUNDING = ('sum-bf16', 'partial-bf16', 'extra-adapter')
 SPREAD_KEYS, SPREAD_QUERIES = 2, 8
-SPREAD = ('scores-bf16', 'weights-bf16', 'tiles-bf16', 'running-bf16', 'numerator-bf16', 'mass-bf16')
+FOCUS_KEYS = 64  # Section 5: above this many effective keys, one BF16 rounding stays below the score error.
+FOCUS = ('weights-bf16', 'tiles-bf16', 'numerator-bf16')
+SPREAD = ('scores-bf16', 'running-bf16', 'mass-bf16', *FOCUS)
+RARE = ('a-bf16', 'a-tf32')  # Required once for each projection and row group.
 EXTRA = 1, 'down'  # A target without an adapter in the fixture.
 SKIP = 26, 'down'
 
@@ -248,7 +251,8 @@ def place_counts(adapter, name, layer, start, stop):
             reference.update(tests)
             controls.update({f'{control}.{key}': rows*outputs for control in adapter_controls(adapter, layer, key)})
     return dict(native=native, reference=reference, controls=controls,
-                rounding={key: rows*shape_of(key)[0] for key in MODULES}, spread=rows*WIDTHS['attention']//128)
+                rounding={key: rows*shape_of(key)[0] for key in MODULES},
+                **dict.fromkeys(('spread', 'focus'), rows*WIDTHS['attention']//128))
 
 
 def rounding_controls(adapter, layer, key):
@@ -314,6 +318,26 @@ def expected(adapter):
 # The verdict
 
 
+def factor_share(factor):
+    """Share of the sums whose product with this factor changes when the sum is first rounded to BF16.
+
+    It averages over the 128 BF16 mantissas, with the sums spread evenly over the values that round to each. Only the
+    factor enters: near a power of two the second rounding returns the same value.
+    """
+    scaled, total = 2*math.frexp(factor)[0], 0.
+    for index in range(128):
+        mantissa = 1 + index/128
+        low, high = scaled*(mantissa - (2**-9 if index == 0 else 2**-8)), scaled*(mantissa + 2**-8)
+        fraction, exponent = math.frexp(mantissa*scaled)
+        step = math.ldexp(1., exponent-8)
+        target = round(math.ldexp(fraction, 8))*step
+        below = step/4 if math.frexp(target)[0] == .5 and target >= math.ldexp(.5, exponent) else step/2
+        above = step if target == math.ldexp(1., exponent) else step/2
+        kept = max(0., min(high, target+above) - max(low, target-below))
+        total += 1 - kept/(high-low)
+    return total/128
+
+
 def group_of(place, prompts):
     """The row group of a place. `prompts` holds the prompt length of every case."""
     name, *_, rows = place.split()
@@ -356,19 +380,18 @@ def verdict(report):
                     bad = tally(result[side][step], total, f'{where} {step}')
                     if bad:
                         found.append(f'{side} {where} {step}: {bad} of {total} values refused')
-            spread = True
-            if 'spread' in counts:
-                many = tally(result['spread'], counts['spread'], where + ' spread')
-                spread = many >= SPREAD_QUERIES
+            enough = {name: tally(result[name], counts[name], f'{where} {name}') >= SPREAD_QUERIES
+                      for name in ('spread', 'focus') if name in counts}
             same(result['controls'], counts['controls'], where)
             for control, total in counts['controls'].items():
                 bad, kind = tally(result['controls'][control], total, f'{where} {control}'), control.split('.')[0]
                 label = f'{where} {control}: {bad} of {total}'
                 if adapter != 'probe' and kind in SPREAD:
                     layer = 'global' if steps.layer_global(int(place.split()[1])) else 'local'
-                    if not at_least_one((adapter, control, layer, group_of(place, prompts)), spread, label):
+                    if not at_least_one((adapter, control, layer, group_of(place, prompts)),
+                                        enough['focus' if kind in FOCUS else 'spread'], label):
                         continue
-                if kind == 'a-tf32':
+                if kind in RARE:
                     # A weaker requirement: at least one place for each projection and row group.
                     needed[adapter, control, group_of(place, prompts)] = needed.get((adapter, control, group_of(place, prompts)), False) or bad > 0
                     if not bad:
@@ -379,12 +402,13 @@ def verdict(report):
             same(result['rounding'], counts['rounding'], where)
             for key, total in counts['rounding'].items():
                 row, label = result['rounding'][key], f'{where} rounding {key}'
-                same(row, ('permitted', 'expected', 'native', 'reference', 'controls'), label)
+                same(row, ('permitted', 'expected', 'factor', 'native', 'reference', 'controls'), label)
                 layer = int(place.split()[1]) if key != 'head' else None
                 names = ROUNDING[:2] if key == 'head' else rounding_controls(adapter, layer, key)
                 same(row['controls'], names, label)
                 numbers = [row['permitted'], row['native'], row['reference'], *row['controls'].values()]
                 if (any(type(value) is not int or not 0 <= value <= total for value in numbers)
+                        or type(row['factor']) is not float or not 0 < row['factor'] < math.inf
                         or not isinstance(row['expected'], (int, float)) or not 0 <= row['expected'] < row['permitted']+1
                         or steps.refusal(row['permitted']+1, row['expected']) > math.log(steps.REFUSAL)):
                     fail('wrong count: ' + label)
@@ -393,7 +417,8 @@ def verdict(report):
                         found.append(f"{side} {label}: {row[side]} of {total} values differ, {row['permitted']} permitted")
                 for control, count in row['controls'].items():
                     text = f"{label} {control}: {count} of {total} differ, {row['permitted']} permitted"
-                    limit = SUM_LIMIT if control == 'sum-bf16' else PARTIAL_LIMIT
+                    # The rounded sum must be expected to change at least twice as many values as are permitted.
+                    limit = min(SUM_LIMIT, factor_share(row['factor'])/2) if control == 'sum-bf16' else PARTIAL_LIMIT
                     kind = (adapter, control, key, group_of(place, prompts))
                     if at_least_one(kind, row['permitted'] < limit*total, text) and count <= row['permitted']:
                         found.append('accepted ' + text)

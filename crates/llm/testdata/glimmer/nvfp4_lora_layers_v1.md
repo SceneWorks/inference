@@ -1,6 +1,6 @@
 # Glimmer NVFP4 with LoRA and BF16 K/V: check of every layer on its own inputs, v1
 
-Status: **draft**, revised after an independent review of commit `14aef3c59`. It is not locked and nothing here is in force.
+Status: **draft**, revised after independent reviews of commits `14aef3c59` and `5a1dec61e`. It is not locked and nothing here is in force.
 No native result may be graded with it before the document and its code are reviewed and locked together
 (`nvfp4_lora_layers_v1.lock.json` holds their hashes) and the reference run of section 9 has passed.
 
@@ -100,9 +100,7 @@ Only the factor changes, from one rounding to three:
 
 The distance to a rounding midpoint is likewise reduced by `3u*abs(y)`.
 
-**Assumption 1 is weaker here.** W4A16 products run on tensor cores, and cuBLASLt runs the W4A4 products. NVIDIA documents neither the order nor the internal
-rounding of either. If they truncate or lean one way, correct code can exceed the count. The worst case `B` also assumes FP32 accumulation with round to nearest.
-The reference run uses PyTorch FP32 products, so it does not test this assumption.
+Both the count and the worst case `B` rest on an assumption about how the GPU accumulates products. Section 8 states it.
 
 Offline, random operands, shares of all values:
 
@@ -113,6 +111,8 @@ Offline, random operands, shares of all values:
 | 6,656 W4A4 | 4.4% | 0.03% | 26.4% | 70.9% |
 | 19,968 W4A4 | 6.1% | 0.02% | 25.7% | 81.5% |
 | 19,968 W4A4, strong cancellation | 34.8% | 0.24% | 26.1% | 96.8% |
+
+The rounded sum changes about a quarter of the values for most factors, but almost none when the factor is close to a power of two. Section 7 allows for that.
 
 The smallest places hold 768 values (`k_proj` or `v_proj`, three rows). In 200 draws the permitted count was at most 58, correct code
 changed at most 2 values and the rounded sum changed at least 174.
@@ -147,8 +147,8 @@ bound above refused both in every draw of 8 rows when the factor values had mean
 in none, so the fixture is not required to show them. The error of correct sums stayed below 7% of the bound on random, shifted and sparse operands. When the author sorted the columns by
 their products, one of 4 correct results at 19,968 inputs exceeded it, by a factor of 1.75. Random factors make such an order practically impossible.
 
-For places of three rows, `A` in BF16 was refused in all of 14,400 simulated places (ranks 2 to 16, three widths, normal and heavy-tailed inputs, and inputs with one dominant column). `A` in TF32 was missed in up to
-23% of those places at rank 2, and in none at ranks 8 and 16.
+A place of three rows has only six values of `h` at rank 2. In the author's 14,400 simulated places (ranks 2 to 16, three widths, normal and heavy-tailed inputs, and inputs with one dominant column) `A` in BF16 was
+refused every time, but the reviewer found 3 of 5,400 rank 2 places that missed it. `A` in TF32 was missed in up to 23% of the places at rank 2, and in none at ranks 8 and 16. So section 7 does not require either in every place.
 
 ### Two adapters
 
@@ -210,6 +210,25 @@ BF16 scores were refused on 55% to 58% of values at every key count.
 the weight, the output is that key's value whatever the precision. The number of effective keys, `1/sum(p^2)`, measures this. In a sweep at 161 and 2,048 keys, queries with two or more effective
 keys showed each defect on 7% to 86% of their values on average, and queries below 1.02 on at most 3%. Section 7 uses this. Real heads can concentrate, so long contexts also need the probe.
 
+**Upper limit for three versions.** `weights-bf16`, `tiles-bf16` and `numerator-bf16` round each weight, each 64-key sum or the numerator only once. If the values of a column have mean zero and spread `sigma`, that
+gives an error with standard deviation `r*sigma/sqrt(n)` for `n` effective keys. `r = 1.7e-3` is the root mean square of one relative BF16 rounding. The bound does not shrink with `n`: its score part is about `0.8*sigma*e`, and by Cauchy-Schwarz
+`e <= g(131)*3.87*sqrt(128) = 3.4e-4`, because normalized queries and keys have fixed lengths. So these versions vanish when `n` is large.
+
+- At 64 effective keys the error's standard deviation is 0.75 of the bound. The defect must also move the value across a BF16 rounding boundary. That gives about 2.5% refused values, or 25 of the 1,024 values of 8 queries.
+- At 500 it is 0.27 of the bound, which gives about 0.02 of those 1,024 values.
+
+On random operands with mean-zero values, the shares of refused values were:
+
+| Effective keys | `weights-bf16` | `tiles-bf16` | `numerator-bf16` |
+| --- | --- | --- | --- |
+| 32 to 64 | 9.4% | 6.8% | 3.6% |
+| 64 to 128 | 3.6% | 3.1% | 1.8% |
+| 128 to 256 | 1.4% | 1.5% | 0.8% |
+| 256 to 512 | 0.06% | 0.06% | 0.12% |
+| above 1,024 | 0 | 0 | 0 |
+
+Section 7 therefore uses 64. The other three versions build up over many keys or round the scores, and stayed visible at every count measured (4.8% or more above 1,024 keys).
+
 ### Long-context probe
 
 One extra native test calls the production attention code on prescribed operands, with 32 query heads, 2 key heads and no model weights. It covers the prompt path with its
@@ -254,7 +273,7 @@ row groups, and about 10.5 million attention values with two sums each at `5e-18
 ## 7. Broken versions that must be refused
 
 Each is the sealed step with one defect, run on the same operands in the same process. Each must have at least one refused value in **every** place where it applies, except as stated under "Exempt places".
-A nonfinite value is an error, not a refusal. "Full" and "fixture" name the adapters. `s = alpha/sqrt(r)`, and `short(t)` is `t` rounded to BF16.
+A nonfinite value of a broken version counts as refused. A nonfinite captured operand stops the run before anything is graded. "Full" and "fixture" name the adapters. `s = alpha/sqrt(r)`, and `short(t)` is `t` rounded to BF16.
 
 **Adapter.** Refused by the tests on `h` and `residual`. In each formula, `h = A x` and `residual = (B h) s` unless changed.
 
@@ -275,7 +294,7 @@ A nonfinite value is an error, not a refusal. "Full" and "fixture" name the adap
 | `b-from-other-layer` | `B` of layer `l+5`, or `l-5` where `l+5 > 51` | full |
 | `ranks-reversed` | rows of `A` in reverse order | full |
 | `factors-bf16` | `short(A)`, `short(B)` | full |
-| `a-bf16` | `short(A)` | full |
+| `a-bf16` | `short(A)` | full, see below |
 | `b-bf16` | `short(B)` | full |
 | `a-tf32` | `A` rounded to 11 significant bits | full, see below |
 
@@ -310,12 +329,15 @@ A plain exchange of `A` and `B` has the wrong shape and must be refused when the
 **Exempt places.** Some defects can leave a correct-looking result for a reason that lies in the operands. The exemption is computed from `y`, `p`, the queries and the keys, never from the
 result of the broken version. The report lists every exempt place with its counts. The same conditions apply to native operands.
 
-- `sum-bf16` is required where the permitted share is below 20%. It changed 23% to 29% of the values whatever the cancellation, while the permitted share grew from 4% to 52%.
+- `sum-bf16` is required where the permitted share is below 20% **and** below half of the share that the factor alone predicts. For the predicted share, take each of the 128 BF16 mantissas, spread the sums evenly over the values
+  that round to it, multiply by the factor, and count how often rounding first gives another BF16 result. It is 24% or more for 96% of all factors, 5.8% at 1.0003, 4.9% at 1.9995, and 0 at a power of two. Random sums matched the formula within 2 percentage points.
+  The rule was fixed from these numbers. Nobody read the scales of the checkpoint for it.
 - `partial-bf16` and `extra-adapter` are required where the permitted share is below 50%. Partial sums changed 69% of the values without cancellation and 99% with strong cancellation.
-- The six attention versions from `scores-bf16` to `mass-bf16` are required where at least 8 queries weigh two or more effective keys.
-- `a-tf32` is not required in every place: with three rows and rank 2, its error can stay below the bound by chance. The report lists the places that accept it.
+- `scores-bf16`, `running-bf16` and `mass-bf16` are required where at least 8 queries weigh two or more effective keys.
+- `weights-bf16`, `tiles-bf16` and `numerator-bf16` are required where at least 8 queries weigh 2 to 64 effective keys.
+- `a-bf16` and `a-tf32` are not required in every place: with three rows and rank 2, their error can stay below the bound by chance. The report lists the places that accept them. `factors-bf16` stays required everywhere.
 
-For each of these versions, **at least one place must be required** (for `a-tf32`: must refuse it) in each adapter, for each row group, and for each projection or attention kind (local or global) where it applies.
+For each of these versions, **at least one place must be required** (for `a-bf16` and `a-tf32`: must refuse it) in each adapter, for each row group, and for each projection or attention kind (local or global) where it applies.
 If not, the run fails. No other broken version has an exemption: the reviewer's question whether others need one was checked for each row of the tables.
 
 Offline results on random operands of the real widths and rank 2: scale `alpha/r`, factors of another layer, only `B` of another layer, reversed rank rows, doubled residual, BF16 residual, BF16
@@ -329,6 +351,9 @@ factors and a left-out adapter were each refused in 40 of 40 draws of eight rows
 - Projection rounding defects that change fewer values than the permitted count, and BF16 sums in exempt places.
 - BF16 attention steps in places where the heads concentrate. The probe tests the same code on other operands.
 - Rounding errors that all lean one way. The counts and the bounds with Azuma's inequality assume that they don't.
+- How the GPU accumulates. W4A16 products run on tensor cores, and cuBLASLt runs the W4A4 products. NVIDIA documents neither the order nor the internal rounding of either. The worst case `B` assumes FP32 accumulation with round to nearest.
+  If the hardware truncates or leans one way, correct code can exceed the count. The reference run uses PyTorch FP32 products, so it does not test this. `gemv_and_cublaslt_errors_stay_inside_the_glimmer_bound` in
+  `crates/llm/candle-llm/tests/nvfp4_gemv.rs` measures it on generated operands, with its limits fixed before the run.
 - The vision tower, batches, padding, verification blocks, draft models, sequential residency, the packed K/V modes, merged adapters and ranks above 16.
 - A capture that takes another code path. Capture splits the joint query and key normalization into separate steps. So the same job also runs each adapter
   **without** capture, and its logits and taps must equal the captured run's byte for byte. A Rust test already compares the two normalizations bit for bit.
@@ -337,6 +362,14 @@ factors and a left-out adapter were each refused in 40 of 40 draws of eight rows
 
 **Rehearsal first.** The same job runs the same code on the CUDA box with random weights of the real shapes. It shows that the code, the memory and the files work. Its numbers say nothing about the model.
 It passes when the report is complete and no correct step is refused. Broken versions that it accepts are published but do not fail it, because random weights may hide them. A rehearsal may be repeated. It needs no lock.
+Every layer has its own storage, the rest of the checkpoint's memory is reserved, and the job creates and checks a throwaway marker.
+
+A rehearsal does **not** cover:
+
+- downloading, checking and loading the checkpoint,
+- the vision tower: `projection` rows are random numbers,
+- the lock check and the persistent marker,
+- the sizes of real activations, so neither exemptions nor refusals of the real run can be predicted from it.
 
 **Then one reference run**, before any native run is graded. It needs the lock file with the hashes of this document and its code, and a passed rehearsal of the same files. It uses the PyTorch reference only.
 
@@ -345,13 +378,17 @@ It passes when the report is complete and no correct step is refused. Broken ver
 3. Every broken version is graded. **Each must be refused as section 7 says.**
 4. The probe's arithmetic runs in PyTorch under the same two conditions.
 
+**Order.** First both captures, their comparison without capture, the file, finiteness and chain checks, and the probe, whose operands are fixed. Then the marker. Then the captured steps, place by place. Each finished place is written to `places.jsonl` at once.
+
 The run publishes, for each place, the number of values refused, the rounding counts beside the permitted counts, the number of queries with two effective keys, the exempt places, the digest of every captured file and the ratio
 of residual to base for each target.
 
 **Time: 10 to 25 minutes of one GPU** for each of the two runs, confidence 60%. In campaign 11 one adapted pass over all seven cases took 3 to 49 seconds. No part of this new job has been timed. The deadline is 7,200 s.
 
-The reference run happens **once** for each version of this document. The child writes a marker on the runner before it grades the first value, and the job refuses to start while the marker exists. If a correct step is refused or a broken version is accepted, the check is rejected as written. No bound, position, seed or control changes. The next step is a new version with a new review.
-A run that stopped before it wrote the marker may be repeated.
+The reference run happens **once** for each version of this document. The child creates a marker on the runner before it grades the first model value. Only one process can create it: a second job that started at the same time stops there. No job starts while the marker exists. If a correct step is refused or a broken version is accepted, the check is rejected as written. No bound, position, seed or control changes. The next step is a new version with a new review.
+
+**A crash.** A run that stopped before it created the marker may be repeated; `repeat.json` says which case holds. A crash after the marker uses up the run, whatever its cause. The check is then not accepted, the finished places are published, and the next step is a new version of this document
+with a review, even if nothing in the method needs to change. That review sees the published places.
 
 ## 10. What native code must export
 

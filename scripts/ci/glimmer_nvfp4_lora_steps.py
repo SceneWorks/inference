@@ -10,7 +10,7 @@ import math
 
 from scripts.ci import glimmer_nvfp4_lora as tables
 from scripts.ci import glimmer_w4a8_steps as steps
-from scripts.ci.glimmer_w4a8_steps import MATH, TINY, U, bf16, differs, finite, gamma, power, refused, tally
+from scripts.ci.glimmer_w4a8_steps import MATH, TINY, U, bf16, differs, gamma, power, refused, tally
 
 LAMBDA = 9  # Azuma's bound: at most 2*exp(-40.5) for one value.
 WEIGHT_TILE = 1024  # Output rows of one decoded weight tile.
@@ -73,15 +73,15 @@ def rounding_limit(torch, exact, norm, k):
     return near, expected
 
 
-def rounding(torch, limit, norm, k, native, sealed, wrong):
+def rounding(torch, limit, norm, k, scale, native, sealed, wrong):
     exact = limit[0]
     target = bf16(torch, exact)
     permitted, expected = rounding_limit(torch, exact, norm, k)
 
     def count(value):
         return tally(differs(torch, value, target))[0]
-    return dict(permitted=permitted, expected=expected, native=count(native), reference=count(sealed),
-                controls={name: count(finite(value)) for name, value in wrong.items()})
+    return dict(permitted=permitted, expected=expected, factor=float(scale), native=count(native), reference=count(sealed),
+                controls={name: count(value) for name, value in wrong.items()})
 
 
 def broken_packs(torch, q, x, scale):
@@ -198,7 +198,7 @@ def check_adapter(torch, q, slots, adapter, layer, key, x, packed, native, refer
     native[key+'.route'] = tally(differs(torch, x[key], x[key+'.adapted']))
     reference.update(tests(h, residual, (base.float() + residual).bfloat16()))
     for name, wrong in broken_adapters(torch, q, slots, adapter, layer, key, source, packed).items():
-        controls[f'{name}.{key}'] = judge(torch, source, slot, *map(finite, wrong))
+        controls[f'{name}.{key}'] = judge(torch, source, slot, *wrong)
 
 
 # Section 5: attention
@@ -219,7 +219,7 @@ def scene(torch, q, k, v, start, window):
 
 
 def attention_limit(torch, *operands):
-    """The exact softmax attention, its bound, and the number of queries that weigh at least two keys."""
+    """The exact softmax attention, its bound, and how many queries weigh enough keys, and not too many (section 5)."""
     q, k, v, blocked, order = scene(torch, *operands)
     q, k, v = q.double(), k.double(), v.double()
     keys, dim = k.shape[1], k.shape[2]
@@ -238,8 +238,9 @@ def attention_limit(torch, *operands):
     bound = (spread + (1+total)*sums*(weights @ v.abs() + exact.abs())) / (1 - total - sums) + 4*U*exact.abs()
     # Terms below the FP32 range may be flushed: a weight, a normalized weight, a product, and their share of the mass.
     bound = bound + 4*keys*TINY*v.abs().amax(1, keepdim=True).clamp_min(1)
-    many = 1/weights.square().sum(-1) >= tables.SPREAD_KEYS
-    return (order(exact), order(bound)), tally(many)
+    keys = 1/weights.square().sum(-1)
+    many = keys >= tables.SPREAD_KEYS
+    return (order(exact), order(bound)), dict(spread=tally(many), focus=tally(many & (keys <= tables.FOCUS_KEYS)))
 
 
 def broken_attention(torch, *operands):
@@ -285,14 +286,14 @@ def check_span(q, ref, slots, adapter, x, layer, start, history):
         raise ValueError('the check does not cover every captured step')
     native = {key: tally(refused(torch, x[key], limit)) for key, limit in bounds.items()}
     reference = {key: tally(refused(torch, sealed[key], limit)) for key, limit in bounds.items()}
-    controls = {f'{name}.attention': tally(refused(torch, finite(value), bounds['attention']))
+    controls = {f'{name}.attention': tally(refused(torch, value, bounds['attention']))
                 for name, value in broken_attention(torch, *operands).items()}
     zero = sealed['attention'].clone()
     zero[:, :128] = 0
     controls['one-head.attention'] = tally(refused(torch, zero, bounds['attention']))
     if window:
         for key, wrong in steps.rounded_rope(q, ref, x, layer, start).items():
-            controls[f'rope-bf16.{key}'] = tally(refused(torch, finite(wrong), bounds[key]))
+            controls[f'rope-bf16.{key}'] = tally(refused(torch, wrong, bounds[key]))
     counts, adapted = {}, tables.targets(adapter)
     for key, module in tables.MODULES.items():
         name, packed = prefix + module, None
@@ -313,16 +314,16 @@ def check_span(q, ref, slots, adapter, x, layer, start, history):
         base = x[key+'.base'] if (layer, key) in adapted else x[key]
         native[key+'.base'] = tally(refused(torch, base, limit))
         reference[key+'.base'] = tally(refused(torch, sealed[key], limit))
-        controls[f'factor-missing.{key}'] = tally(refused(torch, finite(missing), limit))
+        controls[f'factor-missing.{key}'] = tally(refused(torch, missing, limit))
         if (layer, key) == tables.SKIP:
             controls[f'projection-skip.{key}'] = tally(refused(torch, torch.zeros_like(base), limit))
         if adapter == 'fixture' and (layer, key) == tables.EXTRA:
             extra = branch(x[tables.INPUT[key]], *slots[tables.LAYERS[-1], key])[1]
             wrong['extra-adapter'] = (sealed[key].float() + extra).bfloat16()
-        counts[key] = rounding(torch, limit, norm, operand.shape[1], base, sealed[key], wrong)
+        counts[key] = rounding(torch, limit, norm, operand.shape[1], scale, base, sealed[key], wrong)
         if (layer, key) in adapted:
             check_adapter(torch, q, slots, adapter, layer, key, x, packed, native, reference, controls)
-    return dict(native=native, reference=reference, controls=controls, rounding=counts, spread=spread)
+    return dict(native=native, reference=reference, controls=controls, rounding=counts, **spread)
 
 
 def check_head(q, ref, x):
@@ -337,18 +338,19 @@ def check_head(q, ref, x):
     def recover(value):
         return bf16(torch, (value.double()/cap).atanh() * cap/multiplier)
     norm = steps.rms_limit(torch, x['tap'], eps, weight, 0)
-    limit, size, wrong, missing = projection(torch, ref, 'lm_head', x['norm'].float(), factor(ref, 'lm_head', False))
+    scale = factor(ref, 'lm_head', False)
+    limit, size, wrong, missing = projection(torch, ref, 'lm_head', x['norm'].float(), scale)
     head, sealed, normed = recover(x['logits']), ref.linear(x['norm'], 'lm_head'), q.rms(x['tap'], eps, weight)
-    other = finite(logits(sealed, float(torch.tensor(multiplier).bfloat16())))
+    other = logits(sealed, float(torch.tensor(multiplier).bfloat16()))
     return dict(
         native=dict(norm=tally(refused(torch, x['norm'], norm)), head=tally(refused(torch, head, limit)),
                     logits=tally(steps.outside(x['logits'], steps.logit_limit(torch, head, multiplier, cap)))),
         reference=dict(norm=tally(refused(torch, normed, norm)), head=tally(refused(torch, sealed, limit)),
                        logits=tally(steps.outside(logits(sealed, multiplier), steps.logit_limit(torch, sealed, multiplier, cap)))),
-        controls={'norm-scaled.norm': tally(refused(torch, finite((normed.float()*(1+2**-7)).bfloat16()), norm)),
-                  'factor-missing.head': tally(refused(torch, finite(missing), limit)),
+        controls={'norm-scaled.norm': tally(refused(torch, (normed.float()*(1+2**-7)).bfloat16(), norm)),
+                  'factor-missing.head': tally(refused(torch, missing, limit)),
                   'multiplier-bf16.logits': tally(steps.outside(other, steps.logit_limit(torch, recover(other), multiplier, cap)))},
-        rounding=dict(head=rounding(torch, limit, size, x['norm'].shape[-1], head, sealed, wrong)))
+        rounding=dict(head=rounding(torch, limit, size, x['norm'].shape[-1], scale, head, sealed, wrong)))
 
 
 # Captured files
@@ -396,6 +398,15 @@ def verify_files(folder, adapter):
     return result
 
 
+def verify_finite(q, folder, adapter):
+    """An infinite or missing operand would make a bound meaningless."""
+    for name in tables.sizes(adapter):
+        case, place, *step = name.split('.')
+        stem, key = (f'{case}.{place}', '.'.join(step)) if step else (case, place)
+        if not bool(reader(q, folder, stem)(key, 1).isfinite().all()):
+            tables.fail('nonfinite capture: ' + name)
+
+
 def verify_chain(folder, adapter):
     """Each layer reads the output of the layer before, and media rows are the vision tower output."""
     for name, case in tables.frozen(adapter).items():
@@ -417,10 +428,9 @@ def verify_chain(folder, adapter):
                         tables.fail(f'the input of {name} row {row} is not the vision tower output')
 
 
-def check_capture(q, ref, slots, adapter, folder):
-    """Every place of one adapter."""
-    torch, result = q.torch, {}
-    verify_chain(folder, adapter)
+def check_capture(q, ref, slots, adapter, folder, publish):
+    """Every place of one adapter. publish(adapter, place, result) keeps each finished place."""
+    torch = q.torch
     for name, case in tables.frozen(adapter).items():
         tokens = torch.tensor(case['input_ids'] + case['forced_ids'], device=q.DEVICE)
         media, first = set(steps.media_rows(case)), reader(q, folder, f'{name}.0')('input', tables.WIDTHS['input'])
@@ -428,13 +438,13 @@ def check_capture(q, ref, slots, adapter, folder):
         for start, stop in tables.groups(case, tables.spans(adapter, name, 0)):
             text = [row for row in range(start, stop) if row not in media]
             if text:
-                result[f'{name} embedding {start}-{stop}'] = dict(
-                    steps.check_embedding(q, ref, first[[rows.index(row) for row in text]], tokens[text]), rounding={})
+                publish(adapter, f'{name} embedding {start}-{stop}', dict(
+                    steps.check_embedding(q, ref, first[[rows.index(row) for row in text]], tokens[text]), rounding={}))
         read, count = reader(q, folder, name), steps.predictors(case)
         x = dict(norm=read('head.norm', tables.WIDTHS['input']), logits=read('logits', tables.VOCABULARY),
                  tap=reader(q, folder, f'{name}.{tables.DECODER_LAYERS-1}')('tap', tables.WIDTHS['tap'])[-count:])
         for start, stop in tables.head_groups(case):
-            result[f'{name} head {start}-{stop}'] = check_head(q, ref, {key: value[start:stop] for key, value in x.items()})
+            publish(adapter, f'{name} head {start}-{stop}', check_head(q, ref, {key: value[start:stop] for key, value in x.items()}))
         for layer in tables.layers(adapter, name):
             x = load(q, folder, adapter, name, layer)
             history = tuple(x[key].reshape(len(x[key]), -1, 128) for key in tables.HISTORY)
@@ -443,9 +453,8 @@ def check_capture(q, ref, slots, adapter, folder):
                 at = saved.index(start)
                 part = {key: value[start:stop] if key in tables.HISTORY else value if key.endswith('.globals')
                         else value[at:at+stop-start] for key, value in x.items()}
-                result[f'{name} {layer} {start}-{stop}'] = check_span(q, ref, slots, adapter, part, layer, start, history)
+                publish(adapter, f'{name} {layer} {start}-{stop}', check_span(q, ref, slots, adapter, part, layer, start, history))
             print(f'checked {adapter} {name} layer {layer}', flush=True)
-    return result
 
 
 # The probe of section 5
@@ -460,9 +469,9 @@ def probe_operands(torch, device, name):
     return torch.zeros((max(tables.PROBE_ROWS), 32, 128), device=device).bfloat16(), ((raw[0] - 127.5)/64).bfloat16(), values.bfloat16(), window
 
 
-def check_probe(q, attend):
+def check_probe(q, attend, publish):
     """attend(q, k, v, start, window) returns the BF16 attention of consecutive query rows."""
-    torch, result = q.torch, {}
+    torch = q.torch
     for name in tables.PROBE:
         queries, k, v, window = probe_operands(torch, q.DEVICE, name)
         for rows in tables.PROBE_ROWS:
@@ -480,14 +489,13 @@ def check_probe(q, attend):
             wrong['window-short'] = attention_limit(torch, queries[:rows], k, v, len(k)-rows, keys-1)[0][0]
             controls = {}
             for control in tables.probe_controls(name):
-                value = finite(wrong[control])[-1]
+                value = wrong[control][-1]
                 if name.startswith('exact'):
                     controls[control] = tally(differs(torch, bf16(torch, value.double()), mean))
                 else:
                     controls[control] = tally(refused(torch, value[None], tuple(part[-1:] for part in limit)))
-            result[f'{name} {rows}'] = dict(native=tests(attend(*operands)), reference=tests(sealed_probe(q, *operands)),
-                                            controls=controls, rounding={})
-    return result
+            publish('probe', f'{name} {rows}', dict(native=tests(attend(*operands)), reference=tests(sealed_probe(q, *operands)),
+                                                    controls=controls, rounding={}))
 
 
 def sealed_probe(q, queries, k, v, start, window):

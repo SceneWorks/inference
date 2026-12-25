@@ -176,8 +176,8 @@ def verify_full_factors(factors):
 
 
 def random_model(text, random):
-    """Random NVFP4 language weights of the real shapes. All layers share one set of projections, to save memory."""
-    weights, scalars, formats, shared = {}, {}, {}, {}
+    """Random NVFP4 language weights of the real shapes. Every layer has its own storage, as in the checkpoint."""
+    weights, scalars, formats = {}, {}, {}
 
     def packed(name, outputs, inputs, algorithm, size):
         weights[name + '.weight'] = torch.randint(0, 256, (outputs, inputs//2), generator=random, device=bf16.DEVICE).byte()
@@ -195,17 +195,9 @@ def random_model(text, random):
     packed('lm_head', tables.VOCABULARY, hidden, 'W4A16_NVFP4', .2)
     for layer in range(tables.DECODER_LAYERS):
         for key in tables.MODULES:
-            name = tables.name_of(layer, key)
-            if layer:
-                first = tables.name_of(0, key)
-                for table in (weights, scalars):
-                    table.update({name + full[len(first):]: value for full, value in list(table.items()) if full.startswith(first + '.')})
-                formats[name] = formats[first]
-            else:
-                packed(name, *tables.shape_of(key), 'NVFP4' if key in tables.PACKED else 'W4A16_NVFP4', .15)
+            packed(tables.name_of(layer, key), *tables.shape_of(key), 'NVFP4' if key in tables.PACKED else 'W4A16_NVFP4', .15)
         for part in ('input_layernorm', 'post_attention_layernorm', 'pre_feedforward_layernorm', 'post_feedforward_layernorm'):
-            name = f'{fmt.LANGUAGE}{layer}.{part}.weight'
-            weights[name] = shared.setdefault(part, .1*torch.randn(hidden, generator=random, device=bf16.DEVICE).bfloat16())
+            weights[f'{fmt.LANGUAGE}{layer}.{part}.weight'] = .1*torch.randn(hidden, generator=random, device=bf16.DEVICE).bfloat16()
     weights['model.language_model.norm.weight'] = (1 + .1*torch.randn(hidden, generator=random, device=bf16.DEVICE)).bfloat16()
     return dict(text_config=text, vision_config={}, quantization_config=dict(quantized_layers=formats)), weights, scalars
 
@@ -216,10 +208,14 @@ def random_media(self, item):
     return torch.randn((rows, tables.WIDTHS['input']), generator=random, device=bf16.DEVICE).bfloat16()
 
 
-def grade(cfg, weights, scalars, folders, work, started):
-    """Capture and check both adapters, then the probe. `started` runs before the first value is graded."""
+def grade(cfg, weights, scalars, folders, work, started, publish):
+    """Capture both adapters and run the probe, then call `started` once and check every place.
+
+    Everything that can fail without a graded model value happens before `started`. publish(adapter, place, result) keeps
+    each finished place.
+    """
     parts = cfg, weights, torch.bfloat16, tables.BUILD, tables.MODE, scalars
-    ref, report, files, ratios, passes = quant.QuantReference(*parts), {}, {}, {}, 0
+    ref, files, ratios, factors, passes = quant.QuantReference(*parts), {}, {}, {}, 0
     for adapter in tables.ADAPTERS:
         slots, folder = load_slots(folders[adapter], adapter), work / adapter
         folder.mkdir()
@@ -235,18 +231,40 @@ def grade(cfg, weights, scalars, folders, work, started):
         if capture.used_slots != set(slots) or plain.used_slots != set(slots):
             tables.fail('not every adapter factor was used')
         files[adapter] = check.verify_files(folder, adapter)
-        short = {(layer, key): slots[tables.name_of(layer, key)] for layer, key in tables.targets(adapter)}
-        started()
-        report[adapter] = check.check_capture(quant, ref, short, adapter, folder)
+        check.verify_finite(quant, folder, adapter)
+        check.verify_chain(folder, adapter)
+        factors[adapter] = {(layer, key): slots[tables.name_of(layer, key)] for layer, key in tables.targets(adapter)}
         ratios[adapter] = {}
         for layer, key in tables.targets(adapter):
             read = check.reader(quant, folder, f'short.{layer}')
             base, residual = (read(f'{key}.{plane}', tables.shape_of(key)[0]).double().square().mean().sqrt().item() for plane in ('base', 'residual'))
             ratios[adapter][f'{layer}.{key}'] = residual/base
-        shutil.rmtree(folder)
+        del capture, plain, slots
+    check.check_probe(quant, lambda *operands: check.sealed_probe(quant, *operands), publish)
     started()
-    report['probe'] = check.check_probe(quant, lambda *operands: check.sealed_probe(quant, *operands))
-    return dict(places=report, files=files, residual_to_base=ratios, passes=passes)
+    for adapter in tables.ADAPTERS:
+        check.check_capture(quant, ref, factors[adapter], adapter, work / adapter, publish)
+        shutil.rmtree(work / adapter)
+    return dict(files=files, residual_to_base=ratios, passes=passes)
+
+
+def publisher(path, report):
+    """Append each finished place to a file, so that a later crash cannot lose it."""
+    def publish(adapter, place, result):
+        report.setdefault(adapter, {})[place] = result
+        with path.open('a', encoding='ascii') as stream:
+            stream.write(json.dumps(dict(adapter=adapter, place=place, result=result), allow_nan=False) + '\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+    return publish
+
+
+def mark(path, run):
+    """Use up the one reference run. Only one process can create the marker."""
+    with path.open('xb') as stream:
+        stream.write(json.dumps(run).encode('ascii'))
+        stream.flush()
+        os.fsync(stream.fileno())
 
 
 @torch.inference_mode()
@@ -268,32 +286,31 @@ def main(plan_path, paths_path, out):
     torch.use_deterministic_algorithms(True)
     torch.cuda.set_per_process_memory_fraction(policy['childGpuCapBytes'] / info.total_memory, device)
     torch.cuda.reset_peak_memory_stats(device)
-    full, marker = out / 'full-adapter', paths['marker'] and Path(paths['marker'])
+    full = out / 'full-adapter'
     if tables.generate(full) != tables.FULL_DIGEST:
         tables.fail('the generated adapter differs from its registered digest')
-
-    def started():
-        # After this the one reference run is used up, whatever happens next.
-        if marker is not None and not marker.exists():
-            with marker.open('xb') as stream:
-                stream.write(json.dumps(plan['source']).encode('ascii'))
-                stream.flush()
-                os.fsync(stream.fileno())
+    reserve = None
     if plan['request']['rehearsal']:
         text = json.loads((fmt.DATA / 'geometry.json').read_bytes())['publisher'][tables.BUILD]['config']['text_config']
         cfg, weights, scalars = random_model(text, torch.Generator(device).manual_seed(1))
         Capture.project = adapted.AdaptedReference.project = random_media
+        # The vision tower is not built, so its memory is reserved instead.
+        missing = plan['model']['live_tensor_bytes'] - torch.cuda.memory_allocated()
+        reserve = torch.empty(max(0, missing), dtype=torch.uint8, device=device)
     else:
         cfg, weights, scalars, _, _ = quant.checkpoint(Path(paths['snapshot']), plan['model'], plan['bf16_model'], plan['source']['revision'])
     loaded = torch.cuda.memory_allocated()
     work = out / 'capture'
     work.mkdir()
-    result = grade(cfg, weights, scalars, dict(fixture=fmt.DATA / 'peft/nvfp4', full=full), work, started)
+    places = {}
+    result = grade(cfg, weights, scalars, dict(fixture=fmt.DATA / 'peft/nvfp4', full=full), work,
+                   lambda: mark(Path(paths['marker']), paths['run']), publisher(out / 'places.jsonl', places))
+    del reserve
     passes = result.pop('passes')
     shutil.rmtree(work)
     shutil.rmtree(full)
     torch.cuda.synchronize()
-    write(out / 'report.json', dict(schema=tables.SCHEMA, **result))
+    write(out / 'report.json', dict(schema=tables.SCHEMA, places=places, **result))
     write(out / 'device.json', dict(
         uuid=uuid, ordinal=torch.cuda.current_device(), visible=torch.cuda.device_count(), name=info.name, torch=str(torch.__version__),
         cuda=torch.version.cuda, compute_capability=list(cap), total_bytes=info.total_memory, passes=passes, tensor_count=len(weights),

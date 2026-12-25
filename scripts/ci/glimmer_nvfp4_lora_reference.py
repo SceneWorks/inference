@@ -31,7 +31,12 @@ WORKFLOW = f'.github/workflows/{SELECTION}.yml'
 CHILD = 'scripts/ci/glimmer_nvfp4_lora_model.py'
 OWN = (tables.DOCUMENT, WORKFLOW, CHILD, 'scripts/ci/glimmer_nvfp4_lora.py', 'scripts/ci/glimmer_nvfp4_lora_steps.py',
        'scripts/ci/glimmer_nvfp4_lora_reference.py', 'scripts/tests/test_glimmer_nvfp4_lora.py')
-CLOSURE = tuple(dict.fromkeys((*OWN, 'scripts/ci/glimmer_w4a8_steps.py', 'scripts/ci/glimmer_w4a8_components.py', *adapter.CLOSURE)))
+# Everything the job computes with, reads or is guarded by. A test compares this with the imports and the files it opens.
+CLOSURE = tuple(dict.fromkeys((
+    *OWN, *(f'scripts/ci/{name}.py' for name in (
+        'glimmer_w4a8_steps', 'glimmer_w4a8_components', 'glimmer_quant_native', 'glimmer_pass_rules_rows',
+        'model_proof_inputs')),
+    'scripts/ci/model-input-readers.json', bf16.MODEL_FILES, *adapter.CLOSURE, *quant.CLOSURE, *bf16.CLOSURE)))
 LOCK = ROOT / 'crates/llm/testdata/glimmer/nvfp4_lora_layers_v1.lock.json'
 FIELDS = {'selection', 'source_sha', 'gpu', 'download_missing', 'rehearsal'}
 DEADLINE = 7200
@@ -86,14 +91,19 @@ def rehearsal_path(ledger, files):
     return ledger / f'nvfp4-lora-rehearsal-{quant.plan_sha256(files)}.json'
 
 
-def unused(request, ledger, files):
-    """The marker that the child writes before it grades the first value."""
+def unused(request, ledger, files, work):
+    """The marker that the child creates before it grades the first model value. A rehearsal uses a throwaway one."""
     if request['rehearsal']:
-        return None
+        return work / 'marker.json'
     marker = marker_path(ledger, files)
     if marker.exists():
         raise ValueError('the one reference run of this document is used up')
     return marker
+
+
+def used_up(marker, run):
+    """Whether this run created the marker. Another run may have created it first."""
+    return marker is not None and marker.exists() and json.loads(marker.read_bytes()) == run
 
 
 def plan(request, source):
@@ -166,8 +176,9 @@ def execute(document):
     out = owned_output(temp / f'{SELECTION}-{run_id}-{attempt}', temp)
     ledger, files, marker = custody.parent(os.environ), document['files'], None
     rehearsed = rehearsal_path(ledger, files)
+    run = dict(source=source, run_id=run_id, run_attempt=attempt)
     try:
-        marker = unused(request, ledger, files)
+        marker = unused(request, ledger, files, work)
         if request['rehearsal']:
             rehearsed.unlink(missing_ok=True)
         elif not rehearsed.exists():
@@ -175,7 +186,7 @@ def execute(document):
         snapshot = None if request['rehearsal'] else quant.stage(document['model'])
         write(work / 'plan.json', document)
         write(work / 'policy.json', document['policy'])
-        write(work / 'paths.json', dict(snapshot=snapshot and str(snapshot), marker=marker and str(marker)))
+        write(work / 'paths.json', dict(snapshot=snapshot and str(snapshot), marker=str(marker), run=run))
         env = offline_environment()
         for key in ('HF_TOKEN_PATH', 'HF_HOME', 'HF_MODULES_CACHE', 'HF_HUB_CACHE', 'PYTORCH_NO_CUDA_MEMORY_CACHING',
                     'PYTORCH_CUDA_ALLOC_CONF', 'TORCH_ALLOW_TF32_CUBLAS_OVERRIDE'):
@@ -185,6 +196,8 @@ def execute(document):
         supervision = guarded(argv, 'candle-cuda', load_policy(work / 'policy.json'), work, env, label='nvfp4-lora')
         device, report = (json.loads((out / name).read_bytes()) for name in ('device.json', 'report.json'))
         verify_execution(document, device, supervision, argv)
+        if not used_up(marker, run):
+            raise ValueError('the child graded values without its marker')
         if snapshot is not None:
             quant.verify_source_bytes(snapshot, document['model'], runner_hub_cache({}).resolve())
         if plan(request, source) != document:
@@ -199,7 +212,7 @@ def execute(document):
         if wrong := blockers(request, found):
             raise ValueError(f'the check failed {len(wrong)} times: {wrong[0]}')
         if request['rehearsal']:
-            write(rehearsed, dict(source=source, run_id=run_id, run_attempt=attempt))
+            write(rehearsed, run)
     except Exception as error:
         failure = out / 'unaccepted.json'
         coordinate = f'{source}/{run_id}/{attempt}'
@@ -207,8 +220,8 @@ def execute(document):
             write_unaccepted_record(failure, kind=SELECTION, coordinate=coordinate, error=error)
         else:
             write(failure, dict(accepted=False, kind=SELECTION, coordinate=coordinate, failure=type(error).__name__, message=str(error)[:2000]))
-        # Section 9: a run may be repeated only if it graded no value.
-        write(out / 'repeat.json', dict(graded=bool(marker is not None and marker.exists())))
+        # Section 9: a reference run may be repeated only if it did not create the marker.
+        write(out / 'repeat.json', dict(rehearsal=request['rehearsal'], marker_created=used_up(marker, run)))
         raise
     finally:
         for name in ('capture', 'full-adapter'):

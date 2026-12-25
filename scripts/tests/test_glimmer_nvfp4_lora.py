@@ -1,4 +1,5 @@
 """NVFP4 LoRA layer check: tables, adapter file, verdict, request, and synthetic arithmetic (SW-7687)."""
+import ast
 from copy import deepcopy
 import hashlib
 import importlib.util
@@ -34,10 +35,9 @@ def passing():
             result['rounding'] = {}
             for key, total in counts['rounding'].items():
                 names = tables.ROUNDING[:2] if key == 'head' else tables.rounding_controls(adapter, int(place.split()[1]), key)
-                result['rounding'][key] = dict(permitted=total//20, expected=total/250, native=1, reference=0,
+                result['rounding'][key] = dict(permitted=total//20, expected=total/250, factor=.3, native=1, reference=0,
                                                controls=dict.fromkeys(names, total//4))
-            if 'spread' in counts:
-                result['spread'] = [counts['spread'], counts['spread']]
+            result.update({name: [counts[name]]*2 for name in ('spread', 'focus') if name in counts})
             report[adapter][place] = result
     return report
 
@@ -151,6 +151,7 @@ class Tables(unittest.TestCase):
         place = 'short 26 156-161'
         for change in (lambda r: r['native'].pop('tap'), lambda r: r['native']['tap'].__setitem__(1, 7), lambda r: r['controls'].popitem(),
                        lambda r: r['rounding'].pop('q'), lambda r: r['rounding']['q'].update(expected=1e9), lambda r: r.pop('spread'),
+                       lambda r: r.pop('focus'), lambda r: r['rounding']['q'].update(factor=0.), lambda r: r['rounding']['q'].pop('factor'),
                        lambda r: r['native']['tap'].__setitem__(0, True), lambda r: r['rounding']['q']['controls'].popitem()):
             with self.assertRaisesRegex(ValueError, 'layer check'):
                 self.edited('full', place, change)
@@ -164,18 +165,27 @@ class Tables(unittest.TestCase):
 
         def cancel(row, share):
             row['rounding']['q'].update(permitted=int(share*total), controls={'sum-bf16': 1, 'partial-bf16': int(share*total)+1})
-        found, exempt = self.edited('full', place, lambda r: cancel(r, .3))
+        found, exempt = self.edited('full', place, lambda r: cancel(r, .15))
         self.assertEqual((found, len(exempt)), ([], 1))
         self.assertIn('sum-bf16', exempt[0])
-        self.assertEqual(len(self.edited('full', place, lambda r: cancel(r, .19))[0]), 1)
+        self.assertEqual(len(self.edited('full', place, lambda r: cancel(r, .12))[0]), 1)
 
-        def concentrate(row, many):
-            row['spread'][0] = many
-            for name in tables.SPREAD:
+        def concentrate(row, many, names=tables.SPREAD):
+            row['spread'][0] = row['focus'][0] = many
+            for name in names:
                 row['controls'][name + '.attention'][0] = 0
+
+        def diffuse(row, many):
+            concentrate(row, many, tables.FOCUS)
+            row['spread'][0] = row['spread'][1]
         found, exempt = self.edited('full', place, lambda r: concentrate(r, 7))
         self.assertEqual((found, len(exempt)), ([], 6))
         self.assertEqual(len(self.edited('full', place, lambda r: concentrate(r, 8))[0]), 6)
+        # Weights spread over very many keys hide the three versions with one rounding, and no other.
+        found, exempt = self.edited('full', place, lambda r: diffuse(r, 7))
+        self.assertEqual((found, len(exempt)), ([], 3))
+        self.assertEqual(len(self.edited('full', place, lambda r: diffuse(r, 8))[0]), 3)
+        self.assertEqual(len(self.edited('full', place, lambda r: (diffuse(r, 0), r['controls']['mass-bf16.attention'].__setitem__(0, 0)))[0]), 1)
 
         def everywhere(report):
             for name, row in report['full'].items():
@@ -186,14 +196,35 @@ class Tables(unittest.TestCase):
         self.assertEqual(len(found), 24)  # Six versions, two attention kinds, two row groups.
         self.assertTrue(all(line.startswith('no required place') for line in found))
 
-    def test_tf32_factor_needs_one_place_of_each_projection_and_row_group(self):
-        def zero(report, keep):
+    def test_a_factor_hides_the_rounded_sum_only_near_a_power_of_two(self):
+        for factor, share in ((1., 0.), (4., 0.), (1.0003, .058), (1.9995, .049), (1.5, .2765), (.3, .247)):
+            self.assertAlmostEqual(tables.factor_share(factor), share, places=3)
+        place = 'short 26 156-161'
+        total = tables.expected('full')[place]['rounding']['q']
+
+        def near(row, factor):
+            row['rounding']['q'].update(factor=factor, permitted=int(.064*total), controls={'sum-bf16': int(.057*total), 'partial-bf16': total//2})
+        found, exempt = self.edited('full', place, lambda r: near(r, 1.0003))
+        self.assertEqual((found, len(exempt)), ([], 1))
+        self.assertEqual(len(self.edited('full', place, lambda r: near(r, 1.3))[0]), 1)
+
+        def everywhere(report):
             for name, row in report['full'].items():
-                if 'a-tf32.down' in row['controls'] and name not in keep:
+                if 'q' in row['rounding']:
                     report['full'][name] = row = deepcopy(row)
-                    row['controls']['a-tf32.down'][0] = 0
-        self.assertEqual(self.verdict(lambda r: zero(r, ('short 4 153-156', 'short 9 156-161')))[0], [])
-        self.assertEqual(len(self.verdict(lambda r: zero(r, ('short 4 153-156',)))[0]), 1)
+                    row['rounding']['q']['factor'] = 1.
+        self.assertEqual(self.verdict(everywhere)[0], [f'no required place: full sum-bf16 q {group}' for group in ('one-token rows', 'prompt rows')])
+
+    def test_a_rounded_factor_needs_one_place_of_each_projection_and_row_group(self):
+        def zero(report, control, keep):
+            for name, row in report['full'].items():
+                if control in row['controls'] and name not in keep:
+                    report['full'][name] = row = deepcopy(row)
+                    row['controls'][control][0] = 0
+        for control in ('a-tf32.down', 'a-bf16.down'):
+            self.assertEqual(self.verdict(lambda r: zero(r, control, ('short 4 153-156', 'short 9 156-161')))[0], [])
+            self.assertEqual(len(self.verdict(lambda r: zero(r, control, ('short 4 153-156',)))[0]), 1)
+        self.assertEqual(len(self.verdict(lambda r: zero(r, 'factors-bf16.down', ('short 4 153-156', 'short 9 156-161')))[0]), 102)
 
 
 def request(**change):
@@ -222,25 +253,51 @@ class Request(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'locked'):
                     controller.require_lock(request(), files | {tables.DOCUMENT: '0'*64})
             marker = controller.marker_path(ledger, files)
-            self.assertIsNone(controller.unused(request(rehearsal=True), ledger, files))
-            self.assertEqual(controller.unused(request(), ledger, files), marker)
-            marker.write_bytes(b'{}')
+            work, run = ledger / 'work', dict(source=SOURCE, run_id=1, run_attempt=1)
+            self.assertEqual(controller.unused(request(rehearsal=True), ledger, files, work).parent, work)
+            self.assertEqual(controller.unused(request(), ledger, files, work), marker)
+            self.assertFalse(controller.used_up(None, run) or controller.used_up(marker, run))
+            marker.write_text(json.dumps(run))
+            self.assertTrue(controller.used_up(marker, run))
+            self.assertFalse(controller.used_up(marker, run | dict(run_id=2)))
             with self.assertRaisesRegex(ValueError, 'used up'):
-                controller.unused(request(), ledger, files)
+                controller.unused(request(), ledger, files, work)
             # Changed code does not give a second run of the same document.
             with self.assertRaisesRegex(ValueError, 'used up'):
-                controller.unused(request(), ledger, files | {controller.CHILD: '0'*64})
+                controller.unused(request(), ledger, files | {controller.CHILD: '0'*64}, work)
 
     def test_only_a_refused_correct_step_fails_a_rehearsal(self):
         found = ['native full x: 1 of 2 values refused', 'reference full x: 1 of 2 values refused', 'accepted full x: 0 of 2', 'no required place: full']
         self.assertEqual(controller.blockers(request(rehearsal=True), found), found[:2])
         self.assertEqual(controller.blockers(request(), found), found)
 
-    def test_registered_caller_and_closure(self):
-        files = controller.closure()
-        for name in (tables.DOCUMENT, controller.CHILD, controller.WORKFLOW, 'scripts/ci/glimmer_nvfp4_lora_steps.py',
-                     'scripts/ci/glimmer_w4a8_steps.py', 'scripts/ci/glimmer_adapter_reference_model.py'):
+    def test_the_lock_holds_every_direct_helper_and_every_file_read(self):
+        files, names = controller.closure(), 'glimmer_w4a8_steps glimmer_w4a8_components glimmer_quant_reference_model glimmer_adapter_reference_model glimmer_reference_model'
+        users = [name for name in controller.OWN if name.startswith('scripts/ci/')] + [f'scripts/ci/{name}.py' for name in names.split()]
+        needed = set(users)
+        for user in users:
+            for node in ast.walk(ast.parse((ROOT / user).read_text(encoding='utf-8'))):
+                modules = [f'{node.module}.{alias.name}' for alias in node.names] + [node.module] if isinstance(node, ast.ImportFrom) else []
+                needed |= {path for path in (module.replace('.', '/') + '.py' for module in modules) if (ROOT / path).is_file()}
+        self.assertEqual(needed - set(files), set())
+        # The data files that planning and the tables open.
+        code = ('import json, os, sys\nopened = set()\n'
+                'sys.addaudithook(lambda event, args: opened.add(str(args[0])) if event == "open" else None)\n'
+                'from scripts.ci import glimmer_nvfp4_lora_reference as c\n'
+                'c.repository_identity = lambda source: source\n'
+                f'c.plan({request(rehearsal=True)!r}, {SOURCE!r})\nc.tables.frozen("fixture")\n'
+                'names = {os.path.relpath(name).replace(os.sep, "/") for name in opened if os.path.isabs(name) and name.startswith(os.getcwd() + os.sep)}\n'
+                'print(json.dumps(sorted(name for name in names if not name.endswith((".py", ".pyc")))))')
+        result = subprocess.run([sys.executable, '-c', code], cwd=ROOT, capture_output=True, text=True, encoding='utf-8')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        opened = set(json.loads(result.stdout)) - {controller.CALLER}  # The lock holds only the registered blocks of this one.
+        self.assertIn('crates/llm/testdata/glimmer/reference_inputs.json', opened)
+        self.assertEqual(opened - set(files), set())
+        for name in ('.github/requirements/real-weights-sensenova-loop-reference-windows-x64-py312.txt',
+                     'crates/llm/testdata/glimmer/geometry_image_patches.bin', 'crates/llm/testdata/glimmer/geometry_video_patches.bin'):
             self.assertIn(name, files)
+
+    def test_registered_caller(self):
         text = (ROOT / controller.CALLER).read_text(encoding='utf-8')
         controller.caller_route(text)
         for old, new in ((f'uses: ./{controller.WORKFLOW}', 'uses: ./other.yml'), (f', {controller.SELECTION},', ',')):
@@ -329,11 +386,45 @@ class Synthetic(unittest.TestCase):
         cls.folders = dict(fixture=cls.root / 'fixture', full=cls.root / 'full')
 
     def run_child(self):
-        calls = []
+        # Each finished place is on disk, the probe comes before the marker and no model value does.
+        events, places = [], {}
         with tempfile.TemporaryDirectory() as tmp, self.torch.inference_mode():
-            result = self.child.grade(*self.model, self.folders, Path(tmp), lambda: calls.append(1))
-        self.assertEqual(len(calls), 3)
-        return result
+            log = Path(tmp) / 'places.jsonl'
+            publish = self.child.publisher(log, places)
+
+            def record(adapter, *place):
+                events.append(adapter)
+                publish(adapter, *place)
+            result = self.child.grade(*self.model, self.folders, Path(tmp), lambda: events.append('marker'), record)
+            lines = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(events.count('marker'), 1)
+        self.assertEqual(set(events[:events.index('marker')]), {'probe'})
+        self.assertNotIn('probe', events[events.index('marker'):])
+        self.assertEqual({(line['adapter'], line['place']): line['result'] for line in lines},
+                         {(adapter, place): row for adapter, rows in places.items() for place, row in rows.items()})
+        return result | dict(places=places)
+
+    def test_only_one_process_can_use_up_the_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / 'marker.json'
+            self.child.mark(marker, dict(run_id=1))
+            with self.assertRaises(FileExistsError):
+                self.child.mark(marker, dict(run_id=2))
+            self.assertEqual(json.loads(marker.read_bytes()), dict(run_id=1))
+
+    def test_every_layer_has_its_own_storage(self):
+        tensors = [value for name, value in self.model[1].items() if value.dim() > 1]
+        self.assertEqual(len({value.data_ptr() for value in tensors}), len(tensors))
+
+    def test_a_nonfinite_broken_version_counts_as_refused(self):
+        torch, check = self.torch, self.check
+        exact, bad = torch.ones(3, 4, dtype=torch.float64), torch.tensor([math.nan, math.inf, -math.inf, 5.]).expand(3, 4)
+        self.assertEqual(steps.tally(steps.refused(torch, bad, (exact, exact*0))), [12, 12])
+        a, b = torch.ones(2, 6)*.1, torch.ones(4, 2)*.1
+        x = torch.ones(3, 6).bfloat16()
+        self.assertEqual(check.judge(torch, x, (a, b, 1.), torch.full((3, 2), math.nan), torch.full((3, 4), math.nan)), [12, 12])
+        row = check.rounding(torch, (exact, exact*0), exact, 6, 1.5, exact.bfloat16(), exact.bfloat16(), {'sum-bf16': bad})
+        self.assertEqual(row['controls']['sum-bf16'], 12)
 
     def test_sealed_steps_pass_and_every_broken_version_is_refused(self):
         result = self.run_child()
@@ -401,6 +492,14 @@ class Synthetic(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     self.check.verify_chain(folder, 'fixture')
                 (folder / name).write_bytes(data)
+            self.check.verify_finite(self.q, folder, 'fixture')
+            for name, value in (('short.5.residual', 'bfloat16'), ('short.0.gate.residual', 'float32'), ('image.head.norm', 'bfloat16')):
+                data = (folder / name).read_bytes()
+                raw = self.child.raw(self.torch.tensor([math.inf], dtype=getattr(self.torch, value)))
+                (folder / name).write_bytes(raw + data[len(raw):])
+                with self.assertRaisesRegex(ValueError, 'nonfinite capture: ' + name):
+                    self.check.verify_finite(self.q, folder, 'fixture')
+                (folder / name).write_bytes(data)
             (folder / 'short.5.input').write_bytes(b'')
             with self.assertRaisesRegex(ValueError, 'wrong-sized'):
                 self.check.verify_files(folder, 'fixture')
@@ -432,10 +531,13 @@ class Synthetic(unittest.TestCase):
         v = torch.arange(4*2*128).reshape(4, 2, 128).float()
         operands = q.bfloat16(), k.bfloat16(), v.bfloat16(), 3, None
         limit, spread = check.attention_limit(torch, *operands)
-        self.assertEqual(spread, [32, 32])
+        self.assertEqual(spread, dict(spread=[32, 32], focus=[32, 32]))
         self.assertFalse(steps.refused(torch, check.sealed_probe(self.q, *operands), limit).any())
         q[..., 0], k[1] = 100., k[2]
-        self.assertEqual(check.attention_limit(torch, q.bfloat16(), k.bfloat16(), v.bfloat16(), 3, None)[1], [0, 32])
+        self.assertEqual(check.attention_limit(torch, q.bfloat16(), k.bfloat16(), v.bfloat16(), 3, None)[1], dict(spread=[0, 32], focus=[0, 32]))
+        many = torch.zeros(1, 32, 128).bfloat16(), torch.zeros(65, 2, 128).bfloat16(), torch.ones(65, 2, 128).bfloat16(), 64
+        self.assertEqual(check.attention_limit(torch, *many, None)[1], dict(spread=[32, 32], focus=[0, 32]))
+        self.assertEqual(check.attention_limit(torch, *many, 64)[1], dict(spread=[32, 32], focus=[32, 32]))
 
 
 if __name__ == '__main__':
