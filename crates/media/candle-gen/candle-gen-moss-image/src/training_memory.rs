@@ -100,10 +100,14 @@ pub(crate) fn device_memory_budget(device: &candle_gen::candle_core::Device) -> 
     }
     #[cfg(feature = "cuda")]
     {
-        // Query the caller's actual context, not nvidia-smi's physical ordinal or a separately
-        // created logical device 0. Cudarc binds this exact context before cuMemGetInfo.
-        let stream = device.as_cuda_device().map_err(source)?.cuda_stream();
-        let (free,total)=stream.context().mem_get_info().map_err(|e|invalid(format!("cannot query the admitted CUDA context: {e}; provide an explicit native trainer budget")))?;
+        // Ask the caller's actual context, not nvidia-smi's physical ordinal or a separately
+        // created logical device 0.
+        let memory = candle_gen::cuda_mempool::device_memory(device).ok_or_else(|| {
+            invalid(
+                "cannot query the admitted CUDA context; provide an explicit native trainer budget",
+            )
+        })?;
+        let (free, total) = (memory.usable, memory.total);
         if free == 0 || total == 0 || free > total {
             return Err(invalid(
                 "admitted CUDA device has invalid free/total memory",
@@ -111,7 +115,7 @@ pub(crate) fn device_memory_budget(device: &candle_gen::candle_core::Device) -> 
         }
         Ok((
             (free as f64 * candle_gen::train::flow_match::TRAIN_SAFE_FRAC) as u64,
-            total as u64,
+            total,
         ))
     }
     #[cfg(not(feature = "cuda"))]

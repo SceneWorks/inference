@@ -23,8 +23,8 @@ class BridgePlanTests(unittest.TestCase):
     def setUp(self):
         self.scratch = tempfile.TemporaryDirectory(prefix='glimmer-bridge-plan-')
         self.addCleanup(self.scratch.cleanup)
-        self.inference = Path(self.scratch.name) / 'inference'
-        self.consumer = Path(self.scratch.name) / 'devworks'
+        self.inference = Path(self.scratch.name).resolve() / 'inference'
+        self.consumer = Path(self.scratch.name).resolve() / 'devworks'
         for repo in (self.inference, self.consumer):
             repo.mkdir()
             self.git(repo, 'init', '-q')
@@ -35,7 +35,7 @@ class BridgePlanTests(unittest.TestCase):
         # when the current workflow manifest has already acquired Q8 rows.
         original['builds'] = [row for row in original['builds'] if row['build'] not in bridge.Q8_MANIFEST_DESTINATIONS]
         self.file(self.inference, bridge.MANIFEST, json.dumps(original))
-        self.file(self.inference, bridge.CANDIDATE_JOB, (bridge.ROOT / bridge.CANDIDATE_JOB).read_text())
+        self.file(self.inference, bridge.CANDIDATE_JOB, (bridge.ROOT / bridge.CANDIDATE_JOB).read_text(encoding='utf-8'))
         mlx_pin = f'[[package]]\nname = "pmetal-mlx-rs"\nsource = "git+https://github.com/SceneWorks/mlx-rs?rev={bridge.REVIEWED_MLX_REVISION}#{bridge.REVIEWED_MLX_REVISION}"\n'
         self.file(self.inference, 'Cargo.lock', mlx_pin)
         runtime = self.commit(self.inference)
@@ -65,7 +65,7 @@ class BridgePlanTests(unittest.TestCase):
     def file(self, repo, relative, content):
         file = repo / relative
         file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_text(content)
+        file.write_text(content, encoding='utf-8')
 
     def commit(self, repo):
         self.git(repo, 'add', '.')
@@ -103,7 +103,7 @@ class BridgePlanTests(unittest.TestCase):
                 self.assertEqual(bridge.sha(document), bridge.sha(self.plan(profile)))
 
     def test_hosted_metadata_plan_replays_from_isolated_run_source_and_consumer(self):
-        workspace = Path(self.scratch.name).resolve() / 'runner-workspace'
+        workspace = Path(self.scratch.name).resolve().resolve() / 'runner-workspace'
         fresh = workspace / 'glimmer-bridge-src-12345-2'
         consumer = fresh / 'bridge-devworks'
         workspace.mkdir()
@@ -250,8 +250,8 @@ class BridgePlanTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.plan()
         lock = self.consumer / 'Cargo.lock'
-        text = lock.read_text()
-        lock.write_text(text.replace(self.request['runtime_sha'], 'b'*40, 2))
+        text = lock.read_text(encoding='utf-8')
+        lock.write_text(text.replace(self.request['runtime_sha'], 'b'*40, 2), encoding='utf-8')
         changed = self.commit(self.consumer)
         self.git(self.consumer, 'update-ref', bridge.DEVWORKS_BRANCH, changed)
         with self.assertRaisesRegex(ValueError, 'Cargo.lock inference pin differs'):
@@ -266,7 +266,7 @@ class BridgePlanTests(unittest.TestCase):
 
 class BridgeDispatchContractTests(unittest.TestCase):
     def test_only_two_explicit_dispatches_can_run_the_native_controller(self):
-        workflow = yaml.safe_load((bridge.ROOT / '.github/workflows/real-weights.yml').read_text())
+        workflow = yaml.safe_load((bridge.ROOT / '.github/workflows/real-weights.yml').read_text(encoding='utf-8'))
         events = workflow[True]
         self.assertEqual(set(events), {'workflow_dispatch'})
         self.assertLessEqual(len(events['workflow_dispatch']['inputs']), 25)
@@ -286,7 +286,7 @@ class BridgeDispatchContractTests(unittest.TestCase):
         self.assertEqual(workflow_errors(workflow, 'real-weights.yml'), [])
 
     def test_self_hosted_checkouts_and_every_repository_step_share_run_attempt_root(self):
-        workflow = yaml.safe_load((bridge.ROOT / '.github/workflows/real-weights.yml').read_text())
+        workflow = yaml.safe_load((bridge.ROOT / '.github/workflows/real-weights.yml').read_text(encoding='utf-8'))
         cwd = '${{ env.GLIMMER_BRIDGE_CWD }}'
         checkout_group = '${{ format(\'glimmer-bridge-src-{0}-{1}\', github.run_id, github.run_attempt) }}'
         for profile in bridge.ROUTES:
@@ -315,7 +315,7 @@ class BridgeDispatchContractTests(unittest.TestCase):
                 self.assertNotIn('GITHUB_WORKSPACE', slot['run'])
                 if profile == 'glimmer-bridge-cuda':
                     self.assertIn('Join-Path $PWD.Path "bridge-devworks"', slot['run'])
-        helper = (bridge.ROOT / 'scripts/ci/real-weights/glimmer-bridge-mlx/dev-host-slot.sh').read_text()
+        helper = (bridge.ROOT / 'scripts/ci/real-weights/glimmer-bridge-mlx/dev-host-slot.sh').read_text(encoding='utf-8')
         self.assertIn('--worktree "$PWD/bridge-devworks"', helper)
         self.assertNotIn('GITHUB_WORKSPACE/bridge-devworks', helper)
 
@@ -336,7 +336,7 @@ class BridgeAcceptanceTests(unittest.TestCase):
     def setUp(self):
         self.scratch = tempfile.TemporaryDirectory(prefix='glimmer-bridge-acceptance-')
         self.addCleanup(self.scratch.cleanup)
-        self.root = Path(self.scratch.name)
+        self.root = Path(self.scratch.name).resolve()
         self.output = self.root / 'capture'
         self.output.mkdir()
         self.diagnostic = self.root / 'diagnostic'
@@ -440,7 +440,7 @@ class BridgeAcceptanceTests(unittest.TestCase):
             self.assertEqual(env['CUDA_VISIBLE_DEVICES'], '')
             self.assertEqual(policy.backend, 'windows-cpu')
             self.assertFalse(require_gpu_sample)
-            stdout_path.write_text(json.dumps(expected))
+            stdout_path.write_text(json.dumps(expected), encoding='utf-8')
             return RunResult(pid=1, returncode=0, peak_host_bytes=1, peak_gpu_bytes=None,
                              host_free_at_launch=1, gpu_free_at_launch=None, elapsed_seconds=1,
                              samples=(), admission={})
@@ -464,7 +464,7 @@ class BridgeAcceptanceTests(unittest.TestCase):
                 with self.subTest(route=route, mutation=mutation), self.assertRaises(ValueError):
                     bridge.validate_device_receipt(dict(device, **mutation), route)
         policy_path = self.root / 'policy.json'
-        policy_path.write_text(json.dumps(bridge.POLICIES['glimmer-bridge-cuda']))
+        policy_path.write_text(json.dumps(bridge.POLICIES['glimmer-bridge-cuda']), encoding='utf-8')
         policy = load_policy(policy_path)
         completed = dict(scope='supervisor-owned-windows-job', root_pid=123, root_returncode=0,
                          waited_returncode=0, job_member_pids=[], owned_pids=[])
@@ -526,14 +526,14 @@ class BridgeAcceptanceTests(unittest.TestCase):
                      package_id='path+file:///devworks/crates/devworks-engine#0.1.0',
                      features=['glimmer-proof'], profile={'test':False}, executable=str(executable))
         stdout = self.root / 'cargo.jsonl'
-        stdout.write_text(json.dumps(record)+'\n')
+        stdout.write_text(json.dumps(record)+'\n', encoding='utf-8')
         binary = bridge.compiled_cuda_example(stdout, self.root, target)
         self.assertEqual(binary['sha256'], bridge.digest(executable))
         self.assertEqual(bridge.check_compiled_capture({'executable':binary}, {'CARGO_TARGET_DIR':str(target)}), str(executable))
         for mutation in ({'target':dict(record['target'], src_path=str(self.root/'other.rs'))},
                          {'target':dict(record['target'], kind=['bin'])}, {'profile':{'test':True}},
                          {'features':[]}, {'executable':str(self.root/'foreign.exe')}):
-            stdout.write_text(json.dumps(dict(record, **mutation))+'\n')
+            stdout.write_text(json.dumps(dict(record, **mutation))+'\n', encoding='utf-8')
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 bridge.compiled_cuda_example(stdout, self.root, target)
         executable.write_bytes(pe+b'changed')
@@ -578,8 +578,8 @@ class BridgeAcceptanceTests(unittest.TestCase):
             self.assertEqual(kwargs['policy'].host_free_reserve_bytes, 8*bridge.GIB)
             output = Path(command[-2])
             shutil.copytree(self.output, output)
-            stdout_path.write_text('RAW_DISPOSABLE_ANSWER')
-            stderr_path.write_text('RAW_DRIVER_LOG')
+            stdout_path.write_text('RAW_DISPOSABLE_ANSWER', encoding='utf-8')
+            stderr_path.write_text('RAW_DRIVER_LOG', encoding='utf-8')
             return captured
         def fake_verifier(output, files, document, run_id, *args):
             verdict = self.verdict(files)
@@ -600,16 +600,16 @@ class BridgeAcceptanceTests(unittest.TestCase):
         self.assertEqual({p.name for p in uploaded.iterdir()}, {'verification.json'})
         self.assertEqual({p.name for p in diagnostic_upload.iterdir()}, {'diagnostic.json'})
         for path in (uploaded/'verification.json', diagnostic_upload/'diagnostic.json'):
-            self.assertNotIn('RAW_DISPOSABLE_ANSWER', path.read_text())
-            self.assertNotIn('RAW_DRIVER_LOG', path.read_text())
-        public = json.loads((uploaded/'verification.json').read_text())
+            self.assertNotIn('RAW_DISPOSABLE_ANSWER', path.read_text(encoding='utf-8'))
+            self.assertNotIn('RAW_DRIVER_LOG', path.read_text(encoding='utf-8'))
+        public = json.loads((uploaded/'verification.json').read_text(encoding='utf-8'))
         retained = Path(public['retained_local_capture'])
         self.assertTrue(retained.is_relative_to(target.parent/'campaigns'))
         self.assertEqual(public['capture_files'], bridge.capture_inventory(retained))
         self.assertEqual(public['admission_estimate'], estimate)
         self.assertEqual(public['mlx_native_setup'], native_setup)
-        self.assertIn('RAW_DISPOSABLE_ANSWER', (retained/'witnesses.json').read_text())
-        self.assertIn('RAW_DRIVER_LOG', (retained.parent/'diagnostics'/'capture.stderr.log').read_text())
+        self.assertIn('RAW_DISPOSABLE_ANSWER', (retained/'witnesses.json').read_text(encoding='utf-8'))
+        self.assertIn('RAW_DRIVER_LOG', (retained.parent/'diagnostics'/'capture.stderr.log').read_text(encoding='utf-8'))
 
 
     def test_cuda_execute_uses_direct_built_root_and_same_binary_metadata_verify(self):
@@ -673,7 +673,7 @@ class BridgeAcceptanceTests(unittest.TestCase):
             bridge.execute(document,self.root)
             staged.assert_called_once()
             verified.assert_called_once_with(document, self.root)
-        public = json.loads((temporary/'glimmer-bridge-cuda-987-1'/'verification.json').read_text())
+        public = json.loads((temporary/'glimmer-bridge-cuda-987-1'/'verification.json').read_text(encoding='utf-8'))
         self.assertEqual(public['cuda_attribution'], wddm)
         self.assertIsNone(public['supervision']['peak_gpu_bytes'])
         self.assertEqual(public['standalone_cuda_build']['executable']['sha256'], 'd'*64)
@@ -715,7 +715,7 @@ class BridgeAcceptanceTests(unittest.TestCase):
             self.assertFalse(require_gpu_sample)
             self.assertEqual(policy.child_footprint_cap_bytes, 32*bridge.GIB)
             self.assertEqual(policy.host_free_reserve_bytes, 8*bridge.GIB)
-            stdout_path.write_text(json.dumps(header))
+            stdout_path.write_text(json.dumps(header), encoding='utf-8')
             return RunResult(pid=1, returncode=0, peak_host_bytes=1, peak_gpu_bytes=None, host_free_at_launch=1,
                              gpu_free_at_launch=None, elapsed_seconds=1, samples=(), admission={})
         with patch.object(bridge, 'validate_admission'), patch.object(bridge, 'run_guarded', side_effect=fake_metadata):
@@ -748,7 +748,7 @@ class BridgeAcceptanceTests(unittest.TestCase):
         document['mlx_native'] = binding
         def helper(env, out):
             (out/'mlx-native.json').write_text(json.dumps({'prebuilt':'verified existing archive',
-                'deployment_target':'26.2','build_type':'Release','sha256':glimmer_q8.MLX_FILES}))
+                'deployment_target':'26.2','build_type':'Release','sha256':glimmer_q8.MLX_FILES}), encoding='utf-8')
             return dict(env, PMETAL_MLX_PREBUILT_DIR='/verified', PMETAL_METALLIB_PATH='/verified/mlx.metallib')
         with patch.object(bridge, 'mlx_native_binding', return_value=binding), patch.object(glimmer_q8, 'mlx_environment', side_effect=helper) as called:
             native, summary = bridge.setup_mlx_native(document, self.root, {}, self.diagnostic)
@@ -765,7 +765,7 @@ class BridgeAcceptanceTests(unittest.TestCase):
         document = self.mlx_document()
         estimate = bridge.mlx_allocation_estimate(self.header(document), document)
         path = self.root/'policy.json'
-        path.write_text(json.dumps(document['policy']))
+        path.write_text(json.dumps(document['policy']), encoding='utf-8')
         policy = load_policy(path)
         admission = dict(staticFloorHostBytes=estimate['host_estimate_bytes'], hostEstimateBytes=estimate['host_estimate_bytes'],
                          hostEstimateSource=estimate['estimate_source'])

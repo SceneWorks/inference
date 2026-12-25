@@ -81,7 +81,7 @@ fn plan(
     })
 }
 
-/// Resolve both dtype entry points on the admitted CUDA device before
+/// Resolve every entry point on the admitted CUDA device before
 /// reading weights. The fixed-width native path never falls back on failure.
 pub fn require(device: &Device) -> Result<()> {
     #[cfg(feature = "cuda")]
@@ -107,6 +107,76 @@ pub fn normalize(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
     candle_core::bail!("Glimmer text RMS requires native CUDA")
 }
 
+#[derive(Debug, PartialEq)]
+#[cfg_attr(not(any(test, feature = "cuda")), allow(dead_code))]
+struct QkPlan {
+    row: Plan,
+    heads: u32,
+    /// The tokens that the rotary tables describe, or one without tables.
+    tokens: u32,
+}
+
+/// Whether [`normalize_qk`] serves this head width and dtype.
+pub fn supports_qk(width: usize, dtype: DType) -> bool {
+    width == HEAD_DIM && dtype == DType::BF16
+}
+
+fn plan_qk(x: &[usize], dtype: DType, tables: Option<[&Tensor; 2]>, eps: f64) -> Result<QkPlan> {
+    let &[batch, tokens, heads, width] = x else {
+        candle_core::bail!("expected Glimmer heads [batch, tokens, heads, width], got {x:?}")
+    };
+    if !supports_qk(width, dtype) {
+        candle_core::bail!("unsupported Glimmer head width {width} or dtype {dtype:?}")
+    }
+    let row = plan(x, &[width], dtype, DType::F32, eps)?;
+    let mut described = 1;
+    if let Some(tables) = tables {
+        for table in tables {
+            let fits = |sequences| table.dims() == [sequences, tokens, width];
+            if table.dtype() != DType::F32 || !(fits(1) || fits(batch)) {
+                candle_core::bail!("rotary table {:?} does not fit heads {x:?}", table.shape())
+            }
+        }
+        if tables[0].dims() != tables[1].dims() {
+            candle_core::bail!("the rotary tables differ in shape")
+        }
+        described = tables[0].dims()[0] * tokens;
+    }
+    // Both are at most the number of rows, which fits.
+    Ok(QkPlan {
+        row,
+        heads: heads as u32,
+        tokens: described as u32,
+    })
+}
+
+/// Normalize the BF16 heads `x` `[batch, tokens, heads, 128]` under a unit weight, multiply them
+/// by `scale` and rotate them by the FP32 tables `(cos, sin)` `[1 or batch, tokens, 128]`, in one
+/// launch. The bits are those of [`normalize`], an FP32 affine and an FP32 rotation in a row, each
+/// of which narrows its result to BF16.
+pub fn normalize_qk(
+    x: &Tensor,
+    scale: Option<f64>,
+    tables: Option<(&Tensor, &Tensor)>,
+    eps: f64,
+) -> Result<Tensor> {
+    let tables = tables.map(|(cos, sin)| [cos, sin]);
+    let p = plan_qk(x.dims(), x.dtype(), tables, eps)?;
+    if !tables
+        .iter()
+        .flatten()
+        .all(|t| t.device().same_device(x.device()))
+    {
+        candle_core::bail!("Glimmer heads and rotary tables must share a device")
+    }
+    #[cfg(feature = "cuda")]
+    if let Device::Cuda(dev) = x.device() {
+        return cuda::normalize_qk(dev, &p, x, scale.map(|scale| scale as f32), tables);
+    }
+    let _ = (p, scale);
+    candle_core::bail!("the Glimmer head kernel requires native CUDA")
+}
+
 /// Inspect the same per-row CUDA scale on a promoted training activation.
 #[cfg(all(feature = "cuda", feature = "model-inference-proof"))]
 pub fn diagnostic_scales(x: &Tensor, eps: f64) -> Result<Tensor> {
@@ -122,7 +192,7 @@ pub fn diagnostic_scales(x: &Tensor, eps: f64) -> Result<Tensor> {
 mod cuda {
     use super::*;
     use candle_core::cuda_backend::{
-        cudarc::driver::{CudaFunction, DeviceRepr, LaunchConfig, PushKernelArg},
+        cudarc::driver::{CudaFunction, DevicePtr, DeviceRepr, LaunchConfig, PushKernelArg},
         CudaDType,
     };
     use candle_core::{op::BackpropOp, CudaDevice, CudaStorage, Storage};
@@ -131,29 +201,28 @@ mod cuda {
         sync::{Mutex, OnceLock},
     };
 
-    type Functions = (CudaFunction, CudaFunction);
+    /// The norm in BF16 and in FP32, and [`super::normalize_qk`].
+    type Functions = [CudaFunction; 3];
 
     pub(super) fn functions(dev: &CudaDevice) -> Result<Functions> {
         static TABLE: OnceLock<Mutex<HashMap<usize, Functions>>> = OnceLock::new();
         let cache = TABLE.get_or_init(Default::default);
         let ordinal = dev.cuda_stream().context().ordinal();
-        if let Some(pair) = crate::lock_recover(cache).get(&ordinal) {
-            return Ok(pair.clone());
+        if let Some(functions) = crate::lock_recover(cache).get(&ordinal) {
+            return Ok(functions.clone());
         }
         let module = GLIMMER_RMS_SRC
             .compiled(dev)
             .map_err(candle_core::Error::wrap)?;
-        let pair = (
-            module
-                .function("glimmer_rms_bf16")
-                .map_err(candle_core::Error::wrap)?,
-            module
-                .function("glimmer_rms_f32")
-                .map_err(candle_core::Error::wrap)?,
-        );
+        let function = |name| module.function(name).map_err(candle_core::Error::wrap);
+        let functions = [
+            function("glimmer_rms_bf16")?,
+            function("glimmer_rms_f32")?,
+            function("glimmer_qk_bf16")?,
+        ];
         Ok(crate::lock_recover(cache)
             .entry(ordinal)
-            .or_insert(pair)
+            .or_insert(functions)
             .clone())
     }
 
@@ -204,14 +273,85 @@ mod cuda {
         x: &Tensor,
         weight: &Tensor,
     ) -> Result<Tensor> {
-        let functions = functions(dev)?;
+        let [bf16, f32, _] = functions(dev)?;
         let x = x.contiguous()?;
         let weight = weight.contiguous()?;
         match x.dtype() {
-            DType::BF16 => launch::<half::bf16>(dev, p, &functions.0, &x, &weight),
-            DType::F32 => launch::<f32>(dev, p, &functions.1, &x, &weight),
+            DType::BF16 => launch::<half::bf16>(dev, p, &bf16, &x, &weight),
+            DType::F32 => launch::<f32>(dev, p, &f32, &x, &weight),
             _ => candle_core::bail!("invalid Glimmer text RMS dtype"),
         }
+    }
+
+    pub(super) fn normalize_qk(
+        dev: &CudaDevice,
+        p: &QkPlan,
+        x: &Tensor,
+        scale: Option<f32>,
+        tables: Option<[&Tensor; 2]>,
+    ) -> Result<Tensor> {
+        let [_, _, function] = functions(dev)?;
+        let x = x.contiguous()?;
+        let (xs, xl) = x.storage_and_layout();
+        let Storage::Cuda(xs) = &*xs else {
+            candle_core::bail!("expected CUDA Glimmer head storage")
+        };
+        let values = xs.as_cuda_slice::<half::bf16>()?.slice(xl.start_offset()..);
+        let stream = dev.cuda_stream();
+        let tables = match tables {
+            Some([cos, sin]) => vec![cos.contiguous()?, sin.contiguous()?],
+            None => Vec::new(),
+        };
+        let held: Vec<_> = tables.iter().map(Tensor::storage_and_layout).collect();
+        let mut slices = Vec::new();
+        for (storage, layout) in &held {
+            let Storage::Cuda(storage) = &**storage else {
+                candle_core::bail!("expected CUDA rotary tables")
+            };
+            slices.push(
+                storage
+                    .as_cuda_slice::<f32>()?
+                    .slice(layout.start_offset()..),
+            );
+        }
+        let in_use: Vec<_> = slices
+            .iter()
+            .map(|table| table.device_ptr(&stream))
+            .collect();
+        // The kernel takes null addresses for "no rotation".
+        let address = |table: usize| in_use.get(table).map_or(0, |(address, _)| *address);
+        let (cos, sin) = (address(0), address(1));
+        let (scaled, scale) = (scale.is_some() as u32, scale.unwrap_or(0.));
+        let mut out = unsafe { dev.alloc::<half::bf16>(p.row.count) }?;
+        // SAFETY: the arguments match `glimmer_qk_bf16`. Its live warps write every row of `out`
+        // and read the tables only at the tokens that the plan checked.
+        unsafe {
+            stream
+                .launch_builder(&function)
+                .arg(&values)
+                .arg(&cos)
+                .arg(&sin)
+                .arg(&mut out)
+                .arg(&p.row.rows)
+                .arg(&p.heads)
+                .arg(&p.tokens)
+                .arg(&scaled)
+                .arg(&scale)
+                .arg(&p.row.mean_factor)
+                .arg(&p.row.eps)
+                .launch(LaunchConfig {
+                    grid_dim: (p.row.blocks, 1, 1),
+                    block_dim: (THREADS as u32, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+        }
+        .map_err(candle_core::Error::wrap)?;
+        Ok(Tensor::from_storage(
+            Storage::Cuda(CudaStorage::wrap_cuda_slice(out, dev.clone())),
+            x.shape().clone(),
+            BackpropOp::none(),
+            false,
+        ))
     }
 
     fn launch<T: CudaDType + DeviceRepr>(
@@ -308,6 +448,29 @@ mod tests {
     }
 
     #[test]
+    fn glimmer_heads_take_tables_for_every_sequence_or_one_for_all() {
+        let table = |dims: &[usize]| Tensor::zeros(dims, DType::F32, &Device::Cpu).unwrap();
+        let heads = [2, 5, 32, HEAD_DIM];
+        let plan = |x: &[usize], tables: Option<[&Tensor; 2]>| {
+            plan_qk(x, DType::BF16, tables, 1e-5).map(|p| (p.row.rows, p.heads, p.tokens))
+        };
+        let (one, own) = (table(&[1, 5, HEAD_DIM]), table(&[2, 5, HEAD_DIM]));
+        assert_eq!(plan(&heads, None).unwrap(), (320, 32, 1));
+        assert_eq!(plan(&heads, Some([&one, &one])).unwrap(), (320, 32, 5));
+        assert_eq!(plan(&heads, Some([&own, &own])).unwrap(), (320, 32, 10));
+        assert!(plan(&heads, Some([&one, &own])).is_err());
+        for dims in [[3, 5, HEAD_DIM], [1, 4, HEAD_DIM], [1, 5, 64]] {
+            let wrong = table(&dims);
+            assert!(plan(&heads, Some([&wrong, &wrong])).is_err(), "{dims:?}");
+        }
+        let half = one.to_dtype(DType::BF16).unwrap();
+        assert!(plan(&heads, Some([&half, &half])).is_err());
+        assert!(plan(&heads[1..], None).is_err());
+        assert!(plan(&[2, 5, 32, HIDDEN_SIZE], None).is_err());
+        assert!(!supports_qk(HEAD_DIM, DType::F32) && !supports_qk(16, DType::BF16));
+    }
+
+    #[test]
     fn glimmer_rms_mean_factor_distinguishes_non_power_of_two_width() {
         // The synthetic BF16 row with one 1.25 and all other entries zero
         // has exact sum-of-squares 1.5625. A rounded mean multiplier is
@@ -370,6 +533,12 @@ mod tests {
             "__shfl_down_sync(0xffffffff, sum, step)",
             "__fmul_rn(__shfl_sync(0xffffffff, sum, 0), mean_factor)",
             "rsqrtf(__fadd_rn(mean, eps))",
+            "__global__ void glimmer_qk_bf16(",
+            // Every step of Q and K narrows, and no product joins a sum in one rounding.
+            "glimmer_rms_widen(GlimmerRmsCast<bf16_t>::narrow(value))",
+            "glimmer_rms_widen(glimmer_bf16(__fadd_rn(__fmul_rn(value, query_scale), 0.f)))",
+            "i < 2 ? -values[i + 2] : values[i - 2]",
+            "__fadd_rn(__fmul_rn(value, cos_table[angle + 32 * i]),",
         ] {
             assert!(source.contains(required), "missing {required}");
         }

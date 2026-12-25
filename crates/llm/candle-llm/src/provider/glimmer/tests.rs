@@ -15,6 +15,36 @@ fn config() -> ModelConfig {
     .unwrap()
 }
 
+/// Reads the source, because opening the scope for real takes a CUDA device and a model. Each entry
+/// must bind the scope to a name before its prefill: `let _ =` would end it at once.
+#[test]
+fn glimmer_requests_keep_their_memory_from_before_the_prefill() {
+    let source = include_str!("../generate.rs");
+    for (entry, condition, prefill) in [
+        (
+            "    fn generate_resolving(",
+            "let _pool = glimmer .is_some() .then(||",
+            "self.glimmer_prefill(",
+        ),
+        (
+            "    fn generate_embedded_batch<",
+            "let is_glimmer = self.architecture == Architecture::Glimmer; let _pool = is_glimmer.then(||",
+            "self.glimmer_wave_prefill(",
+        ),
+    ] {
+        let body = source.split_once(entry).unwrap().1;
+        let body = body.split_once("\n    }\n").unwrap().0;
+        let (before, _) = body.split_once(prefill).unwrap();
+        let words = before.split_whitespace().collect::<Vec<_>>().join(" ");
+        let scope = format!("{condition} glimmer::keep_pool(self.model.device()));");
+        assert_eq!(words.matches(&scope).count(), 1, "{entry}");
+        assert!(!words.contains("drop(_pool"), "{entry}");
+    }
+    // No other place prefills a request.
+    assert_eq!(source.matches("self.glimmer_prefill(").count(), 1);
+    assert_eq!(source.matches("self.glimmer_wave_prefill(").count(), 1);
+}
+
 #[test]
 fn glimmer_streamed_window_is_admitted_once_per_wave() {
     for lanes in [1, 4] {
@@ -142,6 +172,7 @@ fn glimmer_prefill_skips_only_the_draft_rows_nothing_reads() {
 /// operands hold no weights: skipping leaves every state read from the draft
 /// context as it is when each tile is appended.
 #[test]
+#[ignore = "model inference; explicit model-proof workflow"]
 fn glimmer_prefill_leaves_the_draft_context_of_a_prefill_without_skips() {
     use crate::models::{block_draft::tests as fixture, llama, BlockDraftContext};
     let cpu = &candle_core::Device::Cpu;
@@ -295,6 +326,9 @@ fn glimmer_prefill_leaves_the_draft_context_of_a_prefill_without_skips() {
         }
         assert!(same(&live, &full), "commit after {ends:?}");
     }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::glimmer_prefill_leaves_the_draft_context_of_a_prefill_without_skips");
 }
 
 /// Snapshots stay between whole tiles, and none that a multi-turn chat relies on is lost.
@@ -420,6 +454,7 @@ fn restore(ids: &[i32], snapshot: Boundary, cache: &mut StepKvCache) -> usize {
 /// snapshots, continues any of them or feeds a draft. That holds for every tile after an
 /// image too.
 #[test]
+#[ignore = "model inference; explicit model-proof workflow"]
 fn glimmer_tiles_do_not_depend_on_the_prefix_cache() {
     use crate::models::block_draft::{tests as fixture, BlockDraftContext};
     use crate::models::llama::tests as llama;
@@ -497,6 +532,9 @@ fn glimmer_tiles_do_not_depend_on_the_prefix_cache() {
             assert_eq!(tiles, sizes[at / GLIMMER_BLOCK..], "{prompt} from {at}");
         }
     }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::glimmer_tiles_do_not_depend_on_the_prefix_cache");
 }
 
 /// On a small model of random weights in the BF16 mode, computed in FP32 because the CPU has
@@ -1741,13 +1779,12 @@ fn glimmer_admission_binds_exact_mode_draft_and_adapter_before_weights() {
     }
 }
 
-/// The attention of BF16 and W8A16 continuations holds BF16 copies of K and V and
-/// the partial softmax of at most eight queries.
+/// The attention of BF16 and W8A16 continuations holds the partial softmax of at most eight
+/// queries. It reads K and V in place.
 #[test]
 fn glimmer_byte_plan_covers_the_fixed_order_attention() {
     for keys in [1, 63, 2303, 17_161, 131_072, 1 << 20] {
         for rows in [1, 2, 8, GLIMMER_BLOCK] {
-            let copies = 2 * keys * g::KV_HEADS * g::HEAD_DIM * 2;
             // The first held position can lie anywhere in its chunk.
             let chunk = candle_quant_kernels::decode_attention::DECODE_ATTN_CHUNK;
             let partials = candle_quant_kernels::decode_attention_workspace_bytes(
@@ -1761,9 +1798,35 @@ fn glimmer_byte_plan_covers_the_fixed_order_attention() {
                 * (12 * g::HIDDEN_SIZE + 5 * g::INTERMEDIATE_SIZE + 6 * g::NUM_HEADS * g::HEAD_DIM)
                 * 4;
             let planned = attention_bytes(rows, keys, keys).unwrap() + layer;
-            assert!(copies + partials <= planned, "{rows} rows, {keys} keys");
+            assert!(partials <= planned, "{rows} rows, {keys} keys");
         }
     }
+}
+
+/// A packed step holds 130 floats for every query, head and chunk of 64 keys, of at most eight
+/// queries at once.
+#[test]
+fn glimmer_byte_plan_covers_packed_attention() {
+    for total in [1, 64, 17_161, 131_072] {
+        for (step, launched) in [(1, 1), (4, 4), (8, 8), (13, 8)] {
+            let chunks = (total + 63_usize).div_ceil(64);
+            let partials = launched * g::NUM_HEADS * chunks * (g::HEAD_DIM + 2) * 4;
+            assert_eq!(
+                packed_step_bytes(step, total),
+                Some(partials),
+                "{step} rows, {total} positions"
+            );
+            // A short prompt with a long budget needs more for its steps than for its prompt.
+            for rows in [step, GLIMMER_BLOCK] {
+                let tile = attention_bytes(rows, total.min(2303), total).unwrap();
+                let planned = packed_attention_bytes(rows, step, total);
+                assert_eq!(planned, Some(tile.max(partials)));
+            }
+        }
+    }
+    assert_eq!(packed_step_bytes(1, usize::MAX), None);
+    // A prompt scores no more keys at once than the local window that the plan above prices.
+    const { assert!(crate::primitives::step_kv_cache::PROMPT_KV_TILE <= 2303) };
 }
 
 #[test]

@@ -892,6 +892,21 @@
       "package": "candle-llm",
       "kind": "lib",
       "target": "candle_llm",
+      "test": "models::llama::glimmer_rms::tests::glimmer_heads_match_the_separate_operations_on_cuda",
+      "source": "crates/llm/candle-llm/src/models/llama/glimmer_rms.rs",
+      "reason": "CUDA Glimmer Q and K in one launch: the bits of the separate norm, scale and rotation. new_cuda_for_test()?; no skip.",
+      "platforms": [
+        "linux",
+        "win32"
+      ],
+      "features": [
+        "cuda"
+      ]
+    },
+    {
+      "package": "candle-llm",
+      "kind": "lib",
+      "target": "candle_llm",
       "test": "primitives::attention::tests::gqa_causal_matches_repeat_kv_sdpa_on_cuda_bf16_27b_shape",
       "source": "crates/llm/candle-llm/src/primitives/attention.rs",
       "reason": "CUDA-only numerical attention sweep at 24 query/4 KV heads x 256 dim, four decode/verify/prefill contexts, narrowed static cache versus repeat_kv/eager oracle. cfg(cuda), new_cuda_for_test().expect; no skip.",
@@ -2467,6 +2482,66 @@
       "test": "cuda_mempool::tests::retention_gpu_keeps_freed_memory_until_the_last_scope_drops",
       "source": "crates/media/candle-gen/candle-gen/src/cuda_mempool.rs",
       "reason": "CUDA memory-pool retention: nested scopes keep a freed 256 MiB block reserved across a synchronize, and the last drop restores the release threshold and returns the pages. Device::new_cuda(0).",
+      "platforms": [
+        "linux",
+        "win32"
+      ],
+      "features": [
+        "cuda"
+      ]
+    },
+    {
+      "package": "candle-quant-kernels",
+      "kind": "lib",
+      "target": "candle_quant_kernels",
+      "test": "block_gemv::cuda_tests::kernels_repeat_the_reference_bits",
+      "source": "crates/kernels/candle-quant-kernels/src/block_gemv.rs",
+      "reason": "CUDA fixed-order weight products: every row of a block repeats the CPU reference bits. Device::new_cuda(0).",
+      "platforms": [
+        "linux",
+        "win32"
+      ],
+      "features": [
+        "cuda"
+      ]
+    },
+    {
+      "package": "candle-quant-kernels",
+      "kind": "lib",
+      "target": "candle_quant_kernels",
+      "test": "decode_attention::cuda_tests::retained_and_padded_buffers_match_the_reference_and_single_steps",
+      "source": "crates/kernels/candle-quant-kernels/src/decode_attention.rs",
+      "reason": "CUDA decode attention over retained and padded caches: reference values and the bits of single steps. Device::new_cuda(0).",
+      "platforms": [
+        "linux",
+        "win32"
+      ],
+      "features": [
+        "cuda"
+      ]
+    },
+    {
+      "package": "candle-quant-kernels",
+      "kind": "lib",
+      "target": "candle_quant_kernels",
+      "test": "decode_attention::cuda_tests::packed_caches_match_their_unpacked_rows",
+      "source": "crates/kernels/candle-quant-kernels/src/decode_attention.rs",
+      "reason": "CUDA decode attention over INT4 and NVFP4 caches: the bits of the unpacked BF16 cache. Device::new_cuda(0).",
+      "platforms": [
+        "linux",
+        "win32"
+      ],
+      "features": [
+        "cuda"
+      ]
+    },
+    {
+      "package": "candle-quant-kernels",
+      "kind": "lib",
+      "target": "candle_quant_kernels",
+      "test": "decode_attention::cuda_tests::rings_match_their_ordered_columns",
+      "source": "crates/kernels/candle-quant-kernels/src/decode_attention.rs",
+      "reason": "CUDA decode attention that reads BF16, INT4 and NVFP4 rings in place: the bits of the ordered copy. Device::new_cuda(0).",
       "platforms": [
         "linux",
         "win32"

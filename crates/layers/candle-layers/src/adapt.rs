@@ -226,6 +226,14 @@ pub fn add_peft_lora_with_residual(
     scale: f64,
 ) -> candle_core::Result<(Tensor, Tensor)> {
     let residual = (scaled_lora(&x.to_dtype(DType::F32)?, a_t, b_t, 1.0)? * scale)?;
+    #[cfg(feature = "model-inference-proof")]
+    {
+        use core_llm::math_record::{note, LORA_PRODUCT, LORA_RESIDUAL};
+        // `scaled_lora` computes `A.x` in exactly this dtype.
+        let product = effective_lora_dtype(DType::F32, a_t.dtype(), b_t.dtype());
+        note(LORA_PRODUCT, None, product);
+        note(LORA_RESIDUAL, None, residual.dtype());
+    }
     let adapted = (base.to_dtype(DType::F32)? + &residual)?.to_dtype(base.dtype())?;
     Ok((adapted, residual))
 }

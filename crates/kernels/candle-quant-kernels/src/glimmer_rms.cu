@@ -80,3 +80,49 @@ extern "C" __global__ void glimmer_rms_f32(
 {
     glimmer_rms(x, weight, out, rows, width, mean_factor, eps);
 }
+
+// The cast that Candle's kernels make from FP32 to BF16.
+__device__ __forceinline__ bf16_t glimmer_bf16(float x) {
+    unsigned short bits;
+    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(bits) : "f"(x));
+    return bits;
+}
+
+// One launch for the row-local steps between the Q or K product and attention: the norm above
+// under a unit weight, the query scale where `scaled`, and the rotation unless `cos_table` is
+// null. Each step rounds as its own launch does: to BF16 after the norm, after the scale and
+// after the rotation. A row is one head of one token, and `tokens` counts the tokens that the
+// tables describe. Sequences without tables of their own share them.
+extern "C" __global__ void glimmer_qk_bf16(
+    const bf16_t* x, const float* cos_table, const float* sin_table, bf16_t* out,
+    unsigned rows, unsigned heads, unsigned tokens, unsigned scaled,
+    float query_scale, float mean_factor, float eps)
+{
+    const unsigned width = 128;
+    unsigned row = blockIdx.x * 4 + threadIdx.x / 32;
+    if (row >= rows) return;
+    unsigned lane = threadIdx.x % 32;
+    unsigned long long offset = (unsigned long long)row * width;
+    float scale = glimmer_rms_scale(x + offset, width, mean_factor, eps);
+    // Columns 64 apart form a rotation pair, so a lane holds both.
+    float values[4];
+    for (unsigned i = 0; i < 4; i++) {
+        float value = __fmul_rn(glimmer_rms_widen(x[offset + lane + 32 * i]), scale);
+        value = glimmer_rms_widen(GlimmerRmsCast<bf16_t>::narrow(value));
+        // Adding zero makes a negative zero positive, as the affine operation does.
+        if (scaled) {
+            value = glimmer_rms_widen(glimmer_bf16(__fadd_rn(__fmul_rn(value, query_scale), 0.f)));
+        }
+        values[i] = value;
+    }
+    unsigned long long angle = (unsigned long long)(row / heads % tokens) * width + lane;
+    for (unsigned i = 0; i < 4; i++) {
+        float value = values[i];
+        if (cos_table) {
+            float turned = i < 2 ? -values[i + 2] : values[i - 2];
+            value = __fadd_rn(__fmul_rn(value, cos_table[angle + 32 * i]),
+                              __fmul_rn(turned, sin_table[angle + 32 * i]));
+        }
+        out[offset + lane + 32 * i] = glimmer_bf16(value);
+    }
+}

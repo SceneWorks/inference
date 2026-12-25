@@ -381,6 +381,13 @@ outstanding until synchronization, and live backing cannot be released.
    `VENDORED_PACKAGES`), re-vendor `candle-kernels` and `candle-metal-kernels` (their own
    `VENDORED.md`), regenerate the lock, and run the CUDA lane (`gh workflow run ci.yml -f lanes=windows-cuda`).
 
+## Quantized bytes stay alive while they are copied
+
+Upstream `as_t_slice` in `src/quantized/mod.rs` takes its `Cow` by value and returns a view of it,
+so `QStorage::from_data` and `GgmlDType::from_data` read freed memory when the bytes are owned.
+`QTensor::data` returns owned bytes for a CUDA or Metal tensor, so moving one to another device
+did that. Here the function borrows the bytes. Keep this on a re-vendor unless upstream has it.
+
 ## Shared host checkpoint buffers
 
 `src/safetensors.rs` supports `MmapedSafetensors::from_shared_buffers` over immutable

@@ -1,12 +1,11 @@
 //! `provider.rs`'s unit tests, moved out of the production file as pure code motion (sc-27409).
 
 use super::{
-    bonsai_sampling_defaults, can_load, can_load_vision, cuda_usable_memory_bytes, emit_content,
-    ensure_supported_device, eos_token_ids, expand_vision_placeholders, host_load_budget,
-    is_frozen_qwen38_config, load_memory_requirements, merged_frame_timestamps,
-    prompt_opens_thinking, qwen35_dense_prefix, substitute_vision_placeholders,
-    validate_context_window, video_placeholder_text, HostRule, JsonMask, LoadWorkingSet,
-    EAGER_ATTN_QUERY_CHUNK_SIZE,
+    bonsai_sampling_defaults, can_load, can_load_vision, emit_content, ensure_supported_device,
+    eos_token_ids, expand_vision_placeholders, host_load_budget, is_frozen_qwen38_config,
+    load_memory_requirements, merged_frame_timestamps, prompt_opens_thinking, qwen35_dense_prefix,
+    substitute_vision_placeholders, validate_context_window, video_placeholder_text, HostRule,
+    JsonMask, LoadWorkingSet, EAGER_ATTN_QUERY_CHUNK_SIZE,
 };
 use super::{Decode as _, Decoder};
 use crate::decode::DecodePath;
@@ -450,41 +449,6 @@ fn dense_cuda_load_admission_separates_host_staging_from_current_vram() {
     assert!(error
         .to_string()
         .contains("only 60000000000 bytes are available"));
-}
-
-#[test]
-fn cuda_request_admission_counts_idle_async_pool_memory() {
-    // Reproduce the observed zero-driver-free shape with a synthetic pool snapshot. The pool
-    // counters were not captured by RC3, so this test deliberately makes no claim about their
-    // exact campaign values.
-    let total = 100;
-    let reserved = total;
-    let used = 60;
-    let available = cuda_usable_memory_bytes(0, total, Some((reserved, used))).unwrap();
-    assert_eq!(available, 40);
-    core_llm::admit_request_memory(36, available)
-        .expect("reusable pool memory must remain available to the owning allocator");
-}
-
-#[test]
-fn cuda_request_admission_rejects_real_pool_shortfall() {
-    let gib = 1_u64 << 30;
-    let available =
-        cuda_usable_memory_bytes(gib / 2, 8 * gib, Some((4 * gib, 7 * gib / 2))).unwrap();
-    assert_eq!(available, gib);
-    let error = core_llm::admit_request_memory(gib + 1, available)
-        .expect_err("live allocations and external use must remain unavailable");
-    assert!(error
-        .to_string()
-        .contains("only 1073741824 bytes are available"));
-}
-
-#[test]
-fn cuda_request_admission_fails_closed_on_invalid_pool_snapshot() {
-    assert_eq!(cuda_usable_memory_bytes(9, 8, None), None);
-    assert_eq!(cuda_usable_memory_bytes(0, 8, Some((7, 8))), None);
-    assert_eq!(cuda_usable_memory_bytes(0, 8, Some((9, 0))), None);
-    assert_eq!(cuda_usable_memory_bytes(1, 8, Some((8, 0))), None);
 }
 
 #[test]

@@ -203,6 +203,10 @@ pub(super) fn serial(row: usize) {
     });
 }
 
+pub(crate) fn capturing() -> bool {
+    ACTIVE.with_borrow(Option::is_some)
+}
+
 pub(crate) fn active() -> bool {
     ACTIVE.with_borrow(|slot| slot.as_ref().is_some_and(|trace| trace.layer.is_some()))
 }

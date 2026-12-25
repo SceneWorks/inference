@@ -353,6 +353,21 @@ fn widen_activations(session: &mut Session, inputs: &shared::Inputs) -> ProofRes
     Ok(())
 }
 
+/// The fused kernel sums in FP32. Its math record is only true while this holds.
+fn verify_norm_accumulator() -> ProofResult<()> {
+    use core_llm::{
+        glimmer::{HEAD_DIM, HIDDEN_SIZE},
+        math_record::{accumulates_f32, rms_probe},
+    };
+    for width in [HEAD_DIM, HIDDEN_SIZE] {
+        let x = Array::from_slice(&rms_probe(width), &[1, width as i32]);
+        let x = x.as_dtype(Dtype::Bfloat16)?;
+        let y = crate::primitives::nn::rms_norm_unscaled(&x, 1e-6)?;
+        assert!(accumulates_f32(crate::primitives::nn::to_f32_host(&y)?[0]));
+    }
+    Ok(())
+}
+
 fn numerical(inputs: &shared::Inputs) -> ProofResult<()> {
     let rms = inputs.rms_diagnostic();
     rms_stage(rms, "numerical");
@@ -367,6 +382,10 @@ fn numerical(inputs: &shared::Inputs) -> ProofResult<()> {
         widen_activations(&mut session, inputs)?;
     }
     let before = session.digest()?;
+    if inputs.pass_rules() {
+        verify_norm_accumulator()?;
+        core_llm::math_record::begin();
+    }
     let mut rows = Rows::new();
     supervised_rows(&session, inputs, &probe, &mut rows)?;
     rms_stage(rms, "sft-digest");
@@ -376,6 +395,9 @@ fn numerical(inputs: &shared::Inputs) -> ProofResult<()> {
     assert_eq!(before, session.digest()?);
     rms_stage(rms, "write");
     println!("Glimmer numerical immutable BF16 {before}");
+    if inputs.pass_rules() {
+        inputs.write_math_record(core_llm::math_record::finish());
+    }
     inputs.write_numerical(rows);
     Ok(())
 }

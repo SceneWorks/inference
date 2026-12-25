@@ -64,8 +64,11 @@ use crate::primitives::projection::{
 };
 use crate::primitives::quant::{from_ggml_block_tensor, is_ggml_block_tensor};
 use crate::primitives::rope::{apply_glimmer_rope, apply_rope, rms_norm_rope, Rope};
-use crate::primitives::step_kv_cache::{KvLayout, LayerKvShape, StepKvCache};
-use crate::primitives::{repeat_kv, ContiguousKvCache, PagedKvCache, Weights};
+use crate::primitives::step_kv_cache::{
+    GlimmerPackedKv, KvLayout, LayerKvShape, StepKvCache, PROMPT_KV_TILE,
+};
+use crate::primitives::{repeat_kv, ContiguousKvCache, PagedKvCache, StoredKv, Weights};
+use candle_layers::attention::HeldColumns;
 
 use crate::primitives::nn::{rms_norm, rms_norm_unscaled};
 mod glimmer_rms;
@@ -136,30 +139,26 @@ fn glimmer_verify_keys(
 }
 
 // cuBLAS picks a kernel, and with it a rounding order, from the row count of a
-// GEMM, so a block verified that way does not repeat one-token decoding. BF16 and
-// W8A16 therefore run every continuation, one token, a block or one token of each
+// GEMM, so a block verified that way does not repeat one-token decoding. Every
+// mode therefore runs every continuation, one token, a block or one token of each
 // sequence of a wave, through products and an attention whose rows cannot affect each
-// other's bits. Prompts keep cuBLAS, so each sequence of a wave prefills alone, with the
-// row counts of its single request (`decode::batch::PrefilledWave`).
+// other's bits. Prompts keep their own products, so each sequence of a wave prefills
+// alone, with the row counts of its single request (`decode::batch::PrefilledWave`).
 //
-// The other modes keep the products they were accepted with and are not proven
-// row-invariant. INT4 multiplies all rows by each decoded weight tile in one GEMM
-// (`candle_layers::glimmer_int4`), and a LoRA adapter adds two FP32 GEMMs per
-// target to INT4 and NVFP4.
-fn glimmer_products(mode: GlimmerMode) -> Products {
-    match mode {
-        GlimmerMode::Bf16 | GlimmerMode::CandleQ8W8A16 => {
-            // The manual softmax diagnostics read the scores of ordinary attention.
-            #[cfg(feature = "model-inference-proof")]
-            if candle_layers::attention::gqa_diagnostic::active() {
-                return Products::Ordinary;
-            }
-            Products::FixedOrder
-        }
-        GlimmerMode::MlxQ8 | GlimmerMode::Nvfp4 { .. } | GlimmerMode::Int4 { .. } => {
-            Products::Ordinary
-        }
+// The W4A4 products of NVFP4 are the exception to "by construction". They run in cuBLASLt, whose
+// order is not ours to fix. Their launches always have 16 rows, padded with zeros, and a row kept
+// its bits at each of the 16 places beside any neighbours in the GPU probe (`tile_positions` all
+// zero, run 51650171823). That is a measurement of one cuBLASLt version, not a proof for others.
+fn glimmer_products() -> Products {
+    // The arithmetic diagnostics read and replace the ordinary products and attention.
+    #[cfg(feature = "model-inference-proof")]
+    if candle_layers::attention::gqa_diagnostic::active()
+        || candle_layers::attention::glimmer_q4_proof::active()
+        || candle_layers::glimmer_int4::w4a16_proof::active()
+    {
+        return Products::Ordinary;
     }
+    Products::FixedOrder
 }
 
 /// How a Glimmer continuation multiplies its weights and which keys it may see.
@@ -2132,7 +2131,8 @@ impl CausalLm {
                 })
                 .max()
                 .unwrap_or(0),
-            // Each INT4 output-row tile bounds each FP32 temporary to 16 MiB.
+            // A 64 MiB weight tile of a prompt's product, or the 16 MiB FP32 temporaries of a
+            // vision or embedding tile, with their casts and outputs.
             glimmer::source::Weights::Int4(_) => 12 * (16 << 20),
             glimmer::source::Weights::Q8(_) => {
                 // Vocabulary and the tiled gate/up GEMMs execute serially.
@@ -2150,6 +2150,24 @@ impl CausalLm {
 
     pub(crate) fn glimmer_mode(&self) -> GlimmerMode {
         self.glimmer.map_or(GlimmerMode::Bf16, |(_, mode)| mode)
+    }
+
+    /// The first decoder layer's query, key, output, gate and down products and the head: one
+    /// per shape and format. The kernel probe multiplies them alone.
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    pub(crate) fn glimmer_probe_products(&self) -> [&Projection; 6] {
+        let (Stack::Resident(layers), Some(head)) = (&self.stack, &self.lm_head) else {
+            panic!("the kernel probe needs resident layers and their head")
+        };
+        let (Attention::Gqa(attention), Ffn::Dense(mlp)) = (&layers[0].attn, &layers[0].ffn) else {
+            panic!("the kernel probe needs Glimmer layers")
+        };
+        let (QkvWeights::Separate(q, Some(kv)), GateUp::Separate(gate, _)) =
+            (&attention.qkv, &mlp.gate_up)
+        else {
+            panic!("the kernel probe needs separate projections")
+        };
+        [q, kv.key(), &attention.o, gate, &mlp.down, &head.projection]
     }
 
     pub(crate) fn packed_glimmer_cache(&self) -> Option<glimmer::Config> {
@@ -3691,7 +3709,7 @@ impl CausalLm {
             rows,
         )
         .then(|| GlimmerStep {
-            products: glimmer_products(self.glimmer_mode()),
+            products: glimmer_products(),
             pads: None,
         });
         if glimmer.is_some() && rows > 1 {
@@ -4786,7 +4804,6 @@ impl CausalLm {
     /// Whether a left-padded wave decodes through [`Self::decode_logits_left_padded`].
     pub(crate) fn decodes_waves_in_fixed_order(&self) -> bool {
         self.cfg.architecture == Architecture::Glimmer
-            && glimmer_products(self.glimmer_mode()) == Products::FixedOrder
     }
 
     /// Next-token logits `[batch, vocab]` for one token per sequence of a wave whose sequence
@@ -5450,7 +5467,6 @@ impl CausalLm {
                         pads,
                     }
                 }
-                Products::Ordinary if rows > 1 => StepAttention::GlimmerVerify { base },
                 Products::Ordinary => StepAttention::Reference,
             }
         } else {
@@ -6385,9 +6401,6 @@ enum StepAttention<'a> {
     /// model whose static caches stage device positions attend with one arithmetic on every
     /// cache, so the reference loop and the static path stay token-identical by construction.
     Decode(&'a Tensor),
-    /// Glimmer's causal multi-token verification uses the ordinary singleton
-    /// attention products for each query, with the block's starting cache position.
-    GlimmerVerify { base: usize },
     /// A Glimmer continuation of one or more tokens from cache position `base` whose
     /// rows cannot affect each other's bits (see [`glimmer_products`]): fixed-order
     /// weight products, and the length-aware decode attention over each query's own
@@ -6929,6 +6942,44 @@ fn glimmer_scale_query(normalized: &Tensor) -> Result<Tensor> {
         .to_dtype(normalized.dtype())?)
 }
 
+/// The copies that a decode step made of K and V before SW-7689: a wrapped ring in the order of its
+/// positions, and then the columns from `skipped` on. Only a probe makes them.
+#[cfg(all(test, feature = "model-inference-proof"))]
+fn ordered_copy(kv: &StoredKv, skipped: usize) -> Result<StoredKv> {
+    let HeldColumns { at, len } = kv.held;
+    let part = |buffer: &Tensor| -> Result<Tensor> {
+        let to_end = len.min(buffer.dim(2)? - at);
+        let mut held = buffer.narrow(2, at, to_end)?;
+        if to_end < len {
+            held = Tensor::cat(&[&held, &buffer.narrow(2, 0, len - to_end)?], 2)?;
+        }
+        Ok(held.narrow(2, skipped, len - skipped)?.contiguous()?)
+    };
+    StoredKv::whole(&part(&kv.keys)?, &part(&kv.values)?)
+}
+
+/// Normalize Q and K, scale Q and rotate both, one operation at a time. Training differentiates
+/// these, and `glimmer_rms::arrange` repeats their bits on CUDA.
+fn glimmer_separate_qk(
+    q: &Tensor,
+    k: &Tensor,
+    unit: &Tensor,
+    tables: Option<(&Tensor, &Tensor)>,
+    eps: f64,
+) -> Result<(Tensor, Tensor)> {
+    let q = glimmer_scale_query(&glimmer_unscaled(q, unit, eps)?)?;
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    crate::glimmer_parity::components::observe(&[("q_scaled", &q)]);
+    let k = glimmer_unscaled(k, unit, eps)?;
+    Ok(match tables {
+        Some((cos, sin)) => (
+            apply_glimmer_rope(&q, cos, sin)?,
+            apply_glimmer_rope(&k, cos, sin)?,
+        ),
+        None => (q, k),
+    })
+}
+
 struct LlamaAttention {
     glimmer_lora: glimmer_lora::Layer,
     qkv: QkvWeights,
@@ -7130,14 +7181,14 @@ impl LlamaAttention {
         };
 
         if let Some(unit) = &self.glimmer_qk_unit {
-            q = glimmer_scale_query(&glimmer_unscaled(&q, unit, self.eps)?)?;
-            #[cfg(all(test, feature = "model-inference-proof"))]
-            crate::glimmer_parity::components::observe(&[("q_scaled", &q)]);
-            k = glimmer_unscaled(&k, unit, self.eps)?;
-            if self.sliding_window.is_some() {
-                q = apply_glimmer_rope(&q, cos, sin)?;
-                k = apply_glimmer_rope(&k, cos, sin)?;
-            }
+            let tables = self.sliding_window.is_some().then_some((cos, sin));
+            (q, k) = if glimmer_rms::one_launch(&[&q, &k, unit, cos, sin]) {
+                glimmer_rms::arrange(&q, &k, unit, tables, self.eps)?
+            } else {
+                #[cfg(all(test, feature = "model-inference-proof"))]
+                crate::glimmer_phases::note_separate_qk();
+                glimmer_separate_qk(&q, &k, unit, tables, self.eps)?
+            };
         } else {
             q = self.norm_rope(&q, self.q_norm.as_ref(), cos, sin)?;
             k = self.norm_rope(&k, self.k_norm.as_ref(), cos, sin)?;
@@ -7293,30 +7344,9 @@ impl LlamaAttention {
         crate::primitives::attention::sdpa_gqa_f32(q, k, v, self.scale, mask, mode)
     }
 
-    // Preserve the batched cache packing/write; the shape-dependent FP32
-    // attention contractions run per query, over the same singleton kernel and
-    // cache interval as ordinary decode.
-    fn verify_glimmer_queries(
-        &self,
-        q: &Tensor,
-        base: usize,
-        retained: usize,
-        mut attend: impl FnMut(&Tensor, std::ops::Range<usize>) -> Result<Tensor>,
-    ) -> Result<Tensor> {
-        let rows = q.dim(2)?;
-        let window = self.sliding_window.map(|w| w.max(1) as usize);
-        let mut outputs = Vec::with_capacity(rows);
-        for row in 0..rows {
-            crate::decode::cancel::check_canceled()?;
-            let keys = glimmer_verify_keys(base, rows, retained, row, window)?;
-            let query = q.narrow(2, row, 1)?.contiguous()?;
-            outputs.push(attend(&query, keys)?);
-        }
-        Ok(Tensor::cat(&outputs, 2)?)
-    }
-
-    /// Attend queries at cache columns `base..` over the retained cache `k`/`v`, at most
-    /// [`GLIMMER_ATTENTION_ROWS`] queries per launch.
+    /// Attend queries at cache columns `base..` over the retained cache `kv`, read where it is
+    /// stored. The launch shares the cache's stream, so it ends before any later write, rollback
+    /// or free of the cache takes effect.
     ///
     /// The kernel bounds each query to its own causal keys within the window, past its
     /// sequence's left padding, and sums them in chunks aligned to the sequence's own
@@ -7325,14 +7355,14 @@ impl LlamaAttention {
     fn attend_glimmer_fixed(
         &self,
         q: &Tensor,
-        (k, v): (&Tensor, &Tensor),
+        kv: &StoredKv,
         base: usize,
         starts: &Tensor,
         pads: Option<&Tensor>,
     ) -> Result<Tensor> {
         #[cfg(all(test, feature = "model-inference-proof"))]
         let _phase = crate::glimmer_phases::scope(crate::glimmer_phases::Phase::Attention);
-        let (sequences, rows, retained) = (q.dim(0)?, q.dim(2)?, k.dim(2)?);
+        let (rows, retained) = (q.dim(2)?, kv.held.len);
         if rows > 1 {
             // A verified block can stop between its layers. The caller takes back its rows.
             crate::decode::cancel::check_canceled()?;
@@ -7340,16 +7370,103 @@ impl LlamaAttention {
         let window = self.sliding_window.map(|w| w.max(1) as usize);
         // The first query sees the earliest key of the block.
         let skipped = glimmer_verify_keys(base, rows, retained, 0, window)?.start;
-        let held = |t: &Tensor| -> Result<Tensor> {
-            Ok(t.narrow(2, skipped, retained - skipped)?.contiguous()?)
+        let held = HeldColumns {
+            at: (kv.held.at + skipped) % kv.keys.dim(2)?,
+            len: retained - skipped,
         };
-        let (k, v) = (held(k)?, held(v)?);
         let first = base + rows - retained + skipped;
         let spec = candle_layers::attention::DecodeAttnSpec {
             scale: self.scale,
             softcap: None,
             window,
         };
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        if crate::glimmer_phases::copies_kv() {
+            let kv = ordered_copy(kv, skipped)?;
+            return self.launch_glimmer_fixed(q, &kv, starts, pads, |q, k, v, start, pads| {
+                candle_layers::attention::AttentionOp::attend_decode_from(
+                    q, k, v, start, first, pads, spec,
+                )
+            });
+        }
+        self.launch_glimmer_fixed(q, kv, starts, pads, |q, k, v, start, pads| {
+            candle_layers::attention::AttentionOp::attend_decode_stored(
+                q,
+                (k, v),
+                held,
+                start,
+                first,
+                pads,
+                spec,
+            )
+        })
+    }
+
+    /// [`Self::attend_glimmer_fixed`] over a packed global cache. The kernel unpacks the rows as
+    /// it reads them, to the BF16 keys and values that the prompt's tiles decode to.
+    fn attend_glimmer_packed(
+        &self,
+        q: &Tensor,
+        kv: &GlimmerPackedKv<'_>,
+        base: usize,
+        starts: &Tensor,
+        pads: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let _phase = crate::glimmer_phases::scope(crate::glimmer_phases::Phase::Attention);
+        if q.dim(2)? > 1 {
+            crate::decode::cancel::check_canceled()?;
+        }
+        // A packed cache holds every position from the first on.
+        glimmer_verify_keys(base, q.dim(2)?, kv.positions(), 0, None)?;
+        let spec = candle_layers::attention::DecodeAttnSpec {
+            scale: self.scale,
+            softcap: None,
+            window: None,
+        };
+        let stored = kv.stored();
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let copy = crate::glimmer_phases::copies_kv()
+            .then(|| ordered_copy(stored, 0))
+            .transpose()?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let stored = copy.as_ref().unwrap_or(stored);
+        let held = stored.held;
+        self.launch_glimmer_fixed(
+            q,
+            stored,
+            starts,
+            pads,
+            |q, codes, metadata, start, pads| {
+                candle_layers::attention::AttentionOp::attend_decode_packed(
+                    q,
+                    (codes, metadata),
+                    held,
+                    start,
+                    pads,
+                    spec,
+                )
+            },
+        )
+    }
+
+    /// Run `launch` over at most [`GLIMMER_ATTENTION_ROWS`] queries at a time, each with its own
+    /// sequences of the two cache buffers.
+    fn launch_glimmer_fixed(
+        &self,
+        q: &Tensor,
+        kv: &StoredKv,
+        starts: &Tensor,
+        pads: Option<&Tensor>,
+        launch: impl Fn(
+            &Tensor,
+            &Tensor,
+            &Tensor,
+            &Tensor,
+            Option<&Tensor>,
+        ) -> candle_core::Result<Tensor>,
+    ) -> Result<Tensor> {
+        let (sequences, rows) = (q.dim(0)?, q.dim(2)?);
         let starts = starts.to_device(q.device())?;
         let pads = pads.map(|p| p.to_device(q.device())).transpose()?;
         let together = glimmer_attention_sequences(rows);
@@ -7358,21 +7475,19 @@ impl LlamaAttention {
             .map(|sequence| {
                 let count = together.min(sequences - sequence);
                 let part = |t: &Tensor| t.narrow(0, sequence, count);
-                let (q, k, v) = (part(q)?, part(&k)?, part(&v)?);
+                let (q, k, v) = (part(q)?, part(&kv.keys)?, part(&kv.values)?);
                 let pads = pads.as_ref().map(part).transpose()?;
                 let tiles = (0..rows)
                     .step_by(GLIMMER_ATTENTION_ROWS)
                     .enumerate()
                     .map(|(tile, row)| {
                         let count = GLIMMER_ATTENTION_ROWS.min(rows - row);
-                        Ok(candle_layers::attention::AttentionOp::attend_decode_from(
+                        Ok(launch(
                             &q.narrow(2, row, count)?.contiguous()?,
                             &k,
                             &v,
                             &starts.narrow(0, tile, 1)?,
-                            first,
                             pads.as_ref(),
-                            spec,
                         )?)
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -7490,7 +7605,11 @@ impl LlamaAttention {
                     {
                         // project() returned normalized NoPE keys and raw projected values.
                         let kv = cache.append_glimmer_global(state.layer_idx, &k, &v)?;
-                        let attend = |rows| -> Result<Tensor> {
+                        if let StepAttention::GlimmerFixed { base, starts, pads } = state.step {
+                            let out = self.attend_glimmer_packed(&q, &kv, base, starts, pads)?;
+                            return self.output_with(x, &out, Products::FixedOrder);
+                        }
+                        let attend = || -> Result<Tensor> {
                             #[cfg(all(test, feature = "model-inference-proof"))]
                             let _phase = crate::glimmer_phases::scope(
                                 crate::glimmer_phases::Phase::Attention,
@@ -7501,28 +7620,33 @@ impl LlamaAttention {
                                 kv.positions(),
                                 self.scale,
                                 mask,
-                                (rows, glimmer::int4::KV_TILE),
+                                (GLIMMER_BLOCK, PROMPT_KV_TILE),
                                 |range| {
                                     crate::decode::cancel::check_canceled()?;
                                     Ok(kv.decode_tile(range)?)
                                 },
                             )?)
                         };
-                        if let StepAttention::GlimmerVerify { base } = state.step {
-                            // Packed global caches always start at absolute position
-                            // zero. Each query takes the one-row products of ordinary
-                            // decode, but the block decodes each KV tile once. The
-                            // fixed-order modes keep BF16 global KV and never get here.
-                            glimmer_verify_keys(base, q.dim(2)?, kv.positions(), 0, None)?;
-                            return self.output(x, &attend(1)?);
-                        }
-                        return self.output(x, &attend(GLIMMER_BLOCK)?);
+                        return self.output(x, &attend()?);
                     }
                 }
                 if self.stores_shared_kv {
                     // Publish **this forward's** full-length K/V for the sharing tail, before the
                     // GQA expansion (the tail layer expands with its own group count).
                     state.shared_kv.put(self.layer_kind, (k.clone(), v.clone()));
+                }
+                if let StepAttention::GlimmerFixed { base, starts, pads } = state.step {
+                    if self.glimmer_gate.is_none() {
+                        return Err(Error::Config(
+                            "continuation layer is not Glimmer attention".into(),
+                        ));
+                    }
+                    let kv = match state.cache.as_deref_mut() {
+                        Some(cache) => cache.update_stored(state.layer_idx, &k, &v)?,
+                        None => StoredKv::whole(&k, &v)?,
+                    };
+                    let out = self.attend_glimmer_fixed(&q, &kv, base, starts, pads)?;
+                    return self.output_with(x, &out, Products::FixedOrder);
                 }
                 let (k_all, v_all) = match state.cache.as_deref_mut() {
                     Some(cache) => cache.update(state.layer_idx, &k, &v)?,
@@ -7543,28 +7667,6 @@ impl LlamaAttention {
                     window: self.sliding_window.map(|w| w.max(1) as usize),
                 },
             )?;
-            return self.output(x, &out);
-        }
-        if self.glimmer_gate.is_none()
-            && matches!(
-                state.step,
-                StepAttention::GlimmerVerify { .. } | StepAttention::GlimmerFixed { .. }
-            )
-        {
-            return Err(Error::Config(
-                "continuation layer is not Glimmer attention".into(),
-            ));
-        }
-        if let StepAttention::GlimmerFixed { base, starts, pads } = state.step {
-            let out = self.attend_glimmer_fixed(&q, (&k_all, &v_all), base, starts, pads)?;
-            return self.output_with(x, &out, Products::FixedOrder);
-        }
-        if let StepAttention::GlimmerVerify { base } = state.step {
-            let out = self.verify_glimmer_queries(&q, base, k_all.dim(2)?, |query, keys| {
-                let k = k_all.narrow(2, keys.start, keys.len())?;
-                let v = v_all.narrow(2, keys.start, keys.len())?;
-                self.attend_glimmer_dense(query, &k, &v, mask, state.narrowing, state.glimmer_mode)
-            })?;
             return self.output(x, &out);
         }
         if self.glimmer_gate.is_some() {
@@ -7966,7 +8068,7 @@ impl MlaAttention {
                     spec,
                 )?
             }
-            StepAttention::GlimmerVerify { .. } | StepAttention::GlimmerFixed { .. } => {
+            StepAttention::GlimmerFixed { .. } => {
                 return Err(Error::Config(
                     "a Glimmer continuation cannot use MLA".into(),
                 ));
@@ -8135,45 +8237,37 @@ pub(crate) mod tests {
         assert!(!glimmer_continuation(Architecture::Llama, 159, false, 4));
     }
 
-    /// Whether a mode decodes through the fixed-order products.
-    const GLIMMER_FIXED_ORDER: [(GlimmerMode, bool); 9] = {
-        use glimmer::int4::Execution::{W4A16, W4A8};
-        const fn int4(activation: glimmer::int4::Execution, kv: GlimmerKv) -> (GlimmerMode, bool) {
-            (GlimmerMode::Int4 { activation, kv }, false)
-        }
-        [
-            (GlimmerMode::Bf16, true),
-            (GlimmerMode::CandleQ8W8A16, true),
-            (GlimmerMode::MlxQ8, false),
-            (
-                GlimmerMode::Nvfp4 {
-                    kv: GlimmerKv::Bf16,
-                },
-                false,
-            ),
-            (
-                GlimmerMode::Nvfp4 {
-                    kv: GlimmerKv::Nvfp4,
-                },
-                false,
-            ),
-            int4(W4A8, GlimmerKv::Bf16),
-            int4(W4A8, GlimmerKv::Int4),
-            int4(W4A16, GlimmerKv::Bf16),
-            int4(W4A16, GlimmerKv::Int4),
-        ]
-    };
+    /// Every Candle mode with a BF16 cache. A packed cache needs the shipped layer layout.
+    const GLIMMER_MODES: [GlimmerMode; 5] = [
+        GlimmerMode::Bf16,
+        GlimmerMode::CandleQ8W8A16,
+        GlimmerMode::Nvfp4 {
+            kv: GlimmerKv::Bf16,
+        },
+        GlimmerMode::Int4 {
+            activation: glimmer::int4::Execution::W4A8,
+            kv: GlimmerKv::Bf16,
+        },
+        GlimmerMode::Int4 {
+            activation: glimmer::int4::Execution::W4A16,
+            kv: GlimmerKv::Bf16,
+        },
+    ];
 
+    /// The diagnostics that read or replace ordinary arithmetic keep it.
+    #[cfg(feature = "model-inference-proof")]
     #[test]
-    fn glimmer_products_follow_the_mode() {
-        for (mode, fixed) in GLIMMER_FIXED_ORDER {
-            let expected = if fixed {
-                Products::FixedOrder
-            } else {
-                Products::Ordinary
-            };
-            assert_eq!(glimmer_products(mode), expected, "{mode:?}");
-        }
+    fn glimmer_diagnostics_keep_the_ordinary_products() {
+        use candle_layers::{
+            attention::{glimmer_q4_proof, gqa_diagnostic},
+            glimmer_int4::w4a16_proof,
+        };
+        let ordinary = || assert_eq!(glimmer_products(), Products::Ordinary);
+        assert_eq!(glimmer_products(), Products::FixedOrder);
+        gqa_diagnostic::run(|_, p| p.clone(), ordinary);
+        glimmer_q4_proof::run(false, || false, |_| {}, ordinary);
+        w4a16_proof::run(w4a16_proof::Arm::Stock, |_, _, _, _, _| {}, ordinary);
+        assert_eq!(glimmer_products(), Products::FixedOrder);
     }
 
     #[test]
@@ -8305,20 +8399,14 @@ pub(crate) mod tests {
     }
 
     /// Plain decoding and a verified block take the same route: every product, the head
-    /// included, is asked for all rows at once, at most eight per launch. A prompt keeps
-    /// the ordinary products, and so do the modes without fixed-order ones.
+    /// included, is asked for all rows at once, at most eight per launch, in every mode. A
+    /// prompt keeps the ordinary products.
     #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
     fn glimmer_continuations_multiply_every_matrix_once_per_eight_rows() -> Result<()> {
         let calls = Calls::default();
         let mut model = glimmer_recorder(&calls, 1)?;
-        let nvfp4 = GlimmerMode::Nvfp4 {
-            kv: GlimmerKv::Bf16,
-        };
-        for (mode, fixed) in [
-            (GlimmerMode::Bf16, true),
-            (GlimmerMode::CandleQ8W8A16, true),
-            (nvfp4, false),
-        ] {
+        for mode in GLIMMER_MODES {
             model.glimmer.as_mut().unwrap().1 = mode;
             let mut cache = StepKvCache::growing(&model.kv_layout());
             let mut run = |rows: usize, prefill: bool| -> Result<Vec<usize>> {
@@ -8338,9 +8426,11 @@ pub(crate) mod tests {
             assert_eq!(run(9, true)?, [9], "{mode:?} prompt");
             assert_eq!(run(1, false)?, [1], "{mode:?} token");
             assert_eq!(run(4, false)?, [4], "{mode:?} block");
-            let split: &[usize] = if fixed { &[8, 1] } else { &[9] };
-            assert_eq!(run(9, false)?, split, "{mode:?} nine rows");
+            assert_eq!(run(9, false)?, [8, 1], "{mode:?} nine rows");
         }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED models::llama::tests::glimmer_continuations_multiply_every_matrix_once_per_eight_rows");
         Ok(())
     }
 
@@ -8361,9 +8451,9 @@ pub(crate) mod tests {
 
     /// Every sequence of a left-padded wave of ten prefills with the products of its single
     /// request, and attends in every tile and decode step with the bits of that request's
-    /// [`CausalLm::forward_step`]. A decode product takes at most eight sequences. The other
-    /// modes keep one product over the whole wave.
+    /// [`CausalLm::forward_step`]. A decode product takes at most eight sequences.
     #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
     fn glimmer_waves_run_each_sequence_like_its_own_request() -> Result<()> {
         use crate::decode::batch::{
             generate_batch, generate_embeds_batch, BatchRequest, EmbedsBatchRequest, LanePrompts,
@@ -8535,7 +8625,7 @@ pub(crate) mod tests {
             assert_eq!(at, seen.len());
             Ok((outputs, steps, head))
         };
-        for mode in [GlimmerMode::Bf16, GlimmerMode::CandleQ8W8A16] {
+        for mode in GLIMMER_MODES {
             model.glimmer.as_mut().unwrap().1 = mode;
             let (outputs, wave, rows) = run(&model)?;
             // Two steps of ten sequences, then one of the five that remain.
@@ -8630,23 +8720,6 @@ pub(crate) mod tests {
         // Without a handler of its own, the error ends the wave.
         let narrow = |i: usize, _: usize| Ok(embed(i)?.map(|t| t.narrow(2, 0, 32)).transpose()?);
         assert!(PrefilledWave::new(&model, &pair, &mut { narrow }, &flags, &cancel).is_err());
-        calls.lock().unwrap().clear();
-        seen.lock().unwrap().clear();
-
-        model.glimmer.as_mut().unwrap().1 = GlimmerMode::Nvfp4 {
-            kv: GlimmerKv::Bf16,
-        };
-        // One `[sequences, rows, width]` product per padded tile, then per step.
-        let cancel = crate::decode::CancelFlag::new();
-        generate_embeds_batch(&model, &requests, &cancel, &mut |_, _| {})?;
-        for (name, rows) in recorded_rows(&calls) {
-            let expected: &[usize] = match name {
-                "head" => &[1; 6],
-                "mlp_gate" => &[256, 256, 256, 256, 88, 88, 1, 1, 1, 1, 1, 1],
-                _ => continue,
-            };
-            assert_eq!(rows, expected, "{name}");
-        }
 
         // A sequence must start before the column its token lands in.
         let mut cache = model.new_static_cache_batched(2, 8)?;
@@ -8660,6 +8733,9 @@ pub(crate) mod tests {
             let refused = refused.expect_err("refused padding").to_string();
             assert!(refused.contains("a wave step needs"), "{pads:?}: {refused}");
         }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED models::llama::tests::glimmer_waves_run_each_sequence_like_its_own_request");
         Ok(())
     }
 
@@ -8673,6 +8749,7 @@ pub(crate) mod tests {
     /// A canceled request stops a drafted block inside its layers and takes back every
     /// row. An ordinary token still finishes, as in the other modes.
     #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
     fn a_canceled_glimmer_block_stops_in_its_layer_and_restores_the_cache() -> Result<()> {
         use crate::decode::cancel::{cancel_scope, CancelFlag};
         let calls = Calls::default();
@@ -8697,6 +8774,9 @@ pub(crate) mod tests {
         drop(scope);
         model.forward_step(&mut cache, StepRequest::all(&[1; 4]))?;
         assert_eq!(DecodeCache::len(&cache), 14);
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED models::llama::tests::a_canceled_glimmer_block_stops_in_its_layer_and_restores_the_cache");
         Ok(())
     }
 
@@ -8732,11 +8812,49 @@ pub(crate) mod tests {
             let attend = |q: &Tensor, base: usize, held: std::ops::Range<usize>| {
                 let part = |t: &Tensor| t.narrow(2, held.start, held.len());
                 let starts = glimmer_attention_starts(base, q.dim(2)?, &Device::Cpu)?;
-                a.attend_glimmer_fixed(q, (&part(&k)?, &part(&v)?), base, &starts, None)
+                a.attend_glimmer_fixed(
+                    q,
+                    &StoredKv::whole(&part(&k)?, &part(&v)?)?,
+                    base,
+                    &starts,
+                    None,
+                )
             };
             for &first in firsts {
                 let block = attend(&q, base, first..end)?;
                 assert_eq!(block.dims(), q.dims());
+                // The same columns in a ring whose oldest one lies in the middle.
+                let held = end - first;
+                for (at, size) in [(held / 2, held), (held - 3, held + 4)] {
+                    let columns = (0..size).map(|row| {
+                        let column = (row + size - at) % size;
+                        (first + column.min(held - 1)) as u32
+                    });
+                    let columns = Tensor::from_iter(columns, &Device::Cpu)?;
+                    let ring = StoredKv {
+                        keys: k.index_select(&columns, 2)?,
+                        values: v.index_select(&columns, 2)?,
+                        held: HeldColumns { at, len: held },
+                    };
+                    let starts = glimmer_attention_starts(base, rows, &Device::Cpu)?;
+                    let wrapped = a.attend_glimmer_fixed(&q, &ring, base, &starts, None)?;
+                    assert_eq!(bits(&wrapped)?, bits(&block)?, "row {at} of {size} first");
+                    // The probe's copies, as every step made them before.
+                    #[cfg(feature = "model-inference-proof")]
+                    {
+                        use crate::glimmer_phases as phases;
+                        let work = vec![phases::Work::Before; 2];
+                        let (copied, clock) = phases::capture_work(&Device::Cpu, work, || {
+                            phases::first_token();
+                            phases::step_start();
+                            let copied = a.attend_glimmer_fixed(&q, &ring, base, &starts, None);
+                            phases::step_end(rows, 0);
+                            copied
+                        });
+                        assert_eq!(bits(&copied?)?, bits(&block)?);
+                        assert_eq!(clock["steps"][0]["copied_kv"], 1);
+                    }
+                }
                 for row in 0..rows {
                     let at = base + row;
                     let one = attend(&q.narrow(2, row, 1)?, at, 0..at + 1)?;
@@ -8755,64 +8873,143 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A packed global layer keeps the one-row attention products of ordinary
-    /// decode, over exactly each row's keys, and decodes the KV tile once.
-    /// Prefill keeps its rows in one product over all the keys.
-    #[cfg(feature = "model-inference-proof")]
+    /// Over a packed global cache, a query of a block, or of a padded wave whose sequences each
+    /// wrote their own view, has the bits of its lone one-token step over the decoded BF16 rows.
     #[test]
-    fn glimmer_packed_verification_decodes_each_tile_once() -> Result<()> {
-        use crate::glimmer_phases as phases;
-        use candle_layers::attention::glimmer_q4_proof;
-        thread_local! {
-            static SEEN: std::cell::RefCell<Vec<[usize; 2]>> = const { std::cell::RefCell::new(Vec::new()) };
+    fn glimmer_packed_attention_does_not_depend_on_the_block_or_wave() -> Result<()> {
+        let layer = recorder_layer([32, 2, 128, 64, 96], &Calls::default())?;
+        let Attention::Gqa(a) = layer.attn else {
+            unreachable!("a grouped-query layer")
+        };
+        let (config, layout) = crate::primitives::step_kv_cache::glimmer_int4_fixture();
+        let (rows, end, pads) = (11, 90, [0usize, 7]);
+        let ramp = |heads: usize, positions: usize, seed: usize| -> Result<Tensor> {
+            let values =
+                (0..heads * positions * 128).map(|i| (i * seed % 1009) as f32 / 504.5 - 1.);
+            let t = Tensor::from_iter(values, &Device::Cpu)?;
+            Ok(t.reshape((1, heads, positions, 128))?
+                .to_dtype(DType::BF16)?)
+        };
+        let bits = |t: &Tensor| -> Result<Vec<u32>> {
+            let values = t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            Ok(values.into_iter().map(f32::to_bits).collect())
+        };
+        let kv =
+            |lane: usize| Ok::<_, Error>((ramp(2, end, 211 + lane)?, ramp(2, end, 401 + lane)?));
+        let mut wave = StepKvCache::glimmer_int4_preallocated(config, &layout, 2, end)?;
+        for (lane, &pad) in pads.iter().enumerate() {
+            let (k, v) = kv(lane)?;
+            let own = |t: &Tensor| t.narrow(2, pad, end - rows - pad);
+            let mut view = wave.lane(lane, pad)?;
+            assert!(view.is_glimmer_int4());
+            let written = view.append_glimmer_global(3, &own(&k)?, &own(&v)?)?;
+            assert_eq!(written.positions(), end - rows - pad);
+            // A prompt's tiles count from the sequence's own first position too.
+            let mut own_cache = StepKvCache::glimmer_int4_growing(config, &layout)?;
+            let alone = own_cache.append_glimmer_global(3, &own(&k)?, &own(&v)?)?;
+            let (tile, expected) = (written.decode_tile(3..40)?, alone.decode_tile(3..40)?);
+            assert_eq!(bits(&tile.0)?, bits(&expected.0)?);
+            assert_eq!(bits(&tile.1)?, bits(&expected.1)?);
         }
-        let (base, rows, hidden) = (100, 4, 8);
-        let layer = recorder_layer([32, 2, 128, hidden, 16], &Calls::default())?;
+        wave.lanes_written(end - rows)?;
+        // The block's rows arrive for both sequences together.
+        let (first, second) = (kv(0)?, kv(1)?);
+        let block = |a: &Tensor, b: &Tensor| -> Result<Tensor> {
+            Ok(Tensor::cat(&[a, b], 0)?.narrow(2, end - rows, rows)?)
+        };
+        let packed = wave.append_glimmer_global(
+            3,
+            &block(&first.0, &second.0)?,
+            &block(&first.1, &second.1)?,
+        )?;
+        // Small queries, so that every key keeps a weight.
+        let q = (Tensor::cat(&[ramp(32, rows, 607)?, ramp(32, rows, 613)?], 0)? * 0.05)?;
+        let base = end - rows;
+        let starts = |base, rows| glimmer_attention_starts(base, rows, &Device::Cpu);
+        let padding = Tensor::new(&pads.map(|p| p as u32), &Device::Cpu)?;
+        let attended =
+            a.attend_glimmer_packed(&q, &packed, base, &starts(base, rows)?, Some(&padding))?;
+        assert_eq!(attended.dims(), q.dims());
+        for (lane, &pad) in pads.iter().enumerate() {
+            let (k, v) = kv(lane)?;
+            for row in 0..rows {
+                let len = base + row + 1 - pad;
+                let own = |t: &Tensor| t.narrow(2, pad, len);
+                let mut cache = StepKvCache::glimmer_int4_growing(config, &layout)?;
+                let alone = cache.append_glimmer_global(3, &own(&k)?, &own(&v)?)?;
+                let query = q.narrow(0, lane, 1)?.narrow(2, row, 1)?;
+                let start = starts(len - 1, 1)?;
+                let one = a.attend_glimmer_packed(&query, &alone, len - 1, &start, None)?;
+                let (dense_k, dense_v) = alone.decode_tile(0..len)?;
+                let dense = a.attend_glimmer_fixed(
+                    &query,
+                    &StoredKv::whole(&dense_k, &dense_v)?,
+                    len - 1,
+                    &start,
+                    None,
+                )?;
+                let got = bits(&attended.narrow(0, lane, 1)?.narrow(2, row, 1)?)?;
+                assert_eq!(got, bits(&one)?, "sequence {lane}, row {row}");
+                assert_eq!(
+                    got,
+                    bits(&dense)?,
+                    "sequence {lane}, row {row} over BF16 rows"
+                );
+            }
+        }
+        // The cache must end at the block's last row.
+        let start = starts(base, 1)?;
+        let query = q.narrow(2, 0, 1)?;
+        assert!(a
+            .attend_glimmer_packed(&query, &packed, base, &start, Some(&padding))
+            .is_err());
+        Ok(())
+    }
+
+    /// A continuation over a packed cache takes the fixed-order products and attention, which
+    /// refuses a cache that does not end at the block. A prompt takes neither.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn glimmer_packed_layers_continue_in_fixed_order() -> Result<()> {
+        let (base, rows, hidden) = (20, 9, 8);
+        let calls = Calls::default();
+        let layer = recorder_layer([32, 2, 128, hidden, 16], &calls)?;
         let unit = Tensor::ones(hidden, DType::F32, &Device::Cpu)?;
         let (config, layout) = crate::primitives::step_kv_cache::glimmer_int4_fixture();
         let prefix = Tensor::ones((1, 2, base, 128), DType::BF16, &Device::Cpu)?;
         let x = Tensor::ones((1, rows, hidden), DType::BF16, &Device::Cpu)?;
-        let verify = StepAttention::GlimmerVerify { base };
-        for (step, products) in [
-            (verify, &[[1, 101], [1, 102], [1, 103], [1, 104]][..]),
-            (StepAttention::Reference, &[[rows, 104]]),
-        ] {
+        let starts = glimmer_attention_starts(base, rows, &Device::Cpu)?;
+        let run = |step| -> Result<Vec<usize>> {
             let mut cache = StepKvCache::glimmer_int4_growing(config, &layout)?;
             cache.append_glimmer_global(3, &prefix, &prefix)?;
-            let ((), clock) = phases::capture(&Device::Cpu, false, || {
-                phases::first_token();
-                phases::step_start();
-                glimmer_q4_proof::run(
-                    false,
-                    || true,
-                    |tile| {
-                        let (_, _, heads, keys) = tile.scores.dims4().unwrap();
-                        SEEN.with_borrow_mut(|seen| seen.push([heads / 16, keys]));
-                    },
-                    || {
-                        let mut state = LayerState {
-                            glimmer_mode: GlimmerMode::Int4 {
-                                activation: glimmer::int4::Execution::W4A16,
-                                kv: GlimmerKv::Int4,
-                            },
-                            cache: Some(&mut cache),
-                            layer_idx: 3,
-                            shared_kv: &mut SharedKv::default(),
-                            formulation: AttnFormulation::Gqa,
-                            additive_gqa: false,
-                            step,
-                            narrowing: MaskNarrowing::Causal,
-                        };
-                        layer
-                            .forward(&x, &unit, &unit, AttnMask::Causal, &mut state)
-                            .unwrap();
-                    },
-                );
-                phases::step_end(rows, 0);
-            });
-            assert_eq!(SEEN.take(), products, "query rows and keys of each product");
-            assert_eq!(clock["steps"][0]["tiles"], 1);
-        }
+            let mut state = LayerState {
+                glimmer_mode: GlimmerMode::Int4 {
+                    activation: glimmer::int4::Execution::W4A16,
+                    kv: GlimmerKv::Int4,
+                },
+                cache: Some(&mut cache),
+                layer_idx: 3,
+                shared_kv: &mut SharedKv::default(),
+                formulation: AttnFormulation::Gqa,
+                additive_gqa: false,
+                step,
+                narrowing: MaskNarrowing::Causal,
+            };
+            layer.forward(&x, &unit, &unit, AttnMask::Causal, &mut state)?;
+            let seen = recorded_rows(&calls);
+            Ok(seen.into_iter().find(|(name, _)| *name == "o").unwrap().1)
+        };
+        let fixed = |base| StepAttention::GlimmerFixed {
+            base,
+            starts: &starts,
+            pads: None,
+        };
+        assert_eq!(run(fixed(base))?, [8, 1]);
+        assert_eq!(run(StepAttention::Reference)?, [rows]);
+        assert!(run(fixed(base + 1)).is_err());
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED models::llama::tests::glimmer_packed_layers_continue_in_fixed_order");
         Ok(())
     }
 

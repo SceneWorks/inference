@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use candle_core::{DType, Device, Tensor, D};
 use candle_nn::ops::softmax_last_dim;
 
-pub use candle_quant_kernels::decode_attention::DecodeAttnSpec;
+pub use candle_quant_kernels::decode_attention::{DecodeAttnSpec, HeldColumns};
 pub use candle_quant_kernels::sage_attention::{KCentering, PvPrecision};
 pub use candle_quant_kernels::sol_attention::{SolConfig, SolSelection, SOL_HEAD_DIM};
 pub use gen_core::attention::{
@@ -99,6 +99,11 @@ pub mod glimmer_q4_proof {
         }));
         let _reset = Reset;
         f();
+    }
+
+    /// Whether the proof expects its tiles from every packed attention call.
+    pub fn active() -> bool {
+        CONTROL.get().is_some()
     }
 
     pub(super) fn control() -> Option<Control> {
@@ -440,6 +445,37 @@ pub fn causal_mask_chunk(
     Ok(causal_mask_tile(offset + query_start, 0, query_len, k_len, device)?.to_dtype(dtype)?)
 }
 
+/// The FP32 mask `[1, 1, queries, keys]` of [`causal_mask_tile`], and with a `window` that of
+/// [`sliding_causal_mask_chunk`], built by the device. A prompt over a long cache would otherwise
+/// fill and upload millions of values on the host for every layer.
+fn causal_band(
+    (first_query, queries): (usize, usize),
+    (first_key, keys): (usize, usize),
+    window: Option<usize>,
+    device: &Device,
+) -> candle_core::Result<Tensor> {
+    let shape = (1, 1, queries, keys);
+    let positions = |first: usize, count: usize| {
+        let at = |v: usize| u32::try_from(v).map_err(candle_core::Error::wrap);
+        Tensor::arange(at(first)?, at(first + count)?, device)
+    };
+    let query = positions(first_query, queries)?
+        .reshape((1, 1, queries, 1))?
+        .broadcast_as(shape)?;
+    let visible = |first: usize| {
+        positions(first, keys)?
+            .reshape((1, 1, 1, keys))?
+            .broadcast_as(shape)
+    };
+    let mut blocked = visible(first_key)?.gt(&query)?;
+    if let Some(window) = window {
+        // A key `window` or more positions behind its query is out of sight. No key is both.
+        blocked = (blocked + visible(first_key.saturating_add(window))?.le(&query)?)?;
+    }
+    let value = |v: f32| Tensor::new(v, device)?.broadcast_as(shape);
+    blocked.where_cond(&value(MASK_NEG)?, &value(0.)?)
+}
+
 fn causal_mask_tile(
     first_query: usize,
     first_key: usize,
@@ -447,6 +483,14 @@ fn causal_mask_tile(
     k_len: usize,
     device: &Device,
 ) -> Result<Tensor> {
+    if device.is_cuda() {
+        return Ok(causal_band(
+            (first_query, query_len),
+            (first_key, k_len),
+            None,
+            device,
+        )?);
+    }
     let mut data = vec![0f32; query_len * k_len];
     for r in 0..query_len {
         for j in 0..k_len {
@@ -514,12 +558,17 @@ pub fn sliding_causal_mask_chunk(
             "sliding_causal_mask: window must be positive, got {window}"
         )));
     }
-    let window = window as i64;
     let offset = k_len.checked_sub(total_query_len).ok_or_else(|| {
         CandleError::Msg(format!(
             "sliding causal attention needs k_len >= q_len, got {k_len} keys and {total_query_len} queries"
         ))
-    })? as i64;
+    })?;
+    if device.is_cuda() {
+        let queries = (offset + query_start, query_len);
+        let mask = causal_band(queries, (0, k_len), Some(window as usize), device)?;
+        return Ok(mask.to_dtype(dtype)?);
+    }
+    let (offset, window) = (offset as i64, window as i64);
     let mut data = vec![0f32; query_len * k_len];
     for r in 0..query_len {
         let pos = offset + query_start as i64 + r as i64;
@@ -3773,7 +3822,7 @@ impl AttentionOp {
         let normalize = false;
         #[cfg(feature = "model-inference-proof")]
         if control.is_some()
-            && (b != 1 || d != 128 || kv_heads != 2 || h != 32 || width != 256 || keys > 161)
+            && (b != 1 || d != 128 || kv_heads != 2 || h != 32 || width < keys || keys > 161)
         {
             return Err(CandleError::Msg(
                 "Q4 short proof requires a single legal decoded tile".into(),
@@ -4061,6 +4110,35 @@ impl AttentionOp {
         spec: DecodeAttnSpec,
     ) -> candle_core::Result<Tensor> {
         candle_quant_kernels::decode_attention_from(q, k, v, start, first, pads, spec)
+    }
+
+    /// [`Self::attend_decode_from`] over the `held` columns of the cache's own BF16 buffers, a ring
+    /// included, without a copy. `first` is the column of the first held row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_decode_stored(
+        q: &Tensor,
+        (k, v): (&Tensor, &Tensor),
+        held: HeldColumns,
+        start: &Tensor,
+        first: usize,
+        pads: Option<&Tensor>,
+        spec: DecodeAttnSpec,
+    ) -> candle_core::Result<Tensor> {
+        candle_quant_kernels::decode_attention_stored(q, k, v, held, start, first, pads, spec)
+    }
+
+    /// [`Self::attend_decode_stored`] over the `held` rows of a four-bit cache, `(codes, metadata)`,
+    /// the first of which is column 0. A query gets the bits of the same step over the decoded
+    /// BF16 rows.
+    pub fn attend_decode_packed(
+        q: &Tensor,
+        (codes, metadata): (&Tensor, &Tensor),
+        held: HeldColumns,
+        start: &Tensor,
+        pads: Option<&Tensor>,
+        spec: DecodeAttnSpec,
+    ) -> candle_core::Result<Tensor> {
+        candle_quant_kernels::decode_attention_packed(q, codes, metadata, held, start, pads, spec)
     }
 }
 
@@ -4387,6 +4465,51 @@ mod gqa_fallback_tests {
             mask.flatten_all()?.to_vec1::<f32>()?,
             [MASK_NEG, MASK_NEG, MASK_NEG, 0., MASK_NEG, MASK_NEG, 0., 0., MASK_NEG]
         );
+        Ok(())
+    }
+
+    /// The mask that the device builds has the bits of the host's, on every side of the diagonal
+    /// and of the window's edge.
+    #[test]
+    fn device_masks_repeat_the_host_masks() -> Result<()> {
+        let dev = &Device::Cpu;
+        let bits = |t: &Tensor| -> Result<Vec<u32>> {
+            assert_eq!((t.dims4()?.0, t.dims4()?.1, t.dtype()), (1, 1, DType::F32));
+            let values = t.flatten_all()?.to_vec1::<f32>()?;
+            Ok(values.into_iter().map(f32::to_bits).collect())
+        };
+        for (query, key, queries, keys) in
+            [(255, 256, 3, 3), (4, 0, 3, 7), (0, 0, 5, 5), (9, 2, 2, 4)]
+        {
+            assert_eq!(
+                bits(&causal_band((query, queries), (key, keys), None, dev)?)?,
+                bits(&causal_mask_tile(query, key, queries, keys, dev)?)?,
+                "{queries} queries from {query}, {keys} keys from {key}"
+            );
+        }
+        for (start, queries, total, keys) in [(0, 4, 4, 9), (2, 3, 6, 11), (0, 5, 5, 5)] {
+            for window in [1, 3, 8, 20] {
+                let first = keys - total + start;
+                assert_eq!(
+                    bits(&causal_band(
+                        (first, queries),
+                        (0, keys),
+                        Some(window),
+                        dev
+                    )?)?,
+                    bits(&sliding_causal_mask_chunk(
+                        start,
+                        queries,
+                        total,
+                        keys,
+                        window as i32,
+                        DType::F32,
+                        dev
+                    )?)?,
+                    "{queries} of {total} queries, {keys} keys, window {window}"
+                );
+            }
+        }
         Ok(())
     }
 

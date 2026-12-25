@@ -2,7 +2,8 @@
 """List every limit miss of a rejected native proof, keep its raw rows, and regrade them later (SW-7687).
 
 Regrading also reads the raw rows of an accepted proof. Nothing here accepts or rejects a run.
-The frozen verifiers decide first; this module only explains or reports.
+The frozen verifiers decide first; this module only explains or reports. The Candle W4A8 proof
+also refuses the vision entries of its table (glimmer_quant_native.py).
 """
 from __future__ import annotations
 
@@ -29,11 +30,15 @@ from scripts.ci.sensenova_loop_assets import write
 from scripts.media_campaign_supervisor import canonical
 
 SCHEMA = "glimmer-native-misses-v1"
+# What the Candle W4A8 proof grades with.
+SOURCES = ("scripts/ci/glimmer_native_misses.py", "scripts/ci/glimmer_variants_artifact.py")
 MIB = 1024**2
 # Raw rows plus the child receipt of one rejected run.
 MAX_BYTES = {"glimmer-quant-native": 64 * MIB, "glimmer-draft-native": 384 * MIB,
-             "glimmer-adapter-native": 384 * MIB, "glimmer-native-training": 32 * MIB, "glimmer-bf16-native": 64 * MIB}
+             "glimmer-adapter-native": 384 * MIB, "glimmer-native-training": 48 * MIB, "glimmer-bf16-native": 64 * MIB}
 MAX_METADATA = 32 * MIB
+# The selector codebook rows of a draft proof. Section 5.2 of pass_rules_v3.md recomputes its table from them.
+PACKET = "selector-codebooks.json"
 # Artifact names of accepted proofs that contain their raw rows. Accepted numerical
 # training publishes digests only, so it needs a new run.
 ACCEPTED = {"glimmer-quant-native": "glimmer-quant-native", "glimmer-draft-native": "glimmer-draft",
@@ -196,8 +201,11 @@ def files_of(root):
     return result
 
 
-def retain(error, folder, rows, document, run, attempt):
-    """Write the miss table and the verified raw rows of one rejected run. Never masks the rejection."""
+def retain(error, folder, rows, document, run, attempt, *, executable_sha256=None, packet=None, build_inputs=None):
+    """Write the miss table and the verified raw rows of one rejected run. Never masks the rejection.
+
+    A run recorded for the v3 pass rules is retained the same way. Its table is empty because nobody graded it.
+    """
     table = getattr(error, "limit_misses", None)
     if table is None:
         if hasattr(error, "limit_problem"):
@@ -211,8 +219,16 @@ def retain(error, folder, rows, document, run, attempt):
         size = sum(path.stat().st_size for path in entries.values())
         kept = size <= MAX_BYTES[kind]
         # Timings and draft counts stay readable even when the rows exceed the cap.
-        generation = {} if kind == "glimmer-native-training" else dict(
+        details = {} if kind == "glimmer-native-training" else dict(
             generation=quant.read_json(entries["rows/native.json"])["generation"])
+        if executable_sha256 is not None:
+            details["executable_sha256"] = executable_sha256
+        if build_inputs is not None:
+            details["build_inputs"] = build_inputs
+        if getattr(error, "recorded_only", False):
+            details["recorded_only"] = True
+        if hasattr(error, "pass_rules"):
+            details["pass_rules"] = error.pass_rules
         (folder / "plan.json").write_bytes(canonical(document))
         files = {"plan.json": quant.file_digest(folder / "plan.json")}
         if kept:
@@ -220,10 +236,13 @@ def retain(error, folder, rows, document, run, attempt):
             for name, path in entries.items():
                 shutil.copyfile(path, folder / name)
                 files[name] = quant.file_digest(folder / name)
+            if packet is not None:
+                shutil.copyfile(packet, folder / PACKET)
+                files[PACKET] = quant.file_digest(folder / PACKET)
             check_rows(kind, folder)
         write(folder / "misses.json", dict(
             schema=SCHEMA, accepted=False, kind=kind, source_sha=request["source_sha"], run_id=run, run_attempt=attempt,
-            failure=str(error), misses=table, rows=dict(retained=kept, bytes=size, cap=MAX_BYTES[kind]), files=files, **generation))
+            failure=str(error), misses=table, rows=dict(retained=kept, bytes=size, cap=MAX_BYTES[kind]), files=files, **details))
         print(json.dumps(dict(accepted=False, limit_misses=len(table), rows_retained=kept,
                               matrices=len({(entry["case"], entry["matrix"]) for entry in table}))), file=sys.stderr, flush=True)
     except Exception as problem:
@@ -234,6 +253,10 @@ def retain(error, folder, rows, document, run, attempt):
 def check_rows(kind, root):
     """The raw rows are exactly those the completed native body sealed in its child receipt."""
     if kind == "glimmer-native-training":
+        if (root / "rows/fp32.json").exists():
+            from scripts.ci import glimmer_pass_rules_native as pass_rules
+            pass_rules.check_training_rows(root / "rows")
+            return
         if ({path.name for path in (root / "rows").iterdir()} != {"native.f32le", "receipt.json"}
                 or quant.read_json(root / "rows/receipt.json")["details"] != dict(native=quant.file_digest(root / "rows/native.f32le"))):
             raise ValueError("retained training rows differ from their child receipt")
@@ -249,14 +272,20 @@ def check_rows(kind, root):
 
 
 def accepted_record(root):
-    """An accepted proof as a retained record. Its receipt seals the same plan and rows."""
+    """An accepted proof as a retained record. Its receipt seals the same plan and rows.
+
+    A completed proof that still needs its step receipt keeps its v1 misses and is reported as not accepted.
+    """
     receipt = quant.read_json(root / "receipt.json")
     kind = receipt["request"]["selection"]
-    if receipt["accepted"] is not True or kind not in ACCEPTED:
+    replaced = "whole_model_limits" in receipt
+    if receipt["accepted"] is not (not replaced) or kind not in ACCEPTED:
         raise ValueError("this receipt is not an accepted native proof with raw rows")
-    files = {name: sha for name, sha in receipt["files"].items() if name == "plan.json" or name.startswith("rows/")}
+    files = {name: sha for name, sha in receipt["files"].items() if name in ("plan.json", PACKET) or name.startswith("rows/")}
     return dict(schema=SCHEMA, accepted=True, kind=kind, source_sha=receipt["source"]["revision"], run_id=receipt["run_id"],
-                run_attempt=receipt["run_attempt"], failure=None, misses=None, rows=dict(retained=True), files=files,
+                run_attempt=receipt["run_attempt"], failure=None,
+                misses=receipt["result"]["whole_model_misses"] if replaced else None, rows=dict(retained=True), files=files,
+                executable_sha256=receipt.get("executable_sha256"),
                 generation=quant.read_json(root / "rows/native.json")["generation"])
 
 
@@ -275,8 +304,10 @@ def verify_retained(root, coordinate):
     if record["rows"]["retained"] is not True:
         raise ValueError("this rejected run kept no raw rows")
     paths = {"plan.json": root / "plan.json", **files_of(root / "rows")}
+    if (root / PACKET).exists():
+        paths[PACKET] = root / PACKET
     if (record["files"] != {name: quant.file_digest(path) for name, path in paths.items()}
-            or sum(path.stat().st_size for name, path in paths.items() if name != "plan.json") > MAX_BYTES[kind]):
+            or sum(path.stat().st_size for name, path in paths.items() if name.startswith("rows/")) > MAX_BYTES[kind]):
         raise ValueError("retained row bytes changed")
     check_rows(kind, root)
     child = quant.read_json(root / "rows" / ("receipt.json" if kind == "glimmer-native-training" else "native.json"))
@@ -300,17 +331,24 @@ def missed(table, version):
     return sum(bool({version, "fixed"} & set(entry["rejected_by"])) for entry in table)
 
 
+def pass_rules_decided(document):
+    """Sealed v3 limits accepted this proof, so the fixed draft limits did not decide it."""
+    return bool((document["request"].get("pass_rules") or {}).get("limits"))
+
+
 def regrade(root, coordinate, collect, bound):
     """Report a run under v2 limits. Its own acceptance or rejection stays whatever this finds."""
     record, document, _ = verify_retained(root, coordinate)
     table = collect()
-    if not record["accepted"]:
+    pending = record["accepted"] and record["misses"] is not None
+    if pending or not record["accepted"] and not record.get("recorded_only"):
         if not quant.equivalent(rejections(record["misses"]), rejections(table)):
             raise ValueError("the recorded misses do not follow from the retained rows")
-    elif missed(table, "fixed") or variants.FIELD not in document["request"] and missed(table, "v1"):
+    elif record["accepted"] and (missed(table, "fixed") and not pass_rules_decided(document)
+                                 or variants.FIELD not in document["request"] and missed(table, "v1")):
         # Only a proof that named v2 limits can be accepted with a v1 miss.
         raise ValueError("the accepted proof does not follow from its retained rows")
-    return dict(schema="glimmer-native-regrade-v1", report_only=True, run_accepted=record["accepted"], retained=coordinate,
+    return dict(schema="glimmer-native-regrade-v1", report_only=True, run_accepted=record["accepted"] and not pending, retained=coordinate,
                 original_failure=record["failure"], limits_receipt_sha256=bound["receipt_sha256"],
                 missed=dict(v1=missed(table, "v1"), v2=missed(table, "v2")), misses=table)
 
@@ -338,14 +376,12 @@ def download(coordinate, root):
     record = r"receipt\.json" if conclusion == "success" else r"misses\.json"
     with zipfile.ZipFile(path) as archive:
         entries = [entry for entry in archive.infolist()
-                   if re.fullmatch(record + r"|plan\.json|(?:rows|proof|proof/00000)/[A-Za-z0-9_][A-Za-z0-9_.-]*", entry.filename)]
+                   if re.fullmatch(record + r"|plan\.json|selector-codebooks\.json|(?:rows|proof|proof/00000)/[A-Za-z0-9_][A-Za-z0-9_.-]*", entry.filename)]
         if len(entries) != len({entry.filename for entry in entries}) or sum(entry.file_size for entry in entries) > cap:
             raise ValueError("unexpected retained archive contents")
         for entry in entries:
             # Only the standalone BF16 proof has the runner's evidence below proof/.
-            (root / entry.filename).parent.mkdir(parents=True, exist_ok=True)
-            with archive.open(entry) as data, (root / entry.filename).open("xb") as output:
-                shutil.copyfileobj(data, output)
+            archive.extract(entry, root)
         foreign = sorted(set(archive.namelist()) - {entry.filename for entry in entries})
     return kind, conclusion == "success", foreign
 

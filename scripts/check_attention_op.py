@@ -143,14 +143,14 @@ CANDLE_GLOBAL_BANS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "decode_attention",
         re.compile(
-            r"(?<![A-Za-z0-9_])(?:candle_quant_kernels::|decode_attention::)decode_attention(?:_from)?\s*\("
+            r"(?<![A-Za-z0-9_])(?:candle_quant_kernels::|decode_attention::)decode_attention(?:_from|_stored|_packed)?\s*\("
             r"|\buse\s+(?:candle_quant_kernels::)?decode_attention::"
-            r"(?:decode_attention(?:_from)?\b|\{[^;]*\bdecode_attention(?:_from)?\b)"
-            r"|\buse\s+candle_quant_kernels::decode_attention(?:_from)?(?:\s+as\s+[A-Za-z_][A-Za-z0-9_]*)?\s*;"
-            r"|\buse\s+candle_quant_kernels::\{[^;]*\bdecode_attention(?:_from)?"
+            r"(?:decode_attention(?:_from|_stored|_packed)?\b|\{[^;]*\bdecode_attention(?:_from|_stored|_packed)?\b)"
+            r"|\buse\s+candle_quant_kernels::decode_attention(?:_from|_stored|_packed)?(?:\s+as\s+[A-Za-z_][A-Za-z0-9_]*)?\s*;"
+            r"|\buse\s+candle_quant_kernels::\{[^;]*\bdecode_attention(?:_from|_stored|_packed)?"
             r"(?:\s+as\s+[A-Za-z_][A-Za-z0-9_]*)?\s*[,}]"
             r"|\buse\s+candle_quant_kernels::\{[^;]*\bdecode_attention::"
-            r"(?:decode_attention(?:_from)?\b|\{[^;]*\bdecode_attention(?:_from)?\b)"
+            r"(?:decode_attention(?:_from|_stored|_packed)?\b|\{[^;]*\bdecode_attention(?:_from|_stored|_packed)?\b)"
         ),
     ),
 )

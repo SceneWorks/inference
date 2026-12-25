@@ -96,7 +96,7 @@ class GlimmerReference(unittest.TestCase):
             record = json.loads(report.read_bytes())
             self.assertIs(record["accepted"], False)
             self.assertEqual(record["watchdogChildFootprint"], error.watchdog_child_footprint)
-            self.assertEqual(report.with_suffix(".json.sha256").read_text().split()[0], controller.digest(report))
+            self.assertEqual(report.with_suffix(".json.sha256").read_text(encoding="utf-8").split()[0], controller.digest(report))
             self.assertFalse((root / "glimmer-reference-1234-1" / "receipt.json").exists())
             with patch.object(controller, "closure", return_value=({}, {})), \
                     self.assertRaisesRegex(ValueError, "incomplete reference"):

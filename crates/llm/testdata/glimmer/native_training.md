@@ -232,3 +232,13 @@ pair to the next update. A flat-only or canceled stage produces no new commit;
 a cancellation after an atomic commit preserves that commit. Missing native
 qualification fails before model load or a draw callback, including in proof
 builds. The existing ignored proof reaches the same internal training engine.
+
+## The v3 pass rules
+
+[pass_rules_v3.md](pass_rules_v3.md) defines new limits for the numerical case. They apply only when the
+request has a `pass_rules` field, as described in [native_qualification.md](native_qualification.md), with the
+component name `training`. The job then runs the same binary twice, with BF16 and with FP32 activations. Both halves
+record the dtypes of their math and their RoPE tables. Without the field the current limits decide.
+
+The second training input is refused until the owner records permission for exactly that input in
+`second_training_input_permission.json`. The existing grant does not cover it.

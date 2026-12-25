@@ -1526,6 +1526,9 @@ impl LlamaProvider {
         };
 
         sync_device(self.model.device()).map_err(|e| to_core(e.into()))?;
+        let _pool = glimmer
+            .is_some()
+            .then(|| glimmer::keep_pool(self.model.device()));
         let generation_started = std::time::Instant::now();
         let request_span = RequestSpan::begin();
         // The reference loop's forwards are measured, not inferred (sc-24129).
@@ -4348,7 +4351,6 @@ impl LlamaProvider {
             }
         };
         let max_context = self.descriptor.capabilities.max_context_tokens;
-        let fixed_order = model.decodes_waves_in_fixed_order();
 
         // Stage 1: cheap pre-flight validation + pure integer geometry ONLY.
         // Never invoke the 27-block ViT encoder before batch admission guarantees `>= 2` rows.
@@ -4551,17 +4553,13 @@ impl LlamaProvider {
                     }
                     let _progress = req.install_progress();
                     let (expanded_ids, embeds, block_ids) = if let Some(p) = &cand.glimmer {
-                        if fixed_order {
-                            return Ok(PreparedSlot {
-                                orig_index: cand.orig_index,
-                                opens_thinking: cand.opens_thinking,
-                                multimodal: cand.has_media,
-                                expanded_ids: cand.prompt_ids,
-                                input: SlotInput::Alone(p.clone()),
-                            });
-                        }
-                        let row = self.glimmer_embeds(model, p, req)?;
-                        (cand.prompt_ids, row, vec![-1; p.ids.len()])
+                        return Ok(PreparedSlot {
+                            orig_index: cand.orig_index,
+                            opens_thinking: cand.opens_thinking,
+                            multimodal: cand.has_media,
+                            expanded_ids: cand.prompt_ids,
+                            input: SlotInput::Alone(p.clone()),
+                        });
                     } else if cand.has_media {
                         let prefill = self.prepare_gemma4_31b(
                             &cand.prompt_ids,
@@ -4614,6 +4612,7 @@ impl LlamaProvider {
                 })
                 .collect();
             let is_glimmer = self.architecture == Architecture::Glimmer;
+            let _pool = is_glimmer.then(|| glimmer::keep_pool(self.model.device()));
             let mut masks = Vec::new();
             if is_glimmer {
                 let initialized = admitted.iter().zip(&mut pipelines).try_for_each(
@@ -4730,13 +4729,13 @@ impl LlamaProvider {
                         pipelines[b].push(id as u32, step, &halts[b], &mut |e| on_event(index, e));
                     }
                 };
-                if fixed_order {
+                if is_glimmer {
                     let prompts: Vec<_> = admitted
                         .iter()
                         .map(|slot| match &slot.input {
                             SlotInput::Alone(prompt) => &**prompt,
                             SlotInput::Padded { .. } => {
-                                unreachable!("a fixed-order wave holds prompts")
+                                unreachable!("a Glimmer wave holds prompts")
                             }
                         })
                         .collect();

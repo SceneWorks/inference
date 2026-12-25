@@ -21,7 +21,7 @@
 //! GPU results differ at sub-ULP — enough to occasionally flip a greedy near-tie; that is numerical,
 //! not a logic error.)
 //!
-//! Glimmer BF16 and W8A16 do not have that difference. Each sequence prefills in the tiles of its
+//! Glimmer does not have that difference. Each sequence prefills in the tiles of its
 //! single request, multiplied apart from the other sequences and straight into its row of the
 //! wave cache (`PrefilledWave`). The decode steps then give it the bits of batch-1 decoding
 //! whichever sequences join or retire (`CausalLm::decode_logits_left_padded`).
@@ -432,82 +432,6 @@ pub(crate) fn generate_controlled_batch(
     }
     let (mut sched, lanes) = admit_lanes(&batch_refs.iter().collect::<Vec<_>>(), mp);
 
-    if model.config().architecture == core_llm::model_config::Architecture::Glimmer {
-        let capacity = mp
-            + requests
-                .iter()
-                .map(|r| r.request.max_new_tokens)
-                .max()
-                .unwrap_or_default();
-        let mut cache = model.new_static_cache_batched(n, capacity)?;
-        // Build just the current rows, with the diagonal always open in
-        // padding. Bound the host additive mask independently of context.
-        let block = (32usize << 20)
-            .checked_div(n * mp)
-            .unwrap_or(1)
-            .clamp(1, crate::models::llama::GLIMMER_BLOCK);
-        let mut last = None;
-        for start in (0..mp).step_by(block) {
-            if cancel.is_cancelled()
-                || (!cancels.is_empty() && cancels.iter().all(CancelFlag::is_cancelled))
-            {
-                return Err(Error::Canceled);
-            }
-            let end = (start + block).min(mp);
-            let len = end - start;
-            let mut rows = Vec::with_capacity(n);
-            let mut positions = Vec::with_capacity(n * len);
-            let mut mask = Vec::with_capacity(n * len * end);
-            for (lane, r) in lanes.iter().zip(requests) {
-                let pad = lane.pad_len as usize;
-                let zeros = pad.saturating_sub(start).min(len);
-                let real = len - zeros;
-                let row = if real == 0 {
-                    Tensor::zeros((len, hidden), dtype, &device)?
-                } else {
-                    let row = r.embeds.narrow(0, start.saturating_sub(pad), real)?;
-                    if zeros == 0 {
-                        row
-                    } else {
-                        Tensor::cat(&[Tensor::zeros((zeros, hidden), dtype, &device)?, row], 0)?
-                    }
-                };
-                rows.push(row);
-                for q in start..end {
-                    positions.push(q.saturating_sub(pad) as i32);
-                    mask.extend((0..end).map(|k| {
-                        if k == q || (k >= pad && k <= q) {
-                            0.
-                        } else {
-                            MASK_NEG
-                        }
-                    }));
-                }
-            }
-            let tables = model.rope_tables(&positions, n as i32, len as i32)?;
-            let mask = Tensor::from_vec(mask, (n, 1, len, end), &device)?.to_dtype(dtype)?;
-            last = Some(model.decode_logits_from_embeds_vision(
-                &Tensor::stack(&rows, 0)?,
-                &mut cache,
-                &tables,
-                AttnMask::Additive(&mask),
-                None,
-            )?);
-        }
-        let mut outcome = finish_batch_from_prefill(
-            model,
-            &mut sched,
-            lanes,
-            Box::new(cache),
-            &logit_rows(&last.unwrap())?,
-            cancels,
-            cancel,
-            on_event,
-            controls,
-        )?;
-        outcome.prefill_forwards.fill(mp.div_ceil(block) as u64);
-        return Ok(outcome);
-    }
     let mut cache: Box<dyn KvCache> = Box::new(model.new_cache());
 
     // Build padded [B, mp, hidden] embeddings, per-row RoPE positions, full causal mask, and

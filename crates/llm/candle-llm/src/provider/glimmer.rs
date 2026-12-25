@@ -8,6 +8,25 @@ use crate::models::llama::GLIMMER_BLOCK;
 use core_llm::glimmer as g;
 use g::draft::{DraftPlan, DraftTier};
 
+/// Keep the memory that a request frees in the pool of a CUDA device until the returned value
+/// drops. The pool otherwise hands it back at every device wait, so that each decode step maps its
+/// buffers again. The request's price is expected to cover the kept memory. The kernel probe
+/// (`glimmer_kernel_probe.py`) compares the two.
+#[cfg(feature = "cuda")]
+pub(super) fn keep_pool(
+    device: &Device,
+) -> Option<candle_quant_kernels::cuda_mempool::PoolRetention> {
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    if crate::glimmer_phases::pool_released() {
+        return None;
+    }
+    candle_quant_kernels::cuda_mempool::retain(device)
+}
+#[cfg(not(feature = "cuda"))]
+pub(super) fn keep_pool(_: &Device) -> Option<()> {
+    None
+}
+
 /// Check release admission and draft geometry using only metadata, before
 /// validating adapter weights, opening a device or pricing a checkpoint.
 pub(super) fn preflight(
@@ -365,25 +384,26 @@ pub(super) fn request_bytes(
 }
 
 /// A conservative upper bound on one live block. Folded GQA clamps the
-/// score tile independently of context. Its mask is built on the host in f32,
-/// then cast; count four f32 score-sized buffers for mask, scores and softmax.
+/// score tile independently of context. Its mask is built in f32, then
+/// cast; count four f32 score-sized buffers for mask, scores and softmax.
 /// Only a wrapped local K/V view needs reassembly. Charge the residual and
 /// FP32 norm temporaries beside gate/up, attention, logits, and vision even
 /// though these operations execute serially.
 ///
-/// BF16 and W8A16 continuations need less than this: their weight products use
-/// no scratch, a LoRA residual stays within the factors' own per-row workspace,
-/// and [`attention_bytes`] covers their attention.
+/// Continuations need less than this: beside their output, their weight products hold at most
+/// one copy of their input, as eight-bit activation codes or padded to 16 rows. A LoRA residual
+/// stays within the factors' own per-row workspace, and [`attention_bytes`] or
+/// [`packed_step_bytes`] covers their attention.
 fn row_bytes(model: &CausalLm, route: DecodeRoute, prompt: usize, max_new: u32) -> Option<u64> {
     let step = route.drafts() as usize + 1;
     let total = prompt
         .checked_add(max_new as usize)?
         .checked_add(step - 1)?;
     let rows = prompt.min(GLIMMER_BLOCK).max(step);
-    let keys = if model.packed_glimmer_cache().is_some() {
-        total.min(g::SLIDING_WINDOW - 1 + GLIMMER_BLOCK)
+    let attention = if model.packed_glimmer_cache().is_some() {
+        packed_attention_bytes(rows, step, total)?
     } else {
-        total
+        attention_bytes(rows, total, total)?
     };
     let scratch = rows
         * (12 * g::HIDDEN_SIZE + 5 * g::INTERMEDIATE_SIZE + 6 * g::NUM_HEADS * g::HEAD_DIM)
@@ -399,7 +419,7 @@ fn row_bytes(model: &CausalLm, route: DecodeRoute, prompt: usize, max_new: u32) 
     let bytes = model
         .static_kv_bytes(total)
         .checked_add(scratch.checked_mul(4)?)?
-        .checked_add(attention_bytes(rows, keys, total)?)?
+        .checked_add(attention)?
         .checked_add(wrapped)?
         .checked_add(tapped)?;
     // Factors stay resident even as base layers stream. Only the largest
@@ -423,6 +443,28 @@ fn attention_bytes(rows: usize, keys: usize, total: usize) -> Option<usize> {
     keys.checked_mul(4 * g::KV_HEADS * g::HEAD_DIM)?
         .checked_add(scores * 4)?
         .checked_mul(4)
+}
+
+/// The larger of a prompt tile's attention, whose local layers see a window and whose global
+/// layers decode one tile at a time, and [`packed_step_bytes`].
+fn packed_attention_bytes(rows: usize, step: usize, total: usize) -> Option<usize> {
+    let keys = total.min(g::SLIDING_WINDOW - 1 + GLIMMER_BLOCK);
+    Some(attention_bytes(rows, keys, total)?.max(packed_step_bytes(step, total)?))
+}
+
+/// A continuation of `step` rows over a packed global cache of `total` positions holds the partial
+/// states of one launch. It reads the cache in place.
+fn packed_step_bytes(step: usize, total: usize) -> Option<usize> {
+    // Left padding moves a sequence's chunks by at most one.
+    let keys = total.checked_add(candle_quant_kernels::decode_attention::DECODE_ATTN_CHUNK - 1)?;
+    let rows = step.min(candle_quant_kernels::block_gemv::MAX_ROWS);
+    Some(candle_quant_kernels::decode_attention_workspace_bytes(
+        1,
+        g::NUM_HEADS,
+        rows,
+        keys,
+        g::HEAD_DIM,
+    ))
 }
 
 impl LlamaProvider {
@@ -541,8 +583,7 @@ pub(super) fn pre_vision_len(ids: &[i32]) -> usize {
         .unwrap_or(0)
 }
 
-/// Near-tail snapshots of the modes whose snapshots stay on the tile grid
-/// ([`tile_boundaries`]).
+/// Near-tail snapshots, which stay on the tile grid ([`tile_boundaries`]).
 pub(super) const TILE_NEAR_TAIL: NearTailConfig = NearTailConfig {
     min_span: 256,
     margin: 64,
@@ -594,9 +635,9 @@ fn draft_read_at(planned: &[PlannedBoundary], first: usize, end: usize, prompt: 
 /// Text before the first media item ends its tiles at multiples of [`GLIMMER_BLOCK`] and at
 /// that item. Every later media item or run of text starts a tile of its own and is cut every
 /// [`GLIMMER_BLOCK`] rows from there. No snapshot lies past the start of the first item, so
-/// every prefill computes those rows itself. In the modes of [`tile_boundaries`] the tiles
-/// therefore depend on the prompt alone. In the others, a captured or restored boundary also
-/// ends one.
+/// every prefill computes those rows itself. A captured or restored boundary also ends a tile,
+/// but [`tile_boundaries`] puts all of them where one ends already, so the tiles depend on the
+/// prompt alone.
 struct Tiles<'a> {
     ids: &'a [i32],
     /// The items not yet reached.
@@ -871,8 +912,7 @@ impl LlamaProvider {
         Ok(prefilled)
     }
 
-    /// A packed row for the padded wave of the modes that multiply all sequences at once and
-    /// for the per-position inspection APIs. No other prefill needs this full row.
+    /// A packed row for the per-position inspection APIs. No prefill needs this full row.
     pub(super) fn glimmer_embeds(
         &self,
         model: &CausalLm,
@@ -931,12 +971,12 @@ impl LlamaProvider {
     }
 }
 
-/// Left-padding uses the largest prompt and budget for every lane. BF16 and
-/// W8A16 need less than this: they multiply one lane's tile at a time, straight
-/// into the wave cache, without masks. Of the packed rows they hold only one
-/// tile and at most one media item per lane. The other modes keep
-/// packed rows until the scheduler returns. Compaction replaces a single
-/// K or V buffer at a time. The largest such buffer is a global layer.
+/// Left-padding uses the largest prompt and budget for every lane. A wave needs
+/// less than this: it multiplies one lane's tile at a time, straight into the
+/// wave cache, without masks, and of the packed rows it holds only one tile and at
+/// most one media item per lane. The inspection APIs keep the full packed row.
+/// Compaction replaces a single K or V buffer at a time. The largest such buffer
+/// is a global layer.
 pub(super) fn batch_bytes(
     model: &CausalLm,
     prompt: usize,

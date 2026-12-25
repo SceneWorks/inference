@@ -66,7 +66,7 @@ pub use host_sync::{
 };
 pub use kv_cache::{
     kv_materialize_count, note_kv_materialize, storage_address, ContiguousKvCache, IndexedKv,
-    KvCache, KvCacheKind, StaticKvCache,
+    KvCache, KvCacheKind, StaticKvCache, StoredKv,
 };
 pub use nn::{
     conv2d, embed, gelu, gelu_erf, input_ids, input_ids_batch, layer_norm, linear, rms_norm,
