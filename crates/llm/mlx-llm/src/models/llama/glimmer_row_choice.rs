@@ -160,6 +160,84 @@ pub(crate) fn lazy_model(mut model: CausalLm, mode: glimmer::source::Mode) -> Re
     Ok(model)
 }
 
+/// The MLX Q8 build at full size, without a model file. Its layers share the arrays of one local and one
+/// global layer, and its vocabulary is small.
+#[cfg(feature = "model-inference-proof")]
+pub(crate) fn q8_model(
+    mut cfg: ModelConfig,
+    words: impl Fn(i32, i32) -> Array,
+) -> Result<CausalLm> {
+    const BF16: Dtype = Dtype::Bfloat16;
+    let [heads, kv_heads, dim, hidden] = [
+        glimmer::NUM_HEADS as i32,
+        glimmer::KV_HEADS as i32,
+        glimmer::HEAD_DIM as i32,
+        glimmer::HIDDEN_SIZE as i32,
+    ];
+    let (inter, all) = (glimmer::INTERMEDIATE_SIZE as i32, heads * dim);
+    let small = |shape: &[i32]| Array::full::<f32>(shape, Array::from_f32(1e-3))?.as_dtype(BF16);
+    // Every product but the two that lead back to the hidden size is packed.
+    let shapes = [
+        (all, hidden),
+        (kv_heads * dim, hidden),
+        (kv_heads * dim, hidden),
+        (all, hidden),
+        (hidden, all),
+        (inter, hidden),
+        (inter, hidden),
+        (hidden, inter),
+    ];
+    let mut weights = Vec::new();
+    for _ in 0..2 {
+        let layer = shapes
+            .iter()
+            .map(|&(n, k)| -> Result<Vec<Array>> {
+                Ok(if n == hidden {
+                    vec![small(&[n, k])?]
+                } else {
+                    let table = [n, k / 32];
+                    vec![words(n, k), small(&table)?, small(&table)?]
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        mlx_rs::transforms::eval(layer.iter().flatten())?;
+        weights.push(layer);
+    }
+    let layers = (0..cfg.num_layers)
+        .map(|i| {
+            let window = cfg.layer_sliding_window(i);
+            let projections = weights[usize::from(window.is_none())]
+                .iter()
+                .map(|arrays| -> Result<Projection> {
+                    Ok(match arrays.as_slice() {
+                        [w, s, b] => {
+                            let [w, s, b] = [w, s, b].map(Array::clone);
+                            Projection::Quantized(mlx_layers::QuantizedLinear::from_stored(
+                                w, s, b, 32, 8, None, BF16,
+                            )?)
+                        }
+                        w => Projection::Dense {
+                            weight: w[0].clone(),
+                            bias: None,
+                        },
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let projections = projections.try_into().expect("eight projections");
+            let mode = Some(glimmer::source::Mode::MlxQ8);
+            layer(mode, projections, [heads, kv_heads, dim, hidden], window)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // Its own decoder layer is dropped, but the embedding, the norm and the head stay.
+    let mut model = crate::provider::tests::synthetic_causal_model(hidden, 1, heads, kv_heads, dim);
+    cfg.vocab_size = model.cfg.vocab_size;
+    model.cfg = cfg;
+    model.rope = Rope::glimmer(dim, glimmer::ROPE_THETA as f32)?;
+    model.stack = Stack::Resident(layers);
+    model.glimmer_mode = Some(glimmer::source::Mode::MlxQ8);
+    Ok(model)
+}
+
 /// `model` as the `mode` build. Its streamed layers take the mode when they load.
 pub(crate) fn with_mode(mut model: CausalLm, mode: glimmer::source::Mode) -> CausalLm {
     model.glimmer_mode = Some(mode);

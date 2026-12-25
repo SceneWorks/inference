@@ -20,8 +20,9 @@ const QUERIES: i32 = 32;
 /// The pairs of a row and a key that one launch may take, unless a block of rows has more. A block alone
 /// passes it above 262,144 keys.
 ///
-/// Estimates for an M5 Max, in proportion to the 14.8 ms that 512 rows of 16,896 keys took there: 15 ms
-/// for a launch at the limit, and 60 ms for a block at 1,048,576 keys. The proof prints measured times.
+/// On an M5 Max (run 51774955232) 265 rows of 17,161 keys took 9.8 ms in one launch, and 512 rows of
+/// 17,408 keys 16 ms in two. A block at 1,048,576 keys took 142 ms. No slower chip was measured, and one
+/// with little memory cannot hold that many keys.
 const LAUNCH_PAIRS: usize = 8 << 20;
 
 #[cfg(feature = "model-inference-proof")]

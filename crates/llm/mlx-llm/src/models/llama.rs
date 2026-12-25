@@ -51,6 +51,7 @@ use core_llm::glimmer;
 use core_llm::{
     CancelFlag, ComputePrecision, EncoderLoadOptions, TapCombine, TapMaskMode, TapPolicy, TapSlot,
 };
+use mlx_layers::exec_policy::Unfinished;
 use mlx_rs::ops::{add, broadcast_to, concatenate_axis, multiply, split_sections, stack_axis};
 use mlx_rs::{Array, Dtype};
 
@@ -413,31 +414,48 @@ pub(crate) enum MaskNarrowing {
 }
 
 thread_local! {
-    static PREFILL_PIECE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PREFILL_PIECE: std::cell::RefCell<Option<Unfinished>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// While it lives, the target passes of this thread are one piece of a prompt that Glimmer's
 /// runtime cut by position. On MLX Q8 their packed products take MLX's kernel for several rows.
 /// Only the runtime can say so: a piece of one token has the shape of a decode step.
+///
+/// It also holds the packed products that the piece has submitted and not waited for.
 pub(crate) struct PrefillPiece {
-    before: bool,
+    before: Option<Unfinished>,
 }
 
 impl PrefillPiece {
     pub(crate) fn begin() -> Self {
         Self {
-            before: PREFILL_PIECE.replace(true),
+            before: PREFILL_PIECE.replace(Some(Unfinished::new(
+                mlx_layers::glimmer_q8::PRODUCTS_AHEAD,
+            ))),
         }
     }
 
     fn active() -> bool {
-        PREFILL_PIECE.get()
+        PREFILL_PIECE.with_borrow(Option::is_some)
+    }
+
+    /// One product of the piece.
+    fn project(p: &Projection, x: &Array) -> Result<Array> {
+        PREFILL_PIECE.with_borrow_mut(|unfinished| {
+            let unfinished = unfinished
+                .as_mut()
+                .ok_or_else(|| Error::Msg("a prefill product outside a prefill piece".into()))?;
+            Ok(mlx_layers::glimmer_q8::prefill_projection(
+                p, x, unfinished,
+            )?)
+        })
     }
 }
 
 impl Drop for PrefillPiece {
     fn drop(&mut self) {
-        PREFILL_PIECE.set(self.before);
+        PREFILL_PIECE.set(self.before.take());
     }
 }
 
@@ -5164,12 +5182,12 @@ pub(crate) fn int4_layers_ahead(mode: Option<glimmer::source::Mode>, rows: i32) 
 }
 
 /// Submits the layers of an INT4 forward as they are built.
-struct LayersAhead(Option<mlx_layers::exec_policy::Unfinished>);
+struct LayersAhead(Option<Unfinished>);
 
 impl LayersAhead {
     fn new(mode: Option<glimmer::source::Mode>, x: &Array) -> Self {
         let rows = x.shape()[0] * x.shape()[1];
-        Self(int4_layers_ahead(mode, rows).map(mlx_layers::exec_policy::Unfinished::new))
+        Self(int4_layers_ahead(mode, rows).map(Unfinished::new))
     }
 
     fn submit(&mut self, h: &Array) -> Result<()> {
@@ -5220,7 +5238,7 @@ fn project(
                     "a Glimmer block or group ran inside a prefill piece".into(),
                 ))
             }
-            (true, false) => mlx_layers::glimmer_q8::prefill_projection(p, x)?,
+            (true, false) => PrefillPiece::project(p, x)?,
             (false, _) => mlx_layers::glimmer_q8::decoder_projection(p, x)?,
         });
     }
