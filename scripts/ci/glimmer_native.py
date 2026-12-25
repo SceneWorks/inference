@@ -99,11 +99,11 @@ def registry(kind, root=ROOT):
 
 # The adapter-only profile runs no assistant. Keep its placement and runner
 # mapping separate from the packed-target and combined-profile policies.
-MLX_BF16_ADAPTER_POLICY = dict(quant_native.MLX_POLICY, childFootprintCapBytes=80*1024**3)
+MLX_BF16_ADAPTER_POLICY = dict(quant_native.MLX_POLICY, childFootprintCapBytes=70 << 30)
 # Only after the assistant groups have been materialized and the measured
 # process has left room for the complete serving phase (including vision).
-MLX_BF16_DRAFT_POLICY = dict(quant_native.MLX_POLICY, childFootprintCapBytes=85 << 30)
-BF16_DRAFT_SETTLED_MAX = 63_252_194_496
+MLX_BF16_DRAFT_POLICY = dict(quant_native.MLX_POLICY, childFootprintCapBytes=75 << 30)
+BF16_DRAFT_SETTLED_MAX = 63_066_205_568
 BF16_DRAFT_ROUTES = {
     f'glimmer-{kind}-native-mlx-{route}-bf16-draft-v1': f'glimmer-quant-native-mlx-{route}-v1'
     for kind in KINDS for route in ('nax', 'nax-cv-validation')
@@ -145,12 +145,12 @@ def policy_for(kind, request):
     if value in BF16_DRAFT_ROUTES:
         if (request['build'] != 'bf16' or request['draft_tier'] != 'bf16'
                 or (request['layer_residency'], request['offload_policy']) != ('resident', 'sequential')):
-            raise ValueError('the 85 GiB MLX policy requires BF16 target and draft, resident decoder and staged vision')
+            raise ValueError('the 75 GiB MLX policy requires BF16 target and draft, resident decoder and staged vision')
         return MLX_BF16_DRAFT_POLICY, quant_native.runner_for(dict(request,policy=BF16_DRAFT_ROUTES[value]))
     if value in BF16_ADAPTER_ROUTES:
         if (kind != 'adapter' or request['build'] != 'bf16' or request['draft_tier'] is not None
                 or (request['layer_residency'], request['offload_policy']) != ('resident', 'sequential')):
-            raise ValueError('the 80 GiB MLX policy requires only a BF16 adapter, resident decoder and staged vision')
+            raise ValueError('the 70 GiB MLX policy requires only a BF16 adapter, resident decoder and staged vision')
         return MLX_BF16_ADAPTER_POLICY, quant_native.runner_for(dict(request,policy=BF16_ADAPTER_ROUTES[value]))
     key = 'glimmer-quant-native-'+value[len(prefix):]
     if key not in quant_native.POLICIES:
