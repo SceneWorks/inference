@@ -396,10 +396,28 @@ pub(super) fn check_stream(out: &TextLlmOutput, events: &[CoreEvent]) {
     );
 }
 
+/// Run a generation and print what it took as soon as it ends, so that a proof stopped by its deadline
+/// shows where the time went.
+pub(super) fn timed<T>(run: impl FnOnce() -> T, outputs: impl Fn(&T) -> Vec<&TextLlmOutput>) -> T {
+    let start = std::time::Instant::now();
+    let result = run();
+    let seconds = start.elapsed().as_secs_f64();
+    let outputs = outputs(&result);
+    let sum = |of: &dyn Fn(&TextLlmOutput) -> u64| outputs.iter().map(|o| of(o)).sum::<u64>();
+    println!(
+        "Glimmer timing: {} requests, {} prompt and {} generated tokens, {} target passes, {seconds:.1} s",
+        outputs.len(),
+        sum(&|o| o.usage.prompt_tokens.into()),
+        sum(&|o| o.usage.generated_tokens.into()),
+        sum(&|o| o.decode.as_ref().map_or(0, |d| d.target_forwards)),
+    );
+    result
+}
+
 fn generate(provider: &LlamaProvider, req: &TextLlmRequest) -> TextLlmOutput {
     let mut events = Vec::new();
-    let out = provider
-        .generate_with_strict_tool_completion(req, &mut |e| events.push(e))
+    let run = || provider.generate_with_strict_tool_completion(req, &mut |e| events.push(e));
+    let out = timed(run, |r| r.iter().map(|r| &r.output).collect())
         .unwrap()
         .output;
     check_stream(&out, &events);
@@ -604,7 +622,8 @@ pub(super) fn media_batch_with(
         batch.push(video);
     }
     let mut events: Vec<_> = batch.iter().map(|_| Vec::new()).collect();
-    let results = provider.generate_batch(&batch, &mut |i, e| events[i].push(e));
+    let run = || provider.generate_batch(&batch, &mut |i, e| events[i].push(e));
+    let results = timed(run, |r| r.iter().flatten().collect());
     assert_eq!(results.len(), batch.len());
     for ((name, alone), grouped) in MEDIA_BATCH.iter().zip(alone.iter().flatten()).zip(&results) {
         assert_eq!(&grouped.as_ref().unwrap().text, alone, "{name}");

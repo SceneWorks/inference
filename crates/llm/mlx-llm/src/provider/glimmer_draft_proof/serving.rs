@@ -1,6 +1,6 @@
 use super::super::glimmer_proof::glimmer_native::plain_reason;
 use super::super::glimmer_proof::{
-    check_stream, decodes_by_row, media_batch_with, request, MEDIA_BATCH,
+    check_stream, decodes_by_row, media_batch_with, request, timed, MEDIA_BATCH,
 };
 use super::*;
 pub(crate) mod q8_parity;
@@ -181,8 +181,9 @@ fn observe(
     let stream = mlx_rs::Stream::task_local_or_default();
     crate::primitives::synchronize_stream(&stream).unwrap();
     let start = Instant::now();
-    let out = provider
-        .generate_with_strict_tool_completion(req, &mut |event| events.push(event))
+    let run =
+        || provider.generate_with_strict_tool_completion(req, &mut |event| events.push(event));
+    let out = timed(run, |r| r.iter().map(|r| &r.output).collect())
         .unwrap()
         .output;
     crate::primitives::synchronize_stream(&stream).unwrap();
@@ -491,7 +492,8 @@ fn second_turn(provider: &LlamaProvider, proof: &NativeProof, mode: Speculative)
     let warm = run(provider, &next, false).0;
     assert_eq!(warm["prefix_hit_tokens"], STORED);
     let group = [next.clone(), request(&proof.reference, "short")];
-    let grouped = provider.generate_batch(&group, &mut |_, _| {});
+    let batch = || provider.generate_batch(&group, &mut |_, _| {});
+    let grouped = timed(batch, |r| r.iter().flatten().collect());
     provider.clear_prefix_cache();
     let cold = run(provider, &next, false).0;
     assert_eq!(cold["prefix_hit_tokens"], 0);
