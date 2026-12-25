@@ -312,6 +312,23 @@ fn glimmer_sequential_proof_memory() {
         resident - tower
     );
     assert!(peak <= BF16_ADAPTER_CAP);
+    // The decoder prefills in small pieces. The estimates above keep the larger ones.
+    let [long_pieces, batch_pieces] = {
+        let _small = crate::models::qwen35::qwen4::SmallPieces::begin();
+        [
+            request(
+                prompt("long"),
+                case("long")["forced_ids"].as_array().unwrap().len() as u32,
+            ),
+            request(prompt("schema"), GENERATION)
+                + request(prompt("image"), GENERATION)
+                + media("image")
+                + request(prompt("video"), GENERATION)
+                + media("video"),
+        ]
+    };
+    println!("Glimmer BF16 in small pieces: long {long_pieces} batch {batch_pieces}");
+    assert!(long_pieces < long && batch_pieces <= batch);
     let media_rows = prompt("schema") + prompt("image") + prompt("video");
     memory::check_profiles(
         &manifest,
@@ -555,9 +572,18 @@ pub(super) fn media_batch(provider: &LlamaProvider, reference: &Reference) {
     media_batch_with(provider, reference, None, alone);
 }
 
-/// Whether this build promises a group the text of its lone requests.
+/// Whether this build promises a group the text of its lone requests. Its decoder must know the same
+/// build and, where it is promised, decode by row.
 pub(super) fn decodes_by_row(provider: &LlamaProvider) -> bool {
-    matches!(&provider.model, Decoder::Causal(m) if m.decodes_by_row())
+    use core_llm::glimmer::source::Mode;
+    let Decoder::Causal(model) = &provider.model else {
+        panic!("expected a Glimmer decoder")
+    };
+    let mode = provider.glimmer_mode();
+    let promised = matches!(mode, Some(Mode::Bf16 | Mode::MlxQ8 | Mode::Int4 { .. }));
+    assert_eq!(model.glimmer_kernels(), mode);
+    assert_eq!(model.decodes_by_row(), promised, "{mode:?}");
+    promised
 }
 
 /// The plain requests of [`media_batch_with`], in order.
@@ -885,6 +911,7 @@ fn check_layer_drains(stream: &core_llm::StreamObservation) {
 /// short prefill just checked against the independent reference.
 fn sequential_prefill(dir: &Path, case: &Case, expected: &[f32]) {
     let provider = LlamaProvider::load(&proof_spec(dir)).unwrap();
+    assert!(decodes_by_row(&provider));
     let Decoder::Causal(model) = &provider.model else {
         panic!("Glimmer must resolve the causal provider")
     };
@@ -942,6 +969,7 @@ fn bf16_native_reference_and_generation() {
         );
         mlx_rs::memory::reset_peak_memory();
         let provider = LlamaProvider::load(&spec).unwrap();
+        assert!(decodes_by_row(&provider));
         assert_eq!(provider.prefix_cache_budget(), PREFIX_BYTES);
         assert_eq!(provider.vision_encoder_loaded(), Some(false));
         let stream = provider.stream_observation().cloned();

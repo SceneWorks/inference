@@ -130,20 +130,25 @@ pub(super) fn lazy_layer_of(
     layer(Some(mode), projections, [heads, kv_heads, dim, 8], None)
 }
 
-/// `model` with an MLX Q8 [`lazy_layer`] as its only layer.
-pub(crate) fn lazy_model(mut model: CausalLm) -> Result<CausalLm> {
-    model.stack = Stack::Resident(vec![lazy_layer(glimmer::source::Mode::MlxQ8)?]);
+/// `model` as the `mode` build, with a [`lazy_layer`] as its only layer.
+pub(crate) fn lazy_model(mut model: CausalLm, mode: glimmer::source::Mode) -> Result<CausalLm> {
+    model.stack = Stack::Resident(vec![lazy_layer(mode)?]);
+    model.glimmer_mode = Some(mode);
     Ok(model)
 }
 
-/// A [`lazy_model`] has no sealed plan to name its build: its layer does.
-pub(super) fn is_lazy_model(model: &CausalLm) -> bool {
-    let Stack::Resident(layers) = &model.stack else {
-        return false;
-    };
-    let q8 = Some(glimmer::source::Mode::MlxQ8);
-    model.glimmer_plan.is_none()
-        && matches!(&layers[..], [l] if matches!(&l.ffn, Ffn::Dense(mlp) if mlp.glimmer_mode == q8))
+/// The mode of each layer's attention and MLP. Layers that are loaded later take their plan's.
+pub(crate) fn layer_modes(model: &CausalLm) -> Vec<[Option<glimmer::source::Mode>; 2]> {
+    match &model.stack {
+        Stack::Resident(layers) => layers
+            .iter()
+            .map(|l| match (&l.attn, &l.ffn) {
+                (Attention::Gqa(a), Ffn::Dense(mlp)) => [a.product_mode(), mlp.glimmer_mode],
+                _ => panic!("expected Glimmer layers"),
+            })
+            .collect(),
+        Stack::Sequential(stack) => vec![[stack.layer_plan().glimmer_mode; 2]],
+    }
 }
 
 /// Every product is a recorder and nothing is evaluated: this follows the

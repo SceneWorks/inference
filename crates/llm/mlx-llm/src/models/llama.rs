@@ -461,6 +461,22 @@ fn row_narrowing(mode: Option<glimmer::source::Mode>, cached: i32, shape: &[i32]
     }
 }
 
+/// The Glimmer build whose arithmetic a decoder takes. A packed build names itself in its plan. The
+/// BF16 build is loaded without one, because its tensors need no preparation, so its config does.
+fn glimmer_build(
+    plan: Option<&glimmer::source::Plan>,
+    cfg: &ModelConfig,
+    quant: Option<QuantSpec>,
+    weight_dtype: Dtype,
+) -> Option<glimmer::source::Mode> {
+    let dense = cfg.architecture == Architecture::Glimmer
+        && cfg.quantization.is_none()
+        && quant.is_none()
+        && weight_dtype == Dtype::Bfloat16;
+    plan.map(glimmer::source::Plan::mode)
+        .or(dense.then_some(glimmer::source::Mode::Bf16))
+}
+
 /// A loaded causal decoder.
 #[derive(Debug)]
 pub struct CausalLm {
@@ -495,6 +511,8 @@ pub struct CausalLm {
     weights_identity: String,
     // Keep the seal through lazy materialization even after the source map drops.
     glimmer_plan: Option<std::sync::Arc<glimmer::source::Plan>>,
+    /// See [`glimmer_build`]. The layers hold the same mode.
+    glimmer_mode: Option<glimmer::source::Mode>,
     glimmer_adapter: Option<Box<(String, core_llm::adapter::glimmer::Base)>>,
     /// Gemma scales token embeddings by √hidden; `None` ⇒ no scaling.
     embed_scale: Option<f32>,
@@ -1181,6 +1199,8 @@ impl CausalLm {
         );
         plan.glimmer_lora = w.glimmer_lora.clone();
         plan.glimmer_plan = w.glimmer_plan.clone();
+        let glimmer_mode = glimmer_build(w.glimmer_plan.as_deref(), &cfg, quant, weight_dtype);
+        plan.glimmer_mode = glimmer_mode;
         let (stack, sequential_native_projections) = match stream_source {
             None => {
                 let mut layers = Vec::with_capacity(num_layers_to_load);
@@ -1245,6 +1265,7 @@ impl CausalLm {
             load_quant: quant,
             weights_identity: String::new(),
             glimmer_plan: w.glimmer_plan.clone(),
+            glimmer_mode,
             glimmer_adapter: w
                 .glimmer_lora
                 .as_ref()
@@ -1391,9 +1412,9 @@ impl CausalLm {
         quantize_embeddings: bool,
         cast_embed_to_bf16: bool,
     ) -> Result<()> {
-        if self.glimmer_adapter.is_some() || self.glimmer_plan.is_some() {
+        if self.glimmer_adapter.is_some() || self.glimmer_mode.is_some() {
             return Err(Error::Unsupported(
-                "cannot requantize a sealed Glimmer adapter base".into(),
+                "cannot requantize a Glimmer decoder".into(),
             ));
         }
         if quantize_embeddings {
@@ -1833,6 +1854,8 @@ impl CausalLm {
                 plan.mode(),
                 plan.base().revision()
             ));
+        } else if let Some(mode) = self.glimmer_mode {
+            described.push_str(&format!("|glimmer={mode:?}"));
         }
         if let Some((identity, _)) = self.glimmer_adapter.as_deref() {
             described.push_str(&format!("|glimmer_lora={identity}"));
@@ -1919,15 +1942,7 @@ impl CausalLm {
         #[cfg(all(test, feature = "model-inference-proof"))]
         glimmer_q8_equations::embedding(&self.embed_tokens, input_ids, &e)?;
         if self.cfg.architecture == Architecture::Glimmer {
-            let y = glimmer_text_rms(
-                &e,
-                None,
-                self.cfg.rms_norm_eps,
-                self.glimmer_plan
-                    .as_deref()
-                    .map(glimmer::source::Plan::mode),
-                false,
-            )?;
+            let y = glimmer_text_rms(&e, None, self.cfg.rms_norm_eps, self.glimmer_mode, false)?;
             #[cfg(all(test, feature = "model-inference-proof"))]
             let y = observe_rms(RmsSite::Embed, &e, None, self.cfg.rms_norm_eps, y)?;
             return Ok(y);
@@ -2930,11 +2945,7 @@ impl CausalLm {
     }
 
     pub(crate) fn glimmer_kernels(&self) -> Option<glimmer::source::Mode> {
-        #[cfg(test)]
-        if glimmer_row_choice::is_lazy_model(self) {
-            return Some(glimmer::source::Mode::MlxQ8);
-        }
-        self.glimmer_plan.as_deref().map(|plan| plan.mode())
+        self.glimmer_mode
     }
 
     /// Whether a decode step gives a sequence the same bits alone and in a group (every MLX
@@ -4943,7 +4954,7 @@ struct LlamaAttention {
     qkv: QkvWeights,
     /// Muse gates the attended channels with the normalized block input.
     glimmer_gate: Option<Box<Projection>>,
-    // Copied from the same sealed plan as the embedding, including staged layers.
+    // The decoder's, also for a layer that is loaded later.
     glimmer_mode: Option<glimmer::source::Mode>,
     glimmer_training: bool,
     o: Projection,
@@ -5959,6 +5970,9 @@ fn join(prefix: &str, suffix: &str) -> String {
 pub(crate) struct LayerPlan {
     glimmer_lora: Option<Box<crate::primitives::glimmer_lora::Factors>>,
     glimmer_plan: Option<std::sync::Arc<glimmer::source::Plan>>,
+    /// The decoder's ([`glimmer_build`]). `None` for a plan that a caller makes for its own layers,
+    /// as training does: it needs MLX's products, which have gradients.
+    pub(crate) glimmer_mode: Option<glimmer::source::Mode>,
     weight_dtype: Dtype,
     compute_dtype: Dtype,
     upcast: bool,
@@ -6000,6 +6014,7 @@ impl LayerPlan {
         Self {
             glimmer_lora: None,
             glimmer_plan: None,
+            glimmer_mode: None,
             weight_dtype,
             compute_dtype,
             upcast,
@@ -6309,10 +6324,7 @@ impl LayerPlan {
                     .then(|| proj_b(lp("self_attn.gate_proj.weight"), Some(cfg.hidden_size)))
                     .transpose()?
                     .map(Box::new),
-                glimmer_mode: self
-                    .glimmer_plan
-                    .as_deref()
-                    .map(glimmer::source::Plan::mode),
+                glimmer_mode: self.glimmer_mode,
                 glimmer_training,
                 o: proj_b(lp("self_attn.o_proj.weight"), Some(qd))?,
                 q_norm,
@@ -6372,11 +6384,7 @@ impl LayerPlan {
             };
             Ok(LlamaMlp {
                 // Training needs MLX's products, which have gradients.
-                glimmer_mode: self
-                    .glimmer_plan
-                    .as_deref()
-                    .map(glimmer::source::Plan::mode)
-                    .filter(|_| !glimmer_training),
+                glimmer_mode: self.glimmer_mode.filter(|_| !glimmer_training),
                 gate_up,
                 down: proj(lp("mlp.down_proj.weight"), Some(down_in))?,
                 activation: if glimmer {
@@ -6784,7 +6792,7 @@ mod tests {
     fn glimmer_q8_head_takes_the_fixed_order_product_for_every_row_count() -> Result<()> {
         mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
             let model = crate::provider::tests::synthetic_causal_model(8, 1, 2, 1, 4);
-            let mut model = glimmer_row_choice::lazy_model(model)?;
+            let mut model = glimmer_row_choice::lazy_model(model, glimmer::source::Mode::MlxQ8)?;
             model.lm_head = Some(Projection::Dense {
                 weight: Array::zeros::<half::bf16>(&[32, 8])?,
                 bias: None,

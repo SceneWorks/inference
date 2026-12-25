@@ -983,7 +983,7 @@ mod tests {
         use crate::models::{dflash2::tests as tiny, llama::glimmer_row_choice::lazy_model};
         mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
             let model = crate::provider::tests::synthetic_causal_model(8, 1, 2, 1, 4);
-            let model = lazy_model(model).unwrap();
+            let model = lazy_model(model, g::source::Mode::MlxQ8).unwrap();
             let runtime = Runtime::tiny_staged();
             let ends = |run: &dyn Fn()| {
                 ENDS.set(Some(Vec::new()));
@@ -1053,15 +1053,26 @@ mod tests {
         );
     }
 
+    fn int4_modes() -> [g::source::Mode; 4] {
+        use g::{int4::Execution, source::Kv};
+        [
+            (Execution::W4A8, Kv::Int4),
+            (Execution::W4A8, Kv::Bf16),
+            (Execution::W4A16, Kv::Int4),
+            (Execution::W4A16, Kv::Bf16),
+        ]
+        .map(|(activation, kv)| g::source::Mode::Int4 { activation, kv })
+    }
+
     /// Every product is a recorder. A piece takes the prefill route from its place in the prompt,
     /// even with one row, plain or drafted, cold or after a restored prefix. The steps after it
     /// never do. A group prefills each sequence alone through the same call.
     #[test]
-    fn glimmer_q8_pieces_take_the_prefill_route_whatever_their_length() {
+    fn glimmer_pieces_take_the_prefill_route_whatever_their_length() {
         use crate::models::llama::glimmer_row_choice::{lazy_model, record_pieces};
-        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+        let check = |mode| {
             let model = crate::provider::tests::synthetic_causal_model(8, 1, 2, 1, 4);
-            let model = lazy_model(model).unwrap();
+            let model = lazy_model(model, mode).unwrap();
             let runtime = Runtime::tiny_staged();
             let run = |drafted: bool, start: usize, end: usize| {
                 let ids = vec![1; end];
@@ -1109,6 +1120,11 @@ mod tests {
                 assert_eq!(run(drafted, 0, 140), [128, 12]);
                 assert_eq!(run(drafted, 128, 140), [12]);
             }
+        };
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            check(g::source::Mode::MlxQ8);
+            check(g::source::Mode::Bf16);
+            int4_modes().into_iter().for_each(check);
         });
     }
 
@@ -1323,6 +1339,39 @@ mod tests {
         }
     }
 
+    /// A loaded BF16 decoder and every layer of it take the BF16 build's arithmetic. The weights are
+    /// those of the frozen inventory in a file without contents, read by the loader's own functions.
+    /// Nothing is computed. A draft or an adapter changes only what `packed` says of the config.
+    #[test]
+    fn glimmer_bf16_decoder_knows_its_mode_however_it_is_loaded() {
+        use crate::models::llama::glimmer_row_choice::layer_modes;
+        use g::source::Mode;
+        let raw = serde_json::from_str(include_str!(
+            "../../../../contracts/core-llm/src/glimmer/config.json"
+        ))
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.safetensors");
+        crate::load_memory::write_empty_glimmer_weights(&path);
+        let shards = [path];
+        let spec = LoadSpec::dense(dir.path().display().to_string());
+        for streamed in [false, true] {
+            let stream = streamed.then(|| streamed_source(dir.path(), shards.to_vec()).unwrap());
+            let weights = open_weights(&shards, stream.as_ref(), true, None).unwrap();
+            for packed in [None, Some((&spec, Mode::Bf16))] {
+                let cfg = ModelConfig::from_selected_json(&raw, packed).unwrap();
+                let model = causal_decoder(&weights, stream.clone(), cfg, None).unwrap();
+                let context = format!("streamed {streamed}, packed {}", packed.is_some());
+                assert_eq!(model.stream_window_size().is_some(), streamed);
+                assert_eq!(model.glimmer_kernels(), Some(Mode::Bf16), "{context}");
+                assert!(model.decodes_by_row(), "{context}");
+                let layers = layer_modes(&model);
+                assert_eq!(layers.len(), if streamed { 1 } else { g::NUM_LAYERS });
+                assert!(layers.iter().flatten().all(|&m| m == Some(Mode::Bf16)));
+            }
+        }
+    }
+
     /// The largest block of drafts counts its own rows when the prompt is shorter.
     #[test]
     fn glimmer_prices_every_row_of_a_verified_block() {
@@ -1345,12 +1394,15 @@ mod tests {
     /// Only the MLX Q8 build holds its steps inside a price: its steps submit without waiting.
     #[test]
     fn glimmer_q8_requests_hold_their_steps_inside_the_price() {
+        use crate::models::llama::glimmer_row_choice::lazy_model;
         use crate::provider::tests::{synthetic_causal_model, word_tokenizer};
+        use g::source::Mode;
         mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
-            for q8 in [true, false] {
+            let modes = [Mode::MlxQ8, Mode::Bf16].into_iter().chain(int4_modes());
+            for mode in modes.map(Some).chain([None]) {
                 let mut model = synthetic_causal_model(8, 1, 2, 1, 4);
-                if q8 {
-                    model = crate::models::llama::glimmer_row_choice::lazy_model(model).unwrap();
+                if let Some(mode) = mode {
+                    model = lazy_model(model, mode).unwrap();
                 }
                 let mut provider = LlamaProvider::from_parts(model, word_tokenizer(24), vec![]);
                 provider.glimmer = Some(Box::new(Runtime::tiny_staged()));
@@ -1360,7 +1412,11 @@ mod tests {
                     SpeculativeRoute::BlockDraft { width: 3 },
                 ] {
                     let held = provider.step_memory([(20, 64), (30, 9)], route).unwrap();
-                    assert_eq!(held.is_some(), q8, "{route:?}");
+                    assert_eq!(
+                        held.is_some(),
+                        mode == Some(Mode::MlxQ8),
+                        "{mode:?} {route:?}"
+                    );
                 }
             }
         });
@@ -1383,11 +1439,8 @@ mod tests {
             let adapted = bytes(Some(Memory::of_row(1000)));
             assert_eq!(adapted - bytes(None), 1000 * rows);
         }
-        for activation in [g::int4::Execution::W4A8, g::int4::Execution::W4A16] {
-            for kv in [g::source::Kv::Int4, g::source::Kv::Bf16] {
-                let int4 = g::source::Mode::Int4 { activation, kv };
-                assert_eq!(adapter_rows(int4, 5, 3), Some(5));
-            }
+        for int4 in int4_modes() {
+            assert_eq!(adapter_rows(int4, 5, 3), Some(5));
         }
         assert_eq!(adapter_rows(g::source::Mode::MlxQ8, 5, 3), Some(44));
     }

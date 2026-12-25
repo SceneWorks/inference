@@ -1489,6 +1489,26 @@ fn glimmer_inventory() -> SnapshotFacts {
     }
 }
 
+/// The tensors of the frozen inventory in a sparse file: their bytes take no disk.
+#[cfg(test)]
+pub(crate) fn write_empty_glimmer_weights(path: &Path) {
+    use std::io::Write;
+    let mut header = glimmer_inventory().headers.remove(0);
+    let mut end = 0;
+    for tensor in header.as_object_mut().unwrap().values_mut() {
+        let shape = tensor["shape"].as_array().unwrap();
+        let bytes = 2 * shape.iter().map(|n| n.as_u64().unwrap()).product::<u64>();
+        tensor["data_offsets"] = serde_json::json!([end, end + bytes]);
+        end += bytes;
+    }
+    let header = serde_json::to_vec(&header).unwrap();
+    let mut file = std::fs::File::create(path).unwrap();
+    file.write_all(&(header.len() as u64).to_le_bytes())
+        .unwrap();
+    file.write_all(&header).unwrap();
+    file.set_len(8 + header.len() as u64 + end).unwrap();
+}
+
 /// Resident load, streamed load including one live layer, and the incremental
 /// staged vision arrays. Both use the loader's actual header-based estimator.
 #[cfg(test)]

@@ -527,7 +527,7 @@ fn every_step_of_the_model_asks_first() {
     use crate::primitives::KvCache;
     mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
         let model = crate::provider::tests::synthetic_causal_model(8, 1, 2, 1, 4);
-        let model = lazy_model(model).unwrap();
+        let model = lazy_model(model, Mode::MlxQ8).unwrap();
         let mut prices = crate::provider::glimmer::test_step_prices(20, 64, 3, None);
         // Nothing fits beside another size.
         prices.limit = 1;

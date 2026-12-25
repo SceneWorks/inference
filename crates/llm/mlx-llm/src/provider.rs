@@ -3211,12 +3211,7 @@ impl LlamaProvider {
                 ModelConfig::from_selected_json(&cfg_value, packed.map(|p| (spec, p.plan.mode())))
                     .map_err(to_core)?;
             let mut descriptor = descriptor_for(&cfg);
-            let m = if let Some(source) = stream_source.clone() {
-                CausalLm::build_sequential_lazy(&weights, source, "", cfg, quant, 1)
-                    .map_err(to_core)?
-            } else {
-                CausalLm::build_lazy(&weights, "", cfg, quant).map_err(to_core)?
-            };
+            let m = causal_decoder(&weights, stream_source.clone(), cfg, quant)?;
             materialize_decoder(&mut weights, &m.param_groups())?;
             if stream_layers {
                 descriptor.capabilities.supports_lora_adapter = false;
@@ -11966,6 +11961,20 @@ fn hold_auto_depth(plan: &mut core_llm::AutoSpeculativePlan, measured: u32, dens
         c.max_depth = c.max_depth.min(most);
         c.recommended_depth = c.recommended_depth.min(c.max_depth);
     }
+}
+
+/// Build the decoder over the opened `weights`, which are read later.
+fn causal_decoder(
+    weights: &Weights,
+    stream: Option<crate::residency::StreamedWeightsSource>,
+    cfg: ModelConfig,
+    quant: Option<QuantSpec>,
+) -> CoreResult<CausalLm> {
+    match stream {
+        Some(source) => CausalLm::build_sequential_lazy(weights, source, "", cfg, quant, 1),
+        None => CausalLm::build_lazy(weights, "", cfg, quant),
+    }
+    .map_err(to_core)
 }
 
 /// Raise the verify bound of a target that computes each verified row by itself

@@ -1023,6 +1023,7 @@ pub(super) fn run() {
     let mut provider = LlamaProvider::load_glimmer(&spec, *mode).unwrap();
     let actual = provider.glimmer_mode().unwrap();
     assert_eq!(actual, *mode);
+    decodes_by_row(&provider);
     let (build, name, _) = MODES.iter().find(|(_, _, m)| *m == actual).unwrap();
     let (layers, vision) = provider.glimmer_residency().unwrap();
     assert_eq!(
