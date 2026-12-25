@@ -162,6 +162,21 @@ fn glimmer_streamed_requests_end_cleanly_without_memory() {
         assert!(done.unwrap() == expected, "after write {at}");
         assert!(stored_bits(&provider, &req) == bits, "after write {at}");
     }
+    // The logits of the prompt have the same end.
+    let step0 = || provider.step0_logits(&req).map(|_| ());
+    let sequence = || {
+        let logits = provider.sequence_logits(&req, &[], &mut |_| {});
+        logits.map(|_| ())
+    };
+    for run in [&step0 as &dyn Fn() -> CoreResult<()>, &sequence] {
+        for text in [SHORT, OTHER] {
+            let (_, act) = failing(5, text);
+            let write = move || Ok(act().map_err(candle_core::Error::wrap)?);
+            let error = interrupt::writes(write, run).unwrap_err();
+            assert_eq!(exhausted(&error), text == SHORT, "{error}");
+        }
+        run().unwrap();
+    }
     let (_, act) = failing(writes / 2, OTHER);
     let (done, _, stored) = answer(&provider, &req, move |_| act());
     let error = done.unwrap_err();
@@ -244,7 +259,7 @@ fn print_memory(step: &str, started: std::time::Instant, device: &Device) {
     let reading = serde_json::json!({"step": step, "seconds": started.elapsed().as_secs(),
         "pool_reserved_bytes": reserved, "pool_used_bytes": used,
         "driver_free_bytes": memory.driver_free,
-        "outside_pool_bytes": memory.total - memory.driver_free - reserved});
+        "outside_pool_bytes": memory.total.checked_sub(memory.driver_free + reserved)});
     println!("\nGLIMMER_SHORTAGE_MEMORY {reading}");
 }
 

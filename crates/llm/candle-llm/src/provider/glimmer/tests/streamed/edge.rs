@@ -6,9 +6,10 @@
 //! pool grows, and runs one of [`CASES`] twice in it, with the requests before it.
 //!
 //! The rule was written before the run: every process finishes, and its last request leaves the bits
-//! of resident layers. With opportunistic reuse in the requests this failed for 2 of 30 processes
-//! with the restored prefix (run 51852281173). At that rate its 60 processes miss the failure 1.6%
-//! of the time, so a pass is evidence and no guarantee.
+//! of resident layers. Before requests turned opportunistic reuse off, 2 of 30 processes with the
+//! restored prefix ran out of memory (run 51852281173). Run 51859915177 then named that reuse as the
+//! cause of the varying peaks of two of these cases. At a rate of 2 in 30 the 60 processes miss a
+//! failure 1.6% of the time, so a pass is evidence and no guarantee.
 use super::repeats::{again, this_process};
 use super::*;
 use candle_quant_kernels::cuda_mempool::MemPool;
@@ -82,13 +83,19 @@ fn twice(name: &str, directory: &Path, device: &Device) -> (u64, u64) {
 fn at_the_edge(id: &str, directory: &Path) {
     let name = id.split('.').next().unwrap();
     let cap = std::fs::read_to_string(directory.join(format!("{name}.cap"))).unwrap();
-    cap_pool(cap.parse().unwrap());
+    let cap = cap.parse().unwrap();
+    cap_pool(cap);
     on_loaded_device(|device| {
         let ran = std::panic::catch_unwind(|| twice(name, directory, device));
+        let pool = MemPool::device_current(0).unwrap();
+        let peak = pool.reserved_high().unwrap();
+        assert!(
+            peak <= cap,
+            "a pool of {peak} bytes beyond its cap of {cap}"
+        );
         if let Err(panic) = ran {
-            let pool = MemPool::device_current(0).unwrap();
             let line = serde_json::json!({"run": id, "cap_bytes": cap,
-                "pool_peak_bytes": pool.reserved_high(), "live_peak_bytes": pool.used_high()});
+                "pool_peak_bytes": peak, "live_peak_bytes": pool.used_high()});
             println!("\nGLIMMER_STREAMED_EDGE_FAILED {line}");
             std::panic::resume_unwind(panic);
         }

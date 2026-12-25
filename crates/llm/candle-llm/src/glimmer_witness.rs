@@ -12,6 +12,8 @@ pub(crate) struct Capture {
     pub tokens: Vec<i32>,
     /// Ordered (expanded prompt, generated IDs) for the embedded Glimmer wave.
     pub batch: Vec<(Vec<i32>, Vec<i32>)>,
+    /// The price that admitted the last request or group, prefixes to store included.
+    pub admitted: Option<u64>,
     pub prompt: Vec<i32>,
     pub prefix_key: Vec<i32>,
     pub adapter_key: Option<String>,

@@ -29,7 +29,8 @@ pub struct RequestResourceExhausted {
     /// after the failure and may exceed `required_bytes`: free memory can be in pieces that are too
     /// small, and other work can have returned memory since.
     pub available_bytes: u64,
-    /// Whether the memory ran out after the request had been admitted.
+    /// Whether a device allocation failed after admission. Any other limit, a full K/V cache at a
+    /// decode step too, has `false`.
     pub mid_request: bool,
 }
 

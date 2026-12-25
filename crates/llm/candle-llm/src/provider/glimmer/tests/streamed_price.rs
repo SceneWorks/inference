@@ -3,8 +3,9 @@
 //! part of what a request may take: the pool may grow by the price beyond what is in use after the
 //! load. This reports the idle memory too. A margin here is a measurement and no bound.
 //!
-//! The rule was written before the run: in every case the pool holds at most the price and the
-//! bytes of the prefixes that the request stored beyond what was in use before it. The cases of
+//! The rule was written before the run: in every case the pool holds at most the price beyond what
+//! was in use before. The price is the one that admission used, with the prefixes that the request
+//! may store. The cases of
 //! every build, without and with its adapter, are a short and a long prompt and another long one
 //! right after it, whose prefixes stay, all also with its draft. Without a draft there are also two
 //! long prompts that run as one group and a prompt with an image. The BF16 build repeats the two
@@ -155,18 +156,16 @@ fn judge(provider: &LlamaProvider, route: DecodeRoute, case: &Requests) -> Value
         assert!(seen.draft_forwards > 0, "the draft did not run");
         assert!(proposed >= u64::from(DRAFTS), "{proposed} drafts verified");
     }
-    let price = if reqs.len() > 1 {
+    if reqs.len() > 1 {
         assert_eq!(seen.batch.len(), reqs.len(), "not one group");
-        batch_bytes(model, tokens, first.max_new_tokens, reqs.len(), vision).unwrap()
-    } else {
-        // Admission adds the prefixes that the request may store. Earlier ones are in use before it,
-        // and none of them made room for these.
-        let stored = provider.prefix_cache_resident_bytes().checked_sub(earlier);
-        assert_eq!(provider.prefix_cache_stats().evicted, evicted);
-        request_bytes(model, route, tokens, first.max_new_tokens, vision).unwrap()
-            + stored.expect("an earlier prefix went")
-    };
+    }
+    // Earlier prefixes are in use before the request, and none of them made room for it.
+    assert_eq!(provider.prefix_cache_stats().evicted, evicted);
+    let stored = provider.prefix_cache_resident_bytes() - earlier;
+    // The very price that admission compared with the free memory.
+    let price = seen.admitted.expect("admitted without a price");
     json!({"requests": reqs.len(), "second": case.second, "earlier_prefix_bytes": earlier,
+        "stored_prefix_bytes": stored,
         "prompt_tokens": tokens, "generated_tokens": generated,
         "vision_bytes": vision, "draft_forwards": seen.draft_forwards,
         "proposed_tokens": proposed, "before": before, "after": reading(device),

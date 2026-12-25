@@ -15,19 +15,19 @@ use g::draft::{DraftPlan, DraftTier};
 ///
 /// Admission accepts a request whose price is at most the memory that is free or idle in the pool.
 /// The price counts live memory, and the pool can need more: how much depends on where it puts what.
-/// With opportunistic reuse that varied between equal requests, and admission was not enough: with
-/// no more memory than it asks for, 2 of 30 processes ran out of it. A driver that refuses to turn
-/// this reuse off leaves the request with that risk.
+/// With opportunistic reuse that differed between equal requests in two cases of five generated
+/// layers, sometimes beyond the price, and in a pool of no more than admission asks for 2 of 30
+/// processes ran out of memory. Without it each case had one peak in 8 processes, within the price.
+/// A driver that refuses to turn this reuse off leaves requests with that risk.
 ///
-/// That the price covers the pool without this reuse is measured, not guaranteed, and only for some
-/// requests. The kernel probe (`glimmer_kernel_probe.py`) compares the two for its requests to
-/// resident layers. With streamed layers `tests/streamed.rs` compares them for the prefill of five
-/// generated layers, `tests/streamed/edge.rs` repeats some of those with the least memory that
-/// admission accepts, and
+/// That the price covers the pool is a measurement and no guarantee. With streamed layers
+/// `tests/streamed.rs` compares the two for the prefill of five generated layers,
+/// `tests/streamed/edge.rs` repeats some of those with the least memory that admission accepts, and
 /// `tests/streamed_price.rs` for requests to the 30B builds: short and long text without and with
 /// a draft, a long text right after another one, one group of two long prompts and one prompt with
-/// an image. An allocation that fails anyway ends the request, see
-/// [`LlamaProvider::shortage_error`].
+/// an image. For resident layers the kernel probe (`glimmer_kernel_probe.py`) compares them, but its
+/// readings are from before opportunistic reuse was turned off. An allocation that fails anyway
+/// ends a request to streamed layers with a typed error, see [`LlamaProvider::shortage_error`].
 #[cfg(feature = "cuda")]
 pub(super) struct RequestPool {
     // Fields drop in this order: the memory goes back before reuse is on again.
@@ -42,10 +42,20 @@ pub(super) fn keep_pool(device: &Device) -> Option<RequestPool> {
     if crate::glimmer_phases::pool_released() {
         return None;
     }
-    Some(RequestPool {
-        _kept: candle_quant_kernels::cuda_mempool::retain(device)?,
+    let pool = candle_quant_kernels::cuda_mempool::retain(device).map(|kept| RequestPool {
+        _kept: kept,
         _ordered: candle_quant_kernels::cuda_mempool::reuse_in_order(device),
-    })
+    });
+    if device.is_cuda() && pool.as_ref().is_none_or(|pool| pool._ordered.is_none()) {
+        static REFUSED: std::sync::Once = std::sync::Once::new();
+        REFUSED.call_once(|| {
+            tracing::warn!(
+                "the CUDA driver refused a setting of the memory pool; \
+                 Glimmer requests can run out of memory after admission"
+            )
+        });
+    }
+    pool
 }
 #[cfg(not(feature = "cuda"))]
 pub(super) fn keep_pool(_: &Device) -> Option<()> {
@@ -1301,12 +1311,15 @@ pub(super) fn batch_bytes(
 }
 
 impl LlamaProvider {
-    pub(super) fn admit_glimmer_inspection(
+    /// Admit a request for the logits of `p` and then `run` it, with the pool and the errors of
+    /// any other request.
+    pub(super) fn glimmer_inspection<T>(
         &self,
         model: &CausalLm,
         p: &g::Prompt<'_>,
         req: &TextLlmRequest,
-    ) -> CoreResult<()> {
+        run: impl FnOnce() -> CoreResult<T>,
+    ) -> CoreResult<T> {
         crate::decode::cancel::check_canceled().map_err(to_core)?;
         let max = self.descriptor.capabilities.max_context_tokens;
         generate::validate_context_window(max, p.ids.len(), 0)?;
@@ -1315,7 +1328,8 @@ impl LlamaProvider {
             .ok_or_else(|| CoreError::InvalidRequest("inspection memory overflow".into()))?;
         let available = request_available_memory_for_devices(&self.model.all_devices())?;
         core_llm::admit_request_memory_with_geometry(p.ids.len(), 0, max, bytes, available)?;
-        Ok(())
+        let _pool = keep_pool(model.device());
+        run().map_err(|error| self.shortage_error(error, p.ids.len(), 0, bytes))
     }
 }
 

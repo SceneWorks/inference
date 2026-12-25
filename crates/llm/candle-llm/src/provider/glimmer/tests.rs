@@ -64,6 +64,27 @@ fn glimmer_requests_keep_their_memory_from_before_the_prefill() {
     // No other place prefills a request.
     assert_eq!(source.matches("self.glimmer_prefill(").count(), 1);
     assert_eq!(source.matches("self.glimmer_wave_prefill(").count(), 1);
+    // Except for the logits of a prompt, which one function admits and runs.
+    let inspection = include_str!("../glimmer.rs");
+    let inspection = inspection
+        .split_once("fn glimmer_inspection<T>(")
+        .unwrap()
+        .1;
+    let inspection = inspection.split_once("\n    }\n").unwrap().0;
+    let (_, run) = inspection.split_once("admit_request_memory").unwrap();
+    let words = run.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(words.contains("let _pool = keep_pool(model.device()); run().map_err(|error|"));
+    for (source, work) in [
+        (include_str!("../../provider.rs"), "self.glimmer_prefill("),
+        (
+            include_str!("../sequence_logits.rs"),
+            "self.glimmer_embeds(",
+        ),
+    ] {
+        let (before, after) = source.split_once("self.glimmer_inspection(").unwrap();
+        assert!(!before.contains(work) && after.contains(work), "{work}");
+        assert!(!after.contains("self.glimmer_inspection("));
+    }
 }
 
 #[test]

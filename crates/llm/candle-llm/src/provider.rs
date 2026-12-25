@@ -2044,25 +2044,27 @@ impl LlamaProvider {
                 let _scope = crate::decode::cancel::cancel_scope(&req.cancel);
                 let prompt =
                     core_llm::glimmer::Chat::for_request(req)?.encode(req, &self.tokenizer)?;
-                self.admit_glimmer_inspection(model, &prompt, req)?;
                 let ids = prompt.ids.iter().map(|&i| i as i32).collect::<Vec<_>>();
-                let mut cache = model.new_static_cache(ids.len()).map_err(to_core)?;
-                let restored = PrefixRestoreOutcome {
-                    restored: None,
-                    proposer_skipped_longer: false,
-                    restore_time: Duration::ZERO,
-                };
-                let result = self.glimmer_prefill(
-                    model,
-                    &mut cache,
-                    restored,
-                    &ids,
-                    &prompt,
-                    &[],
-                    false,
-                    None,
-                )?;
-                return Ok((ids, sequence_logits::values(&result.logits)?));
+                let logits = self.glimmer_inspection(model, &prompt, req, || {
+                    let mut cache = model.new_static_cache(ids.len()).map_err(to_core)?;
+                    let restored = PrefixRestoreOutcome {
+                        restored: None,
+                        proposer_skipped_longer: false,
+                        restore_time: Duration::ZERO,
+                    };
+                    let result = self.glimmer_prefill(
+                        model,
+                        &mut cache,
+                        restored,
+                        &ids,
+                        &prompt,
+                        &[],
+                        false,
+                        None,
+                    )?;
+                    sequence_logits::values(&result.logits)
+                })?;
+                return Ok((ids, logits));
             }
         }
         let (_, prompt_ids) = self.render_request(req, &req.messages)?;

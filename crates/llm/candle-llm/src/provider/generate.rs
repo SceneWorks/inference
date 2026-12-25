@@ -1411,11 +1411,12 @@ impl LlamaProvider {
         } else {
             0
         };
+        let admitted = required.saturating_add(snapshot_bytes);
         if let Err(error) = core_llm::admit_request_memory_with_geometry(
             admitted_prompt,
             req.max_new_tokens,
             self.descriptor.capabilities.max_context_tokens,
-            required.saturating_add(snapshot_bytes),
+            admitted,
             planned_admission.admission.available,
         ) {
             if !flags.small_pieces
@@ -1518,6 +1519,8 @@ impl LlamaProvider {
             }
             return Err(error);
         }
+        #[cfg(test)]
+        crate::glimmer_witness::update(|c| c.admitted = Some(admitted));
         let mut prefix_hit = 0usize;
         let mut checkpoint_telemetry = CheckpointTelemetry {
             evicted_entries: checkpoint_evictions,
@@ -2537,7 +2540,6 @@ impl LlamaProvider {
                     (None, None) => {
                         // Text: prefill on top of the longest prefix the cross-turn cache
                         // restores (sc-24437), decode, then keep a copy of the request's KV.
-                        let admitted = required.saturating_add(snapshot_bytes);
                         let request_error =
                             |e| self.shortage_error(e, prompt_len, req.max_new_tokens, admitted);
                         sync_device(model.device()).map_err(|e| to_core(e.into()))?;
@@ -4504,6 +4506,8 @@ impl LlamaProvider {
                     )
                     .is_ok()
                     {
+                        #[cfg(test)]
+                        crate::glimmer_witness::update(|c| c.admitted = Some(required));
                         out.push(cand.clone());
                     }
                 }
