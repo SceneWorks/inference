@@ -364,6 +364,10 @@ const LAYER_BYTES: usize = 2
 /// The five post-layer rows of a drafted prefill coexist with their concatenation until their tile
 /// is committed to the draft ring.
 const TAPPED_ROW_BYTES: usize = 2 * 5 * g::HIDDEN_SIZE * 2;
+/// The FP32 rows of all heads that a layer's attention uses, and the FP32 rows that its MLP uses,
+/// for each row of a tile.
+const ATTENTION_ROW_BYTES: usize = 4 * 6 * g::NUM_HEADS * g::HEAD_DIM;
+const MLP_ROW_BYTES: usize = 4 * 5 * g::INTERMEDIATE_SIZE;
 
 fn wave_bytes(row: u64, lanes: usize, vision: u64, window: Option<usize>) -> Option<u64> {
     let active = window.unwrap_or(0).min(g::NUM_LAYERS);
@@ -410,9 +414,8 @@ fn row_bytes(model: &CausalLm, route: DecodeRoute, prompt: usize, max_new: u32) 
     } else {
         attention_bytes(rows, total, total)?
     };
-    let scratch = rows
-        * (12 * g::HIDDEN_SIZE + 5 * g::INTERMEDIATE_SIZE + 6 * g::NUM_HEADS * g::HEAD_DIM)
-        + (step + 4) * g::VOCAB_SIZE;
+    let scratch = rows * (4 * 12 * g::HIDDEN_SIZE + ATTENTION_ROW_BYTES + MLP_ROW_BYTES)
+        + 4 * (step + 4) * g::VOCAB_SIZE;
     let tapped = if route.proposer() == ProposerKind::BlockDraft {
         rows * TAPPED_ROW_BYTES
     } else {
@@ -421,7 +424,7 @@ fn row_bytes(model: &CausalLm, route: DecodeRoute, prompt: usize, max_new: u32) 
     let wrapped = (g::SLIDING_WINDOW - 1 + GLIMMER_BLOCK) * g::KV_HEADS * g::HEAD_DIM * 2 * 2;
     let bytes = model
         .static_kv_bytes(total)
-        .checked_add(scratch.checked_mul(4)?)?
+        .checked_add(scratch)?
         .checked_add(attention)?
         .checked_add(wrapped)?
         .checked_add(tapped)?;
@@ -443,12 +446,18 @@ fn held_bytes(rows: usize, taps: usize) -> usize {
 }
 
 /// The bytes of [`row_bytes`] that are free while a layer runs, so that a pass may hold rows in
-/// them. A layer finishes its attention before its MLP starts, and the price counts both. The five
-/// MLP rows are the smaller part. The tapped rows are free too: a pass counts them as held. A
-/// prompt shorter than a tile has room for all of its rows.
+/// them. A layer finishes its attention before its MLP starts, and the price counts both. The MLP
+/// rows are the smaller part. The tapped rows are free too: a pass counts them as held. A prompt
+/// shorter than a tile has room for all of its rows.
 fn free_bytes(drafted: bool) -> usize {
     let tapped = if drafted { TAPPED_ROW_BYTES } else { 0 };
-    GLIMMER_BLOCK * (4 * 5 * g::INTERMEDIATE_SIZE + tapped)
+    GLIMMER_BLOCK * (MLP_ROW_BYTES + tapped)
+}
+
+/// The bytes of [`batch_bytes`] that a pass may hold rows of each request in. The price has the
+/// packed rows of the longest prompt for each request, and a wave never packs them.
+fn free_wave_bytes(longest: usize) -> usize {
+    2 * g::HIDDEN_SIZE * longest + free_bytes(false)
 }
 
 /// One layer's attention over `keys` of `total` positions: FP32 K and V,
@@ -909,6 +918,41 @@ pub(crate) fn prefill(
     vision: Option<&crate::models::glimmer_vision::Vision>,
     planned: &[PlannedBoundary],
     want_hidden: bool,
+    projections: Option<&mut Vec<Tensor>>,
+    draft: Option<&mut BlockDraftProposer<'_>>,
+) -> CoreResult<(Tensor, Option<Tensor>, Vec<Boundary>, Duration)> {
+    let free = if model.is_sequential() {
+        free_bytes(draft.is_some())
+    } else {
+        0
+    };
+    prefill_within(
+        free,
+        model,
+        cache,
+        cursor,
+        ids,
+        media,
+        vision,
+        planned,
+        want_hidden,
+        projections,
+        draft,
+    )
+}
+
+/// [`prefill`] whose passes hold rows in at most `free` bytes, but always one tile.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn prefill_within(
+    free: usize,
+    model: &CausalLm,
+    cache: &mut StepKvCache,
+    cursor: usize,
+    ids: &[i32],
+    media: &[g::Media<'_>],
+    vision: Option<&crate::models::glimmer_vision::Vision>,
+    planned: &[PlannedBoundary],
+    want_hidden: bool,
     mut projections: Option<&mut Vec<Tensor>>,
     mut draft: Option<&mut BlockDraftProposer<'_>>,
 ) -> CoreResult<(Tensor, Option<Tensor>, Vec<Boundary>, Duration)> {
@@ -919,11 +963,6 @@ pub(crate) fn prefill(
     let mut last = None;
     let mut tiles = Tiles::new(ids, media, cursor)?;
     let first = tiles.cuts.first;
-    let free = if model.is_sequential() {
-        free_bytes(draft.is_some())
-    } else {
-        0
-    };
     let tap_layers = draft
         .as_ref()
         .map_or(Vec::new(), |d| d.tap_layers().to_vec());
@@ -1024,8 +1063,8 @@ struct WavePrompts<'a> {
     vision:
         &'a dyn Fn() -> CoreResult<Option<std::sync::Arc<crate::models::glimmer_vision::Vision>>>,
     failed: &'a mut [Option<CoreError>],
-    /// The packed rows that the wave's price has for each request.
-    packed_bytes: usize,
+    /// The bytes that a pass over streamed layers may hold rows of each request in.
+    free: usize,
 }
 
 impl LanePrompts for WavePrompts<'_> {
@@ -1045,18 +1084,15 @@ impl LanePrompts for WavePrompts<'_> {
         }
     }
 
-    /// [`batch_bytes`] prices the packed rows of the longest prompt for each request. A wave never
-    /// packs them, so a pass over streamed layers may hold as many bytes in their place.
+    /// With an invalid media range the request goes on one tile at a time, until
+    /// [`Self::next_tile`] reaches the range and ends that request alone.
     fn pass_tiles(&self, i: usize) -> crate::Result<usize> {
         let free = if self.model.is_sequential() {
-            self.packed_bytes + free_bytes(false)
+            self.free
         } else {
             0
         };
-        self.tiles[i]
-            .cuts
-            .pass(&[], free, |_| 0)
-            .map_err(|e| crate::Error::Msg(e.to_string()))
+        Ok(self.tiles[i].cuts.pass(&[], free, |_| 0).unwrap_or(1))
     }
 
     fn end(&mut self, i: usize, error: crate::Error) -> crate::Result<()> {
@@ -1094,9 +1130,7 @@ impl LlamaProvider {
                 .map_err(|e| crate::Error::Msg(e.to_string()))?,
             vision: &|| tower.map(|t| t.get_glimmer()).transpose(),
             failed,
-            packed_bytes: 2
-                * g::HIDDEN_SIZE
-                * lanes.iter().map(|l| l.prompt_ids.len()).max().unwrap_or(0),
+            free: free_wave_bytes(lanes.iter().map(|l| l.prompt_ids.len()).max().unwrap_or(0)),
         };
         let prefilled = PrefilledWave::new(model, lanes, &mut wave, cancels, cancel)?;
         if let Some(guard) = guard {

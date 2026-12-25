@@ -228,6 +228,10 @@ impl CausalLm {
         let layers = prepare(&adapter.projections, &weights).map_err(crate::error::to_core)?;
         core_llm::check_load_canceled()?;
         adapter.geometry.ensure_unchanged()?;
+        self.attach_glimmer_lora(layers)
+    }
+
+    fn attach_glimmer_lora(&mut self, layers: Vec<Layer>) -> core_llm::Result<()> {
         let workspace = layers
             .iter()
             .filter_map(|l| l.0.as_ref())
@@ -281,6 +285,32 @@ fn prepare(pairs: &[Pair], weights: &Weights) -> Result<Vec<Layer>> {
         .enumerate()
         .map(|(index, s)| Layer::prepared(s, index))
         .collect())
+}
+
+/// Attach random factors of rank 4 for all eight projections of the layers `adapted`.
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) fn attach_random_glimmer_lora(model: &mut CausalLm, adapted: &[usize]) -> Result<()> {
+    use crate::primitives::sampler::{SplitMix64, TokenRng};
+    let device = model.device().clone();
+    let mut rng = SplitMix64::new(7690);
+    let mut random = |rows: usize, columns: usize| -> Result<Tensor> {
+        let values = (0..rows * columns).map(|_| (2. * rng.next_f32() - 1.) * 0.1);
+        Ok(Tensor::from_iter(values, &device)?.reshape((rows, columns))?)
+    };
+    let mut layers = vec![Layer::default(); model.stack.len()];
+    for &layer in adapted {
+        let mut slots = Slots::default();
+        for target in Target::ALL {
+            let (output, input) = target.shape();
+            let (a, b) = (random(4, input)?, random(output, 4)?);
+            let factors = LinearFactors::new(&a, &b, DType::F32, 0.5)?;
+            slots.insert(target as usize, factors);
+        }
+        layers[layer] = Layer::prepared(slots, layer);
+    }
+    model
+        .attach_glimmer_lora(layers)
+        .map_err(|e| Error::Msg(e.to_string()))
 }
 
 #[cfg(test)]

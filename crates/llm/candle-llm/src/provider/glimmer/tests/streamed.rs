@@ -26,6 +26,16 @@ fn one_image(image: &core_llm::ImageRef) -> g::Media<'_> {
     }
 }
 
+fn lane(prompt_ids: Vec<i32>) -> BatchRequest {
+    BatchRequest {
+        prompt_ids,
+        sampling: Default::default(),
+        seed: None,
+        max_new_tokens: 1,
+        stop_tokens: Vec::new(),
+    }
+}
+
 /// The end of every tile of each pass, from position `at` on. `keep` are the context rows of a
 /// draft.
 fn passes(
@@ -94,29 +104,32 @@ fn glimmer_streamed_prefill_reads_the_layers_once_for_many_tiles() {
     // image cannot be encoded, for want of a tower, leaves it before the layers run.
     let image = image();
     let media = [one_image(&image)];
-    let lanes = [156, 17_161, 2048, 1600].map(|n| BatchRequest {
-        prompt_ids: ids(n),
-        sampling: Default::default(),
-        seed: None,
-        max_new_tokens: 1,
-        stop_tokens: Vec::new(),
-    });
-    let mut failed = [None, None, None, None];
-    let mut wave = WavePrompts {
-        model: &model,
-        tiles: lanes
-            .iter()
-            .zip([&[][..], &[], &[], &media])
-            .map(|(l, media)| Tiles::new(&l.prompt_ids, media, 0).unwrap())
-            .collect(),
-        vision: &|| Ok(None),
-        failed: &mut failed,
-        packed_bytes: 2 * g::HIDDEN_SIZE * 17_161,
+    let group = |lengths: &[usize], last: &[g::Media<'_>]| {
+        let lanes: Vec<_> = lengths.iter().map(|&n| lane(ids(n))).collect();
+        let mut failed: Vec<_> = lengths.iter().map(|_| None).collect();
+        let mut wave = WavePrompts {
+            model: &model,
+            tiles: (1..)
+                .zip(&lanes)
+                .map(|(i, l)| (l, if i == lengths.len() { last } else { &[] }))
+                .map(|(l, media)| Tiles::new(&l.prompt_ids, media, 0).unwrap())
+                .collect(),
+            vision: &|| Ok(None),
+            failed: &mut failed,
+            free: free_wave_bytes(17_161),
+        };
+        let before = seen.passes();
+        PrefilledWave::new(&model, &lanes, &mut wave, &[], &Default::default()).unwrap();
+        let failed: Vec<_> = failed.iter().map(Option::is_some).collect();
+        (failed, seen.passes() - before)
     };
-    let before = seen.passes();
-    PrefilledWave::new(&model, &lanes, &mut wave, &[], &Default::default()).unwrap();
-    assert_eq!(seen.passes() - before, 1);
-    assert_eq!(failed.map(|e| e.is_some()), [false, false, false, true]);
+    let failed = |expected: &[bool], passes| (expected.to_vec(), passes);
+    assert_eq!(
+        group(&[156, 17_161, 2048, 1600], &media),
+        failed(&[false, false, false, true], 1)
+    );
+    // An image that ends past its prompt ends that request alone, after the three tiles before it.
+    assert_eq!(group(&[156, 1000], &media), failed(&[false, true], 3));
 }
 
 /// What a pass holds never needs more than the price of the request has free while a layer runs.
@@ -129,22 +142,28 @@ fn glimmer_streamed_passes_hold_rows_inside_the_price() {
             let rows = prompt.min(GLIMMER_BLOCK);
             let held = held_bytes(prompt, taps).min(free_bytes(drafted));
             let tapped = if drafted { rows * TAPPED_ROW_BYTES } else { 0 };
-            let mlp = 4 * rows * 5 * g::INTERMEDIATE_SIZE;
+            let mlp = rows * MLP_ROW_BYTES;
             assert!(held <= mlp + tapped, "{prompt} during attention");
-            let heads = 4 * rows * 6 * g::NUM_HEADS * g::HEAD_DIM;
+            let heads = rows * ATTENTION_ROW_BYTES;
             let packed = packed_attention_bytes(rows, 1, prompt).unwrap();
             let dense = attention_bytes(rows, prompt, prompt).unwrap();
             let attention = heads + packed.min(dense);
             assert!(held <= attention + tapped, "{prompt} during the MLP");
             // A group has the packed rows of its prompts too.
             let packed_rows = 2 * g::HIDDEN_SIZE * prompt;
-            let held = held_bytes(prompt, 0).min(packed_rows + free_bytes(false));
+            let held = held_bytes(prompt, 0).min(free_wave_bytes(prompt));
             assert!(
                 held <= packed_rows + mlp.min(attention),
                 "{prompt} in a group"
             );
         }
     }
+
+    // The price of 7,000 tokens beside their K/V and attention, which that room is a part of.
+    let model = llama::streamed_without_layers().unwrap();
+    let price = row_bytes(&model, DecodeRoute::PLAIN_ENGINE, 7000, 1).unwrap();
+    let attention = attention_bytes(GLIMMER_BLOCK, 7001, 7001).unwrap() as u64;
+    assert_eq!(price - attention, 215_590_144);
 
     let image = image();
     let media = [one_image(&image)];
@@ -170,38 +189,40 @@ fn glimmer_streamed_passes_hold_rows_inside_the_price() {
     }
 }
 
-/// `synthetic` weights as a resident decoder and as one that streams its layers from `path`.
-fn both(
-    path: &Path,
-    (cfg, tensors): (ModelConfig, std::collections::HashMap<String, Tensor>),
-    device: &Device,
-    dtype: DType,
-) -> [CausalLm; 2] {
-    let tensors: std::collections::HashMap<_, _> = tensors
-        .into_iter()
-        .map(|(key, t)| (key, t.to_dtype(dtype).unwrap()))
-        .collect();
-    candle_core::safetensors::save(&tensors, path).unwrap();
-    let tensors = tensors
-        .into_iter()
-        .map(|(key, t)| (key, t.to_device(device).unwrap()))
-        .collect();
-    let weights = Weights::from_map(tensors, device.clone());
-    let streamed = CausalLm::from_source_sequential_dtype(
+type TensorMap = std::collections::HashMap<String, Tensor>;
+
+/// A decoder that streams the layers of `tensors` from `path`, where it stores them.
+fn streamed(path: &Path, cfg: &ModelConfig, tensors: &TensorMap, device: &Device) -> CausalLm {
+    candle_core::safetensors::save(tensors, path).unwrap();
+    let trunk = tensors.iter().filter(|(key, _)| !key.contains(".layers."));
+    let weights = on_device(trunk, device);
+    CausalLm::from_source_sequential_dtype(
         &weights,
         crate::residency::StreamedWeightsSource::File(path.into()),
         "",
         cfg.clone(),
         None,
-        dtype,
+        weights.require("lm_head.weight").unwrap().dtype(),
         None,
         1,
         &core_llm::EncoderLoadOptions::full(),
-    );
-    [
-        CausalLm::from_weights_dtype(&weights, "", cfg, None, dtype).unwrap(),
-        streamed.unwrap(),
-    ]
+    )
+    .unwrap()
+}
+
+/// The same decoder with all layers on the device.
+fn resident(cfg: ModelConfig, tensors: &TensorMap, device: &Device) -> CausalLm {
+    let weights = on_device(tensors.iter(), device);
+    let dtype = weights.require("lm_head.weight").unwrap().dtype();
+    CausalLm::from_weights_dtype(&weights, "", cfg, None, dtype).unwrap()
+}
+
+fn on_device<'a>(
+    tensors: impl Iterator<Item = (&'a String, &'a Tensor)>,
+    device: &Device,
+) -> Weights {
+    let tensors = tensors.map(|(key, t)| (key.clone(), t.to_device(device).unwrap()));
+    Weights::from_map(tensors.collect(), device.clone())
 }
 
 /// The bytes of a tensor, so that a comparison sees every bit.
@@ -231,7 +252,9 @@ fn glimmer_streamed_prefill_matches_resident_layers() {
     let cpu = &candle_core::Device::Cpu;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("model.safetensors");
-    let models = both(&path, synthetic(), cpu, DType::F32);
+    let (cfg, tensors) = synthetic();
+    let streamed = streamed(&path, &cfg, &tensors, cpu);
+    let models = [resident(cfg, &tensors, cpu), streamed];
     let seen = models[1].stream_observation().unwrap();
     let tower = crate::models::glimmer_vision::tests::position_tower();
     let image = image();
@@ -240,7 +263,19 @@ fn glimmer_streamed_prefill_matches_resident_layers() {
     let captures = planned(&[256, 512]);
     // The context keeps 299 rows, so the draft reads no row of some tiles.
     let draft = fixture::context_recorder_draft(300, &Default::default());
-    for media in [&[][..], &media] {
+    // Either the whole prompt in one pass, or several passes. Those begin where the caches of the
+    // local layers have wrapped, and go on with the context of the draft.
+    for (media, split) in [
+        (&[][..], false),
+        (&[], true),
+        (&media, false),
+        (&media, true),
+    ] {
+        let free = |drafted| match (split, drafted) {
+            (false, _) => free_bytes(drafted),
+            (true, false) => held_bytes(768, 0),
+            (true, true) => held_bytes(512, 5),
+        };
         let run = |model: &CausalLm, at, start: Option<Boundary>, drafted: bool| {
             let mut cache = model.new_static_cache(1600).unwrap();
             if let Some(snapshot) = start {
@@ -249,7 +284,12 @@ fn glimmer_streamed_prefill_matches_resident_layers() {
             let context = BlockDraftContext::new_ring(draft.config(), cpu, DType::F32, 0);
             let mut proposer = BlockDraftProposer::for_causal(&draft, model);
             proposer.begin_with_context_for_test(context.unwrap());
-            let (logits, hidden, snapshots, _) = prefill(
+            let (logits, hidden, snapshots, _) = prefill_within(
+                if model.is_sequential() {
+                    free(drafted)
+                } else {
+                    0
+                },
                 model,
                 &mut cache,
                 at,
@@ -278,9 +318,15 @@ fn glimmer_streamed_prefill_matches_resident_layers() {
             let before = [seen.passes(), seen.layers_materialized()];
             let [(resident, _), (streamed, snapshots)] =
                 models.each_ref().map(|m| run(m, 0, None, drafted));
-            assert!(resident == streamed, "drafted {drafted}");
+            assert!(resident == streamed, "split {split}, drafted {drafted}");
             let after = [seen.passes(), seen.layers_materialized()];
-            assert_eq!([after[0] - before[0], after[1] - before[1]], [1, 4]);
+            let passes = match (split, drafted) {
+                (false, _) => 1,
+                (true, false) => 3,
+                (true, true) => 2,
+            };
+            let read = [after[0] - before[0], after[1] - before[1]];
+            assert_eq!(read, [passes, 4 * passes]);
             assert_eq!(snapshots.len(), 2);
             if !drafted {
                 // All rows after the last layer cover the restored part too.
@@ -295,14 +341,8 @@ fn glimmer_streamed_prefill_matches_resident_layers() {
     }
 
     // A group whose prompts differ in length, one of them with the image.
-    let lanes = [1600, 90, 620].map(|n| BatchRequest {
-        prompt_ids: ids[..n].to_vec(),
-        sampling: Default::default(),
-        seed: None,
-        max_new_tokens: 1,
-        stop_tokens: Vec::new(),
-    });
-    let group = |model: &CausalLm| {
+    let lanes = [1600, 90, 620].map(|n| lane(ids[..n].to_vec()));
+    let group = |model: &CausalLm, free| {
         let mut failed = [None, None, None];
         let mut wave = WavePrompts {
             model,
@@ -316,7 +356,7 @@ fn glimmer_streamed_prefill_matches_resident_layers() {
                 Ok(Some(std::sync::Arc::new(tower)))
             },
             failed: &mut failed,
-            packed_bytes: 2 * g::HIDDEN_SIZE * 1600,
+            free,
         };
         let wave = PrefilledWave::new(model, &lanes, &mut wave, &[], &Default::default()).unwrap();
         [0, 1, 2].map(|i| {
@@ -324,59 +364,86 @@ fn glimmer_streamed_prefill_matches_resident_layers() {
             left(logits, &cache)
         })
     };
-    let before = seen.passes();
-    let [resident, streamed] = models.each_ref().map(group);
-    assert!(resident == streamed, "group");
-    assert_eq!(seen.passes() - before, 1);
+    let resident = group(&models[0], 0);
+    for (free, passes) in [(free_wave_bytes(1600), 1), (held_bytes(768, 0), 3)] {
+        let before = seen.passes();
+        assert!(resident == group(&models[1], free), "group in {passes}");
+        assert_eq!(seen.passes() - before, passes);
+    }
 
     // A request canceled in the second layer of its pass runs no further tile and loads no
-    // further layer.
-    let cancel = crate::decode::CancelFlag::new();
-    let _scope = crate::decode::cancel::cancel_scope(&cancel);
-    let mut cache = models[1].new_static_cache(1600).unwrap();
-    let mut ran = Vec::new();
-    let mut after = |layer: usize, tile: usize, _: &Tensor, _: &StepKvCache| {
-        ran.push((layer, tile));
-        if (layer, tile) == (1, 0) {
-            cancel.cancel();
-        }
-        Ok(())
-    };
-    let tile = Tensor::ones((1, 3, 64), DType::F32, cpu).unwrap();
-    let before = seen.layers_materialized();
-    let canceled = models[1].prefill_tiles(vec![PromptTiles {
-        tiles: vec![tile; 2],
-        cache: &mut cache,
-        cancel: &cancel,
-        after: Some(&mut after),
-    }]);
-    assert!(matches!(
-        canceled.unwrap()[..],
-        [Err(crate::Error::Canceled)]
-    ));
-    assert_eq!(ran, [(0, 0), (0, 1), (1, 0)]);
-    assert_eq!(seen.layers_materialized() - before, 2);
+    // further layer. The last tile of the layer is no exception.
+    for (canceled_at, expected) in [
+        ((1, 0), &[(0, 0), (0, 1), (1, 0)][..]),
+        ((1, 1), &[(0, 0), (0, 1), (1, 0), (1, 1)]),
+    ] {
+        let cancel = crate::decode::CancelFlag::new();
+        let mut cache = models[1].new_static_cache(1600).unwrap();
+        let mut ran = Vec::new();
+        let mut after = |layer: usize, tile: usize, _: &Tensor, _: &StepKvCache| {
+            ran.push((layer, tile));
+            if (layer, tile) == canceled_at {
+                cancel.cancel();
+            }
+            Ok(())
+        };
+        let tile = Tensor::ones((1, 3, 64), DType::F32, cpu).unwrap();
+        let before = seen.layers_materialized();
+        let canceled = models[1].prefill_tiles(vec![PromptTiles {
+            tiles: vec![tile; 2],
+            cache: &mut cache,
+            cancel: &cancel,
+            after: Some(&mut after),
+        }]);
+        assert!(matches!(
+            canceled.unwrap()[..],
+            [Err(crate::Error::Canceled)]
+        ));
+        assert_eq!(ran, expected);
+        assert_eq!(seen.layers_materialized() - before, 2);
+    }
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::streamed::glimmer_streamed_prefill_matches_resident_layers");
 }
 
-/// The same with the CUDA operations of every K/V format, on the 52 layers, heads and windows of
-/// the shipped model with narrow random weights.
+#[cfg(feature = "cuda")]
+fn as_bf16(tensors: TensorMap) -> TensorMap {
+    let bf16 = |t: Tensor| t.to_dtype(DType::BF16).unwrap();
+    tensors.into_iter().map(|(key, t)| (key, bf16(t))).collect()
+}
+
+/// The same with the CUDA operations: every K/V format on 52 narrow layers, then adapter factors
+/// and the price on four layers of the full width.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn glimmer_streamed_prefill_matches_resident_layers_on_cuda() {
+    let device = crate::device::new_cuda_for_test().unwrap();
+    every_kv_format_matches(&device);
+    full_width_stays_inside_its_price(&device);
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::streamed::glimmer_streamed_prefill_matches_resident_layers_on_cuda");
+}
+
+/// The 52 layers, heads and windows of the shipped model with narrow random weights leave the bits
+/// of resident layers in every K/V format.
+#[cfg(feature = "cuda")]
+fn every_kv_format_matches(device: &Device) {
     use core_llm::glimmer::{
         int4::Execution::W4A16,
         source::{Kv, Mode},
     };
-    let device = crate::device::new_cuda_for_test().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("model.safetensors");
     let mut cfg = config();
-    let tensors = synthetic_weights(&mut cfg);
-    let mut models = both(&path, (cfg, tensors), &device, DType::BF16);
+    // The narrowest rows that the CUDA norm serves. The unit weight of the Q and K norms is a view
+    // of the one for these rows, so a head must not be wider.
+    cfg.hidden_size = g::HEAD_DIM as i32;
+    let tensors = as_bf16(synthetic_weights(&mut cfg));
+    let streamed = streamed(&path, &cfg, &tensors, device);
+    let mut models = [resident(cfg, &tensors, device), streamed];
     // The local layers wrap in the tenth tile.
     let ids: Vec<i32> = (0..2600).map(|i| (i * i + i / 7) % 128).collect();
     let captures = planned(&[1024, 2560]);
@@ -391,14 +458,15 @@ fn glimmer_streamed_prefill_matches_resident_layers_on_cuda() {
         for model in &mut models {
             llama::set_glimmer_mode(model, mode);
         }
-        let run = |model: &CausalLm, at, start: Option<Boundary>| {
+        let run = |model: &CausalLm, free, at, start: Option<Boundary>| {
             let mut cache = model.new_static_cache(2700).unwrap();
             if let Some(snapshot) = start {
                 assert_eq!(restore(&ids, snapshot, &mut cache), at);
             }
             let planned = if at == 0 { &captures[..] } else { &[] };
             let prefilled = __model_proof_output!(
-                prefill(
+                prefill_within(
+                    free,
                     model,
                     &mut cache,
                     at,
@@ -416,20 +484,124 @@ fn glimmer_streamed_prefill_matches_resident_layers_on_cuda() {
             (left(&logits, &cache), snapshots)
         };
         let seen = models[1].stream_observation().unwrap();
-        let before = [seen.passes(), seen.layers_materialized()];
-        let [(resident, _), (streamed, snapshots)] =
-            models.each_ref().map(|model| run(model, 0, None));
-        let after = [seen.passes(), seen.layers_materialized()];
-        assert_eq!([after[0] - before[0], after[1] - before[1]], [1, 52]);
-        assert!(resident == streamed, "{mode:?}");
-        assert_eq!(snapshots.len(), 2);
-        for snapshot in snapshots {
-            let at = snapshot.len();
-            let (warm, _) = run(&models[1], at, Some(snapshot));
-            assert!(resident == warm, "{mode:?} from {at}");
+        let (resident, _) = run(&models[0], 0, 0, None);
+        // The last of three passes begins where the caches of the local layers have wrapped.
+        for (free, passes) in [(free_bytes(false), 1), (held_bytes(1280, 0), 3)] {
+            let before = [seen.passes(), seen.layers_materialized()];
+            let (streamed, snapshots) = run(&models[1], free, 0, None);
+            let after = [seen.passes(), seen.layers_materialized()];
+            let read = [after[0] - before[0], after[1] - before[1]];
+            assert_eq!(read, [passes, 52 * passes]);
+            assert!(resident == streamed, "{mode:?} in {passes} passes");
+            assert_eq!(snapshots.len(), 2);
+            for snapshot in snapshots {
+                let at = snapshot.len();
+                let (warm, _) = run(&models[1], free, at, Some(snapshot));
+                assert!(resident == warm, "{mode:?} from {at}");
+            }
         }
     }
+}
 
-    #[cfg(feature = "model-inference-proof")]
-    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::streamed::glimmer_streamed_prefill_matches_resident_layers_on_cuda");
+/// Four layers of the full width, three local and one global, prefill 7,000 tokens in two passes.
+/// The CUDA pool never holds more for this than the price of the request, waiting rows and the
+/// loaded layer included. Adapter factors on a local and the global layer change neither that nor
+/// that the bits are those of resident layers.
+#[cfg(feature = "cuda")]
+fn full_width_stays_inside_its_price(device: &Device) {
+    use candle_quant_kernels::cuda_mempool::MemPool;
+    const PROMPT: usize = 7000;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model.safetensors");
+    let mut cfg = four_layers(g::SLIDING_WINDOW);
+    cfg.vocab_size = 128;
+    // One tensor for each shape, because random values for all of them would take minutes.
+    let mut made = std::collections::HashMap::new();
+    let tensors = weights_of(&cfg, |dims, scale| {
+        let make = || {
+            let values = (0..dims.iter().product::<usize>())
+                .map(|i| (((i * 7919) % 100_003) as f32 / 50_001.5 - 1.) * scale);
+            let values = Tensor::from_iter(values, &Device::Cpu).unwrap();
+            values.reshape(dims).unwrap().to_dtype(DType::BF16).unwrap()
+        };
+        made.entry(dims.to_vec()).or_insert_with(make).clone()
+    });
+    drop(made);
+    let mut streamed = streamed(&path, &cfg, &tensors, device);
+    let ids: Vec<i32> = (0..PROMPT as i32)
+        .map(|i| (i % 997 + i / 7) % 128)
+        .collect();
+    let run = |model: &CausalLm| {
+        let mut cache = model.new_static_cache(PROMPT + 1).unwrap();
+        let prefilled = __model_proof_output!(
+            prefill(
+                model,
+                &mut cache,
+                0,
+                &ids,
+                &[],
+                None,
+                &[],
+                false,
+                None,
+                None
+            ),
+            first
+        );
+        (prefilled.unwrap().0, cache)
+    };
+    let Device::Cuda(cuda) = device else {
+        panic!("expected CUDA")
+    };
+    let pool = MemPool::device_current(cuda.cuda_stream().context().ordinal() as i32).unwrap();
+    let mut over = Vec::new();
+    let mut results = Vec::new();
+    for adapted in [&[][..], &[1, 3]] {
+        if !adapted.is_empty() {
+            llama::attach_random_glimmer_lora(&mut streamed, adapted).unwrap();
+        }
+        let price = request_bytes(&streamed, DecodeRoute::PLAIN_ENGINE, PROMPT, 1, 0).unwrap();
+        // The price also has five FP32 rows of logits, which are narrower here.
+        let price = price - 4 * 5 * (g::VOCAB_SIZE - 128) as u64;
+        let seen = streamed.stream_observation().unwrap();
+        let before = seen.passes();
+        device.synchronize().unwrap();
+        let kept = keep_pool(device).unwrap();
+        // Give back what earlier work left in the pool.
+        assert!(pool.trim());
+        let used = pool.used().unwrap();
+        assert!(pool.reset_high_water());
+        let (logits, cache) = run(&streamed);
+        // Whatever the pool held beyond what was in use before counts for the request.
+        let held = pool.reserved_high().unwrap().max(pool.reserved().unwrap()) - used;
+        let live = pool.used_high().unwrap() - used;
+        drop(kept);
+        // The counters see the layer that is loaded.
+        assert!(live > LAYER_BYTES as u64, "{live}");
+        assert_eq!(seen.passes() - before, 2);
+        println!(
+            "GLIMMER_STREAMED_POOL {}",
+            serde_json::json!({"prompt_tokens": PROMPT, "adapted_layers": adapted,
+                "price_bytes": price, "pool_peak_bytes": held, "live_peak_bytes": live,
+                "waiting_row_bytes": held_bytes(27 * GLIMMER_BLOCK, 0)})
+        );
+        if held > price {
+            over.push((adapted, held, price));
+        }
+        results.push(left(&logits, &cache));
+    }
+
+    let mut resident = resident(cfg, &tensors, device);
+    for (adapted, streamed) in [&[][..], &[1, 3]].into_iter().zip(&results) {
+        if !adapted.is_empty() {
+            llama::attach_random_glimmer_lora(&mut resident, adapted).unwrap();
+        }
+        let (logits, cache) = run(&resident);
+        assert!(&left(&logits, &cache) == streamed, "adapted {adapted:?}");
+    }
+    assert!(results[0] != results[1], "the factors changed nothing");
+    assert!(
+        over.is_empty(),
+        "the pool held more than the price: {over:?}"
+    );
 }

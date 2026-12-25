@@ -3611,6 +3611,12 @@ impl CausalLm {
                         *hidden = Err(error);
                     }
                 }
+                // A prompt may be canceled after its last check in this layer.
+                for (hidden, prompt, ..) in &mut running {
+                    if hidden.is_ok() && prompt.cancel.is_cancelled() {
+                        *hidden = Err(Error::Canceled);
+                    }
+                }
                 // No prompt needs the layers that are left.
                 if running.iter().all(|(hidden, ..)| hidden.is_err()) {
                     return Err(Error::Canceled);
@@ -8493,6 +8499,9 @@ pub(crate) mod tests {
         }));
         Ok(model)
     }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) use super::glimmer_lora::attach_random_glimmer_lora;
 
     /// Let `model` keep its K/V as `mode` does. Its weights stay as they are.
     #[cfg(feature = "cuda")]
