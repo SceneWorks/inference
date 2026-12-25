@@ -1,7 +1,10 @@
 # Vendored `candle-core` — CUDA-graph parameter cache (sc-24441)
 
 SW-7689 adds `MmapedSafetensors::tensors_in_file_order` to `src/safetensors.rs`. `tensors()`
-lists a hash map, so a loader that follows it allocates in another order on every load.
+lists a hash map, so a loader that follows it allocates in another order on every load. It also
+adds `src/cuda_backend/trim_retry.rs`: a `CudaDevice` allocation that the driver has no memory for
+trims the current pool and tries once more. It does not wait for the device, binds no workspace
+and does nothing during a graph capture. The proof pool keeps its own recovery.
 
 SW-7668 adds opt-in `CudaDevice::install_matmul_workspace`. The Glimmer
 W8A16 load installs 32 MiB after admission and before creating model tensors.
@@ -35,7 +38,7 @@ and UAF data races when cudarc event tracking is active.
 SW-6925 adds `src/cuda_backend/proof_pool.rs` and two constructor calls. The explicit
 `SCENEWORKS_CUDA_PROOF_POOL_BYTES` byte count installs a private CUDA stream-ordered
 pool with driver-enforced `CUmemPoolProps.maxSize` before streams/library handles
-are created. With the variable absent the ordinary allocator is unchanged.
+are created. With the variable absent the ordinary pool stays.
 This is an allocator bound, not a whole-device bound: reserve and observe
 context, module, library-internal, and foreign allocations separately. See
 `docs/testing/h3-cuda-memory-envelope.md` at the repository root for the proof

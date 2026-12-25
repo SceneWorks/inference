@@ -110,7 +110,7 @@ impl CudaDevice {
         len: usize,
     ) -> Result<cudarc::driver::CudaSlice<T>> {
         if !super::proof_pool::is_installed(self.context.ordinal())? {
-            return self.stream.alloc::<T>(len).w();
+            return super::trim_retry::allocate(&self.stream, || self.stream.alloc::<T>(len));
         }
         super::proof_pool::allocate(
             &self.stream,
@@ -131,7 +131,7 @@ impl CudaDevice {
             if let Some(res) = self.with_active_h2d_sink(|sink| {
                 let stream = sink.transfer_stream();
                 if !super::proof_pool::is_installed(self.context.ordinal())? {
-                    return stream.alloc_zeros::<T>(len).w();
+                    return super::trim_retry::allocate(stream, || stream.alloc_zeros::<T>(len));
                 }
                 super::proof_pool::allocate(
                     stream,
@@ -145,7 +145,7 @@ impl CudaDevice {
             }
         }
         if !super::proof_pool::is_installed(self.context.ordinal())? {
-            return self.stream.alloc_zeros::<T>(len).w();
+            return super::trim_retry::allocate(&self.stream, || self.stream.alloc_zeros::<T>(len));
         }
         super::proof_pool::allocate(
             &self.stream,
@@ -305,7 +305,9 @@ impl CudaDevice {
                     return unsafe { stream.alloc::<T>(src_slice.len()) }.w();
                 }
                 let mut dst = if !super::proof_pool::is_installed(self.context.ordinal())? {
-                    unsafe { stream.alloc::<T>(src_slice.len()) }.w()?
+                    super::trim_retry::allocate(&stream, || unsafe {
+                        stream.alloc::<T>(src_slice.len())
+                    })?
                 } else {
                     super::proof_pool::allocate(
                         &stream,
@@ -344,7 +346,7 @@ impl CudaDevice {
             }
         }
         if !super::proof_pool::is_installed(self.context.ordinal())? {
-            return self.stream.clone_htod(src).w();
+            return super::trim_retry::allocate(&self.stream, || self.stream.clone_htod(src));
         }
         super::proof_pool::allocate(
             &self.stream,

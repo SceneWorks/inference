@@ -108,6 +108,10 @@ pub mod nvfp4_weight;
 pub mod nvrtc;
 #[cfg(any(feature = "cuda", test))]
 mod pool_retention;
+// The vendored crate is no member of the workspace, so its own tests do not run.
+#[cfg(test)]
+#[path = "../../../media/candle-gen/vendor/candle-core/src/cuda_backend/trim_retry/policy.rs"]
+mod cuda_trim_retry;
 pub mod sage_attention;
 pub mod sm120_gate;
 pub mod sol_attention;

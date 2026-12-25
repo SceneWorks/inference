@@ -24,6 +24,14 @@ pub(crate) trait Pool {
     fn trim(&self);
 }
 
+/// Hand back the memory that earlier work freed. A wait has to come first, because the driver keeps
+/// memory whose last use it has not seen end.
+pub(crate) fn release_idle(pool: &impl Pool) -> bool {
+    let waited = pool.synchronize();
+    pool.trim();
+    waited
+}
+
 /// The open scopes of each device: how many, and the threshold that the first one found.
 pub(crate) type Open = Mutex<BTreeMap<usize, (usize, u64)>>;
 
@@ -245,6 +253,19 @@ mod tests {
             drop(ends_last);
             assert_eq!(first.released(), !poisoned);
         }
+    }
+
+    /// Inside a scope too, where a wait alone keeps what was freed.
+    #[test]
+    fn idle_memory_goes_back_only_after_a_wait() {
+        let (fake, open) = (Fake::default(), open());
+        let kept = Retention::begin(fake.clone(), open).unwrap();
+        fake.free(7);
+        assert!(release_idle(&fake));
+        let state = fake.state.lock().unwrap();
+        assert_eq!((state.pending, state.idle), ([0, 0], 0));
+        drop(state);
+        drop(kept);
     }
 
     #[test]

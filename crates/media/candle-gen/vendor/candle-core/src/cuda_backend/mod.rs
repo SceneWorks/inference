@@ -19,6 +19,7 @@ mod device;
 mod error;
 mod im2col_launch;
 pub mod proof_pool;
+pub mod trim_retry;
 mod utils;
 mod workspace;
 pub use device::{CudaDevice, CudaH2dStagingSink, DeviceId};

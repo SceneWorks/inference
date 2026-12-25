@@ -17,6 +17,19 @@ fn config() -> ModelConfig {
     .unwrap()
 }
 
+/// Reads the source, because it takes a CUDA device. A load gives back idle memory before it reads
+/// any weight, so the device that it selects has already done that.
+#[test]
+fn glimmer_loads_give_idle_memory_back_first() {
+    let source = include_str!("../../device.rs");
+    let select = "pub(crate) fn select_glimmer_device() -> Result<Device> {";
+    let body = source.split_once(select).unwrap().1;
+    let body = body.split_once("\n}\n").unwrap().0;
+    assert_eq!(body.matches("release_idle_memory(&device);").count(), 1);
+    let loads = include_str!("../../provider.rs");
+    assert_eq!(loads.matches("select_glimmer_device()").count(), 1);
+}
+
 /// Reads the source, because opening the scope for real takes a CUDA device and a model. Each entry
 /// must bind the scope to a name before its prefill: `let _ =` would end it at once.
 #[test]
