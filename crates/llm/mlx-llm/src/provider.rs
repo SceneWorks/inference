@@ -6503,7 +6503,7 @@ impl LlamaProvider {
             })
         };
 
-        let outputs = match outcomes {
+        let outputs = match self.settled(outcomes) {
             Ok(outputs) => outputs,
             Err(error) => {
                 let message = error.to_string();
@@ -8044,9 +8044,26 @@ impl LlamaProvider {
         prefix_cache: Option<&mut crate::decode::PrefixCache>,
         flags: AutoResolveFlags,
     ) -> CoreResult<StrictTextLlmOutput> {
-        let output = self.generate_resolving(req, on_event, observer, packed, prefix_cache, flags);
+        let output = self.settled(self.generate_resolving(
+            req,
+            on_event,
+            observer,
+            packed,
+            prefix_cache,
+            flags,
+        ));
         self.release_qwen4_request();
         output
+    }
+
+    /// What every Glimmer request, group and comparison ends with. A decode step that failed or was
+    /// cancelled, of the target or of its draft, can have submitted work that nothing waits for.
+    fn settled<T>(&self, end: CoreResult<T>) -> CoreResult<T> {
+        if self.glimmer.is_some() {
+            glimmer::settled(end)
+        } else {
+            end
+        }
     }
 
     /// Return what a finished Qwen4 or sequential-residency request left in MLX's buffer cache,

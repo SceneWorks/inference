@@ -77,16 +77,31 @@ impl Cache {
         self.free(live);
     }
 
-    /// The fused attention kernel holds neither widened K/V nor scores.
+    /// The sums between the two launches of `layers` attentions over BF16 K/V, each in launches
+    /// of a power of two rows.
+    fn sums(&mut self, layers: usize, rows: u64, keys: u64, live: &mut Vec<u64>) {
+        use mlx_layers::glimmer_attention::{step_launches, ROW_BYTES};
+        for _ in 0..layers {
+            for part in step_launches(keys as usize, rows as usize) {
+                live.push(self.alloc((part.len() * ROW_BYTES) as u64));
+            }
+        }
+    }
+
+    /// The attention kernel holds neither widened K/V nor scores. A block submits a few layers ahead.
     fn bf16_step(&mut self, rows: u64, keys: u64, window: u64) {
+        let ahead = crate::models::llama::bf16_layers_ahead(rows as i32);
+        // The layers that may be unfinished, the one being built and a finished one.
+        let layers = ahead.map_or(11, |n| (n + 2).min(11));
         let mut live = Vec::new();
+        self.sums(layers, rows, keys, &mut live);
         self.others(rows, keys, window, &mut live);
         self.free(live);
     }
 
     /// An INT4 step submits a few layers ahead.
     fn int4_step(&mut self, mode: Mode, rows: u64, keys: u64, window: u64) {
-        let Mode::Int4 { activation, kv } = mode else {
+        let Mode::Int4 { activation, .. } = mode else {
             unreachable!("not an INT4 build")
         };
         let ahead = crate::models::llama::int4_layers_ahead(Some(mode), rows as i32).unwrap();
@@ -107,11 +122,9 @@ impl Cache {
             }
             products.extend([4, 2].map(|b| self.alloc(b * outputs)));
         }
-        // The sums between the two launches of a global attention. Of three layers one is global.
-        let sums = (kv == Kv::Int4)
-            .then(|| self.alloc(rows * mlx_layers::glimmer_attention::ROW_BYTES as u64));
-        self.bf16_step(rows, keys, window);
-        self.free(sums.into_iter().collect());
+        // The layers that may be unfinished, the one being built and a finished one.
+        self.sums(ahead + 2, rows, keys, &mut products);
+        self.others(rows, keys, window, &mut products);
         self.free(products);
     }
 
@@ -446,6 +459,49 @@ fn drafted_steps_stay_inside_the_price() {
             }
         }
     }
+}
+
+/// A request for a few tokens has the lowest price, and its first step already holds the sums of its
+/// attention.
+#[test]
+fn short_requests_hold_their_attention_sums_inside_the_price() {
+    let int4 = |activation, kv| Mode::Int4 { activation, kv };
+    let mut least = (u64::MAX, String::new());
+    for mode in [
+        Mode::Bf16,
+        int4(W4A8, Kv::Int4),
+        int4(W4A8, Kv::Bf16),
+        int4(W4A16, Kv::Int4),
+        int4(W4A16, Kv::Bf16),
+    ] {
+        for (prompt, new) in [
+            (1, 1),
+            (1, 16),
+            (20, 1),
+            (20, 256),
+            (17_161, 1),
+            (17_161, 256),
+        ] {
+            for rows in 1..=13 {
+                let width = rows as u32 - 1;
+                let price =
+                    crate::provider::glimmer::test_step_price(mode, prompt, new, width, None);
+                let mut cache = Cache::default();
+                cache.windows(prompt as u64, KEYS);
+                for step in 1..=u64::from(new) {
+                    let keys = prompt as u64 + step + u64::from(width);
+                    match mode {
+                        Mode::Bf16 => cache.bf16_step(rows, keys, KEYS),
+                        _ => cache.int4_step(mode, rows, keys, KEYS),
+                    }
+                }
+                let what = format!("{mode:?} {prompt} + {new}, {rows} rows");
+                assert!(cache.peak <= price, "{what}: {} > {price}", cache.peak);
+                least = least.min((price - cache.peak, what));
+            }
+        }
+    }
+    println!("{} MB free for {}", least.0 / 1_000_000, least.1);
 }
 
 /// The tiles that a prefill submits ahead, with those that MLX keeps for another size, fit their price.

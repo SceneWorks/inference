@@ -1,8 +1,10 @@
-// Glimmer's global attention over packed Q4 keys and values (SW-7683), read in place.
+// Glimmer's attention of decode steps over packed Q4 or BF16 keys and values (SW-7683, SW-7690), read
+// in place.
 //
-// ROW CONTRACT. A query row attends the keys of its own decode step, `0 .. keys`. Its result depends
-// only on that count, on the row and on the packed keys and values:
-//   * key `i` belongs to part `i % PARTS`, whatever the count, and a part takes its keys in order;
+// ROW CONTRACT. A query row attends the keys of its own decode step, the last `window` of `0 .. end`. Its
+// result depends only on their count, on the row and on the stored keys and values:
+//   * the row's key `i`, counted from its first one, belongs to part `i % PARTS`, whatever the count, and
+//     a part takes its keys in order;
 //   * a part has its own FP32 maximum, mass and sums for each query head;
 //   * the lane that holds an element is fixed by the element's index, never by the row or the head;
 //   * the parts join in one fixed order, and the FP32 quotient rounds once.
@@ -41,15 +43,52 @@ inline float4 packed_values(const device uint8_t* codes, const device float16_t*
                 float(static_cast<bfloat16_t>(value.z)), float(static_cast<bfloat16_t>(value.w)));
 }
 
+// codes: [1, KV_HEADS, tokens, DIM]   table: [1, KV_HEADS, tokens, DIM / 8]
+struct PackedStore {
+  const device uint8_t* codes;
+  const device float16_t* table;
+  const constant int64_t* code_strides;
+  const constant int64_t* table_strides;
+
+  void select(int head) {
+    codes += head * code_strides[1];
+    table += head * table_strides[1];
+  }
+  float4 key(int token, int at) const {
+    return packed_values(codes + token * code_strides[2], table + token * table_strides[2], at);
+  }
+  float4 value(int token, int at) const { return key(token, DIM + at); }
+};
+
+// keys, values: [1, KV_HEADS, tokens, DIM]
+struct DenseStore {
+  const device bfloat16_t* keys;
+  const device bfloat16_t* values;
+  const constant int64_t* key_strides;
+  const constant int64_t* value_strides;
+
+  void select(int head) {
+    keys += head * key_strides[1];
+    values += head * value_strides[1];
+  }
+  static float4 read(const device bfloat16_t* x, int64_t step) {
+    return float4(float(x[0]), float(x[step]), float(x[2 * step]), float(x[3 * step]));
+  }
+  float4 key(int token, int at) const {
+    return read(keys + token * key_strides[2] + at * key_strides[3], key_strides[3]);
+  }
+  float4 value(int token, int at) const {
+    return read(values + token * value_strides[2] + at * value_strides[3], value_strides[3]);
+  }
+};
+
 // One part of the keys of one row, for four query heads.
-// q: [1, HEADS, rows, DIM]   codes: [1, KV_HEADS, tokens, DIM]   table: [1, KV_HEADS, tokens, DIM / 8]
-// out: [rows, HEADS, PARTS, STATE]
-// The last row sees every token, and each row before it one token less.
-inline void attention_part(const device bfloat16_t* q, const constant int64_t* q_strides,
-                           const device uint8_t* codes, const constant int64_t* code_strides,
-                           const device float16_t* table, const constant int64_t* table_strides,
-                           float scale, int rows, int tokens, device float* out, int part, int heads,
-                           int row, ushort lane) {
+// q: [1, HEADS, rows, DIM]   out: [rows, HEADS, PARTS, STATE]
+// The last row's keys end with the last token, and those of each row before it one token earlier.
+template <typename Store>
+void attention_part(const device bfloat16_t* q, const constant int64_t* q_strides, Store store,
+                    float scale, int rows, int tokens, int window, device float* out, int part, int heads,
+                    int row, ushort lane) {
   const int first = heads * SHARED;
   const int kv_head = first / (HEADS / KV_HEADS);
   const int at = int(lane) * WIDTH;
@@ -63,13 +102,10 @@ inline void attention_part(const device bfloat16_t* q, const constant int64_t* q
   }
   float4 peak = float4(-INFINITY);
   float4 mass = float4(0.0f);
-  codes += kv_head * code_strides[1];
-  table += kv_head * table_strides[1];
-  const int keys = tokens - rows + row + 1;
-  for (int i = part; i < keys; i += PARTS) {
-    const device uint8_t* code = codes + i * code_strides[2];
-    const device float16_t* entry = table + i * table_strides[2];
-    const float4 k = packed_values(code, entry, at);
+  store.select(kv_head);
+  const int end = tokens - rows + row + 1;
+  for (int i = metal::max(end - window, 0) + part; i < end; i += PARTS) {
+    const float4 k = store.key(i, at);
     float4 score;
     ATTENTION_UNROLL for (int h = 0; h < SHARED; ++h) {
       float dot = query[h].x * k.x;
@@ -90,7 +126,7 @@ inline void attention_part(const device bfloat16_t* q, const constant int64_t* q
     }
     const float4 weight = metal::precise::exp(score - peak);
     mass += weight;
-    const float4 v = packed_values(code, entry, DIM + at);
+    const float4 v = store.value(i, at);
     ATTENTION_UNROLL for (int h = 0; h < SHARED; ++h) {
       sums[h] = metal::fma(float4(weight[h]), v, sums[h]);
     }

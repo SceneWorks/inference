@@ -130,14 +130,15 @@ pub(super) fn lazy_layer_of(
     layer(Some(mode), projections, [heads, kv_heads, dim, 8], None)
 }
 
-/// The attention of a layer of `mode` over BF16 K/V, in a piece of a prompt or outside one.
+/// The attention of a layer of `mode` over BF16 K/V: in a piece of a prompt, for the rows of a block or a
+/// group, or for one pass outside both.
 #[cfg(feature = "model-inference-proof")]
 pub(crate) fn attend(
     mode: glimmer::source::Mode,
     [q, k, v]: [&Array; 3],
     window: Option<i32>,
     scale: f32,
-    piece: bool,
+    [piece, by_row]: [bool; 2],
 ) -> Result<Array> {
     let dims = [glimmer::NUM_HEADS, glimmer::KV_HEADS, glimmer::HEAD_DIM];
     let mut layer = lazy_layer_of(mode, dims.map(|n| n as i32))?;
@@ -150,7 +151,7 @@ pub(crate) fn attend(
     let causal = (AttnMask::Causal, MaskNarrowing::Causal);
     let mask = attention.windowed(causal.0, causal.1, rows, keys, q.dtype(), &mut buf)?;
     let _piece = piece.then(PrefillPiece::begin);
-    attention.attend(q, k, v, mask, false)
+    attention.attend(q, k, v, mask, by_row)
 }
 
 /// `model` as the `mode` build, with a [`lazy_layer`] as its only layer.
@@ -158,6 +159,61 @@ pub(crate) fn lazy_model(mut model: CausalLm, mode: glimmer::source::Mode) -> Re
     model.stack = Stack::Resident(vec![lazy_layer(mode)?]);
     model.glimmer_mode = Some(mode);
     Ok(model)
+}
+
+/// Four layers of the `mode` build with the model's attention, two of them global, over seeded weights of a
+/// small width, and an empty cache for them.
+#[cfg(feature = "model-inference-proof")]
+pub(crate) fn seeded_model(
+    mode: glimmer::source::Mode,
+    noise: &mut dyn FnMut(&[i32]) -> Result<Array>,
+) -> Result<(CausalLm, impl Fn() -> ContiguousKvCache)> {
+    const HIDDEN: i32 = 64;
+    let [heads, kv_heads, dim] =
+        [glimmer::NUM_HEADS, glimmer::KV_HEADS, glimmer::HEAD_DIM].map(|n| n as i32);
+    let (q, kv, inter) = (heads * dim, kv_heads * dim, 2 * HIDDEN);
+    let local = Some(glimmer::SLIDING_WINDOW as i32);
+    let windows = vec![local, None, local, None];
+    let layers = windows
+        .iter()
+        .map(|&window| {
+            let shapes = [
+                [q, HIDDEN],
+                [kv, HIDDEN],
+                [kv, HIDDEN],
+                [q, HIDDEN],
+                [HIDDEN, q],
+                [inter, HIDDEN],
+                [inter, HIDDEN],
+                [HIDDEN, inter],
+            ];
+            let projections = shapes
+                .iter()
+                .map(|shape| -> Result<Projection> {
+                    Ok(Projection::Dense {
+                        weight: noise(shape)?,
+                        bias: None,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let projections = projections.try_into().expect("eight projections");
+            layer(
+                Some(mode),
+                projections,
+                [heads, kv_heads, dim, HIDDEN],
+                window,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut model = crate::provider::tests::synthetic_causal_model(HIDDEN, 1, heads, kv_heads, dim);
+    model.stack = Stack::Resident(layers);
+    model.glimmer_mode = Some(mode);
+    let packed = mode.kv(glimmer::Attention::Global) == glimmer::source::Kv::Int4;
+    let cache = move || match packed {
+        true => ContiguousKvCache::glimmer_int4_windows(windows.clone()),
+        false => ContiguousKvCache::with_windows(windows.clone()),
+    };
+    Ok((model, cache))
 }
 
 /// The MLX Q8 build at full size, without a model file. Its layers share the arrays of one local and one

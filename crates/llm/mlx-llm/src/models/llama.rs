@@ -3151,7 +3151,8 @@ impl CausalLm {
         self.before_step(s, caches.iter().map(|c| c.offset()))?;
         let ropes = self.stack_rope_at(positions, b, s)?;
         let mut h = self.embed(input_ids)?;
-        let mut ahead = LayersAhead::new(self.glimmer_mode, &h);
+        let by_row = row_narrowing(self.glimmer_mode, 0, sh) == MaskNarrowing::CausalByRow;
+        let mut ahead = LayersAhead::new(self.glimmer_mode, &h, by_row);
         match &self.stack {
             Stack::Resident(layers) => {
                 for (i, layer) in layers.iter().enumerate() {
@@ -3799,7 +3800,8 @@ impl CausalLm {
             }
         };
         let mut shared = SharedKv::default();
-        let mut ahead = LayersAhead::new(self.glimmer_mode, &h);
+        let by_row = mask_for(0).1 == MaskNarrowing::CausalByRow;
+        let mut ahead = LayersAhead::new(self.glimmer_mode, &h, by_row);
         match &self.stack {
             Stack::Resident(layers) => {
                 let checkpoint_prefill = input_embeds.shape()[1] > SDPA_EVAL_GROUP_QLEN;
@@ -5182,13 +5184,27 @@ pub(crate) fn int4_layers_ahead(mode: Option<glimmer::source::Mode>, rows: i32) 
     })
 }
 
-/// Submits the layers of an INT4 forward as they are built.
+/// The layers of a BF16 decode step whose blocks have `rows` rows that may be unfinished while the next one
+/// is built, if a whole step may not be. The attention of each layer holds two megabytes of sums a row.
+pub(crate) fn bf16_layers_ahead(rows: i32) -> Option<usize> {
+    let layers = mlx_layers::glimmer_attention::STEP_ROWS / rows.max(1) as usize;
+    let whole = crate::provider::MLX_EVAL_BUFFER_WINDOW as usize;
+    (layers < whole).then(|| layers.max(1) - 1)
+}
+
+/// Submits the layers of an INT4 forward and of a BF16 block as they are built.
 struct LayersAhead(Option<Unfinished>);
 
 impl LayersAhead {
-    fn new(mode: Option<glimmer::source::Mode>, x: &Array) -> Self {
-        let rows = x.shape()[0] * x.shape()[1];
-        Self(int4_layers_ahead(mode, rows).map(Unfinished::new))
+    fn new(mode: Option<glimmer::source::Mode>, x: &Array, by_row: bool) -> Self {
+        let [sequences, rows] = [x.shape()[0], x.shape()[1]];
+        let ahead = if mode == Some(glimmer::source::Mode::Bf16) {
+            // Other passes, pieces of a prompt among them, have no such sums.
+            bf16_layers_ahead(rows).filter(|_| by_row)
+        } else {
+            int4_layers_ahead(mode, sequences * rows)
+        };
+        Self(ahead.map(Unfinished::new))
     }
 
     fn submit(&mut self, h: &Array) -> Result<()> {
@@ -5294,6 +5310,21 @@ impl LlamaAttention {
             }
         }
         let rows = q.shape()[2];
+        // A step's rows keep FP32 sums at every key count. MLX's one-row attention has BF16 partial sums
+        // from 1,024 keys on with a Max or Ultra chip and from 4,096 on with the others.
+        if (by_row || rows == 1) && fixed_order(self.product_mode()) {
+            use mlx_layers::glimmer_attention as steps;
+            let window = match mask {
+                AttnMask::Causal => Some(i32::MAX),
+                AttnMask::None if rows == 1 => Some(i32::MAX),
+                AttnMask::SlidingCausal { window } => Some(window),
+                _ => None,
+            };
+            if let Some(window) = window.filter(|_| steps::available()) {
+                let check = || crate::decode::cancel::check_prefill().map_err(Into::into);
+                return Ok(steps::step_attention(q, [k, v], self.scale, window, check)?);
+            }
+        }
         if !by_row || rows == 1 {
             return sdpa_capped(q, k, v, self.scale, self.softcap, mask);
         }
@@ -6991,6 +7022,18 @@ mod tests {
         }
         for other in [None, Some(Mode::Bf16), Some(Mode::MlxQ8)] {
             assert_eq!(int4_layers_ahead(other, 1), None);
+        }
+        // A BF16 step of one or two rows is submitted whole.
+        for (rows, ahead) in [
+            (1, None),
+            (2, None),
+            (3, Some(9)),
+            (4, Some(7)),
+            (13, Some(1)),
+            (32, Some(0)),
+            (512, Some(0)),
+        ] {
+            assert_eq!(bf16_layers_ahead(rows), ahead, "{rows}");
         }
     }
 

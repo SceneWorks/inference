@@ -214,7 +214,13 @@ fn fold(q: &Array, rows: std::ops::Range<i32>) -> Result<Array> {
 /// The rows of each launch of [`GlimmerPackedKv::attend_in_place`] over `cached` keys and `queries` rows,
 /// and how many of them may be unfinished: their sums stay inside [`TILE_BYTES`].
 fn launches(cached: usize, queries: usize) -> (Vec<std::ops::Range<i32>>, usize) {
-    use mlx_layers::glimmer_attention::{launch_rows, ROW_BYTES};
+    use mlx_layers::glimmer_attention::{launch_rows, step_launches, ROW_BYTES};
+    // The rows of a block, all of whose sums fit. Their launches have the sizes of those over BF16 K/V.
+    if queries * ROW_BYTES <= TILE_BYTES {
+        let parts = step_launches(cached + queries, queries);
+        let most = parts.len();
+        return (parts, most);
+    }
     let rows = launch_rows(cached + queries, TILE_BYTES / ROW_BYTES);
     let parts = (0..queries)
         .step_by(rows)
@@ -230,7 +236,8 @@ impl GlimmerPackedKv {
         self.attend_parts(q, offset, scale, dtype, launches)
     }
 
-    /// [`Self::attend_in_place`] in the given launches, at most `most` of them unfinished.
+    /// [`Self::attend_in_place`] in the given launches, at most `most` of them unfinished. If the keys do not
+    /// allow one launch for all rows, each is submitted before the next check, with at most one unfinished.
     fn attend_parts(
         &self,
         q: &Array,
@@ -239,7 +246,9 @@ impl GlimmerPackedKv {
         dtype: Dtype,
         (parts, most): (Vec<std::ops::Range<i32>>, usize),
     ) -> Result<Array> {
-        let batch = q.shape()[0];
+        let (batch, n) = (q.shape()[0], q.shape()[2] as usize);
+        let long = mlx_layers::glimmer_attention::launch_rows(offset as usize + n, n) < n;
+        let mut unfinished = Unfinished::new(1);
         let mut sequences = Vec::new();
         let mut waiting = 0;
         for i in 0..batch {
@@ -251,13 +260,17 @@ impl GlimmerPackedKv {
                     waiting = 0;
                 }
                 let tokens = ..offset + part.end;
-                rows.push(mlx_layers::glimmer_attention::attention(
+                let out = mlx_layers::glimmer_attention::attention(
                     &q.try_index((i..i + 1, .., part.clone(), ..))?,
                     &self.codes.try_index((i..i + 1, .., tokens, ..))?,
                     &self.metadata.try_index((i..i + 1, .., tokens, ..))?,
                     scale,
                     dtype,
-                )?);
+                )?;
+                if long {
+                    unfinished.submit([&out], &out)?;
+                }
+                rows.push(out);
                 waiting += 1;
             }
             sequences.push(concatenate_axis(&rows, 2)?);
@@ -382,15 +395,17 @@ mod tests {
         use mlx_layers::glimmer_attention::ROW_BYTES;
         for (cached, queries, count) in [
             (0, 1, 1),
-            (17_161, 13, 1),
+            (17_161, 13, 3),
             (17_161, 40, 2),
             ((1 << 20) - 13, 13, 4),
         ] {
             let (parts, most) = launches(cached, queries);
             assert_eq!(parts.len(), count, "{cached} {queries}");
             assert!(parts.iter().cloned().flatten().eq(0..queries as i32));
-            let widest = parts.iter().map(|p| p.len()).max().unwrap();
-            assert!(most >= 1 && most * widest * ROW_BYTES <= TILE_BYTES);
+            // The first launches are the largest.
+            assert!(parts.windows(2).all(|p| p[0].len() >= p[1].len()));
+            let held: usize = parts.iter().take(most).map(|p| p.len()).sum();
+            assert!(most >= 1 && held * ROW_BYTES <= TILE_BYTES);
         }
     }
 

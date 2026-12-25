@@ -22,9 +22,13 @@ const QUERIES: i32 = 32;
 /// The pairs of a row and a key that one launch may take, unless a block of rows has more. A block alone
 /// passes it above 262,144 keys.
 ///
-/// On an M5 Max (run 51774955232) 265 rows of 17,161 keys took 9.8 ms in one launch, and 512 rows of
-/// 17,408 keys 16 ms in two. A block at 1,048,576 keys took 142 ms. No slower chip was measured, and one
-/// with little memory cannot hold that many keys.
+/// On an M5 Max 265 rows of 17,161 keys took 9.9 ms in one launch over BF16 K/V and 8.6 ms over packed
+/// ones, and 512 rows of 17,408 keys 16 and 14 ms in two. One block at 1,048,576 keys took 142 ms over BF16
+/// K/V, and two over packed ones 170 ms (runs 51774955232 and 51788371517). No slower chip was measured. By
+/// cores and clock, a block over that many packed keys should take 0.3 to 1 s on a base chip.
+///
+/// Fewer rows would not shorten that launch: a thread group reads and adds every key for 32 rows, however
+/// many of them it returns, so the piece would only take more launches of the same length.
 const LAUNCH_PAIRS: usize = 8 << 20;
 
 #[cfg(feature = "model-inference-proof")]
@@ -128,8 +132,8 @@ pub(crate) fn available() -> bool {
     crate::glimmer_attention::available()
 }
 
-/// The attention of BF16 queries `[1, heads, rows, 128]` over the K/V of `tokens` positions. The last row sees every position and each row before it one less, and
-/// a row sees at most `window` of them.
+/// The attention of BF16 queries `[1, heads, rows, 128]` over the K/V of `tokens` positions. The last row
+/// sees every position and each row before it one less, and a row sees at most `window` of them.
 pub(crate) fn attention(q: &Array, stored: Stored<'_>, scale: f32, window: i32) -> Result<Array> {
     let [first, second] = stored.arrays();
     let ([1, heads, rows, DIM], [1, kv, tokens, _]) = (q.shape(), first.shape()) else {

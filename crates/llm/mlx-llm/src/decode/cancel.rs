@@ -29,6 +29,10 @@ pub(crate) fn watch_prefill(flag: &CancelFlag) -> impl Drop {
 
 /// [`Error::Canceled`] once the request this thread prefills for is cancelled.
 pub(crate) fn check_prefill() -> Result<()> {
+    #[cfg(test)]
+    if tick() {
+        return Err(Error::Canceled);
+    }
     let cancelled = PREFILL_CANCEL.with(|c| c.borrow().as_ref().is_some_and(|f| f.is_cancelled()));
     if cancelled {
         return Err(Error::Canceled);
@@ -43,4 +47,34 @@ pub(crate) fn prefill_load() -> Result<Option<core_llm::LoadCancelGuard>> {
     core_llm::check_load_canceled().map_err(|_| Error::Canceled)?;
     let request = PREFILL_CANCEL.with(|c| c.borrow().clone());
     Ok(request.map(|flag| core_llm::install_load_cancel(Some(flag))))
+}
+
+#[cfg(test)]
+thread_local! {
+    static CHECKS_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the check that asks is past the ones that [`cancelled_after`] allows.
+#[cfg(test)]
+fn tick() -> bool {
+    let left = CHECKS_LEFT.get().map(|n| n.saturating_sub(1));
+    CHECKS_LEFT.set(left);
+    left == Some(0)
+}
+
+/// Run `f` as if its request were cancelled after `checks` checks of this thread. Returns whether one of
+/// them saw it.
+#[cfg(test)]
+pub(crate) fn cancelled_after<T>(checks: usize, f: impl FnOnce() -> T) -> (T, bool) {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            CHECKS_LEFT.set(None);
+        }
+    }
+    let _clear = Clear;
+    // One more than allowed, so that zero is left only after a check has seen the cancellation.
+    CHECKS_LEFT.set(Some(checks + 1));
+    let out = f();
+    (out, CHECKS_LEFT.get() == Some(0))
 }

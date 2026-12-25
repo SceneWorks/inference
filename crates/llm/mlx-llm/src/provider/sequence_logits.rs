@@ -38,8 +38,13 @@ impl LlamaProvider {
             }
             (Decoder::Causal(model), _) => {
                 if let Some(runtime) = &self.glimmer {
-                    let result =
-                        self.sequence_logits_glimmer(model, runtime, req, continuation, on_row);
+                    let result = self.settled(self.sequence_logits_glimmer(
+                        model,
+                        runtime,
+                        req,
+                        continuation,
+                        on_row,
+                    ));
                     self.release_qwen4_request();
                     result
                 } else {

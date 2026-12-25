@@ -18,6 +18,8 @@ pub(super) mod packed;
 mod quant_native;
 #[path = "../../../test-support/glimmer_reference.rs"]
 pub(super) mod reference;
+#[cfg(feature = "model-inference-proof")]
+mod step_limit;
 use reference::{Case, Reference};
 mod memory;
 
