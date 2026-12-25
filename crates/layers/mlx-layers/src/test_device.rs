@@ -14,6 +14,11 @@
 static CPU_DEFAULT: extern "C" fn() = {
     extern "C" fn choose() {
         if std::env::var_os("SCENEWORKS_TEST_MLX_CPU").is_some_and(|v| v == "1") {
+            // A Metal job would pass without the tests that stop at `without_metal`.
+            if std::env::var_os("GITHUB_ACTIONS").is_some() {
+                eprintln!("SCENEWORKS_TEST_MLX_CPU=1 is for local runs: CI tests run on Metal");
+                std::process::exit(1);
+            }
             mlx_rs::Device::set_default(&mlx_rs::Device::cpu());
         }
     }
