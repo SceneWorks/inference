@@ -83,6 +83,7 @@ impl Weight {
         match self.matrix() {
             Matrix::Dense(w) => w.shape()[1],
             Matrix::Affine(q) => q.weight.shape()[1] * 4,
+            Matrix::Fractional(_) => unreachable!("the step probe times INT4"),
         }
     }
 
@@ -90,6 +91,7 @@ impl Weight {
         match self.matrix() {
             Matrix::Dense(w) => w.nbytes(),
             Matrix::Affine(q) => q.weight.nbytes() + q.scales.nbytes() + q.biases.nbytes(),
+            Matrix::Fractional(_) => unreachable!("the step probe times INT4"),
         }
     }
 }
@@ -301,6 +303,7 @@ fn check_rows(name: &str, weight: &Weight, seed: &mut u64) -> Result<()> {
             };
             reference(Matrix::Affine(&q), row)
         }
+        Matrix::Fractional(_) => unreachable!("the step probe checks INT4"),
     };
     assert!(expected.iter().any(|v| v & 0x7fff != 0), "{name}: all zero");
     let actual = lone.take_axis(&ids, 1)?.reshape(&[-1])?;

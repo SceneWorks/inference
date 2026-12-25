@@ -1,6 +1,6 @@
 use super::*;
 use core_llm::glimmer::{
-    int4::Execution::W4A16,
+    int4::Execution::{W4A16, W4A8},
     source::{Kv, Mode},
 };
 
@@ -84,15 +84,30 @@ impl Cache {
         self.free(live);
     }
 
-    /// An INT4 step decodes one weight tile and one tile of global keys after the other and waits for
-    /// each. That frees a tile's buffers but leaves them in the cache, and tiles differ in size.
-    fn int4_step(&mut self, kv: Kv, rows: u64, keys: u64, window: u64) {
-        for (columns, products) in [
-            (6656, vec![19968, 4096, 256, core_llm::glimmer::VOCAB_SIZE]),
-            (19968, vec![6656]),
-            (4096, vec![6656]),
-        ] {
-            self.weight_tiles(columns, &products);
+    /// An INT4 step submits a few layers ahead. It decodes one tile of global keys after the other and
+    /// waits for each. That frees a tile's buffers but leaves them in the cache, and tiles differ in
+    /// size.
+    fn int4_step(&mut self, mode: Mode, rows: u64, keys: u64, window: u64) {
+        let Mode::Int4 { activation, kv } = mode else {
+            unreachable!("not an INT4 build")
+        };
+        let ahead = crate::models::llama::int4_layers_ahead(Some(mode), rows as i32).unwrap();
+        let mut products = Vec::new();
+        for [columns, outputs] in [[6656, 4096], [6656, 256], [6656, 256], [6656, 4096]]
+            .into_iter()
+            .chain([[4096, 6656], [6656, 19968], [6656, 19968], [19968, 6656]])
+            .cycle()
+            .take(8 * (ahead + 1))
+            .chain([[6656, core_llm::glimmer::VOCAB_SIZE as u64]])
+            .filter(|_| activation == W4A8)
+            .map(|[k, n]| [k * rows, n * rows])
+        {
+            // The input in FP32 with its size and its ratios, the codes as integers and in BF16, then
+            // FP32 sums and the output.
+            for bytes in [4, 4, 4, 1, 2].map(|b| b * columns) {
+                products.push(self.alloc(bytes));
+            }
+            products.extend([4, 2].map(|b| self.alloc(b * outputs)));
         }
         // One whole tile, then those that the rows of the block end in. A row decodes the part of a
         // tile that its own step has; rows that see the whole tile share one decoding.
@@ -122,6 +137,7 @@ impl Cache {
             self.free(live);
         }
         self.bf16_step(rows, keys, window);
+        self.free(products);
     }
 
     /// The tiles of matrices with `columns` columns. MLX frees the arrays of a tile together, when
@@ -389,7 +405,7 @@ fn drafted(
         match mode {
             Mode::MlxQ8 => cache.step(rows, keys + rows, WHOLE),
             Mode::Bf16 => cache.bf16_step(rows, keys + rows, KEYS),
-            Mode::Int4 { kv, .. } => cache.int4_step(kv, rows, keys + rows, KEYS),
+            Mode::Int4 { .. } => cache.int4_step(mode, rows, keys + rows, KEYS),
             _ => unreachable!("not an MLX build"),
         }
         fed = kept(rows);
@@ -409,11 +425,13 @@ fn drafted(
 /// Without room for whole blocks, the K/V of the draft pass their price.
 #[test]
 fn drafted_steps_stay_inside_the_price() {
-    // W4A8 costs the same steps and has the larger price.
-    let int4 = [Kv::Int4, Kv::Bf16].map(|kv| Mode::Int4 {
-        activation: W4A16,
-        kv,
-    });
+    let int4 = [
+        (W4A8, Kv::Int4),
+        (W4A8, Kv::Bf16),
+        (W4A16, Kv::Int4),
+        (W4A16, Kv::Bf16),
+    ]
+    .map(|(activation, kv)| Mode::Int4 { activation, kv });
     let modes = [Mode::Bf16, Mode::MlxQ8].into_iter().chain(int4);
     for mode in modes {
         for new in [2_048, 4_096] {

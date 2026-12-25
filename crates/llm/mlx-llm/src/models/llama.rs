@@ -3102,10 +3102,12 @@ impl CausalLm {
         self.before_step(s, caches.iter().map(|c| c.offset()))?;
         let ropes = self.stack_rope_at(positions, b, s)?;
         let mut h = self.embed(input_ids)?;
+        let mut ahead = LayersAhead::new(self.glimmer_mode, &h);
         match &self.stack {
             Stack::Resident(layers) => {
                 for (i, layer) in layers.iter().enumerate() {
                     h = layer.forward_per_seq(&h, &ropes, caches, i)?;
+                    ahead.submit(&h)?;
                 }
             }
             Stack::Sequential(stream) => {
@@ -3123,6 +3125,7 @@ impl CausalLm {
                         caches,
                         flush_window,
                     )?;
+                    ahead.submit(&h)?;
                 }
                 stream.observation().record_pass(n_layers);
             }
@@ -3769,6 +3772,7 @@ impl CausalLm {
             }
         };
         let mut shared = SharedKv::default();
+        let mut ahead = LayersAhead::new(self.glimmer_mode, &h);
         match &self.stack {
             Stack::Resident(layers) => {
                 let checkpoint_prefill = input_embeds.shape()[1] > SDPA_EVAL_GROUP_QLEN;
@@ -3796,6 +3800,7 @@ impl CausalLm {
                             mlx_layers::exec_policy::MlxExecPolicy::new().materialize(&h)?;
                         }
                     }
+                    ahead.submit(&h)?;
                     if let Some(sink) = collect.as_deref_mut() {
                         sink.push(h.clone());
                     }
@@ -3826,6 +3831,7 @@ impl CausalLm {
                         &mut shared,
                         flush_window,
                     )?;
+                    ahead.submit(&h)?;
                     if let Some(sink) = collect.as_deref_mut() {
                         sink.push(h.clone());
                     }
@@ -5005,6 +5011,39 @@ fn strict_glimmer_q8(mode: Option<glimmer::source::Mode>) -> bool {
 fn fixed_order(mode: Option<glimmer::source::Mode>) -> bool {
     use glimmer::source::Mode;
     matches!(mode, Some(Mode::Bf16 | Mode::Int4 { .. }))
+}
+
+/// What a price holds for the tiles of an INT4 prefill's matrix, and for the layers of an INT4 step.
+pub(crate) const INT4_SCRATCH: u64 = 128 << 20;
+/// A row's scratch in one INT4 layer: 1.4 MB for the eight W4A8 products, 0.9 MB for their LoRAs.
+const INT4_LAYER_ROW: u64 = 5 << 19;
+const INT4_LAYERS_AHEAD: u64 = 2;
+
+/// The layers of an INT4 forward of `rows` rows that may be unfinished while the next one is built.
+/// Their scratch and that layer's stay inside [`INT4_SCRATCH`]. The other builds submit whole steps
+/// and are priced for that.
+pub(crate) fn int4_layers_ahead(mode: Option<glimmer::source::Mode>, rows: i32) -> Option<usize> {
+    matches!(mode, Some(glimmer::source::Mode::Int4 { .. })).then(|| {
+        let fit = INT4_SCRATCH / (INT4_LAYER_ROW * rows.max(1) as u64);
+        fit.saturating_sub(1).min(INT4_LAYERS_AHEAD) as usize
+    })
+}
+
+/// Submits the layers of an INT4 forward as they are built.
+struct LayersAhead(Option<mlx_layers::exec_policy::Unfinished>);
+
+impl LayersAhead {
+    fn new(mode: Option<glimmer::source::Mode>, x: &Array) -> Self {
+        let rows = x.shape()[0] * x.shape()[1];
+        Self(int4_layers_ahead(mode, rows).map(mlx_layers::exec_policy::Unfinished::new))
+    }
+
+    fn submit(&mut self, h: &Array) -> Result<()> {
+        if let Some(unfinished) = &mut self.0 {
+            unfinished.submit([h], h)?;
+        }
+        Ok(())
+    }
 }
 
 /// An ordinary step takes the product its row has in a block or a group. A longer piece of a prompt
@@ -6722,6 +6761,35 @@ mod tests {
             assert!(!PrefillPiece::active());
             Ok(())
         })
+    }
+
+    /// A step's submitted layers and the one being built stay inside the scratch that is priced.
+    #[test]
+    fn int4_steps_submit_few_layers_ahead() {
+        use glimmer::{
+            int4::Execution::W4A8,
+            source::{Kv, Mode},
+        };
+        let mode = Some(Mode::Int4 {
+            activation: W4A8,
+            kv: Kv::Int4,
+        });
+        for (rows, ahead) in [
+            (1, 2),
+            (13, 2),
+            (17, 2),
+            (18, 1),
+            (25, 1),
+            (26, 0),
+            (512, 0),
+        ] {
+            assert_eq!(int4_layers_ahead(mode, rows), Some(ahead), "{rows}");
+            let layers = ahead as u64 + 1;
+            assert!(ahead == 0 || layers * rows as u64 * INT4_LAYER_ROW <= INT4_SCRATCH);
+        }
+        for other in [None, Some(Mode::Bf16), Some(Mode::MlxQ8)] {
+            assert_eq!(int4_layers_ahead(other, 1), None);
+        }
     }
 
     /// The fixed-order product has no gradient, so a training layer must never take it, not even

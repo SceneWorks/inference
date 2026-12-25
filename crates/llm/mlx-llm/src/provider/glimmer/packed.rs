@@ -224,17 +224,18 @@ pub(in crate::provider) fn workspace(mode: Mode, active: usize, keys: u64) -> Op
             mlx_layers::attention::grouped_fp32_workspace(rows, keys, heads, kv_heads, dim)?,
         ]);
     }
-    // An INT4 step waits for every weight tile and every K/V tile it decodes, so the tiles of one
-    // layer are alive at a time. Waiting frees a tile's buffers but leaves them in MLX's cache until
-    // the periodic release. Tiles that repeat their size reuse them, and those of the last keys grow
-    // with the reply. `drafted_steps_stay_inside_the_price` counts both.
+    // A prefill waits for every weight tile and every K/V tile it decodes, so the tiles of one layer are
+    // alive at a time. A step reads the packed weights in place and holds a few layers' rows instead.
+    // Waiting frees a tile's buffers but leaves them in MLX's cache until the periodic release. Tiles
+    // that repeat their size reuse them, and those of the last keys grow with the reply.
+    // `drafted_steps_stay_inside_the_price` counts both.
     let Mode::Int4 { activation, kv } = mode else {
         return Some(0);
     };
     let rows = active as u64;
     // Packed::tiles limits a single FP32 plane to 16 MiB. Include nibble
     // split, scale/offset, BF16 cast, FP32 GEMM view and materialized output.
-    let weights = 8 * 16 * 1024 * 1024;
+    let weights = crate::models::llama::INT4_SCRATCH;
     let dynamic = if activation == g::int4::Execution::W4A8 {
         checked_product([rows, g::INTERMEDIATE_SIZE as u64, 4, 8])?
     } else {

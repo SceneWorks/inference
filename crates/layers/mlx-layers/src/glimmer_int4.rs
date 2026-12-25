@@ -16,6 +16,34 @@ pub fn round_ties_even(x: &Array) -> Result<Array> {
     Ok(x.add(&shift)?.subtract(&shift)?)
 }
 
+#[cfg(feature = "model-inference-proof")]
+thread_local! {
+    static BY_OPERATIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with the packed operands unpacked by MLX's own operations and a wait after every tile, as
+/// on the CPU. Only a proof that compares the two routes calls this.
+#[cfg(feature = "model-inference-proof")]
+pub fn by_operations<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BY_OPERATIONS.set(self.0);
+        }
+    }
+    let _restore = Restore(BY_OPERATIONS.replace(true));
+    f()
+}
+
+/// Whether the kernels that read packed operands run here. The CPU has none.
+fn kernels() -> bool {
+    #[cfg(feature = "model-inference-proof")]
+    if BY_OPERATIONS.get() {
+        return false;
+    }
+    crate::prism::stream_is_gpu(&mlx_rs::Stream::task_local_or_default())
+}
+
 fn unpack(bytes: &Array, group: i32) -> Result<Array> {
     let packed = bytes.as_dtype(Dtype::Float32)?;
     let hi = packed.multiply(Array::from_f32(0.0625))?.floor()?;
@@ -248,15 +276,33 @@ impl Packed {
         self.product(x, bias, false)
     }
     /// The product of `x: [batch, rows, k]` with a matrix without a bias. Every row has the bits it
-    /// has alone, and the rows share one decoding of each weight tile.
+    /// has alone. On the GPU one kernel reads the packed weights and nothing is evaluated here. The
+    /// CPU has no such kernel: there the rows share one decoding of each weight tile.
     pub fn forward_rows(&self, x: &Array) -> Result<Array> {
         if self.bias.is_some() || x.ndim() != 3 {
             return Err("invalid Glimmer packed rows".into());
         }
-        self.product(x, None, true)
+        if !kernels() {
+            return self.product(x, None, true);
+        }
+        self.check(x, None)?;
+        let offsets = self.shift.as_ref().ok_or("missing Glimmer offsets")?;
+        let operands = [&self.codes, &self.scales, offsets];
+        if !self.matrix.dynamic_input() {
+            return crate::block_gemv::fractional_as(operands, x, Dtype::Bfloat16);
+        }
+        let (codes, scale) = quantize_activation(x)?;
+        let scale = scale.as_dtype(Dtype::Float32)?;
+        // BF16 holds the codes, at most 127, exactly.
+        let input = codes.as_dtype(Dtype::Bfloat16)?;
+        let output = crate::block_gemv::fractional_as(operands, &input, Dtype::Float32)?
+            .multiply(&scale)?
+            .as_dtype(Dtype::Bfloat16)?;
+        #[cfg(feature = "model-inference-proof")]
+        self.observe(x, &codes, &scale, &output)?;
+        Ok(output)
     }
-    /// `by_row` takes the fixed-order kernel in place of MLX's.
-    fn product(&self, x: &Array, bias: Option<&Array>, by_row: bool) -> Result<Array> {
+    fn check(&self, x: &Array, bias: Option<&Array>) -> Result<()> {
         let [n, k] = self.shape();
         if self.matrix.embedding()
             || x.dtype() != Dtype::Bfloat16
@@ -266,6 +312,19 @@ impl Packed {
         {
             return Err("invalid Glimmer packed linear input or bias".into());
         }
+        Ok(())
+    }
+    #[cfg(feature = "model-inference-proof")]
+    fn observe(&self, x: &Array, codes: &Array, scale: &Array, output: &Array) -> Result<()> {
+        if let Some(observe) = W4A8_OBSERVER.get() {
+            observe(self, x, &codes.as_dtype(Dtype::Float32)?, scale, output);
+        }
+        Ok(())
+    }
+    /// `by_row` takes the fixed-order kernel in place of MLX's.
+    fn product(&self, x: &Array, bias: Option<&Array>, by_row: bool) -> Result<Array> {
+        self.check(x, bias)?;
+        let n = self.shape()[0];
         let (input, scale) = if self.matrix.dynamic_input() {
             let (codes, s) = quantize_activation(x)?;
             (
@@ -302,11 +361,7 @@ impl Packed {
         let output = concatenate_axis(&parts, -1)?;
         #[cfg(feature = "model-inference-proof")]
         if let Some(s) = &scale {
-            W4A8_OBSERVER.with(|slot| {
-                if let Some(observe) = slot.get() {
-                    observe(self, x, &input, s, &output);
-                }
-            });
+            self.observe(x, &input, s, &output)?;
         }
         Ok(output)
     }

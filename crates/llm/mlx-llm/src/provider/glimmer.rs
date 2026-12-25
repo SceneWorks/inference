@@ -823,8 +823,8 @@ fn retired_bytes(cfg: &ModelConfig, total: u64, mode: g::source::Mode) -> Option
 }
 
 /// The rows whose adapter work one forward of `active` rows can keep alive. A decode step of the BF16
-/// and MLX Q8 builds only submits its work, so a window of its layers can be alive. An INT4 step waits
-/// for every weight tile it decodes, so it holds one layer.
+/// and MLX Q8 builds only submits its work, so a window of its layers can be alive. An INT4 step
+/// holds one layer beside those that its packed workspace pays for.
 fn adapter_rows(mode: g::source::Mode, active: usize, width: u32) -> Option<usize> {
     if matches!(mode, g::source::Mode::Int4 { .. }) {
         return Some(active);
