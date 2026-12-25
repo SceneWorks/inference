@@ -14,6 +14,8 @@ pub(super) mod glimmer_native;
 #[cfg(feature = "model-inference-proof")]
 pub(super) mod packed;
 #[cfg(feature = "model-inference-proof")]
+mod step_limit;
+#[cfg(feature = "model-inference-proof")]
 #[path = "../../../test-support/glimmer_quant_native.rs"]
 mod quant_native;
 #[path = "../../../test-support/glimmer_reference.rs"]

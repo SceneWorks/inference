@@ -1156,10 +1156,10 @@ pub(super) const PROMPT_SCALE: f32 = 0.0884;
 
 /// The FP64 attention of one row and head, and how far the kernel's FP32 result may be from each value.
 pub(super) struct Fp64Row {
-    head: i32,
-    row: i32,
-    exact: [f64; 128],
-    limit: [f64; 128],
+    pub(super) head: i32,
+    pub(super) row: i32,
+    pub(super) exact: [f64; 128],
+    pub(super) limit: [f64; 128],
 }
 
 /// Three rows of every `step`th head.
@@ -1271,12 +1271,22 @@ pub(super) fn fp64_rows(
 /// How far `out` is from the FP64 values beyond what its one rounding to BF16 explains, in units of the
 /// limit. The FP64 values that round to a BF16 value reach halfway to its two neighbours.
 pub(super) fn beyond_fp64(rows: &[Fp64Row], out: &Array) -> crate::Result<f64> {
-    use half::bf16;
     use mlx_rs::ops::indexing::TryIndexOp as _;
     let mut worst = 0f64;
     for r in rows {
         let out = to_f32_host(&out.try_index((0, r.head, r.row, ..))?)?;
-        for ((out, exact), limit) in out.iter().zip(r.exact).zip(r.limit) {
+        worst = worst.max(r.beyond(&out));
+    }
+    Ok(worst)
+}
+
+impl Fp64Row {
+    /// [`beyond_fp64`] for the 128 BF16 values of this row.
+    pub(super) fn beyond(&self, out: &[f32]) -> f64 {
+        use half::bf16;
+        assert_eq!(out.len(), 128);
+        let mut worst = 0f64;
+        for ((out, exact), limit) in out.iter().zip(self.exact).zip(self.limit) {
             let (value, bits) = (f64::from(*out), bf16::from_f32(*out).to_bits());
             let half = |bits: u16| (f64::from(bf16::from_bits(bits)) - value).abs() / 2.;
             let edge = match (exact.abs() < value.abs(), bits & 0x7fff) {
@@ -1286,8 +1296,8 @@ pub(super) fn beyond_fp64(rows: &[Fp64Row], out: &Array) -> crate::Result<f64> {
             };
             worst = worst.max(((exact - value).abs() - edge) / limit);
         }
+        worst
     }
-    Ok(worst)
 }
 
 /// The FP64 comparison accepts FP32 sums, rounded once. It refuses the error that MLX's fused attention
