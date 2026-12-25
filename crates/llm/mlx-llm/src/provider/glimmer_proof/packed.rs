@@ -226,8 +226,8 @@ fn generation(provider: &LlamaProvider, reference: &Reference) -> Value {
     let mut req = request(reference, "short");
     req.capture_policy_trace = true;
     let mut events = Vec::new();
-    let out = provider
-        .generate_with_strict_tool_completion(&req, &mut |e| events.push(e))
+    let run = || provider.generate_with_strict_tool_completion(&req, &mut |e| events.push(e));
+    let out = timed(run, |r| r.iter().map(|r| &r.output).collect())
         .unwrap()
         .output;
     check_stream(&out, &events);

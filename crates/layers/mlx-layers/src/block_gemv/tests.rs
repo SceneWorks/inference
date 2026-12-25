@@ -1,5 +1,5 @@
 use super::*;
-use half::bf16;
+use half::{bf16, f16};
 use mlx_rs::ops::{concatenate_axis, indexing::TryIndexOp};
 
 #[cfg(feature = "model-inference-proof")]
@@ -46,6 +46,18 @@ fn reference(matrix: Matrix<'_>, x: &[bf16]) -> Vec<u16> {
     let k = x.len();
     let sums = match matrix {
         Matrix::Dense(w) => dense_sums(&host(w), &x),
+        Matrix::Fractional([codes, scales, offsets]) => {
+            let codes = codes.as_slice::<u8>();
+            let [scales, offsets] = [scales, offsets].map(|a| a.as_slice::<f16>());
+            let weights: Vec<f32> = (0..2 * codes.len())
+                .map(|i| {
+                    let code = codes[i / 2] >> (4 * (i % 2)) & 15;
+                    let [scale, offset] = [scales, offsets].map(|a| a[i / 256].to_f32());
+                    bf16::from_f32((f32::from(code) + offset) * scale).to_f32()
+                })
+                .collect();
+            dense_sums(&weights, &x)
+        }
         Matrix::Affine(q) => {
             let (words, scales, biases) =
                 (q.weight.as_slice::<u32>(), host(&q.scales), host(&q.biases));
@@ -117,6 +129,30 @@ fn dense_noise(seed: &mut u64, n: i32, k: i32) -> Result<Array> {
     cancelling(&noise(seed, [n, k / 2], 0.02)?, GROUP_SIZE, true)
 }
 
+/// Every code, and scales and offsets that reach the ends of FP16: subnormal, largest and either sign,
+/// beside ordinary ones. An odd number of groups moves them over the rows.
+fn fractional_noise(n: i32, k: i32) -> Result<[Array; 3]> {
+    let words: Vec<u32> = (0..(n * k / 8) as u32)
+        .map(|i| (i ^ (i >> 15)).wrapping_mul(0x9e37_79b1) ^ (i >> 7))
+        .collect();
+    let codes = Array::from_slice(&words, &[n, k / 8]).view::<u8>()?;
+    codes.eval()?;
+    let table = |values: &[f32], step: usize| {
+        let of = |i: usize| f16::from_f32(values[i * step % values.len()]);
+        let values: Vec<f16> = (0..(n * k / 256) as usize).map(of).collect();
+        Array::from_slice(&values, &[n, k / 256])
+    };
+    let tiny = f16::from_bits(1).to_f32();
+    Ok([
+        codes,
+        table(&[0.013, -0.7, tiny, 1.1, -3.3 * tiny, 0.0021, 0.37], 1),
+        table(
+            &[-7.5, -6.1, 65504., -15., 0., -8.25, -0.0, 3. * tiny, -9.4],
+            2,
+        ),
+    ])
+}
+
 fn affine_noise(seed: &mut u64, n: i32, k: i32) -> Result<QuantizedLinear> {
     let words = mlx_rs::ops::arange::<_, u32>(None, n * (k / 8), None)?
         .multiply(Array::from_slice(&[0x9e37_79b1u32], &[1]))?
@@ -140,9 +176,14 @@ fn block_products_have_the_bits_of_the_row_contract() -> Result<()> {
     let (n, k, most, mut seed) = (37, 768, 35, 0);
     let weight = dense_noise(&mut seed, n, k)?;
     let packed = affine_noise(&mut seed, n, k)?;
+    let fractional = fractional_noise(n, k)?;
     let x = row_noise(&mut seed, most, k)?;
     let bf = Dtype::Bfloat16;
-    for matrix in [Matrix::Dense(&weight), Matrix::Affine(&packed)] {
+    for matrix in [
+        Matrix::Dense(&weight),
+        Matrix::Affine(&packed),
+        Matrix::Fractional(fractional.each_ref()),
+    ] {
         let expected: Vec<u16> = x
             .as_slice::<bf16>()
             .chunks_exact(k as usize)
@@ -167,6 +208,7 @@ fn block_products_have_the_bits_of_the_row_contract() -> Result<()> {
         let y = match matrix {
             Matrix::Dense(w) => dense(w, &x)?,
             Matrix::Affine(q) => affine(q, &x)?,
+            Matrix::Fractional(operands) => fractional_as(operands, &x, bf)?,
         };
         assert_eq!(bits(&y)?, expected);
     }

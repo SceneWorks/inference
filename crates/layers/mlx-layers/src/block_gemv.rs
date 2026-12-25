@@ -8,13 +8,13 @@
 //! `block_gemv.metal`).
 //!
 //! Muse Glimmer decodes with these products: the BF16 build with the dense one, the MLX Q8 build with
-//! the packed one and, for its BF16 `o` and `down`, the dense one, and the INT4 build with the dense
-//! one over each weight tile it decodes. The probe in `block_gemv/tests/probe.rs` measures them against
-//! MLX's kernels.
+//! the packed one and, for its BF16 `o` and `down`, the dense one, and the INT4 build with the
+//! fractional Q4 one. The probe in `block_gemv/tests/probe.rs` measures them against MLX's kernels.
 
 use std::cell::OnceCell;
 use std::thread::LocalKey;
 
+use core_llm::glimmer::int4::Format;
 use mlx_rs::ops::{concatenate_axis, indexing::TryIndexOp};
 use mlx_rs::{fast::MetalKernel, Array, Dtype, Stream};
 
@@ -53,6 +53,8 @@ enum Matrix<'a> {
     Dense(&'a Array),
     /// MLX affine Q8 in groups of [`GROUP_SIZE`], with BF16 scales and biases.
     Affine(&'a QuantizedLinear),
+    /// Glimmer's fractional Q4: codes `[n, k / 2]`, FP16 scales and offsets `[n, k / 256]`.
+    Fractional([&'a Array; 3]),
 }
 
 type KernelCell = OnceCell<std::result::Result<MetalKernel, String>>;
@@ -61,6 +63,7 @@ thread_local! {
     static DENSE: KernelCell = const { OnceCell::new() };
     static DENSE_F32: KernelCell = const { OnceCell::new() };
     static AFFINE: KernelCell = const { OnceCell::new() };
+    static FRACTIONAL: KernelCell = const { OnceCell::new() };
 }
 
 struct Source {
@@ -91,6 +94,14 @@ const AFFINE_SOURCE: Source = Source {
     name: "sceneworks_block_gemv_affine8",
     inputs: &["x", "w", "scales", "biases"],
     body: "block_gemv<S, O, N, K>(BlockAffine{w, scales, biases}, x, out, x_shape[0], \
+           int(thread_position_in_grid.y), int(thread_position_in_grid.z), \
+           ushort(thread_index_in_simdgroup));",
+};
+const FRACTIONAL_SOURCE: Source = Source {
+    cell: &FRACTIONAL,
+    name: "sceneworks_block_gemv_fractional4",
+    inputs: &["x", "w", "scales", "offsets"],
+    body: "block_gemv<S, O, N, K>(BlockFractional4{w, scales, offsets}, x, out, x_shape[0], \
            int(thread_position_in_grid.y), int(thread_position_in_grid.z), \
            ushort(thread_index_in_simdgroup));",
 };
@@ -177,6 +188,13 @@ pub fn affine(matrix: &QuantizedLinear, x: &Array) -> Result<Array> {
     product(Matrix::Affine(matrix), x, TILE, Dtype::Bfloat16)
 }
 
+/// The products of BF16 rows `x: [.., k]` with a fractional Q4 matrix `[codes, scales, offsets]`,
+/// rounded to `dtype` as in [`dense_rows_as`]. The bits are those of [`dense`] over the weights unpacked
+/// to BF16.
+pub(crate) fn fractional_as(matrix: [&Array; 3], x: &Array, dtype: Dtype) -> Result<Array> {
+    product(Matrix::Fractional(matrix), x, TILE, dtype)
+}
+
 /// `(n, k, rows)` of a product the kernel takes.
 fn geometry(matrix: Matrix<'_>, x: &Array) -> Result<(i32, i32, i32)> {
     let bf16 = Dtype::Bfloat16;
@@ -206,6 +224,20 @@ fn geometry(matrix: Matrix<'_>, x: &Array) -> Result<(i32, i32, i32)> {
                     && table(&q.biases),
             )
         }
+        Matrix::Fractional([codes, scales, offsets]) => {
+            const GROUP: i32 = Format::FractionalQ4.group() as i32;
+            let n = codes.shape().first().copied().unwrap_or(0);
+            let table = |a: &Array| a.dtype() == Dtype::Float16 && a.shape() == [n, k / GROUP];
+            (
+                n,
+                codes.dtype() == Dtype::Uint8
+                    && codes.shape() == [n, k / 2]
+                    && k % GROUP == 0
+                    && scales.size() >= 8
+                    && table(scales)
+                    && table(offsets),
+            )
+        }
     };
     let rows = i32::try_from(x.size() / (k.max(1) as usize)).unwrap_or(0);
     if !fits || n <= 0 || k <= 0 || x.dtype() != input || rows <= 0 {
@@ -227,6 +259,7 @@ fn product(matrix: Matrix<'_>, x: &Array, tile: Tile, dtype: Dtype) -> Result<Ar
         Matrix::Affine(q) => {
             crate::exec_policy::materialize_pending_loads([&q.weight, &q.scales, &q.biases])?
         }
+        Matrix::Fractional(operands) => crate::exec_policy::materialize_pending_loads(operands)?,
     }
     let flat = x.reshape(&[rows, k])?;
     let mut shape = x.shape().to_vec();
@@ -263,6 +296,9 @@ fn dispatch(
         Matrix::Dense(w) if w.dtype() == Dtype::Float32 => (DENSE_F32_SOURCE, vec![flat, w]),
         Matrix::Dense(w) => (DENSE_SOURCE, vec![flat, w]),
         Matrix::Affine(q) => (AFFINE_SOURCE, vec![flat, &q.weight, &q.scales, &q.biases]),
+        Matrix::Fractional([codes, scales, offsets]) => {
+            (FRACTIONAL_SOURCE, vec![flat, codes, scales, offsets])
+        }
     };
     // SIMD groups with the same weights are neighbors, so that all rows share the cached weights.
     let tile_rows = tile.rows.min(rows);
