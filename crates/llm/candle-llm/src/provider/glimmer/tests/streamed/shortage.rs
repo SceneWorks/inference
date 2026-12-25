@@ -176,10 +176,15 @@ fn glimmer_streamed_requests_end_cleanly_without_memory() {
     ];
     let run = |at, text| {
         let (writes, act) = failing(at, text);
-        let done = interrupt::writes(
-            move || Ok(act().map_err(candle_core::Error::wrap)?),
-            || provider.generate_batch(&group, &mut |_, _| {}),
-        );
+        let (done, seen) = crate::glimmer_witness::capture(|| {
+            interrupt::writes(
+                move || Ok(act().map_err(candle_core::Error::wrap)?),
+                || provider.generate_batch(&group, &mut |_, _| {}),
+            )
+        });
+        if done.iter().any(Result::is_ok) {
+            assert_eq!(seen.batch.len(), group.len(), "write {at}: not one group");
+        }
         let texts: Vec<_> = done
             .into_iter()
             .map(|done| done.map(|out| out.text))
@@ -199,8 +204,12 @@ fn glimmer_streamed_requests_end_cleanly_without_memory() {
         }
     }
     let (done, _) = run(writes / 2, OTHER);
-    let mut errors = done.iter().filter_map(|done| done.as_ref().err());
-    assert!(errors.all(|error| !exhausted(error)));
+    let errors: Vec<_> = done.iter().filter_map(|done| done.as_ref().err()).collect();
+    assert!(!errors.is_empty(), "the failed write ended no request");
+    for error in errors {
+        let text = error.to_string();
+        assert!(!exhausted(error) && text.contains(OTHER), "{text}");
+    }
     let (done, _) = run(0, SHORT);
     let done: Vec<_> = done.into_iter().map(Result::unwrap).collect();
     assert_eq!(done, expected);

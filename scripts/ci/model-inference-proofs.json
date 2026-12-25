@@ -325194,7 +325194,7 @@
       "cuda",
       "model-inference-proof"
     ],
-    "fixture_identity": "The pinned BF16, INT4 and NVFP4 builds of Muse Glimmer 1.5 30B with streamed layers, each without and with its own DFlash2 draft and an adapter: rank 16 zero factors for every projection of BF16, and the repository PEFT fixtures for INT4 and NVFP4. One short request of two tokens each, and one with a prompt of at least 17,161 tokens for BF16 without draft.",
+    "fixture_identity": "The pinned BF16, INT4 and NVFP4 builds of Muse Glimmer 1.5 30B with streamed layers, each without and with its own DFlash2 draft and an adapter: rank 16 zero factors for every projection of BF16, and the repository PEFT fixtures for INT4 and NVFP4. Each answers a short prompt and one of at least 17,161 tokens: two tokens without a draft, at most eight with it. Without a draft each also answers two of the long prompts as one group, and a prompt with a generated image of 1120 x 1120 pixels.",
     "configuration_source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed_price.rs::provider::glimmer::tests::streamed_price::glimmer_streamed_builds_stay_within_their_price",
     "required_environment": [
       "GLIMMER_BF16_DIR",
@@ -325231,7 +325231,7 @@
       }
     ],
     "device_witness": "Learned projection output on the CUDA device in the requests to every loaded build",
-    "output_contract": "Exactly one successful libtest summary and one late BODY. Twelve GLIMMER_STREAMED_PRICE lines. In every request the pool grows by at most the price beyond what was in use before.",
+    "output_contract": "Exactly one successful libtest summary and one late BODY. Twelve GLIMMER_STREAMED_PRICE lines with 36 cases. Every case with a draft verifies at least three draft tokens, and every group runs as one group. In every case the pool grows by at most the price beyond what was in use before.",
     "input_contract": {
       "fixture_kind": "external",
       "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed_price.rs::provider::glimmer::tests::streamed_price::glimmer_streamed_builds_stay_within_their_price",

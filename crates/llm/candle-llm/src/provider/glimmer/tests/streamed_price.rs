@@ -3,8 +3,10 @@
 //! part of what a request may take: the pool may grow by the price beyond what is in use after the
 //! load. This reports the idle memory too. A margin here is a measurement and no bound.
 //!
-//! The rule was written before the run: in every request the pool holds at most the price and the
-//! bytes of the prefixes that the request stored beyond what was in use before it.
+//! The rule was written before the run: in every case the pool holds at most the price and the
+//! bytes of the prefixes that the request stored beyond what was in use before it. The cases of
+//! every build, without and with its adapter, are a short and a long prompt, both also with its
+//! draft, and without a draft two long prompts that run as one group and a prompt with an image.
 use super::*;
 use candle_quant_kernels::cuda_mempool::{device_memory, release_idle, MemPool};
 use core_llm::adapter::glimmer::Projection;
@@ -13,6 +15,11 @@ use serde_json::json;
 /// The longest prompt of the release proof. It takes three passes over the layers.
 const LONG: usize = 17_161;
 const DRAFTS: u32 = 3;
+/// The first step after the prefill token has room for [`DRAFTS`] draft tokens, and so have later
+/// ones.
+const DRAFTED_ANSWER: u32 = 8;
+/// The side of the square image: 40 x 40 tokens.
+const IMAGE: u32 = 1120;
 const SENTENCE: &str = "Describe how rain forms above a warm sea. ";
 const RANK: usize = 16;
 
@@ -91,6 +98,62 @@ fn reading(device: &Device) -> Value {
         "driver_free_bytes": memory.driver_free})
 }
 
+/// Run `reqs`, alone or as one group, and compare the growth of the pool with their price.
+fn judge(provider: &LlamaProvider, route: DecodeRoute, reqs: &[TextLlmRequest]) -> Value {
+    let Decoder::Causal(model) = &provider.model else {
+        panic!("expected causal decoder")
+    };
+    let device = model.device();
+    let first = &reqs[0];
+    let prompt = g::Chat::for_request(first).unwrap();
+    let prompt = prompt.encode(first, &provider.tokenizer).unwrap();
+    let vision = provider.glimmer_workspace(&prompt, first).unwrap();
+    assert_eq!(vision > 0, !prompt.media.is_empty());
+    let tokens = prompt.ids.len();
+    provider.clear_prefix_cache();
+    let before = reading(device);
+    let pool = MemPool::device_current(0).unwrap();
+    assert!(pool.reset_high_water());
+    let started = std::time::Instant::now();
+    let (outputs, seen) = crate::glimmer_witness::capture(|| match reqs {
+        [req] => vec![provider.generate(req, &mut |_| {})],
+        _ => provider.generate_batch(reqs, &mut |_, _| {}),
+    });
+    let seconds = started.elapsed().as_secs();
+    let peak = pool.reserved_high().unwrap().max(pool.reserved().unwrap());
+    let used = before["used_bytes"].as_u64().unwrap();
+    let grew = peak
+        .checked_sub(used)
+        .expect("a peak below what was in use");
+    let mut generated = Vec::new();
+    let mut proposed = 0;
+    for output in outputs {
+        let output = output.unwrap();
+        assert_eq!(output.usage.prompt_tokens as usize, tokens);
+        generated.push(output.usage.generated_tokens);
+        proposed += output.decode.unwrap().proposed_tokens;
+    }
+    // The engine counts a draft token as proposed when a verification step takes it, so that step
+    // had more than one token.
+    if route.drafts() > 0 {
+        assert!(seen.draft_forwards > 0, "the draft did not run");
+        assert!(proposed >= u64::from(DRAFTS), "{proposed} drafts verified");
+    }
+    let price = if reqs.len() > 1 {
+        assert_eq!(seen.batch.len(), reqs.len(), "not one group");
+        batch_bytes(model, tokens, first.max_new_tokens, reqs.len(), vision).unwrap()
+    } else {
+        // Admission adds the prefixes that the request may store.
+        request_bytes(model, route, tokens, first.max_new_tokens, vision).unwrap()
+            + provider.prefix_cache_resident_bytes()
+    };
+    json!({"requests": reqs.len(), "prompt_tokens": tokens, "generated_tokens": generated,
+        "vision_bytes": vision, "draft_forwards": seen.draft_forwards,
+        "proposed_tokens": proposed, "before": before, "after": reading(device),
+        "price_bytes": price, "pool_growth_bytes": grew,
+        "margin_bytes": price as i64 - grew as i64, "seconds": seconds})
+}
+
 fn measure(
     mode: GlimmerMode,
     target: &Path,
@@ -131,36 +194,28 @@ fn measure(
     let asked = |sentences: usize| TextLlmRequest {
         messages: vec![core_llm::Message::user(SENTENCE.repeat(sentences))],
         sampling: core_llm::Sampling::greedy(),
-        max_new_tokens: 2,
+        max_new_tokens: if draft.is_some() { DRAFTED_ANSWER } else { 2 },
         speculative: Some(speculative),
         ..Default::default()
     };
-    let mut requests = vec![asked(14)];
-    if mode == GlimmerMode::Bf16 && draft.is_none() {
-        let tokens = |sentences| {
-            let req = asked(sentences);
-            let chat = g::Chat::for_request(&req).unwrap();
-            chat.encode(&req, &provider.tokenizer).unwrap().ids.len()
-        };
-        let (some, more) = (tokens(100), tokens(200));
-        requests.push(asked(100 + (LONG - some).div_ceil((more - some) / 100)));
+    let tokens = |sentences| {
+        let req = asked(sentences);
+        let chat = g::Chat::for_request(&req).unwrap();
+        chat.encode(&req, &provider.tokenizer).unwrap().ids.len()
+    };
+    let (some, more) = (tokens(100), tokens(200));
+    let long = asked(100 + (LONG - some).div_ceil((more - some) / 100));
+    let mut cases = vec![vec![asked(14)], vec![long.clone()]];
+    if draft.is_none() {
+        // Requests of one length leave no padding in the price.
+        cases.push(vec![long.clone(), long]);
+        let mut image = asked(14);
+        let pixels = (0..IMAGE * IMAGE * 3).map(|i| (i % 251) as u8).collect();
+        let pixels = core_llm::ImageRef::new(IMAGE, IMAGE, pixels).unwrap();
+        image.messages[0].content.push(Content::Image(pixels));
+        cases.push(vec![image]);
     }
-    let pool = MemPool::device_current(0).unwrap();
-    let requests = requests.iter().map(|req| {
-        provider.clear_prefix_cache();
-        let before = reading(&device);
-        assert!(pool.reset_high_water());
-        let out = provider.generate(req, &mut |_| {}).unwrap();
-        let peak = pool.reserved_high().unwrap();
-        let prompt = out.usage.prompt_tokens as usize;
-        let price = provider.request_bytes(route, prompt, req.max_new_tokens, 0);
-        // Admission adds the prefixes that the request may store.
-        let price = price.unwrap() + provider.prefix_cache_resident_bytes();
-        let grew = peak - before["used_bytes"].as_u64().unwrap();
-        json!({"prompt_tokens": prompt, "generated_tokens": out.usage.generated_tokens,
-            "before": before, "after": reading(&device), "price_bytes": price,
-            "pool_growth_bytes": grew, "margin_bytes": price as i64 - grew as i64})
-    });
+    let requests = cases.iter().map(|case| judge(&provider, route, case));
     let requests: Vec<_> = requests.collect();
     let result = json!({"before_load": empty, "after_load": loaded, "requests": requests,
         "seconds": started.elapsed().as_secs()});

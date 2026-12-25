@@ -11,9 +11,11 @@ use g::draft::{DraftPlan, DraftTier};
 /// Keep the memory that a request frees in the pool of a CUDA device until the returned value
 /// drops. The pool otherwise hands it back at every device wait, so that each decode step maps its
 /// buffers again. The request's price counts live memory. That it covers the kept memory too is
-/// measured, not guaranteed: the kernel probe (`glimmer_kernel_probe.py`) compares the two for
-/// resident layers, and the proofs in `tests/streamed.rs` and `tests/streamed_price.rs` for
-/// streamed ones. An allocation that fails anyway ends the request, see
+/// measured, not guaranteed, and only for some requests. The kernel probe
+/// (`glimmer_kernel_probe.py`) compares the two for its requests to resident layers. With streamed
+/// layers `tests/streamed.rs` compares them for the prefill of five generated layers, and
+/// `tests/streamed_price.rs` for requests to the 30B builds: short and long text without and with
+/// a draft, one group of two long prompts and one prompt with an image. An allocation that fails anyway ends the request, see
 /// [`LlamaProvider::shortage_error`].
 #[cfg(feature = "cuda")]
 pub(super) fn keep_pool(
