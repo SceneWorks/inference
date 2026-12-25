@@ -365,6 +365,35 @@ impl StepKvCache {
         }
     }
 
+    /// Room for a prefix snapshot at `end`, for each layer, before any of them has reached it. A
+    /// growing cache allocates in every layer anyway, so its layers get none.
+    pub(crate) fn snapshot_room(&self, end: usize) -> Result<Vec<Option<(Tensor, Tensor)>>> {
+        match &self.backing {
+            Backing::Static(layers) => layers
+                .iter()
+                .map(|l| l.as_ref().map(|l| l.room(0, end)).transpose())
+                .collect(),
+            _ => Ok(vec![None; KvCache::num_layers(self)]),
+        }
+    }
+
+    /// Fill `layer`'s part of a [`Self::snapshot_room`] once that layer has written exactly the
+    /// positions that the room is for.
+    pub(crate) fn fill_snapshot_room(
+        &self,
+        layer: usize,
+        room: &mut Option<(Tensor, Tensor)>,
+    ) -> Result<()> {
+        let Backing::Static(layers) = &self.backing else {
+            *room = self.snapshot_layer(layer, usize::MAX)?;
+            return Ok(());
+        };
+        match (&layers[layer], room) {
+            (Some(l), Some(room)) => l.copy_into(0, room),
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) fn block(&self) -> Option<usize> {
         match &self.backing {
             Backing::Static(layers) => layers.iter().flatten().filter_map(|l| l.block()).min(),
@@ -1119,6 +1148,49 @@ mod tests {
             write(&mut restored, 21, 3);
             restored.rollback_to(0).unwrap();
             write(&mut restored, 0, 1);
+        }
+    }
+
+    /// Room for a snapshot that is made before the rows are written takes the bits of a copy that
+    /// is made after them, before and after the ring of a local layer wraps.
+    #[test]
+    fn a_snapshot_room_fills_with_the_rows_of_its_end() {
+        let mut layout = layout();
+        layout.layers.truncate(2);
+        layout.layers[0].as_mut().unwrap().retention = Some((5, 3));
+        let write = |cache: &mut StepKvCache, start: usize| {
+            for (layer, h, d) in [(0, 2, 4), (1, 1, 8)] {
+                let [k, v] = [0, 500].map(|kind| step(h, 3, d, (start * 100 + kind) as f32));
+                cache.update(layer, &k, &v).unwrap();
+            }
+        };
+        for (growing, from, end) in [
+            (false, 0, 6),
+            (false, 0, 21),
+            (false, 12, 18),
+            (true, 0, 21),
+        ] {
+            let mut cache = if growing {
+                StepKvCache::growing(&layout)
+            } else {
+                StepKvCache::preallocated(&layout, 29).unwrap()
+            };
+            (0..from).step_by(3).for_each(|at| write(&mut cache, at));
+            let mut room = cache.snapshot_room(end).unwrap();
+            assert_eq!(room.iter().all(Option::is_some), !growing);
+            (from..end).step_by(3).for_each(|at| write(&mut cache, at));
+            for (layer, room) in room.iter_mut().enumerate() {
+                cache.fill_snapshot_room(layer, room).unwrap();
+                let (k, v) = cache.snapshot_layer(layer, end).unwrap().unwrap();
+                let room = room.as_ref().unwrap();
+                assert_eq!((k.dims(), v.dims()), (room.0.dims(), room.1.dims()));
+                assert_eq!((host(&k), host(&v)), (host(&room.0), host(&room.1)));
+            }
+            write(&mut cache, end);
+            if !growing {
+                let late = cache.fill_snapshot_room(1, &mut room[1]);
+                assert!(late.is_err(), "the layer has run past the end");
+            }
         }
     }
 
