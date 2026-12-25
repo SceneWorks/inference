@@ -158,6 +158,10 @@ pub fn on_every_kernel_path(fqn: &str, checks: impl FnOnce()) -> bool {
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
+        // Only on the branch of the prompt attention probe, whose numbers are its result.
+        for line in text.lines().filter(|l| l.starts_with("glimmer attention")) {
+            println!("{line}");
+        }
         let mut found = text.lines().filter(|l| l.starts_with(OLDER_MARKER));
         match (out.status.success(), found.next(), found.next()) {
             (true, Some(line), None) => println!("\n{line}"),

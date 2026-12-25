@@ -237077,6 +237077,41 @@
       "model-inference-proof"
     ],
     "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "attention::q8_prompt_probe::glimmer_q8_prompt_attention_routes",
+    "deployment_target": "26.2",
+    "source": "crates/layers/mlx-layers/src/attention/q8_prompt_probe.rs",
+    "fixture_identity": "seeded synthetic BF16 queries, keys and values at Glimmer 1.5 30B attention shapes, no files; times, memory and FP64 errors of prompt attention routes, reported and not graded; crates/layers/mlx-layers/src/attention/q8_prompt_probe.rs::attention::q8_prompt_probe::glimmer_q8_prompt_attention_routes",
+    "configuration_source": "crates/layers/mlx-layers/src/attention/q8_prompt_probe.rs::attention::q8_prompt_probe::glimmer_q8_prompt_attention_routes",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/layers/mlx-layers/src/attention/q8_prompt_probe.rs::attention::q8_prompt_probe::glimmer_q8_prompt_attention_routes",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_profile": "release"
+  },
+  {
+    "package": "mlx-layers",
+    "target": "mlx_layers",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_layers",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
     "fqn": "block_gemv::tests::probe::glimmer_block_products_against_current_routes",
     "deployment_target": "26.2",
     "source": "crates/layers/mlx-layers/src/block_gemv/tests/probe.rs",
