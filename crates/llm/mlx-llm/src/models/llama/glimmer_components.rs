@@ -10,6 +10,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{cell::RefCell, collections::BTreeMap};
 
+pub(crate) mod steps;
+
 pub(crate) const PROMPT: usize = 724;
 const LAYER: usize = 37;
 const Q: usize = g::NUM_HEADS * D;
@@ -96,6 +98,7 @@ fn active(f: impl FnOnce(&mut Trace)) {
 }
 
 pub(super) fn enter(index: usize, x: &Array) {
+    steps::start(index, x);
     if index == 0 && x.shape().get(1) == Some(&159) {
         TRACE.with_borrow(|slot| {
             if slot.as_ref().is_some_and(|t| t.image && t.packed) {
@@ -125,6 +128,7 @@ pub(super) fn enter(index: usize, x: &Array) {
 }
 
 pub(super) fn exit(output: &Array) {
+    steps::end(output);
     active(|t| {
         let y = last(output, H);
         t.check(
@@ -201,7 +205,17 @@ fn combine(a: &[f32], b: &[f32], product: bool) -> Vec<f32> {
         .collect()
 }
 
+/// The packed global attention, which returns before the ordinary attention is observed.
+pub(super) fn packed_attention(
+    [q, k, v, out]: [&Array; 4],
+    cache: impl FnOnce() -> crate::Result<Option<(Array, Array)>>,
+) {
+    steps::attention(q, k, v, out);
+    steps::pack(cache);
+}
+
 pub(super) fn norm(input: &Array, weight: &Array, eps: f32, out: &Array) {
+    steps::weighted(input, out);
     active(|t| {
         let (before, after) = [
             ("input", "norm"),
@@ -236,6 +250,7 @@ pub(super) fn norm(input: &Array, weight: &Array, eps: f32, out: &Array) {
 }
 
 pub(super) fn heads(key: &'static str, x: &Array) {
+    steps::heads(key, x);
     active(|t| {
         let (name, width) = if key == "q_norm" { ("q", Q) } else { ("k", KV) };
         let y = last(x, width);
@@ -291,6 +306,7 @@ fn attend(q: &[f32], keys: &[f32], values: &[f32], prompt: usize) -> Vec<f32> {
 }
 
 pub(super) fn attention(q: &Array, k: &Array, v: &Array, out: &Array) {
+    steps::attention(q, k, v, out);
     active(|t| {
         let prompt = t.positions;
         let shape = [1, g::KV_HEADS as i32, prompt as i32, D as i32];
