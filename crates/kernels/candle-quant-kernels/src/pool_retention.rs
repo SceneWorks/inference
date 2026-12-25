@@ -1,5 +1,5 @@
-//! When a device's memory pool keeps freed memory across device waits, and how much memory that
-//! leaves for others. `cuda_mempool` applies both to the CUDA driver, and the tests to a stand-in.
+//! When a device's memory pool keeps freed memory across device waits, when it reuses freed memory
+//! without regard to how far the GPU is, and how much memory that leaves for others. `cuda_mempool` applies both to the CUDA driver, and the tests to a stand-in.
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -23,6 +23,9 @@ pub(crate) trait Pool {
     fn synchronize(&self) -> bool;
     /// Whether the driver took the call.
     fn trim(&self) -> bool;
+    /// Whether the pool looks for frees that the GPU has already reached.
+    fn opportunistic(&self) -> Option<bool>;
+    fn set_opportunistic(&self, on: bool) -> bool;
 }
 
 /// Hand back the memory that earlier work freed. A wait has to come first, because the driver keeps
@@ -94,6 +97,47 @@ impl<P: Pool> Drop for Retention<P> {
     }
 }
 
+/// The open scopes of each device without opportunistic reuse: how many, and whether the first one
+/// found it on.
+pub(crate) type OpenOrdered = Mutex<BTreeMap<usize, (usize, bool)>>;
+
+pub(crate) struct Ordered<P: Pool> {
+    pool: P,
+    open: &'static OpenOrdered,
+}
+
+impl<P: Pool> Ordered<P> {
+    /// `None`, with nothing changed, when the driver refuses.
+    pub(crate) fn begin(pool: P, open: &'static OpenOrdered) -> Option<Self> {
+        let mut scopes = open.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((count, _)) = scopes.get_mut(&pool.device()) {
+            *count += 1;
+        } else {
+            let found = pool.opportunistic()?;
+            if !pool.set_opportunistic(false) {
+                return None;
+            }
+            scopes.insert(pool.device(), (1, found));
+        }
+        drop(scopes);
+        Some(Self { pool, open })
+    }
+}
+
+impl<P: Pool> Drop for Ordered<P> {
+    fn drop(&mut self) {
+        let mut scopes = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((count, found)) = scopes.get_mut(&self.pool.device()) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            self.pool.set_opportunistic(*found);
+            scopes.remove(&self.pool.device());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,6 +152,7 @@ mod tests {
         idle: u64,
         waits: usize,
         trims: usize,
+        opportunistic: bool,
         refuse: bool,
     }
 
@@ -164,6 +209,46 @@ mod tests {
             state.trims += 1;
             state.idle = 0;
             true
+        }
+        fn opportunistic(&self) -> Option<bool> {
+            Some(self.state.lock().unwrap().opportunistic)
+        }
+        fn set_opportunistic(&self, on: bool) -> bool {
+            let mut state = self.state.lock().unwrap();
+            if !state.refuse {
+                state.opportunistic = on;
+            }
+            !state.refuse
+        }
+    }
+
+    #[test]
+    fn opportunistic_reuse_returns_with_the_last_scope() {
+        for found in [true, false] {
+            let fake = Fake::default();
+            fake.set_opportunistic(found);
+            let open: &'static OpenOrdered = Box::leak(Box::default());
+            let begin = || Ordered::begin(fake.clone(), open);
+            // The first opened ends first, and one that panics ends too.
+            let (first, last) = (begin().unwrap(), begin().unwrap());
+            let panicked = std::panic::catch_unwind(|| {
+                let _scope = begin();
+                panic!("request");
+            });
+            assert!(panicked.is_err());
+            drop(first);
+            assert_eq!(fake.opportunistic(), Some(false), "one is still open");
+            drop(last);
+            assert_eq!(fake.opportunistic(), Some(found));
+            // The next scope reads the setting afresh.
+            fake.set_opportunistic(!found);
+            drop(begin().unwrap());
+            assert_eq!(fake.opportunistic(), Some(!found));
+
+            fake.state.lock().unwrap().refuse = true;
+            assert!(begin().is_none());
+            assert!(open.lock().unwrap().is_empty());
+            assert_eq!(fake.opportunistic(), Some(!found));
         }
     }
 

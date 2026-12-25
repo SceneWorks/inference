@@ -223,33 +223,6 @@ fn glimmer_streamed_requests_end_cleanly_without_memory() {
 #[cfg(feature = "cuda")]
 const POOL: u64 = 20 << 30;
 
-/// Make a pool of at most [`POOL`] bytes the current one of the device, so that a test can fill it
-/// without taking the memory of the whole device.
-#[cfg(feature = "cuda")]
-fn cap_pool() {
-    use candle_core::cuda_backend::cudarc::driver::{sys, CudaContext};
-    let context = CudaContext::new(0).unwrap();
-    context.bind_to_thread().unwrap();
-    // SAFETY: the context is bound, the properties are zeroed as the driver asks, and the pool is
-    // never destroyed.
-    unsafe {
-        let mut properties: sys::CUmemPoolProps = std::mem::zeroed();
-        properties.allocType = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
-        properties.handleTypes = sys::CUmemAllocationHandleType::CU_MEM_HANDLE_TYPE_NONE;
-        properties.location.type_ = sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
-        properties.location.id = context.cu_device();
-        properties.maxSize = POOL as usize;
-        let mut pool = std::ptr::null_mut();
-        sys::cuMemPoolCreate(&mut pool, &properties)
-            .result()
-            .unwrap();
-        sys::cuDeviceSetMemPool(context.cu_device(), pool)
-            .result()
-            .unwrap();
-    }
-    std::mem::forget(context);
-}
-
 /// Take all the memory that is left in the pool.
 #[cfg(feature = "cuda")]
 fn fill(device: &Device) -> Vec<Tensor> {
@@ -285,7 +258,8 @@ fn print_memory(step: &str, started: std::time::Instant, device: &Device) {
 #[ignore = "model inference; explicit model-proof workflow"]
 fn glimmer_streamed_requests_end_cleanly_in_a_full_pool_on_cuda() {
     let started = std::time::Instant::now();
-    cap_pool();
+    // So that this fills the pool and not the whole device.
+    cap_pool(POOL);
     let folder = |name: &str| std::path::PathBuf::from(std::env::var_os(name).expect(name));
     let target = core_llm::WeightsSource::from_path(folder("GLIMMER_BF16_DIR"));
     let mut spec = LoadSpec::from_weights_source(target)

@@ -8,25 +8,44 @@ use crate::models::llama::{PromptTiles, GLIMMER_BLOCK};
 use core_llm::glimmer as g;
 use g::draft::{DraftPlan, DraftTier};
 
-/// Keep the memory that a request frees in the pool of a CUDA device until the returned value
-/// drops. The pool otherwise hands it back at every device wait, so that each decode step maps its
-/// buffers again. The request's price counts live memory. That it covers the kept memory too is
-/// measured, not guaranteed, and only for some requests. The kernel probe
-/// (`glimmer_kernel_probe.py`) compares the two for its requests to resident layers. With streamed
-/// layers `tests/streamed.rs` compares them for the prefill of five generated layers, and
+/// The pool of a CUDA device as a request has it, until the value drops.
+///
+/// It keeps the memory that the request frees. It otherwise hands that back at every device wait, so
+/// that each decode step maps its buffers again. And it does not reuse memory opportunistically.
+///
+/// Admission accepts a request whose price is at most the memory that is free or idle in the pool.
+/// The price counts live memory, and the pool can need more: how much depends on where it puts what.
+/// With opportunistic reuse that varied between equal requests, and admission was not enough: with
+/// no more memory than it asks for, 2 of 30 processes ran out of it. A driver that refuses to turn
+/// this reuse off leaves the request with that risk.
+///
+/// That the price covers the pool without this reuse is measured, not guaranteed, and only for some
+/// requests. The kernel probe (`glimmer_kernel_probe.py`) compares the two for its requests to
+/// resident layers. With streamed layers `tests/streamed.rs` compares them for the prefill of five
+/// generated layers, `tests/streamed/edge.rs` repeats some of those with the least memory that
+/// admission accepts, and
 /// `tests/streamed_price.rs` for requests to the 30B builds: short and long text without and with
 /// a draft, a long text right after another one, one group of two long prompts and one prompt with
 /// an image. An allocation that fails anyway ends the request, see
 /// [`LlamaProvider::shortage_error`].
 #[cfg(feature = "cuda")]
-pub(super) fn keep_pool(
-    device: &Device,
-) -> Option<candle_quant_kernels::cuda_mempool::PoolRetention> {
+pub(super) struct RequestPool {
+    // Fields drop in this order: the memory goes back before reuse is on again.
+    _kept: candle_quant_kernels::cuda_mempool::PoolRetention,
+    _ordered: Option<candle_quant_kernels::cuda_mempool::ReuseInOrder>,
+}
+
+/// Open the [`RequestPool`] of `device`. `None` off CUDA and when the driver cannot keep memory.
+#[cfg(feature = "cuda")]
+pub(super) fn keep_pool(device: &Device) -> Option<RequestPool> {
     #[cfg(all(test, feature = "model-inference-proof"))]
     if crate::glimmer_phases::pool_released() {
         return None;
     }
-    candle_quant_kernels::cuda_mempool::retain(device)
+    Some(RequestPool {
+        _kept: candle_quant_kernels::cuda_mempool::retain(device)?,
+        _ordered: candle_quant_kernels::cuda_mempool::reuse_in_order(device),
+    })
 }
 #[cfg(not(feature = "cuda"))]
 pub(super) fn keep_pool(_: &Device) -> Option<()> {

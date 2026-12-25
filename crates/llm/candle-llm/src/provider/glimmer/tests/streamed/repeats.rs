@@ -2,8 +2,9 @@
 //!
 //! The rule was written before the run. In each of ten processes, which take the five cases in
 //! different orders, what the pool held beyond what was in use before the request is at most the
-//! price of the request. One case above its price, or without a result, fails the proof. The
-//! smallest margin is a measurement and no bound.
+//! price of the request. One case above its price, or without a result, fails the proof. Without
+//! opportunistic reuse every process should have the same margins; a case whose margins vary is
+//! named, but does not fail. The smallest margin is a measurement and no bound.
 use super::*;
 use std::process::Command;
 
@@ -71,56 +72,86 @@ fn child(run: usize, directory: &Path, device: &Device) {
             (name, price as i64 - held as i64)
         })
         .collect();
-    let result = serde_json::to_vec(&margins).unwrap();
+    report(run, directory, &margins);
+}
+
+/// The process `id` of the current test, which has `directory` for its results.
+pub(super) fn again(id: &str, directory: &Path) -> Command {
+    let test = std::thread::current().name().unwrap().to_owned();
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", &test, "--nocapture", "--include-ignored"])
+        .env(CHILD, id)
+        .env(DIRECTORY, directory);
+    if cfg!(feature = "model-inference-proof") {
+        child.env("MODEL_INFERENCE_CASE_FQN", format!("{test}#child={id}"));
+    }
+    child
+}
+
+/// What [`again`] gave this process, if it started it.
+pub(super) fn this_process() -> Option<(String, std::path::PathBuf)> {
+    let id = std::env::var(CHILD).ok()?;
+    Some((id, std::env::var_os(DIRECTORY).unwrap().into()))
+}
+
+/// The run that this process is and the directory of its results, if it is one of [`repeat`].
+pub(in super::super) fn this_run() -> Option<(usize, std::path::PathBuf)> {
+    this_process().map(|(run, directory)| (run.parse().unwrap(), directory))
+}
+
+/// Leave the margins of a run for [`repeat`]: by case, price less the growth of the pool.
+pub(in super::super) fn report(run: usize, directory: &Path, margins: &[(&str, i64)]) {
+    let result = serde_json::to_vec(margins).unwrap();
     std::fs::write(directory.join(format!("{run}.json")), result).unwrap();
+}
+
+/// Run this test again in `runs` processes, one after the other. Every one must report `cases`
+/// cases, and none above its price.
+pub(in super::super) fn repeat(runs: usize, cases: usize, directory: &Path) {
+    let mut seen = std::collections::BTreeMap::<String, Vec<i64>>::new();
+    let mut failed = Vec::new();
+    for run in 0..runs {
+        let status = again(&run.to_string(), directory).status();
+        if !status.unwrap().success() {
+            failed.push(run);
+            continue;
+        }
+        let result = std::fs::read(directory.join(format!("{run}.json"))).unwrap();
+        let margins: Vec<(String, i64)> = serde_json::from_slice(&result).unwrap();
+        assert_eq!(margins.len(), cases);
+        for (case, margin) in margins {
+            seen.entry(case).or_default().push(margin);
+        }
+    }
+    let least = seen.values().flatten().min().copied();
+    let varying = seen.iter().filter(|(_, m)| m.iter().any(|x| *x != m[0]));
+    let varying: Vec<_> = varying.map(|(case, _)| case).collect();
+    println!(
+        "\nGLIMMER_STREAMED_MARGIN {}",
+        serde_json::json!({"runs": runs, "failed_runs": failed, "margin_bytes": seen,
+            "varying": varying,
+            "smallest_steps": least.map(|bytes| bytes as f64 / POOL_STEP as f64)})
+    );
+    assert!(failed.is_empty(), "no result from {failed:?}");
+    assert_eq!(seen.len(), cases);
+    assert!(least.unwrap() >= 0, "above the price: {seen:?}");
 }
 
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn glimmer_streamed_prefill_repeats_inside_its_price_on_cuda() {
-    if let Ok(id) = std::env::var(CHILD) {
-        let directory = std::env::var_os(DIRECTORY).unwrap();
-        on_loaded_device(|device| child(id.parse().unwrap(), Path::new(&directory), device));
+    if let Some((run, directory)) = this_run() {
+        on_loaded_device(|device| child(run, &directory, device));
         #[cfg(feature = "model-inference-proof")]
-        println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::streamed::repeats::glimmer_streamed_prefill_repeats_inside_its_price_on_cuda#child={id}");
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::streamed::repeats::glimmer_streamed_prefill_repeats_inside_its_price_on_cuda#child={run}");
         return;
     }
     let dir = tempfile::tempdir().unwrap();
     let (_, tensors) = full_width_weights();
     candle_core::safetensors::save(&tensors, dir.path().join("model.safetensors")).unwrap();
     drop(tensors);
-    let test = std::thread::current().name().unwrap().to_owned();
-    let mut smallest = std::collections::BTreeMap::new();
-    let mut failed = Vec::new();
-    for run in 0..RUNS {
-        let mut child = Command::new(std::env::current_exe().unwrap());
-        child
-            .args(["--exact", &test, "--nocapture", "--include-ignored"])
-            .env(CHILD, run.to_string())
-            .env(DIRECTORY, dir.path());
-        if cfg!(feature = "model-inference-proof") {
-            child.env("MODEL_INFERENCE_CASE_FQN", format!("{test}#child={run}"));
-        }
-        if !child.status().unwrap().success() {
-            failed.push(run);
-            continue;
-        }
-        let result = std::fs::read(dir.path().join(format!("{run}.json"))).unwrap();
-        let margins: Vec<(String, i64)> = serde_json::from_slice(&result).unwrap();
-        for (case, margin) in margins {
-            let least = smallest.entry(case).or_insert(margin);
-            *least = margin.min(*least);
-        }
-    }
-    let least = smallest.values().min().copied();
-    println!(
-        "\nGLIMMER_STREAMED_MARGIN {}",
-        serde_json::json!({"runs": RUNS, "failed_runs": failed, "smallest_bytes": smallest,
-            "smallest_steps": least.map(|bytes| bytes as f64 / POOL_STEP as f64)})
-    );
-    assert!(failed.is_empty(), "no result from {failed:?}");
-    assert_eq!(smallest.len(), TIGHTEST.len());
-    assert!(least.unwrap() >= 0, "above the price: {smallest:?}");
+    repeat(RUNS, TIGHTEST.len(), dir.path());
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_PARENT_COMPLETED provider::glimmer::tests::streamed::repeats::glimmer_streamed_prefill_repeats_inside_its_price_on_cuda");

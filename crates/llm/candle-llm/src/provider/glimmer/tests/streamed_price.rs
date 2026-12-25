@@ -7,7 +7,8 @@
 //! bytes of the prefixes that the request stored beyond what was in use before it. The cases of
 //! every build, without and with its adapter, are a short and a long prompt and another long one
 //! right after it, whose prefixes stay, all also with its draft. Without a draft there are also two
-//! long prompts that run as one group and a prompt with an image.
+//! long prompts that run as one group and a prompt with an image. The BF16 build repeats the two
+//! long prompts in [`RUNS`] processes, because one process does not show what varies between them.
 use super::*;
 use candle_quant_kernels::cuda_mempool::{device_memory, release_idle, MemPool};
 use core_llm::adapter::glimmer::Projection;
@@ -31,6 +32,7 @@ struct Requests {
     second: bool,
 }
 const RANK: usize = 16;
+const RUNS: usize = 16;
 
 /// A publisher build: its name, the variables that name the snapshots of it and of its draft, and
 /// the adapter fixture of its origin.
@@ -172,11 +174,13 @@ fn judge(provider: &LlamaProvider, route: DecodeRoute, case: &Requests) -> Value
         "margin_bytes": price as i64 - grew as i64, "seconds": seconds})
 }
 
+/// Load a build and run its requests: only the two long ones if they are `repeated`.
 fn measure(
     mode: GlimmerMode,
     target: &Path,
     draft: Option<&Path>,
     adapter: Option<&Path>,
+    repeated: bool,
 ) -> Value {
     let started = std::time::Instant::now();
     let empty = {
@@ -242,7 +246,9 @@ fn measure(
             second: true,
         },
     ];
-    if draft.is_none() {
+    if repeated {
+        cases.remove(0);
+    } else if draft.is_none() {
         // Requests of one length leave no padding in the price.
         cases.push(first(vec![long(SENTENCE); 2]));
         let mut image = asked(SENTENCE, 14);
@@ -277,7 +283,7 @@ fn stays_within_its_price((name, mode, [target, draft, origin]): Build) {
     let (mut failed, mut over) = (Vec::new(), Vec::new());
     for (drafted, adapted) in [(false, false), (true, false), (false, true), (true, true)] {
         let (draft, adapter) = (drafted.then_some(&*draft), adapted.then_some(&*adapter));
-        let ran = std::panic::catch_unwind(|| measure(mode, &target, draft, adapter));
+        let ran = std::panic::catch_unwind(|| measure(mode, &target, draft, adapter, false));
         let mut result = ran.unwrap_or_else(|panic| {
             failed.push((drafted, adapted));
             let text = panic.downcast_ref::<String>().cloned();
@@ -321,4 +327,27 @@ fn glimmer_streamed_nvfp4_build_stays_within_its_price() {
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::streamed_price::glimmer_streamed_nvfp4_build_stays_within_its_price");
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn glimmer_streamed_bf16_build_repeats_inside_its_price() {
+    use super::streamed::repeats::{repeat, report, this_run};
+    let Some((run, directory)) = this_run() else {
+        repeat(RUNS, 2, tempfile::tempdir().unwrap().path());
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_PARENT_COMPLETED provider::glimmer::tests::streamed_price::glimmer_streamed_bf16_build_repeats_inside_its_price");
+        return;
+    };
+    let (_, mode, [target, ..]) = BF16;
+    let target = std::env::var_os(target).expect(target);
+    let result = measure(mode, Path::new(&target), None, None, true);
+    println!("\nGLIMMER_STREAMED_PRICE {result}");
+    let requests = result["requests"].as_array().unwrap();
+    let margins = requests.iter().map(|r| r["margin_bytes"].as_i64().unwrap());
+    let margins: Vec<_> = ["long", "long-second"].into_iter().zip(margins).collect();
+    report(run, &directory, &margins);
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::streamed_price::glimmer_streamed_bf16_build_repeats_inside_its_price#child={run}");
 }

@@ -3,7 +3,9 @@ use super::*;
 use crate::models::llama::tests as llama;
 
 #[cfg(feature = "cuda")]
-mod repeats;
+mod edge;
+#[cfg(feature = "cuda")]
+pub(super) mod repeats;
 mod shortage;
 
 const LONGEST: usize = g::MAX_POSITION_EMBEDDINGS;
@@ -439,6 +441,32 @@ fn as_bf16(tensors: TensorMap) -> TensorMap {
     tensors.into_iter().map(|(key, t)| (key, bf16(t))).collect()
 }
 
+/// Make a pool of at most `bytes` the current one of the device. It lives as long as the process.
+#[cfg(feature = "cuda")]
+fn cap_pool(bytes: u64) {
+    use candle_core::cuda_backend::cudarc::driver::{sys, CudaContext};
+    let context = CudaContext::new(0).unwrap();
+    context.bind_to_thread().unwrap();
+    // SAFETY: the context is bound, the properties are zeroed as the driver asks, and the pool is
+    // never destroyed.
+    unsafe {
+        let mut properties: sys::CUmemPoolProps = std::mem::zeroed();
+        properties.allocType = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
+        properties.handleTypes = sys::CUmemAllocationHandleType::CU_MEM_HANDLE_TYPE_NONE;
+        properties.location.type_ = sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
+        properties.location.id = context.cu_device();
+        properties.maxSize = bytes as usize;
+        let mut pool = std::ptr::null_mut();
+        sys::cuMemPoolCreate(&mut pool, &properties)
+            .result()
+            .unwrap();
+        sys::cuDeviceSetMemPool(context.cu_device(), pool)
+            .result()
+            .unwrap();
+    }
+    std::mem::forget(context);
+}
+
 /// Run `run` on the device that a Glimmer load selects, set up as it is for the load and for the
 /// requests: without CUDA graphs, and so on the NULL stream, and in the strict mode of cuBLAS.
 #[cfg(feature = "cuda")]
@@ -790,8 +818,6 @@ impl FullWidth {
             },
             _ => return None,
         };
-        // The request before a second one had the pool scope of a request too.
-        let _pool = case.second.then(|| keep_pool(&self.device).unwrap());
         let ran = self.run(model, earlier, &mut None);
         let at: Vec<_> = ran.prefixes.iter().map(|prefix| prefix.len()).collect();
         assert_eq!(at, earlier.captures);
@@ -825,6 +851,9 @@ impl FullWidth {
     }
 
     fn run(&self, model: &CausalLm, case: Case, kept: &mut Option<Kept>) -> Ran {
+        // Every request has this scope.
+        #[cfg(feature = "cuda")]
+        let _pool = keep_pool(&self.device).unwrap();
         let context = case.drafted.then(|| self.context_from(case, kept));
         self.run_in(model, case, context, kept)
     }
@@ -948,6 +977,7 @@ impl FullWidth {
         let context = case.drafted.then(|| self.context_from(case, kept));
         self.device.synchronize().unwrap();
         let retained = keep_pool(&self.device).unwrap();
+        assert_eq!(pool.opportunistic_reuse(), Some(false));
         // Give back what earlier work left in the pool.
         assert!(pool.trim());
         let (used, reserved) = (pool.used().unwrap(), pool.reserved().unwrap());
@@ -959,6 +989,7 @@ impl FullWidth {
         let reserved_peak = pool.reserved_high().unwrap().max(pool.reserved().unwrap());
         let live_peak = pool.used_high().unwrap() - used;
         drop(retained);
+        assert_eq!(pool.opportunistic_reuse(), Some(true));
         Measured {
             ran,
             used,

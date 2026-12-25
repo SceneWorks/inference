@@ -52,7 +52,7 @@ use std::ffi::c_void;
 
 use candle_core::cuda::cudarc::driver::sys;
 
-use crate::pool_retention::{self, usable_bytes, Open, Pool, Retention};
+use crate::pool_retention::{self, usable_bytes, Open, OpenOrdered, Ordered, Pool, Retention};
 
 /// A handle to a CUDA stream-ordered memory pool.
 ///
@@ -168,6 +168,22 @@ impl MemPool {
         )
     }
 
+    /// Whether the pool reuses freed memory as soon as the GPU has passed the free. The driver
+    /// attribute is one `int`, the low half of the value on the little-endian hosts of CUDA.
+    pub fn opportunistic_reuse(&self) -> Option<bool> {
+        self.attr(sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_REUSE_ALLOW_OPPORTUNISTIC)
+            .map(|on| on != 0)
+    }
+
+    /// Set [`opportunistic_reuse`](Self::opportunistic_reuse). Returns whether the write landed.
+    /// Prefer [`reuse_in_order`], which restores it.
+    pub fn set_opportunistic_reuse(&self, on: bool) -> bool {
+        self.set_attr(
+            sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_REUSE_ALLOW_OPPORTUNISTIC,
+            on.into(),
+        )
+    }
+
     /// Reset both high-water marks to zero. Returns whether both writes landed.
     ///
     /// Quiesce first — see trap 2 in the module docs.
@@ -200,6 +216,8 @@ impl MemPool {
 /// The open [`retain`] scopes of every device. The media and language model crates share them, so
 /// overlapping scopes of both count as one.
 static RETAINING: Open = Open::new(std::collections::BTreeMap::new());
+/// The open [`reuse_in_order`] scopes of every device.
+static ORDERED: OpenOrdered = OpenOrdered::new(std::collections::BTreeMap::new());
 
 struct DevicePool {
     device: candle_core::CudaDevice,
@@ -223,6 +241,27 @@ impl Pool for DevicePool {
     }
     fn trim(&self) -> bool {
         self.pool.trim()
+    }
+    fn opportunistic(&self) -> Option<bool> {
+        self.pool.opportunistic_reuse()
+    }
+    fn set_opportunistic(&self, on: bool) -> bool {
+        // As in `set_threshold`.
+        let _ = self.device.cuda_stream().context().bind_to_thread();
+        self.pool.set_opportunistic_reuse(on)
+    }
+}
+
+impl DevicePool {
+    fn current(device: &candle_core::Device) -> Option<Self> {
+        let candle_core::Device::Cuda(device) = device else {
+            return None;
+        };
+        let context = device.cuda_stream().context().clone();
+        context.bind_to_thread().ok()?;
+        let pool = MemPool::device_current(i32::try_from(context.ordinal()).ok()?)?;
+        let device = device.clone();
+        Some(Self { device, pool })
     }
 }
 
@@ -254,14 +293,28 @@ impl PoolRetention {
 ///
 /// `None` (nothing changes) off CUDA or when the driver refuses the attribute.
 pub fn retain(device: &candle_core::Device) -> Option<PoolRetention> {
-    let candle_core::Device::Cuda(device) = device else {
-        return None;
-    };
-    let context = device.cuda_stream().context().clone();
-    context.bind_to_thread().ok()?;
-    let pool = MemPool::device_current(i32::try_from(context.ordinal()).ok()?)?;
-    let device = device.clone();
-    Retention::begin(DevicePool { device, pool }, &RETAINING).map(PoolRetention)
+    Retention::begin(DevicePool::current(device)?, &RETAINING).map(PoolRetention)
+}
+
+/// A scope in which the device's pool does not reuse memory opportunistically ([`reuse_in_order`]).
+#[must_use = "opportunistic reuse is on again when this drops"]
+pub struct ReuseInOrder(#[allow(dead_code)] Ordered<DevicePool>);
+
+/// Turn off the opportunistic reuse of `device`'s current pool until the returned scope drops.
+///
+/// With it, an allocation can take memory whose free the GPU has already passed, so the layout of the
+/// pool, and with it the pool's peak, depends on how far the GPU is behind the host. NVIDIA names it
+/// as a source of variation between runs ("Stream-Ordered Memory Allocation" in the CUDA Programming
+/// Guide).
+///
+/// The setting belongs to the pool, which every model of the process shares. While a scope is open a
+/// stream still reuses its own freed memory, but takes that of another stream only after a device
+/// wait, along an event, or when the driver has no more memory to give. The last scope restores what
+/// the first one found.
+///
+/// `None` (nothing changes) off CUDA or when the driver refuses the attribute.
+pub fn reuse_in_order(device: &candle_core::Device) -> Option<ReuseInOrder> {
+    Ordered::begin(DevicePool::current(device)?, &ORDERED).map(ReuseInOrder)
 }
 
 /// Wait for `device`'s stream and hand the idle memory of its current pool back to the driver.
