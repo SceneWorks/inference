@@ -89,6 +89,10 @@ in the versioned companion before cutting the candidate.
   modes and the drafting proofs, and on MLX the kernels of older Macs too. The gate
   replays the published receipt for that exact test. A missing or refused run, or one of
   another source or test, fails the gate. The runtime does not read `attention_proofs`.
+  The request for `glimmer_attention_kernels` in `model-inference-proofs.yml` must set
+  `"runner":"nax-cv-validation"`. Without it the job goes to a GitHub-hosted Mac, which has too
+  little memory: the job stops at the memory check before the test runs. The CUDA request takes
+  no `runner`.
 * Each MLX build and mode needs a second generation proof, because M1 to M4 run the same app
   without MLX's accelerator kernels. Add its link to the top-level array `older_mac_proofs`,
   with the fields of the native link. The gate requires the same `source_sha`, references and
