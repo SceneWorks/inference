@@ -105,6 +105,19 @@ pub(in crate::provider) mod speed {
             "verify_steps":verified,"accepted_tokens":accepted,"samples":samples})
     }
 
+    /// A step's parts are timed after these prompts, for one row and for a block.
+    pub const PART_CASES: [&str; 2] = ["short", "long"];
+    pub const PART_ROWS: [i32; 2] = [1, 4];
+    /// How INT4 submits a step's layers: as the product does, without its wait, and all at once. The
+    /// other builds have only the last way, which is their product.
+    pub const ARMS: [&str; 3] = ["present", "unlimited", "whole"];
+
+    /// Each sample holds the nanoseconds until the forward returned and until its logits were
+    /// ready, those the GPU was busy, and the kernels and command buffers it ran.
+    pub fn part(case: &str, keys: i32, rows: i32, arm: &str, samples: &[[u64; 5]]) -> Value {
+        json!({"case":case,"keys":keys,"rows":rows,"arm":arm,"samples":samples})
+    }
+
     pub fn measurement(name: &str, rows: i32, ns: &[u64]) -> Value {
         json!({"name":name,"rows":rows,"ns":ns})
     }
@@ -132,12 +145,13 @@ pub(in crate::provider) mod speed {
 
     pub fn generation(
         steps: Vec<Value>,
+        parts: Vec<Value>,
         draft: Vec<Value>,
         kept: Vec<Value>,
         footprint: Value,
         served: Vec<Value>,
     ) -> Value {
-        json!({"accepted":false,"steps":steps,"draft":draft,"held":kept,"footprint":footprint,
+        json!({"accepted":false,"steps":steps,"parts":parts,"draft":draft,"held":kept,"footprint":footprint,
             "served":served})
     }
 
@@ -287,6 +301,16 @@ fn the_speed_probe_record_matches_the_controller_fixture() {
             steps.push(step((pass, rows), &times(STEPS), [all, all - 1]));
         }
     }
+    // The fixture is a Q8 record, whose product submits a step at once.
+    let mut parts = Vec::new();
+    for (case, keys) in PART_CASES.into_iter().zip([156, 17_161]) {
+        for rows in PART_ROWS {
+            let samples: Vec<_> = (0..STEPS)
+                .map(|_| [next(), 2 * next(), next(), 900, 12])
+                .collect();
+            parts.push(part(case, keys, rows, ARMS[0], &samples));
+        }
+    }
     let mut draft = vec![measurement("prompt_context", 156, &times(1))];
     draft.extend(ROWS.map(|rows| measurement("committed_context", rows, &times(SAMPLES))));
     draft.extend(PROPOSALS.map(|n| measurement("proposal", n as i32, &times(SAMPLES))));
@@ -337,7 +361,7 @@ fn the_speed_probe_record_matches_the_controller_fixture() {
         .map(|i| [(256 * i).max(2), (50 << 30) + (i << 20), 51 << 30])
         .collect();
     let footprint = footprint(REPLY, 3 << 30, [49 << 30, 50 << 30], [900, 1_163], &samples);
-    let generation = generation(steps, draft, kept, footprint, requests);
+    let generation = generation(steps, parts, draft, kept, footprint, requests);
     let manifest: Value = serde_json::from_str(include_str!(
         "../../../../../../release/glimmer-official-manifest.json"
     ))

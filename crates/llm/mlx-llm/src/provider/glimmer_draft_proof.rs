@@ -155,12 +155,13 @@ fn run(selection: &str) {
     let parity = proof.plan.get("mlx_q8_parity").is_some();
     let probe = proof.plan.get("kernel_probe").is_some();
     let compares = req["policy"] == serving::exact::POLICY;
-    let times_bf16 = req["policy"] == serving::speed::BF16_POLICY;
-    let times_int4 = req["policy"] == serving::speed::INT4_POLICY;
-    assert_eq!(
-        probe,
-        compares || times_bf16 || times_int4 || req["policy"] == serving::speed::POLICY
-    );
+    let times = serving::speed::probe(req["policy"].as_str().unwrap());
+    // A timing of an optimized build must be one, and the others stay comparable with the proofs.
+    assert!(times.is_none_or(|(_, release)| release != cfg!(debug_assertions)));
+    let times = times.map(|(policy, _)| policy);
+    let times_bf16 = times == Some(serving::speed::BF16_POLICY);
+    let times_int4 = times == Some(serving::speed::INT4_POLICY);
+    assert_eq!(probe, compares || times.is_some());
     let mut estimate = runtime.admission.unwrap().required_bytes;
     let mut settled = None;
     if let Some(verified) = draft {

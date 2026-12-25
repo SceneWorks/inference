@@ -74,8 +74,7 @@ SOURCES = ('scripts/ci/glimmer_kernel_probe.py', 'scripts/ci/glimmer_nvfp4_draft
 
 # The probes of the MLX builds, and the registered guard of each.
 MLX = {**{policy: mlx_speed for policy in mlx_speed.BUILDS}, mlx_exact.POLICY: mlx_exact}
-MLX_GUARDS = {mlx_speed.POLICY: mlx_speed.GUARD, mlx_speed.BF16_POLICY: mlx_speed.BF16_GUARD, mlx_speed.INT4_POLICY: mlx_speed.INT4_GUARD,
-              mlx_exact.POLICY: mlx_exact.GUARD}
+MLX_GUARDS = {**mlx_speed.GUARDS, mlx_exact.POLICY: mlx_exact.GUARD}
 
 
 def route(kind, request):
@@ -94,6 +93,11 @@ def route(kind, request):
 
 def guard_policy(policy):
     return MLX_GUARDS[policy] if policy in MLX else f'glimmer-quant-native-gpu{POLICIES[policy][0]}-v1'
+
+
+def build(proof, policy):
+    """The proof as this probe builds it. Only a release timing is built as the app is, and not as the proofs are."""
+    return dict(proof, **mlx_speed.APP_BUILD) if mlx_speed.release(policy) else proof
 
 
 def extra_labels(policy):
@@ -295,6 +299,8 @@ def seal(out, document, run, attempt, *, bindings, plan_sha, **execution):
             or digest(out/'plan.json') != plan_sha or (out/'receipt.json').exists()):
         raise ValueError('kernel probe may publish only its measurements')
     result = verify_child(document, raw.read_json(path), bindings, plan_sha)
+    if document['request']['policy'] in mlx_speed.BUILDS:
+        mlx_speed.verify_build(document['request']['policy'], execution['build_preparation'])
     files = g.proof_files(out)
     if set(files) != g.BASE_OUTPUTS or sum((out/name).stat().st_size for name in files) > REPORT_BYTES:
         raise ValueError('kernel probe has foreign or oversized output')

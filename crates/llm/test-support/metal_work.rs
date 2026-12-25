@@ -10,7 +10,7 @@ use std::time::Duration;
 use mlx_llm::decode::step_profile::GpuWork;
 
 type Id = *mut c_void;
-type Selector = *const c_void;
+type Selector = *mut c_void;
 
 /// `MTLSize`.
 #[repr(C)]

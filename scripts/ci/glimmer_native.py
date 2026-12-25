@@ -125,7 +125,7 @@ def policy_for(kind, request):
         return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
     if kernel_probe.route(kind,request) is not None:
         key=kernel_probe.guard_policy(value)
-        guard=MLX_BF16_DRAFT_POLICY if value == kernel_probe.mlx_speed.BF16_POLICY else quant_native.POLICIES[key]
+        guard=MLX_BF16_DRAFT_POLICY if key == kernel_probe.mlx_speed.BF16_GUARD else quant_native.POLICIES[key]
         return guard,[*quant_native.runner_for(dict(request,policy=key)),*kernel_probe.extra_labels(value)]
     if components.route(kind,request) is not None:
         key=f'glimmer-quant-native-gpu{components.card(request)}-v1'
@@ -196,7 +196,7 @@ def exact_request(kind, request, source):
             adapter_ctrl.validate_coordinate(request['adapted_bf16_reference'])
         elif request['adapted_bf16_reference'] is not None:
             raise ValueError('adapted BF16 reference applies to same-origin derived Q8 only')
-    return proof,policy,runner
+    return kernel_probe.build(proof,request['policy']),policy,runner
 
 
 def caller_fragment(kind,text):

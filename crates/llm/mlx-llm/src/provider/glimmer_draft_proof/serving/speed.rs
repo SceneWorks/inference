@@ -14,6 +14,29 @@ pub(in super::super) const POLICY: &str = "glimmer-draft-native-mlx-q8-speed-cv-
 pub(in super::super) const BF16_POLICY: &str = "glimmer-draft-native-mlx-bf16-speed-cv-v1";
 pub(in super::super) const INT4_POLICY: &str = "glimmer-draft-native-mlx-int4-speed-cv-v1";
 
+#[path = "../../../../../test-support/metal_work.rs"]
+mod metal_work;
+
+/// The probe that `policy` runs, and whether it is the one of an optimized build.
+pub(in super::super) fn probe(policy: &str) -> Option<(&'static str, bool)> {
+    let release = policy.contains("-release-speed-");
+    let policy = policy.replace("-release-speed-", "-speed-");
+    [POLICY, BF16_POLICY, INT4_POLICY]
+        .into_iter()
+        .find(|known| *known == policy)
+        .map(|known| (known, release))
+}
+
+#[test]
+fn a_release_timing_runs_the_probe_of_its_build() {
+    for policy in [POLICY, BF16_POLICY, INT4_POLICY] {
+        assert_eq!(probe(policy), Some((policy, false)));
+        let release = policy.replace("-speed-", "-release-speed-");
+        assert_eq!(probe(&release), Some((policy, true)));
+    }
+    assert_eq!(probe(super::exact::POLICY), None);
+}
+
 fn ns(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_nanos()).unwrap()
 }
@@ -81,6 +104,63 @@ fn steps(
     assert_eq!(times.len(), STEPS + 1);
     times.remove(0);
     (times, logits)
+}
+
+/// Where a step's time goes after each prompt, for each way of submitting its layers. The ways take
+/// turns, and each keeps its own cache. The first two turns are not kept. This comes last, because
+/// the counter keeps command buffers until it has read their times.
+fn parts(target: &TappedCausalLm<'_>, proof: &NativeProof, int4: bool) -> Vec<Value> {
+    use crate::models::llama::{with_layers_ahead, LayersAheadChoice as Ahead};
+    let choices = [None, Some(Ahead::Unlimited), Some(Ahead::Whole)];
+    let arms = record::ARMS.into_iter().zip(choices);
+    let arms: Vec<_> = arms.take(if int4 { 3 } else { 1 }).collect();
+    metal_work::count().unwrap();
+    let mut out = Vec::new();
+    for case in record::PART_CASES {
+        let input = &proof.reference.case(case).unwrap().input_ids;
+        let ids: Vec<i32> = input.iter().map(|&id| id as i32).collect();
+        let (seed, hidden, _) = prefill(target, &ids);
+        drop(hidden);
+        mlx_rs::memory::clear_cache();
+        for rows in record::PART_ROWS {
+            let x = input_ids(&ids[..rows as usize]);
+            let scope = if rows == 1 {
+                LogitsScope::Last
+            } else {
+                LogitsScope::All
+            };
+            let mut caches: Vec<_> = arms.iter().map(|_| seed.clone()).collect();
+            let mut samples = vec![Vec::new(); arms.len()];
+            for turn in 0..STEPS + 2 {
+                for at in 0..arms.len() {
+                    let arm = (at + turn) % arms.len();
+                    let cache = &mut caches[arm];
+                    let before = metal_work::work(true);
+                    let start = Instant::now();
+                    let y = with_layers_ahead(arms[arm].1, || {
+                        let position = cache.offset();
+                        target.forward(cache, &x, position, scope, true).unwrap()
+                    });
+                    let host = ns(start);
+                    materialize_all([&y.logits, y.hidden.as_ref().unwrap()]).unwrap();
+                    let step = ns(start);
+                    let gpu = metal_work::work(true) - before;
+                    if turn > 1 {
+                        let busy = u64::try_from(gpu.busy.as_nanos()).unwrap();
+                        samples[arm].push([host, step, busy, gpu.kernels, gpu.command_buffers]);
+                    }
+                }
+            }
+            for (&(arm, _), samples) in arms.iter().zip(&samples) {
+                let row = record::part(case, seed.offset(), rows, arm, samples);
+                record::publish("part", &row);
+                out.push(row);
+            }
+        }
+        drop(seed);
+        mlx_rs::memory::clear_cache();
+    }
+    out
 }
 
 /// The time of a block of each size after a short prompt, and how many of its rows repeat the bits of
@@ -382,5 +462,8 @@ pub(in super::super) fn diagnostic(provider: &LlamaProvider, proof: &NativeProof
     let long = footprint(provider, &target, draft, &ids);
     record::publish("footprint", &long);
     mlx_rs::memory::clear_cache();
-    record::generation(steps, drafted, kept, long, served(provider, proof))
+    let requests = served(provider, proof);
+    let int4 = matches!(provider.glimmer_mode(), Some(Mode::Int4 { .. }));
+    let split = parts(&target, proof, int4);
+    record::generation(steps, split, drafted, kept, long, requests)
 }

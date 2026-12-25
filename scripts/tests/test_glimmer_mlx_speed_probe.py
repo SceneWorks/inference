@@ -43,6 +43,13 @@ def generation():
     return record()['generation']
 
 
+def int4_generation():
+    """An INT4 record has each way of submitting a step and no step check."""
+    value = dict(generation(), held=[])
+    value['parts'] = [dict(part, arm=arm) for part in value['parts'] for arm in speed.ARMS]
+    return value
+
+
 def document():
     """The plan's own proof, guard, target and draft for this request."""
     proof, policy, _ = g.exact_request('draft', request(), fixtures.SOURCE)
@@ -112,13 +119,36 @@ class SpeedProbe(unittest.TestCase):
                 probe.route('draft', dict(int4_request(), **change))
 
     def test_int4_result_has_no_step_check_and_no_settled_footprint(self):
-        result = probe.summarize(int4_request(), dict(generation(), held=[]))
+        result = probe.summarize(int4_request(), int4_generation())
         self.assertEqual((result['accepted'], result['held'], result['notes'][-1]), (False, [], speed.UNCHECKED_NOTE))
         with self.assertRaises(ValueError):
             probe.summarize(int4_request(), generation())
+        with self.assertRaisesRegex(ValueError, 'parts'):
+            probe.summarize(int4_request(), dict(generation(), held=[]))
+        parts = result['parts']
+        self.assertEqual([(p['case'], p['rows'], p['arm']) for p in parts][:4], [('short', 1, 'present'), ('short', 1, 'unlimited'), ('short', 1, 'whole'), ('short', 4, 'present')])
+        for part in parts:
+            self.assertAlmostEqual(part['idle_ms'], part['step_ms']-part['gpu_ms'], delta=0.002)
         speed.verify_runtime(dict(record()['runtime'], build='int4'))
         with self.assertRaisesRegex(ValueError, 'settled'):
             speed.verify_runtime(dict(record()['runtime'], build='int4', settled_load_footprint_bytes=1))
+
+    def test_a_release_timing_is_built_as_the_app_and_differs_in_nothing_else(self):
+        for make in (request, bf16_request, int4_request):
+            usual = make()
+            shipped = dict(usual, policy=usual['policy'].replace('-speed-', '-release-speed-'))
+            with self.subTest(policy=shipped['policy']):
+                proof, *rest = g.exact_request('draft', usual, fixtures.SOURCE)
+                other, *same = g.exact_request('draft', shipped, fixtures.SOURCE)
+                self.assertEqual((other, same), (dict(proof, cargo_profile='release', deployment_target='26.2'), rest))
+                self.assertIn('--release', g.native.command(other, True))
+                self.assertNotIn('--release', g.native.command(proof, True))
+                app, tests = dict(build_type='Release', deployment_target='26.2'), dict(build_type='Debug', deployment_target='15.0')
+                speed.verify_build(shipped['policy'], app)
+                speed.verify_build(usual['policy'], tests)
+                for policy, wrong in ((shipped, tests), (usual, app), (shipped, dict(app, deployment_target='15.0')), (usual, {})):
+                    with self.assertRaisesRegex(ValueError, 'another MLX build'):
+                        speed.verify_build(policy['policy'], wrong)
 
     def test_every_qualification_reader_refuses_the_probe(self):
         for document in ({probe.FIELD: probe.route('draft', request()), 'request': dict(request(), policy='other')}, dict(request=request())):
@@ -156,7 +186,7 @@ class SpeedProbe(unittest.TestCase):
             target[path[-1]] = value
             return result
         for path, value in ((('accepted',), True), (('steps', 0, 'ns'), [1]), (('steps', 0, 'rows'), 2),
-                            (('steps', 0, 'compared'), 1), (('steps', 0, 'equal'), 99), (('draft', 1, 'rows'), 9),
+                            (('steps', 0, 'compared'), 1), (('steps', 0, 'equal'), 99), (('parts', 0, 'arm'), 'whole'), (('parts', 0, 'samples', 0, 0), 1 << 50), (('parts', 0, 'samples', 0, 2), 0), (('draft', 1, 'rows'), 9),
                             (('served', 0, 'kind'), 'whole'), (('footprint', 'depth'), 3),
                             (('footprint', 'samples', 8, 0), 2062), (('footprint', 'samples', 0, 1), 0), (('footprint', 'price_bytes'), 0), (('served', 0, 'generated_tokens'), 2), (('served', 2, 'requested_depth'), 5),
                             (('served', 1, 'same_tokens'), 1), (('served', 1, 'releases'), -1), (('held', 0, 'name'), 'changing'),
@@ -216,7 +246,7 @@ class SpeedProbe(unittest.TestCase):
                                     get_references=(dict(draft_reference=reference), BINDINGS), reference_binding=BINDINGS,
                                     offline_environment=dict(env), load_policy=None, asdict={}, assess_inputs={}, verify_loaded=None).items():
                 stack.enter_context(mock.patch.object(g, name, return_value=value))
-            for name, value in dict(verified_toolchain={}, prepare_build={}, command=[], verify_discovery=compiled, verify_execution={}).items():
+            for name, value in dict(verified_toolchain={}, prepare_build=dict(build_type='Debug', deployment_target='15.0'), command=[], verify_discovery=compiled, verify_execution={}).items():
                 stack.enter_context(mock.patch.object(g.native, name, return_value=value))
             for name in ('verify_process', 'verify_supervision'):
                 stack.enter_context(mock.patch.object(g.quant_native, name))
@@ -259,7 +289,7 @@ class SpeedProbe(unittest.TestCase):
                 self.assertEqual(json.loads(line.removeprefix('GLIMMER_SPEED_PROBE steps ')), generation()['steps'])
                 self.assertFalse((root/'glimmer-draft-native-7-1/diagnostic.json').exists())
         body = (g.ROOT/speed.SOURCES[-1]).read_text(encoding='utf-8')
-        for part in ('publish("steps"', 'publish("draft"', 'publish("held"', 'publish("footprint"', 'publish("request"'):
+        for part in ('publish("steps"', 'publish("part"', 'publish("draft"', 'publish("held"', 'publish("footprint"', 'publish("request"'):
             self.assertIn(part, body)
         upload = (g.ROOT/g.workflow('draft')).read_text(encoding='utf-8').split('Retain separate unaccepted native diagnostics', 1)[1]
         self.assertIn('glimmer-draft-native-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}\n', upload)

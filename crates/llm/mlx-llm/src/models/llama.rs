@@ -5156,13 +5156,44 @@ pub(crate) fn int4_layers_ahead(mode: Option<glimmer::source::Mode>, rows: i32) 
     })
 }
 
+/// Another way of submitting an INT4 step's layers, for the timing probe only.
+#[cfg(all(test, feature = "model-inference-proof"))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LayersAheadChoice {
+    /// Submit each layer and wait for none.
+    Unlimited,
+    /// Submit the step at once, as the other builds do.
+    Whole,
+}
+
+#[cfg(all(test, feature = "model-inference-proof"))]
+thread_local! {
+    static LAYERS_AHEAD: std::cell::Cell<Option<LayersAheadChoice>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with that way of submitting. `None` is the product's.
+#[cfg(all(test, feature = "model-inference-proof"))]
+pub(crate) fn with_layers_ahead<T>(choice: Option<LayersAheadChoice>, f: impl FnOnce() -> T) -> T {
+    let before = LAYERS_AHEAD.replace(choice);
+    let result = f();
+    LAYERS_AHEAD.set(before);
+    result
+}
+
 /// Submits the layers of an INT4 forward as they are built.
 struct LayersAhead(Option<mlx_layers::exec_policy::Unfinished>);
 
 impl LayersAhead {
     fn new(mode: Option<glimmer::source::Mode>, x: &Array) -> Self {
         let rows = x.shape()[0] * x.shape()[1];
-        Self(int4_layers_ahead(mode, rows).map(mlx_layers::exec_policy::Unfinished::new))
+        let most = int4_layers_ahead(mode, rows);
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let most = match LAYERS_AHEAD.get() {
+            None => most,
+            Some(LayersAheadChoice::Unlimited) => most.map(|_| glimmer::NUM_LAYERS),
+            Some(LayersAheadChoice::Whole) => None,
+        };
+        Self(most.map(mlx_layers::exec_policy::Unfinished::new))
     }
 
     fn submit(&mut self, h: &Array) -> Result<()> {
