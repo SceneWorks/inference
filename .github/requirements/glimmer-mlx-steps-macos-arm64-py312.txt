@@ -1,4 +1,4 @@
-# Reviewed CPython 3.12 / macOS 11+ ARM64 wheels for the MLX W4A8 step diagnostic
+# Reviewed CPython 3.12 / macOS 11+ ARM64 wheels for the MLX W4A8 step check
 # (glimmer-quant-native.yml): PyTorch, numpy, safetensors and all their dependencies, because
 # --require-hashes needs each one in this file. Install after
 # real-weights-huggingface-hub-macos-arm64-py312.txt, whose filelock, fsspec and typing-extensions

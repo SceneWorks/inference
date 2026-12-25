@@ -493,8 +493,15 @@ mod tests {
 
     /// The ordinary decoder reaches every step, and no output moves while they are saved. Local
     /// layers take the dense attention that BF16 KV takes everywhere, global ones the packed one.
+    ///
+    /// This is the only registered test of the capture, so it also runs the three above.
     #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
     fn the_decoder_writes_every_step_and_keeps_its_output() {
+        crate::glimmer_app_build::require();
+        every_layer_and_every_predictor_row_is_captured_once();
+        rows_are_saved_in_token_order_and_across_pieces();
+        assert!(std::panic::catch_unwind(a_scale_that_fp16_cannot_hold_is_refused).is_err());
         mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
             let model = small(Mode::Int4 {
                 activation: Execution::W4A8,
@@ -567,6 +574,8 @@ mod tests {
                 .flat_map(|v| bf16::from_f32(*v).to_le_bytes())
                 .collect();
             assert_eq!(tap[tap.len() - last.len()..], last);
+            crate::model_inference_device::record_model_inference_device();
         });
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED models::llama::glimmer_components::steps::tests::the_decoder_writes_every_step_and_keeps_its_output");
     }
 }

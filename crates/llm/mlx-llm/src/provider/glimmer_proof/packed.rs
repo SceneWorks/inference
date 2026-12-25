@@ -1569,11 +1569,11 @@ pub(super) fn run() {
         .unwrap()
         .starts_with("glimmer-w4a8-steps-mlx-")
         .then(|| {
-        assert!(!layers.is_sequential() && !vision.is_sequential());
-        let root = proof.output.join("steps");
-        std::fs::create_dir(&root).unwrap();
-        root
-    });
+            assert!(!layers.is_sequential() && !vision.is_sequential());
+            let root = proof.output.join("steps");
+            std::fs::create_dir(&root).unwrap();
+            root
+        });
     let generated = if rope_diagnostic {
         None
     } else if q8_diagnostic {

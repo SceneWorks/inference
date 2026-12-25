@@ -342,10 +342,16 @@ grades its `target.*` rows with the code of the generation proof:
   two misses above belong to the same model and references, so a drafting proof is
   likely to repeat them.
 
-These decisions do not cover MLX W4A8, where the v1 limits still refuse, or any
-other build or mode, the Q8 fidelity limits, training, or the draft and adapter
-rules. The adapter proofs and the combined adapter and draft proofs of the two
-Candle modes keep their own whole-model limits.
+Later on 2026-12-25 the owner extended both decisions to MLX W4A8, `int4` with
+`w4a8-q4kv` or `w4a8-bf16kv`. The
+[MLX step check](#mlx-w4a8-step-check-on-identical-inputs) then decides its generation
+proof and the plain target of its drafting proof, with the same receipts, the same
+listed misses and the same release rules as above.
+
+These decisions do not cover any other build or mode (MLX and Candle W4A16, BF16, Q8
+and NVFP4), the Q8 fidelity limits, training, or the draft and adapter rules. The
+adapter proofs and the combined adapter and draft proofs of the W4A8 modes keep their
+own whole-model limits.
 
 The step rule is loose at long contexts. Its attention bound grows with the number
 of keys, and at 17,161 keys it does not refuse sums rounded to BF16. The CUDA test
@@ -585,22 +591,37 @@ in its diagnostic artifact. The outer `accepted` stays false because this check 
 qualify the model. The release check reads this result beside the whole-model proof
 of the same source, mode, references and whole-model rows.
 
-## MLX W4A8 step diagnostic on identical inputs
+## MLX W4A8 step check on identical inputs
 
-The policy `glimmer-w4a8-steps-mlx-v1` applies the rule of the section above to resident
-MLX INT4 in `w4a8-bf16kv` and `w4a8-q4kv`. It reports; it does not decide. The owner's
-decision of 2026-12-24 covers the two Candle CUDA modes only, so the v1 whole-model limits
-still decide for MLX. Every report has `accepted: false`, `verdict: null` and
-`decided_by: v1 whole-model limits`, whether or not a value was refused, and the native
-proof and the release check cannot read it.
+The policy `glimmer-w4a8-steps-mlx-v2` applies the rule of the section above to resident
+MLX INT4 in `w4a8-bf16kv` and `w4a8-q4kv`. Since the owner's decision of 2026-12-25 it
+decides these modes in place of the v1 whole-model limits, as on CUDA: one refused value,
+one accepted control or one refused reference step refuses the source.
+
+The generation proof with the kernels of an older Mac needs a step receipt too, because
+those kernels give other steps. Its policy is `glimmer-w4a8-steps-mlx-applegpu_g16s-v2`.
+The release check compares each step receipt with the rows of the proof that ran the same
+kernels.
 
 ### What was known before the first run
 
 Run 51738934558 (`w4a8-bf16kv`, source `13b127f49`) passed its generation checks and missed
 three v1 limits: `image.tap25` row 0 `max_abs` 8.5 against 7.04, `tool.tap37` row 0
 `max_abs` 13.25 against 10.17, and `tool.logits` row 2 RMSE 1.877 against 1.488. No MLX
-step had been checked. This section, the code and all limits were committed before the
+step had been checked. The rule, the code and all limits were committed before the
 first run. No limit comes from an MLX result.
+
+### What was known before it decided
+
+The first version, `glimmer-w4a8-steps-mlx-v1`, only reported. Its two runs of source
+`92df5b285` refused values, so that source fails this check:
+51770804616 (`w4a8-bf16kv`) and 51770808387 (`w4a8-q4kv`). The attention kernels of MLX
+round partial sums to BF16 or read softmax weights with 10 fraction bits. The owner's
+decision assumes that these attention routes change to FP32 sums. They have since changed: the
+pieces of a prompt and one-row steps, over BF16 and packed K/V, now keep FP32 sums and full
+softmax weights at every key count. The two runs also missed three
+v1 limits, all in row 0 `max_abs`: `image.tap25` (7.5 against 7.04) and `tool.tap37` (11.25
+against 10.17) in `w4a8-bf16kv`, and `tool.tap37` (19.5 against 13.25) in `w4a8-q4kv`.
 
 ### Rule and limits
 
@@ -610,28 +631,38 @@ The cases, positions, layers, steps, bounds, rounding counts and controls are th
 - **PyTorch 2.11.0 evaluates them on the Mac's CPU.** Metal has no FP64. The bounds need
   FP64, and CPU FP64 is IEEE arithmetic, so the equations stay the same. The comparison is
   a second process after the native one, under the same memory limit.
-- **A refused value does not stop the run.** The report lists every refused step and, for
-  each refused floating-point step of a position range, the value that needs the largest
-  bound: row, column, value, target, bound and the factor by which the bound must grow. An
-  accepted control or a refused reference step is listed apart, in `method_failures`. If
-  that list is not empty, the check did not work for those steps.
+- **The report of a refusal has more detail.** The run fails and prints the report to
+  `components.stdout.log`, like the CUDA check. For each refused floating-point step of a
+  position range it adds the value that needs the largest bound: row, column, value,
+  target, bound and the factor by which the bound must grow. An accepted control or a
+  refused reference step is listed apart, in `method_failures`. If that list is not empty,
+  the check did not work for those steps.
 
 The bounds use the function errors that NVIDIA documents: 2 ULP for the exponential, sine,
 cosine, reciprocal square root and hyperbolic tangent, 4 ULP for the power. They were kept
 for MLX and were not compared with Apple's documented errors. If Metal permits more, a
 correct Metal function can be refused with a factor slightly above 1. A refusal is
-therefore a place to look, not proof of a fault.
+therefore a place to look, not proof of a fault. It still refuses the source.
+
+At 17,161 keys the attention bound of this rule does not refuse sums rounded to BF16. The
+release check therefore also requires an accepted run of `glimmer_attention_kernels` from
+the same source. It compares the attention kernels with FP64 sums, on the Mac's own kernels
+and on those of the imitated older Macs. It covers prompt pieces, lone steps and blocks of up to
+13 rows, over BF16 and packed K/V, with flat and with peaked softmax weights. Its limit must refuse
+softmax weights rounded to BF16 and partial sums rounded to BF16 in every case of 16 or more keys.
+Each row of a block must have the bits of the same row alone. The release check also requires that the step
+receipt and the proof beside it list the same whole-model misses.
 
 ### Build and comparison with the earlier run
 
 This policy takes the registered build of the MLX proofs, which is the app's: optimized, with
-MLX for macOS 26.2. It runs on a runner labeled `nax`. The diagnostic refuses a log without
+MLX for macOS 26.2. It runs on a runner labeled `nax`. The check refuses a log without
 the app's build record. Run 51738934558 predates that build: its MLX was unoptimized and for
 macOS 15.0, without the M5's matrix kernels. Its rows can therefore differ from the rows of
 this build, mostly in prefill. The two sources also differ, but no arithmetic of the
 `w4a8-bf16kv` decoder changed between them. Equality with that run is not required.
 
-The diagnostic records its build, all v1 misses of its own rows (`whole_model_misses`) and
+The check records its build, all v1 misses of its own rows (`whole_model_misses`) and
 the 44 row matrices (artifact `glimmer-mlx-w4a8-rows-…`). This command compares them with the
 rows of another run, value by value, with no limit:
 
@@ -641,12 +672,16 @@ A miss that appears in only one of the builds points at the kernels that differ 
 them. Row 0 of each case comes from prefill and the later rows from one-row steps. A later
 row also reads the keys and values that prefill wrote.
 
-A new full native proof in this same build must give the same 44 digests as this diagnostic.
-Until such a proof exists, the capture is tied only to the ordinary pass in its own process.
+The full native proof in this same build must give the same 44 digests, and the release
+check requires it. A Mac with other kernels can give other rows, so run both on the same
+kind of Mac.
 
 ### MLX forms that differ from CUDA
 
-These come from the source of MLX 0.32.0 and this repository, not from a run.
+These come from the source of MLX 0.32.0 and of this repository at `92df5b285`, not from a run.
+Since then the attention of prompt pieces (`prompt_attention.metal`) and of decode steps
+(`glimmer_attention.metal`) has kernels with FP32 sums and full softmax weights. The items below on
+BF16 attention, partial sums and softmax weights describe only the source before that change.
 
 - **Projections.** Codes and BF16 weights are exact in FP32, and also with 10 fraction bits.
   A prompt uses MLX's FP32 matrix product, and a one-row step and the output head use a
@@ -666,8 +701,7 @@ These come from the source of MLX 0.32.0 and this repository, not from a run.
 To tell these two roundings from another fault, `attention_forms` gives two counts for each
 position range: `locked`, with the bound above, and `mlx`, with the bound widened by the
 first amount on forced rows over 1,024 or more unpacked keys and by the second on all other
-rows. A value refused under `mlx` is explained by neither. The locked count is never
-replaced.
+rows. A value refused under `mlx` is explained by neither. Only the locked count decides.
 
 ### Capture
 

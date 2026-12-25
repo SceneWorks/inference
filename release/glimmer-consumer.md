@@ -60,17 +60,21 @@ in the versioned companion before cutting the candidate.
   The gate authenticates the independent references and replays the original
   raw native artifact verifiers. Keep the producer artifacts and both sets
   of independent reference artifacts available for candidate and final checks.
-* For CUDA `int4` with `w4a8-q4kv` or `w4a8-bf16kv`, the native receipt alone is not
+* For `int4` with `w4a8-q4kv` or `w4a8-bf16kv` on CUDA and MLX, the native receipt alone is not
   complete. The [step check](../crates/llm/testdata/glimmer/quant_native.md#whole-model-limits-replaced-by-this-check)
-  replaces its whole-model limits. Add one link per mode to the top-level array
+  replaces its whole-model limits. Add one link per backend and mode to the top-level array
   `step_proofs`, beside `qualifications`. The link has the same fields as a packed native link.
-  It names the `glimmer-w4a8-components-<source>-<run>-<attempt>` artifact,
+  It names the artifact `glimmer-w4a8-components-<source>-<run>-<attempt>` on CUDA and
+  `glimmer-mlx-w4a8-steps-<source>-<run>-<attempt>` on MLX,
   `receipt_sha256` is the digest of its `diagnostic.json`, and `request` is the
   exact step request. The gate requires the native proof's `source_sha`,
   `quant_reference` and `bf16_reference`, rebuilds the plan and replays the report.
   It also requires `layer_residency` and `offload_policy` of the native request to be
   `resident`, and every whole-model matrix of the two runs to have the same SHA-256
-  digest. Run both on the same card model. The receipts do not record that model.
+  digest. Run both on the same card model or the same kind of Mac. The CUDA receipts do not
+  record that model. On MLX the proof in `older_mac_proofs` needs its own link, with the
+  policy `glimmer-w4a8-steps-mlx-applegpu_g16s-v2`. An MLX step receipt lists the v1 misses
+  of its rows, and the gate requires the same list in the proof beside it.
   The same link also completes the `draft` proof of that mode without an adapter: that
   proof needs the same source, references and resident placement, and target matrices
   with the same digests.
@@ -79,9 +83,10 @@ in the versioned companion before cutting the candidate.
   The runtime does not read `step_proofs`. Only this gate enforces it. Omit the array
   when no such row is present.
   The step check is loose at long contexts, so these modes also need an accepted run of the
-  FP64 attention test, `glimmer_attention_keeps_fp32_sums_on_cuda`, from the same source. Add
-  one link per source to the top-level array `attention_proofs`, with the common link fields
-  and `"backend": "candle-cuda"`. One run serves both modes and the drafting proofs. The gate
+  FP64 attention test of their backend from the same source:
+  `glimmer_attention_keeps_fp32_sums_on_cuda` on CUDA and `glimmer_attention_kernels` on MLX. Add one link per backend and source to the top-level array `attention_proofs`,
+  with the common link fields and `"backend": "candle-cuda"` or `"mlx"`. One run serves both
+  modes and the drafting proofs, and on MLX the kernels of older Macs too. The gate
   replays the published receipt for that exact test. A missing or refused run, or one of
   another source or test, fails the gate. The runtime does not read `attention_proofs`.
 * Each MLX build and mode needs a second generation proof, because M1 to M4 run the same app

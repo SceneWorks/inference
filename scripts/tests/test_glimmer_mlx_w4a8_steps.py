@@ -1,6 +1,10 @@
-"""MLX W4A8 step diagnostic: route, capture, report and offline arithmetic. It must never state a verdict."""
+"""MLX W4A8 step check: route, capture, report, published receipt and offline arithmetic."""
+import base64
+import contextlib
 from copy import deepcopy
+import hashlib
 import inspect
+import io
 import json
 import os
 from pathlib import Path
@@ -9,42 +13,50 @@ import struct
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 import yaml
 
+import scripts.ci
+from scripts.ci import glimmer_quant_reference_formats as formats
 from scripts.ci import glimmer_mlx_w4a8_steps as mlx, glimmer_quant_native as ctrl, glimmer_w4a8_steps as steps
+from scripts.ci import glimmer_older_mac_native as older
 from scripts.tests import test_glimmer_w4a8_steps as cuda
 
 CAPTURE = 'crates/llm/mlx-llm/src/models/llama/glimmer_components/steps.rs'
-EVIDENCE = dict(files={'a': '0'}, samples={'b': '1'})
-ROWS = {'short.logits.native.f32le': 'c'*64}
 
 
-def request(mode='w4a8-bf16kv'):
-    return dict(cuda.request(mode), backend='mlx', policy=mlx.POLICY)
+def request(mode='w4a8-bf16kv', policy=mlx.POLICIES[0]):
+    return dict(cuda.request(mode), backend='mlx', policy=policy)
 
 
 def report(cases, q4=False):
-    refused, method = mlx.split(steps.failures(cases, q4))
     spans = [f'{name}.{layer}.{a}-{b}' for name in steps.frozen() for layer in steps.layers(name) for a, b in steps.spans_of(name, layer)]
-    return dict(schema=mlx.SCHEMA, accepted=False, verdict=None, decided_by=mlx.DECIDED_BY, rule=steps.SCHEMA, plan_sha256='d'*64,
+    return dict(schema=mlx.SCHEMA, accepted=True, rule=steps.SCHEMA, plan_sha256='d'*64,
                 mode='w4a8-q4kv' if q4 else 'w4a8-bf16kv', torch=mlx.TORCH, device='cpu',
-                refused=dict(count=len(refused), first=refused[:mlx.WORST]), method_failures=method, worst={},
-                attention_forms=dict.fromkeys(spans, {}), cases=cases, rows=ROWS, **EVIDENCE)
+                refused=dict(count=0, first=[]), method_failures=[], worst={},
+                attention_forms=dict.fromkeys(spans, {}), cases=cases, rows=dict.fromkeys(steps.row_names(), 'c'*64), **evidence(q4))
 
 
-def verify(document, q4=False):
+def evidence(q4):
+    return dict(files=dict.fromkeys(steps.sizes(q4), 'e'*64),
+                samples={f'long.{layer}.{key}': base64.b64encode(bytes(size)).decode()
+                         for layer in steps.LAYERS for key, size in steps.sample_sizes().items()})
+
+
+def verify(document, q4=False, scratch=Path('scratch')):
     plan = dict(request=request('w4a8-q4kv' if q4 else 'w4a8-bf16kv'))
-    with mock.patch.object(steps, 'verify_binding', return_value=ROWS), mock.patch.object(steps, 'evidence', return_value=EVIDENCE):
-        mlx.verify_report(plan, document, 'd'*64, None, Path('scratch'))
+    with mock.patch.object(steps, 'verify_binding', return_value=dict.fromkeys(steps.row_names(), 'c'*64)), \
+            mock.patch.object(steps, 'evidence', return_value=evidence(q4)):
+        mlx.verify_report(plan, document, 'd'*64, None, scratch)
 
 
 class Protocol(unittest.TestCase):
-    def test_exact_request_selects_the_diagnostic_and_can_never_qualify(self):
-        for mode in ('w4a8-bf16kv', 'w4a8-q4kv'):
-            value = request(mode)
+    def test_exact_request_selects_the_step_check_and_can_never_qualify_alone(self):
+        for mode, chosen in ((mode, policy) for mode in ('w4a8-bf16kv', 'w4a8-q4kv') for policy in mlx.POLICIES):
+            value = request(mode, chosen)
             proof, policy = ctrl.exact_request(value, cuda.SOURCE)
             self.assertEqual((proof['package'], policy), ('mlx-llm', ctrl.MLX_PACKED_POLICY))
             self.assertIs(ctrl.component_controller(value), mlx)
@@ -52,9 +64,9 @@ class Protocol(unittest.TestCase):
             self.assertEqual({key: proof[key] for key in mlx.app_build.APP}, mlx.app_build.APP)
             self.assertLessEqual({'cv-validation', 'nax'}, set(ctrl.runner_for(value)))
             self.assertNotIn('nax', ctrl.runner_for(dict(value, policy='glimmer-quant-native-mlx-nax-cv-validation-packed-resident-v1')))
-            # The owner's decision covers the two CUDA modes only.
-            self.assertFalse(ctrl.step_checked(value))
-            self.assertEqual(ctrl.acceptance(value), dict(accepted=True))
+            self.assertTrue(ctrl.step_checked(value))
+            self.assertEqual(ctrl.acceptance(value), dict(accepted=False, whole_model_limits=ctrl.WHOLE_MODEL))
+            self.assertEqual(ctrl.WHOLE_MODEL['requires'], steps.SCHEMA)
             for check in (lambda: ctrl.verify_child(dict(request=value), None, None, None, None, None),
                           lambda: ctrl.verify_directory(None, dict(request=value), None, None, 1, 1)):
                 with self.assertRaisesRegex(ValueError, 'cannot qualify'):
@@ -69,14 +81,30 @@ class Protocol(unittest.TestCase):
                           dict(layer_residency='sequential'), dict(offload_policy='sequential')):
                 with self.subTest(patch=patch), self.assertRaisesRegex(ValueError, 'exact resident INT4 W4A8'):
                     mlx.validate_request(dict(value, **patch))
-        self.assertNotIn(mlx.POLICY, ctrl.components.STEP_POLICIES)
+        self.assertEqual([mlx.app_build.requested(request(policy=policy)) for policy in mlx.POLICIES], [None, 'applegpu_g16s'])
+        # The workflow sends every policy with an architecture to the controller that sets that Mac's kernels.
+        self.assertEqual(['-applegpu_' in policy for policy in mlx.POLICIES], [False, True])
+        for policy in mlx.POLICIES:
+            environment = dict(MODEL_PROOF_REQUEST=json.dumps(request(policy=policy)))
+            argv = ['x', '--request-env', 'MODEL_PROOF_REQUEST', '--expected-sha', cuda.SOURCE, '--execute']
+            with mock.patch.dict(os.environ, environment), mock.patch.object(sys, 'argv', argv), \
+                    mock.patch.object(ctrl, 'require_caller'), mock.patch.object(ctrl, 'plan', return_value={}), \
+                    mock.patch.object(ctrl, 'execute') as execute:
+                if policy == mlx.POLICIES[0]:
+                    with self.assertRaisesRegex(ValueError, 'only the policies of an older Mac'):
+                        older.main()
+                    execute.assert_not_called()
+                else:
+                    older.main()
+                    execute.assert_called_once_with({})
+                    self.assertEqual((os.environ['MLX_METAL_GPU_ARCH'], os.environ['GLIMMER_OLDER_MAC_MODEL']), ('applegpu_g16s',)*2)
         # The report is verified against the capture, which only this call receives.
         calls = re.search(r'if controller in \(([^()]*(?:\(\))?[^()]*)\):\n\s+controller\.verify_report\(document, comparison, plan_sha, quant_root, child\)',
                           inspect.getsource(ctrl.execute))
         self.assertIn('mlx_steps', calls[1])
         # The diagnostic records its build and its v1 misses, and keeps its rows.
         kept, = re.findall(r'if controller is mlx_steps:\n(.*?)\n            verify_snapshot\(\)', inspect.getsource(ctrl.execute), re.S)
-        for text in ('build_preparation=preparation', 'app_build=mlx_steps.app_build.verify(proof, preparation, text)', 'whole_model_misses=limit_misses(document, child, quant_root, bf16_root, None)',
+        for text in ('build_preparation=preparation', 'app_build=app_build.verify(proof, preparation, text, app_build.requested(request))', 'whole_model_misses=limit_misses(document, child, quant_root, bf16_root, None)',
                      'mlx_steps.keep_rows(child, out)'):
             self.assertIn(text, kept)
 
@@ -94,34 +122,117 @@ class Protocol(unittest.TestCase):
             self.assertTrue((ctrl.ROOT / path).is_file(), path)
         self.assertIn(CAPTURE, mlx.SOURCES)
 
-    def test_a_report_states_no_verdict_with_or_without_a_refused_value(self):
+    def test_a_report_counts_only_if_the_locked_rule_refused_nothing(self):
         for q4 in (False, True):
             clean = report(cuda.passing(q4), q4)
             verify(clean, q4)
-            for field, value in (('accepted', True), ('accepted', 0), ('verdict', 'passed'), ('decided_by', 'steps'),
-                                 ('rule', 'other'), ('torch', '2.11.0+cu130'), ('device', 'mps'), ('plan_sha256', 'e'*64),
-                                 ('rows', {}), ('files', {}), ('samples', {}), ('attention_forms', {}), ('extra', 1)):
+            verify(clean, q4, None)
+            for field, value in (('accepted', False), ('accepted', 1), ('schema', 'glimmer-mlx-w4a8-steps-v1'), ('rule', 'other'),
+                                 ('torch', '2.11.0+cu130'), ('device', 'mps'), ('plan_sha256', 'e'*64), ('refused', dict(count=1, first=['x'])),
+                                 ('method_failures', ['x']), ('worst', dict(x=[])), ('rows', {}), ('files', {}), ('samples', {}),
+                                 ('attention_forms', {}), ('extra', 1)):
                 with self.subTest(field=field, value=value), self.assertRaises(ValueError):
-                    verify(dict(clean, **{field: value}), q4)
-            cases = deepcopy(cuda.passing(q4))
-            span = cases['tool']['37']['spans']['697-729']
-            span['native']['attention'][0] = 3
-            span['rounding']['up']['native'] = span['rounding']['up']['permitted'] + 1
-            fault = report(cases, q4)
-            self.assertEqual((fault['refused']['count'], fault['method_failures'], fault['accepted']), (2, [], False))
-            verify(fault, q4)
-            with self.assertRaisesRegex(ValueError, 'hides a refused value'):
-                verify(dict(fault, refused=dict(count=0, first=[])), q4)
+                    verify(dict(clean, **{field: value}), q4, None)
+            for field in ('rows', 'files'):
+                with self.assertRaisesRegex(ValueError, 'report evidence'):
+                    verify(dict(clean, **{field: dict.fromkeys(clean[field], 'x')}), q4, None)
+            # A complete report of another capture passes only where the capture is gone.
+            for field in ('rows', 'files'):
+                other = dict(clean, **{field: dict.fromkeys(clean[field], 'b'*64)})
+                verify(other, q4, None)
+                with self.assertRaisesRegex(ValueError, 'another capture'):
+                    verify(other, q4)
+            for group, step, value in (('native', 'attention', 3), ('controls', 'codes-truncated.q', 0), ('reference', 'attention', 1)):
+                cases = deepcopy(cuda.passing(q4))
+                cases['tool']['37']['spans']['697-729'][group][step][0] = value
+                with self.subTest(group=group), self.assertRaisesRegex(ValueError, 'step check failed: ' + group):
+                    verify(report(cases, q4), q4)
+
+    def test_a_refused_value_prints_the_whole_report_and_fails_the_run(self):
+        text = json.loads((formats.DATA / 'geometry.json').read_bytes())['publisher']['int4']['config']
+        fake = SimpleNamespace(torch=SimpleNamespace(
+            __version__=mlx.TORCH, bfloat16=None, device=str, use_deterministic_algorithms=lambda _: None,
+            inference_mode=contextlib.nullcontext), QuantReference=lambda *_: None, checkpoint=lambda *_: (text, {}, {}, None, None))
+        modules = {'scripts.ci.glimmer_quant_reference_model': fake, 'scripts.ci.glimmer_reference_model': SimpleNamespace()}
+        for group, step, value in ((None, None, None), ('native', 'attention', 1), ('controls', 'codes-truncated.q', 0)):
+            cases, clean = deepcopy(cuda.passing(False)), report({})
+            if group is not None:
+                cases['tool']['37']['spans']['697-729'][group][step][0] = value
+            log = io.StringIO()
+            with mock.patch.dict(sys.modules, modules), contextlib.redirect_stdout(log), \
+                    mock.patch.object(scripts.ci, 'glimmer_quant_reference_model', fake, create=True), \
+                    mock.patch.object(scripts.ci, 'glimmer_reference_model', SimpleNamespace(), create=True), \
+                    mock.patch.object(steps, 'verify_binding', return_value=clean['rows']), \
+                    mock.patch.object(steps, 'evidence', return_value=evidence(False)), \
+                    mock.patch.object(steps, 'check_ends', side_effect=[{key: case[key] for key in ('embedding', 'head')} for case in cases.values()]), \
+                    mock.patch.object(mlx, 'refused_ends', return_value={}), \
+                    mock.patch.object(mlx, 'examine', side_effect=lambda q, ref, folder, case, layer, q4: (
+                        cases[case['name']][str(layer)],
+                        {f"{case['name']}.{layer}.{a}-{b}": {} for a, b in steps.spans_of(case['name'], layer)}, {})):
+                def run():
+                    return mlx.comparison(dict(request=request(), model={}), 'd'*64, None, Path('scratch'))
+                if group is None:
+                    self.assertEqual(run(), report(cases))
+                    continue
+                with self.assertRaisesRegex(ValueError, 'step check failed 1 times: ' + group):
+                    run()
+            printed = json.loads(log.getvalue().splitlines()[-1])
+            self.assertEqual((printed['accepted'], printed['refused']['count'], len(printed['method_failures'])),
+                             (False, int(group == 'native'), int(group == 'controls')))
+            self.assertEqual(printed['cases'], json.loads(json.dumps(cases)))
+
+    def test_published_receipt_binds_run_build_kernels_references_and_verdict(self):
+        for policy in mlx.POLICIES:
+            value = request('w4a8-q4kv', policy)
+            proof, limits = ctrl.exact_request(value, cuda.SOURCE)
+            model = formats.pinned_model('int4', json.loads((ctrl.ROOT / ctrl.oracle.MODEL_FILES).read_bytes()))
+            plan = dict(request=value, proof=proof, policy=limits, source=dict(revision=cuda.SOURCE, tree='d'*40), model=model,
+                        staged_model=ctrl.snapshots.staged_model('int4'))
+            sha = hashlib.sha256(ctrl.canonical(plan)).hexdigest()
+            bindings = dict(quant_reference_receipt_sha256='1'*64, bf16_reference_receipt_sha256='2'*64)
+            architecture = mlx.app_build.requested(value)
+            chip = 'Apple M5 Max'
+            imitated = [] if architecture else [mlx.app_build.expected(chip, name) for name in mlx.app_build.IMITATED]
+            receipt = dict(
+                schema=mlx.SCHEMA, accepted=False, source=plan['source'], request=value, run_id=7, run_attempt=1, plan_sha256=sha, **bindings,
+                compiled=dict(executable='t', features=proof['cargo_features']), executable_sha256='3'*64, discovery={}, supervision={},
+                body_argv=['t', proof['fqn'], '--exact', '--ignored', '--nocapture', '--test-threads=1'], input_assessment={},
+                execution=dict(actual_devices=['mlx-metal'], body_completed=1, parent_completed=None, successful_libtest_summaries=1),
+                independent_supervision={}, independent_argv=['python', '-I', '/src/' + mlx.SCRIPT, 'plan', '/m', 'quant', 'rows', 'out'],
+                runtime={}, build_preparation=dict(mlx.app_build.PREPARED), whole_model_misses=[],
+                app_build=dict(app=mlx.app_build.expected(chip, architecture), older_mac=imitated),
+                comparison=dict(report(cuda.passing(True), True), plan_sha256=sha))
+            with mock.patch.multiple(ctrl, verify_identity=mock.DEFAULT, verify_process=mock.DEFAULT, verify_supervision=mock.DEFAULT,
+                                     verify_loaded_shards=mock.DEFAULT):
+                def check(changed, run=7):
+                    ctrl.verify_step_receipt(plan, changed, run, 1, bindings)
+                check(receipt)
+                other = mlx.app_build.expected(chip, None if architecture else 'applegpu_g16s')
+                refused = dict(receipt['comparison'], accepted=False)
+                missing = {key: item for key, item in receipt.items() if key != 'app_build'}
+                script = [*receipt['independent_argv']]
+                script[2] = '/src/' + ctrl.components.SCRIPT
+                for changed, message in (
+                        (receipt | dict(schema=ctrl.components.SCHEMA), 'another source'), (receipt | dict(accepted=True), 'another source'),
+                        (missing, 'another source'), (receipt | dict(comparison=refused), 'refused this source'),
+                        (receipt | dict(independent_argv=script), 'registered native body'),
+                        (receipt | dict(build_preparation=dict(mlx.app_build.PREPARED, build_type='Debug')), "app's MLX"),
+                        (receipt | dict(app_build=dict(app=other, older_mac=imitated)), "app's build"),
+                        (receipt | dict(app_build=dict(receipt['app_build'], extra=1)), 'another build record')):
+                    with self.subTest(policy=policy, message=message), self.assertRaisesRegex(ValueError, message):
+                        check(changed)
+                with self.assertRaisesRegex(ValueError, 'another source'):
+                    check(receipt, 8)
+                tampered = deepcopy(receipt)
+                tampered['comparison']['cases']['long']['3']['spans']['17135-17167']['native']['attention'][0] = 1
+                with self.assertRaisesRegex(ValueError, 'step check failed'):
+                    check(tampered)
 
     def test_an_accepted_control_or_a_refused_reference_is_a_failure_of_the_method(self):
         for group, step, value in (('controls', 'codes-truncated.q', 0), ('reference', 'attention', 1)):
             cases = deepcopy(cuda.passing(False))
             cases['tool']['37']['spans']['697-729'][group][step][0] = value
-            document = report(cases)
-            self.assertEqual((document['refused']['count'], len(document['method_failures'])), (0, 1))
-            verify(document)
-            with self.assertRaisesRegex(ValueError, 'hides a refused value'):
-                verify(dict(document, method_failures=[]))
+            self.assertEqual([len(part) for part in mlx.split(steps.failures(cases, False))], [0, 1])
         for key, count in (('reference', 1), ('weight-fp32', -1)):
             cases = deepcopy(cuda.passing(False))
             row = cases['tool']['37']['spans']['697-729']['rounding']['up']

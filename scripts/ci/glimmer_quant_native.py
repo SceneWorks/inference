@@ -30,7 +30,7 @@ from scripts.ci import glimmer_mlx_q8_components as mlx_q8_components, glimmer_m
 from scripts.ci import glimmer_mlx_projection as mlx_projection, glimmer_mlx_vision_components as mlx_vision
 from scripts.ci import glimmer_mlx_rms_components as mlx_rms_components
 from scripts.ci import glimmer_mlx_rope_components as mlx_rope_components
-from scripts.ci import glimmer_mlx_w4a8_steps as mlx_steps
+from scripts.ci import glimmer_app_build as app_build, glimmer_mlx_w4a8_steps as mlx_steps
 from scripts.ci import glimmer_quant_reference as oracle, glimmer_quant_reference_artifact as artifact
 from scripts.ci import glimmer_quant_reference_formats as formats, glimmer_reference_artifact as bf16
 from scripts.ci import glimmer_native_misses as misses
@@ -79,19 +79,20 @@ RUNNERS = {'mlx': [*native.NAX_ROUTES['nax']['labels'], 'real-weights'], 'candle
 
 
 # The step check on identical inputs replaces the whole-model v1 limits of these modes only (SW-7687).
-STEP_CHECKED = {('candle-cuda', 'int4', mode) for mode in ('w4a8-bf16kv', 'w4a8-q4kv')}
+STEP_CHECKED = {(backend, 'int4', mode) for backend in ('candle-cuda', 'mlx') for mode in ('w4a8-bf16kv', 'w4a8-q4kv')}
+STEP_POLICIES = {*components.STEP_POLICIES, *mlx_steps.POLICIES}
 WHOLE_MODEL = dict(limits='v1', verdict='replaced', requires=components.step_check().SCHEMA)
 
 Q8_CONTROLLERS = {c.POLICY: c for c in (mlx_q8_components, mlx_q8_equations)}
 
 
 def runner_for(request):
-    if request['policy'] in (*Q8_CONTROLLERS, mlx_steps.POLICY, 'glimmer-quant-native-mlx-nax-cv-validation-v1',
+    if request['policy'] in (*Q8_CONTROLLERS, *mlx_steps.POLICIES, 'glimmer-quant-native-mlx-nax-cv-validation-v1',
                              'glimmer-quant-native-mlx-nax-cv-validation-staged-v1',
                              'glimmer-quant-native-mlx-nax-cv-validation-q8-resident-v3',
                              'glimmer-quant-native-mlx-nax-cv-validation-q8-staged-v3',
                              'glimmer-quant-native-mlx-nax-cv-validation-packed-resident-v1'):
-        extra = mlx_steps.LABELS if request['policy'] == mlx_steps.POLICY else ()
+        extra = mlx_steps.LABELS if request['policy'] in mlx_steps.POLICIES else ()
         return [*native.NAX_ROUTES['nax-cv-validation']['labels'], 'rw-llm', 'real-weights', *extra]
     return RUNNERS[request['backend']]
 
@@ -151,7 +152,7 @@ def component_controller(request):
         return mlx_rms_components
     if request['policy'] == mlx_rope_components.POLICY:
         return mlx_rope_components
-    if request['policy'] == mlx_steps.POLICY:
+    if request['policy'] in mlx_steps.POLICIES:
         return mlx_steps
     if request['policy'] == mlx_components.POLICY:
         return mlx_components
@@ -169,7 +170,8 @@ def exact_request(request, source):
         softmax.QUANT: POLICIES['glimmer-quant-native-gpu1-v1'],
         mlx_components.POLICY: MLX_PACKED_POLICY, mlx_rope_components.POLICY: MLX_PACKED_POLICY,
         mlx_projection.POLICY: MLX_PACKED_POLICY, mlx_vision.POLICY: MLX_PACKED_POLICY,
-        mlx_rms_components.POLICY: MLX_PACKED_POLICY, mlx_steps.POLICY: MLX_PACKED_POLICY, **dict.fromkeys(Q8_CONTROLLERS, MLX_Q8_POLICY)}
+        mlx_rms_components.POLICY: MLX_PACKED_POLICY, **dict.fromkeys(mlx_steps.POLICIES, MLX_PACKED_POLICY),
+        **dict.fromkeys(Q8_CONTROLLERS, MLX_Q8_POLICY)}
     projection = isinstance(request, dict) and request.get('policy') in (mlx_projection.POLICY, mlx_vision.POLICY)
     shapes = (FIELDS | {'materialization', 'prior_failure'},) if projection else (FIELDS, FIELDS | {'materialization'})
     if (not isinstance(request, dict) or set(request) - {variants.FIELD} not in shapes
@@ -624,13 +626,16 @@ def copy_diagnostics(work, out, destination, policy):
 def verify_step_receipt(document, receipt, run, attempt, bindings):
     """Replay everything that a published W4A8 step check seals. Its captured rows and logs are not published."""
     request, proof, policy = document['request'], document['proof'], document['policy']
-    if request['policy'] not in components.STEP_POLICIES or not step_checked(request):
+    if request['policy'] not in STEP_POLICIES or not step_checked(request):
         raise ValueError('this request does not select the W4A8 step check')
+    controller = component_controller(request)
     plan_sha = hashlib.sha256(canonical(document)).hexdigest()
-    expected = dict(schema=components.SCHEMA, accepted=False, source=document['source'], request=request,
+    expected = dict(schema=controller.SCHEMA, accepted=False, source=document['source'], request=request,
                     run_id=run, run_attempt=attempt, plan_sha256=plan_sha, **bindings)
     fields = {'runtime', 'compiled', 'executable_sha256', 'discovery', 'body_argv', 'supervision', 'execution',
               'input_assessment', 'independent_argv', 'independent_supervision', 'comparison'}
+    if controller is mlx_steps:
+        fields |= {'build_preparation', 'app_build', 'whole_model_misses'}
     if (set(receipt) != set(expected) | fields or receipt['accepted'] is not False
             or any(receipt[key] != value for key, value in expected.items())):
         raise ValueError('the W4A8 step receipt belongs to another source, mode, package or run')
@@ -642,14 +647,19 @@ def verify_step_receipt(document, receipt, run, attempt, bindings):
             or not re.fullmatch('[0-9a-f]{64}', receipt['executable_sha256'])
             or receipt['execution'] != dict(actual_devices=proof['expected_devices'], body_completed=1,
                                             parent_completed=None, successful_libtest_summaries=1)
-            or len(argv) != 8 or argv[1] != '-I' or not PureWindowsPath(argv[2]).as_posix().endswith('/' + components.SCRIPT)):
+            or len(argv) != 8 or argv[1] != '-I' or not PureWindowsPath(argv[2]).as_posix().endswith('/' + controller.SCRIPT)):
         raise ValueError('the W4A8 step receipt did not run the registered native body and comparison')
+    if controller is mlx_steps:
+        app_build.require_prepared(proof, receipt['build_preparation'])
+        record = receipt['app_build']
+        if app_build.check_records(proof, [record['app']], record['older_mac'], app_build.requested(request)) != record:
+            raise ValueError('the W4A8 step receipt has another build record')
     verify_identity(document, receipt['runtime'])
     verify_process(receipt['discovery'], metadata_policy_payload(policy))
     verify_supervision(document, receipt['supervision'], receipt['body_argv'])
     verify_supervision(document, receipt['independent_supervision'], argv)
     verify_loaded_shards(document, receipt['input_assessment'], argv[4])
-    components.verify_report(document, receipt['comparison'], plan_sha, None)
+    controller.verify_report(document, receipt['comparison'], plan_sha, None)
 
 
 def acceptance(request):
@@ -873,8 +883,8 @@ def execute(document):
                 diagnostic_details['workspace_gates'] = controller.workspace.gates(
                     child, quant_root, bf16_root, comparison['scratch'])
             if controller is mlx_steps:
-                # The v1 misses of this build, which the diagnostic records and does not judge.
-                diagnostic_details.update(build_preparation=preparation, app_build=mlx_steps.app_build.verify(proof, preparation, text),
+                # The v1 misses of this build, which the check records and does not judge.
+                diagnostic_details.update(build_preparation=preparation, app_build=app_build.verify(proof, preparation, text, app_build.requested(request)),
                                           whole_model_misses=limit_misses(document, child, quant_root, bf16_root, None))
                 mlx_steps.keep_rows(child, out)
             verify_snapshot()

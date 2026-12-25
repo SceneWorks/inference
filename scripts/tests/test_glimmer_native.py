@@ -456,7 +456,7 @@ class NativeGlimmerMetadata(unittest.TestCase):
                 run(**dict(bad,image_layer1_attn_post=[3.,1.,1.,math.nan]))
             self.assertFalse(hasattr(failure.exception,'limit_misses'))
 
-    def test_only_plain_candle_w4a8_drafting_proofs_wait_for_a_step_receipt(self):
+    def test_only_plain_w4a8_drafting_proofs_wait_for_a_step_receipt(self):
         limits={controller.variants.FIELD:COORD}
         scopes=[(backend,build,mode) for backend in ('mlx','candle-cuda') for build in ('bf16','mlx_q8' if backend=='mlx' else 'candle_q8','int4','nvfp4')
                 for mode in draft.TARGET_MODES[build] if (backend,build)!=('mlx','nvfp4')]
@@ -466,7 +466,7 @@ class NativeGlimmerMetadata(unittest.TestCase):
                 value=request(kind,backend,build,mode,with_draft=kind=='draft',with_adapter=with_adapter)
                 if backend=='mlx' and build!='bf16':
                     value['policy']=value['policy'].removesuffix('-v1')+('-q8-resident-v3' if build=='mlx_q8' else '-packed-resident-v1')
-                expected=(backend,build,with_adapter)==('candle-cuda','int4',False) and mode in ('w4a8-q4kv','w4a8-bf16kv')
+                expected=(build,with_adapter)==('int4',False) and mode in ('w4a8-q4kv','w4a8-bf16kv')
                 with self.subTest(kind=kind,backend=backend,mode=mode,adapter=with_adapter):
                     self.assertIs(controller.step_checked(value),expected)
                     controller.exact_request(kind,value,SOURCE)
@@ -479,7 +479,7 @@ class NativeGlimmerMetadata(unittest.TestCase):
                         self.assertIs(receipt['draft_parity'],True)
                         with self.assertRaisesRegex(ValueError,'takes no v2 limits'):
                             controller.exact_request(kind,value|limits,SOURCE)
-        self.assertEqual(checked,2)
+        self.assertEqual(checked,4)
 
     def receipt_acceptance(self,kind,value):
         document=dict(request=value,source=dict(revision=SOURCE),model=dict(revision=SOURCE,sha256={'config.json':'c'*64}),

@@ -238,7 +238,7 @@ jobs:
           name: glimmer-quant-native-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/glimmer-quant-native-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
-      - name: Publish the whole-model rows of the MLX W4A8 step diagnostic
+      - name: Publish the whole-model rows of the MLX W4A8 step check
         if: needs.plan.outputs.mlx_steps == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

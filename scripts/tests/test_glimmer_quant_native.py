@@ -1585,7 +1585,7 @@ class NativeQuantTests(unittest.TestCase):
         self.assertTrue(set(ctrl.misses.SOURCES) <= set(files['w4a8']))
         self.assertTrue(all(set(ctrl.misses.SOURCES).isdisjoint(files[name]) for name in ('w4a16', 'mlx')))
 
-    def test_candle_w4a8_receipt_is_never_complete_alone_and_takes_no_v2_limits(self):
+    def test_w4a8_receipt_is_never_complete_alone_and_takes_no_v2_limits(self):
         coordinate = self.request['bf16_reference']
         def receipt(req, **changes):
             doc = self.document(req)
@@ -1605,8 +1605,9 @@ class NativeQuantTests(unittest.TestCase):
         candle = [dict(self.request, backend='candle-cuda', policy='glimmer-quant-native-gpu0-v1', build='int4', mode=mode)
                   for mode in ('w4a8-q4kv', 'w4a8-bf16kv')]
         mlx = [dict(req, backend='mlx', policy='glimmer-quant-native-mlx-nax-packed-resident-v1') for req in candle]
-        for req, good, wrong in (*((req, pending, dict(accepted=True)) for req in candle),
-                                 *((req, dict(accepted=True), pending) for req in (*mlx, dict(candle[0], mode='w4a16-q4kv')))):
+        plain = [dict(req, mode=req['mode'].replace('w4a8', 'w4a16')) for req in (*candle, *mlx)]
+        for req, good, wrong in (*((req, pending, dict(accepted=True)) for req in (*candle, *mlx)),
+                                 *((req, dict(accepted=True), pending) for req in plain)):
             with self.subTest(backend=req['backend'], mode=req['mode']):
                 with self.assertRaisesRegex(ValueError, 'evidence digest differs'):  # Past the identity check.
                     receipt(req, **good)
@@ -1614,7 +1615,7 @@ class NativeQuantTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'receipt identity'):
                         receipt(req, **bad)
                 limited = dict(req, limits_reference=coordinate)
-                if req in candle:
+                if req not in plain:
                     with self.assertRaisesRegex(ValueError, 'takes no v2 limits'):
                         ctrl.exact_request(limited, self.source)
                 else:
