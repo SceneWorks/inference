@@ -133,18 +133,6 @@ fn noise(seed: &mut u64, shape: &[i32], scale: f32) -> Result<Array> {
     Ok(a)
 }
 
-/// The FP32 product of one tile, scaled after the dot and with one softmax, as the current route
-/// computes it. `q` is `[1, KV, rows, DIM]`, with the query heads of a K/V head side by side.
-fn tile_product(q: &Array, k: &Array, v: &Array, mask: Option<&Array>) -> Result<Array> {
-    let q = q.as_dtype(Dtype::Float32)?;
-    let scores = q.matmul(&k.transpose_axes(&[0, 1, 3, 2])?)?;
-    let mut scores = multiply(&scores, Array::from_slice(&[scale()], &[1]))?;
-    if let Some(m) = mask {
-        scores = add(&scores, m)?;
-    }
-    Ok(softmax_axis(&scores, -1, true)?.matmul(v)?)
-}
-
 /// The tiles, masks and head groups of `attend_grouped_fp32`. The result stays in FP32 if `wide`.
 fn grouped(o: &Operands, route: Route, wide: bool) -> Result<Array> {
     let (rows, width) = (o.q.shape()[2], o.k.shape()[2]);
@@ -181,7 +169,7 @@ fn grouped(o: &Operands, route: Route, wide: bool) -> Result<Array> {
                 .map(|m| group(&broadcast_to(m, &[1, HEADS, r, n])?, n))
                 .transpose()?;
             let y = match product {
-                true => tile_product(&q, k, v, m.as_ref())?,
+                true => AttentionOp::probe_product_fp32(&q, k, v, scale(), m.as_ref())?,
                 false => {
                     let q = q.as_dtype(Dtype::Float32)?;
                     AttentionOp::gemv_fp32_bhsd(&q, k, v, scale(), true, m.as_ref())?
