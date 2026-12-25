@@ -109,6 +109,7 @@ fn run(selection: &str) {
     .unwrap();
     let base = provider.glimmer_base().unwrap();
     assert_eq!(provider.glimmer_mode(), Some(mode));
+    super::glimmer_proof::decodes_by_row(&provider);
     let (layers, vision) = provider.glimmer_residency().unwrap();
     assert_eq!(
         (layers, vision),

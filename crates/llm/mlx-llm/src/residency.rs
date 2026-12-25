@@ -850,6 +850,11 @@ impl SequentialStack {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn layer_plan(&self) -> &LayerPlan {
+        &self.plan
+    }
+
     pub(crate) fn max_layers(&self) -> usize {
         self.max_layers
     }
