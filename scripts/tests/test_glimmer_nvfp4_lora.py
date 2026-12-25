@@ -12,6 +12,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -385,6 +386,71 @@ class Request(unittest.TestCase):
                     rehearsal=False, marker_created=created, marker_exists=True, kinds_missing=False, may_repeat=False))
             self.assertTrue(controller.repeat(request(rehearsal=True), out, ledger, files, None, second)['may_repeat'])
 
+    def test_the_job_stops_grades_and_publishes_as_the_document_says(self):
+        """The whole job with a stand-in for the guarded child."""
+        def run(rehearsal=False, rehearsed=True, missing=None, report=None, mark=True):
+            document = dict(request=request(rehearsal=rehearsal), source=dict(revision=SOURCE), files=controller.closure(), policy={}, model={})
+            with tempfile.TemporaryDirectory() as tmp:
+                temp = Path(tmp)
+                ledger = temp / 'ledger'
+                ledger.mkdir()
+                passed = controller.rehearsal_path(ledger, document['files'])
+                if rehearsed:
+                    passed.write_text('{}')
+
+                def child(argv, *args, **kwargs):
+                    paths, out = json.loads(Path(argv[-2]).read_bytes()), Path(argv[-1])
+                    if missing:
+                        (out / 'missing.json').write_text(json.dumps(missing))
+                        return {}
+                    if mark:
+                        Path(paths['marker']).write_text(json.dumps(paths['run']))
+                    (out / 'device.json').write_text('{}')
+                    (out / 'report.json').write_text(json.dumps(report or dict(places=passing(), missing=[])))
+                    return {}
+                environment = {'RUNNER_TEMP': tmp, 'GITHUB_STEP_SUMMARY': str(temp / 'summary.md'),
+                               'GLIMMER_NVFP4_LORA_PLAN_SHA256': controller.quant.plan_sha256(document)}
+                with (mock.patch.object(controller, 'os', SimpleNamespace(name='nt', environ=environment)),
+                      mock.patch.multiple(controller, require_caller=mock.DEFAULT, verify_execution=mock.DEFAULT, runner_hub_cache=mock.DEFAULT,
+                                          load_policy=mock.DEFAULT, checkout=lambda *args: (7, 1), offline_environment=dict,
+                                          plan=lambda *args: document, guarded=mock.DEFAULT) as fakes,
+                      mock.patch.object(controller.custody, 'parent', return_value=ledger), mock.patch.object(controller.quant, 'stage', return_value=temp),
+                      mock.patch.object(controller.quant, 'verify_source_bytes')):
+                    fakes['guarded'].side_effect = child
+                    try:
+                        controller.execute(document)
+                        error = None
+                    except ValueError as caught:
+                        error = str(caught)
+                    out = temp / f'{controller.SELECTION}-7-1'
+                    result = {path.name: json.loads(path.read_bytes()) for path in out.glob('*.json')}
+                    return error, result, fakes['guarded'].called, passed.exists()
+        error, files, _, _ = run()
+        self.assertEqual((error, files['receipt.json']['accepted'], files['receipt.json']['failures']), (None, True, []))
+        # Without a passed rehearsal the child never starts.
+        error, files, started, _ = run(rehearsed=False)
+        self.assertRegex(error, 'needs a passed rehearsal')
+        self.assertEqual((started, files['repeat.json']['may_repeat']), (False, True))
+        error, files, _, _ = run(missing=['full sum-bf16 k prompt rows'])
+        self.assertEqual(error, 'no required place, nothing was graded: full sum-bf16 k prompt rows')
+        self.assertNotIn('receipt.json', files)
+        self.assertEqual((files['repeat.json']['kinds_missing'], files['repeat.json']['may_repeat']), (True, False))
+        # The operands named a kind that the verdict finds required.
+        error, files, _, _ = run(report=dict(places=passing(), missing=['full sum-bf16 k prompt rows']))
+        self.assertRegex(error, 'disagree')
+        self.assertNotIn('receipt.json', files)
+        error, files, _, _ = run(mark=False)
+        self.assertRegex(error, 'without its marker')
+        refused = passing()
+        place = next(name for name, row in refused['full'].items() if 'o.residual' in row['reference'])
+        refused['full'][place]['reference']['o.residual'][0] = 1
+        for rehearsal in (False, True):
+            error, files, _, passed = run(rehearsal=rehearsal, report=dict(places=refused, missing=[]))
+            self.assertRegex(error, 'the check failed 1 times: reference full')
+            self.assertEqual((files['receipt.json']['accepted'], files['repeat.json']['may_repeat'], passed), (False, rehearsal, not rehearsal))
+        error, files, _, passed = run(rehearsal=True, rehearsed=False)
+        self.assertEqual((error, files['receipt.json']['accepted'], passed), (None, True, True))
+
     def test_only_a_refused_correct_step_fails_a_rehearsal(self):
         found = ['native full x: 1 of 2 values refused', 'reference full x: 1 of 2 values refused', 'accepted full x: 0 of 2', 'no required place: full']
         self.assertEqual(controller.blockers(request(rehearsal=True), found), found[:2])
@@ -413,7 +479,9 @@ class Request(unittest.TestCase):
         self.assertIn('crates/llm/testdata/glimmer/reference_inputs.json', opened)
         self.assertEqual(opened - set(files), set())
         for name in ('.github/requirements/real-weights-sensenova-loop-reference-windows-x64-py312.txt',
-                     'crates/llm/testdata/glimmer/geometry_image_patches.bin', 'crates/llm/testdata/glimmer/geometry_video_patches.bin'):
+                     'crates/llm/testdata/glimmer/geometry_image_patches.bin', 'crates/llm/testdata/glimmer/geometry_video_patches.bin',
+                     'crates/llm/candle-llm/tests/nvfp4_gemv.rs', 'scripts/tests/test_glimmer_nvfp4_lora.py', tables.DOCUMENT,
+                     '.github/workflows/glimmer-nvfp4-lora-reference.yml'):
             self.assertIn(name, files)
 
     def test_registered_caller(self):
@@ -540,6 +608,28 @@ class Synthetic(unittest.TestCase):
         calls = []
         result = grade(False, check_probe=lambda *args: None, check_capture=lambda *args: calls.append(args[3]))
         self.assertEqual((result['missing'], calls), (names, list(tables.ADAPTERS)))
+
+    def test_only_the_reference_run_is_told_to_stop(self):
+        child, plan = self.child, dict(policy=dict(cudaDeviceUuid='GPU-' + '0'*8 + '-0000-0000-0000-' + '0'*12, childGpuCapBytes=1),
+                                       model=dict(live_tensor_bytes=0), bf16_model={}, source=dict(revision=SOURCE))
+        fake = mock.MagicMock(__version__='2.11.0+cu130')
+        fake.cuda.device_count.return_value, fake.cuda.get_allocator_backend.return_value = 1, 'native'
+        fake.cuda.get_device_properties.return_value = SimpleNamespace(uuid=SimpleNamespace(bytes=bytes(16)), total_memory=1, name='x')
+        fake.cuda.get_device_capability.return_value, fake.cuda.memory_allocated.return_value = (12, 0), 0
+        environment = dict(GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_ACTIONS='true', CUDA_VISIBLE_DEVICES=plan['policy']['cudaDeviceUuid'])
+        for rehearsal in (False, True):
+            with (tempfile.TemporaryDirectory() as tmp, mock.patch.object(child, 'os', SimpleNamespace(name='nt', environ=environment)),
+                  mock.patch.object(child, 'torch', fake), mock.patch.object(child.tables, 'generate', return_value=tables.FULL_DIGEST),
+                  mock.patch.object(child, 'random_model', return_value=(1, 2, 3)), mock.patch.object(child.quant, 'checkpoint', return_value=(1, 2, 3, 4, 5)),
+                  mock.patch.object(child.Capture, 'project', create=True), mock.patch.object(child.adapted.AdaptedReference, 'project'),
+                  mock.patch.object(child, 'grade', return_value=dict(missing=['kind'])) as grade):
+                out = Path(tmp)
+                (out / 'plan').write_text(json.dumps(plan | dict(request=dict(rehearsal=rehearsal))))
+                (out / 'paths').write_text(json.dumps(dict(snapshot=tmp, marker=tmp, run={})))
+                child.main(out / 'plan', out / 'paths', out)
+                self.assertIs(grade.call_args.kwargs['stop'], not rehearsal)
+                self.assertEqual(json.loads((out / 'missing.json').read_bytes()), ['kind'])
+                self.assertFalse((out / 'report.json').exists())
 
     def test_the_operands_decide_as_the_graded_run_does(self):
         seen, missing = [], self.child.tables.missing
