@@ -15,20 +15,17 @@
 //! run in ten about 4% of the time. The cap is rounded down to 32 MiB, the step in which the pool grows.
 //! This does not replace the rule that the pool stays within the price.
 //!
-//! **Cause of the spread.** [`SETTINGS`] each run both cases in [`REPEATS`] processes, in
-//! alternating order. Each is the product but for one thing. The test fails only for a missing
+//! **Cause of the spread.** Run 51852278743 gave every process the same peak once the three
+//! [`REUSE`] attributes of the pool were off. [`SETTINGS`] run both cases in [`REPEATS`] processes
+//! each, in alternating order, to say which of them it takes. The test fails only for a missing
 //! result, other bits or a setup that is not the one of the setting.
-//! - `product` is the product. A Glimmer load turns CUDA graphs off and so gets the NULL stream of
-//!   the device. With one peak per case it does not show the spread, and the other settings then
-//!   say nothing.
-//! - `own` gives the model a stream of its own (`CANDLE_LLM_CUDA_STREAM=own`).
-//! - `blocking` makes every launch wait for the GPU (`CUDA_LAUNCH_BLOCKING=1`). If it has one peak
-//!   per case and `product` has several, the spread comes from how far the GPU is behind the host. If
-//!   it has several too, something else varies between the processes.
-//! - `ordered` turns off the three ways in which the pool reuses memory that was freed on another
-//!   stream. One peak per case blames them.
-//! - `waiting` waits for the GPU after every tile of a layer. It is a possible change of the
-//!   product if every peak is within the price; its times say what it costs.
+//! - `follow`, `opportunistic` and `internal` each turn off one of them, in the order of [`REUSE`],
+//!   for the whole process. One peak per case says that this one is enough. NVIDIA names
+//!   opportunistic reuse as a source of variation between runs and describes the other two for
+//!   memory freed on another stream, which this process does not have.
+//! - `scoped` turns opportunistic reuse off for each request and on again after it, as the product
+//!   could. If it has several peaks and `opportunistic` one, what happens outside the requests
+//!   matters too.
 use super::*;
 use candle_core::cuda_backend::cudarc::cublas::sys::cublasGetMathMode;
 use candle_core::cuda_backend::cudarc::driver::{sys, CudaContext};
@@ -46,7 +43,7 @@ const BLOCKING: &str = "CUDA_LAUNCH_BLOCKING";
 const STEP: u64 = POOL_STEP as u64;
 const ROUNDS: usize = 30;
 const REPEATS: usize = 8;
-const SETTINGS: [&str; 5] = ["product", "own", "blocking", "ordered", "waiting"];
+const SETTINGS: [&str; 4] = ["follow", "opportunistic", "internal", "scoped"];
 const CASES: [&str; 2] = [
     "17161-draft-restored",
     "17161-draft-captures-adapted-packed",
@@ -88,15 +85,41 @@ const REUSE: [sys::CUmemPool_attribute; 3] = [
     sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_REUSE_ALLOW_INTERNAL_DEPENDENCIES,
 ];
 
-/// Turn off every way of [`REUSE`] for the current pool of the device.
-fn reuse_in_order(pool: &MemPool) {
-    for which in REUSE {
-        let mut off = 0i32;
-        // SAFETY: the pool is live, and these attributes are one `int`.
-        unsafe { sys::cuMemPoolSetAttribute(pool.raw(), which, (&mut off as *mut i32).cast()) }
+/// Turn one way of [`REUSE`] on or off for the current pool of the device.
+fn set_reuse(pool: &MemPool, which: sys::CUmemPool_attribute, on: bool) {
+    let mut value = i32::from(on);
+    // SAFETY: the pool is live, and these attributes are one `int`.
+    unsafe { sys::cuMemPoolSetAttribute(pool.raw(), which, (&mut value as *mut i32).cast()) }
+        .result()
+        .unwrap();
+}
+
+/// Which ways of [`REUSE`] are on.
+fn reuse(pool: &MemPool) -> [i32; 3] {
+    REUSE.map(|which| {
+        let mut on = 0i32;
+        // SAFETY: as in [`set_reuse`].
+        unsafe { sys::cuMemPoolGetAttribute(pool.raw(), which, (&mut on as *mut i32).cast()) }
             .result()
             .unwrap();
+        i32::from(on != 0)
+    })
+}
+
+/// Run `request` with the pool scope of a request and, if `scoped`, without opportunistic reuse.
+fn request<T>(device: &Device, scoped: bool, request: impl FnOnce() -> T) -> T {
+    if !scoped {
+        return request();
     }
+    let pool = MemPool::device_current(0).unwrap();
+    let kept = keep_pool(device).unwrap();
+    set_reuse(&pool, REUSE[1], false);
+    assert_eq!(reuse(&pool), [1, 0, 1]);
+    let result = request();
+    device.synchronize().unwrap();
+    set_reuse(&pool, REUSE[1], true);
+    drop(kept);
+    result
 }
 
 /// What a run really has, read back from the driver and cuBLAS: every setting is the product but
@@ -106,14 +129,7 @@ fn setup(device: &Device, setting: &str) -> serde_json::Value {
         panic!("expected CUDA")
     };
     let pool = MemPool::device_current(0).unwrap();
-    let reuse = REUSE.map(|which| {
-        let mut on = 0i32;
-        // SAFETY: as in [`reuse_in_order`].
-        unsafe { sys::cuMemPoolGetAttribute(pool.raw(), which, (&mut on as *mut i32).cast()) }
-            .result()
-            .unwrap();
-        i32::from(on != 0)
-    });
+    let reuse = reuse(&pool);
     let mut mode = u32::MAX;
     // SAFETY: the live handle writes one `u32` of flags.
     unsafe {
@@ -125,32 +141,30 @@ fn setup(device: &Device, setting: &str) -> serde_json::Value {
     .result()
     .unwrap();
     let null = cuda.cuda_stream().cu_stream().is_null();
-    let is = |name: &str| setting == name;
     let found = serde_json::json!({"stream": if null { "legacy" } else { "own" },
         "cublas_mode": mode, "reuse": reuse,
-        "launch_blocking": std::env::var(BLOCKING).ok(),
-        "waits": crate::glimmer_phases::waits_after_tiles()});
-    let reused = [i32::from(!is("ordered")); 3];
-    let expected = serde_json::json!({"stream": if is("own") { "own" } else { "legacy" },
-        "cublas_mode": 16, "reuse": reused,
-        "launch_blocking": is("blocking").then_some("1"), "waits": is("waiting")});
+        "launch_blocking": std::env::var(BLOCKING).ok()});
+
+    let off = SETTINGS[..3].iter().position(|name| *name == setting);
+    let reused = [0, 1, 2].map(|at| i32::from(off != Some(at)));
+    let expected = serde_json::json!({"stream": "legacy", "cublas_mode": 16, "reuse": reused, "launch_blocking": null});
     assert_eq!(found, expected, "not the setup of {setting}");
     found
 }
 
 /// Run `case` twice and measure the second run.
-fn measured(device: &Device, case: Case, directory: &Path) -> serde_json::Value {
+fn measured(device: &Device, case: Case, scoped: bool, directory: &Path) -> serde_json::Value {
     crate::device::release_idle_memory(device);
     let path = directory.join("model.safetensors");
     let mut model = streamed_from(&path, &full_width_config(), device);
     let full = FullWidth::new(device);
     prepare(&mut model, case, false);
     let (price, planned) = full.price(&model, case);
-    let mut kept = full.kept(&model, case);
-    full.run(&model, case, &mut kept);
+    let mut kept = request(device, scoped, || full.kept(&model, case));
+    request(device, scoped, || full.run(&model, case, &mut kept));
     let seen = model.stream_observation().unwrap();
     let before = seen.passes();
-    let measured = full.measure(&model, case, &mut kept);
+    let measured = request(device, scoped, || full.measure(&model, case, &mut kept));
     assert_eq!(seen.passes() - before, planned);
     let bits = full.left(measured.ran).concat();
     let reference = std::fs::read(directory.join(format!("{}.bits", case.name()))).unwrap();
@@ -184,10 +198,9 @@ fn child(id: &str, directory: &Path) {
         return;
     }
     let (setting, which) = id.split_once('-').unwrap();
-    if setting == "ordered" {
-        reuse_in_order(&MemPool::device_current(0).unwrap());
+    if let Some(at) = SETTINGS[..3].iter().position(|name| *name == setting) {
+        set_reuse(&MemPool::device_current(0).unwrap(), REUSE[at], false);
     }
-    let _waiting = (setting == "waiting").then(crate::glimmer_phases::wait_after_tiles);
     let setup = setup(&device, setting);
     let names = match which.parse::<usize>() {
         Ok(run) if run % 2 == 0 => CASES.to_vec(),
@@ -197,7 +210,9 @@ fn child(id: &str, directory: &Path) {
     let results: Vec<_> = names
         .into_iter()
         .map(|name| {
-            let ran = std::panic::catch_unwind(|| measured(&device, case(name), directory));
+            let ran = std::panic::catch_unwind(|| {
+                measured(&device, case(name), setting == "scoped", directory)
+            });
             let mut result = ran.unwrap_or_else(|panic| {
                 let text = panic.downcast_ref::<String>().cloned();
                 serde_json::json!({"case": name, "error": text.unwrap_or_default()})
@@ -237,7 +252,7 @@ impl Parent {
             .args(["--exact", &self.test, "--nocapture", "--include-ignored"])
             .env(CHILD, id)
             .env(DIRECTORY, self.directory.path());
-        set_up(&mut child, id.split('-').next().unwrap(), cap);
+        set_up(&mut child, cap);
         if cfg!(feature = "model-inference-proof") {
             let name = format!("{}#child={id}", self.test);
             child.env("MODEL_INFERENCE_CASE_FQN", name);
@@ -253,16 +268,10 @@ impl Parent {
     }
 }
 
-/// Give `child` the environment of a setting. Nothing that this process inherited may change it.
-fn set_up(child: &mut Command, setting: &str, cap: Option<u64>) {
+/// Take from `child` whatever this process inherited that would change its device or its pool.
+fn set_up(child: &mut Command, cap: Option<u64>) {
     for inherited in [CAP, STREAM, BLOCKING, proof_pool::ENV] {
         child.env_remove(inherited);
-    }
-    if setting == "own" {
-        child.env(STREAM, "own");
-    }
-    if setting == "blocking" {
-        child.env(BLOCKING, "1");
     }
     if let Some(cap) = cap {
         child.env(CAP, cap.to_string());
@@ -270,29 +279,22 @@ fn set_up(child: &mut Command, setting: &str, cap: Option<u64>) {
 }
 
 #[test]
-fn every_setting_reaches_its_process() {
-    let run = |setting, cap| {
+fn no_process_inherits_a_setting() {
+    for cap in [None, Some(64)] {
         let mut child = Command::new("child");
-        // As if inherited.
         for name in [CAP, STREAM, BLOCKING, proof_pool::ENV] {
             child.env(name, "inherited");
         }
-        set_up(&mut child, setting, cap);
-        [CAP, STREAM, BLOCKING, proof_pool::ENV].map(|name| {
+        set_up(&mut child, cap);
+        let seen = [CAP, STREAM, BLOCKING, proof_pool::ENV].map(|name| {
             let (_, value) = child.get_envs().find(|(key, _)| *key == name).unwrap();
             value.map(|value| value.to_str().unwrap().to_owned())
-        })
-    };
-    let is = |value: &str| Some(value.to_owned());
-    for setting in SETTINGS {
-        let expected = match setting {
-            "own" => [None, is("own"), None, None],
-            "blocking" => [None, None, is("1"), None],
-            _ => [None, None, None, None],
-        };
-        assert_eq!(run(setting, None), expected, "{setting}");
+        });
+        assert_eq!(
+            seen,
+            [cap.map(|cap: u64| cap.to_string()), None, None, None]
+        );
     }
-    assert_eq!(run("capped", Some(64)), [is("64"), None, None, None]);
 }
 
 /// The child process that this one is, if any.
@@ -342,10 +344,10 @@ fn glimmer_streamed_prefill_fits_the_edge_of_admission_on_cuda() {
 
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
-fn glimmer_streamed_pool_growth_under_five_settings_on_cuda() {
+fn glimmer_streamed_pool_growth_by_reuse_on_cuda() {
     if let Some(id) = is_child() {
         #[cfg(feature = "model-inference-proof")]
-        println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::streamed::timing::glimmer_streamed_pool_growth_under_five_settings_on_cuda#child={id}");
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::streamed::timing::glimmer_streamed_pool_growth_by_reuse_on_cuda#child={id}");
         return;
     }
     let parent = Parent::new();
@@ -382,5 +384,5 @@ fn glimmer_streamed_pool_growth_under_five_settings_on_cuda() {
     assert!(wrong.is_empty(), "no result or other bits: {wrong:?}");
 
     #[cfg(feature = "model-inference-proof")]
-    println!("\nMODEL_INFERENCE_PARENT_COMPLETED provider::glimmer::tests::streamed::timing::glimmer_streamed_pool_growth_under_five_settings_on_cuda");
+    println!("\nMODEL_INFERENCE_PARENT_COMPLETED provider::glimmer::tests::streamed::timing::glimmer_streamed_pool_growth_by_reuse_on_cuda");
 }

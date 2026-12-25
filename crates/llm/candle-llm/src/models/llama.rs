@@ -3602,8 +3602,6 @@ impl CausalLm {
                             narrowing: MaskNarrowing::Causal,
                         };
                         *h = layer.forward(&x, cos, sin, AttnMask::Causal, &mut state)?;
-                        #[cfg(all(test, feature = "model-inference-proof"))]
-                        crate::glimmer_phases::after_tile(&self.device)?;
                         match &mut prompt.after {
                             Some(after) => after(i, t, h, prompt.cache),
                             None => Ok(()),
