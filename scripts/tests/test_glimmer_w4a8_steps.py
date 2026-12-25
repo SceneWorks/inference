@@ -210,6 +210,8 @@ class Protocol(unittest.TestCase):
                     ('lacks a layer', lambda r, s: r['cases']['long'].pop('51')),
                     ('lacks a case', lambda r, s: r['cases'].pop('window')),
                     ('identity', lambda r, s: r.update(accepted=False)),
+                    # A receipt from before every layer and the head were checked.
+                    ('identity', lambda r, s: r.update(schema='glimmer-w4a8-steps-v1')),
                     ('identity', lambda r, s: r.update(mode='w4a8-bf16kv' if q4 else 'w4a8-q4kv'))):
                 with self.subTest(message), self.assertRaisesRegex(ValueError, message):
                     ctrl.components.verify_report(plan, edit(change), 'd'*64, None)
@@ -315,6 +317,11 @@ class Protocol(unittest.TestCase):
                 else:
                     steps.main(*args)
                     self.assertTrue(json.loads(path.read_bytes())['accepted'])
+                    # Layer 20 is captured for the short case only, but its attention kind counts too.
+                    other = deepcopy(text)
+                    other['text_config']['layer_types'][20] = 'full_attention'
+                    with self.assertRaisesRegex(ValueError, 'another attention kind'):
+                        steps.main(*args[:4], (other, {}, {}, None, None), *args[5:])
 
     @unittest.skipUnless(all(importlib.util.find_spec(name) for name in ("torch", "numpy", "safetensors")), "needs PyTorch")
     def test_synthetic_arithmetic_in_its_own_process(self):
