@@ -459,6 +459,7 @@ impl DFlash2Draft {
             ));
         }
         draft.official = Some(verified.identity().clone());
+        draft.read_in_place();
         w.materialize_groups(&draft.param_groups())
             .map_err(tensors)?;
         verified.ensure_unchanged().map_err(refused)?;
@@ -552,6 +553,31 @@ impl DFlash2Draft {
             identity: OnceLock::new(),
             official: None,
         })
+    }
+
+    /// Let the packed INT4 matrices of a block and of the context rows of one step be read in place. A
+    /// prompt's context has more rows and keeps its unpacked tiles.
+    fn read_in_place(&mut self) {
+        let rows = self.cfg.block_size;
+        let bodies = self.layers.iter_mut().map(|l| &mut l.body);
+        for p in bodies
+            .flat_map(|b| {
+                [
+                    &mut b.q_proj,
+                    &mut b.k_proj,
+                    &mut b.v_proj,
+                    &mut b.o_proj,
+                    &mut b.gate_proj,
+                    &mut b.up_proj,
+                    &mut b.down_proj,
+                ]
+            })
+            .chain([&mut self.fc])
+        {
+            if let Projection::Native(mlx_layers::NativeProjection::GlimmerInt4(p)) = p {
+                p.read_in_place(rows);
+            }
+        }
     }
 
     /// Lightweight immutable identity fingerprint for prefix-cache isolation.

@@ -977,3 +977,37 @@ fn split_block_rows_on_metal_round_once() {
         }
     });
 }
+
+/// The seven packed matrices of every layer and the context's are read in place, for a block of rows.
+#[test]
+fn every_packed_matrix_is_read_in_place() -> Result<()> {
+    use core_llm::glimmer::int4::Execution;
+    use mlx_layers::{glimmer_int4::Packed, NativeProjection};
+    let mut draft = tiny_draft_with(tiny_config(), None);
+    let table = || Array::zeros::<half::f16>(&[2, 1]);
+    let operands = [Array::zeros::<u8>(&[2, 128])?, table()?, table()?];
+    let packed = Packed::synthetic(Execution::W4A16, operands);
+    fn matrices(draft: &mut DFlash2Draft) -> Vec<&mut Projection> {
+        let mut out = vec![&mut draft.fc];
+        for l in &mut draft.layers {
+            let b = &mut l.body;
+            out.extend([&mut b.q_proj, &mut b.k_proj, &mut b.v_proj, &mut b.o_proj]);
+            out.extend([&mut b.gate_proj, &mut b.up_proj, &mut b.down_proj]);
+        }
+        out
+    }
+    for p in matrices(&mut draft) {
+        *p = Projection::Native(NativeProjection::GlimmerInt4(Box::new(packed.clone())));
+    }
+    draft.read_in_place();
+    let rows = matrices(&mut draft).into_iter().map(|p| match p {
+        Projection::Native(NativeProjection::GlimmerInt4(p)) => p.rows_in_place(),
+        _ => 0,
+    });
+    assert_eq!(rows.collect::<Vec<_>>(), [draft_block(); 15]);
+    Ok(())
+}
+
+fn draft_block() -> usize {
+    tiny_config().block_size
+}
