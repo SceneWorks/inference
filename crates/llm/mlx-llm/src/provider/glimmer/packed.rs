@@ -198,29 +198,32 @@ pub(in crate::provider) fn step_parts(rows: u64, keys: u64) -> Option<[u64; 4]> 
     Some([widened, outgrown, window, rest])
 }
 
+/// The scratch of one packed product of an MLX Q8 prefill piece of `rows` rows.
+///
+/// The MLP expansion has the largest output and group table. The existing decoder estimate owns the
+/// BF16 activations and KV.
+pub(super) fn q8_product_bytes(rows: u64) -> Option<u64> {
+    let [h, n] = [g::HIDDEN_SIZE, g::INTERMEDIATE_SIZE].map(|n| n as u64);
+    let table = checked_product([h / g::q8::MLX_GROUP_SIZE as u64, n, 2, 4])?;
+    let limit = mlx_layers::glimmer_q8::VECTOR_ROWS as u64;
+    let activations = checked_product([rows.min(limit), checked_sum([h, n])?, 4])?;
+    // Allow for flattening non-contiguous BF16 inputs and reassembling
+    // the narrowed outputs if a batch spans several vector windows.
+    let reshape = checked_product([rows, if rows > limit { h + n } else { h }, 2])?;
+    checked_sum([table, activations, reshape])
+}
+
 /// Price the peak bounded weight tile, activation conversion and online
 /// attention intermediates in addition to the ordinary BF16 decoder. On MLX Q8
 /// this is a prefill piece's; [`step_workspace`] prices a step.
 pub(in crate::provider) fn workspace(mode: Mode, active: usize, keys: u64) -> Option<u64> {
     if mode == Mode::MlxQ8 {
-        let h = g::HIDDEN_SIZE as u64;
-        let n = g::INTERMEDIATE_SIZE as u64;
-        // The MLP expansion has the largest output and group table. In a
-        // prefill each projection materializes its narrowed output before the
-        // next call. The existing decoder estimate owns the BF16 activations
-        // and KV.
-        let table = checked_product([h / g::q8::MLX_GROUP_SIZE as u64, n, 2, 4])?;
+        // A piece also leaves one product unfinished while it builds the next.
+        // `glimmer_q8_unfinished_products_fit_the_price` counts that one.
         let rows = active as u64;
-        let limit = mlx_layers::glimmer_q8::VECTOR_ROWS as u64;
-        let activations = checked_product([rows.min(limit), checked_sum([h, n])?, 4])?;
-        // Allow for flattening non-contiguous BF16 inputs and reassembling
-        // the narrowed outputs if a batch spans several vector windows.
-        let reshape = checked_product([rows, if rows > limit { h + n } else { h }, 2])?;
         let [heads, kv_heads, dim] = [g::NUM_HEADS, g::KV_HEADS, g::HEAD_DIM].map(|n| n as u64);
         return checked_sum([
-            table,
-            activations,
-            reshape,
+            q8_product_bytes(rows)?,
             mlx_layers::attention::grouped_fp32_workspace(rows, keys, heads, kv_heads, dim)?,
         ]);
     }

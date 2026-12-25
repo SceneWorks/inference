@@ -589,7 +589,8 @@ fn q8_words(n: i32, k: i32) -> Array {
 fn verify_q8_rows() -> crate::Result<()> {
     use mlx_layers::{
         attention::{AttentionOp, AttnMask},
-        glimmer_q8::{decoder_projection, one_row, prefill_projection},
+        exec_policy::Unfinished,
+        glimmer_q8::{decoder_projection, one_row, prefill_projection, PRODUCTS_AHEAD},
         AdaptableLinear, Projection, QuantizedLinear,
     };
     use mlx_rs::ops::{concatenate_axis, indexing::TryIndexOp};
@@ -620,6 +621,7 @@ fn verify_q8_rows() -> crate::Result<()> {
         crate::Result::Ok(())
     };
 
+    let mut ahead = Unfinished::new(PRODUCTS_AHEAD);
     let hidden = g::HIDDEN_SIZE as i32;
     let (heads, inter) = (4096, 19_968);
     let dense = |n: i32, k: i32| noise(&[n, k], BF16);
@@ -677,7 +679,7 @@ fn verify_q8_rows() -> crate::Result<()> {
             name,
             &decoder_projection(&p, &x)?,
             &[step(0)?, step(1)?],
-            &prefill_projection(&p, &x)?,
+            &prefill_projection(&p, &x, &mut ahead)?,
             1,
         )?;
         let x = noise(&[4, 1, k], BF16)?;
@@ -690,7 +692,7 @@ fn verify_q8_rows() -> crate::Result<()> {
                 &format!("{name}, group of {group}"),
                 &decoder_projection(&p, &x)?,
                 &steps[..group as usize],
-                &prefill_projection(&p, &x)?,
+                &prefill_projection(&p, &x, &mut ahead)?,
                 0,
             )?;
         }
@@ -700,15 +702,15 @@ fn verify_q8_rows() -> crate::Result<()> {
         words, scales, biases, 32, 8, None, BF16,
     )?);
     // The first piece of a prompt, and short last ones. A piece repeats its bits
-    // wherever its rows lie in a buffer.
+    // wherever its rows lie in a buffer, and with or without a wait after each product.
     for rows in [1, 57, 128] {
         let x = noise(&[1, rows + 3, hidden], BF16)?;
         let inside = x.try_index((.., 3.., ..))?;
         let alone = Array::from_slice(&to_f32_host(&inside)?, &[1, rows, hidden]).as_dtype(BF16)?;
         check(
             &format!("packed prefill piece of {rows}"),
-            &prefill_projection(&head, &inside)?,
-            &[prefill_projection(&head, &alone)?],
+            &prefill_projection(&head, &inside, &mut ahead)?,
+            &[prefill_projection(&head, &alone, &mut Unfinished::new(0))?],
             &decoder_projection(&head, &alone)?,
             1,
         )?;
@@ -728,7 +730,7 @@ fn verify_q8_rows() -> crate::Result<()> {
                 &format!("head, {name} of {rows}"),
                 &decoder_projection(&head, &x)?.reshape(&[rows, 1, heads])?,
                 &steps[..rows as usize],
-                &prefill_projection(&head, &x)?,
+                &prefill_projection(&head, &x, &mut ahead)?,
                 0,
             )?;
         }

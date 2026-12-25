@@ -1367,6 +1367,58 @@ mod tests {
         }
     }
 
+    /// A piece of an MLX Q8 prompt holds the scratch of [`PRODUCTS_AHEAD`] unfinished products beside the
+    /// one that it builds, and their BF16 outputs until it waits for them. The price has room for a
+    /// window of unfinished layers and for the grouped attention. A piece needs neither: it waits for
+    /// the product before the last, and its attention reads K/V in place. A streamed pass keeps its
+    /// pieces' rows in the first room, so the products must fit in what those leave. One layer's
+    /// activations, K/V and adapter work have their own bytes in every price.
+    ///
+    /// A request of fewer than three tokens also has the room of the full local windows, which it
+    /// cannot fill.
+    ///
+    /// [`PRODUCTS_AHEAD`]: mlx_layers::glimmer_q8::PRODUCTS_AHEAD
+    #[test]
+    fn glimmer_q8_unfinished_products_fit_the_price() {
+        use mlx_layers::glimmer_q8::PRODUCTS_AHEAD;
+        let raw = serde_json::from_str(include_str!(
+            "../../../../contracts/core-llm/src/glimmer/config.json"
+        ))
+        .unwrap();
+        let cfg = ModelConfig::from_json(&raw).unwrap();
+        let mut runtime = Runtime::tiny_staged();
+        for adapter in [None, Some(Memory::of_row(1000))] {
+            runtime.adapter_memory = adapter;
+            let mut least = u64::MAX;
+            for prompt in (3..=CUT).chain([8_576, 17_161, 51_456, g::MAX_POSITION_EMBEDDINGS - 1]) {
+                let rows = prefill_rows(prompt, 0);
+                let price = |layers, packed| {
+                    let geometry = LlmMemoryGeometry {
+                        layers,
+                        ..proof_geometry()
+                    };
+                    let total = prompt as u64 + 1;
+                    phase_bytes(&cfg, total, rows, geometry, 0, 0, Some(&runtime), packed).unwrap()
+                };
+                let full = price(
+                    g::NUM_LAYERS as u64,
+                    packed::workspace(g::source::Mode::MlxQ8, rows, prompt as u64 + 1).unwrap(),
+                );
+                let products = PRODUCTS_AHEAD as u64 + 1;
+                let outputs = products * (rows * g::INTERMEDIATE_SIZE * 2) as u64;
+                let scratch = products * packed::q8_product_bytes(rows as u64).unwrap() + outputs;
+                for taps in [0, 5] {
+                    // The rows of a streamed pass. A resident one holds a single piece's.
+                    let held = prompt.min(streamed_rows(taps)) * 2 * g::HIDDEN_SIZE * (1 + taps);
+                    let need = price(1, scratch) + held as u64;
+                    assert!(need <= full, "{prompt} {taps}: {need} > {full}");
+                    least = least.min(full - need);
+                }
+            }
+            println!("{} MB free", least / 1_000_000);
+        }
+    }
+
     #[test]
     fn glimmer_q8_snapshots_end_on_cuts_outside_the_media() {
         let frame = ImageRef {
