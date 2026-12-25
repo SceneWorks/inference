@@ -114,11 +114,14 @@ def require_every_kind(out):
         raise ValueError('no required place, nothing was graded: ' + '; '.join(json.loads(path.read_bytes())))
 
 
-def repeat(request, out, marked):
-    """Section 9: whether this run may be repeated. The same operands leave the same kinds without a required place."""
-    kinds = (out / 'missing.json').exists()
-    return dict(rehearsal=request['rehearsal'], marker_created=marked, kinds_missing=kinds,
-                may_repeat=request['rehearsal'] or not (marked or kinds))
+def repeat(request, out, ledger, files, marker, run):
+    """Section 9: whether this run may be repeated. The same operands leave the same kinds without a required place.
+
+    The marker of another run forbids it too, whether that run ended before this one started or won the race.
+    """
+    kinds, spent = (out / 'missing.json').exists(), marker_path(ledger, files).exists()
+    return dict(rehearsal=request['rehearsal'], marker_created=used_up(marker, run), marker_exists=spent, kinds_missing=kinds,
+                may_repeat=request['rehearsal'] or not (spent or kinds))
 
 
 def plan(request, source):
@@ -242,7 +245,7 @@ def execute(document):
             write_unaccepted_record(failure, kind=SELECTION, coordinate=coordinate, error=error)
         else:
             write(failure, dict(accepted=False, kind=SELECTION, coordinate=coordinate, failure=type(error).__name__, message=str(error)[:2000]))
-        write(out / 'repeat.json', repeat(request, out, used_up(marker, run)))
+        write(out / 'repeat.json', repeat(request, out, ledger, files, marker, run))
         raise
     finally:
         for name in ('capture', 'full-adapter'):

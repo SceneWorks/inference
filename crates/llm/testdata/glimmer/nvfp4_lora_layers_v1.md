@@ -510,7 +510,7 @@ of residual to base for each target.
 
 The reference run happens **once** for each version of this document. The child creates a marker on the runner before it grades the first model value. Only one process can create it: a second job that started at the same time stops there. No job starts while the marker exists. If a correct step is refused or a broken version is accepted, the check is rejected as written. No bound, position, seed or control changes. The next step is a new version with a new review.
 
-**A crash.** A run that stopped before it created the marker may be repeated, unless it stopped for a missing kind; `repeat.json` says which case holds. A crash after the marker uses up the run, whatever its cause. The check is then not accepted, the finished places are published, and the next step is a new version of this document
+**A crash.** A run that stopped before it created the marker may be repeated, unless it stopped for a missing kind or the marker of another run exists; `repeat.json` says which case holds. A crash after the marker uses up the run, whatever its cause. The check is then not accepted, the finished places are published, and the next step is a new version of this document
 with a review, even if nothing in the method needs to change. That review sees the published places.
 
 ## 10. What native code must export
@@ -555,6 +555,7 @@ After a refusal:
 4. If the only failure is a broken version that was accepted, native code is not shown to be wrong, but the component does not pass either.
 5. There is no second-input confirmation, because no limit here comes from a sample.
 
-The native job checks the required places in the same way before it grades. If a kind has none there, nothing is graded, the component does not pass, and the next step is a new version of this document.
+The native job checks the required places in the same way before it grades. If a kind has none there, nothing is graded and the component does not pass. Wrong native activations can cause this, because their sums may cancel strongly.
+So step 2 applies here too: either a defect in the native code is found, shown to cause it, fixed and reviewed, or a new version of this document is reviewed and locked.
 
 Any other run that stopped before it graded any value may be repeated, with the cause recorded.

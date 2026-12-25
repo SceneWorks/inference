@@ -359,16 +359,31 @@ class Request(unittest.TestCase):
 
     def test_a_stop_for_a_missing_kind_publishes_names_only_and_may_not_be_repeated(self):
         with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp)
+            out, files = Path(tmp), controller.closure()
+
+            def repeat(**change):
+                return controller.repeat(request(**change), out, out, files, None, dict(run_id=1))
             controller.require_every_kind(out)
-            self.assertTrue(controller.repeat(request(), out, False)['may_repeat'])
-            self.assertFalse(controller.repeat(request(), out, True)['may_repeat'])
+            self.assertTrue(repeat()['may_repeat'])
             (out / 'missing.json').write_text(json.dumps(['full sum-bf16 k prompt rows', 'full sum-bf16 v prompt rows']))
             with self.assertRaisesRegex(ValueError, '^no required place, nothing was graded: full sum-bf16 k prompt rows; full sum-bf16 v prompt rows$'):
                 controller.require_every_kind(out)
-            self.assertEqual(controller.repeat(request(), out, False),
-                             dict(rehearsal=False, marker_created=False, kinds_missing=True, may_repeat=False))
-            self.assertTrue(controller.repeat(request(rehearsal=True), out, True)['may_repeat'])
+            self.assertEqual(repeat(), dict(rehearsal=False, marker_created=False, marker_exists=False, kinds_missing=True, may_repeat=False))
+            self.assertTrue(repeat(rehearsal=True)['may_repeat'])
+
+    def test_the_marker_of_any_run_forbids_another_one(self):
+        files, first, second = controller.closure(), dict(run_id=1), dict(run_id=2)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = ledger = Path(tmp)
+            path = controller.marker_path(ledger, files)
+            path.write_text(json.dumps(first))
+            # An earlier run left the marker, so the second stops before it has a path. Or it loses the race for the file.
+            with self.assertRaisesRegex(ValueError, 'used up'):
+                controller.unused(request(), ledger, files, ledger / 'work')
+            for run, marker, created in ((second, None, False), (second, path, False), (first, path, True)):
+                self.assertEqual(controller.repeat(request(), out, ledger, files, marker, run), dict(
+                    rehearsal=False, marker_created=created, marker_exists=True, kinds_missing=False, may_repeat=False))
+            self.assertTrue(controller.repeat(request(rehearsal=True), out, ledger, files, None, second)['may_repeat'])
 
     def test_only_a_refused_correct_step_fails_a_rehearsal(self):
         found = ['native full x: 1 of 2 values refused', 'reference full x: 1 of 2 values refused', 'accepted full x: 0 of 2', 'no required place: full']
@@ -690,6 +705,49 @@ class Synthetic(unittest.TestCase):
         exact = torch.tensor([midpoint - far*U for far in (640, 760, 840, 890)], dtype=torch.float64)
         with mock.patch.object(steps, 'REFUSAL', 1.):  # No allowance beyond the values within reach.
             self.assertEqual(self.check.rounding_limit(torch, exact, torch.ones_like(exact), 6656, self.check.W4A16)[0], 3)
+
+    def test_the_expected_count_uses_both_root_mean_squares(self):
+        # By hand, in units of u = 2^-24, for K = 19968, norm(p) = 1 and y = 1 + 2^-8 - 6006u, so y^2 = 1.007109:
+        #   rest: sqrt(19967*1.007109 + 19968/4) = 158.43, distance to the midpoint 1 + 2^-8: 6006 - 6*1.00355 = 5999.98
+        #   lean, W4A4: 312 instructions in one sum, mean(t^2) = 0.334938, mean(t*(1-t)) = 0.166665,
+        #     2*312*sqrt(0.334938*1.007109 + 0.166665*19968/19967) = 442.99, and ((158.43 + 442.99)/5999.98)^2 = 0.010048
+        #   lean, W4A16: 156 instructions in each of 8 sums, 0.0052585 and 0.0576421,
+        #     2*1248*sqrt(0.0052585*1.007109 + 0.0576421*19968/19967) = 626.2, and ((158.43 + 626.2)/5999.98)^2 = 0.01710
+        # Without the lean both would be 0.00070.
+        torch, y = self.torch, self.torch.tensor([1 + 2**-8 - 6006*U], dtype=self.torch.float64)
+        for chains, wanted, delta in ((self.check.W4A4, .010048, 1e-6), (self.check.W4A16, .01710, 1e-5)):
+            self.assertAlmostEqual(self.check.rounding_limit(torch, y, torch.ones_like(y), 19968, chains)[1], wanted, delta=delta)
+
+    def test_the_worst_case_counts_two_units_for_each_rounding(self):
+        # 512 products of 1 and the factor 0.5: n = 2*(512+4) = 1032 roundings of 2^-24, and
+        # 0.5 * 512 * 1032*2^-24/(1 - 1032*2^-24) = 0.01574804.
+        torch, weight = self.torch, self.torch.ones(2, 512)
+        ref = mock.Mock(dense={'x.weight': ('BF16', [2, 512])}, matrix=lambda name, rows: weight[rows])
+        (exact, bound), norm, _, _ = self.check.projection(torch, ref, 'x', torch.ones(3, 512), .5)
+        self.assertEqual(exact.unique().tolist(), [256.])
+        self.assertAlmostEqual(float(norm[0, 0]), 11.3137085, places=6)
+        self.assertAlmostEqual(float(bound[0, 0]), .01574804, places=8)
+
+    def test_every_product_is_judged_with_the_chains_of_its_kernel(self):
+        torch, check, u = self.torch, self.check, 2.**-24
+        one, zero = torch.ones(1, dtype=torch.float64), torch.zeros(1, dtype=torch.float64)
+        # By hand, for y = 1 and norm(p) = 0. W4A4, 19,968 inputs: 312 instructions, 2*312*sqrt(313*625/(6*312^2)) = 361.13.
+        # W4A16, 6,656 inputs: 52 in each of 8 sums, 2*416*sqrt(53*105/(6*416^2)) = 60.91.
+        for key, k, wanted in (('down', 19968, 361.13), ('q', 6656, 60.91)):
+            self.assertAlmostEqual(float(check.lean_limit(one, zero, k, check.chains_of(key)))/u, wanted, delta=.01)
+        self.assertEqual({key: check.chains_of(key) for key in tables.MODULES}, dict(
+            q=(16, 8), k=(16, 8), v=(16, 8), gate=(16, 8), o=(16, 8), mlp_gate=(64, 1), up=(64, 1), down=(64, 1)))
+        seen, limit = [], check.rounding_limit
+        with (tempfile.TemporaryDirectory() as tmp, torch.inference_mode(),
+              mock.patch.object(check, 'rounding_limit', lambda *args: seen.append(args[-1]) or limit(*args))):
+            folder = Path(tmp)
+            ref, slots = self.capture('full', folder)
+            _, x, start, history = next(check.layer_places(self.q, 'full', folder, 'short', self.cases['short'], 4))
+            for call in (check.span_facts, check.check_span):
+                seen.clear()
+                call(self.q, ref, slots, 'full', x, 4, start, history)
+                # q, k, v, gate and o use our own kernel, the three MLP projections cuBLASLt.
+                self.assertEqual(seen, [(16, 8)]*5 + [(64, 1)]*3)
 
     def test_the_permitted_count_stops_at_the_number_of_values(self):
         torch = self.torch
