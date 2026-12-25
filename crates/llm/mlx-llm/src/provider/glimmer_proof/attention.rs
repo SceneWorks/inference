@@ -424,11 +424,15 @@ fn cancelled_steps(normal: Normal<'_>) -> crate::Result<()> {
             let mut c: Vec<_> = c.iter_mut().map(|c| c as &mut dyn KvCache).collect();
             model.decode_logits_per_seq_dyn(&ids(&[2, 1]), &mut c, &[CACHED; 2])
         };
-        // A lone step and a block check before each of four layers, and every row has a launch.
+        // The checks of one sequence's rows in the attention of all four layers: one before each launch, and
+        // every row has its own. Each of the two global layers has one more over packed K/V, before it
+        // stores the new ones.
+        let attention = |rows: usize| 4 * rows + if kv == Kv::Int4 { 2 } else { 0 };
+        // A lone step and a block check before each layer too. The layers of a group do not.
         for (name, sequences, run, expected) in [
-            ("a lone step", 1, lone, 4 + 4),
-            ("a block", 1, block, 4 + 4 * 4),
-            ("a group", 2, group, 4 * 2),
+            ("a lone step", 1, lone, 4 + attention(1)),
+            ("a block", 1, block, 4 + attention(4)),
+            ("a group", 2, group, 2 * attention(1)),
         ] {
             let what = format!("{name} over {kv:?} K/V");
             let step = |checks: Option<usize>| -> crate::Result<_> {
@@ -446,7 +450,10 @@ fn cancelled_steps(normal: Normal<'_>) -> crate::Result<()> {
                 if !cancelled {
                     assert_eq!(to_f32_host(&out?)?, alone, "{what}");
                     println!("Glimmer attention: {what} was cancelled at each of {checks} checks");
-                    assert!(checks == expected || !mlx_layers::glimmer_attention::available());
+                    assert!(
+                        checks == expected || !mlx_layers::glimmer_attention::available(),
+                        "{what}: {checks} checks instead of {expected}"
+                    );
                     break;
                 }
                 let ended = super::super::glimmer::settled(out.map(drop));
