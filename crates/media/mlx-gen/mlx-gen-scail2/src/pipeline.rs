@@ -424,6 +424,7 @@ impl Generator for Scail2 {
             self.descriptor.backend,
             req,
             plan.geometry(),
+            &memory.contract,
             &memory.structural_evidence,
             revision,
             context,
@@ -974,6 +975,81 @@ mod tests {
             &req,
             context,
         );
+    }
+
+    /// The fully optimized composition the app selects when the resident one does not fit: accepted
+    /// on a deferred load without adapters, refused where the loaded contract cannot stream blocks.
+    #[test]
+    fn scail2_video_plan_projects_the_optimized_composition_only_where_it_can_run() {
+        use crate::memory_strategy::{tests, PreparedMemory};
+        let optimize = |context: &mut gen_core::MemoryRunContext,
+                        memory: &PreparedMemory,
+                        req: &GenerationRequest| {
+            context.selection.strategy = gen_core::MemoryStrategy::BoundedTransformerResidency;
+            context.selection.parameters = gen_core::MemoryStrategyParameters {
+                stage_residency: Some(true),
+                decode_tile_edge: Some(192),
+                decode_overlap: Some(64),
+                attention_chunk_size: Some(16_777_216),
+                transformer_window_size: Some(1),
+                transformer_window_component: Some(gen_core::TransformerComponent::Dit),
+            };
+            context.optimization_authority = gen_core::MemoryOptimizationAuthority::Estimated;
+            context.evidence_revision = crate::memory_strategy::request_evidence_revision(
+                &memory.structural_evidence,
+                req,
+                context.selection,
+            )
+            .unwrap();
+        };
+        let build = |spec: &LoadSpec, memory: PreparedMemory| {
+            let mut generator = unloaded();
+            generator.load_binding = gen_core::RenderLoadBinding::from_video_spec(spec);
+            generator.adapters = spec.adapters.clone();
+            generator.memory_strategy = Some(memory);
+            generator
+        };
+        for mode in ["animation", "replacement"] {
+            let (_temp, spec) = tests::fixture_spec("bf16", None);
+            let spec = spec.with_load_shape(gen_core::LoadShape::DeferredMaterialization);
+            let memory = PreparedMemory::prepare(&spec).unwrap();
+            let req = tests::request(mode, 1280, 704, 77);
+            let mut context =
+                tests::admitted_context(&memory, &req, gen_core::MemoryCacheState::Cold);
+            context.overlay = None;
+            optimize(&mut context, &memory, &req);
+            gen_core_testkit::scail2::assert_projected_context(
+                crate::provider_registry().unwrap(),
+                &build(&spec, memory),
+                &spec,
+                &req,
+                context,
+            );
+        }
+
+        // Eager loads and adapter loads cannot stream transformer blocks.
+        let (_eager_temp, eager) = tests::fixture_spec("bf16", None);
+        let (_adapter_temp, adapted) =
+            tests::fixture_spec("bf16", Some(("lora", gen_core::AdapterKind::Lora)));
+        let adapted = adapted.with_load_shape(gen_core::LoadShape::DeferredMaterialization);
+        for spec in [eager, adapted] {
+            let memory = PreparedMemory::prepare(&spec).unwrap();
+            let req = tests::request("animation", 832, 480, 45);
+            let mut context =
+                tests::admitted_context(&memory, &req, gen_core::MemoryCacheState::Cold);
+            context.overlay = (!spec.adapters.is_empty()).then(|| "adapter".to_owned());
+            optimize(&mut context, &memory, &req);
+            let plan = crate::provider_registry()
+                .unwrap()
+                .compile_video_plan(MODEL_ID, &spec, &req)
+                .unwrap()
+                .unwrap();
+            let error = build(&spec, memory)
+                .project_video_memory_context(&plan, &req, &mut context)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("BoundedTransformerResidency"), "{error}");
+        }
     }
 
     #[test]
