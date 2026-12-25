@@ -651,7 +651,8 @@ and on those of the imitated older Macs. It covers prompt pieces, lone steps and
 13 rows, over BF16 and packed K/V, with flat and with peaked softmax weights. Its limit must refuse
 softmax weights rounded to BF16 and partial sums rounded to BF16 in every case of 16 or more keys.
 Each row of a block must have the bits of the same row alone. The release check also requires that the step
-receipt and the proof beside it list the same whole-model misses.
+receipt and the proof beside it list the same whole-model misses. `release/glimmer-consumer.md` names
+the runner that the request for `glimmer_attention_kernels` must set.
 
 ### Build and comparison with the earlier run
 
