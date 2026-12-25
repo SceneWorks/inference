@@ -8248,6 +8248,8 @@ mod training_precision_tests;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[cfg(feature = "cuda")]
+    mod glimmer_fp64;
 
     #[test]
     fn glimmer_continuations_are_short_causal_steps_on_a_filled_cache() {
