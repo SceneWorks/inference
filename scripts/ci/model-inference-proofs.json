@@ -316795,7 +316795,7 @@
     "fqn": "provider::glimmer_proof::packed::glimmer_q8_kernels",
     "deployment_target": "26.2",
     "source": "crates/llm/mlx-llm/src/provider/glimmer_proof/packed.rs",
-    "fixture_identity": "seeded synthetic Q8 products, one-row, block and group attention and prompt pieces of the MLX Q8 build at Glimmer 1.5 30B head size, up to the longest context, no files; prompt pieces also in other buffers and other launches vs the same bits, and vs FP64 sums whose limit must refuse MLX's fused attention on an M5, on the Mac's own kernels and on those of three imitated older Macs; crates/llm/mlx-llm/src/provider/glimmer_proof/packed.rs::provider::glimmer_proof::packed::glimmer_q8_kernels",
+    "fixture_identity": "seeded synthetic Q8 products, one-row, block and group attention and prompt pieces of the MLX Q8 build at Glimmer 1.5 30B head size, up to the longest context, no files; prompt pieces also in other buffers and other launches vs the same bits, and vs FP64 sums whose limit must refuse MLX's fused attention on an M5, on the Mac's own kernels and on those of three imitated older Macs; memory that MLX holds in whole prefills of 1, 128 and 17,161 tokens through 52 layers without a model file vs the price; crates/llm/mlx-llm/src/provider/glimmer_proof/packed.rs::provider::glimmer_proof::packed::glimmer_q8_kernels",
     "configuration_source": "crates/llm/mlx-llm/src/provider/glimmer_proof/packed.rs::provider::glimmer_proof::packed::glimmer_q8_kernels",
     "required_environment": [],
     "input_contract": {

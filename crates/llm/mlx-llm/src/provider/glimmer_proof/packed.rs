@@ -715,6 +715,33 @@ fn verify_q8_rows() -> crate::Result<()> {
             1,
         )?;
     }
+    // A chain of large products has the same bits while the one before is unfinished.
+    let [words, scales, biases] = affine(hidden)?;
+    let square = Projection::Quantized(QuantizedLinear::from_stored(
+        words, scales, biases, 32, 8, None, BF16,
+    )?);
+    let x = noise(&[1, 512, hidden], BF16)?;
+    let chain = |ahead| -> crate::Result<Array> {
+        let mut unfinished = Unfinished::new(ahead);
+        let mut x = x.clone();
+        for _ in 0..5 {
+            x = prefill_projection(&square, &x, &mut unfinished)?;
+        }
+        x.eval()?;
+        Ok(x)
+    };
+    let waited = chain(0)?;
+    for _ in 0..4 {
+        let ahead = chain(PRODUCTS_AHEAD)?;
+        check(
+            "chain of five products",
+            &ahead,
+            std::slice::from_ref(&waited),
+            &waited,
+            1,
+        )?;
+    }
+    drop(square);
     // The head takes the same route.
     let x = noise(&[4, 1, hidden], BF16)?;
     let steps = (0..4)
@@ -1013,36 +1040,30 @@ const PROMPT_PIECES: [(i32, i32, bool, u64); 7] = [
 fn verify_prompt_pieces() -> crate::Result<()> {
     use mlx_layers::attention::{AttentionOp, AttnMask};
     use mlx_layers::prompt_attention::count_launches;
+    use mlx_rs::memory::{get_active_memory, get_peak_memory, reset_peak_memory};
     use mlx_rs::ops::indexing::TryIndexOp as _;
     let bf = |v: &[f32], shape: &[i32]| Array::from_slice(v, shape).as_dtype(Dtype::Bfloat16);
     let seed = std::cell::Cell::new(200);
-    // MLX's random numbers take many times their own bytes, so a long K/V is made in parts.
-    let normal = |[b, heads, tokens, dim]: [i32; 4]| -> crate::Result<Array> {
-        let mut parts = Vec::new();
-        for start in (0..tokens).step_by(1 << 16) {
-            seed.set(seed.get() + 1);
-            let shape = [b, heads, (tokens - start).min(1 << 16), dim];
-            let part = seeded_normal(&shape, seed.get())?.as_dtype(Dtype::Bfloat16)?;
-            part.eval()?;
-            mlx_rs::memory::clear_cache();
-            parts.push(part);
-        }
-        let a = mlx_rs::ops::concatenate_axis(&parts.iter().collect::<Vec<_>>(), 2)?;
+    let normal = |shape: &[i32]| -> crate::Result<Array> {
+        seed.set(seed.get() + 1);
+        let a = seeded_normal(shape, seed.get())?.as_dtype(Dtype::Bfloat16)?;
         a.eval()?;
-        drop(parts);
         mlx_rs::memory::clear_cache();
         Ok(a)
     };
     let window = g::SLIDING_WINDOW as i32;
+    let whole_peak = std::cell::Cell::new(0);
     for (rows, keys, sliding, launches) in PROMPT_PIECES {
+        whole_peak.set(0);
+        reset_peak_memory();
         let mask = match sliding {
             true => AttnMask::SlidingCausal { window },
             false => AttnMask::Causal,
         };
         let [before, after] = [77, 256];
-        let q = normal([1, 32, rows, 128])?;
+        let q = normal(&[1, 32, rows, 128])?;
         let whole = [1, 2, before + keys + after, 128];
-        let (k, v) = (normal(whole)?, normal(whole)?);
+        let (k, v) = (normal(&whole)?, normal(&whole)?);
         let run = |from: i32, copy: bool, pairs: Option<usize>, launches: u64| {
             let held = |a: &Array| -> crate::Result<Array> {
                 let a = a.try_index((.., .., from..before + keys, ..))?;
@@ -1051,6 +1072,9 @@ fn verify_prompt_pieces() -> crate::Result<()> {
             let (k, v) = (held(&k)?, held(&v)?);
             mlx_rs::Array::eval(&k)?;
             mlx_rs::Array::eval(&v)?;
+            let before = get_active_memory();
+            whole_peak.set(get_peak_memory().max(whole_peak.get()));
+            reset_peak_memory();
             let start = std::time::Instant::now();
             let (out, found) = count_launches(pairs, || {
                 AttentionOp::attend_prompt(&q, &k, &v, PROMPT_SCALE, mask, || Ok(()))
@@ -1059,6 +1083,14 @@ fn verify_prompt_pieces() -> crate::Result<()> {
             out.eval()?;
             let ms = start.elapsed().as_secs_f64() * 1e3;
             assert_eq!(found, launches, "launches of {rows} rows of {keys} keys");
+            // The kernel copies no key. It has its result, the parts that several launches join, and a few
+            // small arrays and page ends.
+            let extra = get_peak_memory().saturating_sub(before);
+            let result = out.nbytes();
+            assert!(
+                extra <= 2 * result + (1 << 20),
+                "{rows} of {keys} keys took {extra} bytes for a result of {result}"
+            );
             crate::Result::Ok((out, ms))
         };
         let host = |(a, _): (Array, f64)| to_f32_host(&a);
@@ -1101,8 +1133,12 @@ fn verify_prompt_pieces() -> crate::Result<()> {
         let fused = beyond_fp64(&exact, &fused)?;
         println!(
             "Glimmer Q8 prompt kernel: {name}: {:.2} ms in {launches} launches ({:.2} to {:.2}); \
-             beyond FP64 {kernel:.3} of the limit, MLX's fused attention {fused:.3}",
-            times[1], times[0], times[2]
+             beyond FP64 {kernel:.3} of the limit, MLX's fused attention {fused:.3}; \
+             MLX's peak in this case {:.2} GB",
+            times[1],
+            times[0],
+            times[2],
+            get_peak_memory().max(whole_peak.get()) as f64 / 1e9
         );
         assert!(kernel <= 1., "{name}: {kernel}");
         if rows > 1 && super::app_build::accelerator() {
@@ -1313,6 +1349,57 @@ fn verify_widened_blocks() -> crate::Result<()> {
     Ok(())
 }
 
+/// What MLX holds in whole prefills, freed buffers in its cache included, stays inside the price. The 52
+/// layers have the model's shapes and share the weights of one local and one global layer. MLX gives
+/// nothing back before the cache is cleared after a piece, so the sum before that is the piece's peak.
+fn measure_q8_prefills() -> crate::Result<()> {
+    use crate::{config::ModelConfig, models::llama::glimmer_row_choice};
+    use mlx_rs::memory::{clear_cache, get_active_memory, get_cache_memory};
+    let raw = include_str!("../../../../../contracts/core-llm/src/glimmer/config.json");
+    let raw = serde_json::from_str(raw).unwrap();
+    let cfg = ModelConfig::from_json(&raw).map_err(|e| crate::Error::Msg(e.to_string()))?;
+    let model = glimmer_row_choice::q8_model(cfg.clone(), q8_words)?;
+    let runtime = glimmer::Runtime::tiny_staged();
+    for prompt in [1, 128, 17_161] {
+        clear_cache();
+        let weights = get_active_memory();
+        let ids = vec![1; prompt];
+        let mut cache = model.new_cache();
+        let passes = runtime.passes(&model, glimmer::prefill_pieces(true, 0, prompt), 0);
+        let (mut most, mut active) = (0, 0);
+        let start = std::time::Instant::now();
+        runtime.for_each_tile(
+            &model,
+            &ids,
+            &[],
+            0,
+            passes,
+            |_, _| Ok(()),
+            |tiles, _| {
+                let last = model.decode_logits_from_tiles(tiles, &mut cache)?;
+                last.eval()?;
+                active = active.max(get_active_memory());
+                most = most.max(get_active_memory() + get_cache_memory());
+                Ok(())
+            },
+        )?;
+        let seconds = start.elapsed().as_secs_f64();
+        glimmer::end_prefill(&[])?;
+        let held = (most - weights) as u64;
+        let price = glimmer::q8_prefill_bytes(&cfg, prompt).unwrap();
+        println!(
+            "Glimmer Q8 prefill of {prompt} tokens: {seconds:.2} s, MLX held {:.1} MB, {:.1} of them \
+             in use, of a price of {:.1} MB",
+            held as f64 / 1e6,
+            (active - weights) as f64 / 1e6,
+            price as f64 / 1e6
+        );
+        assert_eq!(cache.offset() as usize, prompt);
+        assert!(held <= price, "{prompt} tokens: {held} > {price}");
+    }
+    Ok(())
+}
+
 /// The Q8 kernel checks alone, on every kernel path. They need no files and less than 8 GB.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
@@ -1321,6 +1408,7 @@ fn glimmer_q8_kernels() {
     if !super::app_build::on_every_kernel_path(FQN, || verify_q8_rounding().unwrap()) {
         return;
     }
+    measure_q8_prefills().unwrap();
     crate::model_inference_device::record_model_inference_device();
     println!(
         "\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer_proof::packed::glimmer_q8_kernels"

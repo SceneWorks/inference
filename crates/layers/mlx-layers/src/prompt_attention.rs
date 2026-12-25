@@ -21,9 +21,8 @@ const QUERIES: i32 = 32;
 /// passes it above 262,144 keys.
 ///
 /// On an M5 Max (run 51774955232) 265 rows of 17,161 keys took 9.8 ms in one launch, and 512 rows of
-/// 17,408 keys 16 ms in two. A block at 1,048,576 keys took 142 ms: its 32 thread groups leave cores
-/// idle. Estimates for that block on slower chips, by their cores and clocks: 0.35 s on a base M4 and
-/// 0.7 s on a base M1. Neither has the memory for such a request.
+/// 17,408 keys 16 ms in two. A block at 1,048,576 keys took 142 ms. No slower chip was measured, and one
+/// with little memory cannot hold that many keys.
 const LAUNCH_PAIRS: usize = 8 << 20;
 
 #[cfg(feature = "model-inference-proof")]

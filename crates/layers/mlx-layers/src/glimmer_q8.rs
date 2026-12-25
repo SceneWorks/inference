@@ -115,8 +115,9 @@ fn operands(q: &QuantizedLinear, x: &Array) -> Result<(i32, i32)> {
 /// The product of one piece of a prompt, in MLX's kernel for that many rows.
 /// For BF16 operands that kernel would round every decoded weight to BF16, so
 /// the scales, biases and activations are widened. The packed words are decoded
-/// in thread memory. `unfinished` waits for the earlier products, so the FP32 arrays of at most
-/// [`PRODUCTS_AHEAD`] of them are alive beside this one's.
+/// in thread memory. `unfinished` waits for the earlier products, so at most [`PRODUCTS_AHEAD`] of them
+/// are unfinished beside this one. Metal can return the FP32 arrays of the last finished one a little
+/// later, so those of three products can be alive.
 ///
 /// MLX chooses the kernel from the row count, which rounds the FP32 sum in
 /// another order. That is safe only because the pieces are cut by position:
