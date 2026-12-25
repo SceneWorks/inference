@@ -86,7 +86,8 @@ in the versioned companion before cutting the candidate.
   the other. The Q8 build needs one more with its adapter alone, because adapted prefills take
   LoRA products that no generation proof runs. Its policy is
   `glimmer-adapter-native-mlx-nax-applegpu_g16s-q8-resident-v1` and its link adds
-  `"proof": "adapter"`. The runtime does not read `older_mac_proofs`.
+  `"proof": "adapter"`. BF16 and INT4 with an adapter have only the kernel checks with the
+  kernels of older Macs, not a whole-model proof. The runtime does not read `older_mac_proofs`.
 * The memory link names the SW-7636 artifact containing the plan, raw
   `resident` and `optimized` request, policy, scenario, run and record JSON
   files, and `glimmer-memory-receipt.json`. The verifier replays both anchors

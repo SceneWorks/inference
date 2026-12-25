@@ -20,6 +20,7 @@ import tempfile
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from scripts.ci import glimmer_app_build as app_build
 from scripts.ci import glimmer_native as controller, glimmer_native_misses as misses, glimmer_pass_rules as rules
 from scripts.ci import glimmer_pass_rules_artifact as sealed, glimmer_pass_rules_build as build, glimmer_pass_rules_native as native
 from scripts.ci import glimmer_pass_rules_outcomes as outcomes
@@ -33,6 +34,7 @@ FIELDS = {"schema", "source_sha", "second_inputs", "runs", "incomplete", "confir
 ENTRY = {"retained", "executable_sha256", "outputs", "limits"}
 EXCUSE = {"retained", "reason"}
 CONFIRM_FACTOR = 1.5
+OTHER_KERNELS = "only one of the two runs had the kernels of an older Mac"
 # Section 10.2 fixes these. The list repeats them, so they are committed before any grading.
 SECOND_INPUTS = dict(training=inputs.TRAINING_SHA256, adapter=inputs.ADAPTER_SHA256,
                      draft=dict(anchors=inputs.ANCHORS, tap=inputs.TAP_FORMULA))
@@ -293,10 +295,14 @@ def confirm(group, item, first, second, permission):
             # A confirmation run counts as a whole: a refusal of its other component is a refusal too.
             result = (next((item for item in other["graded"].values() if item["refused"]), other["graded"][name])
                       if valid else run["graded"][name])
-            found.append(confirmation(
+            outcome = confirmation(
                 run["graded"][name], result, first_build=run["build_inputs"], second_build=other["build_inputs"], campaign_valid=valid,
                 sealed_before_run=valid and instant(other["sealed_at"][name]) < instant(other["started_at"]),
-                attempts=len(second), permission=allowed))
+                attempts=len(second), permission=allowed)
+            # The build inputs do not name the kernels: both runs start the same binary.
+            if app_build.requested(run["request"]) != app_build.requested(other["request"]):
+                outcome = dict(status="refused", reasons=[*outcome["reasons"], OTHER_KERNELS])
+            found.append(outcome)
     status = ("refused" if any(outcome["status"] == "refused" for outcome in found) else found[0]["status"])
     return dict(status=status, reasons=sorted({reason for outcome in found for reason in outcome["reasons"]}),
                 runs=[run["run_id"] for run in second])
