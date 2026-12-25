@@ -47,6 +47,8 @@ pub mod w4a8_int8;
 pub mod weight_plan;
 
 pub use adapt::{AdaptLinear, Adapter, Base, Linear, LokrFactors, ScaleContext};
+#[cfg(feature = "cuda")]
+pub use candle_quant_kernels::cuda_mempool;
 pub use candle_quant_kernels::{cublaslt, nvfp4, nvfp4_linear, nvfp4_outlier};
 pub use convrot::{convrot_fht_f32, convrot_rotate};
 #[cfg(feature = "cuda")]

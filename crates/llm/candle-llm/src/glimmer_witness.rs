@@ -26,6 +26,8 @@ pub(crate) struct Capture {
     pub rejected_step: Option<serde_json::Value>,
     pub cached_ids: Vec<i32>,
     pub sampled: bool,
+    /// Keep the target rows that predicted each token, also without sampling.
+    pub logits: bool,
     pub decisions: Vec<f32>,
     pub decision_rows: Vec<serde_json::Value>,
     layer: Option<(usize, bool)>,
@@ -188,7 +190,7 @@ pub(crate) fn decisions(
     source: &str,
 ) {
     update(|c| {
-        if !c.sampled {
+        if !c.sampled && !c.logits {
             return;
         }
         let width = core_llm::glimmer::VOCAB_SIZE;
@@ -208,7 +210,8 @@ pub(crate) fn decisions(
         let mut history = history.to_vec();
         assert!(history.starts_with(&c.prompt));
         assert_eq!(position as usize, history.len() - 1);
-        for (row, &token) in values.chunks_exact(width).zip(committed) {
+        let sampled = if c.sampled { committed } else { &[] };
+        for (row, &token) in values.chunks_exact(width).zip(sampled) {
             c.decision_rows.push(decision(
                 row,
                 token,

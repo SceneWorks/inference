@@ -358,8 +358,8 @@ impl DraftPlan {
             block.checked_mul(hidden * 16 + q * 8 + kv * 8 + cfg.intermediate_size as u64 * 8)?;
         let base = cfg.request_bytes(context as usize, max_new_tokens, depth, 2)?;
         let packed_tile_scratch = match self.tier {
-            // Fractional Q4 decodes one bounded 16-MiB FP32 weight tile;
-            // allow the unpack, shift, scale, cast and GEMM buffers together.
+            // Rows past two blocks multiply a decoded weight tile of 64 MiB. The other half
+            // holds the activation casts and the outputs.
             DraftTier::Int4 => 8 * 16 * 1024 * 1024,
             DraftTier::Bf16 => 0,
             // W4A16 reads packed weights in the kernel. Bound activation

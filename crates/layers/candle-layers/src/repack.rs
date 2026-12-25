@@ -294,10 +294,7 @@ pub fn repack_mlx_q4_to_q4_1_gs(
     let bytes = q4_1_bytes(&wq, &scales, &biases, out_dim, in_dim, group_size);
     profile::add(&profile::REPACK_NS, t0);
 
-    // MUST be `Cow::Borrowed`: candle's `as_t_slice` takes the Cow by value and returns a slice
-    // borrowed from it, so an `Owned` cow's backing Vec is dropped before `from_data` copies the
-    // blocks out — a use-after-free that reads freed memory (garbage weights, found in the sc-9085
-    // spike). Borrowed keeps `bytes` alive across the call; `from_data` clones into its own Vec.
+    // `from_data` copies the blocks out of the borrowed bytes.
     let t0 = std::time::Instant::now();
     let storage = QStorage::from_data(Cow::Borrowed(&bytes), device, GgmlDType::Q4_1)?;
     let q = QTensor::new(storage, (out_dim, in_dim));

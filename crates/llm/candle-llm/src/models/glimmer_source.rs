@@ -46,6 +46,10 @@ pub(crate) fn check_device(mode: Mode, device: &Device) -> CoreResult<()> {
             .map_err(|e| CoreError::Unsupported(e.to_string()))?;
         candle_quant_kernels::glimmer_softmax::require(dev)
             .map_err(|e| CoreError::Unsupported(e.to_string()))?;
+        // Every CUDA mode decodes through the fixed-order kernels.
+        candle_quant_kernels::block_gemv::require(dev)
+            .and_then(|()| candle_quant_kernels::decode_attention::require(dev))
+            .map_err(|e| CoreError::Unsupported(e.to_string()))?;
         // Resolve the packed operators' PTX entry points on this device.
         // This also rejects a CUDA build lacking the BF16 instructions.
         use candle_core::cuda_backend::kernels as k;

@@ -23,6 +23,10 @@ thread_local! {
     static ACTIVE: RefCell<Option<Trace>> = const { RefCell::new(None) };
 }
 
+pub(crate) fn capturing() -> bool {
+    ACTIVE.with_borrow(Option::is_some)
+}
+
 pub(super) fn capture(out: &Path, numerical: impl FnOnce()) {
     let root = out.join("boundaries");
     std::fs::create_dir(&root).unwrap();
