@@ -162,7 +162,10 @@ def blockers(request, found):
 def summary(request, found, exempt):
     title = 'REHEARSAL on random weights' if request['rehearsal'] else 'Reference run'
     lines = [f"## {title}: {'rejected' if blockers(request, found) else 'passed'}", '', f'{len(found)} failures, {len(exempt)} exempt places.', '']
-    return '\n'.join([*lines, *(f'- {line}' for line in found[:50]), ''])
+    lines += ['| Adapter | Broken version | Exempt places | All places |', '| --- | --- | --- | --- |']
+    lines += [f'| {adapter} | {name} | {free} | {total} |'
+              for adapter, rows in tables.exemptions(exempt).items() for name, (free, total) in rows.items()]
+    return '\n'.join([*lines, '', *(f'- {line}' for line in found[:50]), ''])
 
 
 def execute(document):
@@ -205,7 +208,8 @@ def execute(document):
         found, exempt = tables.verdict(report['places'])
         write(out / 'receipt.json', dict(
             schema=tables.SCHEMA, plan=document, plan_sha256=quant.plan_sha256(document), run_id=run_id, run_attempt=attempt,
-            rehearsal=request['rehearsal'], accepted=not blockers(request, found), failures=found, exempt=exempt, device=device, supervision=supervision,
+            rehearsal=request['rehearsal'], accepted=not blockers(request, found), failures=found, exempt=exempt,
+            exempt_places=tables.exemptions(exempt), device=device, supervision=supervision,
             argv=argv, report_sha256=digest(out / 'report.json')))
         with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as stream:
             stream.write(summary(request, found, exempt))

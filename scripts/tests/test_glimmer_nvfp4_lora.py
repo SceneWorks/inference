@@ -215,6 +215,24 @@ class Tables(unittest.TestCase):
                     row['rounding']['q']['factor'] = 1.
         self.assertEqual(self.verdict(everywhere)[0], [f'no required place: full sum-bf16 q {group}' for group in ('one-token rows', 'prompt rows')])
 
+    def test_exempt_places_are_counted_for_each_broken_version(self):
+        def change(report):
+            for place in ('short 4 153-156', 'short 9 156-161'):
+                report['full'][place] = row = deepcopy(report['full'][place])
+                row['focus'][0] = 7
+                row['controls']['a-tf32.down'][0] = 0
+            row['rounding']['q'].update(factor=1.)
+        found, exempt = self.verdict(change)
+        self.assertEqual((found, len(exempt)), ([], 2*3 + 2 + 1))
+        counts = tables.exemptions(exempt)
+        places = 2*tables.DECODER_LAYERS
+        self.assertEqual(counts['full'], {
+            **{name: [2 if name in tables.FOCUS else 0, places] for name in tables.SPREAD},
+            'a-bf16': [0, 8*places], 'a-tf32': [2, 8*places], 'sum-bf16': [1, 8*places + 2], 'partial-bf16': [0, 8*places + 2]})
+        self.assertEqual({name: row for name, row in counts['fixture'].items() if row[0]}, {})
+        self.assertIn('extra-adapter', counts['fixture'])
+        self.assertIn(f'| full | a-tf32 | 2 | {8*places} |', controller.summary(request(), found, exempt))
+
     def test_a_rounded_factor_needs_one_place_of_each_projection_and_row_group(self):
         def zero(report, control, keep):
             for name, row in report['full'].items():

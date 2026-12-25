@@ -1,8 +1,8 @@
 # Glimmer NVFP4 with LoRA and BF16 K/V: check of every layer on its own inputs, v1
 
-Status: **draft**, revised after independent reviews of commits `14aef3c59` and `5a1dec61e` and after the owner's decision in section 1. It is not locked and nothing here is in force.
-No native result may be graded with it before the document and its code are reviewed and locked together
-(`nvfp4_lora_layers_v1.lock.json` holds their hashes) and the reference run of section 9 has passed.
+Status: revised after independent reviews of commits `14aef3c59` and `5a1dec61e` and after the owner's decision in section 1.
+It is in force only once `nvfp4_lora_layers_v1.lock.json` holds the hashes of this document and its code, and the reference run of section 9 has passed.
+Until then no native result may be graded with it.
 
 It covers one component: LoRA adapters on the NVFP4 build in mode `mixed-bf16kv`, Candle CUDA.
 MLX does not run this build. `pass_rules_v3.md` is locked and this document does not change it.
@@ -334,7 +334,8 @@ A plain exchange of `A` and `B` has the wrong shape and must be refused when the
 | `multiplier-bf16` | output multiplier 0.196289 instead of 0.196116 | logits |
 
 **Exempt places.** Some defects can leave a correct-looking result for a reason that lies in the operands. The exemption is computed from `y`, `p`, the queries and the keys, never from the
-result of the broken version. The report lists every exempt place with its counts. The same conditions apply to native operands.
+result of the broken version. The same conditions apply to native operands. The receipt lists every exempt place with its counts. The receipt and the job summary also give, for each adapter and each
+broken version below, the number of exempt places and the number of all its places, so a reader sees where it was not required.
 
 - `sum-bf16` is required where the permitted share is below 20% **and** below half of the share that the factor alone predicts. For the predicted share, take each of the 128 BF16 mantissas, spread the sums evenly over the values
   that round to it, multiply by the factor, and count how often rounding first gives another BF16 result. It is 24% or more for 96% of all factors, 5.8% at 1.0003, 4.9% at 1.9995, and 0 at a power of two. Random sums matched the formula within 2 percentage points.
@@ -397,6 +398,16 @@ A rehearsal does **not** cover:
 - the vision tower: `projection` rows are random numbers,
 - the lock check and the persistent marker,
 - the sizes of real activations, so neither exemptions nor refusals of the real run can be predicted from it.
+
+**What the lock covers.** The lock file holds the hash of this document, its code and tests, every repository module that this code or the sealed reference models import directly, every data file they read,
+the pinned Python requirements, the workflow and its caller block. It does not hold modules that are imported only by other modules. These are:
+
+- code of other Glimmer checks and references, which shared helpers import,
+- proof code of other models (FLUX, Wan, SCAIL, LTX, H3, Krea, YuE2, SenseNova), which the shared proof registry imports,
+- host helpers: locks, GPU and process memory readers, SDK and asset staging tools.
+
+In the synthetic run of the tests, the child executed no function of these modules except those that build their constants on import. The controller does use host helpers to guard memory and time. They can stop a run, but no
+graded value passes through them. The receipt records the source commit, so every one of these files can still be compared.
 
 **Then one reference run**, before any native run is graded. It needs the lock file with the hashes of this document and its code, and a passed rehearsal of the same files. It uses the PyTorch reference only.
 

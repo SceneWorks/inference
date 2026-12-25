@@ -345,6 +345,24 @@ def group_of(place, prompts):
     return 'one-token rows' if first >= prompts[name] else 'prompt rows'
 
 
+def exemptions(exempt):
+    """{adapter: {broken version: [exempt places, all places]}} for every version that section 7 may exempt."""
+    result = {}
+    for adapter in ADAPTERS:
+        rows = result[adapter] = {name: [0, 0] for name in (*SPREAD, *RARE, *ROUNDING)}
+        for place, counts in expected(adapter).items():
+            names = [name.split('.')[0] for name in counts['controls']]
+            for key in counts['rounding']:
+                names += ROUNDING[:2] if key == 'head' else rounding_controls(adapter, int(place.split()[1]), key)
+            for name in names:
+                if name in rows:
+                    rows[name][1] += 1
+    for line in exempt:
+        adapter, label = line.split()[0], line.rsplit(': ', 1)[0]
+        result[adapter][label.split()[-1].split('.')[0]][0] += 1
+    return {adapter: {name: row for name, row in rows.items() if row[1]} for adapter, rows in result.items()}
+
+
 def verdict(report):
     """Every refused step, every accepted broken version and every exempt place. Raises on an incomplete report."""
     found, exempt, needed = [], [], {}
