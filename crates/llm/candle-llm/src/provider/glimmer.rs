@@ -873,10 +873,25 @@ fn run_tiles(
     // The tapped rows of all tiles share one buffer from before the first layer on. In tensors of
     // their own they would keep the CUDA pool from reusing the memory that a layer frees.
     let tapped = tapped_rows(&tiles, taps)?;
+    // The pool experiment also runs with them in tensors of their own.
+    #[cfg(test)]
+    let rows_apart = crate::models::llama::ROWS_APART.get();
+    #[cfg(test)]
+    let tapped = if rows_apart {
+        vec![None; tiles.len()]
+    } else {
+        tapped
+    };
+    #[cfg(test)]
+    let mut apart: Vec<Vec<Tensor>> = vec![Vec::new(); tiles.len()];
     let mut copies: Vec<Vec<_>> = vec![Vec::new(); tiles.len()];
     let mut after = |layer: usize, t: usize, rows: &Tensor, cache: &StepKvCache| {
         if let (Some(tapped), Some(tap)) = (&tapped[t], taps[t].iter().position(|&l| l == layer)) {
             tapped.slice_set(rows, 2, tap * rows.dim(2)?)?;
+        }
+        #[cfg(test)]
+        if rows_apart && taps[t].contains(&layer) {
+            apart[t].push(rows.clone());
         }
         if let Some(end) = snapshots[t] {
             let started = std::time::Instant::now();
@@ -893,6 +908,14 @@ fn run_tiles(
         after: Some(&mut after),
     }])?;
     let hidden = ran.pop().expect("one prompt")?;
+    #[cfg(test)]
+    let tapped = if !rows_apart {
+        tapped
+    } else {
+        let cat = |rows: Vec<Tensor>| (!rows.is_empty()).then(|| Tensor::cat(&rows, 2));
+        let tapped = apart.into_iter().map(|rows| cat(rows).transpose());
+        tapped.collect::<Result<_, _>>()?
+    };
     let kept = tapped.into_iter().zip(copies);
     let mut done = Vec::with_capacity(hidden.len());
     for (t, (hidden, (tapped, copies))) in hidden.into_iter().zip(kept).enumerate() {

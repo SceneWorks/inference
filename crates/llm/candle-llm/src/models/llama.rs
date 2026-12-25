@@ -1709,6 +1709,21 @@ impl Stack {
 pub(crate) type AfterTile<'a> =
     &'a mut dyn FnMut(usize, usize, &Tensor, &StepKvCache) -> Result<()>;
 
+#[cfg(test)]
+thread_local! {
+    /// Keep the rows and tables of a pass in tensors of their own, for the pool experiment.
+    pub(crate) static ROWS_APART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a pass of `tiles` tiles holds their rows and tables in shared buffers.
+pub(crate) fn shares_buffers(tiles: usize) -> bool {
+    #[cfg(test)]
+    if ROWS_APART.get() {
+        return false;
+    }
+    tiles > 1
+}
+
 /// The next tiles of one prompt in [`CausalLm::prefill_tiles`], as embeddings `[1, rows, hidden]`.
 pub(crate) struct PromptTiles<'a> {
     pub(crate) tiles: Vec<Tensor>,
@@ -3571,23 +3586,24 @@ impl CausalLm {
                 .iter()
                 .map(|h| h.dim(1))
                 .collect::<candle_core::Result<Vec<_>>>()?;
-            let whole = self.rope_tables_seq(spans.iter().sum::<usize>() as i32, offset)?;
             // Rows and tables that waited in tensors of their own would lie between the buffers
             // that every layer allocates and frees, and the CUDA pool would grow around them.
-            if hidden.len() > 1 {
-                let rows = Tensor::cat(&hidden, 1)?;
-                hidden.clear();
-                let mut at = 0;
-                for &span in &spans {
-                    hidden.push(rows.narrow(1, at, span)?);
-                    at += span;
-                }
-            }
             let mut tables = Vec::with_capacity(spans.len());
             let mut at = 0;
-            for span in spans {
-                tables.push(whole.rows(at, span)?);
-                at += span;
+            if shares_buffers(spans.len()) {
+                let whole = self.rope_tables_seq(spans.iter().sum::<usize>() as i32, offset)?;
+                let rows = Tensor::cat(&hidden, 1)?;
+                hidden.clear();
+                for span in spans {
+                    hidden.push(rows.narrow(1, at, span)?);
+                    tables.push(whole.rows(at, span)?);
+                    at += span;
+                }
+            } else {
+                for span in spans {
+                    tables.push(self.rope_tables_seq(span as i32, offset + at as i32)?);
+                    at += span;
+                }
             }
             running.push((Ok(hidden), prompt, tables, formulation));
         }
@@ -3601,7 +3617,7 @@ impl CausalLm {
                 for (hidden, prompt, tables, formulation) in &mut running {
                     let Ok(tiles) = hidden else { continue };
                     let _scope = crate::decode::cancel::cancel_scope(prompt.cancel);
-                    let shared = tiles.len() > 1;
+                    let shared = shares_buffers(tiles.len());
                     let mut run = tiles.iter_mut().zip(&*tables).enumerate();
                     let ran = run.try_for_each(|(t, (h, tables))| {
                         crate::decode::cancel::check_canceled()?;

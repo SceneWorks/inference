@@ -324802,7 +324802,7 @@
       "cuda",
       "model-inference-proof"
     ],
-    "fixture_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed.rs::provider::glimmer::tests::streamed::glimmer_streamed_prefill_matches_resident_layers_on_cuda; source setup helpers=every_kv_format_matches,full_width_stays_inside_its_price,compared,beyond_one_pass,synthetic_weights,first_layers,weights_of,full_width_context_recorder_draft,streamed,resident,left,set_glimmer_mode,attach_random_glimmer_lora; random BF16 weights of 52 layers with narrow rows, a 2,600-token prompt, K/V in BF16, INT4 and NVFP4; generated BF16 weights of 5 full-width layers, prompts of 156 and 256 tokens and one a tile longer than one pass holds, the last also with a recording draft that reads all 5 layers, the same with FP32 adapter factors of rank 4 on layers 1 and 3 and there also a drafted prompt of 17,161 tokens",
+    "fixture_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed.rs::provider::glimmer::tests::streamed::glimmer_streamed_prefill_matches_resident_layers_on_cuda; source setup helpers=every_kv_format_matches,full_width_stays_inside_its_price,full_width_weights,FullWidth,compared,beyond_one_pass,synthetic_weights,first_layers,weights_of,full_width_context_recorder_draft,streamed,resident,left,set_glimmer_mode,attach_random_glimmer_lora; random BF16 weights of 52 layers with narrow rows, a 2,600-token prompt, K/V in BF16, INT4 and NVFP4; generated BF16 weights of 5 full-width layers, prompts of 156 and 256 tokens and one a tile longer than one pass holds, the last also with a recording draft that reads all 5 layers, the same with FP32 adapter factors of rank 4 on layers 1 and 3 and there also a drafted prompt of 17,161 tokens",
     "configuration_source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed.rs::provider::glimmer::tests::streamed::glimmer_streamed_prefill_matches_resident_layers_on_cuda",
     "required_environment": [],
     "device_witness": "Successful prefill logits on the CUDA device before the bits of the streamed and resident routes are compared and the pool counters with the price",
@@ -324812,6 +324812,61 @@
       "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed.rs::provider::glimmer::tests::streamed::glimmer_streamed_prefill_matches_resident_layers_on_cuda",
       "requirements": []
     }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "provider::glimmer::tests::streamed::pool::glimmer_pool_reserve_experiment_on_cuda",
+    "source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/pool.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "indexed_children",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/pool.rs::provider::glimmer::tests::streamed::pool::glimmer_pool_reserve_experiment_on_cuda; source setup helpers=cases,child,measured,report,loads,every_kv_format_matches,full_width_weights,FullWidth,full_width_context_recorder_draft,streamed_from; generated BF16 weights of 5 full-width layers in one file, prompts of 156 tokens and, with a recording draft that reads all 5 layers, one a tile longer than one pass holds",
+    "configuration_source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/pool.rs::provider::glimmer::tests::streamed::pool::glimmer_pool_reserve_experiment_on_cuda",
+    "required_environment": [],
+    "output_contract": "Exactly 19 successful libtest summaries; one late BODY exactFQN#child=ID and actual learned DEVICE for each of the 18 declared children, one root PARENT; no unindexed root BODY",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/pool.rs::provider::glimmer::tests::streamed::pool::glimmer_pool_reserve_experiment_on_cuda",
+      "requirements": []
+    },
+    "expected_child_ids": [
+      "reference",
+      "fresh-1-156-shared",
+      "fresh-1-7387-draft-shared",
+      "fresh-1-156-apart",
+      "fresh-1-7387-draft-apart",
+      "fresh-2-7387-draft-shared",
+      "fresh-2-156-apart",
+      "fresh-2-7387-draft-apart",
+      "fresh-2-156-shared",
+      "fresh-3-156-apart",
+      "fresh-3-7387-draft-apart",
+      "fresh-3-156-shared",
+      "fresh-3-7387-draft-shared",
+      "capped-156-shared",
+      "capped-7387-draft-shared",
+      "capped-156-apart",
+      "capped-7387-draft-apart",
+      "history"
+    ],
+    "device_witness": "Successful prefill logits on the CUDA device in every child before the bits are compared and the pool counters are printed"
   },
   {
     "package": "candle-quant-kernels",
