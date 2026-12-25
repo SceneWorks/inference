@@ -2374,6 +2374,9 @@ fn sdpa_eager_impl(
     Ok(out.as_dtype(out_dtype)?)
 }
 
+#[cfg(all(test, feature = "model-inference-proof"))]
+mod q8_prompt_probe;
+
 #[cfg(test)]
 mod tests {
     use super::*;
