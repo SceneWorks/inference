@@ -5,6 +5,9 @@ use crate::decode::StepRequest;
 #[path = "../../../../test-support/glimmer_draft_source.rs"]
 mod draft_source;
 
+#[cfg(feature = "cuda")]
+mod idle_memory;
+
 mod streamed;
 
 fn config() -> ModelConfig {

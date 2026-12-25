@@ -325177,5 +325177,110 @@
     ],
     "cargo_profile": "release",
     "deployment_target": "26.2"
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "provider::glimmer::tests::idle_memory::glimmer_streamed_builds_report_their_idle_memory",
+    "source": "crates/llm/candle-llm/src/provider/glimmer/tests/idle_memory.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "The pinned BF16, INT4 and NVFP4 builds of Muse Glimmer 1.5 30B with streamed layers, each without and with its own DFlash2 draft and an adapter: rank 16 zero factors for every projection of BF16, and the repository PEFT fixtures for INT4 and NVFP4. One short request of two tokens each.",
+    "configuration_source": "crates/llm/candle-llm/src/provider/glimmer/tests/idle_memory.rs::provider::glimmer::tests::idle_memory::glimmer_streamed_builds_report_their_idle_memory",
+    "required_environment": [
+      "GLIMMER_BF16_DIR",
+      "GLIMMER_BF16_DRAFT_DIR",
+      "GLIMMER_INT4_DIR",
+      "GLIMMER_INT4_DRAFT_DIR",
+      "GLIMMER_NVFP4_DIR",
+      "GLIMMER_NVFP4_DRAFT_DIR"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "GLIMMER_BF16_DIR",
+        "pin": "meta-models/Muse-Glimmer-1.5-30B@4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa"
+      },
+      {
+        "environment": "GLIMMER_BF16_DRAFT_DIR",
+        "pin": "meta-models/Muse-Glimmer-1.5-30B-assistant@f8417c127ef82fd30337acd210ea2a89c9f9f65c"
+      },
+      {
+        "environment": "GLIMMER_INT4_DIR",
+        "pin": "meta-models/Muse-Glimmer-1.5-30B-INT4@a40eef960bfbb0afd41ced4ba1fc168f46d968bf"
+      },
+      {
+        "environment": "GLIMMER_INT4_DRAFT_DIR",
+        "pin": "meta-models/Muse-Glimmer-1.5-30B-INT4-assistant@1966a87abdb368b106ae19d1382667ecf6d0b928"
+      },
+      {
+        "environment": "GLIMMER_NVFP4_DIR",
+        "pin": "meta-models/Muse-Glimmer-1.5-30B-NVFP4@10be8b0abc62ea899ac715f7d9ad29517b203604"
+      },
+      {
+        "environment": "GLIMMER_NVFP4_DRAFT_DIR",
+        "pin": "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant@29586efd3008f8df8f0c6fd573ec283e3cd85e43"
+      }
+    ],
+    "device_witness": "Learned projection output on the CUDA device in the short request of every loaded build",
+    "output_contract": "Exactly one successful libtest summary and one late BODY. Twelve GLIMMER_IDLE_MEMORY lines with the used, reserved and idle pool bytes before the load, after it and after one request, and the prices of requests of 156, 7387 and 17161 tokens. Nothing judges the bytes.",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/idle_memory.rs::provider::glimmer::tests::idle_memory::glimmer_streamed_builds_report_their_idle_memory",
+      "requirements": [
+        {
+          "slot": "sealed-model-shards",
+          "role": "model-weights",
+          "readers": [
+            "candle-llm::models::block_draft::BlockDraft::load_glimmer",
+            "candle-llm::models::block_draft::DraftSource::open_glimmer_shard",
+            "candle-llm::primitives::Weights::from_dir",
+            "candle-llm::primitives::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "core-llm::tokenizer::Tokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-config",
+          "role": "artifact-input",
+          "readers": [
+            "crates/llm/candle-llm/src/provider.rs::read_json::std::fs::read_to_string@267613"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
   }
 ]
