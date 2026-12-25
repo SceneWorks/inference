@@ -316,13 +316,12 @@ fn check_stored(
     let (batch, _, _, dim) = q.dims4()?;
     let (_, kv_heads, rows, _) = k.dims4()?;
     let shape = [batch, kv_heads, rows, dim];
-    let bf16 = [q, k, v].iter().all(|t| t.dtype() == DType::BF16);
-    if !bf16 || k.dims() != shape || v.dims() != shape {
+    // The CPU reference also serves the decoders that compute in FP32 there.
+    let read = q.dtype() == DType::BF16 || (q.device().is_cpu() && q.dtype() == DType::F32);
+    let cache = read && [k, v].iter().all(|t| t.dtype() == q.dtype());
+    if !cache || k.dims() != shape || v.dims() != shape {
         return Err(msg(format!(
-            "decode_attention_stored: k {:?} and v {:?} are not a BF16 cache of q {:?}",
-            k.dims(),
-            v.dims(),
-            q.dims()
+            "decode_attention_stored: k {k:?} and v {v:?} are not a cache of q {q:?}"
         )));
     }
     held.check(k)?;
@@ -590,8 +589,8 @@ pub fn decode_attention_from(
     }
 }
 
-/// [`decode_attention_from`] of BF16 queries `[B, H, M, D]` over the `held` columns of the cache
-/// buffers `k`/`v` `[B, Hkv, rows, D]`, which are read where they lie, also in a ring that has
+/// [`decode_attention_from`] of BF16 queries (on the CPU also FP32) `[B, H, M, D]` over the `held`
+/// columns of the cache buffers `k`/`v` `[B, Hkv, rows, D]` of the same type, which are read where they lie, also in a ring that has
 /// wrapped. `first` is the column of the first held row. A query's bits are those of the same call
 /// over a copy of the held columns.
 #[allow(clippy::too_many_arguments)]
@@ -1772,6 +1771,26 @@ mod tests {
         assert!(check(&k, &k, HeldColumns { at: 0, len: 101 }).is_err());
         let wide = k.to_dtype(DType::F32).unwrap();
         assert!(check(&wide, &wide, HeldColumns { at: 0, len: 9 }).is_err());
+        // The CPU also reads an FP32 cache where it lies.
+        let q = q.to_dtype(DType::F32).unwrap();
+        let spec = DecodeAttnSpec {
+            scale: 0.17,
+            softcap: None,
+            window: None,
+        };
+        let held = HeldColumns { at: 70, len: 100 };
+        let ordered = held.read(&wide).unwrap();
+        let bits = |out: candle_core::Result<Tensor>| {
+            let values = out.unwrap().flatten_all().unwrap().to_vec1::<f32>();
+            values
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect::<Vec<_>>()
+        };
+        let stored = decode_attention_stored(&q, &wide, &wide, held, &start(98), 0, None, spec);
+        let from = decode_attention_from(&q, &ordered, &ordered, &start(98), 0, None, spec);
+        assert_eq!(bits(stored), bits(from));
     }
 
     /// The kernel finds each group's parameters by the widths that the host checks.
