@@ -104,6 +104,10 @@ mod test_fixture;
 #[cfg(test)]
 mod synthetic;
 
+// Shared test support names this crate as its examples do.
+#[cfg(all(test, target_os = "macos"))]
+extern crate self as mlx_llm;
+
 // Re-export the contract and shared MLX layer spine crates so consumers can reach them as
 // `mlx_llm::core_llm::…` and `mlx_llm::mlx_layers::…`.
 pub use core_llm;
