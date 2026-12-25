@@ -86,6 +86,16 @@ class AttentionOpGuardTests(unittest.TestCase):
                 "decode_attention",
             ),
             (
+                "crates/llm/candle-llm/src/models/demo.rs",
+                "fn f(q: &Tensor, k: &Tensor, v: &Tensor) { let _ = candle_quant_kernels::decode_attention_stored(q, k, v, s, spec); }\n",
+                "decode_attention",
+            ),
+            (
+                "crates/llm/candle-llm/src/models/demo.rs",
+                "fn f(q: &Tensor, k: &Tensor, v: &Tensor) { let _ = candle_quant_kernels::decode_attention_packed(q, k, v, s, spec); }\n",
+                "decode_attention",
+            ),
+            (
                 "crates/media/candle-gen/candle-gen-demo/src/attn.rs",
                 "fn f(q: &Tensor, k: &Tensor, v: &Tensor) { let _ = sol_attention::sol_attention(q, k, v, 0.1, &cfg); }\n",
                 "sol_attention::sol_attention",

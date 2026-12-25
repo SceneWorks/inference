@@ -172,6 +172,8 @@ template <typename Format>
 struct PackedKv {
     const unsigned char* codes;
     const unsigned char* params;
+    __device__ __forceinline__ PackedKv(const unsigned char* codes, const unsigned char* params)
+        : codes(codes), params(params) {}
     __device__ __forceinline__ void key(size_t row, int d0, int dk, float* o) const {
         if (d0 >= dk) {
 #pragma unroll
@@ -229,6 +231,27 @@ struct Nvfp4Group {
         const unsigned int m = code & 1u;
         const float v = e ? __uint_as_float(((e + 126u) << 23) | (m << 22)) : (m ? 0.5f : 0.0f);
         return __fmul_rn((code & 8u) ? -v : v, scale);
+    }
+};
+
+// Where the buffers keep the held columns: one struct per layout. `of` turns to one KV head, and
+// `row` is then the buffer row of a column, counted from the first held one. The arithmetic does
+// not depend on it.
+struct WholeRows {
+    int cap;
+    size_t base;
+    __device__ __forceinline__ void of(size_t head) { base = head * (size_t)cap; }
+    __device__ __forceinline__ size_t row(int column) const { return base + column; }
+};
+
+// `rows` per head, the first held column in row `at` and row 0 after the last row.
+struct RingRows {
+    int rows, at;
+    size_t base;
+    __device__ __forceinline__ void of(size_t head) { base = head * (size_t)rows; }
+    __device__ __forceinline__ size_t row(int column) const {
+        const int to_end = rows - at;
+        return base + (column < to_end ? at + column : column - to_end);
     }
 };
 
@@ -297,13 +320,13 @@ __device__ __forceinline__ float block_tree(float* red, float v, bool is_max) {
 // determinism contract above), so the result is independent of the tile: bit-identical to a
 // launch with one query head per block.
 //
-// q:   [B, H, M, dk]        kv: rows [B, Hkv, cap] of dk key and dv value elements   (contiguous)
-// Row 0 of the cache holds column `first`; chunk 0 is the one with the sequence's first held key.
+// q:   [B, H, M, dk]        kv: rows of dk key and dv value elements, which `held` finds
+// The first of the `cap` held columns is column `first`; chunk 0 is the one with the sequence's first held key.
 // Dynamic shared memory: tile·(max(dk, S·dv) + DECODE_ATTN_CHUNK) floats — the query rows (the
 // value pass reuses that region for its per-slice sums) and the chunk's scores.
 // ---------------------------------------------------------------------------------------------
-template <typename T, typename Kv>
-__device__ __forceinline__ void decode_attn_partial(const T* q, const Kv kv,
+template <typename T, typename Kv, typename Rows>
+__device__ __forceinline__ void decode_attn_partial(const T* q, const Kv kv, Rows held,
                                     const unsigned int* start, const unsigned int* pads,
                                     float* ws, int heads, int kv_heads, int queries, int first,
                                     int cap, int dk, int dv, float scale, float softcap,
@@ -347,8 +370,8 @@ __device__ __forceinline__ void decode_attn_partial(const T* q, const Kv kv,
     }
     __syncthreads();
 
-    const size_t held = ((size_t)b * kv_heads + kvh) * (size_t)cap;  // this head's first row
-    const int r0 = k0 - first;  // the chunk's first buffer row (negative before the buffer)
+    held.of((size_t)b * kv_heads + kvh);
+    const int r0 = k0 - first;  // the chunk's first held column (negative before the buffer)
 
     // Score pass: warp `w` scores the chunk offsets w, w + WARPS, ... — a round loads
     // DECODE_ATTN_KEY_UNROLL whole key rows (lane-owned 16-byte vectors) before any fma.
@@ -368,7 +391,7 @@ __device__ __forceinline__ void decode_attn_partial(const T* q, const Kv kv,
                 const int t = t0 + u * DECODE_ATTN_WARPS;
                 // A key past the chunk's visible range loads as zeros and is never stored.
                 const int row = r0 + (t < a1 ? t : a0);
-                kv.key(held + row, t < a1 ? d0 : dk, dk, kx[u]);
+                kv.key(held.row(row), t < a1 ? d0 : dk, dk, kx[u]);
             }
 #pragma unroll
             for (int g = 0; g < DECODE_ATTN_MAX_GROUP_TILE; ++g) {
@@ -460,7 +483,7 @@ __device__ __forceinline__ void decode_attn_partial(const T* q, const Kv kv,
 #pragma unroll
                 for (int u = 0; u < DECODE_ATTN_VALUE_UNROLL; ++u) {
                     const int t = t0 + u < j1 ? t0 + u : j0;  // past the slice: a harmless reload
-                    kv.value(held + (r0 + t), d, dv, vv[u]);
+                    kv.value(held.row(r0 + t), d, dv, vv[u]);
                 }
 #pragma unroll
                 for (int u = 0; u < DECODE_ATTN_VALUE_UNROLL; ++u) {
@@ -579,7 +602,8 @@ __device__ void decode_attn_combine(const float* ws, const unsigned int* start,
         const unsigned int* pads, float* ws, int heads, int kv_heads, int queries, int first,    \
         int cap, int dk, int dv, float scale, float softcap, int window, int n_chunks,           \
         int tile) {                                                                              \
-        decode_attn_partial(q, DenseKv<T>(k, v, dk, dv), start, pads, ws, heads, kv_heads,       \
+        const WholeRows held = {cap, 0};                                                           \
+        decode_attn_partial(q, DenseKv<T>(k, v, dk, dv), held, start, pads, ws, heads, kv_heads, \
                             queries, first, cap, dk, dv, scale, softcap, window, n_chunks, tile);\
     }                                                                                            \
     extern "C" __global__ void decode_attn_combine_##SUFFIX(                                     \
@@ -592,20 +616,22 @@ __device__ void decode_attn_combine(const float* ws, const unsigned int* start,
 DECODE_ATTN_ENTRY(f32, float)
 DECODE_ATTN_ENTRY(bf16, bf16_t)
 
-// BF16 queries over a packed cache. Its partial states are combined by `decode_attn_combine_bf16`.
-#define DECODE_ATTN_PACKED_ENTRY(SUFFIX, FORMAT)                                                 \
+// BF16 queries over a cache that stays where it is written: `cap` columns from row `at` of its
+// `rows` on. Its partial states are combined by `decode_attn_combine_bf16`.
+#define DECODE_ATTN_STORED_ENTRY(SUFFIX, E, KV)                                                  \
     extern "C" __global__ void decode_attn_partial_##SUFFIX(                                     \
-        const bf16_t* q, const unsigned char* k, const unsigned char* v,                         \
-        const unsigned int* start, const unsigned int* pads, float* ws, int heads, int kv_heads, \
-        int queries, int first, int cap, int dk, int dv, float scale, float softcap, int window, \
-        int n_chunks, int tile) {                                                                \
-        const PackedKv<FORMAT> kv = {k, v};                                                      \
-        decode_attn_partial(q, kv, start, pads, ws, heads, kv_heads, queries, first, cap, dk,    \
-                            dv, scale, softcap, window, n_chunks, tile);                         \
+        const bf16_t* q, const E* k, const E* v, const unsigned int* start,                      \
+        const unsigned int* pads, float* ws, int heads, int kv_heads, int queries, int first,    \
+        int cap, int dk, int dv, float scale, float softcap, int window, int n_chunks, int tile, \
+        int rows, int at) {                                                                      \
+        const RingRows held = {rows, at, 0};                                                     \
+        decode_attn_partial(q, KV, held, start, pads, ws, heads, kv_heads, queries, first, cap,  \
+                            dk, dv, scale, softcap, window, n_chunks, tile);                     \
     }
 
-DECODE_ATTN_PACKED_ENTRY(int4_kv, Int4Group)
-DECODE_ATTN_PACKED_ENTRY(nvfp4_kv, Nvfp4Group)
+DECODE_ATTN_STORED_ENTRY(bf16_kv, bf16_t, DenseKv<bf16_t>(k, v, dk, dv))
+DECODE_ATTN_STORED_ENTRY(int4_kv, unsigned char, PackedKv<Int4Group>(k, v))
+DECODE_ATTN_STORED_ENTRY(nvfp4_kv, unsigned char, PackedKv<Nvfp4Group>(k, v))
 
 // ---------------------------------------------------------------------------------------------
 // Device-indexed copies. `index[0]` is read on the device, so a recorded launch writes / reads

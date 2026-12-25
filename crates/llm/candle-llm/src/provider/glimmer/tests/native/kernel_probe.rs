@@ -4,7 +4,7 @@
 use super::*;
 use crate::glimmer_phases;
 use candle_core::Module;
-use candle_layers::attention::{AttentionOp, AttnMask, DecodeAttnSpec};
+use candle_layers::attention::{AttentionOp, AttnMask, DecodeAttnSpec, HeldColumns};
 use candle_quant_kernels::block_gemv;
 use candle_quant_kernels::moe_gemv::{IndexedExperts, MoeRows};
 use half::bf16;

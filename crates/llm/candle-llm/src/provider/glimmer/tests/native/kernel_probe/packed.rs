@@ -250,11 +250,12 @@ fn attention(device: &Device, model: &CausalLm, (name, base): (&str, usize)) -> 
     let part =
         |t: &Tensor, at: usize, count: usize| t.narrow(2, at, count).unwrap().contiguous().unwrap();
     let start = |at: usize| Tensor::new(&[at as u32], device).unwrap();
-    let (codes, metadata) = kv.packed();
+    let stored = kv.stored();
     // The cache holds the rows up to `held`.
     let attend = |q: &Tensor, at: usize, held: usize| {
-        let packed = (&part(codes, 0, held), &part(metadata, 0, held));
-        AttentionOp::attend_decode_packed(q, packed, &start(at), None, spec).unwrap()
+        let held = HeldColumns { at: 0, len: held };
+        let packed = (&stored.keys, &stored.values);
+        AttentionOp::attend_decode_packed(q, packed, held, &start(at), None, spec).unwrap()
     };
     let (decoded_k, decoded_v): (Vec<_>, Vec<_>) = (0..all)
         .step_by(g::int4::KV_TILE)

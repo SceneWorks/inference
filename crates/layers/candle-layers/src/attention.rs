@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use candle_core::{DType, Device, Tensor, D};
 use candle_nn::ops::softmax_last_dim;
 
-pub use candle_quant_kernels::decode_attention::DecodeAttnSpec;
+pub use candle_quant_kernels::decode_attention::{DecodeAttnSpec, HeldColumns};
 pub use candle_quant_kernels::sage_attention::{KCentering, PvPrecision};
 pub use candle_quant_kernels::sol_attention::{SolConfig, SolSelection, SOL_HEAD_DIM};
 pub use gen_core::attention::{
@@ -4112,16 +4112,33 @@ impl AttentionOp {
         candle_quant_kernels::decode_attention_from(q, k, v, start, first, pads, spec)
     }
 
-    /// [`Self::attend_decode_from`] over a four-bit cache held from column 0, `(codes, metadata)`.
-    /// A query gets the bits of the same step over the decoded BF16 rows.
+    /// [`Self::attend_decode_from`] over the `held` columns of the cache's own BF16 buffers, a ring
+    /// included, without a copy. `first` is the column of the first held row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_decode_stored(
+        q: &Tensor,
+        (k, v): (&Tensor, &Tensor),
+        held: HeldColumns,
+        start: &Tensor,
+        first: usize,
+        pads: Option<&Tensor>,
+        spec: DecodeAttnSpec,
+    ) -> candle_core::Result<Tensor> {
+        candle_quant_kernels::decode_attention_stored(q, k, v, held, start, first, pads, spec)
+    }
+
+    /// [`Self::attend_decode_stored`] over the `held` rows of a four-bit cache, `(codes, metadata)`,
+    /// the first of which is column 0. A query gets the bits of the same step over the decoded
+    /// BF16 rows.
     pub fn attend_decode_packed(
         q: &Tensor,
         (codes, metadata): (&Tensor, &Tensor),
+        held: HeldColumns,
         start: &Tensor,
         pads: Option<&Tensor>,
         spec: DecodeAttnSpec,
     ) -> candle_core::Result<Tensor> {
-        candle_quant_kernels::decode_attention_packed(q, codes, metadata, start, pads, spec)
+        candle_quant_kernels::decode_attention_packed(q, codes, metadata, held, start, pads, spec)
     }
 }
 

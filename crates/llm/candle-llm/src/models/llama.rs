@@ -67,7 +67,8 @@ use crate::primitives::rope::{apply_glimmer_rope, apply_rope, rms_norm_rope, Rop
 use crate::primitives::step_kv_cache::{
     GlimmerPackedKv, KvLayout, LayerKvShape, StepKvCache, PROMPT_KV_TILE,
 };
-use crate::primitives::{repeat_kv, ContiguousKvCache, PagedKvCache, Weights};
+use crate::primitives::{repeat_kv, ContiguousKvCache, PagedKvCache, StoredKv, Weights};
+use candle_layers::attention::HeldColumns;
 
 use crate::primitives::nn::{rms_norm, rms_norm_unscaled};
 mod glimmer_rms;
@@ -7325,7 +7326,9 @@ impl LlamaAttention {
         crate::primitives::attention::sdpa_gqa_f32(q, k, v, self.scale, mask, mode)
     }
 
-    /// Attend queries at cache columns `base..` over the retained cache `k`/`v`.
+    /// Attend queries at cache columns `base..` over the retained cache `kv`, read where it is
+    /// stored. The launch shares the cache's stream, so it ends before any later write, rollback
+    /// or free of the cache takes effect.
     ///
     /// The kernel bounds each query to its own causal keys within the window, past its
     /// sequence's left padding, and sums them in chunks aligned to the sequence's own
@@ -7334,14 +7337,14 @@ impl LlamaAttention {
     fn attend_glimmer_fixed(
         &self,
         q: &Tensor,
-        (k, v): (&Tensor, &Tensor),
+        kv: &StoredKv,
         base: usize,
         starts: &Tensor,
         pads: Option<&Tensor>,
     ) -> Result<Tensor> {
         #[cfg(all(test, feature = "model-inference-proof"))]
         let _phase = crate::glimmer_phases::scope(crate::glimmer_phases::Phase::Attention);
-        let (rows, retained) = (q.dim(2)?, k.dim(2)?);
+        let (rows, retained) = (q.dim(2)?, kv.held.len);
         if rows > 1 {
             // A verified block can stop between its layers. The caller takes back its rows.
             crate::decode::cancel::check_canceled()?;
@@ -7349,19 +7352,25 @@ impl LlamaAttention {
         let window = self.sliding_window.map(|w| w.max(1) as usize);
         // The first query sees the earliest key of the block.
         let skipped = glimmer_verify_keys(base, rows, retained, 0, window)?.start;
-        let held = |t: &Tensor| -> Result<Tensor> {
-            Ok(t.narrow(2, skipped, retained - skipped)?.contiguous()?)
+        let held = HeldColumns {
+            at: (kv.held.at + skipped) % kv.keys.dim(2)?,
+            len: retained - skipped,
         };
-        let (k, v) = (held(k)?, held(v)?);
         let first = base + rows - retained + skipped;
         let spec = candle_layers::attention::DecodeAttnSpec {
             scale: self.scale,
             softcap: None,
             window,
         };
-        self.launch_glimmer_fixed(q, (&k, &v), starts, pads, |q, k, v, start, pads| {
-            candle_layers::attention::AttentionOp::attend_decode_from(
-                q, k, v, start, first, pads, spec,
+        self.launch_glimmer_fixed(q, kv, starts, pads, |q, k, v, start, pads| {
+            candle_layers::attention::AttentionOp::attend_decode_stored(
+                q,
+                (k, v),
+                held,
+                start,
+                first,
+                pads,
+                spec,
             )
         })
     }
@@ -7383,22 +7392,22 @@ impl LlamaAttention {
         }
         // A packed cache holds every position from the first on.
         glimmer_verify_keys(base, q.dim(2)?, kv.positions(), 0, None)?;
-        let (codes, metadata) = kv.packed();
         let spec = candle_layers::attention::DecodeAttnSpec {
             scale: self.scale,
             softcap: None,
             window: None,
         };
-        let packed = (&codes.contiguous()?, &metadata.contiguous()?);
+        let held = kv.stored().held;
         self.launch_glimmer_fixed(
             q,
-            packed,
+            kv.stored(),
             starts,
             pads,
             |q, codes, metadata, start, pads| {
                 candle_layers::attention::AttentionOp::attend_decode_packed(
                     q,
                     (codes, metadata),
+                    held,
                     start,
                     pads,
                     spec,
@@ -7412,7 +7421,7 @@ impl LlamaAttention {
     fn launch_glimmer_fixed(
         &self,
         q: &Tensor,
-        (k, v): (&Tensor, &Tensor),
+        kv: &StoredKv,
         starts: &Tensor,
         pads: Option<&Tensor>,
         launch: impl Fn(
@@ -7432,7 +7441,7 @@ impl LlamaAttention {
             .map(|sequence| {
                 let count = together.min(sequences - sequence);
                 let part = |t: &Tensor| t.narrow(0, sequence, count);
-                let (q, k, v) = (part(q)?, part(k)?, part(v)?);
+                let (q, k, v) = (part(q)?, part(&kv.keys)?, part(&kv.values)?);
                 let pads = pads.as_ref().map(part).transpose()?;
                 let tiles = (0..rows)
                     .step_by(GLIMMER_ATTENTION_ROWS)
@@ -7592,6 +7601,19 @@ impl LlamaAttention {
                     // GQA expansion (the tail layer expands with its own group count).
                     state.shared_kv.put(self.layer_kind, (k.clone(), v.clone()));
                 }
+                if let StepAttention::GlimmerFixed { base, starts, pads } = state.step {
+                    if self.glimmer_gate.is_none() {
+                        return Err(Error::Config(
+                            "continuation layer is not Glimmer attention".into(),
+                        ));
+                    }
+                    let kv = match state.cache.as_deref_mut() {
+                        Some(cache) => cache.update_stored(state.layer_idx, &k, &v)?,
+                        None => StoredKv::whole(&k, &v)?,
+                    };
+                    let out = self.attend_glimmer_fixed(&q, &kv, base, starts, pads)?;
+                    return self.output_with(x, &out, Products::FixedOrder);
+                }
                 let (k_all, v_all) = match state.cache.as_deref_mut() {
                     Some(cache) => cache.update(state.layer_idx, &k, &v)?,
                     None => (k, v),
@@ -7612,15 +7634,6 @@ impl LlamaAttention {
                 },
             )?;
             return self.output(x, &out);
-        }
-        if self.glimmer_gate.is_none() && matches!(state.step, StepAttention::GlimmerFixed { .. }) {
-            return Err(Error::Config(
-                "continuation layer is not Glimmer attention".into(),
-            ));
-        }
-        if let StepAttention::GlimmerFixed { base, starts, pads } = state.step {
-            let out = self.attend_glimmer_fixed(&q, (&k_all, &v_all), base, starts, pads)?;
-            return self.output_with(x, &out, Products::FixedOrder);
         }
         if self.glimmer_gate.is_some() {
             let out = self.attend_glimmer_dense(
@@ -8765,11 +8778,34 @@ pub(crate) mod tests {
             let attend = |q: &Tensor, base: usize, held: std::ops::Range<usize>| {
                 let part = |t: &Tensor| t.narrow(2, held.start, held.len());
                 let starts = glimmer_attention_starts(base, q.dim(2)?, &Device::Cpu)?;
-                a.attend_glimmer_fixed(q, (&part(&k)?, &part(&v)?), base, &starts, None)
+                a.attend_glimmer_fixed(
+                    q,
+                    &StoredKv::whole(&part(&k)?, &part(&v)?)?,
+                    base,
+                    &starts,
+                    None,
+                )
             };
             for &first in firsts {
                 let block = attend(&q, base, first..end)?;
                 assert_eq!(block.dims(), q.dims());
+                // The same columns in a ring whose oldest one lies in the middle.
+                let held = end - first;
+                for (at, size) in [(held / 2, held), (held - 3, held + 4)] {
+                    let columns = (0..size).map(|row| {
+                        let column = (row + size - at) % size;
+                        (first + column.min(held - 1)) as u32
+                    });
+                    let columns = Tensor::from_iter(columns, &Device::Cpu)?;
+                    let ring = StoredKv {
+                        keys: k.index_select(&columns, 2)?,
+                        values: v.index_select(&columns, 2)?,
+                        held: HeldColumns { at, len: held },
+                    };
+                    let starts = glimmer_attention_starts(base, rows, &Device::Cpu)?;
+                    let wrapped = a.attend_glimmer_fixed(&q, &ring, base, &starts, None)?;
+                    assert_eq!(bits(&wrapped)?, bits(&block)?, "row {at} of {size} first");
+                }
                 for row in 0..rows {
                     let at = base + row;
                     let one = attend(&q.narrow(2, row, 1)?, at, 0..at + 1)?;
@@ -8819,6 +8855,12 @@ pub(crate) mod tests {
             assert!(view.is_glimmer_int4());
             let written = view.append_glimmer_global(3, &own(&k)?, &own(&v)?)?;
             assert_eq!(written.positions(), end - rows - pad);
+            // A prompt's tiles count from the sequence's own first position too.
+            let mut own_cache = StepKvCache::glimmer_int4_growing(config, &layout)?;
+            let alone = own_cache.append_glimmer_global(3, &own(&k)?, &own(&v)?)?;
+            let (tile, expected) = (written.decode_tile(3..40)?, alone.decode_tile(3..40)?);
+            assert_eq!(bits(&tile.0)?, bits(&expected.0)?);
+            assert_eq!(bits(&tile.1)?, bits(&expected.1)?);
         }
         wave.lanes_written(end - rows)?;
         // The block's rows arrive for both sequences together.
@@ -8850,8 +8892,13 @@ pub(crate) mod tests {
                 let start = starts(len - 1, 1)?;
                 let one = a.attend_glimmer_packed(&query, &alone, len - 1, &start, None)?;
                 let (dense_k, dense_v) = alone.decode_tile(0..len)?;
-                let dense =
-                    a.attend_glimmer_fixed(&query, (&dense_k, &dense_v), len - 1, &start, None)?;
+                let dense = a.attend_glimmer_fixed(
+                    &query,
+                    &StoredKv::whole(&dense_k, &dense_v)?,
+                    len - 1,
+                    &start,
+                    None,
+                )?;
                 let got = bits(&attended.narrow(0, lane, 1)?.narrow(2, row, 1)?)?;
                 assert_eq!(got, bits(&one)?, "sequence {lane}, row {row}");
                 assert_eq!(

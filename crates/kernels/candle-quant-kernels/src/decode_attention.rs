@@ -40,7 +40,7 @@ use crate::nvrtc::KernelSource;
 
 /// The decode-attention kernel source; compiled once per device on first use.
 pub const DECODE_ATTENTION_SRC: KernelSource = KernelSource {
-    name: "candle_quant_kernels_decode_attention_v5",
+    name: "candle_quant_kernels_decode_attention_v6",
     src: include_str!("decode_attention.cu"),
     // Builtins, warp shuffles and software bf16 conversions only.
     cc_floor: (7, 0),
@@ -266,10 +266,74 @@ fn packed_group(metadata: DType) -> Option<usize> {
     }
 }
 
+/// The columns that a cache holds in its buffers: `len` of them, the first in row `at` and row 0
+/// following the last row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldColumns {
+    pub at: usize,
+    pub len: usize,
+}
+
+impl HeldColumns {
+    /// Every row of `cache` `[B, Hkv, rows, D]`, in order.
+    pub fn all(cache: &Tensor) -> candle_core::Result<Self> {
+        Ok(Self {
+            at: 0,
+            len: cache.dim(2)?,
+        })
+    }
+
+    fn check(self, cache: &Tensor) -> candle_core::Result<()> {
+        let rows = cache.dim(2)?;
+        if self.at < rows && self.len <= rows && i32::try_from(rows).is_ok() {
+            return Ok(());
+        }
+        Err(msg(format!(
+            "decode_attention: {rows} rows do not hold {self:?}"
+        )))
+    }
+
+    /// The held columns of `cache` in one piece, a copy when they wrap.
+    fn read(self, cache: &Tensor) -> candle_core::Result<Tensor> {
+        let first = self.len.min(cache.dim(2)? - self.at);
+        let head = cache.narrow(2, self.at, first)?;
+        if first == self.len {
+            return Ok(head);
+        }
+        Tensor::cat(&[&head, &cache.narrow(2, 0, self.len - first)?], 2)
+    }
+}
+
+fn check_stored(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    held: HeldColumns,
+    start: &Tensor,
+    first: usize,
+    pads: Option<&Tensor>,
+) -> candle_core::Result<DecodeAttnPlan> {
+    let (batch, _, _, dim) = q.dims4()?;
+    let (_, kv_heads, rows, _) = k.dims4()?;
+    let shape = [batch, kv_heads, rows, dim];
+    let bf16 = [q, k, v].iter().all(|t| t.dtype() == DType::BF16);
+    if !bf16 || k.dims() != shape || v.dims() != shape {
+        return Err(msg(format!(
+            "decode_attention_stored: k {:?} and v {:?} are not a BF16 cache of q {:?}",
+            k.dims(),
+            v.dims(),
+            q.dims()
+        )));
+    }
+    held.check(k)?;
+    plan(q, [k, v], (kv_heads, held.len, dim), start, first, pads)
+}
+
 fn check_packed(
     q: &Tensor,
     codes: &Tensor,
     metadata: &Tensor,
+    held: HeldColumns,
     start: &Tensor,
     pads: Option<&Tensor>,
 ) -> candle_core::Result<DecodeAttnPlan> {
@@ -292,7 +356,8 @@ fn check_packed(
             metadata.dims()
         )));
     }
-    let geometry = (kv_heads, columns, dim);
+    held.check(codes)?;
+    let geometry = (kv_heads, held.len, dim);
     plan(q, [codes, metadata], geometry, start, 0, pads)
 }
 
@@ -525,27 +590,57 @@ pub fn decode_attention_from(
     }
 }
 
-/// [`decode_attention_from`] of BF16 queries `[B, H, M, D]` over a packed cache that starts at
-/// column 0. `codes: [B, Hkv, columns, D]` (U8) holds each row's `D` keys, then its `D` values,
-/// four bits each. `metadata: [B, Hkv, columns, D / 8]` holds an F16 (scale, offset) pair per 32
+/// [`decode_attention_from`] of BF16 queries `[B, H, M, D]` over the `held` columns of the cache
+/// buffers `k`/`v` `[B, Hkv, rows, D]`, which are read where they lie, also in a ring that has
+/// wrapped. `first` is the column of the first held row. A query's bits are those of the same call
+/// over a copy of the held columns.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_attention_stored(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    held: HeldColumns,
+    start: &Tensor,
+    first: usize,
+    pads: Option<&Tensor>,
+    spec: DecodeAttnSpec,
+) -> candle_core::Result<Tensor> {
+    let plan = check_stored(q, k, v, held, start, first, pads)?;
+    match q.device() {
+        Device::Cpu => {
+            decode_attention_from(q, &held.read(k)?, &held.read(v)?, start, first, pads, spec)
+        }
+        #[cfg(feature = "cuda")]
+        Device::Cuda(_) => cuda_impl::stored(q, k, v, held, (start, pads), spec, plan),
+        other => {
+            let _ = plan;
+            Err(msg(format!("decode_attention: no kernel for {other:?}")))
+        }
+    }
+}
+
+/// [`decode_attention_stored`] over a packed cache whose first held row is column 0.
+/// `codes: [B, Hkv, rows, D]` (U8) holds each row's `D` keys, then its `D` values,
+/// four bits each. `metadata: [B, Hkv, rows, D / 8]` holds an F16 (scale, offset) pair per 32
 /// elements or a U8 E4M3 scale per 16. A query's bits are those of the same call over the decoded
 /// BF16 rows.
 pub fn decode_attention_packed(
     q: &Tensor,
     codes: &Tensor,
     metadata: &Tensor,
+    held: HeldColumns,
     start: &Tensor,
     pads: Option<&Tensor>,
     spec: DecodeAttnSpec,
 ) -> candle_core::Result<Tensor> {
-    let plan = check_packed(q, codes, metadata, start, pads)?;
+    let plan = check_packed(q, codes, metadata, held, start, pads)?;
     match q.device() {
         Device::Cpu => {
-            let (k, v) = unpack_reference(codes, metadata)?;
+            let (k, v) = unpack_reference(&held.read(codes)?, &held.read(metadata)?)?;
             decode_attention_from(q, &k, &v, start, 0, pads, spec)
         }
         #[cfg(feature = "cuda")]
-        Device::Cuda(_) => cuda_impl::packed(q, codes, metadata, (start, pads), spec, plan),
+        Device::Cuda(_) => cuda_impl::packed(q, codes, metadata, held, (start, pads), spec, plan),
         other => {
             let _ = plan;
             Err(msg(format!("decode_attention: no kernel for {other:?}")))
@@ -743,7 +838,9 @@ mod cuda_impl {
     }
 
     /// Run `decode_attn_partial_{partial}` over a cache stored in elements `K` and `V`, then
-    /// `decode_attn_combine_{combine}`.
+    /// `decode_attn_combine_{combine}`. The entries that read a cache as it is `stored` also take
+    /// its rows and the first held one.
+    #[allow(clippy::too_many_arguments)]
     fn launch_typed<T: CudaDType + DeviceRepr, K: CudaDType, V: CudaDType>(
         q: &Tensor,
         k: &Tensor,
@@ -752,6 +849,7 @@ mod cuda_impl {
         spec: DecodeAttnSpec,
         plan: DecodeAttnPlan,
         (partial, combine): (&str, &str),
+        stored: Option<HeldColumns>,
     ) -> candle_core::Result<Tensor> {
         let q = q.contiguous()?;
         let (qs, ql) = q.storage_and_layout();
@@ -842,6 +940,13 @@ mod cuda_impl {
             .arg(&window)
             .arg(&chunks)
             .arg(&tile);
+        let ring = match stored {
+            Some(held) => Some((k.dim(2)? as i32, held.at as i32)),
+            None => None,
+        };
+        if let Some((rows, at)) = &ring {
+            b.arg(rows).arg(at);
+        }
         // SAFETY: argument list matches `decode_attn_partial_*` in `decode_attention.cu`.
         unsafe { b.launch(cfg) }.map_err(drv)?;
         let combine = function(&dev, &format!("decode_attn_combine_{combine}"))?;
@@ -888,15 +993,36 @@ mod cuda_impl {
         }
         let at = (start, pads);
         match plan.dtype {
-            DType::F32 => launch_typed::<f32, f32, f32>(q, k, v, at, spec, plan, ("f32", "f32")),
-            _ => launch_typed::<bf16, bf16, bf16>(q, k, v, at, spec, plan, ("bf16", "bf16")),
+            DType::F32 => {
+                launch_typed::<f32, f32, f32>(q, k, v, at, spec, plan, ("f32", "f32"), None)
+            }
+            _ => launch_typed::<bf16, bf16, bf16>(q, k, v, at, spec, plan, ("bf16", "bf16"), None),
         }
+    }
+
+    pub(super) fn stored(
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        held: HeldColumns,
+        at: (&Tensor, Option<&Tensor>),
+        spec: DecodeAttnSpec,
+        plan: DecodeAttnPlan,
+    ) -> candle_core::Result<Tensor> {
+        if !k.is_contiguous() || !v.is_contiguous() {
+            return Err(msg(
+                "decode_attention: the K/V buffers must be contiguous".into()
+            ));
+        }
+        let names = ("bf16_kv", "bf16");
+        launch_typed::<bf16, bf16, bf16>(q, k, v, at, spec, plan, names, Some(held))
     }
 
     pub(super) fn packed(
         q: &Tensor,
         codes: &Tensor,
         metadata: &Tensor,
+        held: HeldColumns,
         at: (&Tensor, Option<&Tensor>),
         spec: DecodeAttnSpec,
         plan: DecodeAttnPlan,
@@ -918,11 +1044,11 @@ mod cuda_impl {
         match metadata.dtype() {
             DType::F16 => {
                 let names = ("int4_kv", "bf16");
-                launch_typed::<bf16, u8, f16>(q, codes, metadata, at, spec, plan, names)
+                launch_typed::<bf16, u8, f16>(q, codes, metadata, at, spec, plan, names, Some(held))
             }
             _ => {
                 let names = ("nvfp4_kv", "bf16");
-                launch_typed::<bf16, u8, u8>(q, codes, metadata, at, spec, plan, names)
+                launch_typed::<bf16, u8, u8>(q, codes, metadata, at, spec, plan, names, Some(held))
             }
         }
     }
@@ -1488,7 +1614,14 @@ mod tests {
         for dtype in [DType::F16, DType::U8] {
             let (codes, metadata) = packed_cache(70, dtype);
             let check = |q: &Tensor, codes: &Tensor, metadata: &Tensor| {
-                check_packed(q, codes, metadata, &start(68), None)
+                check_packed(
+                    q,
+                    codes,
+                    metadata,
+                    HeldColumns::all(codes).unwrap(),
+                    &start(68),
+                    None,
+                )
             };
             let plan = check(&q, &codes, &metadata).unwrap();
             assert_eq!(
@@ -1506,7 +1639,101 @@ mod tests {
             assert!(check(&q, &sequences(&codes), &metadata).is_err());
             let bf16 = metadata.to_dtype(DType::BF16).unwrap();
             assert!(check(&q, &codes, &bf16).is_err());
+            let part = |at, len| {
+                let held = HeldColumns { at, len };
+                check_packed(&q, &codes, &metadata, held, &start(40), None).map(|p| p.capacity)
+            };
+            assert_eq!(part(69, 42).unwrap(), 42);
+            assert!(part(70, 42).is_err() && part(0, 71).is_err());
         }
+    }
+
+    /// Queries over a ring, whose first column lies in any row, get the bits of the same queries
+    /// over the columns in their order: `(at, rows)` of 100 columns, dense and packed.
+    pub(super) fn rings_match_their_ordered_columns(device: &Device) {
+        const COLUMNS: usize = 100;
+        let bf16 = |t: Tensor| t.to_dtype(DType::BF16).unwrap();
+        let q = bf16(ramp(&[3, 4, 2, 32], 3, 1.0));
+        let (k, v) = (
+            bf16(ramp(&[3, 2, COLUMNS, 32], 5, 1.0)),
+            bf16(ramp(&[3, 2, COLUMNS, 32], 7, 1.0)),
+        );
+        let caches = [DType::F16, DType::U8].map(|dtype| packed_cache(COLUMNS, dtype));
+        let pads = Tensor::new(&[0u32, 5, 70], &Device::Cpu).unwrap();
+        let on = |t: &Tensor| t.to_device(device).unwrap();
+        let bits = |t: Tensor| {
+            let t = t.to_dtype(DType::F32).unwrap().flatten_all().unwrap();
+            let values = t.to_vec1::<f32>().unwrap();
+            values.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+        };
+        for (at, rows) in [(0, 100), (17, 130), (60, 101), (99, 100), (129, 130)] {
+            let held = HeldColumns { at, len: COLUMNS };
+            // A row without a column holds another column's values.
+            let columns = (0..rows).map(|row| ((row + rows - at) % rows % COLUMNS) as u32);
+            let columns = Tensor::from_iter(columns, &Device::Cpu).unwrap();
+            let ring = |t: &Tensor| on(&t.index_select(&columns, 2).unwrap());
+            for (window, pads) in [(None, None), (Some(40), None), (None, Some(&pads))] {
+                let spec = DecodeAttnSpec {
+                    scale: 0.17,
+                    softcap: None,
+                    window,
+                };
+                let first = if pads.is_some() { 0 } else { 30 };
+                let start = on(&start((first + COLUMNS - 2) as u32));
+                let (q, pads) = (on(&q), pads.map(on));
+                let pads = pads.as_ref();
+                let got = decode_attention_stored(
+                    &q,
+                    &ring(&k),
+                    &ring(&v),
+                    held,
+                    &start,
+                    first,
+                    pads,
+                    spec,
+                );
+                let want = decode_attention_from(&q, &on(&k), &on(&v), &start, first, pads, spec);
+                assert_eq!(
+                    bits(got.unwrap()),
+                    bits(want.unwrap()),
+                    "{held:?} of {rows}, {window:?}"
+                );
+                if first > 0 {
+                    continue;
+                }
+                for (codes, metadata) in &caches {
+                    let all = HeldColumns { at: 0, ..held };
+                    let of = |codes: &Tensor, metadata: &Tensor, held| {
+                        bits(
+                            decode_attention_packed(&q, codes, metadata, held, &start, pads, spec)
+                                .unwrap(),
+                        )
+                    };
+                    assert_eq!(
+                        of(&ring(codes), &ring(metadata), held),
+                        of(&on(codes), &on(metadata), all),
+                        "{held:?} of {rows}, {:?}",
+                        metadata.dtype()
+                    );
+                }
+            }
+        }
+        let (short, held) = (bf16(ramp(&[3, 2, 99, 32], 5, 1.0)), HeldColumns::all(&k));
+        let check = |k: &Tensor, v: &Tensor, held| {
+            check_stored(&q, k, v, held, &start(98), 0, None).map(|plan| plan.capacity)
+        };
+        assert_eq!(check(&k, &v, held.unwrap()).unwrap(), COLUMNS);
+        assert_eq!(check(&k, &v, HeldColumns { at: 70, len: 99 }).unwrap(), 99);
+        assert!(check(&k, &short, HeldColumns { at: 0, len: 99 }).is_err());
+        assert!(check(&k, &v, HeldColumns { at: 100, len: 1 }).is_err());
+        assert!(check(&k, &v, HeldColumns { at: 0, len: 101 }).is_err());
+        let wide = k.to_dtype(DType::F32).unwrap();
+        assert!(check(&wide, &wide, HeldColumns { at: 0, len: 9 }).is_err());
+    }
+
+    #[test]
+    fn a_ring_is_read_in_the_order_of_its_columns() {
+        rings_match_their_ordered_columns(&Device::Cpu);
     }
 
     /// The kernel finds each group's parameters by the widths that the host checks.
@@ -1925,7 +2152,9 @@ mod cuda_tests {
                 let q = ramp(&[3, 32, queries, 32], 5, &dev, DType::BF16);
                 let start = Tensor::new(&[(200 - queries) as u32], &dev).unwrap();
                 let (codes, metadata) = (on(&codes), on(&metadata));
-                let got = decode_attention_packed(&q, &codes, &metadata, &start, Some(&pads), spec);
+                let held = HeldColumns::all(&codes).unwrap();
+                let got =
+                    decode_attention_packed(&q, &codes, &metadata, held, &start, Some(&pads), spec);
                 let (k, v) = (whole(k.clone()), whole(v.clone()));
                 let want = decode_attention_from(&q, &k, &v, &start, 0, Some(&pads), spec);
                 assert_eq!(
@@ -1935,6 +2164,13 @@ mod cuda_tests {
                 );
             }
         }
+    }
+
+    /// The kernels that read a cache where it is stored, in every ring position.
+    #[test]
+    #[ignore = "CUDA compute: run by the validation workflow, not CI"]
+    fn rings_match_their_ordered_columns() {
+        super::tests::rings_match_their_ordered_columns(&Device::new_cuda(0).unwrap());
     }
 
     /// sc-24441: a partial block serving a tile of the query heads that share a KV head runs

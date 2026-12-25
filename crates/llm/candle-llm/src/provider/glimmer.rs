@@ -452,21 +452,19 @@ fn packed_attention_bytes(rows: usize, step: usize, total: usize) -> Option<usiz
     Some(attention_bytes(rows, keys, total)?.max(packed_step_bytes(step, total)?))
 }
 
-/// A continuation of `step` rows over a packed global cache of `total` positions: contiguous
-/// copies of the wider format's codes and parameters, and the partial states of one launch.
+/// A continuation of `step` rows over a packed global cache of `total` positions holds the partial
+/// states of one launch. It reads the cache in place.
 fn packed_step_bytes(step: usize, total: usize) -> Option<usize> {
-    let row = g::KV_HEADS * (g::HEAD_DIM + g::int4::KV_METADATA * 2);
     // Left padding moves a sequence's chunks by at most one.
     let keys = total.checked_add(candle_quant_kernels::decode_attention::DECODE_ATTN_CHUNK - 1)?;
     let rows = step.min(candle_quant_kernels::block_gemv::MAX_ROWS);
-    let partials = candle_quant_kernels::decode_attention_workspace_bytes(
+    Some(candle_quant_kernels::decode_attention_workspace_bytes(
         1,
         g::NUM_HEADS,
         rows,
         keys,
         g::HEAD_DIM,
-    );
-    total.checked_mul(row)?.checked_add(partials)
+    ))
 }
 
 impl LlamaProvider {

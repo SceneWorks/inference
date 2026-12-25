@@ -2539,6 +2539,21 @@
       "package": "candle-quant-kernels",
       "kind": "lib",
       "target": "candle_quant_kernels",
+      "test": "decode_attention::cuda_tests::rings_match_their_ordered_columns",
+      "source": "crates/kernels/candle-quant-kernels/src/decode_attention.rs",
+      "reason": "CUDA decode attention that reads BF16, INT4 and NVFP4 rings in place: the bits of the ordered copy. Device::new_cuda(0).",
+      "platforms": [
+        "linux",
+        "win32"
+      ],
+      "features": [
+        "cuda"
+      ]
+    },
+    {
+      "package": "candle-quant-kernels",
+      "kind": "lib",
+      "target": "candle_quant_kernels",
       "test": "dit_elementwise::cuda_tests::fused_situ_gpu_is_bit_identical_to_the_op_chain",
       "source": "crates/kernels/candle-quant-kernels/src/dit_elementwise.rs",
       "reason": "CUDA SiTU-GLU kernel: bit-identical to the candle op chain for bf16/f16/f32 operands. Device::new_cuda(0).",

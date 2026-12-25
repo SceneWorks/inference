@@ -33,7 +33,7 @@ use crate::error::{Error, Result};
 use crate::primitives::decode_cache::{tensor_bytes, CacheMemory, DecodeCache};
 use crate::primitives::device_positions::DevicePositions;
 use crate::primitives::kv_cache::{
-    ContiguousKvCache, IndexedKv, KvCache, KvCacheKind, Retention, StaticKvCache,
+    ContiguousKvCache, IndexedKv, KvCache, KvCacheKind, Retention, StaticKvCache, StoredKv,
 };
 use crate::primitives::paged_kv_cache::PagedKvCache;
 
@@ -380,16 +380,45 @@ impl StepKvCache {
         match &mut self.backing {
             Backing::Growing(c) => c.update(layer, keys, values),
             Backing::Paged(c) => c.update(layer, keys, values),
-            Backing::Static(layers) => layers
-                .get_mut(layer)
-                .and_then(Option::as_mut)
-                .ok_or_else(|| {
-                    Error::Msg(format!(
-                        "StepKvCache: layer {layer} has no static KV slot (it caches nothing)"
-                    ))
-                })?
-                .update(0, keys, values),
+            Backing::Static(layers) => Self::static_slot(layers, layer)?.update(0, keys, values),
         }
+    }
+
+    fn append_stored(&mut self, layer: usize, keys: &Tensor, values: &Tensor) -> Result<StoredKv> {
+        match &mut self.backing {
+            Backing::Growing(c) => c.update_stored(layer, keys, values),
+            Backing::Paged(c) => c.update_stored(layer, keys, values),
+            Backing::Static(layers) => {
+                Self::static_slot(layers, layer)?.update_stored(0, keys, values)
+            }
+        }
+    }
+
+    fn static_slot(
+        layers: &mut [Option<StaticKvCache>],
+        layer: usize,
+    ) -> Result<&mut StaticKvCache> {
+        layers
+            .get_mut(layer)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| {
+                Error::Msg(format!(
+                    "StepKvCache: layer {layer} has no static KV slot (it caches nothing)"
+                ))
+            })
+    }
+
+    /// A packed cache takes the plain writes of its local layers alone.
+    fn check_plain_write(&self, layer: usize, keys: &Tensor, values: &Tensor) -> Result<()> {
+        if self.glimmer_packed.is_some() {
+            if self.glimmer_global(layer)? {
+                return Err(Error::Msg(
+                    "use append_glimmer_global for packed global KV".into(),
+                ));
+            }
+            self.check_glimmer_write(layer, None, keys, values)?;
+        }
+        Ok(())
     }
 
     fn first_static(layers: &[Option<StaticKvCache>]) -> Option<&StaticKvCache> {
@@ -459,15 +488,13 @@ impl KvCache for StepKvCache {
         }
     }
     fn update(&mut self, layer: usize, keys: &Tensor, values: &Tensor) -> Result<(Tensor, Tensor)> {
-        if self.glimmer_packed.is_some() {
-            if self.glimmer_global(layer)? {
-                return Err(Error::Msg(
-                    "use append_glimmer_global for packed global KV".into(),
-                ));
-            }
-            self.check_glimmer_write(layer, None, keys, values)?;
-        }
+        self.check_plain_write(layer, keys, values)?;
         self.append_storage(layer, keys, values)
+    }
+
+    fn update_stored(&mut self, layer: usize, keys: &Tensor, values: &Tensor) -> Result<StoredKv> {
+        self.check_plain_write(layer, keys, values)?;
+        self.append_stored(layer, keys, values)
     }
 
     fn offset(&self) -> i32 {
@@ -550,14 +577,7 @@ impl KvCache for StepKvCache {
             return Ok(None);
         };
         let start = positions.start()?;
-        let slot = layers
-            .get_mut(layer)
-            .and_then(Option::as_mut)
-            .ok_or_else(|| {
-                Error::Msg(format!(
-                    "StepKvCache: layer {layer} has no static KV slot (it caches nothing)"
-                ))
-            })?;
+        let slot = Self::static_slot(layers, layer)?;
         let (keys, values) = slot.update_at(0, keys, values, &start)?;
         Ok(Some(IndexedKv {
             keys,
@@ -913,6 +933,65 @@ mod tests {
             Err(Error::KvCapacityExceeded { .. })
         ));
         assert!(StepKvCache::growing(&layout).lane(0, 0).is_err());
+    }
+
+    /// A step reads the buffers that the cache writes, without a copy, also after the ring wraps
+    /// and after a rejected draft. A prefix snapshot shares nothing with them.
+    #[test]
+    fn a_stored_step_reads_the_live_ring() {
+        use crate::decode::PrefixSnapshot;
+        let mut layout = layout();
+        layout.layers.truncate(2);
+        layout.layers[0].as_mut().unwrap().retention = Some((5, 3));
+        let mut cache = StepKvCache::preallocated(&layout, 29).unwrap();
+        let mut copied = StepKvCache::preallocated(&layout, 29).unwrap();
+        let address = [0, 1].map(|layer| cache.storage_addresses(layer).unwrap().unwrap());
+        let mut value = 0.;
+        let mut write = |cache: &mut StepKvCache, copied: &mut StepKvCache, rows: usize| {
+            value += 100.;
+            for (layer, heads, d) in [(0, 2, 4), (1, 1, 8)] {
+                let t = Tensor::arange(0f32, (heads * rows * d) as f32, &Device::Cpu).unwrap();
+                let t = ((t + value).unwrap().reshape((1, heads, rows, d))).unwrap();
+                let v = (&t * -1.).unwrap();
+                let before = crate::primitives::kv_materialize_count();
+                let stored = cache.update_stored(layer, &t, &v).unwrap();
+                assert_eq!(crate::primitives::kv_materialize_count(), before);
+                let live = [&stored.keys, &stored.values]
+                    .map(|t| crate::primitives::storage_address(t).unwrap());
+                assert_eq!((live[0], live[1]), address[layer]);
+                let (k, v) = copied.update(layer, &t, &v).unwrap();
+                let size = stored.keys.dim(2).unwrap();
+                assert_eq!(stored.held.len, k.dim(2).unwrap());
+                for column in 0..stored.held.len {
+                    let row = (stored.held.at + column) % size;
+                    for (ring, copy) in [(&stored.keys, &k), (&stored.values, &v)] {
+                        let ring = ring.narrow(2, row, 1).unwrap();
+                        assert_eq!(host(&ring), host(&copy.narrow(2, column, 1).unwrap()));
+                    }
+                }
+            }
+        };
+        for _ in 0..3 {
+            write(&mut cache, &mut copied, 3);
+        }
+        let held = |entry: &crate::decode::PrefixEntry| {
+            let crate::decode::PrefixEntry::Kv { layers, .. } = entry else {
+                panic!("expected K and V")
+            };
+            let pairs = layers.iter().flatten().flat_map(|(k, v)| [k, v]);
+            pairs.map(host).collect::<Vec<_>>()
+        };
+        let snapshot = cache.snapshot(9).unwrap();
+        let kept = held(&snapshot);
+        for rejected in [2, 1, 3, 2] {
+            write(&mut cache, &mut copied, 3);
+            let end = cache.offset() - rejected;
+            for cache in [&mut cache, &mut copied] {
+                KvCache::truncate(cache, end).unwrap();
+            }
+        }
+        write(&mut cache, &mut copied, 1);
+        assert_eq!(held(&snapshot), kept);
     }
 
     #[test]

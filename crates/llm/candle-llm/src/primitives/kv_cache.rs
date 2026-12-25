@@ -35,6 +35,7 @@
 //!
 //! [`repeat_kv`]: crate::primitives::attention::repeat_kv
 
+use candle_layers::attention::HeldColumns;
 use std::cell::Cell;
 
 use candle_core::{CpuStorage, DType, Device, Storage, Tensor};
@@ -168,6 +169,33 @@ pub trait KvCache {
     ) -> Result<Option<IndexedKv>> {
         let _ = (layer, keys, values);
         Ok(None)
+    }
+
+    /// [`Self::update`] that returns the layer where the cache keeps it, so an attention that can
+    /// read a ring copies nothing. Read it before the next write, as the views of
+    /// [`Self::update`].
+    fn update_stored(&mut self, layer: usize, keys: &Tensor, values: &Tensor) -> Result<StoredKv> {
+        let (keys, values) = self.update(layer, keys, values)?;
+        StoredKv::whole(&keys, &values)
+    }
+}
+
+/// A layer's contiguous buffers `[batch, n_kv_heads, rows, dim]` and the positions they hold.
+#[derive(Clone, Debug)]
+pub struct StoredKv {
+    pub keys: Tensor,
+    pub values: Tensor,
+    pub held: HeldColumns,
+}
+
+impl StoredKv {
+    /// Keys and values that hold one position in every row.
+    pub fn whole(keys: &Tensor, values: &Tensor) -> Result<Self> {
+        Ok(Self {
+            keys: keys.contiguous()?,
+            values: values.contiguous()?,
+            held: HeldColumns::all(keys)?,
+        })
     }
 }
 
@@ -693,16 +721,22 @@ impl StaticKvCache {
             .fold(0usize, |acc, t| acc.saturating_add(tensor_bytes(t)))
     }
 
+    /// The buffer rows that hold `layer`'s positions, past the left padding.
+    fn held(&self, layer: usize) -> Result<HeldColumns> {
+        let first = self.retention.as_ref().map_or(self.pad, |r| r.first);
+        Ok(HeldColumns {
+            at: first % self.k[layer].dim(SEQ_AXIS)?,
+            len: self.len[layer] - first,
+        })
+    }
+
     /// The written prefix of `layer`'s buffers as `(keys, values)` views `[batch, n_kv_heads,
     /// offset, head_dim]` — a [`Tensor::narrow`], no copy. An unwritten layer yields zero-length
     /// views.
     pub fn views(&self, layer: usize) -> Result<(Tensor, Tensor)> {
-        let first = self.retention.as_ref().map_or(self.pad, |r| r.first);
-        let n = self.len[layer] - first;
+        let HeldColumns { at: start, len: n } = self.held(layer)?;
         let read = |buf: &Tensor| -> Result<Tensor> {
-            let cap = buf.dim(SEQ_AXIS)?;
-            let start = first % cap;
-            let left = n.min(cap - start);
+            let left = n.min(buf.dim(SEQ_AXIS)? - start);
             let head = buf.narrow(SEQ_AXIS, start, left)?;
             if left == n {
                 return Ok(head);
@@ -756,6 +790,39 @@ impl StaticKvCache {
             });
         }
         Ok(end)
+    }
+
+    fn write(&mut self, layer: usize, keys: &Tensor, values: &Tensor) -> Result<()> {
+        let offset = self.len[layer];
+        let end = self.check_step(layer, keys, values)?;
+        // `slice_set` wants contiguous operands; the decoders hand over contiguous head-major
+        // projections, so these are no-op clones on the decode path.
+        let cap = self.k[layer].dim(SEQ_AXIS)?;
+        let start = offset % cap;
+        let rows = end - offset;
+        let left = rows.min(cap - start);
+        let write = |buf: &Tensor, src: &Tensor| -> Result<()> {
+            buf.slice_set(
+                &src.narrow(SEQ_AXIS, 0, left)?.contiguous()?,
+                SEQ_AXIS,
+                start,
+            )?;
+            if rows > left {
+                buf.slice_set(
+                    &src.narrow(SEQ_AXIS, left, rows - left)?.contiguous()?,
+                    SEQ_AXIS,
+                    0,
+                )?;
+            }
+            Ok(())
+        };
+        write(&self.k[layer], keys)?;
+        write(&self.v[layer], values)?;
+        if let Some(r) = self.retention.as_mut() {
+            r.first = r.first.max(end.saturating_sub(cap));
+        }
+        self.len[layer] = end;
+        Ok(())
     }
 
     /// The device-positions write (sc-24441): write the step's keys/values at the row `start`
@@ -856,36 +923,18 @@ impl KvCache for StaticKvCache {
     /// In-place write at the layer's offset; returns the bounded views. Fails **before** writing
     /// when the step would end past the capacity ([`Error::KvCapacityExceeded`]).
     fn update(&mut self, layer: usize, keys: &Tensor, values: &Tensor) -> Result<(Tensor, Tensor)> {
-        let offset = self.len[layer];
-        let end = self.check_step(layer, keys, values)?;
-        // `slice_set` wants contiguous operands; the decoders hand over contiguous head-major
-        // projections, so these are no-op clones on the decode path.
-        let cap = self.k[layer].dim(SEQ_AXIS)?;
-        let start = offset % cap;
-        let rows = end - offset;
-        let left = rows.min(cap - start);
-        let write = |buf: &Tensor, src: &Tensor| -> Result<()> {
-            buf.slice_set(
-                &src.narrow(SEQ_AXIS, 0, left)?.contiguous()?,
-                SEQ_AXIS,
-                start,
-            )?;
-            if rows > left {
-                buf.slice_set(
-                    &src.narrow(SEQ_AXIS, left, rows - left)?.contiguous()?,
-                    SEQ_AXIS,
-                    0,
-                )?;
-            }
-            Ok(())
-        };
-        write(&self.k[layer], keys)?;
-        write(&self.v[layer], values)?;
-        if let Some(r) = self.retention.as_mut() {
-            r.first = r.first.max(end.saturating_sub(cap));
-        }
-        self.len[layer] = end;
+        self.write(layer, keys, values)?;
         self.views(layer)
+    }
+
+    /// The same write; returns the whole buffers.
+    fn update_stored(&mut self, layer: usize, keys: &Tensor, values: &Tensor) -> Result<StoredKv> {
+        self.write(layer, keys, values)?;
+        Ok(StoredKv {
+            keys: self.k[layer].clone(),
+            values: self.v[layer].clone(),
+            held: self.held(layer)?,
+        })
     }
 
     fn offset(&self) -> i32 {

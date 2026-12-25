@@ -1779,13 +1779,12 @@ fn glimmer_admission_binds_exact_mode_draft_and_adapter_before_weights() {
     }
 }
 
-/// The attention of BF16 and W8A16 continuations holds BF16 copies of K and V and
-/// the partial softmax of at most eight queries.
+/// The attention of BF16 and W8A16 continuations holds the partial softmax of at most eight
+/// queries. It reads K and V in place.
 #[test]
 fn glimmer_byte_plan_covers_the_fixed_order_attention() {
     for keys in [1, 63, 2303, 17_161, 131_072, 1 << 20] {
         for rows in [1, 2, 8, GLIMMER_BLOCK] {
-            let copies = 2 * keys * g::KV_HEADS * g::HEAD_DIM * 2;
             // The first held position can lie anywhere in its chunk.
             let chunk = candle_quant_kernels::decode_attention::DECODE_ATTN_CHUNK;
             let partials = candle_quant_kernels::decode_attention_workspace_bytes(
@@ -1799,13 +1798,13 @@ fn glimmer_byte_plan_covers_the_fixed_order_attention() {
                 * (12 * g::HIDDEN_SIZE + 5 * g::INTERMEDIATE_SIZE + 6 * g::NUM_HEADS * g::HEAD_DIM)
                 * 4;
             let planned = attention_bytes(rows, keys, keys).unwrap() + layer;
-            assert!(copies + partials <= planned, "{rows} rows, {keys} keys");
+            assert!(partials <= planned, "{rows} rows, {keys} keys");
         }
     }
 }
 
-/// A packed step holds 288 (NVFP4) or 320 (INT4) cache bytes a position, and 130 floats for
-/// every query, head and chunk of 64 keys, of at most eight queries at once.
+/// A packed step holds 130 floats for every query, head and chunk of 64 keys, of at most eight
+/// queries at once.
 #[test]
 fn glimmer_byte_plan_covers_packed_attention() {
     for total in [1, 64, 17_161, 131_072] {
@@ -1814,14 +1813,14 @@ fn glimmer_byte_plan_covers_packed_attention() {
             let partials = launched * g::NUM_HEADS * chunks * (g::HEAD_DIM + 2) * 4;
             assert_eq!(
                 packed_step_bytes(step, total),
-                Some(320 * total + partials),
+                Some(partials),
                 "{step} rows, {total} positions"
             );
             // A short prompt with a long budget needs more for its steps than for its prompt.
             for rows in [step, GLIMMER_BLOCK] {
                 let tile = attention_bytes(rows, total.min(2303), total).unwrap();
                 let planned = packed_attention_bytes(rows, step, total);
-                assert_eq!(planned, Some(tile.max(320 * total + partials)));
+                assert_eq!(planned, Some(tile.max(partials)));
             }
         }
     }

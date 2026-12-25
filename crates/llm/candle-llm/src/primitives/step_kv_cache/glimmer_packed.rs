@@ -5,7 +5,7 @@
 //! NVFP4 constructors opt into unit-global cache scaling. The existing cache
 //! owns both buffers so rollbacks, batch compaction and prefix restores
 //! always move complete groups. No dense tail is retained.
-use super::{Backing, KvLayout, StepKvCache};
+use super::{Backing, KvLayout, StepKvCache, StoredKv};
 use crate::error::{Error, Result};
 use candle_core::{DType, Tensor};
 use candle_layers::glimmer_int4::{decode_fractional, round_ties_even};
@@ -333,10 +333,8 @@ impl StepKvCache {
             Some(Tier::Nvfp4) => pack_nvfp4(normalized_k, projected_v)?,
             _ => return Err(Error::Msg("missing Glimmer packed format".into())),
         };
-        let (codes, metadata) = self.append_storage(layer, &codes, &metadata)?;
         Ok(GlimmerPackedKv {
-            codes,
-            metadata,
+            stored: self.append_stored(layer, &codes, &metadata)?,
             cache: std::marker::PhantomData,
         })
     }
@@ -418,8 +416,9 @@ fn pack_int4(k: &Tensor, v: &Tensor) -> Result<(Tensor, Tensor)> {
 /// Live global rows borrowed until the next cache mutation. Attending
 /// over a long context only requires one decoded tile at a time.
 pub struct GlimmerPackedKv<'a> {
-    codes: Tensor,
-    metadata: Tensor,
+    /// The four-bit codes and their scales, `[batch, heads, rows, bytes or parameters]`. A global
+    /// layer keeps every position, so its rows never wrap.
+    stored: StoredKv,
     cache: std::marker::PhantomData<&'a StepKvCache>,
 }
 
@@ -429,12 +428,12 @@ pub(crate) const PROMPT_KV_TILE: usize = 2048;
 
 impl GlimmerPackedKv<'_> {
     pub fn positions(&self) -> usize {
-        self.codes.dims()[2]
+        self.stored.held.len
     }
 
-    /// The four-bit codes and their scales, `[batch, heads, positions, bytes or parameters]`.
-    pub(crate) fn packed(&self) -> (&Tensor, &Tensor) {
-        (&self.codes, &self.metadata)
+    /// The codes as keys and their scales as values.
+    pub(crate) fn stored(&self) -> &StoredKv {
+        &self.stored
     }
 
     /// Absolute token range. Narrow before flattening any strided buffer.
@@ -444,9 +443,10 @@ impl GlimmerPackedKv<'_> {
         }
         #[cfg(all(test, feature = "model-inference-proof"))]
         let _phase = crate::glimmer_phases::scope(crate::glimmer_phases::Phase::KvTiles);
-        let (batch, heads, _, _) = self.codes.dims4()?;
-        let codes = self.codes.narrow(2, rows.start, rows.len())?;
-        let meta = self.metadata.narrow(2, rows.start, rows.len())?;
+        let StoredKv { keys, values, held } = &self.stored;
+        let (batch, heads, _, _) = keys.dims4()?;
+        let codes = keys.narrow(2, held.at + rows.start, rows.len())?;
+        let meta = values.narrow(2, held.at + rows.start, rows.len())?;
         let kv = match meta.dtype() {
             DType::F16 => {
                 let codes = codes.reshape(((), KV_GROUP / 2))?;
@@ -646,10 +646,10 @@ pub(super) mod tests {
             .is_err());
         let packed = cache.append_glimmer_global(3, &k, &v)?;
         assert_eq!(packed.positions(), 1);
-        let codes = packed.codes.flatten_all()?.to_vec1::<u8>()?;
+        let codes = packed.stored.keys.flatten_all()?.to_vec1::<u8>()?;
         assert_eq!(&codes[..4], &[0x20, 0x42, 0x0e, 0x0f]);
         assert_eq!(&codes[16..18], &[0xf2, 0x20]);
-        let metadata = host(&packed.metadata);
+        let metadata = host(&packed.stored.values);
         assert_eq!(
             &metadata[..8],
             &[
