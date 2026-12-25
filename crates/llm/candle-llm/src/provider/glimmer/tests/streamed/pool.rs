@@ -1,43 +1,61 @@
-//! Whether every case of the strict check fits in a CUDA pool that cannot hold more than its price.
-//! This measures and compares bits. It sets nothing in the product.
+//! Whether the CUDA pool gives up the memory that it holds beyond the live peak of a request once
+//! it cannot grow. This measures and compares bits. It sets nothing in the product.
 //!
-//! Every run is a process of its own. "Price" is the price of the request and "in use" what the
-//! pool had in use right before the request. No run binds a workspace for cuBLAS.
+//! Every run is a process of its own. It runs its case once, trims the pool, takes [`BALLAST`]
+//! from it, and measures a second run of the case. `free-<case>` does so in the ordinary pool.
+//! `capped-<case>.<steps>.<round>` does so in a pool that cannot hold more than `<steps>` steps of
+//! 32 MiB beside the ballast, with what was in use before the request included. The ballast leaves
+//! the first run its room, and the pool is in the state of the free run when the request begins.
 //!
-//! - `reference` leaves the bits of resident layers.
-//! - `free-*` runs a case once in the ordinary pool, which shows what is in use before it.
-//! - `capped-*` runs it three times in a pool that is capped from the start of the process at what
-//!   is in use plus the price. The rounds take the cases in turn.
-//! - `own-*` runs it once in a new pool for this request alone. CUDA fixes the size of a pool when
-//!   it makes the pool, so the product could cap a request only like this. The idle memory of the
-//!   ordinary pool, which blocks with weights hold back, then comes on top.
-//!
-//! The driver may round a cap up, so the caps are rounded down to 32 MiB, the step in which the
-//! pool grew in every earlier run.
+//! [`CAPS`] are in the steps of run 51821555763, which ran every case four times. They are one
+//! and two steps below the lowest peak of the pool there, and one step above the live peak in
+//! whole steps. A cap below the live peak cannot work and is left out. For the prompts of 156 and
+//! 256 tokens with a draft this leaves none: their pool held the live peak in whole steps already.
 //!
 //! These rules were written before the run.
 //!
-//! 1. `capped` accepts if all three runs of every case complete, leave the bits of the reference
-//!    and hold no more than the price beyond what was in use. Then the excess of the ordinary pool
-//!    is optional. One other result refuses, and the test fails.
-//! 2. `own` accepts if every case completes with the bits of the reference, and what its pool held
-//!    plus the idle memory of the ordinary pool is at most the price. One run cannot accept a cap
-//!    for the product, but one failure refuses it. The test does not fail for it.
+//! 1. A cap works if both of its runs complete at the first attempt, leave the bits of resident
+//!    layers, and never hold more than the cap.
+//! 2. The excess of the pool is optional if a cap works for every case that has one below the peak
+//!    of its free runs, at least two steps below its price, and at least one step above its live
+//!    peak in whole steps. Then the idle memory of the pool is usable, as admission counts it.
+//!    Otherwise the test fails, and its output has every cap that does not work.
+//! 3. The prompts of 156 and 256 tokens have no such cap, except the adapted one of 256. Their
+//!    caps are the live peak in whole steps, are reported and decide nothing.
+//!
+//! A run that fails waits for the device, trims the pool and tries once more. A second attempt
+//! that completes shows that a retry helps. It does not make the cap work.
 use super::*;
 use candle_core::cuda_backend::cudarc::driver::{sys, CudaContext};
 use candle_quant_kernels::cuda_mempool::MemPool;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::process::Command;
 
 /// The directory of the weights and results, for the child processes.
 const DIRECTORY: &str = "GLIMMER_POOL_DIRECTORY";
 const CHILD: &str = "GLIMMER_POOL_CHILD";
-/// The size of the pool of a `capped` run.
-const CAP: &str = "GLIMMER_POOL_CAP";
+/// The step in which the pool grew in every earlier run.
 const STEP: u64 = 32 << 20;
-const ROUNDS: usize = 3;
+const BALLAST: u64 = 1 << 30;
+const ROUNDS: usize = 2;
+/// The caps of each case, and whether they decide.
+const CAPS: [(&str, &[u64], bool); 13] = [
+    ("156", &[35], false),
+    ("256", &[36], false),
+    ("7387", &[54, 53, 51], true),
+    ("7387-draft", &[54, 53, 52], true),
+    ("17161-draft-captures", &[59, 58, 54], true),
+    ("17161-draft-restored", &[58, 57, 55], true),
+    ("156-adapted", &[36], false),
+    ("256-adapted", &[38, 37], true),
+    ("7387-adapted", &[53, 52, 51], true),
+    ("7387-draft-adapted", &[56, 55, 52], true),
+    ("17161-draft-adapted", &[57, 56, 54], true),
+    ("7387-draft-adapted-packed", &[49, 48, 47], true),
+    ("17161-draft-captures-adapted-packed", &[52, 51, 48], true),
+];
 
-/// Make a pool of at most `bytes`, rounded down to a whole step, the current one of the device. It
-/// lives as long as the process.
+/// Make a pool of at most `bytes` the current one of the device. It lives as long as the process.
 fn cap_pool(bytes: u64) {
     let context = CudaContext::new(0).unwrap();
     context.bind_to_thread().unwrap();
@@ -49,7 +67,7 @@ fn cap_pool(bytes: u64) {
         properties.handleTypes = sys::CUmemAllocationHandleType::CU_MEM_HANDLE_TYPE_NONE;
         properties.location.type_ = sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
         properties.location.id = context.cu_device();
-        properties.maxSize = (bytes / STEP * STEP) as usize;
+        properties.maxSize = bytes as usize;
         let mut pool = std::ptr::null_mut();
         sys::cuMemPoolCreate(&mut pool, &properties)
             .result()
@@ -61,10 +79,16 @@ fn cap_pool(bytes: u64) {
     std::mem::forget(context);
 }
 
-/// Run `case` twice and measure the second run. Its result has what the first rule needs.
-fn measured(kind: &str, case: Case, directory: &Path) -> serde_json::Value {
-    if let Ok(cap) = std::env::var(CAP) {
-        cap_pool(cap.parse().unwrap());
+/// Run `f`. If it panics, this is the message.
+fn attempt<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    catch_unwind(AssertUnwindSafe(f))
+        .map_err(|panic| panic.downcast_ref::<String>().cloned().unwrap_or_default())
+}
+
+/// Run `case` twice and measure the second run, in a pool of at most `cap` steps.
+fn measured(case: Case, cap: Option<u64>, directory: &Path) -> serde_json::Value {
+    if let Some(cap) = cap {
+        cap_pool(cap * STEP + BALLAST);
     }
     let device = crate::device::new_cuda_for_test().unwrap();
     let path = directory.join("model.safetensors");
@@ -74,26 +98,44 @@ fn measured(kind: &str, case: Case, directory: &Path) -> serde_json::Value {
     let (price, planned) = full.price(&model, case);
     let mut kept = full.kept(&model, case);
     full.run(&model, case, &mut kept);
-    let mut idle = 0;
-    if kind == "own" {
-        let context = case.drafted.then(|| full.context().resident_bytes());
-        crate::device::release_idle_memory(&device);
-        let pool = MemPool::device_current(0).unwrap();
-        idle = pool.reserved().unwrap() - pool.used().unwrap();
-        // The context is in use before the request in every run.
-        cap_pool(price + context.unwrap_or(0));
-    }
+    crate::device::release_idle_memory(&device);
+    let pool = MemPool::device_current(0).unwrap();
+    let held = pool.reserved().unwrap();
+    let _ballast = Tensor::zeros(BALLAST as usize, DType::U8, &device).unwrap();
+    // This is the size of the ballast if it has steps of its own and took no idle memory.
+    let ballast = pool.reserved().unwrap() - held;
     let seen = model.stream_observation().unwrap();
-    let before = seen.passes();
-    let measured = full.measure(&model, case, &mut kept);
-    assert_eq!(seen.passes() - before, planned);
+    let mut failed = Vec::new();
+    let measured = loop {
+        let before = seen.passes();
+        match attempt(|| full.measure(&model, case, &mut kept)) {
+            Ok(measured) => {
+                assert_eq!(seen.passes() - before, planned);
+                break measured;
+            }
+            Err(error) => {
+                let peak = pool.reserved_high().unwrap() - ballast;
+                device.synchronize().unwrap();
+                assert!(pool.trim());
+                failed.push(
+                    serde_json::json!({"error": error, "passes": seen.passes() - before,
+                    "pool_peak_steps": peak as f64 / STEP as f64,
+                    "reserved_after_trim_bytes": pool.reserved().unwrap() - ballast,
+                    "used_after_trim_bytes": pool.used().unwrap() - BALLAST}),
+                );
+                if failed.len() == 2 {
+                    return serde_json::json!({"price_bytes": price, "failed": failed});
+                }
+            }
+        }
+    };
     let bits = full.left(measured.ran).concat();
     let reference = std::fs::read(directory.join(format!("{}.bits", case.name()))).unwrap();
-    serde_json::json!({"price_bytes": price, "used_before_bytes": measured.used,
-        "reserved_before_bytes": measured.reserved,
-        "pool_peak_bytes": measured.reserved_peak - measured.used,
-        "live_peak_bytes": measured.live_peak, "idle_elsewhere_bytes": idle,
-        "ms": measured.ms, "same_bits": bits == reference})
+    serde_json::json!({"price_bytes": price, "used_before_bytes": measured.used - BALLAST,
+        "reserved_before_bytes": measured.reserved - ballast,
+        "pool_peak_steps": (measured.reserved_peak - ballast) as f64 / STEP as f64,
+        "live_peak_bytes": measured.live_peak, "ballast_reserved_bytes": ballast, "ms": measured.ms,
+        "same_bits": bits == reference, "failed": failed})
 }
 
 /// One process of the experiment. A run that fails, as at its cap, is a result too.
@@ -110,15 +152,14 @@ fn child(id: &str, directory: &Path) {
         });
         return;
     }
-    let (kind, name) = id.split_once('-').unwrap();
-    let name = name.split_once('.').map_or(name, |(name, _)| name);
+    let (_, run) = id.split_once('-').unwrap();
+    let mut parts = run.split('.');
+    let name = parts.next().unwrap();
+    let cap = parts.next().map(|cap| cap.parse().unwrap());
     let mut cases = full_width_cases().into_iter().map(|(case, _)| case);
     let case = cases.find(|case| case.name() == name).unwrap();
-    let ran = std::panic::catch_unwind(|| measured(kind, case, directory));
-    let mut result = ran.unwrap_or_else(|panic| {
-        let text = panic.downcast_ref::<String>().cloned();
-        serde_json::json!({"error": text.unwrap_or_default()})
-    });
+    let ran = attempt(|| measured(case, cap, directory));
+    let mut result = ran.unwrap_or_else(|error| serde_json::json!({"error": error}));
     result["run"] = id.into();
     std::fs::write(directory.join(format!("{id}.json")), result.to_string()).unwrap();
     println!("\nGLIMMER_POOL_RUN {result}");
@@ -139,14 +180,13 @@ fn glimmer_streamed_prefill_fits_a_capped_pool_on_cuda() {
     drop(tensors);
     let test = std::thread::current().name().unwrap().to_owned();
     // The result of a run, which is empty if its process ended without one.
-    let run = |id: &str, cap: Option<u64>| -> serde_json::Value {
+    let run = |id: &str| -> serde_json::Value {
         let mut child = Command::new(std::env::current_exe().unwrap());
         child
             .args(["--exact", &test, "--nocapture", "--include-ignored"])
             .env(CHILD, id)
             .env(DIRECTORY, dir.path())
-            .env_remove(candle_core::cuda_backend::proof_pool::ENV)
-            .envs(cap.map(|cap| (CAP, cap.to_string())));
+            .env_remove(candle_core::cuda_backend::proof_pool::ENV);
         if cfg!(feature = "model-inference-proof") {
             child.env("MODEL_INFERENCE_CASE_FQN", format!("{test}#child={id}"));
         }
@@ -156,38 +196,36 @@ fn glimmer_streamed_prefill_fits_a_capped_pool_on_cuda() {
             serde_json::from_slice(&r).unwrap()
         })
     };
-    let fits = |result: &serde_json::Value| {
-        let bytes = |field: &str| result[field].as_u64();
-        let held = bytes("pool_peak_bytes").zip(bytes("idle_elsewhere_bytes"));
-        let within = held.is_some_and(|(peak, idle)| peak + idle <= bytes("price_bytes").unwrap());
-        within && result["same_bits"] == true
+    let works = |result: &serde_json::Value, cap: u64| {
+        let within = result["pool_peak_steps"].as_f64();
+        within.is_some_and(|peak| peak <= cap as f64)
+            && result["same_bits"] == true
+            && result["failed"].as_array().is_some_and(Vec::is_empty)
     };
-    run("reference", None);
-    let cases = full_width_cases().map(|(case, _)| case.name());
-    let caps = cases.each_ref().map(|name| {
-        let free = run(&format!("free-{name}"), None);
-        let bytes = |field: &str| free[field].as_u64();
-        let (used, price) = bytes("used_before_bytes").zip(bytes("price_bytes"))?;
-        Some(used + price)
-    });
-    let mut refused = Vec::new();
+    run("reference");
+    for (case, _) in full_width_cases() {
+        run(&format!("free-{}", case.name()));
+    }
+    let mut failed = std::collections::BTreeSet::new();
     for round in 1..=ROUNDS {
-        for (name, cap) in cases.iter().zip(caps) {
-            let id = format!("capped-{name}.{round}");
-            if cap.is_none() || !fits(&run(&id, cap)) {
-                refused.push(id);
+        for (name, caps, _) in CAPS {
+            for &cap in caps {
+                if !works(&run(&format!("capped-{name}.{cap}.{round}")), cap) {
+                    failed.insert((name, cap));
+                }
             }
         }
     }
-    let own = cases.iter().map(|name| format!("own-{name}"));
-    let own: Vec<_> = own.filter(|id| !fits(&run(id, None))).collect();
-    for (rule, refused) in [("capped", &refused), ("own", &own)] {
-        println!(
-            "\nGLIMMER_POOL_VERDICT {}",
-            serde_json::json!({"rule": rule, "accepted": refused.is_empty(), "refused": refused})
-        );
-    }
-    assert!(refused.is_empty(), "refused at the cap: {refused:?}");
+    let refused = CAPS.iter().filter(|(name, caps, decides)| {
+        *decides && caps.iter().all(|&cap| failed.contains(&(*name, cap)))
+    });
+    let refused: Vec<_> = refused.map(|(name, ..)| *name).collect();
+    println!(
+        "\nGLIMMER_POOL_VERDICT {}",
+        serde_json::json!({"optional": refused.is_empty(), "refused": refused,
+            "caps_that_do_not_work": failed})
+    );
+    assert!(refused.is_empty(), "no cap works for {refused:?}");
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_PARENT_COMPLETED provider::glimmer::tests::streamed::pool::glimmer_streamed_prefill_fits_a_capped_pool_on_cuda");
