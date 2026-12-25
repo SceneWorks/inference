@@ -1,5 +1,8 @@
 # Vendored `candle-core` — CUDA-graph parameter cache (sc-24441)
 
+SW-7689 adds `MmapedSafetensors::tensors_in_file_order` to `src/safetensors.rs`. `tensors()`
+lists a hash map, so a loader that follows it allocates in another order on every load.
+
 SW-7668 adds opt-in `CudaDevice::install_matmul_workspace`. The Glimmer
 W8A16 load installs 32 MiB after admission and before creating model tensors.
 A private same-stream handle serializes GEMM dispatch across device clones.

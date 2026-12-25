@@ -183,7 +183,7 @@ impl Source {
         let mut entries = HashMap::new();
         let mut rows = Vec::new();
         for (i, mapped) in shards.iter().enumerate() {
-            for (name, view) in mapped.tensors() {
+            for (name, view) in mapped.tensors_in_file_order() {
                 if entries.insert(name.clone(), i).is_some() {
                     return Err(CoreError::Load(format!("duplicate Glimmer tensor {name}")));
                 }
