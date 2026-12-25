@@ -152,6 +152,11 @@ pub(crate) fn wait_after_tiles() -> impl Drop {
     Reset
 }
 
+#[cfg(feature = "cuda")]
+pub(crate) fn waits_after_tiles() -> bool {
+    WAIT_AFTER_TILES.get()
+}
+
 pub(crate) fn after_tile(device: &Device) -> crate::Result<()> {
     if WAIT_AFTER_TILES.get() {
         device.synchronize()?;

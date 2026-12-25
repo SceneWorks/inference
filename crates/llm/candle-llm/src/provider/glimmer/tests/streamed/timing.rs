@@ -11,23 +11,26 @@
 //! free for the driver or idle in the pool. A pool that cannot hold more than what is in use
 //! before the request plus its price is the least that an accepted request has. Every one of the
 //! [`ROUNDS`] runs of both cases in such a pool must finish with the right bits. One run that does
-//! not fails the test. The cap is rounded down to 32 MiB, the step in which the pool grows.
+//! not fails the test. A pass is evidence and no guarantee: 30 runs of a case miss a failure of one
+//! run in ten about 4% of the time. The cap is rounded down to 32 MiB, the step in which the pool grows.
 //! This does not replace the rule that the pool stays within the price.
 //!
 //! **Cause of the spread.** [`SETTINGS`] each run both cases in [`REPEATS`] processes, in
-//! alternating order. The test fails only for a missing result or other bits.
-//! - `own` is the product, whose stream belongs to the model.
-//! - `legacy` uses the NULL stream of the device (`CANDLE_LLM_CUDA_STREAM=legacy`), as the repeats
-//!   did. If only `legacy` has several peaks per case, the spread is one of the test and not of
-//!   the product. If neither has, the other settings say nothing.
+//! alternating order. Each is the product but for one thing. The test fails only for a missing
+//! result, other bits or a setup that is not the one of the setting.
+//! - `product` is the product. A Glimmer load turns CUDA graphs off and so gets the NULL stream of
+//!   the device. With one peak per case it does not show the spread, and the other settings then
+//!   say nothing.
+//! - `own` gives the model a stream of its own (`CANDLE_LLM_CUDA_STREAM=own`).
 //! - `blocking` makes every launch wait for the GPU (`CUDA_LAUNCH_BLOCKING=1`). If it has one peak
-//!   per case and `own` has several, the spread comes from how far the GPU is behind the host. If
+//!   per case and `product` has several, the spread comes from how far the GPU is behind the host. If
 //!   it has several too, something else varies between the processes.
 //! - `ordered` turns off the three ways in which the pool reuses memory that was freed on another
 //!   stream. One peak per case blames them.
 //! - `waiting` waits for the GPU after every tile of a layer. It is a possible change of the
 //!   product if every peak is within the price; its times say what it costs.
 use super::*;
+use candle_core::cuda_backend::cudarc::cublas::sys::cublasGetMathMode;
 use candle_core::cuda_backend::cudarc::driver::{sys, CudaContext};
 use candle_quant_kernels::cuda_mempool::MemPool;
 use std::process::Command;
@@ -40,7 +43,7 @@ const CAP: &str = "GLIMMER_TIMING_CAP";
 const STEP: u64 = POOL_STEP as u64;
 const ROUNDS: usize = 30;
 const REPEATS: usize = 8;
-const SETTINGS: [&str; 5] = ["own", "legacy", "blocking", "ordered", "waiting"];
+const SETTINGS: [&str; 5] = ["product", "own", "blocking", "ordered", "waiting"];
 const CASES: [&str; 2] = [
     "17161-draft-restored",
     "17161-draft-captures-adapted-packed",
@@ -75,20 +78,61 @@ fn cap_pool(bytes: u64) {
     std::mem::forget(context);
 }
 
-/// Keep the current pool of the device from reusing memory that was freed on another stream.
+/// The ways in which a pool reuses memory that was freed on another stream.
+const REUSE: [sys::CUmemPool_attribute; 3] = [
+    sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_REUSE_FOLLOW_EVENT_DEPENDENCIES,
+    sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_REUSE_ALLOW_OPPORTUNISTIC,
+    sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_REUSE_ALLOW_INTERNAL_DEPENDENCIES,
+];
+
+/// Turn off every way of [`REUSE`] for the current pool of the device.
 fn reuse_in_order(pool: &MemPool) {
-    use sys::CUmemPool_attribute::*;
-    for which in [
-        CU_MEMPOOL_ATTR_REUSE_FOLLOW_EVENT_DEPENDENCIES,
-        CU_MEMPOOL_ATTR_REUSE_ALLOW_OPPORTUNISTIC,
-        CU_MEMPOOL_ATTR_REUSE_ALLOW_INTERNAL_DEPENDENCIES,
-    ] {
+    for which in REUSE {
         let mut off = 0i32;
         // SAFETY: the pool is live, and these attributes are one `int`.
         unsafe { sys::cuMemPoolSetAttribute(pool.raw(), which, (&mut off as *mut i32).cast()) }
             .result()
             .unwrap();
     }
+}
+
+/// What a run really has, read back from the driver and cuBLAS: every setting is the product but
+/// for the one thing that it names.
+fn setup(device: &Device, setting: &str) -> serde_json::Value {
+    let Device::Cuda(cuda) = device else {
+        panic!("expected CUDA")
+    };
+    let pool = MemPool::device_current(0).unwrap();
+    let reuse = REUSE.map(|which| {
+        let mut on = 0i32;
+        // SAFETY: as in [`reuse_in_order`].
+        unsafe { sys::cuMemPoolGetAttribute(pool.raw(), which, (&mut on as *mut i32).cast()) }
+            .result()
+            .unwrap();
+        i32::from(on != 0)
+    });
+    let mut mode = u32::MAX;
+    // SAFETY: the live handle writes one `u32` of flags.
+    unsafe {
+        cublasGetMathMode(
+            *cuda.cublas_handle().handle(),
+            (&mut mode as *mut u32).cast(),
+        )
+    }
+    .result()
+    .unwrap();
+    let null = cuda.cuda_stream().cu_stream().is_null();
+    let is = |name: &str| setting == name;
+    let found = serde_json::json!({"stream": if null { "legacy" } else { "own" },
+        "cublas_mode": mode, "reuse": reuse,
+        "launch_blocking": std::env::var("CUDA_LAUNCH_BLOCKING").ok(),
+        "waits": crate::glimmer_phases::waits_after_tiles()});
+    let reused = [i32::from(!is("ordered")); 3];
+    let expected = serde_json::json!({"stream": if is("own") { "own" } else { "legacy" },
+        "cublas_mode": 16, "reuse": reused,
+        "launch_blocking": is("blocking").then_some("1"), "waits": is("waiting")});
+    assert_eq!(found, expected, "not the setup of {setting}");
+    found
 }
 
 /// Run `case` twice and measure the second run.
@@ -120,14 +164,11 @@ fn child(id: &str, directory: &Path) {
     if let Ok(cap) = std::env::var(CAP) {
         cap_pool(cap.parse().unwrap());
     }
+    // As a Glimmer load and its requests have it.
+    let _graphs = crate::decode::cuda_graphs_scope(Some(false));
     let device = crate::device::select_glimmer_device().unwrap();
-    let Device::Cuda(cuda) = &device else {
-        panic!("expected CUDA")
-    };
-    let stream = cuda.cuda_stream();
-    let null = stream.cu_stream().is_null();
-    assert_eq!(null, id.starts_with("legacy"), "not the stream of {id}");
     if id == "reference" {
+        setup(&device, "product");
         let full = FullWidth::new(&device);
         let (cfg, tensors) = full_width_weights();
         for name in CASES {
@@ -144,6 +185,7 @@ fn child(id: &str, directory: &Path) {
         reuse_in_order(&MemPool::device_current(0).unwrap());
     }
     let _waiting = (setting == "waiting").then(crate::glimmer_phases::wait_after_tiles);
+    let setup = setup(&device, setting);
     let names = match which.parse::<usize>() {
         Ok(run) if run % 2 == 0 => CASES.to_vec(),
         Ok(_) => CASES.iter().rev().copied().collect(),
@@ -158,6 +200,7 @@ fn child(id: &str, directory: &Path) {
                 serde_json::json!({"case": name, "error": text.unwrap_or_default()})
             });
             result["run"] = id.into();
+            result["setup"] = setup.clone();
             println!("\nGLIMMER_TIMING_RUN {result}");
             result
         })
@@ -196,8 +239,12 @@ impl Parent {
         if id.starts_with("blocking") {
             child.env("CUDA_LAUNCH_BLOCKING", "1");
         }
-        if id.starts_with("legacy") {
-            child.env("CANDLE_LLM_CUDA_STREAM", "legacy");
+        // Nothing that the parent inherited may change a setting.
+        for other in ["CANDLE_LLM_CUDA_STREAM", "CUDA_LAUNCH_BLOCKING"] {
+            child.env_remove(other);
+        }
+        if id.starts_with("own") {
+            child.env("CANDLE_LLM_CUDA_STREAM", "own");
         }
         if cfg!(feature = "model-inference-proof") {
             child.env(
