@@ -324577,6 +324577,75 @@
     }
   },
   {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "provider::glimmer::tests::streamed::glimmer_streamed_prefill_matches_resident_layers",
+    "source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed.rs::provider::glimmer::tests::streamed::glimmer_streamed_prefill_matches_resident_layers; source setup helpers=synthetic,both,left,position_tower,context_recorder_draft; random weights of 4 layers in FP32, a 1,600-token prompt with and without an image",
+    "configuration_source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed.rs::provider::glimmer::tests::streamed::glimmer_streamed_prefill_matches_resident_layers",
+    "required_environment": [],
+    "device_witness": "Successful learned prefill Tensors on the CPU before the bits of the streamed and resident routes are compared",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed.rs::provider::glimmer::tests::streamed::glimmer_streamed_prefill_matches_resident_layers",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "provider::glimmer::tests::streamed::glimmer_streamed_prefill_matches_resident_layers_on_cuda",
+    "source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed.rs::provider::glimmer::tests::streamed::glimmer_streamed_prefill_matches_resident_layers_on_cuda; source setup helpers=synthetic_weights,both,left,set_glimmer_mode; random BF16 weights of 52 layers with narrow rows, a 2,600-token prompt, K/V in BF16, INT4 and NVFP4",
+    "configuration_source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed.rs::provider::glimmer::tests::streamed::glimmer_streamed_prefill_matches_resident_layers_on_cuda",
+    "required_environment": [],
+    "device_witness": "Successful prefill logits on the CUDA device before the bits of the streamed and resident routes are compared",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed.rs::provider::glimmer::tests::streamed::glimmer_streamed_prefill_matches_resident_layers_on_cuda",
+      "requirements": []
+    }
+  },
+  {
     "package": "candle-quant-kernels",
     "target": "candle_quant_kernels",
     "target_kind": "lib",

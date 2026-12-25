@@ -24,6 +24,8 @@
 mod glimmer_packed;
 #[cfg(test)]
 pub(crate) use glimmer_packed::tests::fixture as glimmer_int4_fixture;
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) use glimmer_packed::tests::nvfp4_config as glimmer_nvfp4_config;
 pub use glimmer_packed::GlimmerPackedKv;
 pub(crate) use glimmer_packed::PROMPT_KV_TILE;
 

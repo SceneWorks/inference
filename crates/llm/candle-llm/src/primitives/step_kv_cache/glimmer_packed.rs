@@ -501,7 +501,7 @@ pub(super) mod tests {
         (config, layout)
     }
 
-    fn nvfp4_config() -> Config {
+    pub(crate) fn nvfp4_config() -> Config {
         let mut json: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../../contracts/core-llm/src/glimmer/config.json"
         ))

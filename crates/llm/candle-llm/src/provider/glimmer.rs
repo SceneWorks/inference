@@ -3,8 +3,8 @@
 //! consumes those ranges one frame pair at a time, within the same KV cache.
 use super::*;
 use crate::decode::batch::{BatchRequest, LanePrompts, PrefilledWave};
-use crate::decode::{PrefixPrefill, PrefixSnapshot};
-use crate::models::llama::GLIMMER_BLOCK;
+use crate::decode::{PrefixEntry, PrefixPrefill, PrefixSnapshot};
+use crate::models::llama::{PromptTiles, GLIMMER_BLOCK};
 use core_llm::glimmer as g;
 use g::draft::{DraftPlan, DraftTier};
 
@@ -360,6 +360,11 @@ const LAYER_BYTES: usize = 2
         + 2 * g::KV_HEADS * g::HEAD_DIM
         + 3 * g::INTERMEDIATE_SIZE
         + 4);
+
+/// The five post-layer rows of a drafted prefill coexist with their concatenation until their tile
+/// is committed to the draft ring.
+const TAPPED_ROW_BYTES: usize = 2 * 5 * g::HIDDEN_SIZE * 2;
+
 fn wave_bytes(row: u64, lanes: usize, vision: u64, window: Option<usize>) -> Option<u64> {
     let active = window.unwrap_or(0).min(g::NUM_LAYERS);
     let staging = active * (LAYER_BYTES + 5 * 4 * g::HIDDEN_SIZE);
@@ -408,10 +413,8 @@ fn row_bytes(model: &CausalLm, route: DecodeRoute, prompt: usize, max_new: u32) 
     let scratch = rows
         * (12 * g::HIDDEN_SIZE + 5 * g::INTERMEDIATE_SIZE + 6 * g::NUM_HEADS * g::HEAD_DIM)
         + (step + 4) * g::VOCAB_SIZE;
-    // The five post-layer rows coexist with their concatenation until the
-    // current prefill tile is committed to the draft ring.
     let tapped = if route.proposer() == ProposerKind::BlockDraft {
-        2 * rows * 5 * g::HIDDEN_SIZE * 2
+        rows * TAPPED_ROW_BYTES
     } else {
         0
     };
@@ -431,6 +434,21 @@ fn row_bytes(model: &CausalLm, route: DecodeRoute, prompt: usize, max_new: u32) 
                 .glimmer_lora_workspace_per_row
                 .checked_mul(rows as u64)?,
         )
+}
+
+/// The bytes that a pass over streamed layers holds between two layers for a tile of `rows` rows:
+/// its hidden states, the outputs of `taps` layers for the draft, and its RoPE tables.
+fn held_bytes(rows: usize, taps: usize) -> usize {
+    rows * (2 * g::HIDDEN_SIZE * (1 + taps) + 2 * 4 * g::HEAD_DIM)
+}
+
+/// The bytes of [`row_bytes`] that are free while a layer runs, so that a pass may hold rows in
+/// them. A layer finishes its attention before its MLP starts, and the price counts both. The five
+/// MLP rows are the smaller part. The tapped rows are free too: a pass counts them as held. A
+/// prompt shorter than a tile has room for all of its rows.
+fn free_bytes(drafted: bool) -> usize {
+    let tapped = if drafted { TAPPED_ROW_BYTES } else { 0 };
+    GLIMMER_BLOCK * (4 * 5 * g::INTERMEDIATE_SIZE + tapped)
 }
 
 /// One layer's attention over `keys` of `total` positions: FP32 K and V,
@@ -630,7 +648,7 @@ fn draft_read_at(planned: &[PlannedBoundary], first: usize, end: usize, prompt: 
         .unwrap_or(prompt)
 }
 
-/// The tiles of one prompt, in order.
+/// Where the tiles of one prompt end, in order.
 ///
 /// Text before the first media item ends its tiles at multiples of [`GLIMMER_BLOCK`] and at
 /// that item. Every later media item or run of text starts a tile of its own and is cut every
@@ -638,30 +656,124 @@ fn draft_read_at(planned: &[PlannedBoundary], first: usize, end: usize, prompt: 
 /// every prefill computes those rows itself. A captured or restored boundary also ends a tile,
 /// but [`tile_boundaries`] puts all of them where one ends already, so the tiles depend on the
 /// prompt alone.
-struct Tiles<'a> {
-    ids: &'a [i32],
+#[derive(Clone)]
+struct Cuts<'a> {
+    prompt: usize,
     /// The items not yet reached.
     media: &'a [g::Media<'a>],
     /// Start of the first item, else the end of the prompt.
     first: usize,
     cursor: usize,
-    /// Rows of the item that `cursor` is in, and that item's end.
-    features: Option<(Tensor, usize)>,
+    /// End of the item that `cursor` is in.
+    item: Option<usize>,
 }
 
-impl<'a> Tiles<'a> {
-    fn new(ids: &'a [i32], media: &'a [g::Media<'a>], cursor: usize) -> CoreResult<Self> {
-        let first = media.first().map_or(ids.len(), |m| m.tokens.start);
-        if cursor >= ids.len() || cursor > first {
+impl<'a> Cuts<'a> {
+    fn new(prompt: usize, media: &'a [g::Media<'a>], cursor: usize) -> CoreResult<Self> {
+        let first = media.first().map_or(prompt, |m| m.tokens.start);
+        if cursor >= prompt || cursor > first {
             return Err(CoreError::InvalidRequest(
                 "Glimmer invalid restored range".into(),
             ));
         }
         Ok(Self {
-            ids,
+            prompt,
             media,
             first,
             cursor,
+            item: None,
+        })
+    }
+
+    /// The end of the next tile and the item that starts with it, or `None` after the last.
+    fn next(
+        &mut self,
+        planned: &[PlannedBoundary],
+    ) -> CoreResult<Option<(usize, Option<&'a g::Media<'a>>)>> {
+        let start = self.cursor;
+        if start == self.prompt {
+            return if self.media.is_empty() {
+                Ok(None)
+            } else {
+                Err(CoreError::InvalidRequest(
+                    "Glimmer media outside prompt".into(),
+                ))
+            };
+        }
+        let mut begun = None;
+        if let Some((m, rest)) = self
+            .media
+            .split_first()
+            .filter(|(m, _)| self.item.is_none() && m.tokens.start == start)
+        {
+            if m.tokens.is_empty() || m.tokens.end > self.prompt {
+                return Err(CoreError::InvalidRequest(
+                    "Glimmer mismatched perception token count".into(),
+                ));
+            }
+            self.item = Some(m.tokens.end);
+            self.media = rest;
+            begun = Some(m);
+        }
+        let end = if let Some(end) = self.item {
+            let cut = end.min(start + GLIMMER_BLOCK);
+            self.item = Some(end).filter(|&end| end > cut);
+            cut
+        } else {
+            planned
+                .iter()
+                .map(|p| p.position)
+                .filter(|&p| p > start && p <= self.first)
+                .chain([self.prompt, start + GLIMMER_BLOCK])
+                .chain(self.media.first().map(|m| m.tokens.start))
+                .min()
+                .unwrap_or(start)
+        };
+        if end <= start {
+            return Err(CoreError::InvalidRequest(
+                "Glimmer overlapping media ranges".into(),
+            ));
+        }
+        self.cursor = end;
+        Ok(Some((end, begun)))
+    }
+
+    /// How many of the next tiles one pass over the layers runs: as many as fit `free` bytes, each
+    /// with the rows of `taps(its end)` layers beside it, but at least one. Zero after the last.
+    fn pass(
+        &self,
+        planned: &[PlannedBoundary],
+        free: usize,
+        taps: impl Fn(usize) -> usize,
+    ) -> CoreResult<usize> {
+        let (mut ahead, mut tiles, mut held) = (self.clone(), 0, 0);
+        loop {
+            let start = ahead.cursor;
+            let Some((end, _)) = ahead.next(planned)? else {
+                return Ok(tiles);
+            };
+            held += held_bytes(end - start, taps(end));
+            if tiles > 0 && held > free {
+                return Ok(tiles);
+            }
+            tiles += 1;
+        }
+    }
+}
+
+/// The tiles of one prompt as embeddings, cut by [`Cuts`].
+struct Tiles<'a> {
+    ids: &'a [i32],
+    cuts: Cuts<'a>,
+    /// Rows of the item that the next tile is in.
+    features: Option<Tensor>,
+}
+
+impl<'a> Tiles<'a> {
+    fn new(ids: &'a [i32], media: &'a [g::Media<'a>], cursor: usize) -> CoreResult<Self> {
+        Ok(Self {
+            ids,
+            cuts: Cuts::new(ids.len(), media, cursor)?,
             features: None,
         })
     }
@@ -676,28 +788,15 @@ impl<'a> Tiles<'a> {
         projections: Option<&mut Vec<Tensor>>,
     ) -> CoreResult<Option<Tensor>> {
         crate::decode::cancel::check_canceled().map_err(to_core)?;
-        let start = self.cursor;
-        if start == self.ids.len() {
-            return if self.media.is_empty() {
-                Ok(None)
-            } else {
-                Err(CoreError::InvalidRequest(
-                    "Glimmer media outside prompt".into(),
-                ))
-            };
-        }
-        if let Some((m, rest)) = self
-            .media
-            .split_first()
-            .filter(|(m, _)| self.features.is_none() && m.tokens.start == start)
-        {
+        let start = self.cuts.cursor;
+        let Some((end, begun)) = self.cuts.next(planned)? else {
+            return Ok(None);
+        };
+        if let Some(m) = begun {
             let vision =
                 vision.ok_or_else(|| CoreError::Load("Glimmer missing perception tower".into()))?;
             let features = vision.encode(m)?;
-            if m.tokens.is_empty()
-                || features.dims() != [m.tokens.len(), model.config().hidden_size as usize]
-                || m.tokens.end > self.ids.len()
-            {
+            if features.dims() != [m.tokens.len(), model.config().hidden_size as usize] {
                 return Err(CoreError::InvalidRequest(
                     "Glimmer mismatched perception token count".into(),
                 ));
@@ -705,37 +804,20 @@ impl<'a> Tiles<'a> {
             if let Some(rows) = projections {
                 rows.push(features.clone());
             }
-            let features = features.unsqueeze(0).map_err(|e| to_core(e.into()))?;
-            self.features = Some((features, m.tokens.end));
-            self.media = rest;
+            self.features = Some(features.unsqueeze(0).map_err(|e| to_core(e.into()))?);
         }
-        if let Some((rows, end)) = &self.features {
-            let (left, end) = (end - start, *end);
-            let len = left.min(GLIMMER_BLOCK);
+        if let Some(rows) = &self.features {
+            // The rows of the item end where it ends.
+            let left = self.cuts.item.unwrap_or(end) - start;
             let tile = rows
                 .dim(1)
-                .and_then(|all| rows.narrow(1, all - left, len))
+                .and_then(|all| rows.narrow(1, all - left, end - start))
                 .map_err(|e| to_core(e.into()))?;
-            self.cursor += len;
-            if self.cursor == end {
+            if self.cuts.item.is_none() {
                 self.features = None;
             }
             return Ok(Some(tile));
         }
-        let end = planned
-            .iter()
-            .map(|p| p.position)
-            .filter(|&p| p > start && p <= self.first)
-            .chain([self.ids.len(), start + GLIMMER_BLOCK])
-            .chain(self.media.first().map(|m| m.tokens.start))
-            .min()
-            .unwrap_or(start);
-        if end <= start {
-            return Err(CoreError::InvalidRequest(
-                "Glimmer overlapping media ranges".into(),
-            ));
-        }
-        self.cursor = end;
         crate::primitives::input_ids(&self.ids[start..end], model.device())
             .and_then(|ids| model.embed(&ids))
             .map(Some)
@@ -743,6 +825,80 @@ impl<'a> Tiles<'a> {
     }
 }
 
+/// What a prefill tile leaves: its rows after the last layer, the rows that a draft reads, and the
+/// snapshot at its end.
+struct RanTile {
+    hidden: Tensor,
+    taps: Option<Tensor>,
+    snapshot: Option<PrefixEntry>,
+}
+
+/// Run consecutive tiles through the layers in one pass. `taps[t]` are the layers that a draft reads
+/// of tile `t`, and `snapshots[t]` is the end of tile `t` if a prefix is captured there.
+fn run_tiles(
+    model: &CausalLm,
+    cache: &mut StepKvCache,
+    tiles: Vec<Tensor>,
+    taps: &[&[usize]],
+    snapshots: &[Option<usize>],
+    capture: &mut Duration,
+) -> crate::Result<Vec<RanTile>> {
+    if let [tile] = &tiles[..] {
+        let (hidden, taps) = if taps[0].is_empty() {
+            (model.prefill_tile(tile, cache)?, None)
+        } else {
+            let (h, taps) = model.prefill_tapped_tile(tile, cache, taps[0])?;
+            (h, Some(taps))
+        };
+        let started = std::time::Instant::now();
+        let snapshot = snapshots[0].map(|end| cache.snapshot(end)).transpose()?;
+        *capture += started.elapsed();
+        return Ok(vec![RanTile {
+            hidden,
+            taps,
+            snapshot,
+        }]);
+    }
+    // While a later layer runs an earlier tile, the first layers have run past its end. So each
+    // layer copies its part of a snapshot, and keeps its tapped rows, right after the tile.
+    let mut tapped: Vec<Vec<Tensor>> = vec![Vec::new(); tiles.len()];
+    let mut copies: Vec<Vec<_>> = vec![Vec::new(); tiles.len()];
+    let mut after = |layer: usize, t: usize, rows: &Tensor, cache: &StepKvCache| {
+        if taps[t].contains(&layer) {
+            tapped[t].push(rows.clone());
+        }
+        if let Some(end) = snapshots[t] {
+            let started = std::time::Instant::now();
+            copies[t].push(cache.snapshot_layer(layer, end)?);
+            *capture += started.elapsed();
+        }
+        Ok(())
+    };
+    let cancel = crate::decode::cancel::current_cancel().unwrap_or_default();
+    let mut ran = model.prefill_tiles(vec![PromptTiles {
+        tiles,
+        cache: &mut *cache,
+        cancel: &cancel,
+        after: Some(&mut after),
+    }])?;
+    let hidden = ran.pop().expect("one prompt")?;
+    let kept = tapped.into_iter().zip(copies);
+    let mut done = Vec::with_capacity(hidden.len());
+    for (t, (hidden, (tapped, copies))) in hidden.into_iter().zip(kept).enumerate() {
+        done.push(RanTile {
+            hidden,
+            taps: (!tapped.is_empty())
+                .then(|| Tensor::cat(&tapped, 2))
+                .transpose()?,
+            snapshot: snapshots[t].map(|end| cache.snapshot_of(copies, end)),
+        });
+    }
+    Ok(done)
+}
+
+/// Prefill `ids[cursor..]` in the tiles of [`Cuts`]. A resident decoder runs one tile per pass.
+/// Streamed layers are read from disk in every pass, so a pass then takes as many tiles as the
+/// price of the request holds the rows of.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn prefill(
     model: &CausalLm,
@@ -762,44 +918,64 @@ pub(crate) fn prefill(
     let mut hidden = Vec::new();
     let mut last = None;
     let mut tiles = Tiles::new(ids, media, cursor)?;
-    let first = tiles.first;
-    let mut start = cursor;
-    while let Some(tile) = tiles.next(model, vision, planned, projections.as_deref_mut())? {
-        let cursor = tiles.cursor;
-        let done = cursor == ids.len();
-        if let Some(bd) = draft.as_mut() {
-            let (logits, taps) = model
-                .prefill_tapped_tile(&tile, cache, bd.tap_layers(), done)
-                .map_err(to_core)?;
-            let read_at = draft_read_at(planned, first, cursor, ids.len());
-            bd.append_glimmer_tile(start, &taps, read_at)
-                .map_err(to_core)?;
-            last = logits;
-        } else {
-            let h = model.prefill_tile(&tile, cache).map_err(to_core)?;
-            if done {
-                last = Some(model.last_position_logits(&h).map_err(to_core)?);
+    let first = tiles.cuts.first;
+    let free = if model.is_sequential() {
+        free_bytes(draft.is_some())
+    } else {
+        0
+    };
+    let tap_layers = draft
+        .as_ref()
+        .map_or(Vec::new(), |d| d.tap_layers().to_vec());
+    loop {
+        crate::decode::cancel::check_canceled().map_err(to_core)?;
+        // The layers whose rows the draft reads of the tile that ends at `end`.
+        let taps_at = |end: usize| match &draft {
+            Some(d) if d.needs_glimmer_tile(end, draft_read_at(planned, first, end, ids.len())) => {
+                &tap_layers[..]
             }
-            if want_hidden {
-                hidden.push(h);
-            }
+            _ => &[],
+        };
+        let count = tiles.cuts.pass(planned, free, |end| taps_at(end).len())?;
+        if count == 0 {
+            break;
         }
-        start = cursor;
-        if let Some(p) = planned
-            .iter()
-            .find(|p| p.position == cursor && cursor <= first)
-        {
-            let started = std::time::Instant::now();
-            snapshots.push(Boundary::new(
-                cursor,
-                cache.snapshot(cursor).map_err(to_core)?,
-                p.kind,
-                p.protected,
-            ));
-            if let Some(bd) = draft.as_mut() {
-                bd.capture_glimmer_boundary().map_err(to_core)?;
+        let mut pass = Vec::with_capacity(count);
+        let (mut spans, mut taps, mut boundaries) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..count {
+            let start = tiles.cuts.cursor;
+            let tile = tiles.next(model, vision, planned, projections.as_deref_mut())?;
+            pass.push(tile.expect("a counted tile"));
+            let end = tiles.cuts.cursor;
+            spans.push(start..end);
+            taps.push(taps_at(end));
+            boundaries.push(planned.iter().find(|p| p.position == end && end <= first));
+        }
+        let ends: Vec<_> = boundaries.iter().map(|b| b.map(|p| p.position)).collect();
+        let ran = run_tiles(model, cache, pass, &taps, &ends, &mut capture).map_err(to_core)?;
+        for ((span, boundary), ran) in spans.into_iter().zip(boundaries).zip(ran) {
+            if span.end == ids.len() {
+                last = Some(model.last_position_logits(&ran.hidden).map_err(to_core)?);
             }
-            capture += started.elapsed();
+            if let Some(bd) = draft.as_mut() {
+                #[cfg(test)]
+                if span.end == ids.len() {
+                    crate::glimmer_witness::update(|c| c.projected_tiles += 1);
+                }
+                let read_at = draft_read_at(planned, first, span.end, ids.len());
+                bd.append_glimmer_tile(span, ran.taps.as_ref(), read_at)
+                    .map_err(to_core)?;
+            } else if want_hidden {
+                hidden.push(ran.hidden);
+            }
+            if let (Some(p), Some(entry)) = (boundary, ran.snapshot) {
+                snapshots.push(Boundary::new(p.position, entry, p.kind, p.protected));
+                if let Some(bd) = draft.as_mut() {
+                    let started = std::time::Instant::now();
+                    bd.capture_glimmer_boundary().map_err(to_core)?;
+                    capture += started.elapsed();
+                }
+            }
         }
     }
     let hidden = (!hidden.is_empty())
@@ -848,12 +1024,14 @@ struct WavePrompts<'a> {
     vision:
         &'a dyn Fn() -> CoreResult<Option<std::sync::Arc<crate::models::glimmer_vision::Vision>>>,
     failed: &'a mut [Option<CoreError>],
+    /// The packed rows that the wave's price has for each request.
+    packed_bytes: usize,
 }
 
 impl LanePrompts for WavePrompts<'_> {
     fn next_tile(&mut self, i: usize, _: usize) -> crate::Result<Option<Tensor>> {
         let tiles = &mut self.tiles[i];
-        let vision = if tiles.first < tiles.ids.len() {
+        let vision = if tiles.cuts.first < tiles.ids.len() {
             (self.vision)()
         } else {
             Ok(None)
@@ -865,6 +1043,20 @@ impl LanePrompts for WavePrompts<'_> {
                 Ok(None)
             }
         }
+    }
+
+    /// [`batch_bytes`] prices the packed rows of the longest prompt for each request. A wave never
+    /// packs them, so a pass over streamed layers may hold as many bytes in their place.
+    fn pass_tiles(&self, i: usize) -> crate::Result<usize> {
+        let free = if self.model.is_sequential() {
+            self.packed_bytes + free_bytes(false)
+        } else {
+            0
+        };
+        self.tiles[i]
+            .cuts
+            .pass(&[], free, |_| 0)
+            .map_err(|e| crate::Error::Msg(e.to_string()))
     }
 
     fn end(&mut self, i: usize, error: crate::Error) -> crate::Result<()> {
@@ -902,6 +1094,9 @@ impl LlamaProvider {
                 .map_err(|e| crate::Error::Msg(e.to_string()))?,
             vision: &|| tower.map(|t| t.get_glimmer()).transpose(),
             failed,
+            packed_bytes: 2
+                * g::HIDDEN_SIZE
+                * lanes.iter().map(|l| l.prompt_ids.len()).max().unwrap_or(0),
         };
         let prefilled = PrefilledWave::new(model, lanes, &mut wave, cancels, cancel)?;
         if let Some(guard) = guard {
@@ -973,8 +1168,9 @@ impl LlamaProvider {
 
 /// Left-padding uses the largest prompt and budget for every lane. A wave needs
 /// less than this: it multiplies one lane's tile at a time, straight into the
-/// wave cache, without masks, and of the packed rows it holds only one tile and at
-/// most one media item per lane. The inspection APIs keep the full packed row.
+/// wave cache, without masks, and of the packed rows it holds at most one media item
+/// per lane and the tiles of one pass: a single one, or with streamed layers as many
+/// as [`WavePrompts`] fits. The inspection APIs keep the full packed row.
 /// Compaction replaces a single K or V buffer at a time. The largest such buffer
 /// is a global layer.
 pub(super) fn batch_bytes(

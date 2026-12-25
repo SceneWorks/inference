@@ -1704,6 +1704,19 @@ impl Stack {
     }
 }
 
+/// Sees the rows `[1, rows, hidden]` that a layer made of a tile, and the cache with that layer's
+/// K/V up to the end of the tile: `(layer, tile, rows, cache)`.
+pub(crate) type AfterTile<'a> =
+    &'a mut dyn FnMut(usize, usize, &Tensor, &StepKvCache) -> Result<()>;
+
+/// The next tiles of one prompt in [`CausalLm::prefill_tiles`], as embeddings `[1, rows, hidden]`.
+pub(crate) struct PromptTiles<'a> {
+    pub(crate) tiles: Vec<Tensor>,
+    pub(crate) cache: &'a mut StepKvCache,
+    pub(crate) cancel: &'a CancelFlag,
+    pub(crate) after: Option<AfterTile<'a>>,
+}
+
 /// A loaded causal decoder.
 pub struct CausalLm {
     glimmer_embedding_unit: Option<Tensor>,
@@ -3538,23 +3551,29 @@ impl CausalLm {
         self.step_hidden(embeds, cache)
     }
 
-    /// [`Self::prefill_tile`] of several Glimmer prompts in one pass over the layers, so that
+    /// One pass over the layers for the next tiles of one or more Glimmer prompts, so that
     /// [`LayerResidency::Sequential`](core_llm::LayerResidency) reads each layer once for all.
-    /// Every prompt has its own cache and its own call of each layer, with the operands of a pass
-    /// of its own, so the others do not change its bits. A prompt that fails or is canceled ends
-    /// there alone.
+    /// A layer runs a prompt's tiles in order, each as a call of its own on the K/V of the tiles
+    /// before it, with the operands of a pass of its own. The other tiles and prompts therefore do
+    /// not change its bits. A prompt that fails or is canceled ends there alone.
     pub(crate) fn prefill_tiles(
         &self,
-        tiles: Vec<(Tensor, &mut StepKvCache, &CancelFlag)>,
-    ) -> Result<Vec<Result<Tensor>>> {
+        prompts: Vec<PromptTiles<'_>>,
+    ) -> Result<Vec<Result<Vec<Tensor>>>> {
         self.require_causal_capable("prefill_tiles")?;
         let _prefill = crate::primitives::prefill_scope(true);
-        let mut prompts = Vec::with_capacity(tiles.len());
-        for (embeds, cache, cancel) in tiles {
-            let offset = DecodeCache::len(cache) + cache.rope_delta();
-            let tables = self.rope_tables_seq(embeds.dim(1)? as i32, offset)?;
-            let formulation = self.cache_formulation(cache);
-            prompts.push((Ok(embeds), cache, cancel, tables, formulation));
+        let mut running = Vec::with_capacity(prompts.len());
+        for mut prompt in prompts {
+            let formulation = self.cache_formulation(prompt.cache);
+            let mut offset = DecodeCache::len(prompt.cache) + prompt.cache.rope_delta();
+            let mut tables = Vec::with_capacity(prompt.tiles.len());
+            for tile in &prompt.tiles {
+                let rows = tile.dim(1)? as i32;
+                tables.push(self.rope_tables_seq(rows, offset)?);
+                offset += rows;
+            }
+            let hidden = Ok(std::mem::take(&mut prompt.tiles));
+            running.push((hidden, prompt, tables, formulation));
         }
         let pass = self.stack.run_range(
             self.loaded_layers(),
@@ -3563,37 +3582,47 @@ impl CausalLm {
             &self.layer_devices,
             None,
             |i, layer| {
-                for (hidden, cache, cancel, tables, formulation) in &mut prompts {
-                    let Ok(h) = &*hidden else { continue };
-                    let _scope = crate::decode::cancel::cancel_scope(cancel);
-                    let h = h.to_device(&self.layer_devices[i])?;
-                    let tables = tables.to_device(&self.layer_devices[i])?;
-                    let (cos, sin) = tables.for_type(self.cfg.layer_type(i));
-                    let mut state = LayerState {
-                        glimmer_mode: self.glimmer_mode(),
-                        cache: Some(&mut **cache),
-                        layer_idx: i,
-                        shared_kv: &mut SharedKv::default(),
-                        formulation: *formulation,
-                        additive_gqa: false,
-                        step: StepAttention::Reference,
-                        narrowing: MaskNarrowing::Causal,
-                    };
-                    *hidden = crate::decode::cancel::check_canceled()
-                        .and_then(|()| layer.forward(&h, cos, sin, AttnMask::Causal, &mut state));
+                for (hidden, prompt, tables, formulation) in &mut running {
+                    let Ok(tiles) = hidden else { continue };
+                    let _scope = crate::decode::cancel::cancel_scope(prompt.cancel);
+                    let mut run = tiles.iter_mut().zip(&*tables).enumerate();
+                    let ran = run.try_for_each(|(t, (h, tables))| {
+                        crate::decode::cancel::check_canceled()?;
+                        let x = h.to_device(&self.layer_devices[i])?;
+                        let tables = tables.to_device(&self.layer_devices[i])?;
+                        let (cos, sin) = tables.for_type(self.cfg.layer_type(i));
+                        let mut state = LayerState {
+                            glimmer_mode: self.glimmer_mode(),
+                            cache: Some(&mut *prompt.cache),
+                            layer_idx: i,
+                            shared_kv: &mut SharedKv::default(),
+                            formulation: *formulation,
+                            additive_gqa: false,
+                            step: StepAttention::Reference,
+                            narrowing: MaskNarrowing::Causal,
+                        };
+                        *h = layer.forward(&x, cos, sin, AttnMask::Causal, &mut state)?;
+                        match &mut prompt.after {
+                            Some(after) => after(i, t, h, prompt.cache),
+                            None => Ok(()),
+                        }
+                    });
+                    if let Err(error) = ran {
+                        *hidden = Err(error);
+                    }
                 }
                 // No prompt needs the layers that are left.
-                if prompts.iter().all(|(hidden, ..)| hidden.is_err()) {
+                if running.iter().all(|(hidden, ..)| hidden.is_err()) {
                     return Err(Error::Canceled);
                 }
                 Ok(())
             },
         );
-        let ended = prompts.iter().all(|(hidden, ..)| hidden.is_err());
+        let ended = running.iter().all(|(hidden, ..)| hidden.is_err());
         if !ended {
             pass?;
         }
-        Ok(prompts.into_iter().map(|(hidden, ..)| hidden).collect())
+        Ok(running.into_iter().map(|(hidden, ..)| hidden).collect())
     }
 
     /// Hidden states of a prefill tile after the final norm.
@@ -3601,26 +3630,18 @@ impl CausalLm {
         self.final_norm(h, self.require_norm()?)
     }
 
-    /// Tiled causal prompt prefill. Each text or projected-media tile feeds
-    /// the draft immediately. Only the last tile predicts a generated token.
+    /// [`Self::prefill_tile`] with the rows that a draft reads: the tile's hidden states before
+    /// the final norm, and the outputs of `layers` side by side.
     pub(crate) fn prefill_tapped_tile(
         &self,
         embeds: &Tensor,
         cache: &mut StepKvCache,
         layers: &[usize],
-        final_tile: bool,
-    ) -> Result<(Option<Tensor>, Tensor)> {
+    ) -> Result<(Tensor, Tensor)> {
         let _prefill = crate::primitives::prefill_scope(true);
         let (h, taps) = self.step_hidden_tapped(embeds, cache, Some((layers, None)), None)?;
         let taps = taps.ok_or_else(|| Error::Msg("missing target prefill taps".into()))?;
-        let logits = final_tile
-            .then(|| self.last_position_logits(&h))
-            .transpose()?;
-        #[cfg(test)]
-        if logits.is_some() {
-            crate::glimmer_witness::update(|c| c.projected_tiles += 1);
-        }
-        Ok((logits, taps))
+        Ok((h, taps))
     }
 
     /// The decoder stack over `embeds` at the cache's position (length + RoPE delta), in the
@@ -8447,6 +8468,40 @@ pub(crate) mod tests {
         let (config, _) = crate::primitives::step_kv_cache::glimmer_int4_fixture();
         model.glimmer = Some((config, GlimmerMode::Bf16));
         Ok(model)
+    }
+
+    /// A streamed Glimmer model without layers. Its passes over the layers are counted, and none
+    /// computes anything.
+    pub(crate) fn streamed_without_layers() -> Result<CausalLm> {
+        let mut model = glimmer_recorder(&Calls::default(), 0)?;
+        model.cfg.max_position_embeddings = 0; // unlimited
+        let file = crate::residency::StreamedWeightsSource::File("no.safetensors".into());
+        model.stack = Stack::Sequential(Box::new(LlamaSequentialStack {
+            glimmer_qk_unit: None,
+            glimmer_lora: Vec::new(),
+            shard_plan: file.resolve_shard_plan()?,
+            decoder_root: String::new(),
+            num_layers: 0,
+            weight_dtype: DType::F32,
+            dtype: DType::F32,
+            format: None,
+            quant_mode: QuantizedMode::default(),
+            upcast_projections: false,
+            device: Device::Cpu,
+            window_size: 1.into(),
+            observation: Default::default(),
+        }));
+        Ok(model)
+    }
+
+    /// Let `model` keep its K/V as `mode` does. Its weights stay as they are.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn set_glimmer_mode(model: &mut CausalLm, mode: GlimmerMode) {
+        let config = match mode {
+            GlimmerMode::Nvfp4 { .. } => crate::primitives::step_kv_cache::glimmer_nvfp4_config(),
+            _ => crate::primitives::step_kv_cache::glimmer_int4_fixture().0,
+        };
+        model.glimmer = Some((config, mode));
     }
 
     /// Every sequence of a left-padded wave of ten prefills with the products of its single

@@ -329,6 +329,34 @@ fn restore_kv(cache: &mut dyn KvCache, entry: &PrefixEntry, len: usize) -> Resul
     Ok(())
 }
 
+/// The parts of [`PrefixSnapshot::snapshot`], for a prefill whose layers do not reach `len`
+/// together.
+impl StepKvCache {
+    /// A copy of the first `len` positions of `layer`, which has written exactly those.
+    pub(crate) fn snapshot_layer(
+        &self,
+        layer: usize,
+        len: usize,
+    ) -> Result<Option<(Tensor, Tensor)>> {
+        self.layer_kv(layer)?
+            .map(|(k, v)| copy_kv(&k, &v, len.min(k.dims()[SEQ_AXIS])))
+            .transpose()
+    }
+
+    /// The snapshot at `len` from the [`Self::snapshot_layer`] of every layer.
+    pub(crate) fn snapshot_of(
+        &self,
+        layers: Vec<Option<(Tensor, Tensor)>>,
+        len: usize,
+    ) -> PrefixEntry {
+        PrefixEntry::Kv {
+            layers,
+            window_end: self.block().map(|_| len),
+            block_draft: None,
+        }
+    }
+}
+
 impl PrefixSnapshot for StepKvCache {
     const REUSE: PrefixReuse = PrefixReuse::AnyPrefix;
 
@@ -339,18 +367,10 @@ impl PrefixSnapshot for StepKvCache {
                 "windowed KV snapshots only its exact boundary".into(),
             ));
         }
-        (0..KvCache::num_layers(self))
-            .map(|layer| {
-                self.layer_kv(layer)?
-                    .map(|(k, v)| copy_kv(&k, &v, len.min(k.dims()[SEQ_AXIS])))
-                    .transpose()
-            })
-            .collect::<Result<Vec<_>>>()
-            .map(|layers| PrefixEntry::Kv {
-                layers,
-                window_end,
-                block_draft: None,
-            })
+        let layers = (0..KvCache::num_layers(self))
+            .map(|layer| self.snapshot_layer(layer, len))
+            .collect::<Result<_>>()?;
+        Ok(self.snapshot_of(layers, len))
     }
 
     fn restore(&mut self, entry: &PrefixEntry, len: usize) -> Result<()> {
