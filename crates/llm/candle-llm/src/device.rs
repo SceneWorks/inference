@@ -118,14 +118,26 @@ pub fn select_device() -> Result<Device> {
 /// the BF16 projections retained by packed builds. Both CUDA stream choices
 /// construct a fresh cuBLAS handle. Set it once before cloning the device.
 /// Never change a borrowed device or the backend's process-wide GEMM flags.
+///
+/// Idle pool memory goes back first, so that the weights do not land between what earlier work
+/// freed. Admission then also sees it as free.
 pub(crate) fn select_glimmer_device() -> Result<Device> {
     let device = select_device()?;
     #[cfg(feature = "cuda")]
     if let Device::Cuda(cuda) = &device {
         bind_glimmer_context(cuda)?;
         configure_glimmer_handle(&cuda.cublas_handle())?;
+        release_idle_memory(&device);
     }
     Ok(device)
+}
+
+/// Hand the memory that earlier work freed back to the driver, before a model is loaded.
+#[cfg(feature = "cuda")]
+pub(crate) fn release_idle_memory(device: &Device) {
+    if !candle_quant_kernels::cuda_mempool::release_idle(device) {
+        tracing::warn!("could not hand idle CUDA memory back before loading a model");
+    }
 }
 
 /// One stream-local buffer per W8A16 model, shared across all decoder,

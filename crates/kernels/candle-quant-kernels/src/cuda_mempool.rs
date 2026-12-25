@@ -52,7 +52,7 @@ use std::ffi::c_void;
 
 use candle_core::cuda::cudarc::driver::sys;
 
-use crate::pool_retention::{usable_bytes, Open, Pool, Retention};
+use crate::pool_retention::{self, usable_bytes, Open, Pool, Retention};
 
 /// A handle to a CUDA stream-ordered memory pool.
 ///
@@ -262,6 +262,28 @@ pub fn retain(device: &candle_core::Device) -> Option<PoolRetention> {
     let pool = MemPool::device_current(i32::try_from(context.ordinal()).ok()?)?;
     let device = device.clone();
     Retention::begin(DevicePool { device, pool }, &RETAINING).map(PoolRetention)
+}
+
+/// Wait for `device`'s stream and hand the idle memory of its current pool back to the driver.
+/// Tensors that stay for long, as a model's weights do, would otherwise land between memory that
+/// earlier work freed, and the pool could not return that memory while they live. `false` off CUDA
+/// and when the driver refuses. It does not wait for other streams, which may be capturing a graph.
+pub fn release_idle(device: &candle_core::Device) -> bool {
+    let candle_core::Device::Cuda(device) = device else {
+        return false;
+    };
+    let context = device.cuda_stream().context().clone();
+    if context.bind_to_thread().is_err() {
+        return false;
+    }
+    let Some(pool) = i32::try_from(context.ordinal())
+        .ok()
+        .and_then(MemPool::device_current)
+    else {
+        return false;
+    };
+    let device = device.clone();
+    pool_retention::release_idle(&DevicePool { device, pool })
 }
 
 /// The shared `cuInit` + `cuDeviceGet` prologue of [`MemPool::device_current`] /
