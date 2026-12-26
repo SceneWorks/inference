@@ -67,7 +67,7 @@ jobs:
           persist-credentials: false
       - name: Install pinned uv on Linux
         if: runner.os == 'Linux'
-        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: '0.12.3'
           enable-cache: false
@@ -217,7 +217,7 @@ jobs:
           persist-credentials: false
       - name: Install pinned uv on Windows
         if: runner.os == 'Windows'
-        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: '0.12.3'
           enable-cache: false
@@ -228,7 +228,7 @@ jobs:
         run: call scripts\ci\real-weights\candle-llm\install-reviewed-cpython-3-12.cmd
       - name: Install pinned uv on Linux
         if: runner.os == 'Linux'
-        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: '0.12.3'
           enable-cache: false
@@ -403,7 +403,7 @@ jobs:
           "%REVIEWED_PYTHON%" -I scripts\ci\stage_pinned_hub_snapshots.py --plan "%RUNNER_TEMP%\model-proof-plan.json"
       - name: Install pinned uv for the Qwen4 PEFT oracle on macOS
         if: matrix.asset_setup == 'qwen4-lora-fixture' && runner.os == 'macOS'
-        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: '0.12.3'
           enable-cache: false
