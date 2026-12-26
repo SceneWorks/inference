@@ -131,7 +131,7 @@ class Protocol(unittest.TestCase):
             (root / 'steps/short.0.q').write_bytes(b'xy')
 
             def native(mode):
-                (root / 'native.json').write_text(json.dumps(dict(request=dict(mode=mode), runtime={})))
+                (root / 'native.json').write_text(json.dumps(dict(request=dict(mode=mode), runtime={})), encoding='utf-8')
             for mode in w4a16.MODES:
                 native(mode)
                 rule.verify_scratch(root)
