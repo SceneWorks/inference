@@ -22,6 +22,10 @@ use g::draft::{DraftPlan, DraftTier};
 /// With opportunistic reuse that differed between equal requests in two cases of five generated
 /// layers, sometimes beyond the price, and in a pool of no more than admission asks for 2 of 30
 /// processes ran out of memory. Without it each case had one peak in 8 processes, within the price.
+/// That holds for a request or a group that runs alone, because one thread makes all its calls. Two
+/// requests that overlap on the device do not repeat: the order in which their threads allocate and
+/// free differs between runs, and with it their common peak, of live memory too. In three runs two
+/// plain prompts for five generated layers took 98, 99 and 105 blocks of 32 MiB, with a price of 110.
 /// A driver that refuses to turn this reuse off leaves requests with that risk.
 ///
 /// That the price covers the pool is a measurement and no guarantee. With streamed layers

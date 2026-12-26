@@ -4,7 +4,8 @@
 //! different orders, the pool takes at most the price of the request from the driver. One case above
 //! its price, or without a result, fails the proof. Without opportunistic reuse every process should
 //! have the same margins; a case whose margins vary is named, but does not fail. The smallest margin
-//! is a measurement and no bound.
+//! is a measurement and no bound. Requests that overlap do not repeat, and [`super::stored`] measures
+//! those.
 use super::*;
 use std::process::Command;
 

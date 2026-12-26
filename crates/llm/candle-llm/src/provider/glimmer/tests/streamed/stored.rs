@@ -10,6 +10,11 @@
 use super::*;
 use candle_quant_kernels::cuda_mempool::MemPool;
 
+/// How often two plain prompts run at the same time. What two threads take together depends on how
+/// their calls mix, so one reading says little. Ten without a failure still leave a failure rate of up
+/// to 26% possible (at 95% confidence).
+const PAIRS: usize = 10;
+
 /// The prompts after each other. The cache has room for the prefixes of three, so later ones evict.
 const IN_TURN: usize = PROMPTS - 2;
 
@@ -169,7 +174,7 @@ fn starts_short(full: &FullWidth, model: &CausalLm, case: Case, prefix: &mut Pre
     assert!(ran.reserved_peak <= card, "more than the card has");
 }
 
-/// Several prompts of 17,161 tokens after each other and two at the same time, on five layers of
+/// Several prompts of 17,161 tokens after each other and pairs at the same time, on five layers of
 /// the full width.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
@@ -193,8 +198,13 @@ fn glimmer_streamed_prefill_beside_stored_prefixes_stays_inside_its_price_on_cud
             let mut prefix = PrefixCache::with_budget(3 * captured);
             let prompt = |nth| Case { nth, ..case };
             let alone = (0..IN_TURN).map(|nth| vec![prompt(nth)]);
-            let together = (IN_TURN..PROMPTS).map(prompt).collect();
-            for cases in alone.chain([together]) {
+            // The cache never holds the prefixes of the next pair, which ran seven prompts ago.
+            let pairs = if case.drafted { 1 } else { PAIRS };
+            let together = (0..pairs).map(|pair| {
+                let first = IN_TURN + 2 * pair;
+                vec![prompt(first % PROMPTS), prompt((first + 1) % PROMPTS)]
+            });
+            for cases in alone.chain(together) {
                 let bytes = judge(&full, &model, &cases, &mut prefix);
                 if bytes > 0 {
                     over.push((case.name(), cases[0].nth, bytes));
