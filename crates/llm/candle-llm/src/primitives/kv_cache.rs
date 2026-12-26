@@ -42,6 +42,7 @@ use candle_core::{CpuStorage, DType, Device, Storage, Tensor};
 
 use crate::error::{Error, Result};
 use crate::primitives::decode_cache::tensor_bytes;
+use crate::primitives::lasting::{lasting_zeros, LastingMemory};
 
 /// Layout, per layer, of the cached keys/values: `[batch, n_kv_heads, seq, head_dim]`. Keys are
 /// stored already-RoPE'd; values raw. The sequence axis (2) is the one that grows each step.
@@ -784,8 +785,14 @@ impl StaticKvCache {
         Ok((read(&self.k[layer])?, read(&self.v[layer])?))
     }
 
-    /// Room for a copy of the rows that `layer` holds once its first `end` positions are written.
-    pub(super) fn room(&self, layer: usize, end: usize) -> Result<(Tensor, Tensor)> {
+    /// Room for a copy of the rows that `layer` holds once its first `end` positions are written, in
+    /// `lasting` memory if there is some.
+    pub(super) fn room(
+        &self,
+        layer: usize,
+        end: usize,
+        lasting: Option<&dyn LastingMemory>,
+    ) -> Result<(Tensor, Tensor)> {
         let capacity = self.k[layer].dim(SEQ_AXIS)?;
         let first = self
             .retention
@@ -794,7 +801,7 @@ impl StaticKvCache {
         let room = |buf: &Tensor| {
             let mut dims = buf.dims().to_vec();
             dims[SEQ_AXIS] = end - first;
-            Tensor::zeros(dims, buf.dtype(), buf.device())
+            lasting_zeros(lasting, &dims, buf)
         };
         Ok((room(&self.k[layer])?, room(&self.v[layer])?))
     }

@@ -335,7 +335,7 @@ fn glimmer_prefill_leaves_the_draft_context_of_a_prefill_without_skips() {
                 .unwrap();
             let first = media.first().map_or(prompt, |m| m.tokens.start);
             if end <= first && captures.contains(&end) {
-                full.capture_glimmer_boundary().unwrap();
+                full.capture_glimmer_boundary(None).unwrap();
                 captured.push(end);
             }
         }

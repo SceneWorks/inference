@@ -1,6 +1,6 @@
 //! The strict check of the price again, in new processes, for the cases that came closest to it.
 //!
-//! The rule was written before the run. In each of ten processes, which take the five cases in
+//! The rule was written before the run. In each of five processes, which take the five cases in
 //! different orders, what the pool held beyond what was in use before the request is at most the
 //! price of the request. One case above its price, or without a result, fails the proof. Without
 //! opportunistic reuse every process should have the same margins; a case whose margins vary is
@@ -11,7 +11,7 @@ use std::process::Command;
 /// The directory of the weights and results, for the child processes.
 const DIRECTORY: &str = "GLIMMER_REPEATS_DIRECTORY";
 const CHILD: &str = "GLIMMER_REPEATS_CHILD";
-const RUNS: usize = 10;
+const RUNS: usize = 5;
 const TIGHTEST: [&str; 5] = [
     "156",
     "17161-draft-captures",

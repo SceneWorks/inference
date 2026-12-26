@@ -46,6 +46,7 @@ use crate::models::{
 };
 use crate::primitives::attention::AttnFormulation;
 use crate::primitives::input_ids;
+use crate::primitives::lasting::LastingMemory;
 use crate::primitives::StepKvCache;
 
 #[cfg(test)]
@@ -488,8 +489,12 @@ impl<'d> BlockDraftProposer<'d> {
         self.append_from(rows, tile.start as i32)
     }
 
-    pub(crate) fn capture_glimmer_boundary(&mut self) -> Result<()> {
-        if let Some(snapshot) = self.snapshot_current()? {
+    pub(crate) fn capture_glimmer_boundary(
+        &mut self,
+        lasting: Option<&dyn LastingMemory>,
+    ) -> Result<()> {
+        if let Some(mut snapshot) = self.snapshot_current()? {
+            snapshot.keep_in(lasting)?;
             self.captured.push(snapshot);
         }
         Ok(())

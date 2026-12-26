@@ -28,9 +28,10 @@
 //! the same kernels. [`prefill_restored`] is the seam the provider's engine routes and the tests
 //! drive; [`generate_cached`] is the older reference-loop entry on the same cache.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use candle_core::Tensor;
+use candle_core::{Device, Tensor};
 
 use core_llm::{
     CheckpointTelemetry, PlannedAdmission, PlannedBoundary, PrefixAdmission, PrefixKind,
@@ -49,6 +50,7 @@ use crate::models::{
 use crate::primitives::decode_cache::{tensor_bytes, DecodeCache};
 use crate::primitives::input_ids;
 use crate::primitives::kv_cache::{ContiguousKvCache, KvCache, SEQ_AXIS};
+use crate::primitives::lasting::LastingMemory;
 use crate::primitives::sampler::SplitMix64;
 use crate::primitives::StepKvCache;
 
@@ -502,6 +504,8 @@ pub use core_llm::prefix::PrefixStoreOutcome;
 /// ([`admit`](Self::admit)).
 pub struct PrefixCache {
     store: PrefixStore<PrefixEntry>,
+    /// The pool of the entries of a Glimmer decoder, from its first one on.
+    lasting: Option<Arc<dyn LastingMemory>>,
 }
 
 impl Drop for PrefixCache {
@@ -524,7 +528,21 @@ impl PrefixCache {
         Self {
             store: PrefixStore::new(budget_bytes)
                 .with_active_adapter(active_adapter.map(ToString::to_string)),
+            lasting: None,
         }
+    }
+
+    /// The memory in which a Glimmer request on `device` makes its snapshots. `None` off CUDA and
+    /// when the driver refuses the pool.
+    pub(crate) fn lasting(&mut self, device: &Device) -> Option<Arc<dyn LastingMemory>> {
+        #[cfg(feature = "cuda")]
+        if self.lasting.is_none() {
+            let pool = candle_quant_kernels::cuda_mempool::LastingPool::open(device);
+            self.lasting = pool.map(|pool| Arc::new(pool) as _);
+        }
+        #[cfg(not(feature = "cuda"))]
+        let _ = device;
+        self.lasting.clone()
     }
 
     /// Active adapter isolation key (`None` for unadapted base weights).

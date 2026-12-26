@@ -79,7 +79,7 @@ pub(super) fn measure(
                 let mut on_event = |event: CoreEvent| {
                     if matches!(event, CoreEvent::Token { .. }) {
                         if decoded % READING == 0 {
-                            held.push(json!([decoded, counters(device).held]));
+                            held.push(json!([decoded, counters(provider, device).held]));
                         }
                         decoded += 1;
                     }

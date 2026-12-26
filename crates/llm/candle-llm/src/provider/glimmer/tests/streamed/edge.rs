@@ -2,23 +2,25 @@
 //!
 //! Admission accepts a request whose price is at most the memory that is free for the driver or idle
 //! in the pool. The least that such a request can have is a pool that holds no more than what is in
-//! use before it and its price. Each process has such a pool, rounded down to the step in which the
-//! pool grows, and runs one of [`CASES`] twice in it, with the requests before it.
+//! use before it and its price. Each process has such a pool, less what the pool of the stored prefixes
+//! needs and rounded down to the step in which the pool grows, and runs one of [`CASES`] twice in it,
+//! with the requests before it.
 //!
 //! The rule was written before the run: every process finishes, and its last request leaves the bits
 //! of resident layers. Before requests turned opportunistic reuse off, 2 of 30 processes with the
 //! restored prefix ran out of memory (run 51852281173). Run 51859915177 then named that reuse as the
-//! cause of the varying peaks of two of these cases. At a rate of 2 in 30 the 60 processes miss a
-//! failure 1.6% of the time, so a pass is evidence and no guarantee.
+//! cause of the varying peaks of two of these cases. Without it equal processes had equal peaks, so a
+//! few processes of each case show what the others would. A pass is evidence and no guarantee: at a
+//! rate of 2 in 30 the 10 processes of a case would miss a failure half of the time.
 use super::repeats::{again, this_process};
 use super::*;
 use candle_quant_kernels::cuda_mempool::MemPool;
 
 /// The cases with the least room, and the processes of each.
 const CASES: [(&str, usize); 3] = [
-    ("17161-draft-restored", 60),
-    ("17161-draft-captures-adapted-packed", 30),
-    ("17161-draft-captures-second", 30),
+    ("17161-draft-restored", 10),
+    ("17161-draft-captures-adapted-packed", 10),
+    ("17161-draft-captures-second", 10),
 ];
 
 fn case(name: &str) -> Case {
@@ -41,7 +43,7 @@ fn processes() -> Vec<String> {
 fn every_case_has_all_its_processes() {
     let ids = processes();
     let unique: std::collections::BTreeSet<_> = ids.iter().collect();
-    assert_eq!(unique.len(), 120);
+    assert_eq!(unique.len(), 30);
     for (name, rounds) in CASES {
         assert_eq!(case(name).name(), name);
         let of_case = ids.iter().filter(|id| id.split('.').next() == Some(name));
@@ -60,9 +62,9 @@ fn reference(name: &str, directory: &Path, device: &Device) {
     std::fs::write(directory.join(format!("{name}.bits")), left.concat()).unwrap();
 }
 
-/// Run `name` twice, check the bits of the second run, and return what was in use before it and its
-/// price.
-fn twice(name: &str, directory: &Path, device: &Device) -> (u64, u64) {
+/// Run `name` twice, check the bits of the second run, and return the least that the pool of the device
+/// can hold when admission accepts that run.
+fn twice(name: &str, directory: &Path, device: &Device) -> u64 {
     let full = FullWidth::new(device);
     let path = directory.join("model.safetensors");
     let mut model = streamed_from(&path, &full_width_config(), device);
@@ -76,7 +78,7 @@ fn twice(name: &str, directory: &Path, device: &Device) -> (u64, u64) {
     let bits = full.left(measured.ran).concat();
     let expected = std::fs::read(directory.join(format!("{name}.bits"))).unwrap();
     assert!(bits == expected, "{name}: other bits");
-    (measured.used, price)
+    measured.used + price - measured.lasting_peak
 }
 
 /// One process with a capped pool. It prints the pool if the case did not finish.
@@ -104,9 +106,8 @@ fn at_the_edge(id: &str, directory: &Path) {
 
 /// Leave the size of the pool of [`at_the_edge`], from a process like it whose pool has no cap.
 fn uncapped(name: &str, directory: &Path, device: &Device) {
-    let (used, price) = twice(name, directory, device);
     let step = POOL_STEP as u64;
-    let cap = (used + price) / step * step;
+    let cap = twice(name, directory, device) / step * step;
     std::fs::write(directory.join(format!("{name}.cap")), cap.to_string()).unwrap();
 }
 

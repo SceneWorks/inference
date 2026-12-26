@@ -51,6 +51,7 @@ use crate::error::{Error, Result};
 use crate::primitives::attention::{sdpa_gqa, AttnMask, MASK_NEG};
 use crate::primitives::device_positions::{DeviceRope, MAX_DEVICE_STEP_TOKENS};
 use crate::primitives::head_rows::HeadRows;
+use crate::primitives::lasting::{lasting_zeros, LastingMemory};
 use crate::primitives::nn::{rms_norm, silu, silu_round_once};
 use crate::primitives::projection::{Projection, QuantSpec};
 use crate::primitives::rope::{apply_glimmer_rope, apply_rope, Rope};
@@ -1214,6 +1215,19 @@ impl BlockDraftPrefixSnapshot {
             values,
             next: len as i32,
         }))
+    }
+
+    /// Move the tensors one by one to `lasting` memory, so that none but the current one exists twice.
+    pub(crate) fn keep_in(&mut self, lasting: Option<&dyn LastingMemory>) -> Result<()> {
+        if lasting.is_none() {
+            return Ok(());
+        }
+        for tensor in self.keys.iter_mut().chain(&mut self.values) {
+            let room = lasting_zeros(lasting, tensor.dims(), tensor)?;
+            room.slice_set(tensor, 0, 0)?;
+            *tensor = room;
+        }
+        Ok(())
     }
 
     /// Synthetic snapshot for non-inference prefix-cache accounting & isolation unit tests.

@@ -42,7 +42,7 @@ pub(super) fn measure(proof: &NativeProof, provider: &LlamaProvider, device: &De
         let mut req = pool_price::asked(proof, prompt);
         req.max_new_tokens = 1 + STEPS as u32;
         let run = |kind: Option<Work>, round: usize, draft: bool, logits: bool| {
-            settled(device);
+            settled(provider, device);
             glimmer_phases::capture_work(device, work(kind, round), || {
                 generate_observed(provider, &req, draft, logits)
             })

@@ -1,7 +1,7 @@
 //! Whether a request stays inside its price beside the prefixes of several earlier ones.
 //!
-//! The rule was written before the run, and it is the one of admission: beyond what is in use after
-//! the evictions for a request, the pool holds at most the price of the request. Two requests that
+//! The rule was written before the run, and it is the one of admission: beyond what is in use before a
+//! request and not evicted for it, the pools hold at most the price of the request. Two requests that
 //! run at the same time may hold the sum of their prices. One case above its price fails the proof.
 use super::*;
 
@@ -53,6 +53,10 @@ fn variants() -> [Case; 3] {
 /// what the pool held beyond the sum of their prices, if anything.
 fn judge(full: &FullWidth, model: &CausalLm, cases: &[Case], prefix: &mut PrefixCache) -> u64 {
     let (mut price, mut evicted) = (0, 0);
+    // What nothing else can have before the first admission.
+    full.device.synchronize().unwrap();
+    let lasting = full.lasting.counters();
+    let before = full.pool().used().unwrap() + lasting.reserved().unwrap();
     for &case in cases {
         let captured = full.captured(model, case);
         let whole = full.price(model, case).0;
@@ -95,7 +99,10 @@ fn judge(full: &FullWidth, model: &CausalLm, cases: &[Case], prefix: &mut Prefix
     let captures = cases.iter().map(|case| case.captures.len()).sum::<usize>();
     assert_eq!(seen.stored.len(), captures);
     assert!(prefix.resident_bytes() > earlier);
-    let held = measured.reserved_peak - measured.used;
+    // An evicted prefix has left the pool of the prefixes, and all others are in it.
+    let (used, resident) = (lasting.used().unwrap(), prefix.resident_bytes());
+    assert!(used.abs_diff(resident) < 1 << 20, "{used} for {resident}");
+    let held = measured.reserved_peak - (before - evicted);
     println!(
         "\nGLIMMER_STREAMED_STORED {}",
         serde_json::json!({"case": cases[0].name(),
@@ -103,7 +110,8 @@ fn judge(full: &FullWidth, model: &CausalLm, cases: &[Case], prefix: &mut Prefix
             "earlier_prefix_bytes": earlier, "evicted_bytes": evicted,
             "price_bytes": price, "pool_peak_bytes": held,
             "margin_bytes": price as i64 - held as i64,
-            "used_before_bytes": measured.used, "idle_before_bytes": measured.reserved - measured.used,
+            "used_before_bytes": before, "idle_before_bytes": measured.reserved - measured.used,
+            "prefix_pool_bytes": lasting.reserved(), "prefix_pool_peak_bytes": measured.lasting_peak,
             "new_blocks": (measured.reserved_peak - measured.reserved) as f64 / POOL_STEP as f64,
             "live_peak_bytes": measured.live_peak, "ms": measured.ms,
             "stored": places(&seen.stored)})

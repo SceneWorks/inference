@@ -1,7 +1,8 @@
 //! Whether requests to the Glimmer 30B builds with streamed layers stay within their price, counted
 //! by the driver. Admission counts the idle memory of the CUDA pool as available, so that memory is
 //! part of what a request may take: the pool may grow by the price beyond what is in use after the
-//! load. This reports the idle memory too. A margin here is a measurement and no bound.
+//! load. Stored prefixes have a pool of their own, whose idle memory is not available, so all that it
+//! holds counts. This reports the idle memory too. A margin here is a measurement and no bound.
 //!
 //! The rule was written before the run: in every case the pool holds at most the price beyond what
 //! was in use before. The price is the one that admission used, with the prefixes that the request
@@ -121,23 +122,47 @@ fn reading(device: &Device) -> Value {
 /// What the pool held during one or more requests.
 struct Window {
     before: Value,
+    /// What nothing else could have before: what was in use in the pool of the device, and all that
+    /// the pools of stored prefixes held.
     used: u64,
+    reserved: u64,
     reserved_peak: u64,
     live_peak: u64,
+    /// What the pools of stored prefixes held before and after.
+    prefix_pools: (u64, u64),
     seconds: u64,
 }
 
-fn window<T>(device: &Device, run: impl FnOnce() -> T) -> (T, Window) {
+/// The counters of the pool of the prefixes that `provider` stores.
+fn prefix_pool(provider: &LlamaProvider) -> MemPool {
+    let lasting = provider.prefix_cache().lasting(&device_of(provider));
+    lasting.expect("no pool for the prefixes").counters()
+}
+
+/// Run `run`, which stores its prefixes in the pools `prefixes`.
+fn window<T>(device: &Device, prefixes: &[MemPool], run: impl FnOnce() -> T) -> (T, Window) {
     let before = reading(device);
     let pool = MemPool::device_current(0).unwrap();
-    assert!(pool.reset_high_water());
+    let stored = || {
+        prefixes
+            .iter()
+            .map(|pool| pool.reserved().unwrap())
+            .sum::<u64>()
+    };
+    let kept = stored();
+    for pool in [&pool].into_iter().chain(prefixes) {
+        assert!(pool.reset_high_water());
+    }
     let started = std::time::Instant::now();
     let out = run();
+    let peak = |pool: &MemPool| pool.reserved_high().unwrap().max(pool.reserved().unwrap());
     let window = Window {
-        used: before["used_bytes"].as_u64().unwrap(),
+        used: before["used_bytes"].as_u64().unwrap() + kept,
+        reserved: before["reserved_bytes"].as_u64().unwrap() + kept,
         before,
-        reserved_peak: pool.reserved_high().unwrap().max(pool.reserved().unwrap()),
-        live_peak: pool.used_high().unwrap(),
+        reserved_peak: peak(&pool) + prefixes.iter().map(peak).sum::<u64>(),
+        prefix_pools: (kept, stored()),
+        live_peak: pool.used_high().unwrap() + prefixes.iter().map(peak).sum::<u64>(),
         seconds: started.elapsed().as_secs(),
     };
     (out, window)
@@ -150,10 +175,10 @@ impl Window {
         let used = self.used - freed;
         let grew = self.reserved_peak.checked_sub(used);
         let grew = grew.expect("a peak below what was in use");
-        let reserved = self.before["reserved_bytes"].as_u64().unwrap();
         json!({"before": self.before, "after": reading(device), "evicted_bytes": freed,
             "price_bytes": price, "pool_growth_bytes": grew,
-            "new_blocks": (self.reserved_peak - reserved) as f64 / f64::from(32 << 20),
+            "new_blocks": (self.reserved_peak - self.reserved) as f64 / f64::from(32 << 20),
+            "prefix_pool_bytes": self.prefix_pools,
             "live_peak_bytes": self.live_peak - used,
             "margin_bytes": price as i64 - grew as i64, "seconds": self.seconds})
     }
@@ -178,7 +203,7 @@ fn judge(provider: &LlamaProvider, route: DecodeRoute, case: &Requests) -> Value
     let earlier = provider.prefix_cache_resident_bytes();
     assert_eq!(earlier > 0, case.second, "the prefixes of another request");
     let evicted = provider.prefix_cache_stats().evicted;
-    let ((outputs, seen), window) = window(device, || {
+    let ((outputs, seen), window) = window(device, &[prefix_pool(provider)], || {
         crate::glimmer_witness::capture(|| match reqs {
             [req] => vec![provider.generate(req, &mut |_| {})],
             _ => provider.generate_batch(reqs, &mut |_, _| {}),
@@ -384,7 +409,8 @@ fn overlapping() -> Value {
                 let provider = load(BF16.1, &folder(BF16.2[0]), None, None);
                 let [first, second] = sentences.map(|sentence| long(&provider, sentence, false));
                 provider.generate(&first, &mut |_| {}).unwrap();
-                ready.send(device_of(&provider)).unwrap();
+                let pool = prefix_pool(&provider);
+                ready.send((device_of(&provider), pool)).unwrap();
                 wait.recv().unwrap();
                 let run = || provider.generate(&second, &mut |_| {}).unwrap();
                 let (_, seen) = crate::glimmer_witness::capture(run);
@@ -401,9 +427,9 @@ fn overlapping() -> Value {
         let threads = [start([SENTENCE, a]), start([b, c])];
         // An error here is a thread that failed.
         drop((ready, done));
-        let device = all_ready.recv().unwrap();
-        all_ready.recv().unwrap();
-        let (ran, window) = window(&device, || {
+        let (device, pool) = all_ready.recv().unwrap();
+        let pools = [pool, all_ready.recv().unwrap().1];
+        let (ran, window) = window(&device, &pools, || {
             threads.iter().for_each(|go| go.send(()).unwrap());
             [all_done.recv().unwrap(), all_done.recv().unwrap()]
         });

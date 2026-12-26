@@ -3,7 +3,7 @@
 //! consumes those ranges one frame pair at a time, within the same KV cache.
 use super::*;
 use crate::decode::batch::{BatchRequest, LanePrompts, PrefilledWave};
-use crate::decode::{PrefixEntry, PrefixPrefill, PrefixSnapshot};
+use crate::decode::{PrefixEntry, PrefixPrefill};
 use crate::models::llama::{PromptTiles, GLIMMER_BLOCK};
 use core_llm::glimmer as g;
 use g::draft::{DraftPlan, DraftTier};
@@ -20,14 +20,19 @@ use g::draft::{DraftPlan, DraftTier};
 /// processes ran out of memory. Without it each case had one peak in 8 processes, within the price.
 /// A driver that refuses to turn this reuse off leaves requests with that risk.
 ///
+/// The prefixes that a request stores have a pool of their own, see [`PrefixCache::lasting`]. In this
+/// one they kept blocks that were mostly idle: after the prefix of a long prompt to the BF16 build of
+/// 30B, the next one needed 56 MB more than its price.
+///
 /// That the price covers the pool is a measurement and no guarantee. With streamed layers
 /// `tests/streamed.rs` compares the two for the prefill of five generated layers,
 /// `tests/streamed/edge.rs` repeats some of those with the least memory that admission accepts, and
 /// `tests/streamed_price.rs` for requests to the 30B builds: short and long text without and with
-/// a draft, a long text right after another one, one group of two long prompts and one prompt with
-/// an image. For resident layers the kernel probe (`glimmer_kernel_probe.py`) compares them, but its
-/// readings are from before opportunistic reuse was turned off. An allocation that fails anyway
-/// ends a request to streamed layers with a typed error, see [`LlamaProvider::shortage_error`].
+/// a draft, long texts beside the prefixes of earlier ones, two at the same time, one group of two
+/// long prompts and one prompt with an image. For resident layers the kernel probe
+/// (`glimmer_kernel_probe.py`) compares them, but its readings are from before opportunistic reuse
+/// was turned off. An allocation that fails anyway ends a request to streamed layers with a typed
+/// error, see [`LlamaProvider::shortage_error`].
 #[cfg(feature = "cuda")]
 pub(super) struct RequestPool {
     // Fields drop in this order: the memory goes back before reuse is on again.
@@ -47,15 +52,20 @@ pub(super) fn keep_pool(device: &Device) -> Option<RequestPool> {
         _ordered: candle_quant_kernels::cuda_mempool::reuse_in_order(device),
     });
     if device.is_cuda() && pool.as_ref().is_none_or(|pool| pool._ordered.is_none()) {
-        static REFUSED: std::sync::Once = std::sync::Once::new();
-        REFUSED.call_once(|| {
-            tracing::warn!(
-                "the CUDA driver refused a setting of the memory pool; \
-                 Glimmer requests can run out of memory after admission"
-            )
-        });
+        warn_refused();
     }
     pool
+}
+
+/// Log once per process that the driver does not manage memory as the requests need it.
+fn warn_refused() {
+    static REFUSED: std::sync::Once = std::sync::Once::new();
+    REFUSED.call_once(|| {
+        tracing::warn!(
+            "the CUDA driver refused a memory pool or a setting of one; \
+             Glimmer requests can run out of memory after admission"
+        )
+    });
 }
 #[cfg(not(feature = "cuda"))]
 pub(super) fn keep_pool(_: &Device) -> Option<()> {
@@ -604,6 +614,13 @@ impl LlamaProvider {
             .filter(|_| self.offload_policy.is_sequential() || model.is_sequential())
             .map(|t| t.release_guard(model.device()));
         let vision = tower.map(|t| t.get_glimmer()).transpose()?;
+        if !planned.is_empty() {
+            let lasting = self.prefix_cache().lasting(model.device());
+            if model.device().is_cuda() && lasting.is_none() {
+                warn_refused();
+            }
+            cache.keep_snapshots_in(lasting);
+        }
         let (logits, hidden, boundaries, capture_time) = prefill(
             model,
             cache,
@@ -895,7 +912,14 @@ fn run_tiles(
             (h, Some(taps))
         };
         let started = std::time::Instant::now();
-        let snapshot = snapshots[0].map(|end| cache.snapshot(end)).transpose()?;
+        let snapshot = snapshots[0].map(|end| {
+            let mut room = cache.snapshot_room(end)?;
+            for (layer, room) in room.iter_mut().enumerate() {
+                cache.fill_snapshot_room(layer, room)?;
+            }
+            crate::Result::Ok(cache.snapshot_of(room, end))
+        });
+        let snapshot = snapshot.transpose()?;
         *capture += started.elapsed();
         return Ok(vec![RanTile {
             hidden,
@@ -908,6 +932,12 @@ fn run_tiles(
     // The room for the snapshots exists from before the first layer on. Made between the layers it
     // would keep the CUDA pool from reusing the memory that a layer frees.
     let started = std::time::Instant::now();
+    // The snapshots have a pool of their own, which cannot use what earlier passes left idle in that of
+    // the request. So that goes back first.
+    #[cfg(feature = "cuda")]
+    if cache.lasting().is_some() && snapshots.iter().any(Option::is_some) {
+        candle_quant_kernels::cuda_mempool::release_idle(model.device());
+    }
     let mut rooms: Vec<_> = snapshots
         .iter()
         .map(|end| end.map(|end| cache.snapshot_room(end)).transpose())
@@ -1055,7 +1085,8 @@ fn prefill_within(
                 snapshots.push(Boundary::new(p.position, entry, p.kind, p.protected));
                 if let Some(bd) = draft.as_mut() {
                     let started = std::time::Instant::now();
-                    bd.capture_glimmer_boundary().map_err(to_core)?;
+                    bd.capture_glimmer_boundary(cache.lasting())
+                        .map_err(to_core)?;
                     capture += started.elapsed();
                 }
             }

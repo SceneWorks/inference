@@ -37,7 +37,9 @@ use crate::primitives::device_positions::DevicePositions;
 use crate::primitives::kv_cache::{
     ContiguousKvCache, IndexedKv, KvCache, KvCacheKind, Retention, StaticKvCache, StoredKv,
 };
+use crate::primitives::lasting::LastingMemory;
 use crate::primitives::paged_kv_cache::PagedKvCache;
+use std::sync::Arc;
 
 /// One layer's cached key/value geometry.
 #[derive(Clone, Debug)]
@@ -138,6 +140,8 @@ pub struct StepKvCache {
     /// The device-staged step positions of a static backing built
     /// [`with_device_positions`](Self::with_device_positions) (sc-24441); `None` otherwise.
     positions: Option<DevicePositions>,
+    /// Where the snapshots of a [`Self::snapshot_room`] go.
+    lasting: Option<Arc<dyn LastingMemory>>,
 }
 
 impl std::fmt::Debug for StepKvCache {
@@ -165,6 +169,7 @@ impl StepKvCache {
             rope_delta: 0,
             bytes_per_position: layout.bytes_per_position(),
             positions: None,
+            lasting: None,
         }
     }
 
@@ -222,6 +227,7 @@ impl StepKvCache {
             rope_delta: 0,
             bytes_per_position: layout.bytes_per_position().saturating_mul(batch),
             positions: None,
+            lasting: None,
         })
     }
 
@@ -246,6 +252,7 @@ impl StepKvCache {
             rope_delta: -delta,
             bytes_per_position: self.bytes_per_position,
             positions: None,
+            lasting: None,
         })
     }
 
@@ -301,6 +308,7 @@ impl StepKvCache {
             rope_delta: 0,
             bytes_per_position: layout.bytes_per_position(),
             positions: None,
+            lasting: None,
         }
     }
 
@@ -365,13 +373,26 @@ impl StepKvCache {
         }
     }
 
+    /// Make the room for later snapshots in this memory.
+    pub(crate) fn keep_snapshots_in(&mut self, lasting: Option<Arc<dyn LastingMemory>>) {
+        self.lasting = lasting;
+    }
+
+    pub(crate) fn lasting(&self) -> Option<&dyn LastingMemory> {
+        self.lasting.as_deref()
+    }
+
     /// Room for a prefix snapshot at `end`, for each layer, before any of them has reached it. A
     /// growing cache allocates in every layer anyway, so its layers get none.
     pub(crate) fn snapshot_room(&self, end: usize) -> Result<Vec<Option<(Tensor, Tensor)>>> {
         match &self.backing {
             Backing::Static(layers) => layers
                 .iter()
-                .map(|l| l.as_ref().map(|l| l.room(0, end)).transpose())
+                .map(|l| {
+                    l.as_ref()
+                        .map(|l| l.room(0, end, self.lasting()))
+                        .transpose()
+                })
                 .collect(),
             _ => Ok(vec![None; KvCache::num_layers(self)]),
         }
@@ -809,6 +830,7 @@ const _: fn() = || {
     assert_send::<ContiguousKvCache>();
     assert_send::<Vec<Option<StaticKvCache>>>();
     assert_send::<Option<DevicePositions>>();
+    assert_send::<Option<Arc<dyn LastingMemory>>>();
     assert_send::<Option<glimmer_packed::Format>>();
     assert_send::<SendStaticStepKvCache>();
 };
@@ -1191,6 +1213,26 @@ mod tests {
                 let late = cache.fill_snapshot_room(1, &mut room[1]);
                 assert!(late.is_err(), "the layer has run past the end");
             }
+        }
+    }
+
+    /// The room is in the memory for snapshots as far as that goes, and otherwise in ordinary memory.
+    #[test]
+    fn a_snapshot_room_is_in_the_lasting_memory() {
+        use crate::primitives::lasting::Few;
+        let mut layout = layout();
+        layout.layers.truncate(2);
+        for left in [0, 3, 9] {
+            let few = Few::new(left);
+            let mut cache = StepKvCache::preallocated(&layout, 29).unwrap();
+            cache.keep_snapshots_in(Some(few.clone()));
+            let room = cache.snapshot_room(21).unwrap();
+            let room = room.iter().flatten().flat_map(|(k, v)| [k, v]);
+            let room: Vec<_> = room
+                .map(|t| crate::primitives::storage_address(t).unwrap())
+                .collect();
+            assert_eq!(room.len(), 4);
+            assert_eq!(*few.made.lock().unwrap(), room[..left.min(4)]);
         }
     }
 

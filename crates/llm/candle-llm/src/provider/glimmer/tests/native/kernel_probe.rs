@@ -283,29 +283,39 @@ fn pool(device: &Device) -> candle_quant_kernels::cuda_mempool::MemPool {
     candle_quant_kernels::cuda_mempool::MemPool::device_current(ordinal).unwrap()
 }
 
-/// Read the counters without a wait, because a wait can itself hand memory back.
+/// Read the counters without a wait, because a wait can itself hand memory back. What the pool of the
+/// stored prefixes holds counts as used, because nothing else can have it.
 #[cfg(feature = "cuda")]
-fn counters(device: &Device) -> Counters {
+fn counters(provider: &LlamaProvider, device: &Device) -> Counters {
     let pool = pool(device);
+    let prefixes = provider.prefix_cache().lasting(device).unwrap().counters();
+    let (stored, stored_peak) = (
+        prefixes.reserved().unwrap(),
+        prefixes.reserved_high().unwrap(),
+    );
     Counters {
-        held: pool.reserved().unwrap(),
-        used: pool.used().unwrap(),
-        held_peak: pool.reserved_high().unwrap(),
-        used_peak: pool.used_high().unwrap(),
+        held: pool.reserved().unwrap() + stored,
+        used: pool.used().unwrap() + stored,
+        held_peak: pool.reserved_high().unwrap() + stored_peak,
+        used_peak: pool.used_high().unwrap() + stored_peak,
         kept: pool.release_threshold().unwrap() > 0,
     }
 }
 #[cfg(not(feature = "cuda"))]
-fn counters(device: &Device) -> Counters {
+fn counters(_: &LlamaProvider, device: &Device) -> Counters {
     panic!("the pool of {device:?} has no counters")
 }
 
 /// Wait for the device, read the counters and start new peaks.
-fn settled(device: &Device) -> Counters {
+fn settled(provider: &LlamaProvider, device: &Device) -> Counters {
     device.synchronize().unwrap();
-    let state = counters(device);
+    let state = counters(provider, device);
     #[cfg(feature = "cuda")]
-    assert!(pool(device).reset_high_water());
+    {
+        assert!(pool(device).reset_high_water());
+        let prefixes = provider.prefix_cache().lasting(device).unwrap();
+        assert!(prefixes.counters().reset_high_water());
+    }
     state
 }
 
@@ -318,10 +328,10 @@ fn pool_growth<T>(
     price: u64,
     run: impl FnOnce() -> T,
 ) -> (T, Value) {
-    let before = settled(device);
+    let before = settled(provider, device);
     let output = run();
-    let after = counters(device);
-    let waited = settled(device);
+    let after = counters(provider, device);
+    let waited = settled(provider, device);
     // A pool that did not grow may report no new peak.
     let peak = after.held_peak.max(after.held).max(before.held);
     let state = json!({"held_bytes":before.held,"idle_bytes":before.held - before.used,
@@ -862,7 +872,7 @@ fn cold_requests(proof: &NativeProof, provider: &LlamaProvider, device: &Device)
     let cold = |req: &TextLlmRequest, draft: bool, split: bool, pool: &str, price: u64| {
         provider.clear_prefix_cache();
         // An empty pool also at the start of a run after a full one.
-        settled(device);
+        settled(provider, device);
         let _full = (pool == "full").then(|| {
             let kept = glimmer::keep_pool(device);
             Tensor::zeros(price as usize, DType::U8, device).unwrap();
@@ -952,7 +962,7 @@ fn exits(proof: &NativeProof, provider: &LlamaProvider, device: &Device) -> Valu
                 "group" => {
                     let replies = provider.generate_batch(&[req, early], &mut |_, event| {
                         if matches!(event, CoreEvent::Token { .. }) {
-                            kept.push(counters(device).kept);
+                            kept.push(counters(provider, device).kept);
                         }
                     });
                     assert!(replies.iter().all(Result::is_ok));
@@ -962,7 +972,7 @@ fn exits(proof: &NativeProof, provider: &LlamaProvider, device: &Device) -> Valu
                     let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         provider.generate(&req, &mut |event| {
                             if matches!(event, CoreEvent::Token { .. }) {
-                                kept.push(counters(device).kept);
+                                kept.push(counters(provider, device).kept);
                                 match exit {
                                     "cancelled" => cancel.cancel(),
                                     "panicked" => panic!("a reader that fails"),

@@ -51,7 +51,7 @@
 //!   launch, bit-identical to the dequant-tile + cuBLASLt IGEMM reference, with a typed refusal.
 //!
 //! - `cuda_mempool` — the counters of the driver's memory pool, and a scope that keeps freed memory
-//!   in it across device waits (CUDA builds only).
+//!   in it across device waits, and a pool for tensors that stay for long (CUDA builds only).
 //! - [`sm120_gate`] — the sm_120 test gate (sc-24140): a GPU test's "no sm_120 device" skip, which
 //!   `REQUIRE_SM120=1` turns into a hard failure so an acceptance run proves the tests executed.
 //! - [`vae_norm_silu_pad`] — the fused video-VAE norm + SiLU + temporal pad (SW-6133): Wan's

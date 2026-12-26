@@ -63,6 +63,11 @@ use crate::pool_retention::{self, usable_bytes, Open, OpenOrdered, Ordered, Pool
 #[derive(Clone, Copy)]
 pub struct MemPool(sys::CUmemoryPool);
 
+// SAFETY: the handle is a name for the driver, whose functions every thread may call.
+unsafe impl Send for MemPool {}
+// SAFETY: as above.
+unsafe impl Sync for MemPool {}
+
 impl MemPool {
     /// The device's current pool, including a custom capped pool installed by the runner.
     /// Reading the default pool would falsely report near-zero use in that configuration.
@@ -337,6 +342,118 @@ pub fn release_idle(device: &candle_core::Device) -> bool {
     };
     let device = device.clone();
     pool_retention::release_idle(&DevicePool { device, pool })
+}
+
+/// A pool of its own for tensors that outlive the work that makes them. It is never the current pool
+/// of the device.
+///
+/// A pool can give a block of 32 MiB back only when nothing in it is in use. Among the temporary
+/// memory of the current pool such tensors would hold blocks that are mostly idle. Here they hold
+/// their own, and those go back at the next device wait after their tensors are gone: a new pool has
+/// a release threshold of 0. [`device_memory`] does not count what is idle here, since no other
+/// allocation can have it.
+pub struct LastingPool {
+    pool: MemPool,
+    /// Keeps the context alive for as long as the pool.
+    device: candle_core::CudaDevice,
+}
+
+impl LastingPool {
+    /// `None` off CUDA and when the driver refuses the pool.
+    pub fn open(device: &candle_core::Device) -> Option<Self> {
+        let candle_core::Device::Cuda(device) = device else {
+            return None;
+        };
+        let context = device.cuda_stream().context().clone();
+        context.bind_to_thread().ok()?;
+        if !context.has_async_alloc() {
+            return None;
+        }
+        let mut pool = std::ptr::null_mut();
+        // SAFETY: the driver asks for zeroed properties, and a `maxSize` of 0 is its own limit.
+        // `pool` is a live out-pointer.
+        let created = unsafe {
+            let mut properties: sys::CUmemPoolProps = std::mem::zeroed();
+            properties.allocType = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
+            properties.handleTypes = sys::CUmemAllocationHandleType::CU_MEM_HANDLE_TYPE_NONE;
+            properties.location.type_ = sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
+            properties.location.id = context.cu_device();
+            sys::cuMemPoolCreate(&mut pool, &properties)
+        };
+        (created == sys::CUresult::CUDA_SUCCESS).then(|| Self {
+            pool: MemPool(pool),
+            device: device.clone(),
+        })
+    }
+
+    /// The counters of the pool. The handle must not be used after `self` is gone.
+    pub fn counters(&self) -> MemPool {
+        self.pool
+    }
+
+    /// A tensor of zeros on `device`, or `None` if it is not the device of the pool, if the pool has
+    /// no kernel type for `dtype`, or if the driver has no memory left.
+    pub fn zeros(
+        &self,
+        dims: &[usize],
+        dtype: candle_core::DType,
+        device: &candle_core::Device,
+    ) -> Option<candle_core::Tensor> {
+        use candle_core::DType;
+        if !device.same_device(&candle_core::Device::Cuda(self.device.clone())) {
+            return None;
+        }
+        match dtype {
+            DType::U8 => self.zeros_of::<u8>(dims),
+            DType::U32 => self.zeros_of::<u32>(dims),
+            DType::BF16 => self.zeros_of::<half::bf16>(dims),
+            DType::F16 => self.zeros_of::<half::f16>(dims),
+            DType::F32 => self.zeros_of::<f32>(dims),
+            _ => None,
+        }
+    }
+
+    fn zeros_of<T>(&self, dims: &[usize]) -> Option<candle_core::Tensor>
+    where
+        T: candle_core::cuda_backend::CudaDType
+            + candle_core::cuda::cudarc::driver::DeviceRepr
+            + candle_core::cuda::cudarc::driver::ValidAsZeroBits,
+    {
+        use candle_core::cuda::cudarc::driver::result::mem_pool;
+        let elements: usize = dims.iter().product();
+        if elements == 0 {
+            return None;
+        }
+        let stream = self.device.cuda_stream();
+        stream.context().bind_to_thread().ok()?;
+        let bytes = elements * std::mem::size_of::<T>();
+        // SAFETY: the pool and the stream are live, and the memory has room for the elements. The
+        // slice frees it with `cuMemFreeAsync`, as it frees memory of the current pool, and that
+        // finds the pool of the address. The zeros are written before anything reads.
+        let slice = unsafe {
+            let address = mem_pool::alloc_async(self.pool.0, bytes, stream.cu_stream()).ok()?;
+            let mut slice = stream.upgrade_device_ptr::<T>(address, elements);
+            stream.memset_zeros(&mut slice).ok()?;
+            slice
+        };
+        let storage = candle_core::CudaStorage::wrap_cuda_slice(slice, self.device.clone());
+        Some(candle_core::Tensor::from_storage(
+            candle_core::Storage::Cuda(storage),
+            dims,
+            candle_core::op::BackpropOp::none(),
+            false,
+        ))
+    }
+}
+
+impl Drop for LastingPool {
+    /// Tensors may still live in the pool. The driver then releases it with the last of them.
+    fn drop(&mut self) {
+        let _ = self.device.cuda_stream().context().bind_to_thread();
+        // SAFETY: the pool was created by `open`, nothing allocates from it any more, and it is not
+        // the current pool.
+        unsafe { sys::cuMemPoolDestroy(self.pool.0) };
+    }
 }
 
 /// The shared `cuInit` + `cuDeviceGet` prologue of [`MemPool::device_current`] /
