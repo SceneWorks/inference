@@ -194,7 +194,7 @@ def native_receipt(link, row, build, source, architecture=None):
 
 
 def step_receipt(link, build, source, rows, misses):
-    """The accepted step check that stands in for the whole-model limits of one W4A8 mode.
+    """The accepted step check that stands in for the whole-model limits of one INT4 mode.
 
     Its own whole-model rows must equal those of the native proof. A step capture may take another
     code path than production, and equal rows show that both paths give the same output.
@@ -202,12 +202,13 @@ def step_receipt(link, build, source, rows, misses):
     """
     from scripts.ci import glimmer_quant_native as native
     request = link["request"]
-    plan = native.plan_for_source(request, source)
+    plan, check = native.plan_for_source(request, source), native.mlx_steps.named(request)
     require(plan["model"]["repo"] == build["repository"] and plan["model"]["revision"] == build["revision"],
-            "wrong W4A8 step check base")
+            f"wrong {check} step check base")
+    # The W4A16 check runs in the same MLX controller, so its artifact has the same name.
     name = "glimmer-mlx-w4a8-steps" if request["backend"] == "mlx" else "glimmer-w4a8-components"
     receipt, raw = artifact(link, REAL, f'{name}-{source["revision"]}', "diagnostic.json", ("plan.json",))
-    require(raw["plan.json"] == native.canonical(plan), "the W4A8 step receipt has another plan")
+    require(raw["plan.json"] == native.canonical(plan), f"the {check} step receipt has another plan")
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         bf16 = actions.fetch(request["bf16_reference"], root / "bf16")
@@ -217,9 +218,9 @@ def step_receipt(link, build, source, rows, misses):
                                dict(quant_reference_receipt_sha256=quant, bf16_reference_receipt_sha256=bf16))
     for name, digest in rows.items():
         require(receipt["comparison"]["rows"][name] == digest,
-                f"the W4A8 step run and the native proof have different whole-model rows, first {name}")
+                f"the {check} step run and the native proof have different whole-model rows, first {name}")
     require(request["backend"] != "mlx" or receipt["whole_model_misses"] == misses,
-            "the W4A8 step run and the native proof list different whole-model misses")
+            f"the {check} step run and the native proof list different whole-model misses")
 
 
 def attention_receipt(link, backend, source):
@@ -309,7 +310,7 @@ def combination_receipt(kind, link, row, build, draft, architecture=None, step=N
     replaced = layer_checked((backend, row["build"], row["mode"], draft, row["adapter_digest"]))
     require(not replaced or all(receipt["request"].get(key) == "resident" for key in ("layer_residency", "offload_policy")),
             "whole-model limits are replaced only for resident LoRA on NVFP4 with BF16 K/V")
-    recorded = WHOLE_MODEL if replaced else native.WHOLE_MODEL if step is not None else None
+    recorded = WHOLE_MODEL if replaced else native.whole_model(row) if step is not None else None
     require(receipt["schema"] in schemas and receipt["accepted"] is (recorded is None)
             and receipt.get("whole_model_limits") == recorded
             and all(receipt[k] == link[k] for k in ("source_sha", "run_id", "run_attempt"))
@@ -330,12 +331,12 @@ def combination_receipt(kind, link, row, build, draft, architecture=None, step=N
     if "draft" in components:
         require(receipt.get("draft_parity") is True and receipt.get("rollback") is True, "missing draft parity")
     if step is not None:
-        request = receipt["request"]
+        request, check = receipt["request"], native.mlx_steps.named(row)
         require((request["base_reference"], request["bf16_reference"])
                 == (step["request"]["quant_reference"], step["request"]["bf16_reference"]),
-                "the W4A8 step receipt used other references than the drafting proof")
+                f"the {check} step receipt used other references than the drafting proof")
         require(request["layer_residency"] == request["offload_policy"] == "resident",
-                "the W4A8 step check covers resident layers and vision only, so its drafting proof must be resident")
+                f"the {check} step check covers resident layers and vision only, so its drafting proof must be resident")
     return receipt
 
 
@@ -376,38 +377,41 @@ def _select_rows(doc, assistants, *, candidate):
 
 
 def _select_steps(doc, rows, older):
-    """One step receipt beside each generation proof of a W4A8 mode, from the same source and references.
+    """One step receipt beside each generation proof of a step-checked mode, from the same source and references.
 
     The proof with the kernels of an older Mac needs its own, because those kernels give other steps.
     """
     from scripts.ci import glimmer_quant_native as native
     links = doc.get("step_proofs", [])
-    require(isinstance(links, list), "wrong W4A8 step inventory")
+    require(isinstance(links, list), "wrong step inventory")
     steps = {}
     for link in links:
         coordinate(link, packed=True)
         request = link["request"]
         scope = (*(request.get(key) for key in ("backend", "build", "mode")), app_build.requested(request))
-        controller = native.mlx_steps.POLICIES if request.get("backend") == "mlx" else native.components.STEP_POLICIES
-        require(native.step_checked(request) and request.get("policy") in controller,
-                "this link does not select the W4A8 step check")
-        require(scope not in steps, "duplicate W4A8 step receipt")
+        require(native.step_checked(request), "this link does not select a step check")
+        check = native.mlx_steps.named(request)
+        policies = (native.components.STEP_POLICIES if request["backend"] != "mlx" else native.mlx_steps.W4A16_POLICIES
+                    if check == "W4A16" else native.mlx_steps.POLICIES)
+        require(request.get("policy") in policies, f"this link does not select the {check} step check")
+        require(scope not in steps, f"duplicate {check} step receipt")
         steps[scope] = link
     proofs = [((*identity[:3], None), row["proofs"]["native"]) for identity, row in rows.items() if identity[:3] in native.STEP_CHECKED]
     proofs += [((*scope, app_build.FULL_MODEL_ARCHITECTURE), link) for scope, link in older.items() if scope in native.STEP_CHECKED]
-    require(steps.keys() <= {scope for scope, _ in proofs}, "a W4A8 step receipt belongs to a mode without native evidence")
+    require(steps.keys() <= {scope for scope, _ in proofs}, "a step receipt belongs to a mode without native evidence")
     used = [link["artifact_id"] for row in rows.values() for link in row["proofs"].values()]
     for scope, proof in proofs:
-        require(scope in steps, f"missing W4A8 step receipt for {scope[2]}" + (" with the kernels of an older Mac" if scope[3] else ""))
+        check = native.mlx_steps.named(proof["request"])
+        require(scope in steps, f"missing {check} step receipt for {scope[2]}" + (" with the kernels of an older Mac" if scope[3] else ""))
         link = steps[scope]
-        require(link["source_sha"] == proof["source_sha"], "the W4A8 step receipt has another source than the native proof")
+        require(link["source_sha"] == proof["source_sha"], f"the {check} step receipt has another source than the native proof")
         require(all(link["request"].get(key) == proof["request"].get(key) for key in ("quant_reference", "bf16_reference")),
-                "the W4A8 step receipt used other references than the native proof")
+                f"the {check} step receipt used other references than the native proof")
         require(all(proof["request"].get(key) == "resident" for key in ("layer_residency", "offload_policy")),
-                "the W4A8 step check covers resident layers and vision only, so its native proof must be resident")
+                f"the {check} step check covers resident layers and vision only, so its native proof must be resident")
     for identity, row in rows.items():
         require(not drafting_step_checked(identity) or steps[(*identity[:3], None)]["source_sha"] == row["proofs"]["draft"]["source_sha"],
-                "the W4A8 step receipt has another source than the drafting proof")
+                f"the {native.mlx_steps.named(row)} step receipt has another source than the drafting proof")
     used += [link["artifact_id"] for link in older.values()]
     ids = [link["artifact_id"] for link in steps.values()]
     require(len(set(ids)) == len(ids) and not set(ids) & set(used), "Glimmer artifact reused outside its verified scope")
@@ -416,6 +420,7 @@ def _select_steps(doc, rows, older):
 
 def _select_attention(doc, rows, steps):
     """One run of the FP64 attention test for each backend and source of the step receipts."""
+    from scripts.ci import glimmer_quant_native as native
     links = doc.get("attention_proofs", [])
     require(isinstance(links, list), "wrong FP64 attention inventory")
     attention = {}
@@ -427,8 +432,10 @@ def _select_attention(doc, rows, steps):
         attention[scope] = link
     needed = {(scope[0], link["source_sha"]) for scope, link in steps.items()}
     for backend, source in sorted(needed - attention.keys()):
-        raise ValueError(f"missing FP64 attention receipt for W4A8 on {backend} at {source}")
-    require(attention.keys() == needed, "an FP64 attention receipt has another source than the W4A8 proofs")
+        checks = sorted({native.mlx_steps.named(link["request"]) for scope, link in steps.items()
+                         if (scope[0], link["source_sha"]) == (backend, source)}, reverse=True)
+        raise ValueError(f"missing FP64 attention receipt for {' and '.join(checks)} on {backend} at {source}")
+    require(attention.keys() == needed, "an FP64 attention receipt has another source than the step receipts")
     ids = [link["artifact_id"] for link in attention.values()]
     used = [link["artifact_id"] for row in rows.values() for link in row["proofs"].values()]
     used += [link["artifact_id"] for name in ("step_proofs", "older_mac_proofs") for link in doc.get(name, [])]

@@ -1564,10 +1564,10 @@ pub(super) fn run() {
     let runtime = provider.glimmer.as_ref().unwrap();
     let diagnostic = req["policy"] == "glimmer-w4a8-components-mlx-v1";
     let mut resident = Vec::new();
-    let steps = req["policy"]
-        .as_str()
-        .unwrap()
-        .starts_with("glimmer-w4a8-steps-mlx-")
+    let policy = req["policy"].as_str().unwrap();
+    let steps = ["glimmer-w4a8-steps-mlx-", "glimmer-w4a16-steps-mlx-"]
+        .iter()
+        .any(|route| policy.starts_with(route))
         .then(|| {
             assert!(!layers.is_sequential() && !vision.is_sequential());
             let root = proof.output.join("steps");

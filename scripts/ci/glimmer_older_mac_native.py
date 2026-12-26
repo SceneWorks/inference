@@ -47,7 +47,7 @@ def main():
     args = parser.parse_args()
     request = json.loads(os.environ[args.request_env])
     native.require_caller(os.environ, request, args.expected_sha)
-    if request["policy"] not in (*POLICIES, app_build.OLDER_STEP_POLICY):
+    if request["policy"] not in (*POLICIES, app_build.OLDER_STEP_POLICY, app_build.OLDER_W4A16_STEP_POLICY):
         raise ValueError("this controller runs only the policies of an older Mac")
     with registered():
         document = native.plan(request, args.expected_sha)

@@ -268,8 +268,12 @@ class Forward(Tiny, unittest.TestCase):
             misses.verify_retained(folder, COORDINATE)
 
 
+STEP_CHECKED = [*((backend, mode) for backend in ("candle-cuda", "mlx") for mode in ("w4a8-q4kv", "w4a8-bf16kv")),
+                ("mlx", "w4a16-q4kv"), ("mlx", "w4a16-bf16kv")]
+
+
 class StepChecked(Tiny, unittest.TestCase):
-    """W4A8: the step check replaces the whole-model limits and nothing else."""
+    """W4A8, and W4A16 on MLX: the step check replaces the whole-model limits and nothing else."""
 
     def setUp(self):
         super().setUp()
@@ -279,9 +283,9 @@ class StepChecked(Tiny, unittest.TestCase):
         self.document["request"].update(backend=backend, build=build, mode=mode)
         self.plan_sha = misses.quant.hashlib.sha256(misses.canonical(self.document)).hexdigest()
 
-    def test_only_the_w4a8_modes_record_a_v1_miss_instead_of_refusing(self):
+    def test_only_the_step_checked_modes_record_a_v1_miss_instead_of_refusing(self):
         changed = dict(tap37=[4., 2.5, 0., 4., 1., 3.])
-        for backend, mode in ((backend, mode) for backend in ("candle-cuda", "mlx") for mode in ("w4a8-q4kv", "w4a8-bf16kv")):
+        for backend, mode in STEP_CHECKED:
             self.select(backend, mode)
             result = self.run_native(**changed)
             table = result["whole_model_misses"]
@@ -290,9 +294,8 @@ class StepChecked(Tiny, unittest.TestCase):
                              [("tap37", 0, 1.5, dict(v1=1.)), ("tap37", 1, 3., dict(v1=1.))])
             self.assertEqual((result["cases"][0]["tap37"]["errors"]["max_abs"], result["cases"][0]["tap37"]["limits"]["max_abs"]), (3., 1.))
             self.assertEqual(quant_native.acceptance(self.document["request"]), dict(accepted=False, whole_model_limits=dict(
-                limits="v1", verdict="replaced", requires="glimmer-w4a8-steps-v2")))
-        others = [("mlx", "int4", "w4a16-q4kv"), ("mlx", "int4", "w4a16-bf16kv"), ("candle-cuda", "int4", "w4a16-q4kv"),
-                  ("candle-cuda", "int4", "w4a16-bf16kv"), ("candle-cuda", "nvfp4", "mixed-nvfp4kv"),
+                limits="v1", verdict="replaced", requires="glimmer-w4a16-steps-v1" if mode.startswith("w4a16") else "glimmer-w4a8-steps-v2")))
+        others = [("candle-cuda", "int4", "w4a16-q4kv"), ("candle-cuda", "int4", "w4a16-bf16kv"), ("candle-cuda", "nvfp4", "mixed-nvfp4kv"),
                   ("candle-cuda", "nvfp4", "mixed-bf16kv"), ("candle-cuda", "candle_q8", "w8a16-bf16kv"), ("mlx", "mlx_q8", "native-bf16kv")]
         for backend, build, mode in others:
             with self.subTest(backend=backend, mode=mode):
@@ -305,10 +308,18 @@ class StepChecked(Tiny, unittest.TestCase):
         changed = dict(tap37=[4., 1.75, 0., 4., 1., 0.], logits=[4., 1.5, .25])
         recorded = self.run_native(**changed)
         self.assertEqual(recorded.pop("whole_model_misses"), [])
-        self.select("mlx", "w4a16-q4kv")
+        self.select("candle-cuda", "w4a16-q4kv")
         self.assertEqual(recorded, self.run_native(**changed))
 
     def test_every_other_refusal_stays(self):
+        for backend, mode in STEP_CHECKED:
+            with self.subTest(backend=backend, mode=mode):
+                self.select(backend, mode)
+                self.every_other_refusal()
+
+    def every_other_refusal(self):
+        (self.sealed / "short.logits.primary.f32le").write_bytes(pack(self.primary["logits"]))
+        (self.sealed / "short.logits.shadow.f32le").write_bytes(pack([4., 1.5, 0.]))
         # The invalid value sits behind a recorded miss.
         for bad, message in ((math.nan, "nonfinite"), (math.inf, "nonfinite")):
             self.assertIn(message, str(self.reject(tap37=[4., 2.5, 0., 4., 1., bad])))
@@ -367,7 +378,7 @@ class StepChecked(Tiny, unittest.TestCase):
 
 
 class DraftingTarget(Tiny, unittest.TestCase):
-    """The plain target inside a drafting proof. Only the W4A8 modes record its v1 misses."""
+    """The plain target inside a drafting proof. Only the step-checked modes record its v1 misses."""
     MISSED = dict(tap37=[4., 2.5, 0., 4., 1., 3.])
 
     def target(self, backend, build, mode, adapter=None, **changed):
@@ -378,8 +389,8 @@ class DraftingTarget(Tiny, unittest.TestCase):
             (self.output / f"target.short.{key}.native.f32le").write_bytes(pack(changed.get(key, self.primary[key])))
         return glimmer_native.target_comparison(self.document, self.output, dict(base_reference=self.sealed, bf16_reference=self.bf16))
 
-    def test_the_w4a8_modes_record_the_miss_like_the_generation_proof(self):
-        for backend, mode in ((backend, mode) for backend in ("candle-cuda", "mlx") for mode in ("w4a8-q4kv", "w4a8-bf16kv")):
+    def test_the_step_checked_modes_record_the_miss_like_the_generation_proof(self):
+        for backend, mode in STEP_CHECKED:
             result = self.target(backend, "int4", mode, **self.MISSED)
             self.assertEqual([(e["matrix"], e["row"], e["value"]) for e in result["whole_model_misses"] if e["metric"] == "max_abs"],
                              [("tap37", 0, 1.5), ("tap37", 1, 3.)])
@@ -390,8 +401,7 @@ class DraftingTarget(Tiny, unittest.TestCase):
                 self.target(backend, "int4", mode, logits=[1., 4., 0.])
 
     def test_no_other_route_reaches_the_step_rule(self):
-        others = [("mlx", "int4", "w4a16-q4kv"), ("mlx", "int4", "w4a16-bf16kv"), ("candle-cuda", "int4", "w4a16-q4kv"),
-                  ("candle-cuda", "int4", "w4a16-bf16kv"), ("candle-cuda", "nvfp4", "mixed-nvfp4kv"), ("candle-cuda", "nvfp4", "mixed-bf16kv"),
+        others = [("candle-cuda", "int4", "w4a16-q4kv"), ("candle-cuda", "int4", "w4a16-bf16kv"), ("candle-cuda", "nvfp4", "mixed-nvfp4kv"), ("candle-cuda", "nvfp4", "mixed-bf16kv"),
                   ("candle-cuda", "candle_q8", "w8a16-bf16kv"), ("mlx", "mlx_q8", "native-bf16kv")]
         for backend, build, mode in others:
             with self.subTest(backend=backend, mode=mode):

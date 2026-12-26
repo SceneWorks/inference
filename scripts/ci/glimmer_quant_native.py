@@ -78,21 +78,23 @@ POLICIES = {
 RUNNERS = {'mlx': [*native.NAX_ROUTES['nax']['labels'], 'real-weights'], 'candle-cuda': native.RUNNERS['candle-cuda']}
 
 
-# The step check on identical inputs replaces the whole-model v1 limits of these modes only (SW-7687).
+# The step check on identical inputs replaces the whole-model limits of these modes only (SW-7687).
 STEP_CHECKED = {(backend, 'int4', mode) for backend in ('candle-cuda', 'mlx') for mode in ('w4a8-bf16kv', 'w4a8-q4kv')}
-STEP_POLICIES = {*components.STEP_POLICIES, *mlx_steps.POLICIES}
+STEP_CHECKED |= {('mlx', 'int4', mode) for mode in mlx_steps.w4a16.MODES}
+MLX_STEP_POLICIES = (*mlx_steps.POLICIES, *mlx_steps.W4A16_POLICIES)
+STEP_POLICIES = {*components.STEP_POLICIES, *MLX_STEP_POLICIES}
 WHOLE_MODEL = dict(limits='v1', verdict='replaced', requires=components.step_check().SCHEMA)
 
 Q8_CONTROLLERS = {c.POLICY: c for c in (mlx_q8_components, mlx_q8_equations)}
 
 
 def runner_for(request):
-    if request['policy'] in (*Q8_CONTROLLERS, *mlx_steps.POLICIES, 'glimmer-quant-native-mlx-nax-cv-validation-v1',
+    if request['policy'] in (*Q8_CONTROLLERS, *MLX_STEP_POLICIES, 'glimmer-quant-native-mlx-nax-cv-validation-v1',
                              'glimmer-quant-native-mlx-nax-cv-validation-staged-v1',
                              'glimmer-quant-native-mlx-nax-cv-validation-q8-resident-v3',
                              'glimmer-quant-native-mlx-nax-cv-validation-q8-staged-v3',
                              'glimmer-quant-native-mlx-nax-cv-validation-packed-resident-v1'):
-        extra = mlx_steps.LABELS if request['policy'] in mlx_steps.POLICIES else ()
+        extra = mlx_steps.LABELS if request['policy'] in MLX_STEP_POLICIES else ()
         return [*native.NAX_ROUTES['nax-cv-validation']['labels'], 'rw-llm', 'real-weights', *extra]
     return RUNNERS[request['backend']]
 
@@ -152,7 +154,7 @@ def component_controller(request):
         return mlx_rms_components
     if request['policy'] == mlx_rope_components.POLICY:
         return mlx_rope_components
-    if request['policy'] in mlx_steps.POLICIES:
+    if request['policy'] in MLX_STEP_POLICIES:
         return mlx_steps
     if request['policy'] == mlx_components.POLICY:
         return mlx_components
@@ -170,7 +172,7 @@ def exact_request(request, source):
         softmax.QUANT: POLICIES['glimmer-quant-native-gpu1-v1'],
         mlx_components.POLICY: MLX_PACKED_POLICY, mlx_rope_components.POLICY: MLX_PACKED_POLICY,
         mlx_projection.POLICY: MLX_PACKED_POLICY, mlx_vision.POLICY: MLX_PACKED_POLICY,
-        mlx_rms_components.POLICY: MLX_PACKED_POLICY, **dict.fromkeys(mlx_steps.POLICIES, MLX_PACKED_POLICY),
+        mlx_rms_components.POLICY: MLX_PACKED_POLICY, **dict.fromkeys(MLX_STEP_POLICIES, MLX_PACKED_POLICY),
         **dict.fromkeys(Q8_CONTROLLERS, MLX_Q8_POLICY)}
     projection = isinstance(request, dict) and request.get('policy') in (mlx_projection.POLICY, mlx_vision.POLICY)
     shapes = (FIELDS | {'materialization', 'prior_failure'},) if projection else (FIELDS, FIELDS | {'materialization'})
@@ -190,7 +192,7 @@ def exact_request(request, source):
     if controller is not None:
         controller.validate_request(request)
     if variants.requested(request, controller) is not None and step_checked(request):
-        raise ValueError('the W4A8 step check replaces the whole-model limits of this mode, so it takes no v2 limits')
+        raise ValueError(f'the {mlx_steps.named(request)} step check replaces the whole-model limits of this mode, so it takes no v2 limits')
     if (request['build'] not in proof['builds']
             or policy['backend'] != native.POLICY_BACKENDS[request['backend']]):
         raise ValueError('wrong native Glimmer build or resource policy for backend')
@@ -270,7 +272,8 @@ def plan_for_source(request, source):
              'scripts/ci/model_proof_inputs.py', 'rust-toolchain.toml', 'Cargo.lock')
     controller = component_controller(request)
     if controller is not None:
-        paths += softmax.QUANT_SOURCES if controller is softmax else controller.SOURCES
+        paths += (softmax.QUANT_SOURCES if controller is softmax else controller.sources(request) if controller is mlx_steps
+                  else controller.SOURCES)
     elif step_checked(request):
         paths += misses.SOURCES
     if 'materialization' in request:
@@ -624,13 +627,13 @@ def copy_diagnostics(work, out, destination, policy):
 
 
 def verify_step_receipt(document, receipt, run, attempt, bindings):
-    """Replay everything that a published W4A8 step check seals. Its captured rows and logs are not published."""
+    """Replay everything that a published step check seals. Its captured rows and logs are not published."""
     request, proof, policy = document['request'], document['proof'], document['policy']
     if request['policy'] not in STEP_POLICIES or not step_checked(request):
-        raise ValueError('this request does not select the W4A8 step check')
-    controller = component_controller(request)
+        raise ValueError('this request does not select a step check')
+    controller, check = component_controller(request), mlx_steps.named(request)
     plan_sha = hashlib.sha256(canonical(document)).hexdigest()
-    expected = dict(schema=controller.SCHEMA, accepted=False, source=document['source'], request=request,
+    expected = dict(schema=diagnostic_schema(request), accepted=False, source=document['source'], request=request,
                     run_id=run, run_attempt=attempt, plan_sha256=plan_sha, **bindings)
     fields = {'runtime', 'compiled', 'executable_sha256', 'discovery', 'body_argv', 'supervision', 'execution',
               'input_assessment', 'independent_argv', 'independent_supervision', 'comparison'}
@@ -638,9 +641,9 @@ def verify_step_receipt(document, receipt, run, attempt, bindings):
         fields |= {'build_preparation', 'app_build', 'whole_model_misses'}
     if (set(receipt) != set(expected) | fields or receipt['accepted'] is not False
             or any(receipt[key] != value for key, value in expected.items())):
-        raise ValueError('the W4A8 step receipt belongs to another source, mode, package or run')
+        raise ValueError(f'the {check} step receipt belongs to another source, mode, package or run')
     if receipt['comparison'].get('accepted') is not True:
-        raise ValueError('the W4A8 step check refused this source')
+        raise ValueError(f'the {check} step check refused this source')
     compiled, argv = receipt['compiled'], receipt['independent_argv']
     if (receipt['body_argv'] != [compiled['executable'], proof['fqn'], '--exact', '--ignored', '--nocapture', '--test-threads=1']
             or not set(proof['cargo_features']) <= set(compiled['features'])
@@ -648,12 +651,12 @@ def verify_step_receipt(document, receipt, run, attempt, bindings):
             or receipt['execution'] != dict(actual_devices=proof['expected_devices'], body_completed=1,
                                             parent_completed=None, successful_libtest_summaries=1)
             or len(argv) != 8 or argv[1] != '-I' or not PureWindowsPath(argv[2]).as_posix().endswith('/' + controller.SCRIPT)):
-        raise ValueError('the W4A8 step receipt did not run the registered native body and comparison')
+        raise ValueError(f'the {check} step receipt did not run the registered native body and comparison')
     if controller is mlx_steps:
         app_build.require_prepared(proof, receipt['build_preparation'])
         record = receipt['app_build']
         if app_build.check_records(proof, [record['app']], record['older_mac'], app_build.requested(request)) != record:
-            raise ValueError('the W4A8 step receipt has another build record')
+            raise ValueError(f'the {check} step receipt has another build record')
     verify_identity(document, receipt['runtime'])
     verify_process(receipt['discovery'], metadata_policy_payload(policy))
     verify_supervision(document, receipt['supervision'], receipt['body_argv'])
@@ -662,9 +665,19 @@ def verify_step_receipt(document, receipt, run, attempt, bindings):
     controller.verify_report(document, receipt['comparison'], plan_sha, None)
 
 
+def diagnostic_schema(request):
+    controller = component_controller(request)
+    return mlx_steps.schema(request) if controller is mlx_steps else controller.SCHEMA
+
+
+def whole_model(request):
+    """What a step-checked receipt says in place of an acceptance: the rule of its mode that decides."""
+    return WHOLE_MODEL | dict(requires=mlx_steps.rule_of(request['mode']).SCHEMA)
+
+
 def acceptance(request):
     """A proof whose whole-model limits were replaced is not an acceptance without its step receipt."""
-    return dict(accepted=False, whole_model_limits=WHOLE_MODEL) if step_checked(request) else dict(accepted=True)
+    return dict(accepted=False, whole_model_limits=whole_model(request)) if step_checked(request) else dict(accepted=True)
 
 
 def execution_owner(document):
@@ -892,7 +905,7 @@ def execute(document):
                     or plan(request, source) != document or digest(plan_path) != plan_sha):
                 raise ValueError('component diagnostic inputs or sources changed during comparison')
             write(out / 'diagnostic.json', dict(
-                schema=controller.SCHEMA, accepted=False, source=document['source'], request=request,
+                schema=diagnostic_schema(request), accepted=False, source=document['source'], request=request,
                 run_id=run, run_attempt=attempt, plan_sha256=plan_sha, **bindings, runtime=runtime,
                 compiled=compiled, executable_sha256=executable_sha, discovery=discovery, body_argv=argv,
                 supervision=supervision, execution=execution, input_assessment=input_assessment,
@@ -901,7 +914,7 @@ def execute(document):
                 private.discard()
             else:
                 shutil.rmtree(child)
-            print(json.dumps(dict(accepted=False, diagnostic=controller.SCHEMA, source=source, run_id=run)))
+            print(json.dumps(dict(accepted=False, diagnostic=diagnostic_schema(request), source=source, run_id=run)))
             return
         result = verify_child(document, child, quant_root, bf16_root, bindings, plan_sha, limits)
         named = {} if limits is None else dict(limits_receipt_sha256=limits['receipt_sha256'])

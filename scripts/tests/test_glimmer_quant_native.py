@@ -1585,7 +1585,7 @@ class NativeQuantTests(unittest.TestCase):
         self.assertTrue(set(ctrl.misses.SOURCES) <= set(files['w4a8']))
         self.assertTrue(all(set(ctrl.misses.SOURCES).isdisjoint(files[name]) for name in ('w4a16', 'mlx')))
 
-    def test_w4a8_receipt_is_never_complete_alone_and_takes_no_v2_limits(self):
+    def test_step_checked_receipt_is_never_complete_alone_and_takes_no_v2_limits(self):
         coordinate = self.request['bf16_reference']
         def receipt(req, **changes):
             doc = self.document(req)
@@ -1605,8 +1605,10 @@ class NativeQuantTests(unittest.TestCase):
         candle = [dict(self.request, backend='candle-cuda', policy='glimmer-quant-native-gpu0-v1', build='int4', mode=mode)
                   for mode in ('w4a8-q4kv', 'w4a8-bf16kv')]
         mlx = [dict(req, backend='mlx', policy='glimmer-quant-native-mlx-nax-packed-resident-v1') for req in candle]
-        plain = [dict(req, mode=req['mode'].replace('w4a8', 'w4a16')) for req in (*candle, *mlx)]
+        plain, direct = ([dict(req, mode=req['mode'].replace('w4a8', 'w4a16')) for req in rows] for rows in (candle, mlx))
+        named = dict(accepted=False, whole_model_limits=dict(ctrl.WHOLE_MODEL, requires='glimmer-w4a16-steps-v1'))
         for req, good, wrong in (*((req, pending, dict(accepted=True)) for req in (*candle, *mlx)),
+                                 *((req, named, other) for req in direct for other in (pending, dict(accepted=True))),
                                  *((req, dict(accepted=True), pending) for req in plain)):
             with self.subTest(backend=req['backend'], mode=req['mode']):
                 with self.assertRaisesRegex(ValueError, 'evidence digest differs'):  # Past the identity check.

@@ -1,6 +1,7 @@
-"""Check each captured MLX W4A8 decoder step against the reference step on the same inputs (SW-7687).
+"""Check each captured MLX INT4 decoder step against the reference step on the same inputs (SW-7687).
 
-The rule and its limits are the locked ones of glimmer_w4a8_steps.py, and one refused value refuses the source.
+W4A8 takes the locked rule and limits of glimmer_w4a8_steps.py, W4A16 those of glimmer_w4a16_steps.py. One refused
+value refuses the source.
 PyTorch evaluates them on the CPU, because Metal has no FP64. See crates/llm/testdata/glimmer/quant_native.md.
 """
 from __future__ import annotations
@@ -17,11 +18,13 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from scripts.ci import glimmer_app_build as app_build, glimmer_mlx_components as shared, glimmer_w4a8_components as components
-from scripts.ci import glimmer_quant_reference_artifact as artifact, glimmer_w4a8_steps as steps
+from scripts.ci import glimmer_quant_reference_artifact as artifact, glimmer_w4a8_steps as steps, glimmer_w4a16_steps as w4a16
 
 # The Mac's own kernels, and those of an older Mac on the same M5.
 POLICIES = ('glimmer-w4a8-steps-mlx-v2', app_build.OLDER_STEP_POLICY)
 SCHEMA = 'glimmer-mlx-w4a8-steps-v2'
+W4A16_POLICIES = ('glimmer-w4a16-steps-mlx-v1', app_build.OLDER_W4A16_STEP_POLICY)
+W4A16_SCHEMA = 'glimmer-mlx-w4a16-steps-v1'
 SCRIPT = 'scripts/ci/glimmer_mlx_w4a8_steps.py'
 REQUIREMENTS = '.github/requirements/glimmer-mlx-steps-macos-arm64-py312.txt'
 SOURCES = (*app_build.SOURCES, SCRIPT, components.SCRIPT, 'scripts/ci/glimmer_w4a8_steps.py', shared.SCRIPT, REQUIREMENTS,
@@ -42,13 +45,38 @@ WORST = 200  # Refused steps with a recorded worst value.
 
 
 def validate_request(request):
-    if (request['policy'] not in POLICIES or request['backend'] != 'mlx' or request['build'] != 'int4'
-            or request['mode'] not in ('w4a8-bf16kv', 'w4a8-q4kv') or request['layer_residency'] != 'resident'
+    direct = request['policy'] in W4A16_POLICIES
+    policies, modes = (W4A16_POLICIES, w4a16.MODES) if direct else (POLICIES, ('w4a8-bf16kv', 'w4a8-q4kv'))
+    if (request['policy'] not in policies or request['backend'] != 'mlx' or request['build'] != 'int4'
+            or request['mode'] not in modes or request['layer_residency'] != 'resident'
             or request['offload_policy'] != 'resident'):
-        raise ValueError('the MLX step check requires an exact resident INT4 W4A8 mode')
+        raise ValueError('the MLX step check requires an exact resident INT4 ' + ('W4A16 mode' if direct else 'W4A8 mode'))
 
 
-verify_scratch = steps.verify_scratch
+def rule_of(mode):
+    return w4a16.rule if mode in w4a16.MODES else steps
+
+
+def schema(request):
+    return W4A16_SCHEMA if request['mode'] in w4a16.MODES else SCHEMA
+
+
+def named(request):
+    """The projection arithmetic as messages name it: W4A8 or W4A16."""
+    return request['mode'].partition('-')[0].upper()
+
+
+def sources(request):
+    return (*SOURCES, w4a16.SCRIPT) if request['mode'] in w4a16.MODES else SOURCES
+
+
+def verify_scratch(root):
+    rule_of(artifact.read_json(root / 'native.json')['request']['mode']).verify_scratch(root)
+
+
+def operands(x, before, stem=''):
+    """What a projection multiplies: the captured codes and scale, or its BF16 input itself."""
+    return (x[stem + 'codes'], x[stem + 'scale']) if stem + 'codes' in x else (x[before], None)
 
 
 def excess(torch, actual, limit, rounded=True):
@@ -110,13 +138,13 @@ def refused_steps(q, ref, x, layer, start, history, counts):
     for step in found:
         if step in components.PROJECTIONS:
             module = f'model.language_model.layers.{layer}.{components.PROJECTIONS[step][0]}'
-            bounds[step] = steps.projection(torch, q, ref, module, x[step + '.codes'], x[step + '.scale'])[0]
+            bounds[step] = rule_of(ref.mode).projection(torch, q, ref, module, *operands(x, steps.INPUT[step], step + '.'))[0]
     return {step: worst(torch, x[step], bounds[step]) for step in found}
 
 
 def refused_ends(q, ref, folder, case, counts):
     """The worst final norm, output head and logit of the predictor rows, if one was refused."""
-    torch, cfg, name = q.torch, ref.text, case['name']
+    torch, cfg, name, rule = q.torch, ref.text, case['name'], rule_of(ref.mode)
     if not any(counts[step][0] for step in ('norm', 'head', 'logits')):
         return {}
 
@@ -124,23 +152,23 @@ def refused_ends(q, ref, folder, case, counts):
         return torch.frombuffer(bytearray(path.read_bytes()), dtype=dtype).reshape(-1, width)
 
     x = {key: read(folder / f'{name}.head.{key}', torch.float16 if key == 'scale' else torch.bfloat16, width)
-         for key, width in steps.HEAD.items()}
+         for key, width in rule.HEAD.items()}
     tap = read(folder / f'{name}.{steps.LAYERS[-1]}.tap', torch.bfloat16, steps.WIDTHS['tap'])[-steps.predictors(case):]
     logits = read(folder.parent / f'{name}.logits.native.f32le', torch.float32, steps.VOCABULARY)
     multiplier, cap = cfg['output_multiplier'], cfg['final_logit_softcapping']
     head = steps.bf16(torch, (logits.double()/cap).atanh() * cap/multiplier)
     weight = ref.weight('model.language_model.norm.weight')
     rows = dict(norm=(x['norm'], steps.rms_limit(torch, tap, cfg['rms_norm_eps'], weight, 0)),
-                head=(head, steps.projection(torch, q, ref, 'lm_head', x['codes'], x['scale'])[0]),
+                head=(head, rule.projection(torch, q, ref, 'lm_head', *operands(x, 'norm'))[0]),
                 logits=(logits, steps.logit_limit(torch, head, multiplier, cap), False))
     return {f'{name}.head.{step}': worst(torch, *row) for step, row in rows.items() if counts[step][0]}
 
 
 def examine(q, ref, folder, case, layer, q4):
-    """The locked check of one case and layer, then the detail that a refusal needs."""
-    name, spans = case['name'], steps.spans_of(case['name'], layer)
-    x = steps.load(q, folder, name, layer, q4)
-    result, forms, details, saved = steps.check_layer(q, ref, x, layer, spans), {}, {}, 0
+    """The check of one case and layer by the rule of its mode, then the detail that a refusal needs."""
+    name, spans, rule = case['name'], steps.spans_of(case['name'], layer), rule_of(ref.mode)
+    x = rule.load(q, folder, name, layer, q4)
+    result, forms, details, saved = rule.check_layer(q, ref, x, layer, spans), {}, {}, 0
     history = tuple(x[key].reshape(len(x[key]), -1, 128) for key in steps.HISTORY)
     for start, stop in spans:
         part = {key: value[start:stop] if key in steps.HISTORY else value if key in steps.PACK
@@ -164,6 +192,7 @@ def comparison(plan, plan_sha, snapshot, scratch):
     from scripts.ci import glimmer_quant_reference_model as q, glimmer_reference_model as base
     torch, mode = q.torch, plan['request']['mode']
     validate_request(plan['request'])
+    rule, check = rule_of(mode), named(plan['request'])
     if torch.__version__ != TORCH or sys.byteorder != 'little':
         raise ValueError('unexpected PyTorch build for the MLX step check')
     # The sealed equations name one device. Metal has no FP64, so every value here is computed on the CPU.
@@ -173,56 +202,57 @@ def comparison(plan, plan_sha, snapshot, scratch):
     cfg, weights, scalars, _, _ = q.checkpoint(snapshot, plan['model'], None, plan['request']['source_sha'])
     text = cfg['text_config']
     if any(bool(text['layer_rope_theta'][i]) == steps.layer_global(i) for i in range(steps.DECODER_LAYERS)):
-        raise ValueError('W4A8 step layers have another attention kind')
+        raise ValueError(f'{check} step layers have another attention kind')
     ref = q.QuantReference(cfg, weights, torch.bfloat16, 'int4', mode, scalars)
     folder, q4, cases, forms, details = scratch / 'steps', mode.endswith('-q4kv'), {}, {}, {}
     with torch.inference_mode():
         for name, case in steps.frozen().items():
-            cases[name] = steps.check_ends(q, ref, folder, case)
+            cases[name] = rule.check_ends(q, ref, folder, case)
             details.update(refused_ends(q, ref, folder, case, cases[name]['head']['spans']['predictors']['native']))
             for layer in steps.layers(name):
                 cases[name][str(layer)], form, detail = examine(q, ref, folder, case, layer, q4)
                 forms.update(form)
                 details.update(detail)
                 print(f'{name} layer {layer}: {sorted(detail)}', flush=True)
-    refused, method = split(steps.failures(cases, q4))
-    report = dict(schema=SCHEMA, accepted=not (refused or method), rule=steps.SCHEMA,
+    refused, method = split(rule.failures(cases, q4))
+    report = dict(schema=schema(plan['request']), accepted=not (refused or method), rule=rule.SCHEMA,
                 plan_sha256=plan_sha, mode=mode, torch=str(torch.__version__), device='cpu',
                 refused=dict(count=len(refused), first=refused[:WORST]), method_failures=method,
                 worst=dict(sorted(details.items(), key=lambda item: -item[1][-1])[:WORST]),
-                attention_forms=forms, cases=cases, rows=rows, **steps.evidence(folder, q4))
+                attention_forms=forms, cases=cases, rows=rows, **rule.evidence(folder, q4))
     if not report['accepted']:
         # A failed run keeps this log as an artifact, but no comparison file.
         print(json.dumps(report, sort_keys=True, allow_nan=False), flush=True)
-        raise ValueError(f'the W4A8 step check failed {len(refused) + len(method)} times: ' + (refused + method)[0])
+        raise ValueError(f'the {check} step check failed {len(refused) + len(method)} times: ' + (refused + method)[0])
     return report
 
 
 def verify_report(plan, report, plan_sha, quant_root, scratch=None):
     """The report covers every step and refused none. A published report no longer has its capture beside it."""
     validate_request(plan['request'])
-    mode = plan['request']['mode']
+    mode, check = plan['request']['mode'], named(plan['request'])
+    rule = rule_of(mode)
     q4 = mode.endswith('-q4kv')
-    fields = dict(schema=SCHEMA, accepted=True, rule=steps.SCHEMA, plan_sha256=plan_sha, mode=mode, torch=TORCH, device='cpu',
+    fields = dict(schema=schema(plan['request']), accepted=True, rule=rule.SCHEMA, plan_sha256=plan_sha, mode=mode, torch=TORCH, device='cpu',
                   refused=dict(count=0, first=[]), method_failures=[], worst={})
     if (set(report) != {*fields, 'attention_forms', 'cases', 'rows', 'files', 'samples'}
             or report['accepted'] is not True or any(report[key] != value for key, value in fields.items())):
         raise ValueError('wrong MLX step report identity')
-    samples = {f'long.{layer}.{key}': size for layer in steps.LAYERS for key, size in steps.sample_sizes().items()}
-    if (set(report['files']) != set(steps.sizes(q4)) or set(report['rows']) != set(steps.row_names())
+    samples = {f'long.{layer}.{key}': size for layer in steps.LAYERS for key, size in rule.sample_sizes().items()}
+    if (set(report['files']) != set(rule.sizes(q4)) or set(report['rows']) != set(steps.row_names())
             or any(not re.fullmatch('[0-9a-f]{64}', value) for value in (*report['files'].values(), *report['rows'].values()))
             or {name: len(base64.b64decode(value, validate=True)) for name, value in report['samples'].items()} != samples):
-        raise ValueError('wrong W4A8 step report evidence')
-    found = steps.failures(report['cases'], q4)
+        raise ValueError(f'wrong {check} step report evidence')
+    found = rule.failures(report['cases'], q4)
     if found:
-        raise ValueError('the W4A8 step check failed: ' + found[0])
+        raise ValueError(f'the {check} step check failed: ' + found[0])
     spans = {f'{name}.{layer}.{start}-{stop}' for name in steps.frozen() for layer in steps.layers(name)
              for start, stop in steps.spans_of(name, layer)}
     if set(report['attention_forms']) != spans:
         raise ValueError('MLX step report lacks an attention span')
     if scratch is not None and (
             report['rows'] != steps.verify_binding(plan, plan_sha, scratch)
-            or dict(files=report['files'], samples=report['samples']) != steps.evidence(scratch / 'steps', q4)):
+            or dict(files=report['files'], samples=report['samples']) != rule.evidence(scratch / 'steps', q4)):
         raise ValueError('MLX step report belongs to another capture')
 
 

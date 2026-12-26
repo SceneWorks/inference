@@ -226,7 +226,7 @@ def exact_request(kind, request, source):
         elif request['adapted_bf16_reference'] is not None:
             raise ValueError('adapted BF16 reference applies to same-origin derived Q8 only')
     if step_checked(request) and variants.FIELD in request:
-        raise ValueError('the W4A8 step check replaces the whole-model limits of the plain target, so it takes no v2 limits')
+        raise ValueError(f'the {quant_native.mlx_steps.named(request)} step check replaces the whole-model limits of the plain target, so it takes no v2 limits')
     return proof,policy,runner
 
 

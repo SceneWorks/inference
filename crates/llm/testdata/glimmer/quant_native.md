@@ -69,7 +69,7 @@ runtime mode, cache, source, load estimates and ordinary short generation
 result. The parent recomputes each comparison from the independent stored
 primary/shadow rows with the frozen limits and checks Q8's BF16 fidelity gate.
 QAD fidelity remains report-only against the separately optimized BF16 source.
-For the two Candle CUDA W4A8 modes, the
+For the INT4 W4A8 modes, and for the W4A16 modes on MLX, the
 [step check replaces the whole-model limits](#whole-model-limits-replaced-by-this-check).
 
 The uploaded `glimmer-quant-native-<sha>-<run>-<attempt>` archive includes the
@@ -348,9 +348,14 @@ Later on 2026-12-25 the owner extended both decisions to MLX W4A8, `int4` with
 proof and the plain target of its drafting proof, with the same receipts, the same
 listed misses and the same release rules as above.
 
-These decisions do not cover any other build or mode (MLX and Candle W4A16, BF16, Q8
+On 2026-12-26 the owner extended them to MLX W4A16, `int4` with `w4a16-q4kv` or `w4a16-bf16kv`, after one
+whole-model miss. The [MLX W4A16 step check](#mlx-w4a16-step-check-on-identical-inputs) then decides
+its generation proof and the plain target of its drafting proof. Those receipts name
+`glimmer-w4a16-steps-v1` in `requires`. Everything else in this section applies to them.
+
+These decisions do not cover any other build or mode (Candle W4A16, BF16, Q8
 and NVFP4), the Q8 fidelity limits, training, or the draft and adapter rules. The
-adapter proofs and the combined adapter and draft proofs of the W4A8 modes keep their
+adapter proofs and the combined adapter and draft proofs of the W4A8 and W4A16 modes keep their
 own whole-model limits.
 
 The step rule is loose at long contexts. Its attention bound grows with the number
@@ -726,6 +731,194 @@ locked rule read its capture. It refused no projection, norm, RoPE, gate, residu
 KV or packed attention value and no output head value, and it refused every control. It
 refused about half of the unpacked attention values: the CPU backend has no fused kernel and
 rounds the attention scores to BF16. A Metal run is still needed for every Metal kernel.
+
+## MLX W4A16 step check on identical inputs
+
+The policy `glimmer-w4a16-steps-mlx-v1` checks resident MLX INT4 in `w4a16-bf16kv` and `w4a16-q4kv`,
+and `glimmer-w4a16-steps-mlx-applegpu_g16s-v1` checks them with the kernels of an older Mac. One
+refused value, one accepted control or one refused reference step refuses the source.
+`scripts/ci/glimmer_w4a16_steps.py` holds the rule, `glimmer-w4a16-steps-v1`.
+
+### What was known before
+
+This check was chosen after a failure was seen. Run 51960364235 (`w4a16-bf16kv`) failed the v2
+whole-model limits in one of its 44 matrices: `tool.tap49` row 0, `max_abs` 3.125 against 2.515. The attention kernels had
+just changed to FP32 sums, which changed the rounding. The same build passed all its limits with the
+kernels of an older Mac, and `w4a16-q4kv` passed too. On 2026-12-26 the owner decided to check INT4
+W4A16 on the Mac layer by layer, as for W4A8. The miss stays published and that run stays refused.
+The decision does not cover CUDA W4A16, and not W4A16 with a LoRA adapter on either backend. Both keep
+their whole-model limits.
+
+Those two facts are what the author of this rule was told about native MLX W4A16 results. More was known in
+the project:
+
+- Two CUDA W4A16 runs had missed whole-model limits before: 51380485257 (`tool.tap13` row 1, `max_abs` 1.0
+  against 0.693) and 51380674536 (`short.tap37` row 0, 1.5 against 1.49995). Two CUDA controllers,
+  `glimmer_w4a16_components.py` and `glimmer_w4a16_q4_components.py`, were written to look at the steps behind
+  those misses. No MLX W4A16 step had been checked.
+- The coordinator of this work, who proposed this check to the owner, had compared the `tool` tap rows of run
+  51960364235 with those of an earlier passing MLX run and with the reference. The author did not see that
+  comparison. It gave no limit.
+
+The author read no native output, and every limit below was committed before the first run.
+A change to a bound, case, layer or control after a run needs a recorded reason and a new run.
+
+### What it decides
+
+Its accepted receipt decides the generation proof of the same mode, kernels and source, and the plain
+target of its drafting proof, in place of the v2 whole-model limits. Those requests take no
+`limits_reference`. As for W4A8, the proofs list every miss of the v1 whole-model limits. The generation,
+cache, cancellation, top-token and draft checks refuse as before. Two checks took their numbers from v2 for
+W4A16 and now take them from v1, as for W4A8: the largest gap of the native top token, and the limit of the
+vision tower output.
+
+### Changed after the v3 lock
+
+`pass_rules_v3.md` section 11 lists `scripts/ci/glimmer_quant_native.py` among the files that must not change
+after its lock. Commit `22ae9bf16` changed that file again, after `c82308675`, `01bcc2c7d`, `ca388982e`
+and `cba29a0a1`. It adds the two MLX W4A16 modes to the step-checked modes, registers the two policies above,
+names the rule of each mode in the receipts, and names W4A8 or W4A16 in messages. It changes no limit, no
+resource policy and none of the shared guards that the v3 programs call. The file is in no seal of the v3,
+quantized, draft, adapter, training or variant references. `nvfp4_lora_layers_v1.lock.json` does list it, with a
+hash that was already out of date before this commit. That check allows it: it runs its method from the locked
+commit, and its native replay refuses changes only to the files that decide.
+
+### What differs from W4A8
+
+W4A16 does not quantize activations. From the code, `Matrix::dynamic_input` is false for every matrix
+in this mode, and `QuantReference.linear` quantizes only in a `w4a8-` mode:
+
+- The eight projections of a layer multiply their BF16 input by the decoded BF16 weights.
+- **The output head** does the same with the BF16 final norm.
+- **The vision tower and the embedding** never quantize their inputs in either mode. They run the
+  same code as in W4A8, so the vision tower keeps its whole-model limit and the embedding its step.
+
+So there are no activation codes and scales to compare. Everything else is the locked code of
+`glimmer_w4a8_steps.py`: the cases, positions, layers, bounds of the norms, RoPE, attention, gates,
+residuals and logits, the packed KV bytes, and the binding to the whole-model rows. The module runs
+that file a second time and replaces only the names in `REPLACED`. A test compares the code of every
+other function. The locked file and its accepted reports do not change.
+
+### Projection bound
+
+The value is `y = sum(x*w)` over `K` inputs, with BF16 `x` and `w`, rounded once to BF16.
+
+1. A BF16 value has 8 significant bits, so each product has at most 16 and is exact in FP32. A product
+   below the normal range may be lost, at most `2^-126` each.
+2. Any order or tree adds `K` terms with `K-1` FP32 additions. The error is therefore at most
+   `g(K-1) * sum(abs(x*w)) + K*2^-126`, with `g(n) = nu/(1-nu)` and `u = 2^-24`.
+3. The native BF16 value must lie between `bf16(y-B)` and `bf16(y+B)`, as for every step.
+
+W4A8 has two more roundings and a factor, because it multiplies the sum by the activation scale.
+
+**Rounding count.** The bound alone is loose, as for W4A8, so the locked count of values that differ from
+`bf16(y)` applies unchanged. It assumes `K-1` additions and one FP32 rounding of a scale product. W4A16
+has no such product. That widens the permitted distance by `u*abs(y)`, less than 1/250 of it at 4,096
+inputs. One correct projection is refused with probability below `1e-12`, and all 823 of a run below
+`9e-10`, under the assumptions stated for W4A8.
+
+### How MLX adds these products
+
+The bound assumes FP32 sums. This was read in the pinned MLX source (0.32.0, fingerprint `8da43452`; paths
+below `mlx/backend/metal/`). No MLX code adds in BF16. Apple's part
+of the M5 paths is described below the table:
+
+| Path | When | Accumulator |
+| --- | --- | --- |
+| Row kernel, `mlx-layers/src/block_gemv.rs` | One-row steps, row blocks and the head | FP32 `fma`, 32 lanes |
+| Vector product | One row or column in `matmul`, `matmul.cpp:1293` | `gemv.h`, `DefaultAccT` is `float` |
+| Steel GEMM | Older kernels, `matmul.cpp:1011` | `steel_gemm_fused.metal` passes `float`; tiles in `mma.h:446-478` |
+| Steel split GEMM | Older kernels, many inputs, `matmul.cpp:923` | Partial results are FP32 arrays, `matmul.cpp:537-541`, `steel_gemm_splitk.metal:61` |
+| M5 GEMM | `matmul.cpp:983` | `NAXTile<float>`, `gemm_nax.h:25,45` |
+| M5 split GEMM | `matmul.cpp:946` | Partial results are FP32 arrays, `matmul.cpp:701`, `steel_gemm_splitk_nax.metal:28` |
+
+MLX picks the M5 paths by GPU generation (`device.cpp:1157-1175`), so the kernels of `applegpu_g16s`
+take the older ones. Each path rounds to BF16 once, when it stores the result.
+
+**One part is not documented.** The two M5 paths call Apple's `matmul2d` with `relaxed_precision`
+(`nax.h:401-448`). It takes BF16 inputs and adds to FP32. Apple does not state how it adds the 16 products
+inside one call, so FP32 sums are an assumption there. The W4A8 check uses the same function with FP32 inputs, so its
+accepted runs say nothing about BF16 inputs.
+
+The limits do not allow for a less exact unit. A reviewer simulated one with random operands: sums rounded to 14
+bits were refused, and sums rounded to 17 to 22 bits were accepted. So a much less exact unit refuses a correct
+source, and a slightly less exact one passes unnoticed. Every accepted value still lies inside the
+FP32 bound above.
+
+### Controls
+
+As for W4A8, the run fails if a control refuses no value in any case, layer and position range where it
+applies. These replace the projection controls of W4A8 (truncated codes, a scale divided by 128,
+activations and totals rounded to BF16). The last two are what W4A16 does correctly, so they cannot be
+controls here. All five use the rounding count, for the eight projections and the head:
+
+- `activation-int8`: activations quantized to 8 bits, which is the W4A8 path.
+- `partial-bf16`: the running sum is rounded to BF16 after every 256 inputs.
+- `weight-fp32`: weights not rounded to BF16.
+- `scale-bf16`: weights decoded with their FP16 scale rounded to BF16.
+- `weights-swapped`: the same projection of the next layer. The head gets the embedding matrix.
+
+Two are new for other steps:
+
+- `gate-silu`: the attention gate uses SiLU in place of the sigmoid. Every layer.
+- `kv-quantized`: Q4 KV applied in `w4a16-bf16kv`: attention of the global layers.
+
+The locked controls for RoPE frequencies rounded to BF16, Q4 KV omitted in `w4a16-q4kv`, the embedding of
+the next token, a scaled final norm and a rounded output multiplier apply unchanged.
+
+### Offline separation
+
+Random operands, PyTorch 2.16.0 on a CPU, before any model run. No native output was used.
+256 output rows, 32 normal activation rows. "Cancelling" activations leave a result of about 2% of
+`norm(p)`. Shares are of all values that differ from `bf16(y)`.
+
+| Inputs | Permitted | Correct FP32 | `activation-int8` | `partial-bf16` | `weight-fp32` | `scale-bf16` | `weights-swapped` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 4,096 | 3.3% | 0.04% | 80.2% | 62.9% | 41.9% | 55.3% | 99.9% |
+| 4,096 cancelling | 40.4% | 0.62% | 99.3% | 97.0% | 96.6% | 98.4% | 100.0% |
+| 6,656 | 3.8% | 0.00% | 80.8% | 68.8% | 42.0% | 56.0% | 100.0% |
+| 6,656 cancelling | 46.9% | 0.83% | 99.3% | 97.9% | 96.6% | 98.0% | 100.0% |
+| 19,968 | 6.3% | 0.07% | 82.5% | 81.4% | 41.8% | 56.4% | 99.9% |
+| 19,968 cancelling | 64.2% | 1.97% | 99.5% | 98.8% | 97.0% | 98.2% | 100.0% |
+
+The largest effect of each control against the worst-case bound, as the factor by which the bound would have
+to grow to permit its worst value. A factor above 1 means that the bound alone also refuses it:
+
+| Control | 4,096 | 6,656 | 19,968 |
+| --- | --- | --- | --- |
+| `activation-int8` | 3.5 | 1.8 | 0.35 |
+| `partial-bf16` | 3.5 | 1.6 | 0.60 |
+| `weight-fp32` | 0.66 | 0.32 | 0.06 |
+| `scale-bf16` | 1.3 | 0.56 | 0.10 |
+| `weights-swapped` | 610 | 299 | 49 |
+
+For the other steps, over the position ranges tested, the largest factor was between 2,430 and 3,020 for
+rounded RoPE frequencies, between 1,350 and 187,000 for Q4 KV applied, and at least 802 for Q4 KV omitted. The
+gate has a bound near zero, and 100% of its values were refused. The lowest share refused was 15.8%
+for RoPE at positions 0-32 and 95.9% for either KV control.
+
+### What the controls do not separate
+
+- **The bound alone** does not refuse `weight-fp32`, and at 19,968 inputs it refuses only swapped weights.
+  Those defects are refused by the rounding count, which rests on the assumption that column order is unrelated
+  to the products.
+- **A rounding defect that changes fewer values than permitted** passes. Two halves of the inputs summed
+  in FP32 and each rounded once to BF16, the mildest BF16 accumulation, still changed 37% of values,
+  or 88% when cancelling.
+- **BF16 softmax weights and BF16 attention sums at 17,161 keys** pass the attention bound, as for W4A8.
+  The release check therefore requires `glimmer_attention_kernels` from the same source here too.
+- **Q4 KV applied to a local layer** has no control. The attention bound of those layers would see it.
+- What the W4A8 check does not cover, this one does not cover.
+
+### Run and capture
+
+As for MLX W4A8: PyTorch 2.11.0 on the Mac's CPU, the app's build, a runner labeled `nax` and
+`cv-validation`, the 56 GiB limit and the 8 GiB host reserve, and the same deadline. The capture has no code or
+scale files. It holds 701 MiB (`w4a16-bf16kv`) or 714 MiB (`w4a16-q4kv`), about 73% of W4A8. The native
+capture asserts that each projection of a norm reads exactly the saved norm, and saves the other inputs as the
+projection receives them. A projection that quantized its input would write code files, which the check refuses.
+The comparison makes five FP32 products and three FP64 products for each weight tile,
+where W4A8 makes four and three.
 
 ## Candle W8A16 window diagnostic
 
