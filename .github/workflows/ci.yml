@@ -243,7 +243,7 @@ jobs:
       # can read anyway. A PR whose Cargo.lock differs from main's gets rust-cache's prefix restore
       # instead of a full match: partial, and far better than cold.
       - name: Cache Cargo graph
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Validate normalized workspace
@@ -302,7 +302,7 @@ jobs:
           rustup show
           rustup component add clippy
       - name: Cache Cargo
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           # Save only on `main` — see the note on the `workspace` job's cache step.
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -355,7 +355,7 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup show
       - name: Cache Cargo
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           # Save only on `main` -- see the note on the `workspace` job's cache step.
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -425,7 +425,7 @@ jobs:
           rustup show
           rustup component add clippy
       - name: Cache Cargo
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # `candle-audio/testkit` is compiled here explicitly: until the first audio provider
@@ -500,7 +500,7 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup show
       - name: Cache Cargo
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           # rust-cache includes this in both save and restore prefixes: a fast base
           # member cannot occupy gen's immutable main cache key with fewer dependencies.
@@ -642,7 +642,7 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup show
       - name: Cache Cargo
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test Candle LLM conformance
@@ -672,7 +672,7 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup show
       - name: Cache Cargo
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # These three resolve `runtime-cpu` under three different feature sets, so they share almost
@@ -875,7 +875,7 @@ jobs:
           fi
       - name: Cache Cargo and MLX native build
         id: mlx_setup
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           # Save only on `main` — see the note on the `workspace` job's cache step. This lane's
           # baseline is the 2 GB one that survived the 2026-08-15 eviction; the point of this input
@@ -1315,7 +1315,7 @@ jobs:
           rustup show
           rustup target add ${{ matrix.target }}
       - name: Cache Cargo and MLX native build
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           key: ${{ matrix.target }}
           # Save only on `main` — see the note on the `workspace` job's cache step.
@@ -1419,7 +1419,7 @@ jobs:
       # it nothing to restore; it also contributed no entry to the 2026-08-15 cache inventory. Do
       # not re-symmetrise it with `macos-metal`.
       - name: Cache Cargo and MLX native build
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           # This runner is a persistent Mac whose CARGO_HOME is the developer's real
           # ~/.cargo. rust-cache's post step runs cleanBin(), which deletes every
@@ -1577,7 +1577,7 @@ jobs:
         timeout-minutes: 11
         run: ./scripts/ci/windows-cuda-build-space.ps1 -WaitForSpace
       - name: Cache Cargo and CUDA objects
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           # Persistent self-hosted box: rust-cache's post step deletes rustup.exe from
           # %CARGO_HOME%\bin (see the macos-nax job for the full mechanism), leaving the
@@ -1724,7 +1724,7 @@ jobs:
       # cold on every dispatch, and it contributed no entry to the 2026-08-15 cache inventory that
       # was starving the PR lanes. Do not re-symmetrise it with `windows-cuda-check` above.
       - name: Cache Cargo and CUDA objects
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           # Persistent self-hosted box: rust-cache's post step deletes rustup.exe from
           # %CARGO_HOME%\bin (see the macos-nax job for the full mechanism), leaving the
@@ -1930,7 +1930,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Cache cargo-deny 0.19.9
         id: cargo-deny-cache
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           shared-key: cargo-deny-0.19.9
           add-rust-environment-hash-key: "false"
@@ -1968,7 +1968,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Cache Cargo graph
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           # Save only on `main` — see the note on the `workspace` job's cache step.
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -1989,7 +1989,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Cache Cargo graph
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           # Save only on `main` — see the note on the `workspace` job's cache step. This lane is
           # tag-gated (`refs/tags/runtime-*`), and a tag-scoped cache is readable from no other ref
