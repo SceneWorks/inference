@@ -30,21 +30,8 @@ fn attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
     if let Some(out) = fused_inference_attention(q, k, v)? {
         return Ok(out);
     }
-    let (b, h, rows, _) = q.dims4()?;
-    let block =
-        eager_attention_budget().query_block_rows((b * h * k.dim(2)?) as u64, rows as u64) as usize;
-    if block >= rows {
-        return AttentionOp::attend_bhsd_bf16_rounded(q, k, v);
-    }
-    // Every query row is scored and normalized alone, so splitting them only bounds memory.
-    let blocks = (0..rows)
-        .step_by(block)
-        .map(|start| {
-            let q = q.narrow(2, start, block.min(rows - start))?;
-            AttentionOp::attend_bhsd_bf16_rounded(&q, k, v)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Tensor::cat(&blocks, 2)?)
+    let plan = candle_gen::attention::AttentionPlan::budgeted(eager_attention_budget());
+    AttentionOp::attend_bhsd_bf16_rounded_planned(q, k, v, plan)
 }
 /// Score elements one materialized edit attention call holds at most. Only a device without the
 /// fused kernel materializes them, at [`crate::memory_strategy::edit_attention_bytes`]' price.
