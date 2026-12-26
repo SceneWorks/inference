@@ -73,6 +73,8 @@ POLICIES = {
     'glimmer-draft-native-kernel-probe-w8a16-gpu1-v1':
         (1, 'candle_q8', 'w8a16-bf16kv', 'bf16', [*DENSE, *Q8, MLP+'down_proj.weight', 'lm_head.weight']),
     'glimmer-draft-native-kernel-probe-nvfp4kv-gpu1-v1': (1, 'nvfp4', 'mixed-nvfp4kv', 'nvfp4', []),
+    'glimmer-draft-native-kernel-probe-bf16-gpu0-v1':
+        (0, 'bf16', 'native-bf16kv', 'bf16', [*DENSE, MLP+'gate_proj.weight', MLP+'down_proj.weight', 'lm_head.weight']),
 }
 # The packed probe (SW-7688): the loaded model's own products and its packed global cache.
 PACKED_POLICIES = {
@@ -154,7 +156,8 @@ SOURCES = ('scripts/ci/glimmer_kernel_probe.py', 'scripts/ci/glimmer_nvfp4_draft
            'crates/kernels/candle-quant-kernels/src/cuda_mempool.rs', 'crates/kernels/candle-quant-kernels/src/pool_retention.rs',
            'crates/llm/candle-llm/src/provider/glimmer.rs',
            'crates/llm/candle-llm/src/models/llama.rs', 'crates/llm/candle-llm/src/models/llama/glimmer_rms.rs',
-           'crates/llm/candle-llm/src/primitives/kv_cache.rs', 'crates/llm/candle-llm/src/primitives/step_kv_cache.rs',
+           'crates/llm/candle-llm/src/primitives/kv_cache.rs', 'crates/llm/candle-llm/src/primitives/lasting.rs',
+           'crates/llm/candle-llm/src/primitives/step_kv_cache.rs',
            'crates/kernels/candle-quant-kernels/src/nvfp4_gemv.cu', 'crates/kernels/candle-quant-kernels/src/nvfp4_weight.rs',
            *(f'crates/kernels/candle-quant-kernels/src/{name}.{kind}' for name in ('moe_gemv', 'block_gemv', 'decode_attention', 'glimmer_rms')
              for kind in ('cu', 'rs')))
