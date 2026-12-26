@@ -1,0 +1,191 @@
+{
+ "source_sha": "cef5d112461595c61a8a36c488355cfc97c3ee9a",
+ "rule": "pass_rules_v3.md section 10.1",
+ "note": "Every graded native run planned at this commit, listed before the first one was dispatched. Run IDs and output hashes follow in pass_rules_native_runs.json.",
+ "runs": [
+  {
+   "name": "adapter-cuda-bf16",
+   "request_sha256": "742b776f8872e0e97e396f2bd7a9d2f541b54dff84a4d2a362124294affb7bb6"
+  },
+  {
+   "name": "adapter-cuda-candle_q8",
+   "request_sha256": "93ef6dd636d6c9cadf238dbcb3760cc4a802f70992991980c0123d73aee81a9d"
+  },
+  {
+   "name": "adapter-cuda-int4-w4a16-bf16kv",
+   "request_sha256": "80e34a1e8ea5c0b1563eaee5cac9e0b224eab02c97ecb264acb946998a4831f3"
+  },
+  {
+   "name": "adapter-cuda-int4-w4a16-q4kv",
+   "request_sha256": "d3e73f8800da652d1ef59e7e94533f738bbf354c3611deb3fb28691cf58c4bbe"
+  },
+  {
+   "name": "adapter-cuda-int4-w4a8-bf16kv",
+   "request_sha256": "4a0cdff48199679a5bbacb11794fb528c001872fa0439f87f758f97a3b897460"
+  },
+  {
+   "name": "adapter-cuda-int4-w4a8-q4kv",
+   "request_sha256": "4e31747546283c5eea250f9d408efaabee16bbc033debc13b463d5cdcd07cf16"
+  },
+  {
+   "name": "adapter-cuda-nvfp4-mixed-bf16kv",
+   "request_sha256": "deb8cc6233510467719f3ddeb43e0a4f5cc0a05a8e10d41e4007ccc929aecd10"
+  },
+  {
+   "name": "adapter-cuda-nvfp4-mixed-nvfp4kv",
+   "request_sha256": "4f5fd945e333fe2abcc1895f335084441157f2dacd632738b52a260068a16df4"
+  },
+  {
+   "name": "adapter-mlx-bf16",
+   "request_sha256": "1d27741e0eef84036786a215c41ae001d24f615b035b87e669ef62d45d366eeb"
+  },
+  {
+   "name": "adapter-mlx-int4-w4a16-bf16kv",
+   "request_sha256": "faf317ef97741e0f5ad68f01424529b32e2698c3559de7338c6ec25cd9ea47d2"
+  },
+  {
+   "name": "adapter-mlx-int4-w4a16-q4kv",
+   "request_sha256": "64d79573c25d448a9126fe1af308964bb61b3a0bbb4a47fedd38ecc364d08ce4"
+  },
+  {
+   "name": "adapter-mlx-int4-w4a8-bf16kv",
+   "request_sha256": "e0f4c8cfb2d878ba2e23a6f2a406ee45c66b7bc4f0cb8424a6941e008e321727"
+  },
+  {
+   "name": "adapter-mlx-int4-w4a8-q4kv",
+   "request_sha256": "78ccaf1b316ce628ee6b0477fa2e9e5d930ad27972299471a427c5020d8ac971"
+  },
+  {
+   "name": "adapter-mlx-mlx_q8",
+   "request_sha256": "6f9ce06b02b0aa8005a43b4e4ea409aaa3b553e00a728d70e53e0efd47f95033"
+  },
+  {
+   "name": "adapter-older-mlx-mlx_q8",
+   "request_sha256": "7c42e9aea61f01070ba260419bf301fca86282085bbcb917390189ba22a008ee"
+  },
+  {
+   "name": "combined-cuda-bf16",
+   "request_sha256": "b5c4386dd1a303464d09b0baec74cbe314eb433d001c0fe97454d8ba548d90f1"
+  },
+  {
+   "name": "combined-cuda-candle_q8",
+   "request_sha256": "0704846d011ab49e2da7a509714682e99f3921e7a4ab1ea97feed07e8ffd99ac"
+  },
+  {
+   "name": "combined-cuda-int4-w4a16-bf16kv",
+   "request_sha256": "434544fe58d5e873d4510a7c788c61a258c8296ed933752fb4977c0846a7077f"
+  },
+  {
+   "name": "combined-cuda-int4-w4a16-q4kv",
+   "request_sha256": "171acc9758ebb4ba0e1b9a49511bf297562a64e1cd18273b1de3553c1bee8e18"
+  },
+  {
+   "name": "combined-cuda-int4-w4a8-bf16kv",
+   "request_sha256": "3634e18af431e7ecea29224494ae2f2c2d59b96ca97e77255ff1a633eea3f16c"
+  },
+  {
+   "name": "combined-cuda-int4-w4a8-q4kv",
+   "request_sha256": "427b420840e8c0bc4d7b9a1a759d130711ea0783f45e6a88b1a9e75cd8aa3421"
+  },
+  {
+   "name": "combined-cuda-nvfp4-mixed-bf16kv",
+   "request_sha256": "7b8b12a47aeff2985459b41d2324ff53c7462ea42b20e6b8e39935f9a4566c70"
+  },
+  {
+   "name": "combined-cuda-nvfp4-mixed-nvfp4kv",
+   "request_sha256": "7d8e148248634968e92a338a8283ce7d25c8f7fa96475b9e1e128183ea66902a"
+  },
+  {
+   "name": "combined-mlx-bf16",
+   "request_sha256": "f458eca086345a729169dca909b3451785ffbdff1869d034a0d49b17764b39d6"
+  },
+  {
+   "name": "combined-mlx-int4-w4a16-bf16kv",
+   "request_sha256": "e3d2d59205ae4ea853c4505fd4a396701e393f84eaff5b99a0bf1792c7631e79"
+  },
+  {
+   "name": "combined-mlx-int4-w4a16-q4kv",
+   "request_sha256": "269c04ed84ec423805b84342f37be825030e5f2c171f74beee33b4e4093c0734"
+  },
+  {
+   "name": "combined-mlx-int4-w4a8-bf16kv",
+   "request_sha256": "e49d5ef44573653715a0bb6f9232e12f38c26e606288f2a4947fa908f8892273"
+  },
+  {
+   "name": "combined-mlx-int4-w4a8-q4kv",
+   "request_sha256": "dfaa4b1ef91416eee41f211cebc72f945006b0a2c530c77b0fa43e49d4ab0047"
+  },
+  {
+   "name": "combined-mlx-mlx_q8",
+   "request_sha256": "1ff7d5cce8461399c6d8e5120e23ba94ca7aab2f17c28861de2b285303e8f5d0"
+  },
+  {
+   "name": "draft-cuda-bf16",
+   "request_sha256": "07d41968ef8a555f6afcf50ff02a29b622288d4c7b26dc290f2d7effc7d85f20"
+  },
+  {
+   "name": "draft-cuda-candle_q8",
+   "request_sha256": "e4f7fcfe686c3e564c229e59cb0e98c59cf9458502f2192b96b87de1a2eead4f"
+  },
+  {
+   "name": "draft-cuda-int4-w4a16-bf16kv",
+   "request_sha256": "41d3e00a45def214da68cd606b697922a0bcad497f3bc2e4ce12f4975fffb667"
+  },
+  {
+   "name": "draft-cuda-int4-w4a16-q4kv",
+   "request_sha256": "37e89ae86ecbdb2f63300372a40e1e86b832ee9d576bb96903099405995d66f7"
+  },
+  {
+   "name": "draft-cuda-int4-w4a8-bf16kv",
+   "request_sha256": "8c83311993a3dfa0c40c044773842a27f5e7226dee992c350fd74fb735c11484"
+  },
+  {
+   "name": "draft-cuda-int4-w4a8-q4kv",
+   "request_sha256": "8e97ecf86eafdd3a638f738521d0838f18758622b59423a62d0c95e9f7adf13d"
+  },
+  {
+   "name": "draft-cuda-nvfp4-mixed-bf16kv",
+   "request_sha256": "bd8ec9fc7fcf79cbe5108b4a876ef7f44b8e4fbc1cb2491c7f9d4a1814c2d6ae"
+  },
+  {
+   "name": "draft-cuda-nvfp4-mixed-nvfp4kv",
+   "request_sha256": "f9ce550cb07278c1229790eb1ea8dd88a750a237b933761b96678f3c692951c7"
+  },
+  {
+   "name": "draft-mlx-bf16",
+   "request_sha256": "940463c9c4e4827d06e3ffddae40a6046bf954a453845a190889977472ba647c"
+  },
+  {
+   "name": "draft-mlx-int4-w4a16-bf16kv",
+   "request_sha256": "12753540f0a958c59a5484a2c004c429442a6467e72efee9b3050d9cfc13a939"
+  },
+  {
+   "name": "draft-mlx-int4-w4a16-q4kv",
+   "request_sha256": "d5ffff65858d5c198dae73d4b1594e20b173d0ff905387307cbb3806d219f1f4"
+  },
+  {
+   "name": "draft-mlx-int4-w4a8-bf16kv",
+   "request_sha256": "20db959d9a0a8a6fdfea816cc9b8f52c1919394a72498f3fced65c1e2eac11b3"
+  },
+  {
+   "name": "draft-mlx-int4-w4a8-q4kv",
+   "request_sha256": "797b82aace576a91c57ea4db81106e65f9539de0d6a1325cd025f65c33d74d4d"
+  },
+  {
+   "name": "draft-mlx-mlx_q8",
+   "request_sha256": "f2bf6c0734f465ca069d6dffd33ec4b37c047e51891b2ff0677f7c9c0d758f25"
+  },
+  {
+   "name": "layers-cuda-nvfp4-mixed-bf16kv-lora",
+   "request_sha256": "653e7734bf8137a6a38e31d9b99e0b8bba7588dbc4232f97365cf5bc1c1320ad"
+  },
+  {
+   "name": "training-numerical-cuda",
+   "request_sha256": "0614cb290605b847896dfbb93a2b4d00010c3d01a889dd0bfefc987f05b27271"
+  },
+  {
+   "name": "training-numerical-mlx",
+   "request_sha256": "d9f0017bbacae4a882a4f3d7c562e0692123339bdb366f761006f07eab7acf48"
+  }
+ ]
+}
