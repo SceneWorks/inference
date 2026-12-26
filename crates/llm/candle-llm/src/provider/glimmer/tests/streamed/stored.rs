@@ -11,9 +11,10 @@ use super::*;
 use candle_quant_kernels::cuda_mempool::MemPool;
 
 /// How often two plain prompts run at the same time. What two threads take together depends on how
-/// their calls mix, so one reading says little. Ten without a failure still leave a failure rate of up
-/// to 26% possible (at 95% confidence).
-const PAIRS: usize = 10;
+/// their calls mix, so one reading says little. If all 30 stay within their price, the rate at which
+/// such a pair takes more is below 10% at 95% confidence. That does not show that it never does, and
+/// it says nothing about other prompts, a draft or the 30B builds.
+const PAIRS: usize = 30;
 
 /// The prompts after each other. The cache has room for the prefixes of three, so later ones evict.
 const IN_TURN: usize = PROMPTS - 2;
