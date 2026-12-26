@@ -12,7 +12,7 @@ from scripts.ci import glimmer_kernel_probe as probe, glimmer_native as g
 from scripts.media_campaign_supervisor import canonical
 from scripts.tests import test_glimmer_nvfp4_draft_parity as fixtures
 
-BF16, W8A16, NVFP4 = probe.POLICIES
+BF16, W8A16, NVFP4, BF16_CARD_0 = probe.POLICIES
 
 
 def request(policy=BF16):
@@ -184,7 +184,7 @@ class KernelProbe(unittest.TestCase):
         for req in (*map(request, probe.POLICIES), *map(packed_request, PACKED), *map(pool_request, POOL), *map(work_request, WORK)):
             policy = req['policy']
             _, guard, runner = g.exact_request('draft', req, fixtures.SOURCE)
-            self.assertEqual(g.quant_native.REGISTERED_CUDA_CARDS[guard['cudaDeviceUuid']], 1)
+            self.assertEqual(g.quant_native.REGISTERED_CUDA_CARDS[guard['cudaDeviceUuid']], policy != BF16_CARD_0)
             self.assertEqual(set(runner), {'self-hosted', 'windows', 'cuda', 'real-weights'})
             for change in (dict(mode='other'), dict(build='mlx_q8'), dict(draft_tier='other'), dict(backend='mlx'),
                            dict(layer_residency='sequential'), dict(offload_policy='sequential'), dict(adapter_origin='bf16'),
@@ -420,15 +420,18 @@ class KernelProbe(unittest.TestCase):
         self.assertEqual([(e['exit'], e['request_bytes'], e['price_covers_pool']) for e in result['exits']],
                          [(name, 30, True) for name in probe.EXITS])
         value = generation()
-        value['requests']['exits'][3].update(prefix_bytes=4)
-        self.assertIs(probe.summarize(request(), value)['exits'][3]['price_covers_pool'], False)
+        # The pool took 20 bytes from the driver and had 10 idle ones before.
+        for price, covers in ((15, (True, False)), (14, (False, False)), (25, (True, True))):
+            value['requests']['exits'][3].update(price_bytes=price)
+            pool = probe.summarize(request(), value)['exits'][3]
+            self.assertEqual((pool['new_bytes'], pool['price_covers_pool'], pool['price_covers_pool_with_idle']), (20, *covers))
 
     def test_the_pool_probe_reports_each_case_against_its_price(self):
         self.assertEqual([probe.POOL_POLICIES[policy][1:3] for policy in POOL],
                          [('bf16', 'native-bf16kv'), ('int4', 'w4a16-q4kv'), ('nvfp4', 'mixed-nvfp4kv')])
         for policy in POOL:
             value = pool_generation()
-            value['requests']['pool_cases'][2]['pool'].update(price_bytes=24)
+            value['requests']['pool_cases'][2]['pool'].update(price_bytes=14)
             result = probe.summarize(pool_request(policy), value)
             self.assertIs(result['accepted'], False)
             self.assertEqual([(c['case'], c['draft'], c['whole_answers'], c['pool']['request_bytes'], c['pool']['price_covers_pool']) for c in result['pool_cases']],

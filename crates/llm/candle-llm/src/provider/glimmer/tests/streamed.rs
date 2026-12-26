@@ -1030,9 +1030,9 @@ impl FullWidth {
 /// The bits are those of resident layers.
 ///
 /// Live memory stays within the price of the request, waiting rows and the loaded layer included.
-/// So does what the CUDA pool holds, freed memory that it keeps included. That is a measurement of
-/// these cases and no bound: the pool of the same case peaks up to two steps of 32 MiB apart. Both
-/// count from what was in use before the request, and the driver counts their peaks. The price is
+/// So does what the CUDA pool takes from the driver, freed memory that it keeps included. That is a
+/// measurement of these cases and no bound. Live memory counts from what was in use before the
+/// request, the pool from what it held after a trim, and the driver counts their peaks. The price is
 /// the one of the decoder and of the captured prefixes: what else the draft's own price adds is no
 /// part of it, and its context cache is made before.
 #[cfg(feature = "cuda")]
@@ -1052,22 +1052,23 @@ fn full_width_stays_inside_its_price(device: &Device) {
         let mut kept = full.warm(streamed, case);
         let before = seen.passes();
         let measured = full.measure(streamed, case, &mut kept);
-        // Whatever the pool held beyond what was in use before counts for the request.
-        let held = measured.reserved_peak - measured.used;
+        let taken = measured.reserved_peak - measured.reserved;
+        let with_idle = measured.reserved_peak - measured.used;
         let live = measured.live_peak;
         let read = seen.passes() - before;
         println!(
             "GLIMMER_STREAMED_POOL {}",
             serde_json::json!({"case": case.name(), "price_bytes": price,
-                "pool_peak_bytes": held, "live_peak_bytes": live, "passes": read,
-                "margin_steps": (price as i64 - held as i64) / POOL_STEP,
+                "pool_growth_bytes": taken, "live_peak_bytes": live, "passes": read,
+                "margin_bytes": price as i64 - taken as i64,
+                "margin_with_idle_bytes": price as i64 - with_idle as i64,
                 "used_before_bytes": measured.used,
                 "reserved_before_bytes": measured.reserved, "ms": measured.ms})
         );
         // The counters see the layer that is loaded.
         assert!(live > LAYER_BYTES as u64, "{live}");
         assert_eq!(read, planned);
-        for (peak, over) in [(live, &mut live_over), (held, &mut pool_over)] {
+        for (peak, over) in [(live, &mut live_over), (taken, &mut pool_over)] {
             if peak > price {
                 over.push((case.name(), peak, price));
             }
@@ -1096,6 +1097,6 @@ fn full_width_stays_inside_its_price(device: &Device) {
     assert!(live_over.is_empty(), "live memory: {live_over:?}");
     assert!(
         pool_over.is_empty(),
-        "the pool held more than the price: {pool_over:?}"
+        "the pool took more than the price: {pool_over:?}"
     );
 }

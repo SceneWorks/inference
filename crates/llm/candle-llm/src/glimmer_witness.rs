@@ -14,8 +14,11 @@ pub(crate) struct Capture {
     pub batch: Vec<(Vec<i32>, Vec<i32>)>,
     /// The price that admitted the last request or group, prefixes to store included.
     pub admitted: Option<u64>,
-    /// The bytes of the stored prefixes that made room for the last request.
-    pub freed: u64,
+    /// The bytes of the stored prefixes that the admission of the last request left.
+    pub earlier: u64,
+    /// What the CUDA pool held after that admission, and what of it was in use.
+    #[cfg(feature = "cuda")]
+    pub held: Option<(u64, u64)>,
     /// Every prefix stored by the capture: the address and the bytes of each of its tensors.
     pub stored: Vec<Vec<(usize, usize)>>,
     pub prompt: Vec<i32>,

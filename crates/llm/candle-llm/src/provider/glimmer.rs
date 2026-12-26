@@ -13,7 +13,11 @@ use g::draft::{DraftPlan, DraftTier};
 /// It keeps the memory that the request frees. It otherwise hands that back at every device wait, so
 /// that each decode step maps its buffers again. And it does not reuse memory opportunistically.
 ///
-/// Admission accepts a request whose price is at most the memory that is free or idle in the pool.
+/// Admission accepts a request whose price is at most the memory that the driver has, after the pool
+/// has handed back the idle memory that it can ([`LlamaProvider::request_memory`]). The idle memory
+/// that stays lies between live tensors, as stored prefixes, and is in pieces: when admission counted
+/// it, the 30B build needed 56 MB more than its price for a second long prompt.
+///
 /// The price counts live memory, and the pool can need more: how much depends on where it puts what.
 /// With opportunistic reuse that differed between equal requests in two cases of five generated
 /// layers, sometimes beyond the price, and in a pool of no more than admission asks for 2 of 30
@@ -24,10 +28,11 @@ use g::draft::{DraftPlan, DraftTier};
 /// `tests/streamed.rs` compares the two for the prefill of five generated layers,
 /// `tests/streamed/edge.rs` repeats some of those with the least memory that admission accepts, and
 /// `tests/streamed_price.rs` for requests to the 30B builds: short and long text without and with
-/// a draft, a long text right after another one, one group of two long prompts and one prompt with
-/// an image. For resident layers the kernel probe (`glimmer_kernel_probe.py`) compares them, but its
-/// readings are from before opportunistic reuse was turned off. An allocation that fails anyway
-/// ends a request to streamed layers with a typed error, see [`LlamaProvider::shortage_error`].
+/// a draft, long texts beside the prefixes of earlier ones, two at the same time, one group of two
+/// long prompts and one prompt with an image. For resident layers the kernel probe
+/// (`glimmer_kernel_probe.py`) compares them, but its readings are from before opportunistic reuse
+/// was turned off. An allocation that fails anyway ends a request to streamed layers with a typed
+/// error, see [`LlamaProvider::shortage_error`].
 #[cfg(feature = "cuda")]
 pub(super) struct RequestPool {
     // Fields drop in this order: the memory goes back before reuse is on again.
@@ -653,6 +658,52 @@ pub(super) const TILE_NEAR_TAIL: NearTailConfig = NearTailConfig {
     window: 128,
 };
 
+/// The boundaries of a request, the bytes of a snapshot at each, and what admission made of them.
+pub(super) type Admitted = (
+    core_llm::BoundaryPlan,
+    Vec<(PlannedBoundary, u64)>,
+    core_llm::prefix::PlannedAdmission,
+);
+
+/// Admit a request for `required` bytes, beside the prefixes that it may store, with what the device
+/// has after evictions. `admit` evicts prefixes for it and counts the bytes of their tensors as
+/// available. But a block of the pool that another tensor also touches stays, so `measure` then reads
+/// what there is. If that is too little, `admit` runs again with it: it evicts more, or gives up
+/// snapshots.
+///
+/// `admit` evicts nothing when all tensors together are smaller than the shortfall. Their blocks can
+/// still be larger, so before a refusal `measure` gets the shortfall, and drops all prefixes if their
+/// blocks can cover it. `None` from `measure` keeps what `admit` returned.
+pub(super) fn admit_measured(
+    required: u64,
+    mut available: u64,
+    admit: impl Fn(u64) -> CoreResult<Admitted>,
+    measure: impl Fn(Option<u64>) -> CoreResult<Option<u64>>,
+) -> CoreResult<Admitted> {
+    loop {
+        let mut admitted = admit(available)?;
+        let (_, costs, admission) = &mut admitted;
+        let promised = admission.admission.available;
+        let measured = if promised > available {
+            measure(None)?
+        } else if required > available {
+            measure(Some(required - available))?
+        } else {
+            None
+        };
+        let Some(measured) = measured else {
+            return Ok(admitted);
+        };
+        let kept = costs.iter().filter(|(b, _)| admission.kept.contains(b));
+        let needed = kept.fold(required, |sum, (_, bytes)| sum.saturating_add(*bytes));
+        if promised > available && measured >= needed {
+            admission.admission.available = promised.min(measured);
+            return Ok(admitted);
+        }
+        available = measured;
+    }
+}
+
 /// Move each prefix boundary down to a multiple of [`GLIMMER_BLOCK`], or drop it.
 ///
 /// cuBLAS rounds by row count, so a prompt row's bits depend on the tile it is in. With
@@ -1155,6 +1206,38 @@ fn is_shortage(error: &CoreError) -> bool {
 }
 
 impl LlamaProvider {
+    /// The memory that a request to this model may count on. For Glimmer that is what the driver has:
+    /// see [`keep_pool`].
+    pub(super) fn request_memory(&self) -> CoreResult<u64> {
+        let free = if self.architecture == Architecture::Glimmer {
+            Free::Driver
+        } else {
+            Free::WithIdle
+        };
+        request_available_memory_for_devices(&self.model.all_devices(), free)
+    }
+
+    /// The memory that a request has after evictions, for [`admit_measured`]. With a shortfall it
+    /// first drops every stored prefix, or returns `None` if that cannot cover it.
+    pub(super) fn memory_after_evictions(&self, short: Option<u64>) -> CoreResult<Option<u64>> {
+        if !self.model.device().is_cuda() {
+            return Ok(None);
+        }
+        if let Some(short) = short {
+            let devices = self.model.all_devices();
+            let usable = request_available_memory_for_devices(&devices, Free::WithIdle)?;
+            let idle = usable.saturating_sub(self.request_memory()?);
+            let mut prefix = self.prefix_cache();
+            let stored = prefix.resident_bytes();
+            // The blocks of the prefixes hold no more than the prefixes and all idle memory.
+            if stored == 0 || stored.saturating_add(idle) < short {
+                return Ok(None);
+            }
+            prefix.reclaim_for(stored, 0);
+        }
+        self.request_memory().map(Some)
+    }
+
     /// The typed error of an admitted request to a decoder with streamed layers that ended because
     /// CUDA had no memory for an allocation. `required` is the price that admitted it. Every other
     /// error stays as it is.
@@ -1174,7 +1257,7 @@ impl LlamaProvider {
             return error;
         }
         tracing::warn!(%error, "the request ran out of CUDA memory");
-        let available = request_available_memory_for_devices(&self.model.all_devices());
+        let available = self.request_memory();
         CoreError::RequestResourceExhausted(core_llm::RequestResourceExhausted {
             // Admission had accepted it.
             mid_request: true,
@@ -1326,7 +1409,7 @@ impl LlamaProvider {
         let bytes = batch_bytes(model, p.ids.len(), 0, 1, self.glimmer_workspace(p, req)?)
             .and_then(|n| n.checked_add((16 * g::VOCAB_SIZE * 16) as u64))
             .ok_or_else(|| CoreError::InvalidRequest("inspection memory overflow".into()))?;
-        let available = request_available_memory_for_devices(&self.model.all_devices())?;
+        let available = self.request_memory()?;
         core_llm::admit_request_memory_with_geometry(p.ids.len(), 0, max, bytes, available)?;
         let _pool = keep_pool(model.device());
         run().map_err(|error| self.shortage_error(error, p.ids.len(), 0, bytes))

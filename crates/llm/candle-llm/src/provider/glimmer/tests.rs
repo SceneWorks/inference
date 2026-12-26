@@ -36,6 +36,83 @@ fn glimmer_loads_give_idle_memory_back_first() {
     assert_eq!(loads.matches("select_glimmer_device()").count(), 1);
 }
 
+/// Prefixes of 14 units lie two to a block of 33, so the device gets less back than admission counts
+/// after the first eviction, and more after the last. Admission evicts, then gives up the snapshot,
+/// and refuses only what an empty cache would not hold.
+#[test]
+fn admission_measures_what_an_eviction_gives_back() {
+    use core_llm::prefix::{PrefixReuse, PrefixStore};
+    const BLOCK: u64 = 33;
+    let boundary = PlannedBoundary {
+        position: 256,
+        kind: PrefixKind::Conversation,
+        protected: false,
+    };
+    let snapshot = [(boundary, 14)];
+    // (needed, taken by another process meanwhile, prefixes, snapshots, prefixes left, available,
+    // whether the snapshot stays)
+    for (required, taken, held, items, left, available, kept) in [
+        (90, 0, 2, &snapshot[..0], 2, 100, false),
+        (110, 0, 2, &snapshot[..0], 0, 114, false),
+        (104, 20, 1, &snapshot[..0], 0, 113, false),
+        (110, 0, 3, &snapshot[..0], 2, 114, false),
+        (86, 0, 1, &snapshot[..], 1, 100, true),
+        (90, 0, 2, &snapshot[..], 0, 114, true),
+        (100, 25, 1, &snapshot[..], 0, 108, false),
+        (130, 0, 2, &snapshot[..0], 0, 133, false),
+        (125, 0, 2, &snapshot[..], 0, 128, false),
+        (140, 0, 2, &snapshot[..], 2, 100, false),
+    ] {
+        let store = std::cell::RefCell::new(PrefixStore::new(1000));
+        for i in 0..held {
+            let stored = store
+                .borrow_mut()
+                .insert(vec![i; 256], PrefixReuse::WholeEntry, 14, ());
+            assert!(stored.stored);
+        }
+        let blocks = |prefixes: usize| BLOCK * prefixes.div_ceil(2) as u64;
+        let all = 100 + blocks(held as usize) - taken;
+        let measured = |short: Option<u64>| {
+            let mut store = store.borrow_mut();
+            if let Some(short) = short {
+                if store.is_empty() || blocks(store.len()) < short {
+                    return Ok(None);
+                }
+                store.clear();
+            }
+            Ok(Some(all - blocks(store.len())))
+        };
+        let admit = |available| {
+            let admission = store.borrow_mut().admit_planned(required, items, available);
+            Ok((Default::default(), items.to_vec(), admission))
+        };
+        let (.., admission) = admit_measured(required, 100, admit, measured).unwrap();
+        let got = (
+            store.borrow().len(),
+            admission.admission.available,
+            admission.admission.snapshot,
+        );
+        assert_eq!(got, (left, available, kept), "{required} beside {held}");
+        // What admission relies on after an eviction is there.
+        assert!(left == held as usize || available <= all - blocks(left));
+    }
+}
+
+/// Reads the source, because it takes a CUDA device. Every admission of a Glimmer request reads the
+/// memory through `request_memory`, which leaves idle memory out for that architecture alone.
+#[test]
+fn glimmer_requests_count_only_what_the_driver_has() {
+    let glimmer = include_str!("../glimmer.rs");
+    let body = glimmer.split_once("fn request_memory(").unwrap().1;
+    let body = body.split_once("\n    }\n").unwrap().0;
+    let rule = "if self.architecture == Architecture::Glimmer {\n            Free::Driver\n";
+    assert!(body.contains(rule), "{body}");
+    assert_eq!(glimmer.matches("self.request_memory()").count(), 4);
+    for (source, direct) in [(glimmer, 2), (include_str!("../generate.rs"), 0)] {
+        assert_eq!(source.matches("request_available_memory").count(), direct);
+    }
+}
+
 /// Reads the source, because opening the scope for real takes a CUDA device and a model. Each entry
 /// must bind the scope to a name before its prefill: `let _ =` would end it at once.
 #[test]

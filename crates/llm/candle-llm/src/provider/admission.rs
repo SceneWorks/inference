@@ -2108,7 +2108,21 @@ pub(super) fn host_load_budget(cuda: bool, budget: Option<u64>) -> Option<u64> {
     (!cuda).then_some(budget).flatten()
 }
 
+/// Which free memory of a CUDA device a request may count on.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Free {
+    /// That of the driver and the idle part of the ordinary pool.
+    WithIdle,
+    /// That of the driver, after the pool has handed back the idle memory that it can. What stays idle
+    /// lies in blocks that live tensors hold, and a request may not find it large enough.
+    Driver,
+}
+
 pub(super) fn request_available_memory(device: &Device) -> CoreResult<u64> {
+    available_memory(device, Free::WithIdle)
+}
+
+fn available_memory(device: &Device, free: Free) -> CoreResult<u64> {
     let capacity = if device.is_cuda() {
         #[cfg(feature = "cuda")]
         {
@@ -2143,7 +2157,14 @@ pub(super) fn request_available_memory(device: &Device) -> CoreResult<u64> {
                         "Could not reclaim unused CUDA graph memory before admission"
                     );
                 }
+                if free == Free::Driver {
+                    candle_quant_kernels::cuda_mempool::release_unkept(device);
+                }
                 let memory = candle_quant_kernels::cuda_mempool::device_memory(device)?;
+                let available = match free {
+                    Free::WithIdle => memory.usable,
+                    Free::Driver => memory.driver_free,
+                };
                 tracing::debug!(
                     event = "llm_cuda_memory_admission",
                     driver_free_bytes = memory.driver_free,
@@ -2153,12 +2174,14 @@ pub(super) fn request_available_memory(device: &Device) -> CoreResult<u64> {
                     graph_reserved_before_trim_bytes =
                         (graph_status == sys::CUresult::CUDA_SUCCESS).then_some(graph_reserved),
                     usable_bytes = memory.usable,
+                    available_bytes = available,
                 );
-                Some(memory.usable)
+                Some(available)
             })
         }
         #[cfg(not(feature = "cuda"))]
         {
+            let _ = free;
             None
         }
     } else {
@@ -2169,10 +2192,13 @@ pub(super) fn request_available_memory(device: &Device) -> CoreResult<u64> {
 
 /// Available memory across all devices backing a decoder (`min(avail_0, avail_1)` under TP=2 so
 /// per-device request admission guarantees every rank fits before allocation).
-pub(super) fn request_available_memory_for_devices(devices: &[Device]) -> CoreResult<u64> {
+pub(super) fn request_available_memory_for_devices(
+    devices: &[Device],
+    free: Free,
+) -> CoreResult<u64> {
     let mut min_avail: Option<u64> = None;
     for dev in devices {
-        let avail = request_available_memory(dev)?;
+        let avail = available_memory(dev, free)?;
         min_avail = Some(min_avail.map_or(avail, |cur| cur.min(avail)));
     }
     min_avail.ok_or_else(|| CoreError::Load("no devices available for memory admission".into()))

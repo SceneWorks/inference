@@ -1,19 +1,20 @@
 //! Whether requests to the Glimmer 30B builds with streamed layers stay within their price, counted
-//! by the driver. Admission counts the idle memory of the CUDA pool as available, so that memory is
-//! part of what a request may take: the pool may grow by the price beyond what is in use after the
-//! load. This reports the idle memory too. A margin here is a measurement and no bound.
+//! by the driver. Admission compares the price with what the driver has after the pool has handed back
+//! the idle memory that it can, so the pool may take the price from the driver. A margin here is a
+//! measurement and no bound. `margin_with_idle_bytes` counts the idle memory that was left as taken
+//! by the request, as admission did before.
 //!
-//! The rule was written before the run: in every case the pool holds at most the price beyond what
-//! was in use before. The price is the one that admission used, with the prefixes that the request
-//! may store. The cases of
-//! every build, without and with its adapter, are a short and a long prompt and another long one
-//! right after it, whose prefixes stay, all also with its draft. Without a draft there are also two
-//! long prompts that run as one group and a prompt with an image. Another proof answers
-//! more long prompts than the prefix cache has room for, and two at the same time. A prefix that is evicted
-//! to admit a request is no longer in use before it, and two requests may hold the sum of their
-//! prices.
+//! The rule was written before the run: in every case the pool takes at most the price from the
+//! driver. The price is the one that admission used, with the prefixes that the request may store.
+//! The cases of every build, without and with its adapter, are a short and a long prompt and another
+//! long one right after it, whose prefixes stay, all also with its draft. Without a draft there are
+//! also two long prompts that run as one group and a prompt with an image. Another proof answers more
+//! long prompts than the prefix cache has room for, and one more two at the same time. What an evicted
+//! prefix gives back to the driver before a request is no longer held before it, and two requests may
+//! take the sum of their prices.
 use super::streamed::stored::places;
 use super::*;
+use crate::primitives::kv_cache::interrupt;
 use candle_quant_kernels::cuda_mempool::{device_memory, release_idle, MemPool};
 use core_llm::adapter::glimmer::Projection;
 use serde_json::json;
@@ -121,7 +122,8 @@ fn reading(device: &Device) -> Value {
 /// What the pool held during one or more requests.
 struct Window {
     before: Value,
-    used: u64,
+    /// What the pool held before, and what of it was in use.
+    held: (u64, u64),
     reserved_peak: u64,
     live_peak: u64,
     seconds: u64,
@@ -133,8 +135,9 @@ fn window<T>(device: &Device, run: impl FnOnce() -> T) -> (T, Window) {
     assert!(pool.reset_high_water());
     let started = std::time::Instant::now();
     let out = run();
+    let bytes = |name: &str| before[name].as_u64().unwrap();
     let window = Window {
-        used: before["used_bytes"].as_u64().unwrap(),
+        held: (bytes("reserved_bytes"), bytes("used_bytes")),
         before,
         reserved_peak: pool.reserved_high().unwrap().max(pool.reserved().unwrap()),
         live_peak: pool.used_high().unwrap(),
@@ -144,18 +147,18 @@ fn window<T>(device: &Device, run: impl FnOnce() -> T) -> (T, Window) {
 }
 
 impl Window {
-    /// Compare the growth of the pool with the `price` of what ran. `freed` are the bytes of the
-    /// prefixes that made room for it.
-    fn against(&self, price: u64, freed: u64, device: &Device) -> Value {
-        let used = self.used - freed;
-        let grew = self.reserved_peak.checked_sub(used);
-        let grew = grew.expect("a peak below what was in use");
-        let reserved = self.before["reserved_bytes"].as_u64().unwrap();
-        json!({"before": self.before, "after": reading(device), "evicted_bytes": freed,
-            "price_bytes": price, "pool_growth_bytes": grew,
-            "new_blocks": (self.reserved_peak - reserved) as f64 / f64::from(32 << 20),
-            "live_peak_bytes": self.live_peak - used,
-            "margin_bytes": price as i64 - grew as i64, "seconds": self.seconds})
+    /// Compare what the pool took from the driver with the `price` of what ran. The pool held `held`
+    /// after the evictions for it, given as in [`Window::held`].
+    fn against(&self, price: u64, held: (u64, u64), device: &Device) -> Value {
+        let (reserved, used) = held;
+        let grew = |from| self.reserved_peak.checked_sub(from).expect("a peak below");
+        let margin = |from| price as i64 - grew(from) as i64;
+        json!({"before": self.before, "after": reading(device),
+            "held_at_admission_bytes": reserved, "idle_at_admission_bytes": reserved - used,
+            "price_bytes": price, "pool_growth_bytes": grew(reserved),
+            "new_blocks": grew(reserved) as f64 / f64::from(32 << 20),
+            "live_peak_bytes": self.live_peak - used, "margin_bytes": margin(reserved),
+            "margin_with_idle_bytes": margin(used), "seconds": self.seconds})
     }
 }
 
@@ -205,13 +208,22 @@ fn judge(provider: &LlamaProvider, route: DecodeRoute, case: &Requests) -> Value
     }
     // Whatever was evicted made room for the admission of the request.
     let evicted = provider.prefix_cache_stats().evicted - evicted;
-    assert_eq!(evicted > 0, seen.freed > 0);
-    let stored = provider.prefix_cache_resident_bytes() - (earlier - seen.freed);
+    // A group evicts and stores nothing.
+    let alone = reqs.len() == 1;
+    let (kept, held) = if alone {
+        (seen.earlier, seen.held.unwrap())
+    } else {
+        (earlier, window.held)
+    };
+    assert_eq!(evicted > 0, kept < earlier);
+    let stored = provider.prefix_cache_resident_bytes() - kept;
+    assert_eq!(stored > 0, alone);
     // The very price that admission compared with the free memory.
     let price = seen.admitted.expect("admitted without a price");
-    let mut result = window.against(price, seen.freed, device);
+    let mut result = window.against(price, held, device);
     let about = json!({"requests": reqs.len(), "second": case.second,
-        "earlier_prefix_bytes": earlier, "stored_prefix_bytes": stored,
+        "earlier_prefix_bytes": earlier, "evicted_bytes": earlier - kept,
+        "stored_prefix_bytes": stored,
         "stored": places(&seen.stored), "prompt_tokens": tokens, "generated_tokens": generated,
         "vision_bytes": vision, "draft_forwards": seen.draft_forwards,
         "proposed_tokens": proposed});
@@ -369,53 +381,131 @@ fn keep_prefixes(
     results
 }
 
+/// How long each of two threads may take for a load, or for a request. Alone, one request with a long
+/// prompt takes two minutes.
+const STEP: std::time::Duration = std::time::Duration::from_secs(900);
+
+/// What the thread of one load tells the test.
+enum Told {
+    Reached(&'static str),
+    /// The device of a load that has answered its first prompt.
+    Ready(Device),
+    /// The price of the second request and the prefixes that it stored.
+    Answered(u64, Value),
+    /// The end of the thread: whether it did all of its work.
+    Ended(bool),
+}
+
+/// Load the BF16 build and answer two prompts, the second one when `wait` says so and at the same
+/// time as the other thread. Keep the model until `wait` says that everything has been read.
+fn one_of_two(
+    [first, second]: [&str; 2],
+    both: std::sync::Arc<std::sync::Barrier>,
+    tell: &std::sync::Arc<dyn Fn(Told) + Send + Sync>,
+    wait: &std::sync::mpsc::Receiver<()>,
+) {
+    crate::decode::graph::share_cuda_test_lock();
+    tell(Told::Reached("the load"));
+    let provider = load(BF16.1, &folder(BF16.2[0]), None, None);
+    let [first, second] = [first, second].map(|sentence| long(&provider, sentence, false));
+    tell(Told::Reached("the first request"));
+    provider.generate(&first, &mut |_| {}).unwrap();
+    tell(Told::Ready(device_of(&provider)));
+    wait.recv().unwrap();
+    tell(Told::Reached("the second request"));
+    // Both write their first K/V together, so neither prefill ends before the other has begun.
+    let mut met = false;
+    let told = tell.clone();
+    let meet = move || {
+        if !std::mem::replace(&mut met, true) {
+            both.wait();
+            told(Told::Reached(MET));
+        }
+        Ok(())
+    };
+    let run = || provider.generate(&second, &mut |_| {}).unwrap();
+    let (_, seen) = crate::glimmer_witness::capture(|| interrupt::writes(meet, run));
+    assert_eq!(provider.prefix_cache_stats().evicted, 0);
+    let stored = places(&seen.stored);
+    tell(Told::Answered(seen.admitted.unwrap(), stored));
+    wait.recv().unwrap();
+    release(provider);
+}
+
+/// The step in which both threads are in their second prefill.
+const MET: &str = "the K/V of the second request beside the other thread";
+
 /// Two loads of the BF16 build, each beside the prefix of a first long prompt, answer another one at
 /// the same time. Each has a thread of its own, because the type of a provider allows no other
 /// thread to use it: requests to one provider cannot overlap.
-fn overlapping() -> Value {
+///
+/// A thread that fails or hangs fails the test: nothing here waits for a thread without a limit.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn glimmer_two_streamed_loads_stay_within_the_sum_of_their_prices() {
     use std::sync::mpsc::channel;
-    let result = std::thread::scope(|scope| {
-        let (ready, all_ready) = channel();
-        let (done, all_done) = channel();
-        let start = |sentences: [&'static str; 2]| {
-            let (go, wait) = channel::<()>();
-            let (ready, done) = (ready.clone(), done.clone());
-            scope.spawn(move || {
-                let provider = load(BF16.1, &folder(BF16.2[0]), None, None);
-                let [first, second] = sentences.map(|sentence| long(&provider, sentence, false));
-                provider.generate(&first, &mut |_| {}).unwrap();
-                ready.send(device_of(&provider)).unwrap();
-                wait.recv().unwrap();
-                let run = || provider.generate(&second, &mut |_| {}).unwrap();
-                let (_, seen) = crate::glimmer_witness::capture(run);
-                let price = seen.admitted.unwrap();
-                done.send((price, seen.freed, places(&seen.stored)))
-                    .unwrap();
-                // Keep the model until the other end is gone, after the reading.
-                assert!(wait.recv().is_err());
-                release(provider);
-            });
-            go
-        };
-        let [a, b, c, ..] = OTHER_SENTENCES;
-        let threads = [start([SENTENCE, a]), start([b, c])];
-        // An error here is a thread that failed.
-        drop((ready, done));
-        let device = all_ready.recv().unwrap();
-        all_ready.recv().unwrap();
-        let (ran, window) = window(&device, || {
-            threads.iter().for_each(|go| go.send(()).unwrap());
-            [all_done.recv().unwrap(), all_done.recv().unwrap()]
+    // The threads open their devices under the lock of this one.
+    crate::decode::graph::hold_cuda_test_lock();
+    let (tell, told) = channel();
+    let both = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let [a, b, c, ..] = OTHER_SENTENCES;
+    let threads = [[SENTENCE, a], [b, c]].into_iter().enumerate();
+    let threads = threads.map(|(nth, sentences)| {
+        let (go, wait) = channel::<()>();
+        let (tell, both) = (tell.clone(), both.clone());
+        std::thread::spawn(move || {
+            // The test may have failed and gone.
+            let tell = move |what| drop(tell.send((nth, what)));
+            let tell: std::sync::Arc<dyn Fn(Told) + Send + Sync> = std::sync::Arc::new(tell);
+            let run = || one_of_two(sentences, both, &tell, &wait);
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+            tell(Told::Ended(ran.is_ok()));
         });
-        let price = ran.iter().map(|(price, ..)| price).sum();
-        let freed = ran.iter().map(|(_, freed, _)| freed).sum();
-        let mut result = window.against(price, freed, &device);
-        result["stored"] = ran.into_iter().map(|(.., stored)| stored).collect();
-        result["prompt"] = "two at the same time".into();
-        result
+        go
     });
+    let threads: Vec<_> = threads.collect();
+    let mut at = ["the start"; 2];
+    // The next message of a thread that is more than a step.
+    let mut next = || loop {
+        match told.recv_timeout(STEP) {
+            Ok((nth, Told::Reached(step))) => {
+                println!("\nGLIMMER_TWO_LOADS thread {nth} is at {step}");
+                at[nth] = step;
+            }
+            Ok((nth, Told::Ended(false))) => panic!("thread {nth} failed; they were at {at:?}"),
+            Ok((_, message)) => return (message, at),
+            Err(_) => panic!("no news for {STEP:?}; the threads are at {at:?}"),
+        }
+    };
+    let mut ready = || match next() {
+        (Told::Ready(device), _) => device,
+        _ => panic!("a thread is ahead"),
+    };
+    let (device, _) = (ready(), ready());
+    let go = || threads.iter().for_each(|go| go.send(()).unwrap());
+    let ((ran, at), window) = window(&device, || {
+        go();
+        let mut answered = || match next() {
+            (Told::Answered(price, stored), at) => ((price, stored), at),
+            _ => panic!("a thread is ahead"),
+        };
+        let (first, _) = answered();
+        let (second, at) = answered();
+        ([first, second], at)
+    });
+    assert_eq!(at, [MET; 2], "the requests did not overlap");
+    let price = ran.iter().map(|(price, ..)| price).sum();
+    let mut result = window.against(price, window.held, &device);
+    result["stored"] = ran.into_iter().map(|(.., stored)| stored).collect();
     println!("\nGLIMMER_STREAMED_STORED {result}");
-    result
+    go();
+    for _ in 0..2 {
+        assert!(matches!(next().0, Told::Ended(true)));
+    }
+    assert!(result["margin_bytes"].as_i64().unwrap() >= 0, "{result}");
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::streamed_price::glimmer_two_streamed_loads_stay_within_the_sum_of_their_prices");
 }
 
 /// Measure every case of a build, without and with its draft and its adapter.
@@ -448,7 +538,10 @@ fn stays_within_its_price((name, mode, [target, draft, origin]): Build) {
         println!("\nGLIMMER_STREAMED_PRICE {result}");
     }
     assert!(failed.is_empty(), "no reading for {failed:?}");
-    assert!(over.is_empty(), "the pool grew beyond the price: {over:?}");
+    assert!(
+        over.is_empty(),
+        "the pool took more than the price: {over:?}"
+    );
 }
 
 #[test]
@@ -485,12 +578,14 @@ fn glimmer_streamed_builds_beside_stored_prefixes_stay_within_their_price() {
     assert!(results
         .iter()
         .any(|r| r["evicted_bytes"].as_u64() > Some(0)));
-    results.push(overlapping());
     results.extend(keep_prefixes(BF16, true, false));
     results.extend(keep_prefixes(INT4, true, true));
     let over = |result: &&Value| result["margin_bytes"].as_i64().unwrap() < 0;
     let over: Vec<_> = results.iter().filter(over).collect();
-    assert!(over.is_empty(), "the pool grew beyond the price: {over:?}");
+    assert!(
+        over.is_empty(),
+        "the pool took more than the price: {over:?}"
+    );
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::streamed_price::glimmer_streamed_builds_beside_stored_prefixes_stay_within_their_price");

@@ -1,8 +1,10 @@
 //! Whether a request stays inside its price beside the prefixes of several earlier ones.
 //!
-//! The rule was written before the run, and it is the one of admission: beyond what is in use after
-//! the evictions for a request, the pool holds at most the price of the request. Two requests that
-//! run at the same time may hold the sum of their prices. One case above its price fails the proof.
+//! The rule was written before the run, and it is the one of admission: after the evictions for a
+//! request, the pool takes at most the price of the request from the driver. Two requests that run at
+//! the same time may take the sum of their prices. One case above its price fails the proof.
+//! `margin_with_idle_bytes` counts the idle memory that the pool still held as taken by the request,
+//! as admission did before.
 use super::*;
 
 /// The prompts after each other. The cache has room for the prefixes of three, so later ones evict.
@@ -50,7 +52,7 @@ fn variants() -> [Case; 3] {
 }
 
 /// Admit `cases` one after the other, run them at the same time, and store their prefixes. Return
-/// what the pool held beyond the sum of their prices, if anything.
+/// what the pool took from the driver beyond the sum of their prices, if anything.
 fn judge(full: &FullWidth, model: &CausalLm, cases: &[Case], prefix: &mut PrefixCache) -> u64 {
     let (mut price, mut evicted) = (0, 0);
     for &case in cases {
@@ -95,20 +97,22 @@ fn judge(full: &FullWidth, model: &CausalLm, cases: &[Case], prefix: &mut Prefix
     let captures = cases.iter().map(|case| case.captures.len()).sum::<usize>();
     assert_eq!(seen.stored.len(), captures);
     assert!(prefix.resident_bytes() > earlier);
-    let held = measured.reserved_peak - measured.used;
+    let taken = measured.reserved_peak - measured.reserved;
+    let with_idle = measured.reserved_peak - measured.used;
     println!(
         "\nGLIMMER_STREAMED_STORED {}",
         serde_json::json!({"case": cases[0].name(),
             "prompts": cases.iter().map(|case| case.nth).collect::<Vec<_>>(),
             "earlier_prefix_bytes": earlier, "evicted_bytes": evicted,
-            "price_bytes": price, "pool_peak_bytes": held,
-            "margin_bytes": price as i64 - held as i64,
+            "price_bytes": price, "pool_growth_bytes": taken,
+            "margin_bytes": price as i64 - taken as i64,
+            "margin_with_idle_bytes": price as i64 - with_idle as i64,
             "used_before_bytes": measured.used, "idle_before_bytes": measured.reserved - measured.used,
-            "new_blocks": (measured.reserved_peak - measured.reserved) as f64 / POOL_STEP as f64,
+            "new_blocks": taken as f64 / POOL_STEP as f64,
             "live_peak_bytes": measured.live_peak, "ms": measured.ms,
             "stored": places(&seen.stored)})
     );
-    held.saturating_sub(price)
+    taken.saturating_sub(price)
 }
 
 /// Several prompts of 17,161 tokens after each other and two at the same time, on five layers of
@@ -147,7 +151,7 @@ fn glimmer_streamed_prefill_beside_stored_prefixes_stays_inside_its_price_on_cud
     });
     assert!(
         over.is_empty(),
-        "the pool held more than the price: {over:?}"
+        "the pool took more than the price: {over:?}"
     );
 
     #[cfg(feature = "model-inference-proof")]

@@ -35,6 +35,15 @@ pub(crate) fn release_idle(pool: &impl Pool) -> bool {
     pool.trim() && waited
 }
 
+/// [`release_idle`], but trim only while no scope in `open` keeps the memory of this device: a request
+/// that is running counts on it. `false` when nothing was handed back.
+pub(crate) fn release_unkept(pool: &impl Pool, open: &Open) -> bool {
+    let waited = pool.synchronize();
+    // Locked until after the trim, so that no scope opens in between.
+    let scopes = open.lock().unwrap_or_else(|e| e.into_inner());
+    !scopes.contains_key(&pool.device()) && pool.trim() && waited
+}
+
 /// The open scopes of each device: how many, and the threshold that the first one found.
 pub(crate) type Open = Mutex<BTreeMap<usize, (usize, u64)>>;
 
@@ -357,6 +366,28 @@ mod tests {
         fake.state.lock().unwrap().refuse = true;
         assert!(!release_idle(&fake), "the driver refused the trim");
         drop(kept);
+    }
+
+    /// Admission hands idle memory back, but not that of a request that is running.
+    #[test]
+    fn idle_memory_stays_while_a_scope_keeps_it() {
+        let (fake, open) = (Fake::default(), open());
+        fake.set_threshold(9);
+        fake.free(7);
+        assert!(release_unkept(&fake, open));
+        assert_eq!(fake.state.lock().unwrap().idle, 0);
+
+        let kept = Retention::begin(fake.clone(), open).unwrap();
+        fake.free(5);
+        assert!(!release_unkept(&fake, open));
+        let state = |fake: &Fake| {
+            let state = fake.state.lock().unwrap();
+            (state.pending, state.idle)
+        };
+        assert_eq!(state(&fake), ([0, 0], 5));
+        drop(kept);
+        assert!(release_unkept(&fake, open));
+        assert_eq!(fake.state.lock().unwrap().idle, 0);
     }
 
     #[test]

@@ -573,6 +573,34 @@ mod tests {
         assert_eq!(second, first, "the cached value, not a re-read");
     }
 
+    /// Two threads of one test load a model each, so both open a device at the same time.
+    #[test]
+    fn threads_that_share_the_cuda_test_lock_do_not_wait_for_it() {
+        use crate::decode::graph::{hold_cuda_test_lock, share_cuda_test_lock, try_cuda_test_lock};
+        use std::sync::mpsc::channel;
+        hold_cuda_test_lock();
+        let (opened, all_opened) = channel();
+        let (finish, finished): (Vec<_>, Vec<_>) = (0..2).map(|_| channel::<()>()).unzip();
+        for finished in finished {
+            let opened = opened.clone();
+            std::thread::spawn(move || {
+                share_cuda_test_lock();
+                hold_cuda_test_lock();
+                opened.send(()).unwrap();
+                // Neither ends before both have it.
+                let _ = finished.recv();
+            });
+        }
+        for _ in 0..2 {
+            let opened = all_opened.recv_timeout(std::time::Duration::from_secs(60));
+            opened.expect("a thread waits for the lock of its test");
+        }
+        drop(finish);
+        // The lock itself still keeps every other thread out.
+        let other = std::thread::spawn(|| try_cuda_test_lock().is_some());
+        assert!(!other.join().unwrap());
+    }
+
     /// sc-24140 feature-end review: a unit test opens a CUDA device only through `select_device`
     /// or `new_cuda_for_test`, both behind the CUDA test lock. A direct `Device::new_cuda` (or
     /// `new_cuda_with_stream`) anywhere else in `src/` could launch on the legacy stream while

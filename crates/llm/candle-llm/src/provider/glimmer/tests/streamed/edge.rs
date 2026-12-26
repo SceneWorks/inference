@@ -1,9 +1,10 @@
 //! Whether a request that admission accepts gets the memory that it needs.
 //!
-//! Admission accepts a request whose price is at most the memory that is free for the driver or idle
-//! in the pool. The least that such a request can have is a pool that holds no more than what is in
-//! use before it and its price. Each process has such a pool, rounded down to the step in which the
-//! pool grows, and runs one of [`CASES`] twice in it, with the requests before it.
+//! Admission accepts a request whose price is at most what the driver has after the pool has handed
+//! back the idle memory that it can. The least that such a request can have is a pool that can grow by
+//! its price. Each process has a pool that ends there, rounded down to the step in which it grows,
+//! and runs one of [`CASES`] twice in it, with the requests before it. The prefix that a case restores
+//! or that an earlier prompt stored is in the pool before its last request.
 //!
 //! The rule was written before the run: every process finishes, and its last request leaves the bits
 //! of resident layers. Before requests turned opportunistic reuse off, 2 of 30 processes with the
@@ -60,23 +61,38 @@ fn reference(name: &str, directory: &Path, device: &Device) {
     std::fs::write(directory.join(format!("{name}.bits")), left.concat()).unwrap();
 }
 
-/// Run `name` twice, check the bits of the second run, and return what was in use before it and its
-/// price.
-fn twice(name: &str, directory: &Path, device: &Device) -> (u64, u64) {
+/// Run `name` twice, check the bits of the second run, and return the size at which the pool held its
+/// price more than before it. A pool of `cap` bytes must leave it no more than that.
+fn twice(name: &str, cap: Option<u64>, directory: &Path, device: &Device) -> u64 {
     let full = FullWidth::new(device);
     let path = directory.join("model.safetensors");
     let mut model = streamed_from(&path, &full_width_config(), device);
     prepare(&mut model, case(name), false);
     let (price, _) = full.price(&model, case(name));
     let mut kept = full.warm(&model, case(name));
-    println!("\nGLIMMER_STREAMED_EDGE_WARM {name}");
-    let measured = full.measure(&model, case(name), &mut kept);
-    let margin = price as i64 - (measured.reserved_peak - measured.used) as i64;
-    println!("\nGLIMMER_STREAMED_EDGE_MARGIN {name} {margin}");
+    // As `FullWidth::measure` does it: the price does not cover the context of the draft.
+    let context = case(name)
+        .drafted
+        .then(|| full.context_from(case(name), &kept));
+    crate::device::release_idle_memory(device);
+    let held = MemPool::device_current(0).unwrap().reserved().unwrap();
+    let room = cap.map(|cap| cap - held);
+    let line = serde_json::json!({"case": name, "price_bytes": price, "room_bytes": room});
+    println!("\nGLIMMER_STREAMED_EDGE_WARM {line}");
+    assert!(
+        room <= Some(price),
+        "{name}: more room than admission asks for"
+    );
+    let measured = full.window(|| full.run_in(&model, case(name), context, &mut kept));
+    assert_eq!(measured.reserved, held);
+    let margin = |from| price as i64 - (measured.reserved_peak - from) as i64;
+    let line = serde_json::json!({"case": name, "margin_bytes": margin(held),
+        "margin_with_idle_bytes": margin(measured.used)});
+    println!("\nGLIMMER_STREAMED_EDGE_MARGIN {line}");
     let bits = full.left(measured.ran).concat();
     let expected = std::fs::read(directory.join(format!("{name}.bits"))).unwrap();
     assert!(bits == expected, "{name}: other bits");
-    (measured.used, price)
+    held + price
 }
 
 /// One process with a capped pool. It prints the pool if the case did not finish.
@@ -86,7 +102,7 @@ fn at_the_edge(id: &str, directory: &Path) {
     let cap = cap.parse().unwrap();
     cap_pool(cap);
     on_loaded_device(|device| {
-        let ran = std::panic::catch_unwind(|| twice(name, directory, device));
+        let ran = std::panic::catch_unwind(|| twice(name, Some(cap), directory, device));
         let pool = MemPool::device_current(0).unwrap();
         let peak = pool.reserved_high().unwrap();
         assert!(
@@ -104,9 +120,8 @@ fn at_the_edge(id: &str, directory: &Path) {
 
 /// Leave the size of the pool of [`at_the_edge`], from a process like it whose pool has no cap.
 fn uncapped(name: &str, directory: &Path, device: &Device) {
-    let (used, price) = twice(name, directory, device);
     let step = POOL_STEP as u64;
-    let cap = (used + price) / step * step;
+    let cap = twice(name, None, directory, device) / step * step;
     std::fs::write(directory.join(format!("{name}.cap")), cap.to_string()).unwrap();
 }
 

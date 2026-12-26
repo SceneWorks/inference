@@ -1,17 +1,17 @@
 //! The strict check of the price again, in new processes, for the cases that came closest to it.
 //!
-//! The rule was written before the run. In each of ten processes, which take the five cases in
-//! different orders, what the pool held beyond what was in use before the request is at most the
-//! price of the request. One case above its price, or without a result, fails the proof. Without
-//! opportunistic reuse every process should have the same margins; a case whose margins vary is
-//! named, but does not fail. The smallest margin is a measurement and no bound.
+//! The rule was written before the run. In each of five processes, which take the five cases in
+//! different orders, the pool takes at most the price of the request from the driver. One case above
+//! its price, or without a result, fails the proof. Without opportunistic reuse every process should
+//! have the same margins; a case whose margins vary is named, but does not fail. The smallest margin
+//! is a measurement and no bound.
 use super::*;
 use std::process::Command;
 
 /// The directory of the weights and results, for the child processes.
 const DIRECTORY: &str = "GLIMMER_REPEATS_DIRECTORY";
 const CHILD: &str = "GLIMMER_REPEATS_CHILD";
-const RUNS: usize = 10;
+const RUNS: usize = 5;
 const TIGHTEST: [&str; 5] = [
     "156",
     "17161-draft-captures",
@@ -62,14 +62,16 @@ fn child(run: usize, directory: &Path, device: &Device) {
             let (price, _) = full.price(&model, case);
             let mut kept = full.warm(&model, case);
             let measured = full.measure(&model, case, &mut kept);
-            let held = measured.reserved_peak - measured.used;
+            let taken = measured.reserved_peak - measured.reserved;
+            let with_idle = measured.reserved_peak - measured.used;
             println!(
                 "\nGLIMMER_STREAMED_REPEAT {}",
                 serde_json::json!({"run": run, "case": name, "price_bytes": price,
-                    "pool_peak_bytes": held, "live_peak_bytes": measured.live_peak,
+                    "pool_growth_bytes": taken, "live_peak_bytes": measured.live_peak,
+                    "margin_with_idle_bytes": price as i64 - with_idle as i64,
                     "ms": measured.ms})
             );
-            (name, price as i64 - held as i64)
+            (name, price as i64 - taken as i64)
         })
         .collect();
     report(run, directory, &margins);

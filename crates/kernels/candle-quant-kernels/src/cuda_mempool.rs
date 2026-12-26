@@ -322,21 +322,14 @@ pub fn reuse_in_order(device: &candle_core::Device) -> Option<ReuseInOrder> {
 /// earlier work freed, and the pool could not return that memory while they live. `false` off CUDA
 /// and when the driver refuses. It does not wait for other streams, which may be capturing a graph.
 pub fn release_idle(device: &candle_core::Device) -> bool {
-    let candle_core::Device::Cuda(device) = device else {
-        return false;
-    };
-    let context = device.cuda_stream().context().clone();
-    if context.bind_to_thread().is_err() {
-        return false;
-    }
-    let Some(pool) = i32::try_from(context.ordinal())
-        .ok()
-        .and_then(MemPool::device_current)
-    else {
-        return false;
-    };
-    let device = device.clone();
-    pool_retention::release_idle(&DevicePool { device, pool })
+    DevicePool::current(device).is_some_and(|pool| pool_retention::release_idle(&pool))
+}
+
+/// [`release_idle`], but only while no [`retain`] scope is open on `device`, whose request would have
+/// to get its memory from the driver again.
+pub fn release_unkept(device: &candle_core::Device) -> bool {
+    DevicePool::current(device)
+        .is_some_and(|pool| pool_retention::release_unkept(&pool, &RETAINING))
 }
 
 /// The shared `cuInit` + `cuDeviceGet` prologue of [`MemPool::device_current`] /
