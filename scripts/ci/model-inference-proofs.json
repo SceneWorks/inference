@@ -101018,6 +101018,89 @@
   },
   {
     "package": "candle-gen-moss-image",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "real_weights::moss_edit_peaks_stay_below_the_estimate",
+    "source": "crates/media/candle-gen/candle-gen-moss-image/tests/real_weights.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "flash-attn",
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "Published MOSS-Image SFT and MOSS-Image-Edit at their product pins; one 2048x2048 source rendered in the test, then edited at five output and reference sizes with fixed seeds, and once more without the fused attention kernel.",
+    "configuration_source": "crates/media/candle-gen/candle-gen-moss-image/tests/real_weights.rs::real_weights::moss_edit_peaks_stay_below_the_estimate",
+    "required_environment": [
+      "MOSS_EDIT_SNAPSHOT",
+      "MOSS_SFT_SNAPSHOT"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "MOSS_EDIT_SNAPSHOT",
+        "pin": "chinoll/Moss-Image-Edit@3be9c40037e1b89b17aa85ff6f8ee805872aa558"
+      },
+      {
+        "environment": "MOSS_SFT_SNAPSHOT",
+        "pin": "OpenMOSS-Team/MOSS-Image-SFT@fc5de0d56fc910cbca6f6625a70f5f582b26deb1"
+      }
+    ],
+    "device_witness": "Successful learned native Tensor boundary records actual candle-cuda, separately from host/default identity.",
+    "output_contract": "One source render and five complete 30-step edits from 1024x1024 to 2048x2048, plus a two-step edit on the materialized attention path; each sampled device peak stays below its admission estimate.",
+    "output_artifacts": [
+      "edit_peaks/source.png",
+      "edit_peaks/edit_1024_reference_512.png",
+      "edit_peaks/edit_1024_reference_1024.png",
+      "edit_peaks/edit_1536_reference_1536.png",
+      "edit_peaks/edit_2048_reference_512.png",
+      "edit_peaks/edit_2048_reference_2048.png",
+      "edit_peaks/edit_1536_reference_1536_materialized.png",
+      "edit_peaks/metrics.json"
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-moss-image/tests/real_weights.rs::real_weights::moss_edit_peaks_stay_below_the_estimate",
+      "requirements": [
+        {
+          "slot": "moss-actual-native-model-files",
+          "role": "model-weights",
+          "readers": [
+            "candle-gen-moss-image::loader::load_weights_cancellable"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "moss-actual-parsed-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "candle-gen-moss-image::text_encoder::tokenizer"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "candle-gen-moss-image",
     "target": "candle_gen_moss_image",
     "target_kind": "lib",
     "fqn": "transformer::edit::tests::nag_guides_video_rows_and_shares_references_with_both_branches",
