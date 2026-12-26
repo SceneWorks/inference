@@ -1,5 +1,6 @@
 """The fast policy route must report exactly what the unchanged policy script reports."""
 import ast
+import hashlib
 import json
 from pathlib import Path
 import random
@@ -15,6 +16,8 @@ ROOT = Path(__file__).resolve().parents[2]
 policy = fast.policy
 SEALED = ROOT / 'scripts/check_model_inference_policy.py'
 FAST = ROOT / 'scripts/ci/check_model_inference_policy_fast.py'
+# The policy script that the replacements were compared with.
+COMPARED = 'c6dbd89a5202da8b1fedc6ee790e3285ae6c51b3900881ce8bdd8a65fa7cf13f'
 
 IGNORE = '#[ignore = "' + policy.CANONICAL + '"]'
 CLEAN = ('#[test]\n' + IGNORE + '\nfn model_case() { model.forward(&x); '
@@ -56,6 +59,8 @@ VIOLATIONS = {
         {WORKFLOW: push('python3 driver.py'), 'driver.py': 'import helper\nhelper.start("bench")\n',
          'helper.py': 'import subprocess\ndef start(name):\n    subprocess.run(["target/release/" + name])\n'},
         'driver.py -> helper.py -> line 3 -> native driver: target/release/bench'),
+    'a .yaml workflow is checked too': (
+        {'.github/workflows/other.yaml': push('mystery-tool --go')}, 'unresolved command: mystery-tool'),
     'ordinary workflow runs an unresolved command': (
         {WORKFLOW: push('mystery-tool --go')}, 'unresolved command: mystery-tool'),
     'profile all needs no confirmation': (
@@ -101,6 +106,20 @@ class FastPolicyRoute(unittest.TestCase):
         names = ('b', 'a', 'c')
         _, _, stderr = self.both({f'.github/workflows/{name}.yml': push(f'tool-{name}') for name in names})
         self.assertEqual([line.split('.yml')[0] for line in stderr.splitlines()], sorted(names))
+
+    def test_a_workflow_that_cannot_be_checked_fails_both_routes(self):
+        for text in ('on: [push\n', ''):
+            with self.subTest(text), tempfile.TemporaryDirectory() as folder:
+                self.tree(folder, {WORKFLOW: text})
+                for script in (SEALED, FAST):
+                    result = subprocess.run([sys.executable, str(script), folder], capture_output=True, encoding='utf-8')
+                    self.assertNotEqual(result.returncode, 0, script.name)
+                    self.assertNotIn('routing OK', result.stdout)
+
+    def test_the_policy_script_is_the_one_that_was_compared(self):
+        digest = hashlib.sha256(SEALED.read_bytes().replace(b'\r\n', b'\n')).hexdigest()
+        self.assertEqual(digest, COMPARED, 'The policy script changed. Carry the change into the replacements of '
+                         'check_model_inference_policy_fast.py, compare both scripts on this checkout, then update COMPARED.')
 
     def test_ordinary_ci_may_run_the_fast_route(self):
         graph = policy.RunGraph(ROOT)
