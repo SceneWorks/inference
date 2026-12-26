@@ -6047,7 +6047,7 @@ jobs:
       - name: Fetch prebuilt MLX (sc-21382)
         run: source scripts/ci/real-weights/h3-pruned-hosted-metal/fetch-prebuilt-mlx-sc-21382.sh
       - name: Cache Cargo and MLX native build
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           cache-bin: "false"
       - name: Check H3 precise pruned projection on hosted Metal (manual)
@@ -6092,7 +6092,7 @@ jobs:
       # No `save-if: main`: this lane is manual and never runs on `main`. `cache-bin: "false"` is
       # mandatory on the persistent Mac for the rust-cache/rustup reason documented on `macos-nax`.
       - name: Cache Cargo and MLX native build
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           cache-bin: "false"
       - name: Prove W4A8 native arithmetic against the external fixture
@@ -6227,7 +6227,7 @@ jobs:
         shell: powershell
         run: . ./scripts/ci/real-weights/synthetic-w4a8-cuda/bind-h3-synthetic-proof-to-physical-gpu0-by-uuid.ps1
       - name: Cache Cargo and CUDA objects
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           cache-bin: "false"
           cache-targets: "false"
@@ -6305,7 +6305,7 @@ jobs:
       - name: Use the dev-host build slot
         shell: powershell
         run: ./scripts/ci/dev-host-slot.ps1
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           cache-bin: "false"
           cache-targets: "false"
