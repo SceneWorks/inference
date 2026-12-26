@@ -3,6 +3,8 @@
 //! The rule was written before the run, and it is the one of admission: beyond what is in use after
 //! the evictions for a request, the pools hold at most the price of the request. Two requests that
 //! run at the same time may hold the sum of their prices. One case above its price fails the proof.
+//! What the pools hold is the sum of their peaks, and `margin_together_bytes` counts the most that
+//! they held at one moment, which can be less.
 use super::*;
 
 /// The prompts after each other. The cache has room for the prefixes of three, so later ones evict.
@@ -106,6 +108,7 @@ fn judge(full: &FullWidth, model: &CausalLm, cases: &[Case], prefix: &mut Prefix
             "earlier_prefix_bytes": earlier, "evicted_bytes": evicted,
             "price_bytes": price, "pool_peak_bytes": held,
             "margin_bytes": price as i64 - held as i64,
+            "margin_together_bytes": (price + measured.used) as i64 - measured.together as i64,
             "used_before_bytes": measured.used, "idle_before_bytes": measured.reserved - measured.used,
             "prefix_pool_bytes": full.lasting.pool().bytes().unwrap().reserved,
             "prefix_pool_peak_bytes": measured.lasting_peak,

@@ -10,10 +10,10 @@
 //! every build, without and with its adapter, are a short and a long prompt and another long one
 //! right after it, whose prefixes stay, all also with its draft. Without a draft there are also two
 //! long prompts that run as one group and a prompt with an image. Another proof answers
-//! more long prompts than the prefix cache has room for, and two at the same time. A prefix that is evicted
+//! more long prompts than the prefix cache has room for, and one more two at the same time. A prefix that is evicted
 //! to admit a request is no longer in use before it, and two requests may hold the sum of their
 //! prices.
-use super::streamed::{only_prefixes_are_stored, stored::places};
+use super::streamed::{held_together, only_prefixes_are_stored, stored::places};
 use super::*;
 use crate::primitives::{kv_cache::interrupt, lasting::LastingMemory};
 use candle_quant_kernels::cuda_mempool::{device_memory, release_idle, MemPool};
@@ -126,7 +126,9 @@ struct Window {
     /// What was in use before in the pool of the device.
     used: u64,
     reserved: u64,
+    /// The sum of the peaks of the pools, and the most that they held at one moment.
     reserved_peak: u64,
+    together: u64,
     live_peak: u64,
     /// What the pools of stored prefixes held before, and the most that they held.
     prefix_pools: (u64, u64),
@@ -151,7 +153,7 @@ fn window<T>(device: &Device, prefixes: &[Prefixes], run: impl FnOnce() -> T) ->
         assert!(pool.pool().reset_high_water());
     }
     let started = std::time::Instant::now();
-    let out = run();
+    let (out, together) = held_together(prefixes, run);
     let stored: Vec<_> = prefixes
         .iter()
         .map(|pool| pool.pool().bytes().unwrap())
@@ -163,6 +165,7 @@ fn window<T>(device: &Device, prefixes: &[Prefixes], run: impl FnOnce() -> T) ->
         reserved: before["reserved_bytes"].as_u64().unwrap() + kept,
         before,
         reserved_peak: pool.reserved_high().unwrap().max(pool.reserved().unwrap()) + stored_peak,
+        together,
         prefix_pools: (kept, stored_peak),
         live_peak: pool.used_high().unwrap() + stored_peak,
         seconds: started.elapsed().as_secs(),
@@ -182,7 +185,9 @@ impl Window {
             "new_blocks": (self.reserved_peak - self.reserved) as f64 / f64::from(32 << 20),
             "prefix_pool_bytes": self.prefix_pools,
             "live_peak_bytes": self.live_peak - used,
-            "margin_bytes": price as i64 - grew as i64, "seconds": self.seconds})
+            "margin_bytes": price as i64 - grew as i64,
+            "margin_together_bytes": (price + used) as i64 - self.together as i64,
+            "seconds": self.seconds})
     }
 }
 
@@ -401,67 +406,139 @@ fn keep_prefixes(
     results
 }
 
+/// How long each of two threads may take for a load, or for a request. Alone, one request with a long
+/// prompt takes two minutes.
+const STEP: std::time::Duration = std::time::Duration::from_secs(900);
+
+/// What the thread of one load tells the test.
+enum Told {
+    Reached(&'static str),
+    /// The device and the pool of the prefixes of a load that has answered its first prompt.
+    Ready(Device, Prefixes),
+    /// The price of the second request, what the pool of the prefixes held after the evictions for
+    /// it, and the prefixes that it stored.
+    Answered(u64, u64, Value),
+    /// The end of the thread: whether it did all of its work.
+    Ended(bool),
+}
+
+/// Load the BF16 build and answer two prompts, the second one when `wait` says so and at the same
+/// time as the other thread. Keep the model until `wait` says that everything has been read.
+fn one_of_two(
+    [first, second]: [&str; 2],
+    both: std::sync::Arc<std::sync::Barrier>,
+    tell: &std::sync::Arc<dyn Fn(Told) + Send + Sync>,
+    wait: &std::sync::mpsc::Receiver<()>,
+) {
+    crate::decode::graph::share_cuda_test_lock();
+    tell(Told::Reached("the load"));
+    let provider = load(BF16.1, &folder(BF16.2[0]), None, None);
+    let [first, second] = [first, second].map(|sentence| long(&provider, sentence, false));
+    tell(Told::Reached("the first request"));
+    provider.generate(&first, &mut |_| {}).unwrap();
+    let pool = prefix_pool(&provider);
+    tell(Told::Ready(device_of(&provider), pool.clone()));
+    wait.recv().unwrap();
+    tell(Told::Reached("the second request"));
+    // Both write their first K/V together, so neither prefill ends before the other has begun.
+    let mut met = false;
+    let told = tell.clone();
+    let meet = move || {
+        if !std::mem::replace(&mut met, true) {
+            both.wait();
+            told(Told::Reached(MET));
+        }
+        Ok(())
+    };
+    let run = || provider.generate(&second, &mut |_| {}).unwrap();
+    let (_, seen) = crate::glimmer_witness::capture(|| interrupt::writes(meet, run));
+    let stored = places(&seen.stored);
+    tell(Told::Answered(
+        seen.admitted.unwrap(),
+        seen.earlier.1,
+        stored,
+    ));
+    wait.recv().unwrap();
+    only_prefixes_are_stored(&*pool, &provider.prefix_cache());
+    drop(pool);
+    release(provider);
+}
+
+/// The step in which both threads are in their second prefill.
+const MET: &str = "the K/V of the second request beside the other thread";
+
 /// Two loads of the BF16 build, each beside the prefix of a first long prompt, answer another one at
 /// the same time. Each has a thread of its own, because the type of a provider allows no other
 /// thread to use it: requests to one provider cannot overlap.
-fn overlapping() -> Value {
+///
+/// A thread that fails or hangs fails the test: nothing here waits for a thread without a limit.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn glimmer_two_streamed_loads_stay_within_the_sum_of_their_prices() {
     use std::sync::mpsc::channel;
-    // Both write their first K/V together, so neither prefill ends before the other has begun.
+    // The threads open their devices under the lock of this one.
+    crate::decode::graph::hold_cuda_test_lock();
+    let (tell, told) = channel();
     let both = std::sync::Arc::new(std::sync::Barrier::new(2));
-    let result = std::thread::scope(|scope| {
-        let (ready, all_ready) = channel();
-        let (done, all_done) = channel();
-        let start = |sentences: [&'static str; 2]| {
-            let (go, wait) = channel::<()>();
-            let (ready, done, both) = (ready.clone(), done.clone(), both.clone());
-            scope.spawn(move || {
-                let provider = load(BF16.1, &folder(BF16.2[0]), None, None);
-                let [first, second] = sentences.map(|sentence| long(&provider, sentence, false));
-                provider.generate(&first, &mut |_| {}).unwrap();
-                let pool = prefix_pool(&provider);
-                ready.send((device_of(&provider), pool)).unwrap();
-                wait.recv().unwrap();
-                let run = || provider.generate(&second, &mut |_| {}).unwrap();
-                let mut met = false;
-                let meet = move || {
-                    if !std::mem::replace(&mut met, true) {
-                        both.wait();
-                    }
-                    Ok(())
-                };
-                let (_, seen) = crate::glimmer_witness::capture(|| interrupt::writes(meet, run));
-                let price = seen.admitted.unwrap();
-                done.send((price, seen.earlier.1, places(&seen.stored)))
-                    .unwrap();
-                wait.recv().unwrap();
-                only_prefixes_are_stored(&*prefix_pool(&provider), &provider.prefix_cache());
-                // Keep the model until the other end is gone, after the reading.
-                assert!(wait.recv().is_err());
-                release(provider);
-            });
-            go
-        };
-        let [a, b, c, ..] = OTHER_SENTENCES;
-        let threads = [start([SENTENCE, a]), start([b, c])];
-        // An error here is a thread that failed.
-        drop((ready, done));
-        let (device, pool) = all_ready.recv().unwrap();
-        let pools = [pool, all_ready.recv().unwrap().1];
-        let go = || threads.iter().for_each(|go| go.send(()).unwrap());
-        let (ran, window) = window(&device, &pools, || {
-            go();
-            [all_done.recv().unwrap(), all_done.recv().unwrap()]
+    let [a, b, c, ..] = OTHER_SENTENCES;
+    let threads = [[SENTENCE, a], [b, c]].into_iter().enumerate();
+    let threads = threads.map(|(nth, sentences)| {
+        let (go, wait) = channel::<()>();
+        let (tell, both) = (tell.clone(), both.clone());
+        std::thread::spawn(move || {
+            // The test may have failed and gone.
+            let tell = move |what| drop(tell.send((nth, what)));
+            let tell: std::sync::Arc<dyn Fn(Told) + Send + Sync> = std::sync::Arc::new(tell);
+            let run = || one_of_two(sentences, both, &tell, &wait);
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+            tell(Told::Ended(ran.is_ok()));
         });
-        let price = ran.iter().map(|(price, ..)| price).sum();
-        let kept = ran.iter().map(|(_, kept, ..)| kept).sum();
-        let mut result = window.against(price, kept, &device);
-        go();
-        result["stored"] = ran.into_iter().map(|(.., stored)| stored).collect();
-        result["prompt"] = "two at the same time".into();
-        result
+        go
     });
+    let threads: Vec<_> = threads.collect();
+    let mut at = ["the start"; 2];
+    // The next message of a thread that is more than a step.
+    let mut next = || loop {
+        match told.recv_timeout(STEP) {
+            Ok((nth, Told::Reached(step))) => {
+                println!("\nGLIMMER_TWO_LOADS thread {nth} is at {step}");
+                at[nth] = step;
+            }
+            Ok((nth, Told::Ended(false))) => panic!("thread {nth} failed; they were at {at:?}"),
+            Ok((_, message)) => return (message, at),
+            Err(_) => panic!("no news for {STEP:?}; the threads are at {at:?}"),
+        }
+    };
+    let mut ready = || match next() {
+        (Told::Ready(device, pool), _) => (device, pool),
+        _ => panic!("a thread is ahead"),
+    };
+    let ((device, first), (_, second)) = (ready(), ready());
+    let go = || threads.iter().for_each(|go| go.send(()).unwrap());
+    let ((ran, at), window) = window(&device, &[first, second], || {
+        go();
+        let mut answered = || match next() {
+            (Told::Answered(price, kept, stored), at) => ((price, kept, stored), at),
+            _ => panic!("a thread is ahead"),
+        };
+        let (first, _) = answered();
+        let (second, at) = answered();
+        ([first, second], at)
+    });
+    assert_eq!(at, [MET; 2], "the requests did not overlap");
+    let price = ran.iter().map(|(price, ..)| price).sum();
+    let kept = ran.iter().map(|(_, kept, _)| kept).sum();
+    let mut result = window.against(price, kept, &device);
+    result["stored"] = ran.into_iter().map(|(.., stored)| stored).collect();
     println!("\nGLIMMER_STREAMED_STORED {result}");
-    result
+    go();
+    for _ in 0..2 {
+        assert!(matches!(next().0, Told::Ended(true)));
+    }
+    assert!(result["margin_bytes"].as_i64().unwrap() >= 0, "{result}");
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::streamed_price::glimmer_two_streamed_loads_stay_within_the_sum_of_their_prices");
 }
 
 /// Measure every case of a build, without and with its draft and its adapter.
@@ -531,7 +608,6 @@ fn glimmer_streamed_builds_beside_stored_prefixes_stay_within_their_price() {
     assert!(results
         .iter()
         .any(|r| r["evicted_bytes"].as_u64() > Some(0)));
-    results.push(overlapping());
     results.extend(keep_prefixes(BF16, true, false));
     results.extend(keep_prefixes(INT4, true, true));
     let over = |result: &&Value| result["margin_bytes"].as_i64().unwrap() < 0;

@@ -325472,7 +325472,7 @@
       "cuda",
       "model-inference-proof"
     ],
-    "fixture_identity": "The pinned builds of Muse Glimmer 1.5 30B with streamed layers: BF16 without and with its DFlash2 draft, and W4A16 with INT4 K/V, its draft and its adapter fixture. Each answers four different prompts of at least 17,161 tokens after each other, whose prefixes stay in the prefix cache of the product. Two loads of the BF16 build in two threads also answer one such prompt each at the same time, beside the prefix of an earlier one.",
+    "fixture_identity": "The pinned builds of Muse Glimmer 1.5 30B with streamed layers: BF16 without and with its DFlash2 draft, and W4A16 with INT4 K/V, its draft and its adapter fixture. Each answers four different prompts of at least 17,161 tokens after each other, whose prefixes stay in the prefix cache of the product.",
     "configuration_source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed_price.rs::provider::glimmer::tests::streamed_price::glimmer_streamed_builds_beside_stored_prefixes_stay_within_their_price",
     "required_environment": [
       "GLIMMER_BF16_DIR",
@@ -325499,7 +325499,7 @@
       }
     ],
     "device_witness": "Learned projection output on the CUDA device in the requests to every loaded build",
-    "output_contract": "Exactly one successful libtest summary and one late BODY. 13 GLIMMER_STREAMED_STORED lines: four for each of the three builds and one for the two requests at the same time. The fourth prompt of the BF16 build without a draft evicts the first prefix, and no request restores one. In every case the pool of the device and that of the prefixes together grow by at most the price, or the sum of the two prices, beyond what was in use before and was not evicted.",
+    "output_contract": "Exactly one successful libtest summary and one late BODY. 12 GLIMMER_STREAMED_STORED lines: four for each of the three builds. The fourth prompt of the BF16 build without a draft evicts the first prefix, and no request restores one. In every case the pool of the device and that of the prefixes together grow by at most the price beyond what was in use before and was not evicted.",
     "input_contract": {
       "fixture_kind": "external",
       "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed_price.rs::provider::glimmer::tests::streamed_price::glimmer_streamed_builds_beside_stored_prefixes_stay_within_their_price",
@@ -325510,6 +325510,84 @@
           "readers": [
             "candle-llm::models::block_draft::BlockDraft::load_glimmer",
             "candle-llm::models::block_draft::DraftSource::open_glimmer_shard",
+            "candle-llm::primitives::Weights::from_dir",
+            "candle-llm::primitives::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "core-llm::tokenizer::Tokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-config",
+          "role": "artifact-input",
+          "readers": [
+            "crates/llm/candle-llm/src/provider.rs::read_json::std::fs::read_to_string@267613"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "provider::glimmer::tests::streamed_price::glimmer_two_streamed_loads_stay_within_the_sum_of_their_prices",
+    "source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed_price.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "The pinned BF16 build of Muse Glimmer 1.5 30B with streamed layers, loaded twice in two threads of one process. Each load answers a prompt of at least 17,161 tokens and then, at the same time as the other, a different one beside the stored prefix of the first.",
+    "configuration_source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed_price.rs::provider::glimmer::tests::streamed_price::glimmer_two_streamed_loads_stay_within_the_sum_of_their_prices",
+    "required_environment": [
+      "GLIMMER_BF16_DIR"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "GLIMMER_BF16_DIR",
+        "pin": "meta-models/Muse-Glimmer-1.5-30B@4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa"
+      }
+    ],
+    "device_witness": "Learned projection output on the CUDA device in the requests to every loaded build",
+    "output_contract": "Exactly one successful libtest summary and one late BODY. One GLIMMER_STREAMED_STORED line and a GLIMMER_TWO_LOADS line for every step of a thread. Both requests write their first K/V together. The pool of the device and those of the prefixes together grow by at most the sum of the two prices beyond what was in use before and was not evicted. The test waits for at most 15 minutes for the next step.",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed_price.rs::provider::glimmer::tests::streamed_price::glimmer_two_streamed_loads_stay_within_the_sum_of_their_prices",
+      "requirements": [
+        {
+          "slot": "sealed-model-shards",
+          "role": "model-weights",
+          "readers": [
             "candle-llm::primitives::Weights::from_dir",
             "candle-llm::primitives::Weights::from_file"
           ],

@@ -635,6 +635,41 @@ pub(super) fn only_prefixes_are_stored(lasting: &dyn LastingMemory, prefix: &Pre
     assert!(held.reserved <= most, "{held:?} for {blocks} more blocks");
 }
 
+/// Run `run` and return the most that the pool of the device and `lasting` held at one moment, read
+/// every millisecond. Their own peaks can lie apart: idle memory of the first goes back to the
+/// driver before a prefix takes some of the second.
+#[cfg(feature = "cuda")]
+pub(super) fn held_together<T>(
+    lasting: &[std::sync::Arc<dyn LastingMemory>],
+    run: impl FnOnce() -> T,
+) -> (T, u64) {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    struct End<'a>(&'a AtomicBool);
+    impl Drop for End<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Relaxed);
+        }
+    }
+    let ended = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let most = scope.spawn(|| {
+            let pool = MemPool::device_current(0).unwrap();
+            let mut most = 0;
+            while !ended.load(Relaxed) {
+                let kept = lasting.iter().map(|l| l.pool().bytes().unwrap().reserved);
+                most = most.max(kept.sum::<u64>() + pool.reserved().unwrap());
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            most
+        });
+        let ran = {
+            let _end = End(&ended);
+            run()
+        };
+        (ran, most.join().unwrap())
+    })
+}
+
 /// The prompts of one length that share no prefix.
 #[cfg(feature = "cuda")]
 const PROMPTS: usize = 7;
@@ -815,6 +850,8 @@ struct Measured<T = Ran> {
     reserved_peak: u64,
     /// The part of `reserved_peak` that the pool of the prefixes held.
     lasting_peak: u64,
+    /// The most that both pools held at one moment.
+    together: u64,
     live_peak: u64,
     ms: u64,
 }
@@ -1040,7 +1077,7 @@ impl FullWidth {
         let live = pool.used().unwrap() + kept.used;
         assert!(pool.reset_high_water() && lasting.reset_high_water());
         let started = std::time::Instant::now();
-        let ran = run();
+        let (ran, together) = held_together(std::slice::from_ref(&self.lasting), run);
         self.device.synchronize().unwrap();
         let ms = started.elapsed().as_millis() as u64;
         let lasting = lasting.bytes().unwrap();
@@ -1056,6 +1093,7 @@ impl FullWidth {
             reserved,
             reserved_peak,
             lasting_peak,
+            together,
             live_peak,
             ms,
         }
