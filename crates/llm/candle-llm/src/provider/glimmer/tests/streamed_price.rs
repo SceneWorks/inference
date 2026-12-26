@@ -15,7 +15,7 @@
 //! prices.
 use super::streamed::{only_prefixes_are_stored, stored::places};
 use super::*;
-use crate::primitives::lasting::LastingMemory;
+use crate::primitives::{kv_cache::interrupt, lasting::LastingMemory};
 use candle_quant_kernels::cuda_mempool::{device_memory, release_idle, MemPool};
 use core_llm::adapter::glimmer::Projection;
 use serde_json::json;
@@ -405,13 +405,15 @@ fn keep_prefixes(
 /// the same time. Each has a thread of its own, because the type of a provider allows no other
 /// thread to use it: requests to one provider cannot overlap.
 fn overlapping() -> Value {
-    use std::{sync::mpsc::channel, time::Instant};
+    use std::sync::mpsc::channel;
+    // Both write their first K/V together, so neither prefill ends before the other has begun.
+    let both = std::sync::Arc::new(std::sync::Barrier::new(2));
     let result = std::thread::scope(|scope| {
         let (ready, all_ready) = channel();
         let (done, all_done) = channel();
         let start = |sentences: [&'static str; 2]| {
             let (go, wait) = channel::<()>();
-            let (ready, done) = (ready.clone(), done.clone());
+            let (ready, done, both) = (ready.clone(), done.clone(), both.clone());
             scope.spawn(move || {
                 let provider = load(BF16.1, &folder(BF16.2[0]), None, None);
                 let [first, second] = sentences.map(|sentence| long(&provider, sentence, false));
@@ -420,11 +422,16 @@ fn overlapping() -> Value {
                 ready.send((device_of(&provider), pool)).unwrap();
                 wait.recv().unwrap();
                 let run = || provider.generate(&second, &mut |_| {}).unwrap();
-                let started = Instant::now();
-                let (_, seen) = crate::glimmer_witness::capture(run);
-                let time = (started, Instant::now());
+                let mut met = false;
+                let meet = move || {
+                    if !std::mem::replace(&mut met, true) {
+                        both.wait();
+                    }
+                    Ok(())
+                };
+                let (_, seen) = crate::glimmer_witness::capture(|| interrupt::writes(meet, run));
                 let price = seen.admitted.unwrap();
-                done.send((price, seen.earlier.1, places(&seen.stored), time))
+                done.send((price, seen.earlier.1, places(&seen.stored)))
                     .unwrap();
                 wait.recv().unwrap();
                 only_prefixes_are_stored(&*prefix_pool(&provider), &provider.prefix_cache());
@@ -445,17 +452,11 @@ fn overlapping() -> Value {
             go();
             [all_done.recv().unwrap(), all_done.recv().unwrap()]
         });
-        // Each admission, prefill and answer lies between the two times.
-        let [a, b] = [&ran[0].3, &ran[1].3];
-        let together = a.1.min(b.1).saturating_duration_since(a.0.max(b.0));
-        let longest = (a.1 - a.0).max(b.1 - b.0);
-        assert!(together * 2 > longest, "{together:?} of {longest:?}");
         let price = ran.iter().map(|(price, ..)| price).sum();
         let kept = ran.iter().map(|(_, kept, ..)| kept).sum();
         let mut result = window.against(price, kept, &device);
         go();
-        result["together_ms"] = (together.as_millis() as u64).into();
-        result["stored"] = ran.into_iter().map(|(.., stored, _)| stored).collect();
+        result["stored"] = ran.into_iter().map(|(.., stored)| stored).collect();
         result["prompt"] = "two at the same time".into();
         result
     });
