@@ -30,7 +30,7 @@
 use mlx_layers::KernelLaunch;
 use mlx_rs::fast::MetalKernel;
 use mlx_rs::ops::indexing::{take_along_axis, TryIndexOp};
-use mlx_rs::ops::{add, argpartition_axis, concatenate_axis, matmul, multiply, sort_axis, tanh};
+use mlx_rs::ops::{add, argpartition_axis, concatenate_axis, multiply, sort_axis, tanh};
 use mlx_rs::{Array, Dtype, Stream};
 use std::sync::OnceLock;
 
@@ -824,10 +824,20 @@ impl DFlash2Draft {
         #[cfg(all(test, feature = "model-inference-proof"))]
         crate::provider::glimmer_draft_proof::selector(&hidden);
         let weighted = multiply(&gather(&self.predecessor, &senders)?, &hidden)?;
-        let edges = matmul(&weighted, &gather(&self.successor, cand)?.swap_axes(1, 2)?)?;
+        let edges = edge_scores(&weighted, &gather(&self.successor, cand)?)?;
         let table = add(&edges, &unary.expand_dims(1)?)?;
         Ok(table)
     }
+}
+
+/// The products `[n, K, K]` of the FP32 sender rows `weighted` and candidate rows `successor`, both
+/// `[n, K, R]`. MLX's matrix product keeps only 10 fraction bits of its FP32 operands on an M5, so
+/// each sum is one row of a matrix-vector product, which adds in FP32 on every Mac.
+fn edge_scores(weighted: &Array, successor: &Array) -> Result<Array> {
+    Ok(mlx_layers::strict_training::matmul_fp32(
+        weighted,
+        &successor.swap_axes(1, 2)?,
+    )?)
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ use super::*;
 use crate::models::dspine::tests::TINY_VOCAB;
 use crate::models::BlockDraft;
 use crate::primitives::sampler::{SplitMix64, TokenRng};
+use mlx_rs::ops::matmul;
 
 /// A DFlash2 config shaped like `Qwen3.8-27B-DFlash2` at toy size over the tiny target: two
 /// non-causal sliding layers reading target layers 0 and 2, two-tap convolutions over 16-channel
@@ -1095,6 +1096,59 @@ fn split_block_rows_on_metal_round_once() {
             let got = decode_kernels::block_rows(&x, &w).unwrap().unwrap();
             assert_eq!(got.shape(), &[1, rows, 48]);
             assert_eq!(bits(&got), bits(&(ROUNDS_ONCE.kernel)(&x, &w)), "{rows}");
+        }
+    });
+}
+
+/// SW-7690: the selector's sums keep FP32 on every Mac. The operands have 23 fraction bits, of which
+/// MLX's matrix product drops 13 on an M5. One rounding of each product and of each addition allows
+/// `256 * 2^-24` of the sum of the magnitudes, a quarter of what the native proof allows.
+#[test]
+fn selector_edges_on_metal_keep_fp32() {
+    if crate::test_device::without_metal() {
+        return;
+    }
+    mlx_rs::with_new_default_stream(Stream::gpu(), || {
+        let (k, r) = (16, 256);
+        for n in [1, 7, 15] {
+            let mut rng = SplitMix64::new(n as u64);
+            let mut draw = || -> Vec<f32> {
+                (0..n * k * r)
+                    .map(|_| {
+                        let sign = (rng.next_f32() < 0.5) as u32;
+                        let low = (rng.next_f32() * 8192.0) as u32;
+                        let high = (rng.next_f32() * 1024.0) as u32;
+                        f32::from_bits(sign << 31 | 127 << 23 | high << 13 | low)
+                    })
+                    .collect()
+            };
+            let (weighted, successor) = (draw(), draw());
+            let shape = [n as i32, k as i32, r as i32];
+            let [a, b] = [&weighted, &successor].map(|v| Array::from_slice(v, &shape));
+            let got = edge_scores(&a, &b).unwrap();
+            assert_eq!(got.shape(), &[n as i32, k as i32, k as i32]);
+            let got = crate::primitives::contiguous(&got).unwrap();
+            let worst = got
+                .as_slice::<f32>()
+                .iter()
+                .enumerate()
+                .map(|(at, &got)| {
+                    let (row, sender, candidate) = (at / (k * k), at / k % k, at % k);
+                    let line = |v: &[f32], i: usize| v[(row * k + i) * r..][..r].to_vec();
+                    let (mut sum, mut size) = (0f64, 0f64);
+                    for (x, y) in line(&weighted, sender)
+                        .iter()
+                        .zip(line(&successor, candidate))
+                    {
+                        let product = f64::from(*x) * f64::from(y);
+                        sum += product;
+                        size += product.abs();
+                    }
+                    (f64::from(got) - sum).abs() / (size * r as f64 * 2f64.powi(-24))
+                })
+                .fold(0f64, f64::max);
+            println!("selector edges n={n}: {worst:.3e} of the FP32 bound");
+            assert!(worst <= 1.0, "n={n}: {worst} of the FP32 bound");
         }
     });
 }
