@@ -272,6 +272,17 @@ impl Anchor {
     }
 }
 
+/// Every reply names its speculative selection, explicit ones included. Only a selection that
+/// `auto` made, or that moved during the reply, differs from the request's fixed setting.
+fn adapted(report: &core_llm::AdaptiveSpeculativeReport) -> bool {
+    report.adaptive
+        || report.depth_changes != 0
+        || report.proposer_switches != 0
+        || report.lookup_cascade_steps != 0
+        || (report.initial_proposer, report.initial_depth)
+            != (report.final_proposer, report.final_depth)
+}
+
 /// Preserve the existing conversation receipt schema. The explicit terminal
 /// anchor alone requires the settled speculative depth and dedicated draft path.
 impl core_llm_testkit::conversations::ConversationRequestGuard for &Anchor {
@@ -300,7 +311,7 @@ impl core_llm_testkit::conversations::ConversationRequestGuard for &Anchor {
     ) -> Result<(), String> {
         let report = report.ok_or("missing actual Glimmer decode report")?;
         if report.speculative_demoted_at.is_some()
-            || report.adaptive_speculative.is_some()
+            || report.adaptive_speculative.as_ref().is_some_and(adapted)
             || !report.fallbacks.is_empty()
         {
             return Err(
@@ -334,5 +345,75 @@ impl core_llm_testkit::conversations::ConversationRequestGuard for &Anchor {
             .as_ref()
             .map(|d| json!({"source": d.source, "format": d.format, "precision": d.precision})));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_llm::{AdaptiveSpeculativeReport, DecodeReport, ProposerKind};
+    use core_llm_testkit::conversations::ConversationRequestGuard;
+
+    fn anchor(draft: bool) -> Anchor {
+        let mut spec = LoadSpec::dense("snapshot");
+        spec.block_draft_source = draft.then(|| "draft".to_string());
+        Anchor {
+            spec,
+            mode: endpoint_mode(Variant::Bf16, false),
+            build: Variant::Bf16,
+            endpoint: "resident".into(),
+            repository: String::new(),
+            revision: String::new(),
+            config_sha256: String::new(),
+            adapter_digest: None,
+        }
+    }
+
+    fn reply(draft: bool, adaptive: Option<AdaptiveSpeculativeReport>) -> DecodeReport {
+        DecodeReport {
+            proposer: if draft {
+                ProposerKind::BlockDraft
+            } else {
+                ProposerKind::None
+            },
+            draft_tokens: draft.then_some(DRAFT_DEPTH),
+            proposed_tokens: if draft { 16 } else { 0 },
+            adaptive_speculative: adaptive,
+            ..Default::default()
+        }
+    }
+
+    fn recorded(draft: bool, report: &DecodeReport) -> Result<(), String> {
+        (&anchor(draft)).record_decode(Some(report), &mut json!({"decode": {}}))
+    }
+
+    /// Both backends attach a selection report to every reply, so its presence is no refusal.
+    #[test]
+    fn a_reply_at_the_fixed_setting_is_recorded_and_an_adapted_one_refused() {
+        for (draft, proposer, depth) in [
+            (false, ProposerKind::None, 0),
+            (true, ProposerKind::BlockDraft, DRAFT_DEPTH),
+        ] {
+            let explicit = AdaptiveSpeculativeReport::explicit(proposer, depth, None, None);
+            recorded(draft, &reply(draft, Some(explicit.clone()))).unwrap();
+            let adapted: [fn(&mut AdaptiveSpeculativeReport); 5] = [
+                |r| r.adaptive = true,
+                |r| r.depth_changes = 1,
+                |r| r.proposer_switches = 1,
+                |r| r.lookup_cascade_steps = 1,
+                |r| r.final_depth += 1,
+            ];
+            for change in adapted {
+                let mut report = explicit.clone();
+                change(&mut report);
+                assert!(recorded(draft, &reply(draft, Some(report))).is_err());
+            }
+            let mut fell_back = reply(draft, Some(explicit.clone()));
+            fell_back.fallbacks.push("clamped".into());
+            assert!(recorded(draft, &fell_back).is_err());
+            let mut demoted = reply(draft, Some(explicit));
+            demoted.speculative_demoted_at = Some(3);
+            assert!(recorded(draft, &demoted).is_err());
+        }
     }
 }
