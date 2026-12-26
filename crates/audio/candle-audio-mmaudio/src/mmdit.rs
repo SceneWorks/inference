@@ -321,7 +321,7 @@ impl ConvMlp {
 /// A linear-or-conv feed-forward (the block FFN is `ConvMLP` for k>1, `MLP` for k=1).
 enum FeedForward {
     Conv(ConvMlp),
-    Linear(Mlp),
+    Linear(Box<Mlp>),
 }
 
 impl FeedForward {
@@ -534,7 +534,7 @@ impl SingleBlock {
             let (out_proj, ffn) = if kernel_size == 1 {
                 (
                     OutProj::Linear(linear(dim, dim, vb.pp("linear1"))?),
-                    FeedForward::Linear(Mlp::load(dim, h4, vb.pp("ffn"))?),
+                    FeedForward::Linear(Box::new(Mlp::load(dim, h4, vb.pp("ffn"))?)),
                 )
             } else {
                 let pad = kernel_size / 2;
