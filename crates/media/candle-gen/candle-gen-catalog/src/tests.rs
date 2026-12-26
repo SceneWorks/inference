@@ -213,18 +213,23 @@ fn checkpoint_adapter_catalog_uses_shared_portable_authority_and_real_candle_bin
     );
     assert_eq!(
         binding_operations(SDXL_CHECKPOINT_ADAPTER.adapter_id),
-        [ImportedModelOperation::Generate],
-        "Candle truthfully omits the fused SDXL edit route (sc-20651 review). The previous \
-             expectation here asserted that Candle 'implements' it; it did not. The binding \
-             existed, but it named the txt2img `sdxl` provider, whose descriptor declares no \
-             `Reference` conditioning — so the capability floor refused every request the route \
-             admitted. The Candle SDXL edit stack (`edit_provider::SdxlEdit`) is a name-driven \
-             provider that needs a diffusers snapshot dir and a staged fp16-fix VAE; it has no \
-             `LdmComponents`-fed constructor and so cannot serve a fused single-file import. \
-             `SDXL_CHECKPOINT_ADAPTER.eligible_backends` is `[Mlx, Candle]`, so the per-operation \
-             completeness check does not oblige Candle to bind Edit — exactly as Candle Krea \
-             omits the MLX-only pose route above. MLX keeps its Edit binding and honors it."
+        [
+            ImportedModelOperation::Generate,
+            ImportedModelOperation::Edit,
+        ],
+        "Candle binds the fused SDXL edit route since SW-5915"
     );
+    // The edit route must name the provider that takes a reference image. An earlier binding named
+    // the text-to-image `sdxl`, which refused every edit it was handed (sc-20651 review).
+    let edit = registry
+        .imported_model_descriptor(
+            "sdxl",
+            ImportedModelSource::FusedCheckpoint,
+            ImportedModelOperation::Edit,
+        )
+        .expect("the fused SDXL edit route resolves");
+    assert_eq!(edit.id, "sdxl_edit");
+    assert!(edit.capabilities.accepts(ConditioningKind::Reference));
     for adapter in &adapters {
         if adapter.eligible_backends == [CheckpointBackend::Candle] {
             for operation in adapter.operations {
@@ -314,8 +319,14 @@ fn checkpoint_adapter_catalog_uses_shared_portable_authority_and_real_candle_bin
             required_components: Some(&["tokenizer_clip_l", "tokenizer_clip_bigg"]),
             inherit_adapters: true,
         },
-        // No `sdxl` + `FusedCheckpoint` + `Edit` row: Candle does not bind that operation
-        // (sc-20651 review). See the `binding_operations` expectation above for why.
+        ImportedModelRegistration {
+            family: "sdxl",
+            source: ImportedModelSource::FusedCheckpoint,
+            operation: ImportedModelOperation::Edit,
+            provider_id: "sdxl_edit",
+            required_components: Some(&["tokenizer_clip_l", "tokenizer_clip_bigg"]),
+            inherit_adapters: true,
+        },
         ImportedModelRegistration {
             // Wan's imported route takes NO caller-staged components: the UMT5 encoder, VAE
             // and tokenizer come from a resident snapshot tier the caller resolves, not from

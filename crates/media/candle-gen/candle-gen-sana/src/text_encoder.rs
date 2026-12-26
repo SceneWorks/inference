@@ -154,19 +154,44 @@ mod tests {
         panic!("unbalanced item {marker}")
     }
 
-    fn check_public_preprocessing(source: &str) -> Result<(), String> {
-        for (marker, call) in [
-            (
-                "pub fn token_ids(",
-                "self.inner.token_ids(&preprocess(caption))",
-            ),
-            ("pub fn encode(", "self.inner.encode(&preprocess(caption))"),
-            (
-                "pub fn encode_with_mask(",
-                "self.inner.encode_with_mask(&preprocess(caption))",
-            ),
-        ] {
-            if !braced_item(source, marker).contains(call) {
+    /// Each function that must pass on a preprocessed caption, and the call that does.
+    type Calls = &'static [(&'static str, &'static str)];
+
+    const CANDLE_CALLS: Calls = &[
+        (
+            "pub fn token_ids(",
+            "self.inner.token_ids(&preprocess(caption))",
+        ),
+        ("pub fn encode(", "self.inner.encode(&preprocess(caption))"),
+        (
+            "pub fn encode_with_mask(",
+            "self.inner.encode_with_mask(&preprocess(caption))",
+        ),
+    ];
+
+    /// MLX's `encode_with_mask` is its cancelable form without a cancel flag (SW-5375), and that
+    /// one preprocesses.
+    const MLX_CALLS: Calls = &[
+        (
+            "pub fn token_ids(",
+            "self.inner.token_ids(&preprocess(caption))",
+        ),
+        ("pub fn encode(", "self.inner.encode(&preprocess(caption))"),
+        (
+            "pub fn encode_with_mask(",
+            "self.encode_with_mask_cancelable(caption, None)",
+        ),
+        (
+            "pub(crate) fn encode_with_mask_cancelable(",
+            "self.inner.encode_with_mask_cancelable(&preprocess(caption), cancel)",
+        ),
+    ];
+
+    fn check_public_preprocessing(source: &str, calls: Calls) -> Result<(), String> {
+        for (marker, call) in calls {
+            // Without whitespace, since rustfmt breaks a long call chain over lines.
+            let squeeze = |text: &str| text.split_whitespace().collect::<String>();
+            if !squeeze(braced_item(source, marker)).contains(&squeeze(call)) {
                 return Err(format!("{marker} must apply canonical SANA preprocessing"));
             }
         }
@@ -187,28 +212,28 @@ mod tests {
 
         let candle = include_str!("text_encoder.rs");
         let mlx = include_str!("../../../mlx-gen/mlx-gen-sana/src/text_encoder.rs");
-        check_public_preprocessing(candle).unwrap();
-        check_public_preprocessing(mlx).unwrap();
-
-        for marker in [
-            "pub fn token_ids(",
-            "pub fn encode(",
-            "pub fn encode_with_mask(",
-        ] {
-            let item = braced_item(candle, marker);
-            let mutated = item.replacen("&preprocess(caption)", "caption", 1);
-            assert_ne!(item, mutated);
-            let start = candle.find(marker).unwrap();
-            let source = format!(
-                "{}{}{}",
-                &candle[..start],
-                mutated,
-                &candle[start + item.len()..]
-            );
-            assert!(
-                check_public_preprocessing(&source).is_err(),
-                "{marker}: bypassing SANA preprocessing must fail"
-            );
+        for (whole, calls) in [(candle, CANDLE_CALLS), (mlx, MLX_CALLS)] {
+            check_public_preprocessing(whole, calls).unwrap();
+            let preprocessing = calls
+                .iter()
+                .filter(|(_, call)| call.contains("&preprocess(caption)"));
+            assert_eq!(preprocessing.clone().count(), 3);
+            for (marker, _) in preprocessing {
+                let item = braced_item(whole, marker);
+                let mutated = item.replacen("&preprocess(caption)", "caption", 1);
+                assert_ne!(item, mutated);
+                let start = whole.find(marker).unwrap();
+                let source = format!(
+                    "{}{}{}",
+                    &whole[..start],
+                    mutated,
+                    &whole[start + item.len()..]
+                );
+                assert!(
+                    check_public_preprocessing(&source, calls).is_err(),
+                    "{marker}: bypassing SANA preprocessing must fail"
+                );
+            }
         }
     }
 }
