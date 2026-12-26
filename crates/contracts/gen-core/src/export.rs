@@ -1879,6 +1879,8 @@ pub struct ExportedCapabilitiesV2 {
     pub nag: Option<crate::NagCapability>,
     pub supports_phases: bool,
     pub supports_low_res_start: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_edit_region: bool,
     pub pass0_requirement: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditioning_modules: Vec<ExportedConditioningModuleSpecV2>,
@@ -1953,6 +1955,7 @@ impl ExportedCapabilitiesV2 {
             nag_selected_default: _,
             supports_phases,
             supports_low_res_start,
+            supports_edit_region,
             pass0_requirement,
             conditioning_modules,
             allows_low_res_start_single_ref_img2img,
@@ -2048,6 +2051,7 @@ impl ExportedCapabilitiesV2 {
             nag: *nag,
             supports_phases: *supports_phases,
             supports_low_res_start: *supports_low_res_start,
+            supports_edit_region: *supports_edit_region,
             pass0_requirement: pass0_requirement_name(*pass0_requirement).to_string(),
             conditioning_modules: conditioning_modules
                 .iter()

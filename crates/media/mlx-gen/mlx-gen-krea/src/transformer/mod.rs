@@ -606,20 +606,39 @@ impl Krea2Transformer {
         noise_latent: &Array,
         ref_latents: &[Array],
     ) -> Result<EditPrep> {
+        let (ctx, cap_len) = self.text_stream(context, mask, None)?;
+        let sh = noise_latent.shape();
+        self.edit_prep(ctx, cap_len, (sh[2], sh[3]), ref_latents)
+    }
+
+    /// Rebuild `whole`'s conditioning for another target size and references, keeping its fused text:
+    /// an edit that finishes on a region keeps the prompt encoded from the full pictures. A reference
+    /// smaller than the `(height, width)` latent target is centred on it.
+    pub(crate) fn prepare_edit_region(
+        &self,
+        whole: &EditPrep,
+        latent_size: (i32, i32),
+        ref_latents: &[Array],
+    ) -> Result<EditPrep> {
+        self.edit_prep(whole.ctx.clone(), whole.cap_len, latent_size, ref_latents)
+    }
+
+    fn edit_prep(
+        &self,
+        ctx: Array,
+        cap_len: i32,
+        (h, w): (i32, i32),
+        ref_latents: &[Array],
+    ) -> Result<EditPrep> {
         let cfg = &self.cfg;
         let p = cfg.patch_size as i32;
         let dt = self.dtype;
-        let sh = noise_latent.shape();
-        let (h, w) = (sh[2], sh[3]);
         let (ht, wt) = (h / p, w / p);
         let latent_ch = cfg.in_channels as i32 / (p * p);
 
-        let (ctx, cap_len) = self.text_stream(context, mask, None)?;
-
         // Embed each clean reference latent through the SAME `img_in` as the noise (adapters included);
         // the reference tokens are step-invariant, so this hoist mirrors the text-stream one.
-        let n_refs = ref_latents.len();
-        let ref_tokens = if n_refs == 0 {
+        let ref_tokens = if ref_latents.is_empty() {
             None
         } else {
             let embedded: Vec<Array> = ref_latents
@@ -627,19 +646,15 @@ impl Krea2Transformer {
                 .map(|r| self.img_in.forward(&patchify(&r.as_dtype(dt)?, p)?))
                 .collect::<Result<_>>()?;
             let refs: Vec<&Array> = embedded.iter().collect();
-            Some(concatenate_axis(&refs, 1)?) // [b, n_refs·ht·wt, hidden]
+            Some(concatenate_axis(&refs, 1)?) // [b, ref_len, hidden]
         };
+        let ref_grids: Vec<(usize, usize)> = ref_latents
+            .iter()
+            .map(|r| ((r.shape()[2] / p) as usize, (r.shape()[3] / p) as usize))
+            .collect();
 
         // Joint RoPE with the reference frames inserted between text and target (Kontext layout).
-        let rope = RopeTables::build_edit(
-            cap_len as usize,
-            ht as usize,
-            wt as usize,
-            n_refs,
-            cfg.axes_dims_rope,
-            cfg.rope_theta as f64,
-        );
-        let (rcos, rsin) = rope.joint();
+        let (rcos, rsin) = self.edit_rope(cap_len, ht, wt, &ref_grids);
         Ok(EditPrep {
             ctx,
             ref_tokens,
@@ -650,8 +665,27 @@ impl Krea2Transformer {
             wt,
             latent_ch,
             p,
-            n_refs: n_refs as i32,
+            ref_len: ref_grids.iter().map(|(h, w)| (h * w) as i32).sum(),
+            ref_grids,
         })
+    }
+
+    fn edit_rope(
+        &self,
+        cap_len: i32,
+        ht: i32,
+        wt: i32,
+        ref_grids: &[(usize, usize)],
+    ) -> (Array, Array) {
+        RopeTables::build_edit(
+            cap_len as usize,
+            ht as usize,
+            wt as usize,
+            ref_grids,
+            self.cfg.axes_dims_rope,
+            self.cfg.rope_theta as f64,
+        )
+        .joint()
     }
 
     /// Both instructions use the same reference embeddings. Text lengths can differ.
@@ -661,29 +695,36 @@ impl Krea2Transformer {
         pos: &EditPrep,
     ) -> Result<EditPrep> {
         let (ctx, cap_len) = self.text_stream(context, None, None)?;
-        let (rcos, rsin) = RopeTables::build_edit(
-            cap_len as usize,
-            pos.ht as usize,
-            pos.wt as usize,
-            pos.n_refs as usize,
-            self.cfg.axes_dims_rope,
-            self.cfg.rope_theta as f64,
-        )
-        .joint();
-        Ok(EditPrep {
+        Ok(self.with_edit_text(ctx, cap_len, pos))
+    }
+
+    /// [`prepare_edit_region`](Self::prepare_edit_region) for the negative instruction: `whole`'s
+    /// text with the region's references.
+    pub(crate) fn prepare_edit_region_negative(
+        &self,
+        whole: &EditPrep,
+        region: &EditPrep,
+    ) -> EditPrep {
+        self.with_edit_text(whole.ctx.clone(), whole.cap_len, region)
+    }
+
+    fn with_edit_text(&self, ctx: Array, cap_len: i32, pos: &EditPrep) -> EditPrep {
+        let (rcos, rsin) = self.edit_rope(cap_len, pos.ht, pos.wt, &pos.ref_grids);
+        EditPrep {
             ctx,
             cap_len,
             rcos,
             rsin,
             ref_tokens: pos.ref_tokens.clone(),
+            ref_grids: pos.ref_grids.clone(),
             ..*pos
-        })
+        }
     }
 
     /// Velocity prediction for the **edit** path from a precomputed [`EditPrep`]: patch-embed the noise
     /// target, assemble the joint sequence `[ctx ; refs ; noise]`, run the block stack under the same
     /// shared modulation `tvec`, then the final layer — and slice back ONLY the noise (target) tokens,
-    /// the contiguous tail after `cap_len + n_refs·(ht·wt)`. Numerically the text-to-image
+    /// the contiguous tail after `cap_len + ref_len`. Numerically the text-to-image
     /// [`forward_prepared`](Self::forward_prepared) with the reference tokens spliced in and the RoPE
     /// carrying their frame offset; `in_channels` is unchanged (sequence concat, not channel concat).
     pub fn forward_prepared_edit(
@@ -724,7 +765,7 @@ impl Krea2Transformer {
             .forward(&gelu_tanh(&self.time_embed_l1.forward(&t_sin)?)?)?; // [b, 1, hidden]
         let tvec = self.time_mod_proj.forward(&gelu_tanh(&t)?)?; // [b, 1, 6·hidden]
 
-        // Joint sequence `[ctx ; refs ; noise]` (references present only when `n_refs > 0`).
+        // Joint sequence `[ctx ; refs ; noise]` (references present only when there are any).
         let mut parts: Vec<&Array> = Vec::with_capacity(3);
         parts.push(&prep.ctx);
         if let Some(rt) = &prep.ref_tokens {
@@ -900,7 +941,7 @@ impl Krea2Transformer {
         let target = mlx_gen::attention::slice_axis(
             &output,
             1,
-            positive.cap_len + positive.n_refs * img_len,
+            positive.cap_len + positive.ref_len,
             img_len,
         )?;
         unpatchify(
@@ -1064,8 +1105,7 @@ impl Krea2Transformer {
             combined, &tvec, &prep.rcos, &prep.rsin, window, attention, None,
         )?;
         let out = self.final_layer(&combined, &t, None)?;
-        let img_len = prep.ht * prep.wt;
-        let head = prep.cap_len + prep.n_refs * img_len;
+        let head = prep.cap_len + prep.ref_len;
         let img_out = split_axis1(&out, head)?.swap_remove(1);
         unpatchify(&img_out, prep.ht, prep.wt, prep.p, prep.latent_ch)
     }
@@ -1113,8 +1153,7 @@ impl Krea2Transformer {
         )?;
         let finish = |combined: &Array, t: &Array, prep: &EditPrep| -> Result<Array> {
             let out = self.final_layer(combined, t, None)?;
-            let img_len = prep.ht * prep.wt;
-            let head = prep.cap_len + prep.n_refs * img_len;
+            let head = prep.cap_len + prep.ref_len;
             let img_out = split_axis1(&out, head)?.swap_remove(1);
             unpatchify(&img_out, prep.ht, prep.wt, prep.p, prep.latent_ch)
         };
@@ -1138,8 +1177,7 @@ impl Krea2Transformer {
     ) -> Result<(Array, Array)> {
         let (positive_combined, positive_t, positive_tvec) =
             self.edit_joint_inputs(latent, timestep, positive)?;
-        let img_len = positive.ht * positive.wt;
-        let head = positive.cap_len + positive.n_refs * img_len;
+        let head = positive.cap_len + positive.ref_len;
         let (cond_combined, pag_combined) = self.run_blocks_cond_and_perturbed(
             (positive_combined.clone(), positive_combined),
             (&positive_tvec, &positive.rcos, &positive.rsin),
@@ -1180,7 +1218,7 @@ impl Krea2Transformer {
             self.edit_joint_inputs(latent, timestep, positive)?;
         let (negative_combined, negative_t, negative_tvec) =
             self.edit_joint_inputs(latent, timestep, negative)?;
-        let pos_head = positive.cap_len + positive.n_refs * positive.ht * positive.wt;
+        let pos_head = positive.cap_len + positive.ref_len;
         let (cond_combined, uncond_combined, pag_combined) = self.run_blocks_cfg_and_perturbed(
             (
                 positive_combined.clone(),
@@ -1197,8 +1235,7 @@ impl Krea2Transformer {
         )?;
         let finish = |combined: &Array, t: &Array, prep: &EditPrep| -> Result<Array> {
             let out = self.final_layer(combined, t, None)?;
-            let img_len = prep.ht * prep.wt;
-            let head = prep.cap_len + prep.n_refs * img_len;
+            let head = prep.cap_len + prep.ref_len;
             let img_out = split_axis1(&out, head)?.swap_remove(1);
             unpatchify(&img_out, prep.ht, prep.wt, prep.p, prep.latent_ch)
         };
@@ -2447,8 +2484,8 @@ impl JointPrep {
 /// The **step-invariant** conditioning for a Kontext-style edit forward ([`Krea2Transformer::prepare_edit`]):
 /// the fused text stream (`ctx`), the CLEAN in-context reference tokens (`ref_tokens`, `None` when there
 /// are no references — then the edit forward reduces to plain text-to-image), the joint RoPE tables laid
-/// out `[text ; refs ; target]`, the target patchify/slice geometry, and `n_refs` (how many reference
-/// grids precede the noise tokens, so [`Krea2Transformer::forward_prepared_edit`] can slice the target
+/// out `[text ; refs ; target]`, the target patchify/slice geometry, and `ref_len` (how many reference
+/// tokens precede the noise tokens, so [`Krea2Transformer::forward_prepared_edit`] can slice the target
 /// tail). Reused across every denoise step (F-079).
 pub struct EditPrep {
     ctx: Array,
@@ -2460,7 +2497,9 @@ pub struct EditPrep {
     wt: i32,
     latent_ch: i32,
     p: i32,
-    n_refs: i32,
+    /// Reference tokens between the text and the target.
+    ref_len: i32,
+    ref_grids: Vec<(usize, usize)>,
 }
 
 /// LoRA/LoKr target routing for the Krea single-stream DiT (sc-7577 trainer / sc-7578 inference apply):

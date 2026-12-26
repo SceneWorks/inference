@@ -235,3 +235,24 @@ fn mismatched_buffers_are_refused() {
     let crop = cropped(&prediction, 640, region.bounds);
     assert!(paste_edit_region(&smaller, &crop, &region).is_err());
 }
+
+#[test]
+fn a_reference_is_fitted_without_stretching() {
+    let image = |width, height| Image {
+        width,
+        height,
+        pixels: vec![90; (width * height * 3) as usize],
+    };
+    let fitted = |from: (u32, u32), to: (u32, u32)| {
+        let out = fit_reference(&image(from.0, from.1), to.0, to.1).unwrap();
+        assert_eq!(out.pixels.len(), (out.width * out.height * 3) as usize);
+        (out.width, out.height)
+    };
+    // A portrait in a landscape region leaves room at its sides, on the 16 px grid.
+    assert_eq!(fitted((300, 600), (512, 256)), (128, 256));
+    assert_eq!(fitted((500, 300), (256, 512)), (256, 144));
+    // Nearly the region's shape: cropped a little to fill it.
+    assert_eq!(fitted((1000, 520), (512, 256)), (512, 256));
+    assert_eq!(fitted((40, 1000), (256, 256)), (16, 256));
+    assert!(fit_reference(&image(0, 10), 256, 256).is_err());
+}

@@ -96,6 +96,7 @@ pub use multistream::{
     TransitionBoundaryGuard,
 };
 pub mod duration_head;
+pub mod edit_region;
 pub mod encoder_contract;
 pub mod env_flag;
 pub mod error;
@@ -303,6 +304,7 @@ pub use control::{
     reject_unknown_components, require_base_dir, require_base_snapshot, require_component,
     require_component_file, require_control, AcceptedControlKinds, ControlBranch,
 };
+pub use edit_region::{EditRegionReport, EditRegionSpec, WholeFrameReason};
 pub use encoder_contract::{
     hf_cache_discovery_roots, read_text_encoder_source_unchanged,
     resolve_encoder_load_time_quant_bits, text_encoder_packed_quant_bits,

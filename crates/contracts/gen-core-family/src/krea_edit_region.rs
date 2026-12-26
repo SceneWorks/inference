@@ -9,7 +9,7 @@
 //! Decoded pixels cross this boundary as RGB HWC `f32` in `0..=1`; the source is the RGB8 image the
 //! edit received, already fitted to the output size.
 
-use gen_core::imageops::{resize_bicubic_f32, resize_bilinear_f32};
+use gen_core::imageops::{resize_bicubic_f32, resize_bilinear_f32, resize_lanczos_u8};
 use gen_core::{Error, Image, Result};
 
 /// Blur applied to both pictures before they are compared.
@@ -159,6 +159,88 @@ pub fn paste_edit_region(source: &Image, crop: &[f32], region: &EditRegion) -> R
     })
 }
 
+/// How far a reference may be cropped to fill the target grid instead of leaving a thin margin.
+const FILL_TOLERANCE: f64 = 0.08;
+
+/// The edit's source at the output size: the pixels the model sees and the paste-back keeps.
+pub fn fit_source(source: &Image, width: u32, height: u32) -> Result<Image> {
+    resized(source, (0, 0, source.width, source.height), width, height)
+}
+
+/// Cut `bounds` out of `image`.
+pub fn crop_image(image: &Image, bounds: &RegionBox) -> Result<Image> {
+    let (width, height) = frame_size(image)?;
+    if bounds.x0 >= bounds.x1 || bounds.y0 >= bounds.y1 || bounds.x1 > width || bounds.y1 > height {
+        return Err(Error::Msg(format!(
+            "krea edit region: {bounds:?} lies outside a {width}x{height} image"
+        )));
+    }
+    let pixels = (bounds.y0..bounds.y1)
+        .flat_map(|y| &image.pixels[(y * width + bounds.x0) * 3..(y * width + bounds.x1) * 3])
+        .copied()
+        .collect();
+    Ok(Image {
+        width: bounds.width() as u32,
+        height: bounds.height() as u32,
+        pixels,
+    })
+}
+
+/// Fit a further reference inside a `width × height` region without stretching it. The result's
+/// sides are multiples of 16 and no larger than the region's; the provider centres it on the
+/// region's token grid. Port of the `fit` mode of <https://github.com/lbouaraba/comfyui-krea2edit>,
+/// which matches how the edit LoRA was trained.
+pub fn fit_reference(image: &Image, width: u32, height: u32) -> Result<Image> {
+    frame_size(image)?;
+    let (from_w, from_h) = (f64::from(image.width), f64::from(image.height));
+    let (to_w, to_h) = (f64::from(width), f64::from(height));
+    let inside = (to_w / from_w).min(to_h / from_h);
+    let fills = from_w * inside >= to_w * (1.0 - FILL_TOLERANCE)
+        && from_h * inside >= to_h * (1.0 - FILL_TOLERANCE);
+    let (scale, out_w, out_h) = if fills {
+        ((to_w / from_w).max(to_h / from_h), width, height)
+    } else {
+        let snap = |side: f64, limit: u32| (side as u32 / 16 * 16).max(16).min(limit);
+        (
+            inside,
+            snap(from_w * inside, width),
+            snap(from_h * inside, height),
+        )
+    };
+    let cut = |out: u32, side: u32| ((f64::from(out) / scale).round() as u32).clamp(1, side);
+    let (cut_w, cut_h) = (cut(out_w, image.width), cut(out_h, image.height));
+    let corner = ((image.width - cut_w) / 2, (image.height - cut_h) / 2);
+    resized(image, (corner.0, corner.1, cut_w, cut_h), out_w, out_h)
+}
+
+/// The `(x, y, width, height)` part of `image`, resized with Lanczos as every Krea reference is.
+fn resized(image: &Image, part: (u32, u32, u32, u32), width: u32, height: u32) -> Result<Image> {
+    frame_size(image)?;
+    let (x, y, part_w, part_h) = (part.0 as usize, part.1 as usize, part.2, part.3);
+    let bounds = RegionBox {
+        x0: x,
+        y0: y,
+        x1: x + part_w as usize,
+        y1: y + part_h as usize,
+    };
+    let cut = crop_image(image, &bounds)?;
+    if (cut.width, cut.height) == (width, height) {
+        return Ok(cut);
+    }
+    let pixels = resize_lanczos_u8(
+        &cut.pixels,
+        part_h as usize,
+        part_w as usize,
+        height as usize,
+        width as usize,
+    )?;
+    Ok(Image {
+        width,
+        height,
+        pixels: pixels.into_iter().map(|value| value as u8).collect(),
+    })
+}
+
 fn frame_size(image: &Image) -> Result<(usize, usize)> {
     let (width, height) = (image.width as usize, image.height as usize);
     if width == 0 || height == 0 || image.pixels.len() != width * height * 3 {
@@ -180,7 +262,8 @@ fn check_rgb_len(what: &str, pixels: &[f32], width: usize, height: usize) -> Res
     Ok(())
 }
 
-fn unit_pixels(image: &Image) -> Vec<f32> {
+/// RGB8 as `f32` in `0..=1`.
+pub fn unit_pixels(image: &Image) -> Vec<f32> {
     image.pixels.iter().map(|&v| f32::from(v) / 255.0).collect()
 }
 

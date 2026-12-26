@@ -224,6 +224,7 @@ impl RouteRecord {
             nag_selected_default: s.denoiser.nag_selected_default(),
             supports_phases: s.denoiser.supports_multiphase_denoise(),
             supports_low_res_start,
+            supports_edit_region: s.denoiser.supports_edit_region(),
             pass0_requirement: s.conditioning.pass0_requirement,
             conditioning_modules: s.conditioning.module_specs.clone(),
             allows_low_res_start_single_ref_img2img,

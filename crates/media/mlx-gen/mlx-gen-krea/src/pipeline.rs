@@ -64,14 +64,14 @@ use mlx_llm::models::Qwen3VLVisionModel as VisionTower;
 
 /// One Krea denoise trajectory's preview state. The Qwen provider owns the fitted projection;
 /// Krea owns schedule slicing and therefore the counter that numbers frames across this route.
-struct KreaPreview<'a> {
+pub(crate) struct KreaPreview<'a> {
     sink: &'a PreviewSink,
     counter: mlx_gen::preview::PreviewCounter,
     sigmas: &'a [f32],
 }
 
 impl<'a> KreaPreview<'a> {
-    fn new(sink: &'a PreviewSink, sigmas: &'a [f32]) -> Self {
+    pub(crate) fn new(sink: &'a PreviewSink, sigmas: &'a [f32]) -> Self {
         Self {
             sink,
             counter: mlx_gen::preview::PreviewCounter::new(sigmas),
@@ -79,7 +79,7 @@ impl<'a> KreaPreview<'a> {
         }
     }
 
-    fn emit(&self, sigma: f32, latents: &Array) {
+    pub(crate) fn emit(&self, sigma: f32, latents: &Array) {
         mlx_gen_qwen_image::preview::emit_spatial_preview(
             self.sink,
             &self.counter,
@@ -164,7 +164,10 @@ pub struct TurboOptions {
 }
 
 impl TurboOptions {
-    fn attention_plan<'a>(&self, cancel: &'a CancelFlag) -> mlx_gen::attention::AttentionPlan<'a> {
+    pub(crate) fn attention_plan<'a>(
+        &self,
+        cancel: &'a CancelFlag,
+    ) -> mlx_gen::attention::AttentionPlan<'a> {
         if self.memory.chunk_attention {
             mlx_gen::attention::AttentionPlan::budgeted(
                 mlx_gen::attention::AttentionBudget::from_score_elements(
@@ -181,7 +184,7 @@ impl TurboOptions {
         }
     }
 
-    fn decode_tiling(&self, pid_override: bool) -> Result<Option<TilingConfig>> {
+    pub(crate) fn decode_tiling(&self, pid_override: bool) -> Result<Option<TilingConfig>> {
         if pid_override {
             let pid_edges = mlx_gen_pid::DecodeRoutes::pid_edges();
             let pid_overlap = [mlx_gen_pid::DecodeRoutes::pid_overlap()];
@@ -409,6 +412,77 @@ pub struct EditPlan {
     pub(crate) nag: Option<mlx_gen::gen_core::NagConfig>,
     prep_pos: EditPrep,
     prep_neg: Option<EditPrep>,
+    /// The first source's clean latent on the target grid.
+    source_latent: Array,
+}
+
+impl EditPlan {
+    /// The sigma trajectory this edit denoises on.
+    pub(crate) fn schedule(&self, distilled: bool, opts: &TurboOptions) -> Vec<f32> {
+        self.sigmas.clone().unwrap_or_else(|| {
+            if distilled {
+                turbo_schedule(opts.steps, opts.scheduler.as_deref())
+            } else {
+                base_schedule(
+                    opts.steps,
+                    opts.width,
+                    opts.height,
+                    opts.scheduler.as_deref(),
+                )
+            }
+        })
+    }
+
+    pub(crate) fn source_latent(&self) -> &Array {
+        &self.source_latent
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        dit: &Krea2Transformer,
+        positive: &Array,
+        negative: Option<&Array>,
+        mut references: Vec<Array>,
+    ) -> Result<Self> {
+        let prep_pos = dit.prepare_edit(positive, None, &references[0], &references)?;
+        Ok(Self {
+            sigmas: None,
+            pag: None,
+            nag: None,
+            prep_neg: negative
+                .map(|context| dit.prepare_edit_negative(context, &prep_pos))
+                .transpose()?,
+            prep_pos,
+            source_latent: references.swap_remove(0),
+        })
+    }
+
+    /// This edit's conditioning for finishing on `latent`, a crop of the whole-frame latent: the same
+    /// instructions and guidance with the region's own references.
+    pub(crate) fn for_region(
+        &self,
+        dit: &Krea2Transformer,
+        latent: &Array,
+        references: &[Array],
+    ) -> Result<Self> {
+        let source_latent = references.first().cloned().ok_or_else(|| {
+            Error::Msg("krea_2 edit: at least one source image is required".into())
+        })?;
+        let size = (latent.shape()[2], latent.shape()[3]);
+        let prep_pos = dit.prepare_edit_region(&self.prep_pos, size, references)?;
+        let prep_neg = self
+            .prep_neg
+            .as_ref()
+            .map(|whole| dit.prepare_edit_region_negative(whole, &prep_pos));
+        Ok(Self {
+            sigmas: self.sigmas.clone(),
+            pag: self.pag.clone(),
+            nag: self.nag.clone(),
+            prep_pos,
+            prep_neg,
+            source_latent,
+        })
+    }
 }
 
 /// Active per-step Perturbed-Attention Guidance parameters resolved against the executed schedule
@@ -689,7 +763,7 @@ impl KreaHeavy {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn edit_velocity_budgeted(
+    pub(crate) fn edit_velocity_budgeted(
         dit: &Krea2Transformer,
         latent: &Array,
         timestep: &Array,
@@ -2079,8 +2153,7 @@ impl KreaHeavy {
         // the singleton temporal axis (same front matter as img2img).
         let mut ref_latents: Vec<Array> = Vec::with_capacity(sources.len());
         for &src in sources {
-            let image_nchw = preprocess_init_image(src, width, height)?;
-            ref_latents.push(self.vae.encode(&image_nchw)?.squeeze_axes(&[2])?);
+            ref_latents.push(self.encode_reference(src, width, height)?);
         }
 
         // DUAL CONDITIONING (epic 10871 P2.3): the source images feed BOTH the in-context VAE tokens
@@ -2099,7 +2172,18 @@ impl KreaHeavy {
             nag: None,
             prep_pos,
             prep_neg,
+            source_latent: ref_latents.swap_remove(0),
         })
+    }
+
+    pub(crate) fn dit(&self) -> &Krea2Transformer {
+        &self.dit
+    }
+
+    /// One reference's clean latent `[1, 16, H/8, W/8]` at `width × height`.
+    pub(crate) fn encode_reference(&self, image: &Image, width: u32, height: u32) -> Result<Array> {
+        let image_nchw = preprocess_init_image(image, width, height)?;
+        Ok(self.vae.encode(&image_nchw)?.squeeze_axes(&[2])?)
     }
 
     /// **Kontext edit render from a hoisted plan** (F-073) — one image at `opts.seed`, reusing the
@@ -2126,17 +2210,7 @@ impl KreaHeavy {
         // `base_schedule`. This must match `generate_impl`'s capture-σ schedule selector (`is_raw`).
         // `keep` truncates it for a PiD `from_ldm` early-stop capture (F-069) — the σ=0 clean path runs
         // them all (`keep == full.len()`, or `usize::MAX`).
-        let full = if distilled {
-            turbo_schedule(opts.steps, opts.scheduler.as_deref())
-        } else {
-            base_schedule(
-                opts.steps,
-                opts.width,
-                opts.height,
-                opts.scheduler.as_deref(),
-            )
-        };
-        let full = plan.sigmas.as_ref().cloned().unwrap_or(full);
+        let full = plan.schedule(distilled, opts);
         let sigmas = &full[..keep.min(full.len())];
         let block_window = self
             .dit
@@ -2189,7 +2263,7 @@ impl KreaHeavy {
     /// `clip(x·0.5 + 0.5, 0, 1)` — the algebraic equal of the reference `img.clamp(-1,1)·0.5 + 0.5` —
     /// and drops the singleton temporal axis when present (`QwenVae::decode` is NCTHW with T=1; PiD
     /// returns NCHW at 4× resolution). `decoder` is the native VAE when `None`.
-    fn decode_latents(
+    pub(crate) fn decode_latents(
         &self,
         lat: &Array,
         decoder: Option<&dyn LatentDecoder>,
@@ -2215,7 +2289,7 @@ impl KreaHeavy {
     /// the forwarding default and therefore does not accidentally consume native-VAE tile geometry.
     /// The control lane passes no decoder override and reaches the native implementation through the
     /// same seam.
-    fn decode_latents_with_tiling(
+    pub(crate) fn decode_latents_with_tiling(
         &self,
         lat: &Array,
         decoder: Option<&dyn LatentDecoder>,
@@ -2748,7 +2822,7 @@ pub(crate) fn maybe_apply_style_gain(context: Array, gain: Option<f32>) -> Resul
 
 /// Seeded initial Gaussian latent noise `[1, 16, H/8, W/8]` (f32; the VAE's 8× spatial compression).
 /// The model layer offsets `seed` per image in a batch, mirroring the reference `seed + i`.
-fn init_noise(height: u32, width: u32, seed: u64) -> Result<Array> {
+pub(crate) fn init_noise(height: u32, width: u32, seed: u64) -> Result<Array> {
     let (hl, wl) = ((height / 8) as i32, (width / 8) as i32);
     let key = random::key(seed)?;
     Ok(random::normal::<f32>(
@@ -3075,7 +3149,7 @@ mod tests {
         for (route, start, end) in [
             (
                 "base routes",
-                "    fn decode_latents(\n",
+                "    pub(crate) fn decode_latents(\n",
                 "    /// Decode through the shared trait seam.",
             ),
             (
@@ -3348,15 +3422,22 @@ mod tests {
                 )
                 .unwrap(),
             ),
+            source_latent: reference.clone(),
         };
         let plain_edit = EditPlan {
             sigmas: None,
             pag: None,
             nag: None,
             prep_pos: dit
-                .prepare_edit(&positive_context, None, &latent, &[reference])
+                .prepare_edit(
+                    &positive_context,
+                    None,
+                    &latent,
+                    std::slice::from_ref(&reference),
+                )
                 .unwrap(),
             prep_neg: None,
+            source_latent: reference,
         };
         let expected_positive = dit
             .forward_prepared_windowed(&latent, &timestep, &cfg_t2i.prep_pos, None)

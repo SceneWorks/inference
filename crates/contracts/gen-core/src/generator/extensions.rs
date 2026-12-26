@@ -66,6 +66,8 @@ pub struct FeatureParams {
     pub phases: Option<Vec<GenerationPhase>>,
     /// Two-phase low-resolution start recipe (`Capabilities::supports_low_res_start`).
     pub low_res_start: Option<crate::LowResStartSpec>,
+    /// Finish an image edit on the region it changes (`Capabilities::supports_edit_region`).
+    pub edit_region: Option<crate::EditRegionSpec>,
     /// Versioned user-configurable chained denoise passes (`SW-7045` / `FEAT-2`).
     pub chained_denoise_passes: Option<crate::ChainedDenoisePassesSpec>,
     /// Cross-family PiD super-resolving decoder opt-in (`use_pid` + optional `capture_sigma`).
@@ -81,6 +83,7 @@ impl FeatureParams {
             nag,
             phases,
             low_res_start,
+            edit_region,
             chained_denoise_passes,
             pid,
             extra,
@@ -89,6 +92,7 @@ impl FeatureParams {
             && nag.is_none()
             && phases.is_none()
             && low_res_start.is_none()
+            && edit_region.is_none()
             && chained_denoise_passes.is_none()
             && pid.is_none()
             && extra.is_empty()
@@ -101,6 +105,7 @@ impl FeatureParams {
             nag,
             phases,
             low_res_start,
+            edit_region,
             chained_denoise_passes,
             pid,
             extra: _,
@@ -123,6 +128,16 @@ impl FeatureParams {
         {
             if !scale.is_finite() {
                 return Some(("low_res_start.scale", *scale));
+            }
+        }
+        if let Some(spec) = edit_region {
+            for (name, value) in [
+                ("edit_region.read_after", spec.read_after),
+                ("edit_region.max_share", spec.max_share),
+            ] {
+                if !value.is_finite() {
+                    return Some((name, value));
+                }
             }
         }
         if let Some(nonfinite) = chained_denoise_passes

@@ -15,3 +15,11 @@ Ported third-party sources (IN the shipped Rust crate)
 
     Modified: reimplemented in Rust on host pixel buffers; no upstream source
     file is copied verbatim.
+
+  * comfyui-krea2edit                           (Apache License 2.0)
+    https://github.com/lbouaraba/comfyui-krea2edit (commit 13ef60f)
+
+      - src/krea_edit_region.rs — `fit_reference`, the aspect-preserving fit of
+        a further reference image, ported from its "fit" mode.
+
+    Modified: reimplemented in Rust; no upstream source file is copied verbatim.
