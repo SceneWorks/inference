@@ -222,19 +222,20 @@ pub struct Packed {
     in_place: usize,
 }
 
-/// A manual proof can inspect the *actual* W4A8 GEMM inputs and output.
+/// A manual proof can inspect the *actual* GEMM inputs and output of a projection without a bias.
+/// The FP32 codes and scale of its input are absent when it multiplies the input itself (W4A16).
 /// Nothing is read back in ordinary inference.
 #[cfg(feature = "model-inference-proof")]
-pub type W4A8Observer = fn(&Packed, &Array, &Array, &Array, &Array);
+pub type ProjectionObserver = fn(&Packed, &Array, Option<[&Array; 2]>, &Array);
 
 #[cfg(feature = "model-inference-proof")]
 thread_local! {
-    static W4A8_OBSERVER: std::cell::Cell<Option<W4A8Observer>> = const { std::cell::Cell::new(None) };
+    static OBSERVER: std::cell::Cell<Option<ProjectionObserver>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(feature = "model-inference-proof")]
-pub fn observe_w4a8(observer: Option<W4A8Observer>) {
-    W4A8_OBSERVER.with(|slot| slot.set(observer));
+pub fn observe_projections(observer: Option<ProjectionObserver>) {
+    OBSERVER.with(|slot| slot.set(observer));
 }
 
 impl Packed {
@@ -406,7 +407,10 @@ impl Packed {
         let offsets = self.shift.as_ref().ok_or("missing Glimmer offsets")?;
         let operands = [&self.codes, &self.scales, offsets];
         if !self.matrix.dynamic_input() {
-            return crate::block_gemv::fractional_as(operands, x, Dtype::Bfloat16);
+            let output = crate::block_gemv::fractional_as(operands, x, Dtype::Bfloat16)?;
+            #[cfg(feature = "model-inference-proof")]
+            self.observe(x, None, &output)?;
+            return Ok(output);
         }
         let (codes, scale) = quantize_activation(x)?;
         let scale = scale.as_dtype(Dtype::Float32)?;
@@ -416,7 +420,7 @@ impl Packed {
             .multiply(&scale)?
             .as_dtype(Dtype::Bfloat16)?;
         #[cfg(feature = "model-inference-proof")]
-        self.observe(x, &codes, &scale, &output)?;
+        self.observe(x, Some([&codes, &scale]), &output)?;
         Ok(output)
     }
     /// THE ACCURACY RULE of the draft's products, fixed before their first Metal run. For the rows
@@ -501,9 +505,13 @@ impl Packed {
         Ok(())
     }
     #[cfg(feature = "model-inference-proof")]
-    fn observe(&self, x: &Array, codes: &Array, scale: &Array, output: &Array) -> Result<()> {
-        if let Some(observe) = W4A8_OBSERVER.get() {
-            observe(self, x, &codes.as_dtype(Dtype::Float32)?, scale, output);
+    fn observe(&self, x: &Array, quantized: Option<[&Array; 2]>, output: &Array) -> Result<()> {
+        if let Some(observe) = OBSERVER.get() {
+            let codes = quantized
+                .map(|[codes, _]| codes.as_dtype(Dtype::Float32))
+                .transpose()?;
+            let quantized = codes.as_ref().zip(quantized).map(|(c, [_, s])| [c, s]);
+            observe(self, x, quantized, output);
         }
         Ok(())
     }
@@ -556,8 +564,8 @@ impl Packed {
         unfinished.finish()?;
         let output = concatenate_axis(&parts, -1)?;
         #[cfg(feature = "model-inference-proof")]
-        if let Some(s) = &scale {
-            self.observe(x, &input, s, &output)?;
+        if bias.is_none() {
+            self.observe(x, scale.as_ref().map(|s| [&input, s]), &output)?;
         }
         Ok(output)
     }

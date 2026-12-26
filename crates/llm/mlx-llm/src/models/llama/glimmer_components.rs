@@ -4,7 +4,7 @@
 use crate::primitives::nn::{contiguous, to_f32_host};
 use core_llm::glimmer::{self as g, HEAD_DIM as D, HIDDEN_SIZE as H, INTERMEDIATE_SIZE as I};
 use half::{bf16, f16};
-use mlx_layers::glimmer_int4::{observe_w4a8, Packed};
+use mlx_layers::glimmer_int4::{observe_projections, Packed};
 use mlx_rs::{ops::indexing::TryIndexOp, Array, Dtype};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -54,7 +54,7 @@ fn capture_at(image: bool, packed: bool, forward: impl FnOnce()) -> (Value, Vec<
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
-            observe_w4a8(None);
+            observe_projections(None);
             TRACE.with(|slot| slot.take());
         }
     }
@@ -102,7 +102,7 @@ pub(super) fn enter(index: usize, x: &Array) {
     if index == 0 && x.shape().get(1) == Some(&159) {
         TRACE.with_borrow(|slot| {
             if slot.as_ref().is_some_and(|t| t.image && t.packed) {
-                observe_w4a8(Some(first_query));
+                observe_projections(Some(first_query));
             }
         });
     }
@@ -120,7 +120,7 @@ pub(super) fn enter(index: usize, x: &Array) {
                 assert_eq!(x.shape()[0], 1);
                 t.active = true;
                 if t.packed {
-                    observe_w4a8(Some(projection));
+                    observe_projections(Some(projection));
                 }
             }
         }
@@ -136,7 +136,7 @@ pub(super) fn exit(output: &Array) {
             &y,
             &combine(&t.rows["residual"], &t.rows["post_ff"], false),
         );
-        observe_w4a8(None);
+        observe_projections(None);
         t.active = false;
     });
 }
@@ -384,8 +384,9 @@ fn check_activation(t: &mut Trace, name: &str, input: &[f32], actual: &[f32], si
 
 // Layer zero's query projection is the first dynamic quantization after
 // splicing. Token 158 is an unchanged text control before attention mixes rows.
-fn first_query(weight: &Packed, x: &Array, codes: &Array, s: &Array, _: &Array) {
-    observe_w4a8(None);
+fn first_query(weight: &Packed, x: &Array, quantized: Option<[&Array; 2]>, _: &Array) {
+    let [codes, s] = quantized.unwrap();
+    observe_projections(None);
     assert_eq!(weight.shape(), [Q as i32, H as i32]);
     assert_eq!(x.dtype(), Dtype::Bfloat16);
     TRACE.with_borrow_mut(|slot| {
@@ -401,7 +402,8 @@ fn first_query(weight: &Packed, x: &Array, codes: &Array, s: &Array, _: &Array) 
     });
 }
 
-fn projection(weight: &Packed, x: &Array, codes: &Array, s: &Array, y: &Array) {
+fn projection(weight: &Packed, x: &Array, quantized: Option<[&Array; 2]>, y: &Array) {
+    let [codes, s] = quantized.unwrap();
     active(|t| {
         let (name, k, n) = [
             ("q", H, Q),

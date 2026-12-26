@@ -1,11 +1,11 @@
-//! W4A8 decoder operands for the MLX own-input step diagnostic (SW-7687). It copies
+//! INT4 decoder operands for the MLX own-input step diagnostic (SW-7687). It copies
 //! selected rows of one frozen case, in the files that the Candle capture writes, and
 //! changes no operand. See `quant_native.md`.
 use super::KV;
 use crate::primitives::nn::contiguous;
 use core_llm::glimmer::NUM_LAYERS;
 use half::{bf16, f16};
-use mlx_layers::glimmer_int4::{observe_w4a8, Packed};
+use mlx_layers::glimmer_int4::{observe_projections, Packed};
 use mlx_rs::{ops::indexing::TryIndexOp, Array, Dtype};
 use std::{
     cell::RefCell,
@@ -53,6 +53,8 @@ struct Steps {
     chunk: usize,
     weighted: usize,
     projections: usize,
+    /// The last weighted norm, which the next projections read.
+    normed: Option<Array>,
     /// The decoder has just finished a predictor row, so its final norm and head follow.
     head: bool,
     /// The last frozen row has its logits. Later passes of the same case save nothing.
@@ -68,7 +70,7 @@ pub(crate) fn capture(case: &str, root: &Path, forward: impl FnOnce()) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
-            observe_w4a8(None);
+            observe_projections(None);
             STEPS.take();
         }
     }
@@ -91,6 +93,7 @@ impl Steps {
             chunk: 0,
             weighted: 0,
             projections: 0,
+            normed: None,
             head: false,
             done: false,
         }
@@ -204,7 +207,7 @@ pub(super) fn start(index: usize, x: &Array) {
         if let Some(steps) = slot.as_mut().filter(|steps| !steps.done) {
             assert_eq!(x.shape()[0], 1);
             if steps.start(index, x.shape()[1] as usize) {
-                observe_w4a8(Some(projection));
+                observe_projections(Some(projection));
             }
         }
     });
@@ -215,10 +218,10 @@ pub(super) fn end(tap: &Array) {
         if spans(steps.case, steps.layer.unwrap()).is_some() {
             assert_eq!((steps.weighted, steps.projections), (4, PROJECTIONS.len()));
             steps.save("tap", tap);
-            observe_w4a8(None);
+            observe_projections(None);
         }
         if steps.end() {
-            observe_w4a8(Some(projection));
+            observe_projections(Some(projection));
         }
     });
 }
@@ -234,6 +237,7 @@ pub(super) fn weighted(x: &Array, y: &Array) {
         steps.weighted += 1;
         steps.save(input, x);
         steps.save(output, y);
+        steps.normed = Some(y.clone());
     });
 }
 
@@ -273,31 +277,57 @@ fn last_rows(tensor: &Array, rows: usize) -> Array {
 
 /// The input of the final norm is the last layer's output. Only its result is saved.
 pub(in crate::models::llama) fn final_norm(y: &Array) {
-    STEPS.with_borrow(|slot| {
-        if let Some(steps) = slot.as_ref().filter(|steps| steps.head) {
+    STEPS.with_borrow_mut(|slot| {
+        if let Some(steps) = slot.as_mut().filter(|steps| steps.head) {
             steps.append("head.norm", y);
+            steps.normed = Some(y.clone());
         }
     });
 }
 
-/// The codes and scale that this projection multiplies, not a recomputation.
-fn projection(weight: &Packed, x: &Array, codes: &Array, scale: &Array, y: &Array) {
+/// W4A16 multiplies `x` itself, so a projection of a norm must read the norm that was saved.
+fn reads(x: &Array, saved: &Array) {
+    assert_eq!(
+        (x.dtype(), saved.dtype()),
+        (Dtype::Bfloat16, Dtype::Bfloat16)
+    );
+    let saved = saved.reshape(x.shape()).unwrap();
+    assert!(
+        x.array_eq(&saved, false).unwrap().item::<bool>(),
+        "a projection read another input than the saved norm"
+    );
+}
+
+/// The codes and scale that this projection multiplies, not a recomputation. W4A16 has neither.
+fn projection(weight: &Packed, x: &Array, quantized: Option<[&Array; 2]>, y: &Array) {
     STEPS.with_borrow_mut(|slot| {
         let steps = slot.as_mut().unwrap();
         // Every code from -127 to 127 is exact in BF16.
-        let codes = narrow(codes, Dtype::Bfloat16);
-        let scale = narrow(scale, Dtype::Float16);
+        let quantized = quantized.map(|[codes, scale]| {
+            [
+                ("codes", narrow(codes, Dtype::Bfloat16)),
+                ("scale", narrow(scale, Dtype::Float16)),
+            ]
+        });
+        if quantized.is_none()
+            && (steps.head || !matches!(PROJECTIONS[steps.projections], "o" | "down"))
+        {
+            reads(x, steps.normed.as_ref().unwrap());
+        }
+        let quantized = quantized.iter().flatten();
         if steps.head {
-            steps.append("head.codes", &codes);
-            steps.append("head.scale", &scale);
-            observe_w4a8(None);
+            for (part, tensor) in quantized {
+                steps.append(&format!("head.{part}"), tensor);
+            }
+            observe_projections(None);
             return steps.end_head();
         }
         let key = PROJECTIONS[steps.projections];
         steps.projections += 1;
         assert!(!matches!(key, "k" | "v") || weight.shape()[0] == KV as i32);
-        steps.save(&format!("{key}.codes"), &codes);
-        steps.save(&format!("{key}.scale"), &scale);
+        for (part, tensor) in quantized {
+            steps.save(&format!("{key}.{part}"), tensor);
+        }
         match key {
             // The attention hook saves the V that attention reads.
             "v" => {}
@@ -412,12 +442,26 @@ mod tests {
         });
     }
 
+    #[test]
+    #[should_panic(expected = "another input than the saved norm")]
+    fn another_input_than_the_saved_norm_is_refused() {
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let norm = |last: f32| {
+                let data = [1., 2., last].map(bf16::from_f32);
+                Array::from_slice(&data, &[1, 1, 3])
+            };
+            reads(&norm(3.), &norm(3.));
+            reads(&norm(3.), &norm(3.015625));
+        });
+    }
+
     /// 52 INT4 layers with full-size heads and random operands, 256 values wide.
-    fn small(mode: Mode) -> crate::Result<CausalLm> {
+    fn small(activation: Execution, kv: Kv) -> crate::Result<CausalLm> {
         const HIDDEN: i32 = 256;
+        let mode = Mode::Int4 { activation, kv };
         let mut seed = 0;
         let mut int4 = |[n, k]: [i32; 2]| {
-            glimmer_row_choice::int4(Execution::W4A8, [n, k], |shape, dtype| {
+            glimmer_row_choice::int4(activation, [n, k], |shape, dtype| {
                 seed += 1;
                 let key = mlx_rs::random::key(seed)?;
                 let x = mlx_rs::random::normal::<f32>(shape, None, None, Some(&key))?;
@@ -494,7 +538,7 @@ mod tests {
     /// The ordinary decoder reaches every step, and no output moves while they are saved. Local
     /// layers take the dense attention that BF16 KV takes everywhere, global ones the packed one.
     ///
-    /// This is the only registered test of the capture, so it also runs the three above.
+    /// This is the only registered test of the capture, so it also runs the four above.
     #[test]
     #[ignore = "model inference; explicit model-proof workflow"]
     fn the_decoder_writes_every_step_and_keeps_its_output() {
@@ -502,78 +546,85 @@ mod tests {
         every_layer_and_every_predictor_row_is_captured_once();
         rows_are_saved_in_token_order_and_across_pieces();
         assert!(std::panic::catch_unwind(a_scale_that_fp16_cannot_hold_is_refused).is_err());
+        assert!(std::panic::catch_unwind(another_input_than_the_saved_norm_is_refused).is_err());
         mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
-            let model = small(Mode::Int4 {
-                activation: Execution::W4A8,
-                kv: Kv::Int4,
-            })
-            .unwrap();
-            let ordinary = short(&model);
-            let root = tempfile::tempdir().unwrap();
-            capture("short", root.path(), || assert_eq!(short(&model), ordinary));
-            let size = |name: &str| {
-                let path = root.path().join(format!("short.{name}"));
-                std::fs::metadata(path).unwrap().len() as usize
-            };
-            let hidden = 256;
-            let widths = [
-                ("input", hidden),
-                ("norm", hidden),
-                ("q", 4096),
-                ("k", KV),
-                ("q_norm", 4096),
-                ("k_norm", KV),
-                ("q_rope", 4096),
-                ("attention", 4096),
-                ("gate", 4096),
-                ("o_in", 4096),
-                ("o", hidden),
-                ("post_attn", hidden),
-                ("residual", hidden),
-                ("pre_ff", hidden),
-                ("mlp_gate", 512),
-                ("up", 512),
-                ("down_in", 512),
-                ("down", hidden),
-                ("post_ff", hidden),
-                ("tap", hidden),
-            ];
-            let mut files = 3;
-            for layer in 0..NUM_LAYERS {
-                let rows = if LAYERS.contains(&layer) { 64 } else { 8 };
-                let inputs = [("o", 4096), ("down", 512)];
-                for (key, width) in widths {
-                    assert_eq!(size(&format!("{layer}.{key}")), 2 * rows * width, "{key}");
+            for (activation, kv) in [
+                (Execution::W4A8, Kv::Int4),
+                (Execution::W4A16, Kv::Int4),
+                (Execution::W4A16, Kv::Bf16),
+            ] {
+                let model = small(activation, kv).unwrap();
+                let quantized = activation == Execution::W4A8;
+                let ordinary = short(&model);
+                let root = tempfile::tempdir().unwrap();
+                capture("short", root.path(), || assert_eq!(short(&model), ordinary));
+                let size = |name: &str| {
+                    let path = root.path().join(format!("short.{name}"));
+                    std::fs::metadata(path).unwrap().len() as usize
+                };
+                let hidden = 256;
+                let widths = [
+                    ("input", hidden),
+                    ("norm", hidden),
+                    ("q", 4096),
+                    ("k", KV),
+                    ("q_norm", 4096),
+                    ("k_norm", KV),
+                    ("q_rope", 4096),
+                    ("attention", 4096),
+                    ("gate", 4096),
+                    ("o_in", 4096),
+                    ("o", hidden),
+                    ("post_attn", hidden),
+                    ("residual", hidden),
+                    ("pre_ff", hidden),
+                    ("mlp_gate", 512),
+                    ("up", 512),
+                    ("down_in", 512),
+                    ("down", hidden),
+                    ("post_ff", hidden),
+                    ("tap", hidden),
+                ];
+                let mut files = if quantized { 3 } else { 1 };
+                for layer in 0..NUM_LAYERS {
+                    let rows = if LAYERS.contains(&layer) { 64 } else { 8 };
+                    let inputs = [("o", 4096), ("down", 512)];
+                    for (key, width) in widths {
+                        assert_eq!(size(&format!("{layer}.{key}")), 2 * rows * width, "{key}");
+                    }
+                    for key in PROJECTIONS.into_iter().filter(|_| quantized) {
+                        let width = inputs
+                            .iter()
+                            .find(|(k, _)| *k == key)
+                            .map_or(hidden, |v| v.1);
+                        assert_eq!(size(&format!("{layer}.{key}.codes")), 2 * rows * width);
+                        assert_eq!(size(&format!("{layer}.{key}.scale")), 2 * rows);
+                    }
+                    for key in ["k_rope", "v"] {
+                        assert_eq!(size(&format!("{layer}.{key}")), 2 * 161 * KV);
+                    }
+                    files += widths.len() + 2 + if quantized { 2 * PROJECTIONS.len() } else { 0 };
+                    if layer % 4 == 3 && kv == Kv::Int4 {
+                        assert_eq!(size(&format!("{layer}.kv_codes")), 161 * 256);
+                        assert_eq!(size(&format!("{layer}.kv_meta")), 161 * 64);
+                        files += 2;
+                    }
                 }
-                for key in PROJECTIONS {
-                    let width = inputs
-                        .iter()
-                        .find(|(k, _)| *k == key)
-                        .map_or(hidden, |v| v.1);
-                    assert_eq!(size(&format!("{layer}.{key}.codes")), 2 * rows * width);
-                    assert_eq!(size(&format!("{layer}.{key}.scale")), 2 * rows);
+                for (key, width) in [("norm", hidden), ("codes", hidden), ("scale", 1)]
+                    .into_iter()
+                    .filter(|(key, _)| quantized || *key == "norm")
+                {
+                    assert_eq!(size(&format!("head.{key}")), 2 * 6 * width);
                 }
-                for key in ["k_rope", "v"] {
-                    assert_eq!(size(&format!("{layer}.{key}")), 2 * 161 * KV);
-                }
-                files += widths.len() + 2 * PROJECTIONS.len() + 2;
-                if layer % 4 == 3 {
-                    assert_eq!(size(&format!("{layer}.kv_codes")), 161 * 256);
-                    assert_eq!(size(&format!("{layer}.kv_meta")), 161 * 64);
-                    files += 2;
-                }
+                assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), files);
+                // The last saved output is the tapped row before the extra step.
+                let tap = std::fs::read(root.path().join("short.51.tap")).unwrap();
+                let last: Vec<u8> = ordinary[ordinary.len() - 4][hidden..]
+                    .iter()
+                    .flat_map(|v| bf16::from_f32(*v).to_le_bytes())
+                    .collect();
+                assert_eq!(tap[tap.len() - last.len()..], last);
             }
-            for (key, width) in [("norm", hidden), ("codes", hidden), ("scale", 1)] {
-                assert_eq!(size(&format!("head.{key}")), 2 * 6 * width);
-            }
-            assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), files);
-            // The last saved output is the tapped row before the extra step.
-            let tap = std::fs::read(root.path().join("short.51.tap")).unwrap();
-            let last: Vec<u8> = ordinary[ordinary.len() - 4][hidden..]
-                .iter()
-                .flat_map(|v| bf16::from_f32(*v).to_le_bytes())
-                .collect();
-            assert_eq!(tap[tap.len() - last.len()..], last);
             crate::model_inference_device::record_model_inference_device();
         });
         println!("\nMODEL_INFERENCE_BODY_COMPLETED models::llama::glimmer_components::steps::tests::the_decoder_writes_every_step_and_keeps_its_output");
