@@ -43,6 +43,8 @@ fn read_picture(path: &str) -> Image {
 /// Cancel the renders through the engine when the footprint passes `cap` or `stop` appears.
 fn guard_memory(cap: u64, stop: PathBuf, cancel: CancelFlag) {
     mlx_rs::memory::set_memory_limit(cap as usize);
+    // The app's own limit on freed buffers MLX keeps for reuse.
+    mlx_rs::memory::set_cache_limit(2 * GIB as usize);
     std::thread::spawn(move || loop {
         let footprint = own_phys_footprint().map_or(0, |(current, _)| current);
         if footprint > cap || stop.exists() {
@@ -58,6 +60,7 @@ fn render(
     generator: &dyn Generator,
     request: &GenerationRequest,
 ) -> (Image, f64, Vec<EditRegionReport>) {
+    mlx_rs::memory::reset_peak_memory();
     let started = Instant::now();
     let report = generator
         .generate_with_report(request, &mut |_| {})
@@ -65,9 +68,14 @@ fn render(
     let Some(GenerationOutput::Images(mut images)) = report.output else {
         panic!("expected an image");
     };
+    let seconds = started.elapsed().as_secs_f64();
+    eprintln!(
+        "[check] {seconds:.1} s, MLX peak {:.1} GiB",
+        mlx_rs::memory::get_peak_memory() as f64 / GIB as f64
+    );
     (
         images.pop().expect("one image"),
-        started.elapsed().as_secs_f64(),
+        seconds,
         report.edit_regions,
     )
 }
