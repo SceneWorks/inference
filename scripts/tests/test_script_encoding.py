@@ -21,9 +21,10 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 MODULE_OPENERS = {"bz2", "codecs", "gzip", "io", "lzma", "shutil", "tarfile", "zipfile"}
 
 
-# Sealed reference artifacts hash these three files, so an edit would retire the artifacts.
+# Sealed reference artifacts hash the first three files, so an edit would retire the artifacts. The
+# NVFP4 LoRA layer check locks the fourth.
 SEALED = {"scripts/tests/test_glimmer_adapter_reference.py", "scripts/tests/test_glimmer_draft_reference.py",
-          "scripts/tests/test_glimmer_training_reference.py"}
+          "scripts/tests/test_glimmer_training_reference.py", "scripts/tests/test_glimmer_nvfp4_lora.py"}
 
 
 def script_files() -> list[Path]:

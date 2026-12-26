@@ -254,7 +254,7 @@ class Protocol(unittest.TestCase):
                 path = folder / 'short.logits.native.f32le'
                 path.write_bytes(struct.pack('<8f', *values))
                 value = record | dict(source=dict(revision=name), rows={path.name: dict(sha256=mlx.artifact.file_digest(path))}) | patch
-                (folder / 'native.json').write_text(json.dumps(value))
+                (folder / 'native.json').write_text(json.dumps(value), encoding='utf-8')
                 return folder
             one, two = native('one', range(8)), native('two', (0, 1, 2, 3, 4, 5, 6, 10))
             same = dict(differ=0, max_abs=0, rmse=0)

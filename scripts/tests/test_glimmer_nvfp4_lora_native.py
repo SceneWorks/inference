@@ -103,7 +103,7 @@ class Native(unittest.TestCase):
             origin = Path(folder) / 'origin'
             def git(root, *args):
                 return subprocess.run(['git', '-c', 'user.name=x', '-c', 'user.email=x@example.com', *args], cwd=root, check=True,
-                                      capture_output=True, text=True).stdout.strip()
+                                      capture_output=True, text=True, encoding='utf-8').stdout.strip()
             def commit(name, data):
                 (origin / name).write_bytes(data)
                 git(origin, 'add', '-A')
@@ -134,7 +134,7 @@ class Native(unittest.TestCase):
                     self.assertEqual({path.relative_to(tree).as_posix(): path.read_bytes() for path in tree.rglob('*') if path.is_file()},
                                      {**texts, controller.LOCK: lock, 'scripts/ci/helper.py': b'1\n'})
                     self.assertEqual(git(clone, 'rev-parse', '--is-shallow-repository'), 'false' if index else 'true')
-                    (clone / controller.LOCK).write_text(json.dumps(dict(files=files | {'scripts/ci/a.py': '0'*64})))
+                    (clone / controller.LOCK).write_text(json.dumps(dict(files=files | {'scripts/ci/a.py': '0'*64})), encoding='utf-8')
                     with tempfile.TemporaryDirectory() as target, self.assertRaisesRegex(ValueError, 'lock.json of the locked commit differs'):
                         controller.locked_tree(Path(target))
             # A commit that does not hold what its own lock says.
@@ -154,7 +154,7 @@ class Native(unittest.TestCase):
                 name for name in names if not (name.endswith('.py') or (Path(path) / name).is_dir())])
             for path in changed.rglob('*.py'):
                 if path.relative_to(changed).as_posix() not in controller.SOURCES:
-                    path.write_text('raise RuntimeError("the changed checkout")\n')
+                    path.write_text('raise RuntimeError("the changed checkout")\n', encoding='utf-8')
             environment = dict(os.environ, PYTHONPATH=str(changed), GH_TOKEN='secret')
             with mock.patch.object(controller, 'ROOT', changed), mock.patch.dict(os.environ, environment), contextlib.chdir(changed):
                 facts = self.method(self.tree, 'describe', request=request(), source=SOURCE)
@@ -163,7 +163,7 @@ class Native(unittest.TestCase):
                     self.assertIs(self.method(self.tree, 'judge', folder=str(members))['accepted'], True)
                 # The grading child starts from the same tree. It stops here because this is no Windows job, or for want of PyTorch.
                 grade = subprocess.run([sys.executable, '-I', str(changed / controller.METHOD), str(self.tree), 'grade', *'abc'],
-                                       capture_output=True, text=True)
+                                       capture_output=True, text=True, encoding='utf-8')
                 self.assertRegex(grade.stderr, "manual Windows CUDA grading only|No module named '(torch|safetensors)'")
                 self.assertNotIn('the changed checkout', grade.stderr)
                 # Pointed at the changed checkout, the process fails.
@@ -186,7 +186,7 @@ class Native(unittest.TestCase):
     def test_the_controller_imports_no_part_of_the_method(self):
         code = ("import sys; sys.path.insert(0, sys.argv[1]); import scripts.ci.glimmer_nvfp4_lora_native; "
                 "print([name for name in sys.modules if 'nvfp4_lora' in name])")
-        result = subprocess.run([sys.executable, '-I', '-c', code, str(ROOT)], capture_output=True, text=True, check=True)
+        result = subprocess.run([sys.executable, '-I', '-c', code, str(ROOT)], capture_output=True, text=True, check=True, encoding='utf-8')
         self.assertEqual(result.stdout.strip(), "['scripts.ci.glimmer_nvfp4_lora_native']")
 
     def test_only_shared_helpers_may_change_after_the_lock(self):
@@ -360,14 +360,14 @@ class Native(unittest.TestCase):
                 ledger = ledger or temp
                 compiled = {}
                 for name in ('layers', 'rounding'):
-                    (temp / name).write_text(name)
+                    (temp / name).write_text(name, encoding='utf-8')
                     compiled[name] = dict(executable=str(temp / name))
                 out = temp / f'{controller.SELECTION}-7-1'
 
                 def process(argv, backend, policy, work, env, label):
                     started.append(label)
                     for stream in ('stdout', 'stderr'):
-                        (work / f'{label}.{stream}.log').write_text('')
+                        (work / f'{label}.{stream}.log').write_text('', encoding='utf-8')
                     if label != 'grading':
                         self.assertEqual({key: value for key, value in env.items() if key.startswith('CANDLE_LLM_')}, dict(CANDLE_LLM_CUDA_STREAM='own'))
                     if label == crash:
@@ -376,10 +376,10 @@ class Native(unittest.TestCase):
                         Path(env['GLIMMER_NVFP4_ROUNDING_OUTPUT']).write_bytes(members['rounding.json'] if table is None else table)
                     elif label == 'grading':
                         if missing:
-                            (out / 'missing.json').write_text(json.dumps(missing))
+                            (out / 'missing.json').write_text(json.dumps(missing), encoding='utf-8')
                         elif mark:
                             paths = json.loads(Path(argv[-2]).read_bytes())
-                            with Path(paths['marker']).open('x') as stream:
+                            with Path(paths['marker']).open('x', encoding='utf-8') as stream:
                                 json.dump(paths['run'], stream)
                         for name in () if missing else ('graded.json', 'places.jsonl', 'report.json', 'device.json'):
                             (out / name).write_bytes(members[name])
@@ -594,7 +594,7 @@ class Synthetic(unittest.TestCase):
                     events.append(args[0])
                     publish(*args)
                 result = self.grade.grade(self.model, self.folders, self.captures, lambda: events.append('marker'), record, refusals.name)
-            found = [json.loads(line) for line in refusals.path.read_text().splitlines()] if refusals.path.exists() else []
+            found = [json.loads(line) for line in refusals.path.read_text(encoding='utf-8').splitlines()] if refusals.path.exists() else []
         return result, json.loads(json.dumps(places)), events, found
 
     def flip(self, path, at):
@@ -663,9 +663,9 @@ class Synthetic(unittest.TestCase):
                 inputs, out = Path(tmp) / 'in', Path(tmp) / 'out'
                 inputs.mkdir()
                 out.mkdir()
-                (inputs / 'plan').write_text(json.dumps(plan))
+                (inputs / 'plan').write_text(json.dumps(plan), encoding='utf-8')
                 (inputs / 'paths').write_text(json.dumps(dict(snapshot=tmp, adapters=dict(full='/a'), captures=dict(full='/c'), run=dict(run_id=7),
-                                                                marker=str(inputs / 'marker'))))
+                                                                marker=str(inputs / 'marker'))), encoding='utf-8')
                 self.grade.main(inputs / 'plan', inputs / 'paths', out)
                 install.assert_called_once()
                 self.assertEqual({path.name for path in out.iterdir()}, files)
