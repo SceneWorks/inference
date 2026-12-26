@@ -241,5 +241,6 @@ component name `training`. The job then runs the same binary twice, with BF16 an
 record the dtypes of their math and their RoPE tables. Without the field the current limits decide.
 
 The second training input needs the owner's permission for exactly that input, recorded in
-`second_training_input_permission.json`. The owner granted it on 2026-12-25 for one confirmation run and the
-reference campaign that sets its limits. It covers no other data and no other training.
+`second_training_input_permission.json`. The owner granted it on 2026-12-25 for one confirmation run, only after
+training narrowly misses a limit, and the reference campaign that sets its limits. It covers no other data, no
+other training and no second confirmation run on the other backend.

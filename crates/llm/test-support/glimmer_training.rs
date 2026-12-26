@@ -932,20 +932,15 @@ fn glimmer_training_math_record_names_every_site() {
     );
 }
 
-/// Synthetic records only. The repository holds no permission, and this test keeps it so.
+/// The recorded permission is accepted, and without it, or with a changed one, the input is refused.
 #[test]
 fn glimmer_second_training_input_needs_a_recorded_permission() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/glimmer");
-    if !data
-        .join("second_training_input_permission.json")
-        .try_exists()
-        .unwrap()
-    {
-        assert!(second_permission(&data)
-            .unwrap_err()
-            .contains("no recorded permission"));
-    }
+    second_permission(&data).unwrap();
     let folder = tempfile::tempdir().unwrap();
+    assert!(second_permission(folder.path())
+        .unwrap_err()
+        .contains("no recorded permission"));
     let path = folder.path().join("second_training_input_permission.json");
     let record = json!({"schema":"glimmer-second-training-input-permission-v1","granted_by":"test",
         "granted_on":"2000-01-01","token_ids_sha256":SECOND_TOKENS,"purpose":SECOND_PURPOSE,
