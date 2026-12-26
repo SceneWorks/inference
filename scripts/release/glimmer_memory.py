@@ -272,6 +272,15 @@ def verify_estimate(estimate, plan):
         demand(host <= plan["host_cap_bytes"] and device <= plan["device_cap_bytes"], "CUDA estimate exceeds guard")
 
 
+def fixed_selection(report, draft):
+    """Every reply names its speculative selection; it must be the request's explicit one, unmoved."""
+    kept = ("block_draft", DRAFT_DEPTH) if draft else ("none", 0)
+    return (isinstance(report, dict) and report["adaptive"] is False and
+            all(type(report[key]) is int and report[key] == 0
+                for key in ("depth_changes", "proposer_switches", "lookup_cascade_steps")) and
+            all((report[f"{when}_proposer"], report[f"{when}_depth"]) == kept for when in ("initial", "final")))
+
+
 def observed_endpoint(directory, plan, endpoint):
     request, scenario_data, run, record, limits = [load(directory / f"{name}.json") for name in
                                                    ("request", "scenario", "run", "record", "policy")]
@@ -352,7 +361,7 @@ def observed_endpoint(directory, plan, endpoint):
            reply["token_ids"], "observed generation did not match the long context/token budget")
     decode = reply["decode"]
     demand(conversations[0]["speculative"] == plan["geometry"]["conversations"][0]["speculative"] and
-           decode["fallbacks"] == [] and decode["speculative_demoted_at"] is None and decode["adaptive_speculative"] is None,
+           decode["fallbacks"] == [] and decode["speculative_demoted_at"] is None and fixed_selection(decode["adaptive_speculative"], plan["draft"]),
            "speculative mode changed or decode fell back/demoted")
     if plan["draft"]:
         demand(decode["proposer"] == "block_draft" and decode["draft_tokens"] == DRAFT_DEPTH and

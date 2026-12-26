@@ -81,6 +81,17 @@ class GlimmerMemoryTests(unittest.TestCase):
                          census="existing yue2_precision_proof.metal_census; no universal process-coverage claim")
         return dict(process=process, device_claim=claim)
 
+    @staticmethod
+    def explicit_selection(draft):
+        """`AdaptiveSpeculativeReport::explicit(..).to_wire_json()`, which both backends attach to every reply."""
+        proposer, depth = ("block_draft", memory.DRAFT_DEPTH) if draft else ("none", 0)
+        kept = {f"{when}_{key}": value for when in ("initial", "final") for key, value in (("proposer", proposer), ("depth", depth))}
+        moved = {f"{side}_{key}": value for side in ("from", "to") for key, value in (("proposer", proposer), ("depth", depth))}
+        return {"adaptive": False, "candidates": [proposer], **kept, "depth_changes": 0, "proposer_switches": 0,
+                "lookup_cascade_steps": 0, "lookup_cascade_accepted": 0, "plain_reason": None if draft else "speculative: off",
+                "events": [{"token_offset": 0, "verify_step": 0, "kind": "selected" if draft else "stayed_plain", **moved, "reason": "explicit"}],
+                "cost": None}
+
     def fake_pair(self, root: Path, backend="mlx", adapted=True, draft=True):
         cuda = backend == "candle-cuda"
         plan = self.plan(backend, "int4" if cuda else "bf16", adapted, draft)
@@ -120,7 +131,7 @@ class GlimmerMemoryTests(unittest.TestCase):
             reply = {"turn": 0, "round": 0, "prompt_tokens": 20000, "sample": sample, "finish_reason": "length", "token_ids": [1],
                      "timing_source": "backend", "decode": {"proposer": "block_draft" if draft else "none",
                         "draft_tokens": memory.DRAFT_DEPTH if draft else None, "draft": None, "fallbacks": [],
-                        "speculative_demoted_at": None, "adaptive_speculative": None,
+                        "speculative_demoted_at": None, "adaptive_speculative": self.explicit_selection(draft),
                         "proposed_tokens": 10 if draft else 0, "accepted_tokens": 4 if draft else 0}}
             cap = plan["device_cap_bytes"] or plan["host_cap_bytes"]
             record = {"backend": "candle" if cuda else "mlx",
@@ -159,6 +170,10 @@ class GlimmerMemoryTests(unittest.TestCase):
                 lambda r: r["conversations"][0]["replies"][0]["decode"].update(draft_tokens=7),
                 lambda r: r["conversations"][0]["replies"][0]["decode"].update(fallbacks=["clamped"]),
                 lambda r: r["conversations"][0]["replies"][0]["decode"].update(speculative_demoted_at=1),
+                lambda r: r["conversations"][0]["replies"][0]["decode"].update(adaptive_speculative=None),
+                *(lambda r, change=change: r["conversations"][0]["replies"][0]["decode"]["adaptive_speculative"].update(change) for change in (
+                    {"adaptive": True}, {"depth_changes": 1}, {"proposer_switches": 1}, {"lookup_cascade_steps": 1},
+                    {"final_depth": 4}, {"final_proposer": "none"}, {"initial_proposer": "prompt_lookup"})),
                 lambda r: r["conversations"][0]["replies"][0].update(timing_source="wall"),
                 lambda r: r.update(mlx_switches={}),
                 lambda r: r.pop("app_build"),
