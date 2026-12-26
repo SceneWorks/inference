@@ -127,7 +127,8 @@ fn read_layers(bank: &Weights, items: &[Item]) -> Result<Vec<Layer>> {
             Pair {
                 target: item.projection,
                 // FactorSum casts activations to A's dtype. Widen before the
-                // transpose so both GEMMs and the scaled sum run in FP32.
+                // transpose so both products and the scaled sum take FP32
+                // arrays. MLX runs a multi-row FP32 GEMM as TF32 on an M5.
                 // Transpose views share the compact converted buffers.
                 a_t: a.as_dtype(Dtype::Float32)?.t(),
                 b_t: b.as_dtype(Dtype::Float32)?.t(),

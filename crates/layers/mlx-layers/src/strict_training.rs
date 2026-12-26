@@ -1,4 +1,5 @@
 //! Glimmer training primitives with explicit saved-output and FP32 adjoints.
+//! DFlash2 serving also uses `matmul_fp32`.
 //!
 //! The pinned Metal GEMM uses TF32 for FP32 inputs on NAX hardware. Batched
 //! matrix-vector products use the ordinary FP32 GEMV kernel instead. A custom
@@ -39,7 +40,7 @@ impl Drop for Adjoint {
 }
 
 fn failure() -> Error {
-    Error::Msg("Glimmer training custom transform failed".into())
+    Error::Msg("strict FP32 custom transform failed".into())
 }
 
 fn read<const N: usize>(vector: mlx_vector_array) -> Result<[Array; N]> {
