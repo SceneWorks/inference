@@ -1472,7 +1472,6 @@ impl Scail2 {
     ) -> CResult<GenerationOutput> {
         let neg = req.negative_prompt.clone().unwrap_or_default();
         let job = scail2_job(&self.descriptor, req, &neg)?;
-        let te_cfg = TextEncoderConfig::umt5_xxl();
         let staged = crate::memory_strategy::staged_from_memory(req.memory);
         let block_window = crate::memory_strategy::transformer_window_from_memory(req.memory)?;
         if block_window.is_some() && !self.adapters.is_empty() {
@@ -1505,7 +1504,6 @@ impl Scail2 {
             };
             let out = crate::generate::generate_staged_with_observer_and_memory(
                 &loaders,
-                &te_cfg,
                 &job,
                 req.memory,
                 &req.cancel,
@@ -1517,7 +1515,6 @@ impl Scail2 {
         } else {
             crate::generate::generate_with_observer_and_memory(
                 || self.components(),
-                &te_cfg,
                 &job,
                 req.memory,
                 &req.cancel,

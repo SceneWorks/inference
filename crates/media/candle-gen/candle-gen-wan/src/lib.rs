@@ -73,6 +73,7 @@ pub mod sc20686_observer;
 pub mod sc20686_observer;
 pub mod scheduler;
 mod text_encode;
+pub use text_encode::umt5_prompt_ids;
 pub mod text_encoder;
 pub mod training;
 pub mod transformer;

@@ -275,22 +275,9 @@ fn encode_text(
     te: &Umt5Encoder,
     tok: &TextTokenizer,
     prompt: &str,
-    pad_token_id: u32,
     dev: &Device,
 ) -> CResult<Tensor> {
-    let out = tok
-        .tokenize(prompt)
-        .map_err(|e| CandleError::Msg(format!("scail2: tokenize: {e}")))?;
-    let mut ids: Vec<u32> = out.ids.iter().map(|&i| i as u32).collect();
-    if ids.is_empty() {
-        // The gen_core tokenizer short-circuits an empty prompt to zero ids, but UMT5/T5 encode the
-        // empty string as a single token. A 0-length sequence here would build a degenerate `(1,1)`
-        // tensor (the old `.max(1)` padded the *shape* but not the data), and the f32 embedding gather
-        // over zero indices is a 0-element CUDA `index_select` that reads out of bounds →
-        // `CUDA_ERROR_ILLEGAL_ADDRESS` (it surfaced deferred at the next cublas call). Emit one pad
-        // token so the unconditional (empty negative-prompt) branch encodes a valid 1-token context.
-        ids.push(pad_token_id);
-    }
+    let ids = candle_gen_wan::umt5_prompt_ids(tok, prompt, "scail2")?;
     let len = ids.len();
     let input_ids = Tensor::from_vec(ids, (1, len), dev)?;
     let embeds = te.encode(&input_ids)?; // [1, L, 4096]
@@ -349,29 +336,26 @@ pub(crate) struct StagedLoaders<'a> {
 #[allow(clippy::too_many_arguments)]
 pub fn generate(
     comps: &Components,
-    te_cfg: &TextEncoderConfig,
     job: &Scail2Job,
     cancel: &CancelFlag,
     on_progress: &mut dyn FnMut(Progress),
 ) -> CResult<GenerationOutput> {
-    generate_with_observer(|| Ok(comps), te_cfg, job, cancel, None, on_progress)
+    generate_with_observer(|| Ok(comps), job, cancel, None, on_progress)
 }
 
 pub(crate) fn generate_with_observer<C: Deref<Target = Components>>(
     load: impl Fn() -> CResult<C>,
-    te_cfg: &TextEncoderConfig,
     job: &Scail2Job,
     cancel: &CancelFlag,
     observer: Option<&mut dyn PhaseObserver>,
     on_progress: &mut dyn FnMut(Progress),
 ) -> CResult<GenerationOutput> {
-    generate_with_observer_and_memory(load, te_cfg, job, None, cancel, observer, on_progress)
+    generate_with_observer_and_memory(load, job, None, cancel, observer, on_progress)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn generate_with_observer_and_memory<C: Deref<Target = Components>>(
     load: impl Fn() -> CResult<C>,
-    te_cfg: &TextEncoderConfig,
     job: &Scail2Job,
     memory: Option<candle_gen::gen_core::GenerationMemory>,
     cancel: &CancelFlag,
@@ -442,15 +426,8 @@ pub(crate) fn generate_with_observer_and_memory<C: Deref<Target = Components>>(
             Some(prepared) => prepared,
             None => {
                 let comps = load()?;
-                let conditioning = prepare(
-                    &comps,
-                    te_cfg,
-                    job,
-                    cancel,
-                    on_progress,
-                    (tw, th),
-                    cfg_disabled,
-                )?;
+                let conditioning =
+                    prepare(&comps, job, cancel, on_progress, (tw, th), cfg_disabled)?;
                 prepared.insert((comps, conditioning))
             }
         };
@@ -610,7 +587,6 @@ pub(crate) fn generate_with_observer_and_memory<C: Deref<Target = Components>>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn generate_staged_with_observer_and_memory(
     loaders: &StagedLoaders<'_>,
-    te_cfg: &TextEncoderConfig,
     job: &Scail2Job,
     memory: Option<candle_gen::gen_core::GenerationMemory>,
     cancel: &CancelFlag,
@@ -676,7 +652,6 @@ pub(crate) fn generate_staged_with_observer_and_memory(
             None => {
                 let built = prepare_staged(
                     loaders,
-                    te_cfg,
                     job,
                     &segments,
                     cancel,
@@ -848,7 +823,6 @@ struct StagedPrepared {
 #[allow(clippy::too_many_arguments)]
 fn prepare_staged(
     loaders: &StagedLoaders<'_>,
-    te_cfg: &TextEncoderConfig,
     job: &Scail2Job,
     segments: &[Scail2Segment],
     cancel: &CancelFlag,
@@ -872,19 +846,18 @@ fn prepare_staged(
     cancel.check_or(|| CandleError::Canceled)?;
     let (context, context_null, context_nag) = {
         let (te, tok) = (loaders.load_text_encoder)()?;
-        let pad_id = te_cfg.pad_token_id.max(0) as u32;
         candle_gen::gen_core::with_prompt_encoding(
             on_progress,
             || -> std::result::Result<_, candle_gen::CandleError> {
-                let context = encode_text(&te, &tok, job.prompt, pad_id, dev)?;
+                let context = encode_text(&te, &tok, job.prompt, dev)?;
                 let context_null = if cfg_disabled {
                     context.clone()
                 } else {
-                    encode_text(&te, &tok, job.negative_prompt, pad_id, dev)?
+                    encode_text(&te, &tok, job.negative_prompt, dev)?
                 };
                 let context_nag = job
                     .nag
-                    .map(|nag| encode_text(&te, &tok, &nag.negative_prompt, pad_id, dev))
+                    .map(|nag| encode_text(&te, &tok, &nag.negative_prompt, dev))
                     .transpose()?;
                 Ok((context, context_null, context_nag))
             },
@@ -987,7 +960,6 @@ struct Prepared {
 
 fn prepare(
     comps: &Components,
-    te_cfg: &TextEncoderConfig,
     job: &Scail2Job,
     cancel: &CancelFlag,
     on_progress: &mut dyn FnMut(Progress),
@@ -1041,19 +1013,18 @@ fn prepare(
     // --- UMT5 text encode + CLIP reference-image features (once) ---
     // The tokenizer is loaded+parsed once at component load (sc-8991 / F-011) — reuse the cached one.
     let tok = &comps.tok;
-    let pad_id = te_cfg.pad_token_id.max(0) as u32;
     let (context, context_null, context_nag) = candle_gen::gen_core::with_prompt_encoding(
         on_progress,
         || -> std::result::Result<_, candle_gen::CandleError> {
-            let context = encode_text(&comps.te, tok, job.prompt, pad_id, dev)?;
+            let context = encode_text(&comps.te, tok, job.prompt, dev)?;
             let context_null = if cfg_disabled {
                 context.clone()
             } else {
-                encode_text(&comps.te, tok, job.negative_prompt, pad_id, dev)?
+                encode_text(&comps.te, tok, job.negative_prompt, dev)?
             };
             let context_nag = job
                 .nag
-                .map(|nag| encode_text(&comps.te, tok, &nag.negative_prompt, pad_id, dev))
+                .map(|nag| encode_text(&comps.te, tok, &nag.negative_prompt, dev))
                 .transpose()?;
             Ok((context, context_null, context_nag))
         },
@@ -1280,7 +1251,6 @@ mod tests {
         let mut observer = execution.observer();
         let refused = super::generate_with_observer(
             || -> super::CResult<&super::Components> { panic!("loaded before admission") },
-            &super::TextEncoderConfig::umt5_xxl(),
             &job,
             &CancelFlag::new(),
             Some(&mut observer),
@@ -1760,7 +1730,6 @@ mod tests {
         cancel.cancel();
         let err = super::generate_staged_with_observer_and_memory(
             &loaders,
-            &super::TextEncoderConfig::umt5_xxl(),
             &job,
             Some(candle_gen::gen_core::GenerationMemory {
                 stage_residency: true,
