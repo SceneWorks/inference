@@ -288,22 +288,22 @@ __device__ __forceinline__ void stream_mix(const T* gate, const T* normed, T* ou
                                            int count, int hidden, float scale) {
     FOR_ELEMENTS(i, rows * hidden) {
         const unsigned int r = i / hidden, j = i % hidden;
-        float sum[8];
-        int width = 1;
-        while (width < count) width *= 2;
-        for (int c = 0; c < width; ++c) {
-            float v = 0.0f;
-            if (c < count) {
-                const unsigned int at = (r * count + c) * hidden + j;
-                const float g = rounded<T>(sigmoid_f32(widen(gate[at])));
-                v = __fadd_rn(0.0f, rounded<T>(__fmul_rn(g, widen(normed[at]))));
-            }
-            sum[c] = v;
+        // `fast_sum`'s tree over at most 8 values, ((v0+v4) + (v2+v6)) + ((v1+v5) + (v3+v7)). It is
+        // that of fewer values too: the absent ones add +0, which changes no sum that began at +0.
+        // Four scalars, not an array: an indexed local array spills to per-thread local memory.
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        for (int c = 0; c < count; ++c) {
+            const unsigned int at = (r * count + c) * hidden + j;
+            const float g = rounded<T>(sigmoid_f32(widen(gate[at])));
+            const float v = rounded<T>(__fmul_rn(g, widen(normed[at])));
+            const int lane = c & 3;
+            if (lane == 0) s0 = __fadd_rn(s0, v);
+            if (lane == 1) s1 = __fadd_rn(s1, v);
+            if (lane == 2) s2 = __fadd_rn(s2, v);
+            if (lane == 3) s3 = __fadd_rn(s3, v);
         }
-        for (int s = width / 2; s > 0; s /= 2) {
-            for (int c = 0; c < s; ++c) sum[c] = __fadd_rn(sum[c], sum[c + s]);
-        }
-        out[i] = As<T>::narrow(__fmaf_rn(sum[0], scale, 0.0f));
+        const float sum = __fadd_rn(__fadd_rn(s0, s2), __fadd_rn(s1, s3));
+        out[i] = As<T>::narrow(__fmaf_rn(sum, scale, 0.0f));
     }
 }
 

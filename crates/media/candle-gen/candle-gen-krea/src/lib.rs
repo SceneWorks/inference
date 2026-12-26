@@ -5382,11 +5382,13 @@ mod explicit_registry_tests {
                     "{provider_id}"
                 );
                 for strategy in candle_gen::gen_core::MemoryStrategy::ALL {
-                    let expected = matches!(
-                        strategy,
-                        candle_gen::gen_core::MemoryStrategy::Resident
-                            | candle_gen::gen_core::MemoryStrategy::StagedResidency
-                    );
+                    // Raw implements every strategy since SW-7439; the edit routes only stage.
+                    let expected = provider_id == super::KREA_2_RAW_ID
+                        || matches!(
+                            strategy,
+                            candle_gen::gen_core::MemoryStrategy::Resident
+                                | candle_gen::gen_core::MemoryStrategy::StagedResidency
+                        );
                     assert_eq!(
                         contract.capability(strategy).unwrap().support
                             == candle_gen::gen_core::MemoryStrategySupport::Implemented,
