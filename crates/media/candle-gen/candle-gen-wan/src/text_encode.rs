@@ -14,8 +14,10 @@
 //! - **Empty-prompt guard (sc-7078):** the `gen_core` tokenizer short-circuits an empty prompt to
 //!   zero ids, but a 0-length sequence builds a degenerate `(1,1)` tensor whose 0-element f32
 //!   embedding gather reads out of bounds on CUDA (`CUDA_ERROR_ILLEGAL_ADDRESS`, surfacing later as a
-//!   misleading `CUBLAS_STATUS_EXECUTION_FAILED`). Emit one pad token so a 0-length sequence never
-//!   reaches the gather.
+//!   misleading `CUBLAS_STATUS_EXECUTION_FAILED`). [`umt5_prompt_ids`] encodes the empty string as
+//!   the reference tokenizer does, as the lone `</s>`, never as `<pad>`: an unmasked `<pad>` is an
+//!   input the encoder never saw, and classifier-free guidance amplifies the bad unconditional
+//!   context into visible corruption.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -93,6 +95,30 @@ pub(crate) fn build_umt5_tokenizer(
     .map_err(|e| CandleError::Msg(format!("{label}: load tokenizer: {e}")))
 }
 
+/// `prompt` → the non-empty UMT5 token ids of the reference tokenizer
+/// (`tokenizer(text, add_special_tokens=True)` without its padding).
+///
+/// [`TextTokenizer::tokenize`] short-circuits an empty prompt to zero ids before the tokenizer's own
+/// post-processor runs, so the empty (unconditional) prompt is encoded through
+/// [`TextTokenizer::encode_ids`], which yields the `</s>` the reference encodes. A tokenizer that adds
+/// no end token is an error: a 0-length sequence reads out of bounds in the CUDA embedding gather
+/// (sc-7078), and substituting `<pad>` silently corrupts classifier-free guidance.
+pub fn umt5_prompt_ids(tok: &TextTokenizer, prompt: &str, label: &str) -> CResult<Vec<u32>> {
+    let ids = if prompt.is_empty() {
+        tok.encode_ids(prompt, true)
+    } else {
+        tok.tokenize(prompt).map(|out| out.ids)
+    }
+    .map_err(|e| CandleError::Msg(format!("{label}: tokenize: {e}")))?;
+    if ids.is_empty() {
+        return Err(CandleError::Msg(format!(
+            "{label}: the UMT5 tokenizer produced no tokens for {prompt:?}; its tokenizer.json must \
+             append the </s> end token"
+        )));
+    }
+    Ok(ids.into_iter().map(|id| id as u32).collect())
+}
+
 /// Tokenize `prompt` → UMT5-encode → zero-pad/truncate to `max_length` (512) → `[1, 512, 4096]` in
 /// `out_dtype`. The single home for the Wan text-encode routine (sc-9000 / F-020).
 ///
@@ -118,20 +144,7 @@ pub(crate) fn umt5_encode_padded(
     out_dtype: DType,
     label: &str,
 ) -> CResult<Tensor> {
-    let out = tok
-        .tokenize(prompt)
-        .map_err(|e| CandleError::Msg(format!("{label}: tokenize: {e}")))?;
-    let mut ids: Vec<u32> = out.ids.iter().map(|&i| i as u32).collect();
-    if ids.is_empty() {
-        // The gen_core tokenizer short-circuits an empty prompt to zero ids, but UMT5/T5 encode the
-        // empty string as a single token. A 0-length sequence here would build a degenerate `(1,1)`
-        // tensor (the old `.max(1)` padded the *shape* but not the data), and the f32 embedding gather
-        // over zero indices is a 0-element CUDA `index_select` that reads out of bounds →
-        // `CUDA_ERROR_ILLEGAL_ADDRESS` (it surfaces deferred at the next cublas call as a misleading
-        // `CUBLAS_STATUS_EXECUTION_FAILED`). Emit one pad token so a 0-length sequence never reaches
-        // the gather. (sc-7078)
-        ids.push(te_cfg.pad_token_id as u32);
-    }
+    let ids = umt5_prompt_ids(tok, prompt, label)?;
     let len = ids.len();
     let input_ids = Tensor::from_vec(ids, (1, len), device)?;
     let embeds = te.encode(&input_ids)?.to_dtype(out_dtype)?; // [1, S, 4096]
@@ -198,7 +211,8 @@ mod tests {
     }
 
     // A minimal WordLevel `tokenizer.json` (a couple of words + unk), whitespace pre-tokenizer, no
-    // chat template — just enough for `Tokenizer::from_file` to encode fixed prompts to small ids.
+    // chat template — just enough for `Tokenizer::from_file` to encode fixed prompts to small ids —
+    // and UMT5's own post-processor, which appends `</s>`.
     const TINY_TOKENIZER_JSON: &str = r#"{
   "version": "1.0",
   "truncation": null,
@@ -206,11 +220,22 @@ mod tests {
   "added_tokens": [],
   "normalizer": null,
   "pre_tokenizer": { "type": "Whitespace" },
-  "post_processor": null,
+  "post_processor": {
+    "type": "TemplateProcessing",
+    "single": [
+      { "Sequence": { "id": "A", "type_id": 0 } },
+      { "SpecialToken": { "id": "</s>", "type_id": 0 } }
+    ],
+    "pair": [
+      { "Sequence": { "id": "A", "type_id": 0 } },
+      { "Sequence": { "id": "B", "type_id": 0 } }
+    ],
+    "special_tokens": { "</s>": { "id": "</s>", "ids": [4], "tokens": ["</s>"] } }
+  },
   "decoder": null,
   "model": {
     "type": "WordLevel",
-    "vocab": { "<unk>": 0, "hello": 1, "world": 2, "<pad>": 3 },
+    "vocab": { "<unk>": 0, "hello": 1, "world": 2, "<pad>": 3, "</s>": 4 },
     "unk_token": "<unk>"
   }
 }"#;
@@ -305,6 +330,37 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED text_encode::tests::out_dtype_bf16_matches_trainer_path");
+    }
+
+    /// The unconditional (empty) prompt is the lone `</s>` the reference tokenizer produces. It used
+    /// to be `<pad>`, which filled plain backgrounds of guided SCAIL-2 renders with colour blobs.
+    #[test]
+    fn empty_prompt_is_the_end_token_not_pad() {
+        let tmp = tempdir();
+        let (_cfg, _te, tok) = tiny_encoder(tmp.path());
+        assert_eq!(umt5_prompt_ids(&tok, "", "t").unwrap(), [4]);
+        assert_eq!(
+            umt5_prompt_ids(&tok, "hello world", "t").unwrap(),
+            [1, 2, 4]
+        );
+    }
+
+    /// A tokenizer without the end token is refused instead of reaching the encoder with zero ids.
+    #[test]
+    fn empty_prompt_without_an_end_token_is_refused() {
+        let tmp = tempdir();
+        let cfg = tiny_cfg();
+        std::fs::create_dir_all(tmp.path().join("tokenizer")).unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(TINY_TOKENIZER_JSON).unwrap();
+        json["post_processor"] = serde_json::Value::Null;
+        std::fs::write(
+            tmp.path().join("tokenizer/tokenizer.json"),
+            json.to_string(),
+        )
+        .unwrap();
+        let tok = build_umt5_tokenizer(tmp.path(), &cfg, "t").unwrap();
+        let err = umt5_prompt_ids(&tok, "", "t").unwrap_err().to_string();
+        assert!(err.contains("</s>"), "{err}");
     }
 
     #[test]
