@@ -361,11 +361,19 @@ class Validation(unittest.TestCase):
 
 
 class SecondInputs(unittest.TestCase):
-    def test_no_permission_is_recorded(self):
-        # Only the owner may add this file. Adding it needs a change of this test in the same reviewed commit.
-        self.assertFalse((ROOT / inputs.PERMISSION).exists())
-        with self.assertRaises(inputs.PermissionMissing):
-            inputs.training_contract("second")
+    def test_the_recorded_permission_covers_exactly_this_input(self):
+        # The owner granted this in chat. Changing the file needs their new word and a change of this test.
+        record = inputs.permission(ROOT)
+        self.assertEqual((record["granted_on"], record["token_ids_sha256"], record["limit_seeds"], record["purpose"]),
+                         ("2026-12-25", inputs.TRAINING_SHA256, list(range(1, 9)), inputs.PURPOSE))
+        self.assertIn('the owner answered "Sure"', record["statement"])
+        self.assertIn("It covers no other data and no other training.", record["statement"])
+        self.assertEqual({key for key, value in inputs.training_contract("second").items() if value != contract.contract()[key]}, {"token_ids"})
+
+    def test_without_the_file_the_second_input_is_refused(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temporary, self.assertRaises(inputs.PermissionMissing):
+            inputs.training_contract("second", Path(temporary))
 
     def test_a_permission_must_cover_exactly_this_input(self):
         import tempfile

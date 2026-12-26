@@ -80,10 +80,12 @@ class Requests(unittest.TestCase):
 
     def test_a_second_training_run_needs_the_recorded_permission(self):
         value = training_request(pass_rules=field("second", training=COORD))
-        with self.assertRaises(inputs.PermissionMissing):
-            trainer.exact_request(value, SOURCE)
-        with self.assertRaises(inputs.PermissionMissing), patch.object(native, "requested", return_value=value["pass_rules"]):
-            native.training_context(value, None)
+        trainer.exact_request(value, SOURCE)
+        with patch.object(inputs, "PERMISSION", "not-recorded.json"):
+            with self.assertRaises(inputs.PermissionMissing):
+                trainer.exact_request(value, SOURCE)
+            with self.assertRaises(inputs.PermissionMissing), patch.object(native, "requested", return_value=value["pass_rules"]):
+                native.training_context(value, None)
 
     def test_every_run_names_the_limits_of_its_own_head(self):
         for backend, build, mode, expected in (
