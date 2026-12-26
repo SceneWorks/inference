@@ -762,6 +762,15 @@ cache, cancellation, top-token and draft checks refuse as before. Two checks too
 W4A16 and now take them from v1, as for W4A8: the largest gap of the native top token, and the limit of the
 vision tower output.
 
+### Changed after the v3 lock
+
+`pass_rules_v3.md` section 11 lists `scripts/ci/glimmer_quant_native.py` among the files that must not change
+after its lock. Commit `22ae9bf16` changed that file again, after `c82308675`, `01bcc2c7d`, `ca388982e`
+and `cba29a0a1`. It adds the two MLX W4A16 modes to the step-checked modes, registers the two policies above,
+names the rule of each mode in the receipts, and names W4A8 or W4A16 in messages. It changes no limit, no
+resource policy and none of the shared guards that the v3 programs call. The file is in no seal of the v3,
+quantized, draft, adapter, training or variant references.
+
 ### What differs from W4A8
 
 W4A16 does not quantize activations. From the code, `Matrix::dynamic_input` is false for every matrix
@@ -889,7 +898,9 @@ for RoPE at positions 0-32 and 95.9% for either KV control.
 As for MLX W4A8: PyTorch 2.11.0 on the Mac's CPU, the app's build, a runner labeled `nax` and
 `cv-validation`, the 56 GiB limit and the 8 GiB host reserve, and the same deadline. The capture has no code or
 scale files. It holds 701 MiB (`w4a16-bf16kv`) or 714 MiB (`w4a16-q4kv`), about 73% of W4A8. The native
-capture asserts that nothing quantized the input of a projection, and that it is the input the check reads. The comparison makes five FP32 products and three FP64 products for each weight tile,
+capture asserts that each projection of a norm reads exactly the saved norm, and saves the other inputs as the
+projection receives them. A projection that quantized its input would write code files, which the check refuses.
+The comparison makes five FP32 products and three FP64 products for each weight tile,
 where W4A8 makes four and three.
 
 ## Candle W8A16 window diagnostic
