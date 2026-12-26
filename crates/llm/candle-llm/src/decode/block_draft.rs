@@ -493,10 +493,7 @@ impl<'d> BlockDraftProposer<'d> {
         &mut self,
         lasting: Option<&dyn LastingMemory>,
     ) -> Result<()> {
-        if let Some(mut snapshot) = self.snapshot_current()? {
-            snapshot.keep_in(lasting)?;
-            self.captured.push(snapshot);
-        }
+        self.captured.extend(self.snapshot_current_in(lasting)?);
         Ok(())
     }
 
@@ -504,6 +501,14 @@ impl<'d> BlockDraftProposer<'d> {
     /// storage), returning `Ok(None)` when the context is absent, empty, or incomplete (missing
     /// in-window history before its first row).
     pub fn snapshot_current(&self) -> Result<Option<BlockDraftPrefixSnapshot>> {
+        self.snapshot_current_in(None)
+    }
+
+    /// [`Self::snapshot_current`] in `lasting` memory, if there is some.
+    fn snapshot_current_in(
+        &self,
+        lasting: Option<&dyn LastingMemory>,
+    ) -> Result<Option<BlockDraftPrefixSnapshot>> {
         let Some(ctx) = self.context.as_ref() else {
             return Ok(None);
         };
@@ -515,7 +520,7 @@ impl<'d> BlockDraftProposer<'d> {
         if !complete {
             return Ok(None);
         }
-        self.draft.snapshot_context(ctx).map(Some)
+        self.draft.snapshot_context_in(ctx, lasting).map(Some)
     }
 
     /// Warm a leading pure-text span `prompt` (with `hidden` covering the newly prefilled tail)

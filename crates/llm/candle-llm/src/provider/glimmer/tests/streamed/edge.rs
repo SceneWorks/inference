@@ -9,18 +9,17 @@
 //! The rule was written before the run: every process finishes, and its last request leaves the bits
 //! of resident layers. Before requests turned opportunistic reuse off, 2 of 30 processes with the
 //! restored prefix ran out of memory (run 51852281173). Run 51859915177 then named that reuse as the
-//! cause of the varying peaks of two of these cases. Without it equal processes had equal peaks, so a
-//! few processes of each case show what the others would. A pass is evidence and no guarantee: at a
-//! rate of 2 in 30 the 10 processes of a case would miss a failure half of the time.
+//! cause of the varying peaks of two of these cases. At a rate of 2 in 30 the 60 processes miss a
+//! failure 1.6% of the time, so a pass is evidence and no guarantee.
 use super::repeats::{again, this_process};
 use super::*;
 use candle_quant_kernels::cuda_mempool::MemPool;
 
 /// The cases with the least room, and the processes of each.
 const CASES: [(&str, usize); 3] = [
-    ("17161-draft-restored", 10),
-    ("17161-draft-captures-adapted-packed", 10),
-    ("17161-draft-captures-second", 10),
+    ("17161-draft-restored", 60),
+    ("17161-draft-captures-adapted-packed", 30),
+    ("17161-draft-captures-second", 30),
 ];
 
 fn case(name: &str) -> Case {
@@ -43,7 +42,7 @@ fn processes() -> Vec<String> {
 fn every_case_has_all_its_processes() {
     let ids = processes();
     let unique: std::collections::BTreeSet<_> = ids.iter().collect();
-    assert_eq!(unique.len(), 30);
+    assert_eq!(unique.len(), 120);
     for (name, rounds) in CASES {
         assert_eq!(case(name).name(), name);
         let of_case = ids.iter().filter(|id| id.split('.').next() == Some(name));

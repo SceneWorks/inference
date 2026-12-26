@@ -1,7 +1,7 @@
 //! Whether a request stays inside its price beside the prefixes of several earlier ones.
 //!
-//! The rule was written before the run, and it is the one of admission: beyond what is in use before a
-//! request and not evicted for it, the pools hold at most the price of the request. Two requests that
+//! The rule was written before the run, and it is the one of admission: beyond what is in use after
+//! the evictions for a request, the pools hold at most the price of the request. Two requests that
 //! run at the same time may hold the sum of their prices. One case above its price fails the proof.
 use super::*;
 
@@ -53,10 +53,6 @@ fn variants() -> [Case; 3] {
 /// what the pool held beyond the sum of their prices, if anything.
 fn judge(full: &FullWidth, model: &CausalLm, cases: &[Case], prefix: &mut PrefixCache) -> u64 {
     let (mut price, mut evicted) = (0, 0);
-    // What nothing else can have before the first admission.
-    full.device.synchronize().unwrap();
-    let lasting = full.lasting.counters();
-    let before = full.pool().used().unwrap() + lasting.reserved().unwrap();
     for &case in cases {
         let captured = full.captured(model, case);
         let whole = full.price(model, case).0;
@@ -68,6 +64,8 @@ fn judge(full: &FullWidth, model: &CausalLm, cases: &[Case], prefix: &mut Prefix
         evicted += admitted.admission.available - room;
     }
     let earlier = prefix.resident_bytes();
+    // Waits for the evicted ones to go, as admission does before it reads what there is.
+    only_prefixes_are_stored(&*full.lasting, prefix);
     let measured = full.window(|| {
         std::thread::scope(|scope| {
             let runs = cases.iter().map(|&case| {
@@ -99,10 +97,8 @@ fn judge(full: &FullWidth, model: &CausalLm, cases: &[Case], prefix: &mut Prefix
     let captures = cases.iter().map(|case| case.captures.len()).sum::<usize>();
     assert_eq!(seen.stored.len(), captures);
     assert!(prefix.resident_bytes() > earlier);
-    // An evicted prefix has left the pool of the prefixes, and all others are in it.
-    let (used, resident) = (lasting.used().unwrap(), prefix.resident_bytes());
-    assert!(used.abs_diff(resident) < 1 << 20, "{used} for {resident}");
-    let held = measured.reserved_peak - (before - evicted);
+    only_prefixes_are_stored(&*full.lasting, prefix);
+    let held = measured.reserved_peak - measured.used;
     println!(
         "\nGLIMMER_STREAMED_STORED {}",
         serde_json::json!({"case": cases[0].name(),
@@ -110,13 +106,60 @@ fn judge(full: &FullWidth, model: &CausalLm, cases: &[Case], prefix: &mut Prefix
             "earlier_prefix_bytes": earlier, "evicted_bytes": evicted,
             "price_bytes": price, "pool_peak_bytes": held,
             "margin_bytes": price as i64 - held as i64,
-            "used_before_bytes": before, "idle_before_bytes": measured.reserved - measured.used,
-            "prefix_pool_bytes": lasting.reserved(), "prefix_pool_peak_bytes": measured.lasting_peak,
+            "used_before_bytes": measured.used, "idle_before_bytes": measured.reserved - measured.used,
+            "prefix_pool_bytes": full.lasting.pool().bytes().unwrap().reserved,
+            "prefix_pool_peak_bytes": measured.lasting_peak,
             "new_blocks": (measured.reserved_peak - measured.reserved) as f64 / POOL_STEP as f64,
             "live_peak_bytes": measured.live_peak, "ms": measured.ms,
             "stored": places(&seen.stored)})
     );
     held.saturating_sub(price)
+}
+
+/// What the pool of their own costs and saves for the prefixes of resident layers: the time of a
+/// snapshot, and the memory that three prompts leave idle in the pool of the device, without and
+/// with it. This has no rule but equal bits.
+fn beside_resident_layers(device: &Device, tensors: &TensorMap) {
+    let model = resident(full_width_config(), tensors, device);
+    let mut bits = Vec::new();
+    for pooled in [false, true, false, true] {
+        let mut full = FullWidth::new(device);
+        full.pooled = pooled;
+        crate::device::release_idle_memory(device);
+        let run = |nth| {
+            let case = Case {
+                nth,
+                ..variants()[0]
+            };
+            let ran = full.run(&model, case, &mut None);
+            (ran.prefixes, ran.cache)
+        };
+        let mut ran: Vec<_> = (0..3).map(run).collect();
+        let (last, cache) = ran.pop().unwrap();
+        let micros = (0..9).map(|_| {
+            device.synchronize().unwrap();
+            let started = std::time::Instant::now();
+            let snapshot = cache.lasting_snapshot(17_161).unwrap();
+            device.synchronize().unwrap();
+            let micros = started.elapsed().as_micros() as u64;
+            bits.push(snapshot.tensors_for_test().map(bytes).collect::<Vec<_>>());
+            micros
+        });
+        let micros: Vec<_> = micros.collect();
+        assert!(bits.iter().all(|snapshot| *snapshot == bits[0]));
+        bits.truncate(1);
+        drop(cache);
+        let prefixes: Vec<_> = ran.into_iter().map(|(prefixes, _)| prefixes).collect();
+        crate::device::release_idle_memory(device);
+        let pool = full.pool();
+        let idle = pool.reserved().unwrap() - pool.used().unwrap();
+        println!(
+            "\nGLIMMER_PREFIX_COPY {}",
+            serde_json::json!({"pooled": pooled, "idle_bytes": idle,
+                "prefix_pool_bytes": full.lasting.release(), "snapshot_us": micros})
+        );
+        drop((prefixes, last));
+    }
 }
 
 /// Several prompts of 17,161 tokens after each other and two at the same time, on five layers of
@@ -128,9 +171,9 @@ fn glimmer_streamed_prefill_beside_stored_prefixes_stays_inside_its_price_on_cud
     let path = dir.path().join("model.safetensors");
     let (_, tensors) = full_width_weights();
     candle_core::safetensors::save(&tensors, &path).unwrap();
-    drop(tensors);
     let mut over = Vec::new();
     on_loaded_device(|device| {
+        beside_resident_layers(device, &tensors);
         let full = FullWidth::new(device);
         for case in variants() {
             crate::device::release_idle_memory(device);
@@ -151,6 +194,8 @@ fn glimmer_streamed_prefill_beside_stored_prefixes_stays_inside_its_price_on_cud
                 }
             }
             assert!(prefix.stats().evicted > 0);
+            prefix.clear();
+            only_prefixes_are_stored(&*full.lasting, &prefix);
         }
     });
     assert!(

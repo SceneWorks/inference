@@ -622,6 +622,19 @@ fn full_width_config() -> ModelConfig {
 #[cfg(feature = "cuda")]
 const POOL_STEP: i64 = 32 << 20;
 
+/// Check that the entries of `prefix`, and nothing else, are in their own pool, and that it holds
+/// little more than them. A new pool ends in a block that is not full, and an eviction can leave
+/// one on either side of a prefix.
+#[cfg(feature = "cuda")]
+pub(super) fn only_prefixes_are_stored(lasting: &dyn LastingMemory, prefix: &PrefixCache) {
+    assert!(lasting.pool().release());
+    let held = lasting.pool().bytes().unwrap();
+    let blocks = 2 * prefix.len() as u64;
+    assert_eq!(held.used, prefix.resident_bytes(), "{held:?}");
+    let most = held.used + blocks * POOL_STEP as u64;
+    assert!(held.reserved <= most, "{held:?} for {blocks} more blocks");
+}
+
 /// The prompts of one length that share no prefix.
 #[cfg(feature = "cuda")]
 const PROMPTS: usize = 7;
@@ -785,6 +798,8 @@ struct FullWidth {
     device: Device,
     /// The pool of the captured prefixes.
     lasting: std::sync::Arc<dyn LastingMemory>,
+    /// Whether they go there, and not to the pool of the device.
+    pooled: bool,
     draft: crate::models::block_draft::BlockDraft,
     ids: Vec<i32>,
 }
@@ -810,6 +825,7 @@ impl FullWidth {
         Self {
             device: device.clone(),
             lasting: PrefixCache::with_budget(0).lasting(device).unwrap(),
+            pooled: true,
             draft: crate::models::block_draft::tests::full_width_context_recorder_draft(device),
             ids: (0..17_161 + PROMPTS as i32)
                 .map(|i| (i % 997 + i / 7) % 128)
@@ -906,7 +922,7 @@ impl FullWidth {
     ) -> Ran {
         let ids = self.ids(case);
         let mut cache = model.new_static_cache(case.prompt + 2).unwrap();
-        cache.keep_snapshots_in(Some(self.lasting.clone()));
+        cache.keep_snapshots_in(self.pooled.then(|| self.lasting.clone()));
         let at = kept.as_mut().map_or(0, |kept| {
             let restored = kept.prefix.restore_into(&mut cache, ids, false).unwrap();
             restored.map_or(0, |restored| restored.reused)
@@ -1016,21 +1032,22 @@ impl FullWidth {
         assert_eq!(pool.opportunistic_reuse(), Some(false));
         // Give back what earlier work left in the pool.
         assert!(pool.trim());
-        let lasting = self.lasting.counters();
-        assert!(lasting.trim());
-        let kept = lasting.reserved().unwrap();
-        let used = pool.used().unwrap() + kept;
-        let reserved = pool.reserved().unwrap() + kept;
-        let live = pool.used().unwrap() + lasting.used().unwrap();
+        let lasting = self.lasting.pool();
+        assert!(lasting.release());
+        let kept = lasting.bytes().unwrap();
+        let used = pool.used().unwrap() + kept.reserved;
+        let reserved = pool.reserved().unwrap() + kept.reserved;
+        let live = pool.used().unwrap() + kept.used;
         assert!(pool.reset_high_water() && lasting.reset_high_water());
         let started = std::time::Instant::now();
         let ran = run();
         self.device.synchronize().unwrap();
         let ms = started.elapsed().as_millis() as u64;
-        let peak = |pool: MemPool| pool.reserved_high().unwrap().max(pool.reserved().unwrap());
-        let lasting_peak = peak(lasting);
-        let reserved_peak = peak(pool) + lasting_peak;
-        let live_peak = pool.used_high().unwrap() + lasting.used_high().unwrap() - live;
+        let lasting = lasting.bytes().unwrap();
+        let lasting_peak = lasting.reserved_high.max(lasting.reserved);
+        let reserved_peak = pool.reserved_high().unwrap().max(pool.reserved().unwrap());
+        let reserved_peak = reserved_peak + lasting_peak;
+        let live_peak = pool.used_high().unwrap() + lasting.used_high - live;
         drop(retained);
         assert_eq!(pool.opportunistic_reuse(), Some(true));
         Measured {

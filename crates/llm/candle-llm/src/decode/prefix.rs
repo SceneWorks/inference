@@ -50,7 +50,7 @@ use crate::models::{
 use crate::primitives::decode_cache::{tensor_bytes, DecodeCache};
 use crate::primitives::input_ids;
 use crate::primitives::kv_cache::{ContiguousKvCache, KvCache, SEQ_AXIS};
-use crate::primitives::lasting::LastingMemory;
+use crate::primitives::lasting::{lasting_copy, LastingMemory};
 use crate::primitives::sampler::SplitMix64;
 use crate::primitives::StepKvCache;
 
@@ -136,6 +136,15 @@ impl PrefixEntry {
                         .map_or(0, BlockDraftPrefixSnapshot::bytes),
                 ),
         }
+    }
+
+    /// The decoder's stored K/V.
+    #[cfg(test)]
+    pub(crate) fn tensors_for_test(&self) -> impl Iterator<Item = &Tensor> {
+        let PrefixEntry::Kv { layers, .. } = self else {
+            panic!("expected K/V")
+        };
+        layers.iter().flatten().flat_map(|(k, v)| [k, v])
     }
 
     /// The address and the bytes of every tensor of a K/V entry, its draft's included.
@@ -367,6 +376,23 @@ impl StepKvCache {
             .transpose()
     }
 
+    /// A snapshot of the whole cache, which holds `len` positions, in its [`Self::lasting`] memory if
+    /// there is some.
+    pub(crate) fn lasting_snapshot(&self, len: usize) -> Result<PrefixEntry> {
+        let Some(lasting) = self.lasting() else {
+            return self.snapshot(len);
+        };
+        let copy = |layer| {
+            let rows = self.snapshot_layer(layer, len)?;
+            let copy = |(k, v): (Tensor, Tensor)| -> Result<_> {
+                Ok((lasting_copy(lasting, &k)?, lasting_copy(lasting, &v)?))
+            };
+            rows.map(copy).transpose()
+        };
+        let layers = (0..KvCache::num_layers(self)).map(copy);
+        Ok(self.snapshot_of(layers.collect::<Result<_>>()?, len))
+    }
+
     /// The snapshot at `len` from a copy of every layer.
     pub(crate) fn snapshot_of(
         &self,
@@ -545,6 +571,13 @@ impl PrefixCache {
         self.lasting.clone()
     }
 
+    /// Give the memory of evicted entries back to the device, and return what the pool of the others
+    /// holds. Its blocks are larger than their tensors, and what is idle in it serves only later
+    /// entries.
+    pub(crate) fn release_evicted(&self) -> u64 {
+        self.lasting.as_ref().map_or(0, |lasting| lasting.release())
+    }
+
     /// Active adapter isolation key (`None` for unadapted base weights).
     pub fn active_adapter(&self) -> Option<&str> {
         self.store.active_adapter()
@@ -589,6 +622,7 @@ impl PrefixCache {
     /// Drop every cached prefix entry.
     pub fn clear(&mut self) {
         self.store.clear();
+        self.release_evicted();
     }
 
     /// Whether an entry with exact token key `tokens` is currently held for the active adapter.
@@ -1513,10 +1547,7 @@ impl Boundary {
     /// The decoder's stored K/V.
     #[cfg(all(test, feature = "cuda"))]
     pub(crate) fn tensors_for_test(&self) -> impl Iterator<Item = &Tensor> {
-        let PrefixEntry::Kv { layers, .. } = &self.entry else {
-            panic!("expected K/V")
-        };
-        layers.iter().flatten().flat_map(|(k, v)| [k, v])
+        self.entry.tensors_for_test()
     }
 }
 
@@ -2841,6 +2872,18 @@ mod tests {
             crate::primitives::decode_cache::pinned_f32_elems(&compacted.keys[0]),
             kvh * cap * hd
         );
+        // The same rows in the memory for prefixes, as far as that goes.
+        let few = crate::primitives::lasting::Few::new(1);
+        let lasting = dflash.snapshot_context_in(&ring_ctx, Some(&*few)).unwrap();
+        let tensors = |s: &BlockDraftPrefixSnapshot| [s.keys.clone(), s.values.clone()].concat();
+        let (copies, expected) = (tensors(&lasting), tensors(&compacted));
+        assert_eq!(copies.len(), expected.len());
+        for (copy, expected) in copies.iter().zip(&expected) {
+            let host = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            assert_eq!((copy.dims(), host(copy)), (expected.dims(), host(expected)));
+        }
+        let address = crate::primitives::storage_address(&copies[0]).unwrap();
+        assert_eq!(*few.made.lock().unwrap(), [address]);
         let dyn_restored = dflash.restore_context(&compacted).unwrap();
         assert_eq!(dyn_restored.rows(), cap);
         assert_eq!(dyn_restored.next_position(), total_rows as i32);

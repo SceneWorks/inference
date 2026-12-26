@@ -6,10 +6,13 @@ pub(crate) trait LastingMemory: Send + Sync {
     /// A tensor of zeros, or `None` if there is no memory of this kind for it.
     fn zeros(&self, dims: &[usize], dtype: DType, device: &Device) -> Option<Tensor>;
 
-    /// The counters of the driver.
+    /// Give back what no tensor needs any more, and return the bytes that this memory still holds.
+    fn release(&self) -> u64;
+
+    /// The pool behind it.
     #[cfg(all(test, feature = "cuda"))]
-    fn counters(&self) -> candle_quant_kernels::cuda_mempool::MemPool {
-        unimplemented!("only the pool of a device has counters")
+    fn pool(&self) -> &candle_quant_kernels::cuda_mempool::LastingPool {
+        unimplemented!("not the memory of a device")
     }
 }
 
@@ -19,10 +22,26 @@ impl LastingMemory for candle_quant_kernels::cuda_mempool::LastingPool {
         self.zeros(dims, dtype, device)
     }
 
-    #[cfg(test)]
-    fn counters(&self) -> candle_quant_kernels::cuda_mempool::MemPool {
-        self.counters()
+    fn release(&self) -> u64 {
+        self.release();
+        self.bytes().map_or(0, |bytes| bytes.reserved)
     }
+
+    #[cfg(test)]
+    fn pool(&self) -> &candle_quant_kernels::cuda_mempool::LastingPool {
+        self
+    }
+}
+
+/// A copy of `rows` in `lasting` memory. The device then holds them twice until the caller drops
+/// `rows`, so callers copy one tensor after the other.
+pub(crate) fn lasting_copy(
+    lasting: &dyn LastingMemory,
+    rows: &Tensor,
+) -> candle_core::Result<Tensor> {
+    let copy = lasting_zeros(Some(lasting), rows.dims(), rows)?;
+    copy.slice_set(&rows.contiguous()?, 0, 0)?;
+    Ok(copy)
 }
 
 /// Zeros of the type and on the device of `like`, in `lasting` memory if there is some and in
@@ -65,5 +84,9 @@ impl LastingMemory for Few {
         let address = crate::primitives::kv_cache::storage_address(&made).unwrap();
         self.made.lock().unwrap().push(address);
         Some(made)
+    }
+
+    fn release(&self) -> u64 {
+        0
     }
 }

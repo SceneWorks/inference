@@ -13,8 +13,9 @@
 //! more long prompts than the prefix cache has room for, and two at the same time. A prefix that is evicted
 //! to admit a request is no longer in use before it, and two requests may hold the sum of their
 //! prices.
-use super::streamed::stored::places;
+use super::streamed::{only_prefixes_are_stored, stored::places};
 use super::*;
+use crate::primitives::lasting::LastingMemory;
 use candle_quant_kernels::cuda_mempool::{device_memory, release_idle, MemPool};
 use core_llm::adapter::glimmer::Projection;
 use serde_json::json;
@@ -122,60 +123,61 @@ fn reading(device: &Device) -> Value {
 /// What the pool held during one or more requests.
 struct Window {
     before: Value,
-    /// What nothing else could have before: what was in use in the pool of the device, and all that
-    /// the pools of stored prefixes held.
+    /// What was in use before in the pool of the device.
     used: u64,
     reserved: u64,
     reserved_peak: u64,
     live_peak: u64,
-    /// What the pools of stored prefixes held before and after.
+    /// What the pools of stored prefixes held before, and the most that they held.
     prefix_pools: (u64, u64),
     seconds: u64,
 }
 
-/// The counters of the pool of the prefixes that `provider` stores.
-fn prefix_pool(provider: &LlamaProvider) -> MemPool {
+type Prefixes = std::sync::Arc<dyn LastingMemory>;
+
+/// The pool of the prefixes that `provider` stores.
+fn prefix_pool(provider: &LlamaProvider) -> Prefixes {
     let lasting = provider.prefix_cache().lasting(&device_of(provider));
-    lasting.expect("no pool for the prefixes").counters()
+    lasting.expect("no pool for the prefixes")
 }
 
 /// Run `run`, which stores its prefixes in the pools `prefixes`.
-fn window<T>(device: &Device, prefixes: &[MemPool], run: impl FnOnce() -> T) -> (T, Window) {
+fn window<T>(device: &Device, prefixes: &[Prefixes], run: impl FnOnce() -> T) -> (T, Window) {
     let before = reading(device);
     let pool = MemPool::device_current(0).unwrap();
-    let stored = || {
-        prefixes
-            .iter()
-            .map(|pool| pool.reserved().unwrap())
-            .sum::<u64>()
-    };
-    let kept = stored();
-    for pool in [&pool].into_iter().chain(prefixes) {
-        assert!(pool.reset_high_water());
+    let kept = prefixes.iter().map(|pool| pool.release()).sum::<u64>();
+    assert!(pool.reset_high_water());
+    for pool in prefixes {
+        assert!(pool.pool().reset_high_water());
     }
     let started = std::time::Instant::now();
     let out = run();
-    let peak = |pool: &MemPool| pool.reserved_high().unwrap().max(pool.reserved().unwrap());
+    let stored: Vec<_> = prefixes
+        .iter()
+        .map(|pool| pool.pool().bytes().unwrap())
+        .collect();
+    let stored_peak = stored.iter().map(|b| b.reserved_high.max(b.reserved));
+    let stored_peak = stored_peak.sum::<u64>();
     let window = Window {
-        used: before["used_bytes"].as_u64().unwrap() + kept,
+        used: before["used_bytes"].as_u64().unwrap(),
         reserved: before["reserved_bytes"].as_u64().unwrap() + kept,
         before,
-        reserved_peak: peak(&pool) + prefixes.iter().map(peak).sum::<u64>(),
-        prefix_pools: (kept, stored()),
-        live_peak: pool.used_high().unwrap() + prefixes.iter().map(peak).sum::<u64>(),
+        reserved_peak: pool.reserved_high().unwrap().max(pool.reserved().unwrap()) + stored_peak,
+        prefix_pools: (kept, stored_peak),
+        live_peak: pool.used_high().unwrap() + stored_peak,
         seconds: started.elapsed().as_secs(),
     };
     (out, window)
 }
 
 impl Window {
-    /// Compare the growth of the pool with the `price` of what ran. `freed` are the bytes of the
-    /// prefixes that made room for it.
-    fn against(&self, price: u64, freed: u64, device: &Device) -> Value {
-        let used = self.used - freed;
+    /// Compare the growth of the pools with the `price` of what ran. `kept` is what the pools of the
+    /// prefixes held after the evictions for it. Nothing else could have that.
+    fn against(&self, price: u64, kept: u64, device: &Device) -> Value {
+        let used = self.used + kept;
         let grew = self.reserved_peak.checked_sub(used);
         let grew = grew.expect("a peak below what was in use");
-        json!({"before": self.before, "after": reading(device), "evicted_bytes": freed,
+        json!({"before": self.before, "after": reading(device), "evicted_bytes": self.prefix_pools.0 - kept,
             "price_bytes": price, "pool_growth_bytes": grew,
             "new_blocks": (self.reserved_peak - self.reserved) as f64 / f64::from(32 << 20),
             "prefix_pool_bytes": self.prefix_pools,
@@ -200,6 +202,7 @@ fn judge(provider: &LlamaProvider, route: DecodeRoute, case: &Requests) -> Value
     if !case.second {
         provider.clear_prefix_cache();
     }
+    only_prefixes_are_stored(&*prefix_pool(provider), &provider.prefix_cache());
     let earlier = provider.prefix_cache_resident_bytes();
     assert_eq!(earlier > 0, case.second, "the prefixes of another request");
     let evicted = provider.prefix_cache_stats().evicted;
@@ -230,11 +233,15 @@ fn judge(provider: &LlamaProvider, route: DecodeRoute, case: &Requests) -> Value
     }
     // Whatever was evicted made room for the admission of the request.
     let evicted = provider.prefix_cache_stats().evicted - evicted;
-    assert_eq!(evicted > 0, seen.freed > 0);
-    let stored = provider.prefix_cache_resident_bytes() - (earlier - seen.freed);
+    let (kept, kept_blocks) = if reqs.len() > 1 { (0, 0) } else { seen.earlier };
+    assert_eq!(evicted > 0, kept < earlier);
+    let stored = provider.prefix_cache_resident_bytes() - kept;
+    // A group stores none. The short prompt has 279 tokens and stores the first 256.
+    assert_eq!(stored > 0, reqs.len() == 1);
+    only_prefixes_are_stored(&*prefix_pool(provider), &provider.prefix_cache());
     // The very price that admission compared with the free memory.
     let price = seen.admitted.expect("admitted without a price");
-    let mut result = window.against(price, seen.freed, device);
+    let mut result = window.against(price, kept_blocks, device);
     let about = json!({"requests": reqs.len(), "second": case.second,
         "earlier_prefix_bytes": earlier, "stored_prefix_bytes": stored,
         "stored": places(&seen.stored), "prompt_tokens": tokens, "generated_tokens": generated,
@@ -398,7 +405,7 @@ fn keep_prefixes(
 /// the same time. Each has a thread of its own, because the type of a provider allows no other
 /// thread to use it: requests to one provider cannot overlap.
 fn overlapping() -> Value {
-    use std::sync::mpsc::channel;
+    use std::{sync::mpsc::channel, time::Instant};
     let result = std::thread::scope(|scope| {
         let (ready, all_ready) = channel();
         let (done, all_done) = channel();
@@ -413,10 +420,14 @@ fn overlapping() -> Value {
                 ready.send((device_of(&provider), pool)).unwrap();
                 wait.recv().unwrap();
                 let run = || provider.generate(&second, &mut |_| {}).unwrap();
+                let started = Instant::now();
                 let (_, seen) = crate::glimmer_witness::capture(run);
+                let time = (started, Instant::now());
                 let price = seen.admitted.unwrap();
-                done.send((price, seen.freed, places(&seen.stored)))
+                done.send((price, seen.earlier.1, places(&seen.stored), time))
                     .unwrap();
+                wait.recv().unwrap();
+                only_prefixes_are_stored(&*prefix_pool(&provider), &provider.prefix_cache());
                 // Keep the model until the other end is gone, after the reading.
                 assert!(wait.recv().is_err());
                 release(provider);
@@ -429,14 +440,22 @@ fn overlapping() -> Value {
         drop((ready, done));
         let (device, pool) = all_ready.recv().unwrap();
         let pools = [pool, all_ready.recv().unwrap().1];
+        let go = || threads.iter().for_each(|go| go.send(()).unwrap());
         let (ran, window) = window(&device, &pools, || {
-            threads.iter().for_each(|go| go.send(()).unwrap());
+            go();
             [all_done.recv().unwrap(), all_done.recv().unwrap()]
         });
+        // Each admission, prefill and answer lies between the two times.
+        let [a, b] = [&ran[0].3, &ran[1].3];
+        let together = a.1.min(b.1).saturating_duration_since(a.0.max(b.0));
+        let longest = (a.1 - a.0).max(b.1 - b.0);
+        assert!(together * 2 > longest, "{together:?} of {longest:?}");
         let price = ran.iter().map(|(price, ..)| price).sum();
-        let freed = ran.iter().map(|(_, freed, _)| freed).sum();
-        let mut result = window.against(price, freed, &device);
-        result["stored"] = ran.into_iter().map(|(.., stored)| stored).collect();
+        let kept = ran.iter().map(|(_, kept, ..)| kept).sum();
+        let mut result = window.against(price, kept, &device);
+        go();
+        result["together_ms"] = (together.as_millis() as u64).into();
+        result["stored"] = ran.into_iter().map(|(.., stored, _)| stored).collect();
         result["prompt"] = "two at the same time".into();
         result
     });

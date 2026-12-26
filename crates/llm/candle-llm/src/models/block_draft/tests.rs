@@ -1349,36 +1349,3 @@ fn recording(mut draft: BlockDraft, rows: &ProductRows) -> BlockDraft {
     }
     draft
 }
-
-/// A snapshot keeps its bits when it moves, and what has no room there goes to ordinary memory.
-#[test]
-fn a_snapshot_moves_to_the_lasting_memory() {
-    use crate::primitives::{lasting::Few, storage_address};
-    let id = BlockDraftIdentity::glimmer_for_test(1);
-    let mut snapshot = BlockDraftPrefixSnapshot::dummy_for_test(id, 2, 1, 3, 4, 3);
-    let layers = snapshot.keys.iter_mut().chain(&mut snapshot.values);
-    for (i, tensor) in layers.enumerate() {
-        let row = Tensor::arange(0f32, 12., &Device::Cpu).unwrap();
-        let row = row.affine(1., 100. * i as f64).unwrap();
-        *tensor = row.reshape((1, 1, 3, 4)).unwrap();
-    }
-    let all = |snapshot: &BlockDraftPrefixSnapshot| {
-        let tensors = snapshot.keys.iter().chain(&snapshot.values);
-        let of = |t: &Tensor| {
-            let values = t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-            (storage_address(t).unwrap(), t.dims().to_vec(), values)
-        };
-        tensors.map(of).collect::<Vec<_>>()
-    };
-    let before = all(&snapshot);
-    snapshot.keep_in(None).unwrap();
-    assert_eq!(all(&snapshot), before);
-    let few = Few::new(3);
-    snapshot.keep_in(Some(&*few)).unwrap();
-    let after = all(&snapshot);
-    for (before, after) in before.iter().zip(&after) {
-        assert_eq!((&before.1, &before.2), (&after.1, &after.2));
-    }
-    let moved: Vec<_> = after.iter().take(3).map(|t| t.0).collect();
-    assert_eq!(*few.made.lock().unwrap(), moved);
-}

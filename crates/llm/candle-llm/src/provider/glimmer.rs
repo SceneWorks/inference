@@ -670,6 +670,51 @@ pub(super) const TILE_NEAR_TAIL: NearTailConfig = NearTailConfig {
     window: 128,
 };
 
+/// The boundaries of a request, the bytes of a snapshot at each, and what admission made of them.
+pub(super) type Admitted = (
+    core_llm::BoundaryPlan,
+    Vec<(PlannedBoundary, u64)>,
+    core_llm::prefix::PlannedAdmission,
+);
+
+/// Admit a request for `required` bytes, beside the prefixes that it may store, with what the device
+/// has after evictions. `admit` evicts prefixes for it and counts the bytes of their tensors as
+/// available. But a block that another prefix also touches stays, so `measure` then reads what there
+/// is. If that is too little, `admit` runs again with it: it evicts more, or gives up snapshots.
+///
+/// `admit` evicts nothing when all tensors together are smaller than the shortfall. Their blocks can
+/// still be larger, so before a refusal `measure` gets the shortfall, and drops all prefixes if their
+/// blocks cover it. `None` from `measure` keeps what `admit` returned.
+pub(super) fn admit_measured(
+    required: u64,
+    mut available: u64,
+    admit: impl Fn(u64) -> CoreResult<Admitted>,
+    measure: impl Fn(Option<u64>) -> CoreResult<Option<u64>>,
+) -> CoreResult<Admitted> {
+    loop {
+        let mut admitted = admit(available)?;
+        let (_, costs, admission) = &mut admitted;
+        let promised = admission.admission.available;
+        let measured = if promised > available {
+            measure(None)?
+        } else if required > available {
+            measure(Some(required - available))?
+        } else {
+            None
+        };
+        let Some(measured) = measured else {
+            return Ok(admitted);
+        };
+        let kept = costs.iter().filter(|(b, _)| admission.kept.contains(b));
+        let needed = kept.fold(required, |sum, (_, bytes)| sum.saturating_add(*bytes));
+        if promised > available && measured >= needed {
+            admission.admission.available = promised.min(measured);
+            return Ok(admitted);
+        }
+        available = measured;
+    }
+}
+
 /// Move each prefix boundary down to a multiple of [`GLIMMER_BLOCK`], or drop it.
 ///
 /// cuBLAS rounds by row count, so a prompt row's bits depend on the tile it is in. With
@@ -912,13 +957,7 @@ fn run_tiles(
             (h, Some(taps))
         };
         let started = std::time::Instant::now();
-        let snapshot = snapshots[0].map(|end| {
-            let mut room = cache.snapshot_room(end)?;
-            for (layer, room) in room.iter_mut().enumerate() {
-                cache.fill_snapshot_room(layer, room)?;
-            }
-            crate::Result::Ok(cache.snapshot_of(room, end))
-        });
+        let snapshot = snapshots[0].map(|end| cache.lasting_snapshot(end));
         let snapshot = snapshot.transpose()?;
         *capture += started.elapsed();
         return Ok(vec![RanTile {

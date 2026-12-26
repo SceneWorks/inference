@@ -1216,23 +1216,42 @@ mod tests {
         }
     }
 
-    /// The room is in the memory for snapshots as far as that goes, and otherwise in ordinary memory.
+    /// The room for a snapshot, and a snapshot of the whole cache, are in the memory for snapshots as
+    /// far as that goes, and otherwise in ordinary memory. The bits are those of any snapshot.
     #[test]
-    fn a_snapshot_room_is_in_the_lasting_memory() {
-        use crate::primitives::lasting::Few;
+    fn snapshots_are_in_the_lasting_memory() {
+        use crate::{decode::prefix::PrefixSnapshot, primitives::lasting::Few};
         let mut layout = layout();
         layout.layers.truncate(2);
         for left in [0, 3, 9] {
-            let few = Few::new(left);
             let mut cache = StepKvCache::preallocated(&layout, 29).unwrap();
-            cache.keep_snapshots_in(Some(few.clone()));
-            let room = cache.snapshot_room(21).unwrap();
-            let room = room.iter().flatten().flat_map(|(k, v)| [k, v]);
-            let room: Vec<_> = room
-                .map(|t| crate::primitives::storage_address(t).unwrap())
-                .collect();
-            assert_eq!(room.len(), 4);
-            assert_eq!(*few.made.lock().unwrap(), room[..left.min(4)]);
+            for (layer, h, d) in [(0, 2, 4), (1, 1, 8)] {
+                let [k, v] = [0., 500.].map(|phase| step(h, 21, d, phase));
+                cache.update(layer, &k, &v).unwrap();
+            }
+            let expected = cache.snapshot(21).unwrap();
+            let expected: Vec<_> = expected.tensors_for_test().map(host).collect();
+            let ordinary = cache.lasting_snapshot(21).unwrap();
+            assert!(ordinary.tensors_for_test().map(host).eq(expected.clone()));
+            for whole in [false, true] {
+                let few = Few::new(left);
+                cache.keep_snapshots_in(Some(few.clone()));
+                let snapshot = if whole {
+                    cache.lasting_snapshot(21).unwrap()
+                } else {
+                    let mut room = cache.snapshot_room(21).unwrap();
+                    for (layer, room) in room.iter_mut().enumerate() {
+                        cache.fill_snapshot_room(layer, room).unwrap();
+                    }
+                    cache.snapshot_of(room, 21)
+                };
+                let tensors: Vec<_> = snapshot.tensors_for_test().collect();
+                let address = |t: &&Tensor| crate::primitives::storage_address(t).unwrap();
+                let addresses: Vec<_> = tensors.iter().map(address).collect();
+                assert_eq!(addresses.len(), 4);
+                assert_eq!(*few.made.lock().unwrap(), addresses[..left.min(4)]);
+                assert!(tensors.into_iter().map(host).eq(expected.clone()));
+            }
         }
     }
 

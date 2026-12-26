@@ -288,11 +288,9 @@ fn pool(device: &Device) -> candle_quant_kernels::cuda_mempool::MemPool {
 #[cfg(feature = "cuda")]
 fn counters(provider: &LlamaProvider, device: &Device) -> Counters {
     let pool = pool(device);
-    let prefixes = provider.prefix_cache().lasting(device).unwrap().counters();
-    let (stored, stored_peak) = (
-        prefixes.reserved().unwrap(),
-        prefixes.reserved_high().unwrap(),
-    );
+    let prefixes = provider.prefix_cache().lasting(device).unwrap();
+    let prefixes = prefixes.pool().bytes().unwrap();
+    let (stored, stored_peak) = (prefixes.reserved, prefixes.reserved_high);
     Counters {
         held: pool.reserved().unwrap() + stored,
         used: pool.used().unwrap() + stored,
@@ -314,7 +312,7 @@ fn settled(provider: &LlamaProvider, device: &Device) -> Counters {
     {
         assert!(pool(device).reset_high_water());
         let prefixes = provider.prefix_cache().lasting(device).unwrap();
-        assert!(prefixes.counters().reset_high_water());
+        assert!(prefixes.pool().reset_high_water());
     }
     state
 }

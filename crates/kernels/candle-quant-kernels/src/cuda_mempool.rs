@@ -63,11 +63,6 @@ use crate::pool_retention::{self, usable_bytes, Open, OpenOrdered, Ordered, Pool
 #[derive(Clone, Copy)]
 pub struct MemPool(sys::CUmemoryPool);
 
-// SAFETY: the handle is a name for the driver, whose functions every thread may call.
-unsafe impl Send for MemPool {}
-// SAFETY: as above.
-unsafe impl Sync for MemPool {}
-
 impl MemPool {
     /// The device's current pool, including a custom capped pool installed by the runner.
     /// Reading the default pool would falsely report near-zero use in that configuration.
@@ -349,13 +344,28 @@ pub fn release_idle(device: &candle_core::Device) -> bool {
 ///
 /// A pool can give a block of 32 MiB back only when nothing in it is in use. Among the temporary
 /// memory of the current pool such tensors would hold blocks that are mostly idle. Here they hold
-/// their own, and those go back at the next device wait after their tensors are gone: a new pool has
-/// a release threshold of 0. [`device_memory`] does not count what is idle here, since no other
-/// allocation can have it.
+/// their own, and [`Self::release`] gives back those whose tensors are gone. [`device_memory`] does
+/// not count what is idle here, since no other allocation can have it.
 pub struct LastingPool {
     pool: MemPool,
     /// Keeps the context alive for as long as the pool.
     device: candle_core::CudaDevice,
+}
+
+// SAFETY: the handle is a name for the driver, whose functions every thread may call, and it stays
+// inside of this type.
+unsafe impl Send for LastingPool {}
+// SAFETY: as above.
+unsafe impl Sync for LastingPool {}
+
+/// The counters of a [`LastingPool`]. `reserved` is what the driver gave it, `used` what of that is
+/// in tensors, and the others are the peaks since [`LastingPool::reset_high_water`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LastingBytes {
+    pub used: u64,
+    pub used_high: u64,
+    pub reserved: u64,
+    pub reserved_high: u64,
 }
 
 impl LastingPool {
@@ -386,9 +396,28 @@ impl LastingPool {
         })
     }
 
-    /// The counters of the pool. The handle must not be used after `self` is gone.
-    pub fn counters(&self) -> MemPool {
-        self.pool
+    /// What the pool holds. `None` on any driver error.
+    pub fn bytes(&self) -> Option<LastingBytes> {
+        Some(LastingBytes {
+            used: self.pool.used()?,
+            used_high: self.pool.used_high()?,
+            reserved: self.pool.reserved()?,
+            reserved_high: self.pool.reserved_high()?,
+        })
+    }
+
+    /// Start new peaks. `false` on any driver error.
+    pub fn reset_high_water(&self) -> bool {
+        self.pool.reset_high_water()
+    }
+
+    /// Wait for the device, so that what was freed is free, and give every block without a tensor
+    /// back to the driver. `false` on any driver error.
+    pub fn release(&self) -> bool {
+        let stream = self.device.cuda_stream();
+        stream.context().bind_to_thread().is_ok()
+            && stream.synchronize().is_ok()
+            && self.pool.trim()
     }
 
     /// A tensor of zeros on `device`, or `None` if it is not the device of the pool, if the pool has
@@ -447,9 +476,10 @@ impl LastingPool {
 }
 
 impl Drop for LastingPool {
-    /// Tensors may still live in the pool. The driver then releases it with the last of them.
+    /// Tensors may still live in the pool. The driver then releases it with the last of them. The
+    /// memory of the others is back when this returns.
     fn drop(&mut self) {
-        let _ = self.device.cuda_stream().context().bind_to_thread();
+        self.release();
         // SAFETY: the pool was created by `open`, nothing allocates from it any more, and it is not
         // the current pool.
         unsafe { sys::cuMemPoolDestroy(self.pool.0) };

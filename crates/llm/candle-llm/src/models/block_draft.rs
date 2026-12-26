@@ -51,7 +51,7 @@ use crate::error::{Error, Result};
 use crate::primitives::attention::{sdpa_gqa, AttnMask, MASK_NEG};
 use crate::primitives::device_positions::{DeviceRope, MAX_DEVICE_STEP_TOKENS};
 use crate::primitives::head_rows::HeadRows;
-use crate::primitives::lasting::{lasting_zeros, LastingMemory};
+use crate::primitives::lasting::{lasting_copy, LastingMemory};
 use crate::primitives::nn::{rms_norm, silu, silu_round_once};
 use crate::primitives::projection::{Projection, QuantSpec};
 use crate::primitives::rope::{apply_glimmer_rope, apply_rope, Rope};
@@ -700,29 +700,26 @@ impl StaticRing {
     }
 
     fn materialize_ring_tensors(&self) -> Vec<Tensor> {
+        let buffers = self.keys.iter().chain(&self.values);
+        buffers.map(|buffer| self.materialize(buffer)).collect()
+    }
+
+    /// The filled rows of one of the buffers, oldest first.
+    fn materialize(&self, t: &Tensor) -> Tensor {
         let (filled, oldest) = if self.appended <= self.cap {
             (self.appended, 0usize)
         } else {
             (self.cap, self.appended % self.cap)
         };
-        let slice_layer = |bufs: &[Tensor]| -> Vec<Tensor> {
-            bufs.iter()
-                .map(|t| {
-                    if filled == 0 {
-                        t.narrow(2, 0, 0).expect("empty ring slice")
-                    } else if oldest == 0 {
-                        t.narrow(2, 0, filled).expect("prefix ring slice")
-                    } else {
-                        let tail = t.narrow(2, oldest, self.cap - oldest).expect("ring tail");
-                        let head = t.narrow(2, 0, oldest).expect("ring head");
-                        Tensor::cat(&[&tail, &head], 2).expect("ring cat")
-                    }
-                })
-                .collect()
-        };
-        let mut out = slice_layer(&self.keys);
-        out.extend(slice_layer(&self.values));
-        out
+        if filled == 0 {
+            t.narrow(2, 0, 0).expect("empty ring slice")
+        } else if oldest == 0 {
+            t.narrow(2, 0, filled).expect("prefix ring slice")
+        } else {
+            let tail = t.narrow(2, oldest, self.cap - oldest).expect("ring tail");
+            let head = t.narrow(2, 0, oldest).expect("ring head");
+            Tensor::cat(&[&tail, &head], 2).expect("ring cat")
+        }
     }
 }
 
@@ -1215,19 +1212,6 @@ impl BlockDraftPrefixSnapshot {
             values,
             next: len as i32,
         }))
-    }
-
-    /// Move the tensors one by one to `lasting` memory, so that none but the current one exists twice.
-    pub(crate) fn keep_in(&mut self, lasting: Option<&dyn LastingMemory>) -> Result<()> {
-        if lasting.is_none() {
-            return Ok(());
-        }
-        for tensor in self.keys.iter_mut().chain(&mut self.values) {
-            let room = lasting_zeros(lasting, tensor.dims(), tensor)?;
-            room.slice_set(tensor, 0, 0)?;
-            *tensor = room;
-        }
-        Ok(())
     }
 
     /// Synthetic snapshot for non-inference prefix-cache accounting & isolation unit tests.
@@ -2633,6 +2617,15 @@ impl BlockDraft {
     /// Copy compact chronological active context rows into a [`BlockDraftPrefixSnapshot`] (never
     /// retaining a full `StaticRing` allocation or CUDA graph handles).
     pub fn snapshot_context(&self, ctx: &BlockDraftContext) -> Result<BlockDraftPrefixSnapshot> {
+        self.snapshot_context_in(ctx, None)
+    }
+
+    /// [`Self::snapshot_context`] with the copies in `lasting` memory, if there is some.
+    pub(crate) fn snapshot_context_in(
+        &self,
+        ctx: &BlockDraftContext,
+        lasting: Option<&dyn LastingMemory>,
+    ) -> Result<BlockDraftPrefixSnapshot> {
         let rows = ctx.rows();
         if rows == 0 {
             return Ok(BlockDraftPrefixSnapshot {
@@ -2642,26 +2635,23 @@ impl BlockDraft {
                 next: ctx.next,
             });
         }
-        let (raw_keys, raw_values): (Vec<Tensor>, Vec<Tensor>) = if let Some(ring) = &ctx.ring {
-            let materialized = ring.materialize_ring_tensors();
-            let layers = ring.keys.len();
-            (
-                materialized[..layers].to_vec(),
-                materialized[layers..].to_vec(),
-            )
-        } else {
-            (ctx.keys.clone(), ctx.values.clone())
+        let ring = ctx.ring.as_ref();
+        let (keys, values) = ring.map_or((&ctx.keys, &ctx.values), |r| (&r.keys, &r.values));
+        // One tensor after the other, so that no more than one of them exists a third time.
+        let copies = |tensors: &[Tensor]| -> Result<Vec<Tensor>> {
+            let copy = |tensor: &Tensor| {
+                let rows = ring.map_or_else(|| tensor.clone(), |ring| ring.materialize(tensor));
+                Ok(match lasting {
+                    Some(lasting) => lasting_copy(lasting, &rows)?,
+                    None => rows.force_contiguous()?,
+                })
+            };
+            tensors.iter().map(copy).collect()
         };
-        let mut keys = Vec::with_capacity(raw_keys.len());
-        let mut values = Vec::with_capacity(raw_values.len());
-        for (k, v) in raw_keys.iter().zip(&raw_values) {
-            keys.push(k.force_contiguous()?);
-            values.push(v.force_contiguous()?);
-        }
         Ok(BlockDraftPrefixSnapshot {
             identity: self.identity().clone(),
-            keys,
-            values,
+            keys: copies(keys)?,
+            values: copies(values)?,
             next: ctx.next,
         })
     }
