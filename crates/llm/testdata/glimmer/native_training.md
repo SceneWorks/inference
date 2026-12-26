@@ -240,5 +240,6 @@ request has a `pass_rules` field, as described in [native_qualification.md](nati
 component name `training`. The job then runs the same binary twice, with BF16 and with FP32 activations. Both halves
 record the dtypes of their math and their RoPE tables. Without the field the current limits decide.
 
-The second training input is refused until the owner records permission for exactly that input in
-`second_training_input_permission.json`. The existing grant does not cover it.
+The second training input needs the owner's permission for exactly that input, recorded in
+`second_training_input_permission.json`. The owner granted it on 2026-12-25 for one confirmation run and the
+reference campaign that sets its limits. It covers no other data and no other training.

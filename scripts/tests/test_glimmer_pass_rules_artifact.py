@@ -61,12 +61,12 @@ class Requests(unittest.TestCase):
                 ctrl.exact_request({**good, **change}, SHA)
 
     def test_a_second_training_campaign_needs_the_recorded_permission(self):
-        with self.assertRaises(inputs.PermissionMissing):
-            ctrl.exact_request(request("training", "bf16", "native-bf16kv", "second"), SHA)
-        with patch.object(inputs, "permission"):
-            ctrl.exact_request(request("training", "bf16", "native-bf16kv", "second"), SHA)
-        with self.assertRaises(inputs.PermissionMissing):
-            ctrl.exact_request(dict(request("training", "bf16", "native-bf16kv", "second"), rehearsal=True), SHA)
+        campaign = request("training", "bf16", "native-bf16kv", "second")
+        ctrl.exact_request(campaign, SHA)
+        with patch.object(inputs, "PERMISSION", "not-recorded.json"):
+            for value in (campaign, dict(campaign, rehearsal=True)):
+                with self.assertRaises(inputs.PermissionMissing):
+                    ctrl.exact_request(value, SHA)
 
     def test_the_second_training_input_makes_its_own_old_limits(self):
         self.assertEqual(set(ctrl.reference_names("training", "bf16")), {"training", "limits_v2"})

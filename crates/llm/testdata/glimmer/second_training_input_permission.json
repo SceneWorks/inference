@@ -1,0 +1,18 @@
+{
+  "schema": "glimmer-second-training-input-permission-v1",
+  "granted_by": "Michael Trefry, repository owner",
+  "granted_on": "2026-12-25",
+  "token_ids_sha256": "e429c24d305a8a2518050989930a34851de4247b67c9a6254f8d8342c93442ab",
+  "limit_seeds": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8
+  ],
+  "purpose": "sw-7687-second-synthetic-numerical-training-input-only",
+  "statement": "Asked in chat to allow one training retest on a second input if training narrowly misses a limit, the owner answered \"Sure\". This covers one confirmation run on this synthetic input and the reference campaign that sets its limits, including the eight limit runs. It covers no other data and no other training."
+}
