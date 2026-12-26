@@ -8,8 +8,11 @@
 //! may store. The cases of
 //! every build, without and with its adapter, are a short and a long prompt and another long one
 //! right after it, whose prefixes stay, all also with its draft. Without a draft there are also two
-//! long prompts that run as one group and a prompt with an image. The BF16 build repeats the two
-//! long prompts in [`RUNS`] processes, because one process does not show what varies between them.
+//! long prompts that run as one group and a prompt with an image. Another proof answers
+//! more long prompts than the prefix cache has room for, and two at the same time. A prefix that is evicted
+//! to admit a request is no longer in use before it, and two requests may hold the sum of their
+//! prices.
+use super::streamed::stored::places;
 use super::*;
 use candle_quant_kernels::cuda_mempool::{device_memory, release_idle, MemPool};
 use core_llm::adapter::glimmer::Projection;
@@ -24,8 +27,12 @@ const DRAFTED_ANSWER: u32 = 8;
 /// The side of the square image: 40 x 40 tokens.
 const IMAGE: u32 = 1120;
 const SENTENCE: &str = "Describe how rain forms above a warm sea. ";
-/// The prompt after another one shares no prefix with it.
-const OTHER_SENTENCE: &str = "Explain why the tides follow the moon at night. ";
+/// The prompts after another one share no prefix with it.
+const OTHER_SENTENCES: [&str; 3] = [
+    "Explain why the tides follow the moon at night. ",
+    "List what a baker needs for a loaf of rye bread. ",
+    "Compare how owls and bats find their food in the dark. ",
+];
 
 /// Requests that run alone or as one group. The prefixes of earlier ones stay for `second`.
 struct Requests {
@@ -33,7 +40,6 @@ struct Requests {
     second: bool,
 }
 const RANK: usize = 16;
-const RUNS: usize = 16;
 
 /// A publisher build: its name, the variables that name the snapshots of it and of its draft, and
 /// the adapter fixture of its origin.
@@ -59,6 +65,11 @@ const NVFP4: Build = (
     },
     ["GLIMMER_NVFP4_DIR", "GLIMMER_NVFP4_DRAFT_DIR", "nvfp4"],
 );
+
+/// The snapshot that a variable names.
+fn folder(name: &str) -> std::path::PathBuf {
+    std::env::var_os(name).expect(name).into()
+}
 
 fn fixture(origin: &str) -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -107,6 +118,47 @@ fn reading(device: &Device) -> Value {
         "driver_free_bytes": memory.driver_free})
 }
 
+/// What the pool held during one or more requests.
+struct Window {
+    before: Value,
+    used: u64,
+    reserved_peak: u64,
+    live_peak: u64,
+    seconds: u64,
+}
+
+fn window<T>(device: &Device, run: impl FnOnce() -> T) -> (T, Window) {
+    let before = reading(device);
+    let pool = MemPool::device_current(0).unwrap();
+    assert!(pool.reset_high_water());
+    let started = std::time::Instant::now();
+    let out = run();
+    let window = Window {
+        used: before["used_bytes"].as_u64().unwrap(),
+        before,
+        reserved_peak: pool.reserved_high().unwrap().max(pool.reserved().unwrap()),
+        live_peak: pool.used_high().unwrap(),
+        seconds: started.elapsed().as_secs(),
+    };
+    (out, window)
+}
+
+impl Window {
+    /// Compare the growth of the pool with the `price` of what ran. `freed` are the bytes of the
+    /// prefixes that made room for it.
+    fn against(&self, price: u64, freed: u64, device: &Device) -> Value {
+        let used = self.used - freed;
+        let grew = self.reserved_peak.checked_sub(used);
+        let grew = grew.expect("a peak below what was in use");
+        let reserved = self.before["reserved_bytes"].as_u64().unwrap();
+        json!({"before": self.before, "after": reading(device), "evicted_bytes": freed,
+            "price_bytes": price, "pool_growth_bytes": grew,
+            "new_blocks": (self.reserved_peak - reserved) as f64 / f64::from(32 << 20),
+            "live_peak_bytes": self.live_peak - used,
+            "margin_bytes": price as i64 - grew as i64, "seconds": self.seconds})
+    }
+}
+
 /// Run one case and compare the growth of the pool with its price.
 fn judge(provider: &LlamaProvider, route: DecodeRoute, case: &Requests) -> Value {
     let reqs = &case.reqs[..];
@@ -125,21 +177,13 @@ fn judge(provider: &LlamaProvider, route: DecodeRoute, case: &Requests) -> Value
     }
     let earlier = provider.prefix_cache_resident_bytes();
     assert_eq!(earlier > 0, case.second, "the prefixes of another request");
-    let before = reading(device);
     let evicted = provider.prefix_cache_stats().evicted;
-    let pool = MemPool::device_current(0).unwrap();
-    assert!(pool.reset_high_water());
-    let started = std::time::Instant::now();
-    let (outputs, seen) = crate::glimmer_witness::capture(|| match reqs {
-        [req] => vec![provider.generate(req, &mut |_| {})],
-        _ => provider.generate_batch(reqs, &mut |_, _| {}),
+    let ((outputs, seen), window) = window(device, || {
+        crate::glimmer_witness::capture(|| match reqs {
+            [req] => vec![provider.generate(req, &mut |_| {})],
+            _ => provider.generate_batch(reqs, &mut |_, _| {}),
+        })
     });
-    let seconds = started.elapsed().as_secs();
-    let peak = pool.reserved_high().unwrap().max(pool.reserved().unwrap());
-    let used = before["used_bytes"].as_u64().unwrap();
-    let grew = peak
-        .checked_sub(used)
-        .expect("a peak below what was in use");
     let mut generated = Vec::new();
     let mut proposed = 0;
     for output in outputs {
@@ -159,34 +203,36 @@ fn judge(provider: &LlamaProvider, route: DecodeRoute, case: &Requests) -> Value
     if reqs.len() > 1 {
         assert_eq!(seen.batch.len(), reqs.len(), "not one group");
     }
-    // Earlier prefixes are in use before the request, and none of them made room for it.
-    assert_eq!(provider.prefix_cache_stats().evicted, evicted);
-    let stored = provider.prefix_cache_resident_bytes() - earlier;
+    // Whatever was evicted made room for the admission of the request.
+    let evicted = provider.prefix_cache_stats().evicted - evicted;
+    assert_eq!(evicted > 0, seen.freed > 0);
+    let stored = provider.prefix_cache_resident_bytes() - (earlier - seen.freed);
     // The very price that admission compared with the free memory.
     let price = seen.admitted.expect("admitted without a price");
-    json!({"requests": reqs.len(), "second": case.second, "earlier_prefix_bytes": earlier,
-        "stored_prefix_bytes": stored,
-        "prompt_tokens": tokens, "generated_tokens": generated,
+    let mut result = window.against(price, seen.freed, device);
+    let about = json!({"requests": reqs.len(), "second": case.second,
+        "earlier_prefix_bytes": earlier, "stored_prefix_bytes": stored,
+        "stored": places(&seen.stored), "prompt_tokens": tokens, "generated_tokens": generated,
         "vision_bytes": vision, "draft_forwards": seen.draft_forwards,
-        "proposed_tokens": proposed, "before": before, "after": reading(device),
-        "price_bytes": price, "pool_growth_bytes": grew,
-        "margin_bytes": price as i64 - grew as i64, "seconds": seconds})
+        "proposed_tokens": proposed});
+    let about = about.as_object().unwrap().clone();
+    result.as_object_mut().unwrap().extend(about);
+    result
 }
 
-/// Load a build and run its requests: only the two long ones if they are `repeated`.
-fn measure(
+/// The memory of the device before any load.
+fn empty() -> Value {
+    // Without CUDA graphs, as the load that follows.
+    let _graphs = crate::decode::cuda_graphs_scope(Some(false));
+    reading(&crate::device::select_glimmer_device().unwrap())
+}
+
+fn load(
     mode: GlimmerMode,
     target: &Path,
     draft: Option<&Path>,
     adapter: Option<&Path>,
-    repeated: bool,
-) -> Value {
-    let started = std::time::Instant::now();
-    let empty = {
-        // Without CUDA graphs, as the load that follows.
-        let _graphs = crate::decode::cuda_graphs_scope(Some(false));
-        reading(&crate::device::select_glimmer_device().unwrap())
-    };
+) -> LlamaProvider {
     let mut spec = LoadSpec::from_weights_source(core_llm::WeightsSource::from_path(target));
     spec.layer_residency = core_llm::LayerResidency::Sequential;
     spec.offload_policy = core_llm::OffloadPolicy::Sequential;
@@ -203,73 +249,177 @@ fn measure(
         panic!("expected causal decoder")
     };
     assert!(model.is_sequential());
-    let device = model.device().clone();
-    let loaded = reading(&device);
-    let (route, speculative) = if draft.is_some() {
-        (
-            DecodeRoute::Engine {
-                proposer: ProposerKind::BlockDraft,
-                drafts: DRAFTS,
-            },
-            core_llm::Speculative::proposer(SpeculativeProposer::BlockDraft, DRAFTS),
-        )
-    } else {
-        (DecodeRoute::PLAIN_ENGINE, core_llm::Speculative::Off)
+    provider
+}
+
+fn device_of(provider: &LlamaProvider) -> Device {
+    provider.model.device().clone()
+}
+
+fn route(drafted: bool) -> (DecodeRoute, core_llm::Speculative) {
+    if !drafted {
+        return (DecodeRoute::PLAIN_ENGINE, core_llm::Speculative::Off);
+    }
+    let engine = DecodeRoute::Engine {
+        proposer: ProposerKind::BlockDraft,
+        drafts: DRAFTS,
     };
-    let asked = |sentence: &str, sentences: usize| TextLlmRequest {
+    let proposer = SpeculativeProposer::BlockDraft;
+    (engine, core_llm::Speculative::proposer(proposer, DRAFTS))
+}
+
+fn asked(sentence: &str, sentences: usize, drafted: bool) -> TextLlmRequest {
+    TextLlmRequest {
         messages: vec![core_llm::Message::user(sentence.repeat(sentences))],
         sampling: core_llm::Sampling::greedy(),
-        max_new_tokens: if draft.is_some() { DRAFTED_ANSWER } else { 2 },
-        speculative: Some(speculative),
+        max_new_tokens: if drafted { DRAFTED_ANSWER } else { 2 },
+        speculative: Some(route(drafted).1),
         ..Default::default()
+    }
+}
+
+/// A prompt of at least [`LONG`] tokens.
+fn long(provider: &LlamaProvider, sentence: &str, drafted: bool) -> TextLlmRequest {
+    let tokens = |sentences| {
+        let req = asked(sentence, sentences, drafted);
+        let chat = g::Chat::for_request(&req).unwrap();
+        chat.encode(&req, &provider.tokenizer).unwrap().ids.len()
     };
-    // At least [`LONG`] tokens.
-    let long = |sentence| {
-        let tokens = |sentences| {
-            let req = asked(sentence, sentences);
-            let chat = g::Chat::for_request(&req).unwrap();
-            chat.encode(&req, &provider.tokenizer).unwrap().ids.len()
-        };
-        let (some, more) = (tokens(100), tokens(200));
-        asked(sentence, 100 + (LONG - some).div_ceil((more - some) / 100))
-    };
+    let (some, more) = (tokens(100), tokens(200));
+    let sentences = 100 + (LONG - some).div_ceil((more - some) / 100);
+    asked(sentence, sentences, drafted)
+}
+
+/// Release a build. The frees of the model are on its stream.
+fn release(provider: LlamaProvider) {
+    let device = device_of(&provider);
+    provider.synchronize_before_release().unwrap();
+    drop(provider);
+    assert!(release_idle(&device));
+}
+
+/// Load a build and run its requests.
+fn measure(
+    mode: GlimmerMode,
+    target: &Path,
+    draft: Option<&Path>,
+    adapter: Option<&Path>,
+) -> Value {
+    let started = std::time::Instant::now();
+    let empty = empty();
+    let provider = load(mode, target, draft, adapter);
+    let loaded = reading(&device_of(&provider));
+    let drafted = draft.is_some();
     let first = |reqs| Requests {
         reqs,
         second: false,
     };
     let mut cases = vec![
-        first(vec![asked(SENTENCE, 14)]),
-        first(vec![long(SENTENCE)]),
+        first(vec![asked(SENTENCE, 14, drafted)]),
+        first(vec![long(&provider, SENTENCE, drafted)]),
         Requests {
-            reqs: vec![long(OTHER_SENTENCE)],
+            reqs: vec![long(&provider, OTHER_SENTENCES[0], drafted)],
             second: true,
         },
     ];
-    if repeated {
-        cases.remove(0);
-    } else if draft.is_none() {
+    if !drafted {
         // Requests of one length leave no padding in the price.
-        cases.push(first(vec![long(SENTENCE); 2]));
-        let mut image = asked(SENTENCE, 14);
+        cases.push(first(vec![long(&provider, SENTENCE, drafted); 2]));
+        let mut image = asked(SENTENCE, 14, drafted);
         let pixels = (0..IMAGE * IMAGE * 3).map(|i| (i % 251) as u8).collect();
         let pixels = core_llm::ImageRef::new(IMAGE, IMAGE, pixels).unwrap();
         image.messages[0].content.push(Content::Image(pixels));
         cases.push(first(vec![image]));
     }
+    let route = route(drafted).0;
     let requests = cases.iter().map(|case| judge(&provider, route, case));
     let requests: Vec<_> = requests.collect();
     let result = json!({"before_load": empty, "after_load": loaded, "requests": requests,
         "seconds": started.elapsed().as_secs()});
-    provider.synchronize_before_release().unwrap();
-    drop(provider);
-    // The frees of the model are on this stream.
-    assert!(release_idle(&device));
+    release(provider);
+    result
+}
+
+/// Load a build and answer four long prompts after each other. The prefix cache has room for the
+/// prefixes of three of the BF16 build, so there the last prompt evicts the first.
+fn keep_prefixes(
+    (name, mode, [target, draft, origin]): Build,
+    drafted: bool,
+    adapted: bool,
+) -> Vec<Value> {
+    let adapter = adapted.then(|| fixture(origin));
+    let draft = drafted.then(|| folder(draft));
+    let provider = load(mode, &folder(target), draft.as_deref(), adapter.as_deref());
+    let sentences = [SENTENCE].into_iter().chain(OTHER_SENTENCES).take(4);
+    let results = sentences.enumerate().map(|(nth, sentence)| {
+        let case = Requests {
+            reqs: vec![long(&provider, sentence, drafted)],
+            second: nth > 0,
+        };
+        let mut result = judge(&provider, route(drafted).0, &case);
+        result["build"] = name.into();
+        result["prompt"] = nth.into();
+        result["draft"] = drafted.into();
+        result["adapter"] = adapted.into();
+        println!("\nGLIMMER_STREAMED_STORED {result}");
+        result
+    });
+    let results = results.collect();
+    release(provider);
+    results
+}
+
+/// Two loads of the BF16 build, each beside the prefix of a first long prompt, answer another one at
+/// the same time. Each has a thread of its own, because the type of a provider allows no other
+/// thread to use it: requests to one provider cannot overlap.
+fn overlapping() -> Value {
+    use std::sync::mpsc::channel;
+    let result = std::thread::scope(|scope| {
+        let (ready, all_ready) = channel();
+        let (done, all_done) = channel();
+        let start = |sentences: [&'static str; 2]| {
+            let (go, wait) = channel::<()>();
+            let (ready, done) = (ready.clone(), done.clone());
+            scope.spawn(move || {
+                let provider = load(BF16.1, &folder(BF16.2[0]), None, None);
+                let [first, second] = sentences.map(|sentence| long(&provider, sentence, false));
+                provider.generate(&first, &mut |_| {}).unwrap();
+                ready.send(device_of(&provider)).unwrap();
+                wait.recv().unwrap();
+                let run = || provider.generate(&second, &mut |_| {}).unwrap();
+                let (_, seen) = crate::glimmer_witness::capture(run);
+                let price = seen.admitted.unwrap();
+                done.send((price, seen.freed, places(&seen.stored)))
+                    .unwrap();
+                // Keep the model until the other end is gone, after the reading.
+                assert!(wait.recv().is_err());
+                release(provider);
+            });
+            go
+        };
+        let [a, b, c, ..] = OTHER_SENTENCES;
+        let threads = [start([SENTENCE, a]), start([b, c])];
+        // An error here is a thread that failed.
+        drop((ready, done));
+        let device = all_ready.recv().unwrap();
+        all_ready.recv().unwrap();
+        let (ran, window) = window(&device, || {
+            threads.iter().for_each(|go| go.send(()).unwrap());
+            [all_done.recv().unwrap(), all_done.recv().unwrap()]
+        });
+        let price = ran.iter().map(|(price, ..)| price).sum();
+        let freed = ran.iter().map(|(_, freed, _)| freed).sum();
+        let mut result = window.against(price, freed, &device);
+        result["stored"] = ran.into_iter().map(|(.., stored)| stored).collect();
+        result["prompt"] = "two at the same time".into();
+        result
+    });
+    println!("\nGLIMMER_STREAMED_STORED {result}");
     result
 }
 
 /// Measure every case of a build, without and with its draft and its adapter.
 fn stays_within_its_price((name, mode, [target, draft, origin]): Build) {
-    let folder = |name: &str| std::path::PathBuf::from(std::env::var_os(name).expect(name));
     let (target, draft) = (folder(target), folder(draft));
     let whole = tempfile::tempdir().unwrap();
     let adapter = match mode {
@@ -282,7 +432,7 @@ fn stays_within_its_price((name, mode, [target, draft, origin]): Build) {
     let (mut failed, mut over) = (Vec::new(), Vec::new());
     for (drafted, adapted) in [(false, false), (true, false), (false, true), (true, true)] {
         let (draft, adapter) = (drafted.then_some(&*draft), adapted.then_some(&*adapter));
-        let ran = std::panic::catch_unwind(|| measure(mode, &target, draft, adapter, false));
+        let ran = std::panic::catch_unwind(|| measure(mode, &target, draft, adapter));
         let mut result = ran.unwrap_or_else(|panic| {
             failed.push((drafted, adapted));
             let text = panic.downcast_ref::<String>().cloned();
@@ -330,23 +480,18 @@ fn glimmer_streamed_nvfp4_build_stays_within_its_price() {
 
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
-fn glimmer_streamed_bf16_build_repeats_inside_its_price() {
-    use super::streamed::repeats::{repeat, report, this_run};
-    let Some((run, directory)) = this_run() else {
-        repeat(RUNS, 2, tempfile::tempdir().unwrap().path());
-        #[cfg(feature = "model-inference-proof")]
-        println!("\nMODEL_INFERENCE_PARENT_COMPLETED provider::glimmer::tests::streamed_price::glimmer_streamed_bf16_build_repeats_inside_its_price");
-        return;
-    };
-    let (_, mode, [target, ..]) = BF16;
-    let target = std::env::var_os(target).expect(target);
-    let result = measure(mode, Path::new(&target), None, None, true);
-    println!("\nGLIMMER_STREAMED_PRICE {result}");
-    let requests = result["requests"].as_array().unwrap();
-    let margins = requests.iter().map(|r| r["margin_bytes"].as_i64().unwrap());
-    let margins: Vec<_> = ["long", "long-second"].into_iter().zip(margins).collect();
-    report(run, &directory, &margins);
+fn glimmer_streamed_builds_beside_stored_prefixes_stay_within_their_price() {
+    let mut results = keep_prefixes(BF16, false, false);
+    assert!(results
+        .iter()
+        .any(|r| r["evicted_bytes"].as_u64() > Some(0)));
+    results.push(overlapping());
+    results.extend(keep_prefixes(BF16, true, false));
+    results.extend(keep_prefixes(INT4, true, true));
+    let over = |result: &&Value| result["margin_bytes"].as_i64().unwrap() < 0;
+    let over: Vec<_> = results.iter().filter(over).collect();
+    assert!(over.is_empty(), "the pool grew beyond the price: {over:?}");
 
     #[cfg(feature = "model-inference-proof")]
-    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::streamed_price::glimmer_streamed_bf16_build_repeats_inside_its_price#child={run}");
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::streamed_price::glimmer_streamed_builds_beside_stored_prefixes_stay_within_their_price");
 }

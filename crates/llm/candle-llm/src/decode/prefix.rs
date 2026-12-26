@@ -136,6 +136,28 @@ impl PrefixEntry {
         }
     }
 
+    /// The address and the bytes of every tensor of a K/V entry, its draft's included.
+    #[cfg(test)]
+    fn addresses_for_test(&self) -> Vec<(usize, usize)> {
+        let PrefixEntry::Kv {
+            layers,
+            block_draft,
+            ..
+        } = self
+        else {
+            return Vec::new();
+        };
+        let target = layers.iter().flatten().flat_map(|(k, v)| [k, v]);
+        let draft = block_draft
+            .iter()
+            .flat_map(|d| d.keys.iter().chain(&d.values));
+        let of = |t| crate::primitives::kv_cache::storage_address(t).unwrap();
+        target
+            .chain(draft)
+            .map(|t| (of(t), tensor_bytes(t)))
+            .collect()
+    }
+
     /// Attach an optional [`BlockDraftPrefixSnapshot`] to a KV or hybrid entry.
     pub fn with_block_draft(self, draft: Option<BlockDraftPrefixSnapshot>) -> Self {
         match self {
@@ -1404,7 +1426,11 @@ impl PrefixCache {
             PrefixEntry::Kv { .. } => PrefixReuse::AnyPrefix,
             PrefixEntry::Hybrid { .. } => PrefixReuse::WholeEntry,
         };
-        self.store.insert_with_meta_for_adapter(
+        #[cfg(test)]
+        let mut addresses = None;
+        #[cfg(test)]
+        crate::glimmer_witness::update(|_| addresses = Some(entry.addresses_for_test()));
+        let out = self.store.insert_with_meta_for_adapter(
             adapter_key,
             tokens,
             reuse,
@@ -1412,7 +1438,12 @@ impl PrefixCache {
             entry,
             kind,
             protected,
-        )
+        );
+        #[cfg(test)]
+        if out.stored {
+            crate::glimmer_witness::update(|c| c.stored.extend(addresses));
+        }
+        out
     }
 
     #[cfg(test)]

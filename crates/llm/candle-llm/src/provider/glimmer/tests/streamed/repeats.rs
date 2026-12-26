@@ -96,19 +96,19 @@ pub(super) fn this_process() -> Option<(String, std::path::PathBuf)> {
 }
 
 /// The run that this process is and the directory of its results, if it is one of [`repeat`].
-pub(in super::super) fn this_run() -> Option<(usize, std::path::PathBuf)> {
+fn this_run() -> Option<(usize, std::path::PathBuf)> {
     this_process().map(|(run, directory)| (run.parse().unwrap(), directory))
 }
 
 /// Leave the margins of a run for [`repeat`]: by case, price less the growth of the pool.
-pub(in super::super) fn report(run: usize, directory: &Path, margins: &[(&str, i64)]) {
+fn report(run: usize, directory: &Path, margins: &[(&str, i64)]) {
     let result = serde_json::to_vec(margins).unwrap();
     std::fs::write(directory.join(format!("{run}.json")), result).unwrap();
 }
 
 /// Run this test again in `runs` processes, one after the other. Every one must report `cases`
 /// cases, and none above its price.
-pub(in super::super) fn repeat(runs: usize, cases: usize, directory: &Path) {
+fn repeat(runs: usize, cases: usize, directory: &Path) {
     let mut seen = std::collections::BTreeMap::<String, Vec<i64>>::new();
     let mut failed = Vec::new();
     for run in 0..runs {

@@ -1520,7 +1520,10 @@ impl LlamaProvider {
             return Err(error);
         }
         #[cfg(test)]
-        crate::glimmer_witness::update(|c| c.admitted = Some(admitted));
+        crate::glimmer_witness::update(|c| {
+            c.admitted = Some(admitted);
+            c.freed = planned_admission.admission.available - available;
+        });
         let mut prefix_hit = 0usize;
         let mut checkpoint_telemetry = CheckpointTelemetry {
             evicted_entries: checkpoint_evictions,

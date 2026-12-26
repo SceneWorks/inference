@@ -5,8 +5,10 @@ use crate::models::llama::tests as llama;
 #[cfg(feature = "cuda")]
 mod edge;
 #[cfg(feature = "cuda")]
-pub(super) mod repeats;
+mod repeats;
 mod shortage;
+#[cfg(feature = "cuda")]
+pub(super) mod stored;
 
 const LONGEST: usize = g::MAX_POSITION_EMBEDDINGS;
 
@@ -616,6 +618,10 @@ fn full_width_config() -> ModelConfig {
 #[cfg(feature = "cuda")]
 const POOL_STEP: i64 = 32 << 20;
 
+/// The prompts of one length that share no prefix.
+#[cfg(feature = "cuda")]
+const PROMPTS: usize = 7;
+
 /// A prefill of [`full_width_weights`].
 #[cfg(feature = "cuda")]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -626,8 +632,9 @@ struct Case {
     captures: &'static [usize],
     /// The position of the captured prefix that the request starts from, if any.
     restored: &'static [usize],
-    /// Whether it follows another request of its length, whose captured prefixes stay.
-    second: bool,
+    /// Which prompt of its length it has. No two of them share a prefix. The second one follows the
+    /// first, whose captured prefixes stay.
+    nth: usize,
     /// Adapter factors on a local and the global layer.
     adapted: bool,
     /// NVFP4 K/V in the global layer, instead of BF16.
@@ -642,7 +649,7 @@ impl Case {
             drafted,
             captures: &[],
             restored: &[],
-            second: false,
+            nth: 0,
             adapted: false,
             packed: false,
         }
@@ -654,7 +661,7 @@ impl Case {
             ("-draft", self.drafted),
             ("-captures", !self.captures.is_empty()),
             ("-restored", !self.restored.is_empty()),
-            ("-second", self.second),
+            ("-second", self.nth > 0),
             ("-adapted", self.adapted),
             ("-packed", self.packed),
         ] {
@@ -699,7 +706,7 @@ fn full_width_cases() -> [(Case, usize); 16] {
         (
             Case {
                 captures: &[1024, 16_896],
-                second: true,
+                nth: 1,
                 ..Case::new(17_161, true)
             },
             4,
@@ -779,8 +786,8 @@ struct FullWidth {
 /// What a prefill took of the pool, in bytes. `reserved` is what the pool held right before it,
 /// after a trim.
 #[cfg(feature = "cuda")]
-struct Measured {
-    ran: Ran,
+struct Measured<T = Ran> {
+    ran: T,
     used: u64,
     reserved: u64,
     reserved_peak: u64,
@@ -794,14 +801,15 @@ impl FullWidth {
         Self {
             device: device.clone(),
             draft: crate::models::block_draft::tests::full_width_context_recorder_draft(device),
-            // One more than the longest prompt, for a request that shares no prefix.
-            ids: (0..17_162).map(|i| (i % 997 + i / 7) % 128).collect(),
+            ids: (0..17_161 + PROMPTS as i32)
+                .map(|i| (i % 997 + i / 7) % 128)
+                .collect(),
         }
     }
 
     /// The tokens of a request.
     fn ids(&self, case: Case) -> &[i32] {
-        &self.ids[usize::from(case.second)..][..case.prompt]
+        &self.ids[case.nth..][..case.prompt]
     }
 
     /// Run the request before `case`, if it has one, and keep its prefixes.
@@ -812,10 +820,7 @@ impl FullWidth {
                 restored: &[],
                 ..case
             },
-            _ if case.second => Case {
-                second: false,
-                ..case
-            },
+            _ if case.nth > 0 => Case { nth: 0, ..case },
             _ => return None,
         };
         let ran = self.run(model, earlier, &mut None);
@@ -841,7 +846,7 @@ impl FullWidth {
     /// Run `case` once, and leave what [`Self::measure`] begins with. A second request follows the
     /// first one directly.
     fn warm(&self, model: &CausalLm, case: Case) -> Option<Kept> {
-        if case.second {
+        if case.nth > 0 {
             self.run(model, case, &mut None);
             return self.kept(model, case);
         }
@@ -940,6 +945,16 @@ impl FullWidth {
         left
     }
 
+    /// The prefixes that `case` captures, and the bytes of each.
+    fn captured(&self, model: &CausalLm, case: Case) -> Vec<(PlannedBoundary, u64)> {
+        let bytes = |at| {
+            let context = self.draft.snapshot_bytes_for_len(at).unwrap();
+            model.static_kv_bytes(at) as u64 + if case.drafted { context } else { 0 }
+        };
+        let captures = planned(case.captures).into_iter();
+        captures.map(|b| (b, bytes(b.position))).collect()
+    }
+
     /// The decoder's price of a prompt with its captured prefixes, and the passes that it needs.
     fn price(&self, model: &CausalLm, case: Case) -> (u64, usize) {
         let (route, keep) = if case.drafted {
@@ -958,23 +973,29 @@ impl FullWidth {
         let at = case.restored.first().copied().unwrap_or(0);
         let planned = passes((case.prompt, &[], at), case.captures, free, keep);
         // As the admission of a request adds them.
-        let captured = case.captures.iter().map(|&at| {
-            let context = self.draft.snapshot_bytes_for_len(at).unwrap();
-            model.static_kv_bytes(at) as u64 + if case.drafted { context } else { 0 }
-        });
-        let price = price + captured.sum::<u64>() - (logits * (g::VOCAB_SIZE - 128)) as u64;
+        let captured: u64 = self
+            .captured(model, case)
+            .iter()
+            .map(|(_, bytes)| bytes)
+            .sum();
+        let price = price + captured - (logits * (g::VOCAB_SIZE - 128)) as u64;
         (price, planned.len())
     }
 
     /// Prefill `case` with the pool scope of a request, counted by the driver. An earlier run of
     /// the case has compiled its kernels and read the file into memory.
     fn measure(&self, model: &CausalLm, case: Case, kept: &mut Option<Kept>) -> Measured {
+        let context = case.drafted.then(|| self.context_from(case, kept));
+        self.window(|| self.run_in(model, case, context, kept))
+    }
+
+    /// What `run` takes of the pool, in the pool scope of a request.
+    fn window<T>(&self, run: impl FnOnce() -> T) -> Measured<T> {
         use candle_quant_kernels::cuda_mempool::MemPool;
         let Device::Cuda(cuda) = &self.device else {
             panic!("expected CUDA")
         };
         let pool = MemPool::device_current(cuda.cuda_stream().context().ordinal() as i32).unwrap();
-        let context = case.drafted.then(|| self.context_from(case, kept));
         self.device.synchronize().unwrap();
         let retained = keep_pool(&self.device).unwrap();
         assert_eq!(pool.opportunistic_reuse(), Some(false));
@@ -983,7 +1004,7 @@ impl FullWidth {
         let (used, reserved) = (pool.used().unwrap(), pool.reserved().unwrap());
         assert!(pool.reset_high_water());
         let started = std::time::Instant::now();
-        let ran = self.run_in(model, case, context, kept);
+        let ran = run();
         self.device.synchronize().unwrap();
         let ms = started.elapsed().as_millis() as u64;
         let reserved_peak = pool.reserved_high().unwrap().max(pool.reserved().unwrap());
