@@ -1814,13 +1814,13 @@ impl AttentionOp {
         join(pieces)
     }
 
-    /// Whether [`Self::attend_prompt`] takes its own kernel here. The CPU, a group and an explicit mask
-    /// do not.
+    /// Whether [`Self::attend_prompt`] takes its own kernel here. The CPU, a group, an explicit mask
+    /// and heads of another width than 128 do not.
     pub fn has_prompt_kernel(queries: &Array, mask: AttnMask<'_>) -> bool {
         matches!(
             mask,
             AttnMask::Causal | AttnMask::SlidingCausal { window: 1.. }
-        ) && queries.shape()[0] == 1
+        ) && crate::prompt_attention::holds(queries.shape())
             && crate::prompt_attention::available()
     }
 
@@ -1830,7 +1830,7 @@ impl AttentionOp {
     /// lone step takes the grouped route. It takes less memory than [`grouped_fp32_workspace`], which
     /// still prices a piece.
     ///
-    /// The CPU, a group and an explicit mask keep the grouped route.
+    /// The CPU, a group, an explicit mask and heads of another width keep the grouped route.
     pub fn attend_prompt(
         queries: &Array,
         keys: &Array,

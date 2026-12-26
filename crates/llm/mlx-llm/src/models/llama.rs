@@ -5319,7 +5319,7 @@ impl LlamaAttention {
                 AttnMask::SlidingCausal { window } => Some(window),
                 _ => None,
             };
-            if let Some(window) = window.filter(|_| steps::available()) {
+            if let Some(window) = window.filter(|_| steps::step_holds(q, k) && steps::available()) {
                 let check = || crate::decode::cancel::check_prefill().map_err(Into::into);
                 return Ok(steps::step_attention(q, [k, v], self.scale, window, check)?);
             }
