@@ -1270,7 +1270,8 @@ impl LlamaProvider {
                 (sequential_release || freed < required).then_some((vision, freed))
             });
         let required = without_tower.map_or(required, |(_, freed)| freed);
-        let admit = |available: u64| -> CoreResult<glimmer::Admitted> {
+        // Without `evict` it stores only what fits beside the request as it is.
+        let admit = |available: u64, evict: bool| -> CoreResult<glimmer::Admitted> {
             Ok(if prefix_store {
                 let mut prefix = self.prefix_cache();
                 let hit =
@@ -1294,10 +1295,14 @@ impl LlamaProvider {
                 };
                 let (mut plan, mut items) =
                     build_plan(&prefix, peeked_reused, include_draft_initial)?;
+                let given_up = glimmer::gives_up(evict, required, &items, available);
+                if given_up {
+                    (plan, items) = Default::default();
+                }
                 // Held prefix-cache entries are reclaimable memory (E7): a request that would not fit
                 // evicts them least-recently-used first while pinning the matched hit entry against
                 // optional snapshot eviction.
-                let adm = prefix.admit_planned_for(
+                let mut adm = prefix.admit_planned_for(
                     required,
                     &items,
                     available,
@@ -1310,6 +1315,9 @@ impl LlamaProvider {
                         conversation_lasts: boundary_candidates.conversation_lasts,
                     },
                 );
+                if given_up {
+                    adm.fallback = Some(core_llm::PREFIX_NOT_ADMITTED);
+                }
                 let after_hit =
                     prefix.peek_for_draft(adapter_key, lookup_prompt, prefix_mtp, glimmer_draft);
                 let reused_after = after_hit.map_or(0, |(_, len)| len);
@@ -1385,30 +1393,17 @@ impl LlamaProvider {
                 }
                 (plan, items, final_adm)
             } else {
-                (
-                    core_llm::BoundaryPlan::default(),
-                    Vec::new(),
-                    PlannedAdmission {
-                        admission: core_llm::PrefixAdmission {
-                            available: self.prefix_cache().reclaim_for(required, available),
-                            snapshot: false,
-                        },
-                        kept: Vec::new(),
-                        evicted_entries: 0,
-                        fallback: None,
-                    },
-                )
+                glimmer::without_snapshots(self.prefix_cache().reclaim_for(required, available))
             })
         };
         let (boundary_plan, planned_with_costs, planned_admission) = if glimmer.is_some() {
             let evicted = || self.prefix_cache().stats().evicted;
             let before = evicted();
-            let measure = |short| self.memory_after_evictions(short);
-            let mut admitted = glimmer::admit_measured(required, available, admit, measure)?;
+            let mut admitted = self.admit_glimmer(required, admit)?;
             admitted.2.evicted_entries = (evicted() - before) as u32;
             admitted
         } else {
-            admit(available)?
+            admit(available, true)?
         };
         let keep_prefix = planned_admission.admission.snapshot;
         let kept_boundaries = planned_admission.kept;
@@ -1541,11 +1536,6 @@ impl LlamaProvider {
         crate::glimmer_witness::update(|c| {
             c.admitted = Some(admitted);
             c.earlier = self.prefix_cache().resident_bytes();
-            #[cfg(feature = "cuda")]
-            {
-                let memory = candle_quant_kernels::cuda_mempool::device_memory(self.model.device());
-                c.held = memory.and_then(|memory| memory.pool);
-            }
         });
         let mut prefix_hit = 0usize;
         let mut checkpoint_telemetry = CheckpointTelemetry {

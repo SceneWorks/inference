@@ -29,16 +29,19 @@ const DRAFTED_ANSWER: u32 = 8;
 const IMAGE: u32 = 1120;
 const SENTENCE: &str = "Describe how rain forms above a warm sea. ";
 /// The prompts after another one share no prefix with it.
-const OTHER_SENTENCES: [&str; 3] = [
+const OTHER_SENTENCES: [&str; 4] = [
     "Explain why the tides follow the moon at night. ",
     "List what a baker needs for a loaf of rye bread. ",
     "Compare how owls and bats find their food in the dark. ",
+    "Tell how a clock keeps time with a swinging weight. ",
 ];
 
 /// Requests that run alone or as one group. The prefixes of earlier ones stay for `second`.
 struct Requests {
     reqs: Vec<TextLlmRequest>,
     second: bool,
+    /// Whether the device has too little memory for it at first. It may then give up its snapshot.
+    short: bool,
 }
 const RANK: usize = 16;
 
@@ -210,14 +213,21 @@ fn judge(provider: &LlamaProvider, route: DecodeRoute, case: &Requests) -> Value
     let evicted = provider.prefix_cache_stats().evicted - evicted;
     // A group evicts and stores nothing.
     let alone = reqs.len() == 1;
+    // The last reading is the one that admitted the request. It leaves out what is idle.
+    let (available, memory) = *seen.readings.last().unwrap();
+    let (reserved, used) = memory.pool.unwrap();
+    assert_eq!(available, memory.driver_free);
+    assert_eq!(available + (reserved - used), memory.usable);
     let (kept, held) = if alone {
-        (seen.earlier, seen.held.unwrap())
+        (seen.earlier, (reserved, used))
     } else {
         (earlier, window.held)
     };
     assert_eq!(evicted > 0, kept < earlier);
     let stored = provider.prefix_cache_resident_bytes() - kept;
-    assert_eq!(stored > 0, alone);
+    if !case.short {
+        assert_eq!(stored > 0, alone);
+    }
     // The very price that admission compared with the free memory.
     let price = seen.admitted.expect("admitted without a price");
     let mut result = window.against(price, held, device);
@@ -325,6 +335,7 @@ fn measure(
     let first = |reqs| Requests {
         reqs,
         second: false,
+        short: false,
     };
     let mut cases = vec![
         first(vec![asked(SENTENCE, 14, drafted)]),
@@ -332,6 +343,7 @@ fn measure(
         Requests {
             reqs: vec![long(&provider, OTHER_SENTENCES[0], drafted)],
             second: true,
+            short: false,
         },
     ];
     if !drafted {
@@ -367,6 +379,7 @@ fn keep_prefixes(
         let case = Requests {
             reqs: vec![long(&provider, sentence, drafted)],
             second: nth > 0,
+            short: false,
         };
         let mut result = judge(&provider, route(drafted).0, &case);
         result["build"] = name.into();
@@ -376,9 +389,36 @@ fn keep_prefixes(
         println!("\nGLIMMER_STREAMED_STORED {result}");
         result
     });
-    let results = results.collect();
+    let results: Vec<_> = results.collect();
+    if adapted {
+        starts_short(&provider, drafted, results.last().unwrap());
+    }
     release(provider);
     results
+}
+
+/// Answer another prompt on a card so small that the driver has a block less than the request needs
+/// without storing its prefix. `last` is the result of the prompt before it, which has about the same
+/// price. The request has to evict, and then stays within the card.
+fn starts_short(provider: &LlamaProvider, drafted: bool, last: &Value) {
+    let bytes = |name: &str| last[name].as_u64().unwrap();
+    let required = bytes("price_bytes") - bytes("stored_prefix_bytes");
+    let held = reading(&device_of(provider))["reserved_bytes"]
+        .as_u64()
+        .unwrap();
+    let card = held + required - (32 << 20);
+    let case = Requests {
+        reqs: vec![long(provider, OTHER_SENTENCES[3], drafted)],
+        second: true,
+        short: true,
+    };
+    let result = with_small_card(card, || judge(provider, route(drafted).0, &case));
+    let bytes = |name: &str| result[name].as_u64().unwrap();
+    let peak = bytes("held_at_admission_bytes") + bytes("pool_growth_bytes");
+    let line = json!({"card_bytes": card, "pool_peak_bytes": peak, "request": result});
+    println!("\nGLIMMER_STREAMED_SHORT {line}");
+    assert!(bytes("evicted_bytes") > 0, "nothing was evicted");
+    assert!(peak <= card, "more than the card has");
 }
 
 /// How long each of two threads may take for a load, or for a request. Alone, one request with a long

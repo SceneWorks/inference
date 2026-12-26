@@ -665,42 +665,72 @@ pub(super) type Admitted = (
     core_llm::prefix::PlannedAdmission,
 );
 
-/// Admit a request for `required` bytes, beside the prefixes that it may store, with what the device
-/// has after evictions. `admit` evicts prefixes for it and counts the bytes of their tensors as
-/// available. But a block of the pool that another tensor also touches stays, so `measure` then reads
-/// what there is. If that is too little, `admit` runs again with it: it evicts more, or gives up
-/// snapshots.
+/// The admission of a request that stores no prefix, with what is available after the evictions for it.
+pub(super) fn without_snapshots(available: u64) -> Admitted {
+    let admission = core_llm::prefix::PlannedAdmission {
+        admission: core_llm::PrefixAdmission {
+            available,
+            snapshot: false,
+        },
+        kept: Vec::new(),
+        evicted_entries: 0,
+        fallback: None,
+    };
+    (Default::default(), Vec::new(), admission)
+}
+
+/// Whether a request for `required` bytes gives up storing its snapshots: they do not fit beside it in
+/// `available`, and it may not evict for them.
+pub(super) fn gives_up<T>(
+    evict: bool,
+    required: u64,
+    snapshots: &[(T, u64)],
+    available: u64,
+) -> bool {
+    let bytes = snapshots.iter().map(|(_, bytes)| *bytes);
+    !evict && bytes.fold(required, u64::saturating_add) > available
+}
+
+/// Admit a request for `required` bytes, beside the prefixes that it may store, with what the driver
+/// has after evictions.
 ///
-/// `admit` evicts nothing when all tensors together are smaller than the shortfall. Their blocks can
-/// still be larger, so before a refusal `measure` gets the shortfall, and drops all prefixes if their
-/// blocks can cover it. `None` from `measure` keeps what `admit` returned.
+/// `admit` evicts prefixes for it and counts the bytes of their tensors as available. But a block of
+/// the pool that another tensor also touches stays, so `measure` then reads what there is. If that is
+/// too little, `admit` runs again with it: it evicts more, or gives up snapshots. Its second argument
+/// is whether it may evict for snapshots.
+///
+/// Nothing is evicted when no eviction can make the request fit, as [`DriverMemory::most`] says. An
+/// unchanged reading alone does not say that, because two prefixes can share a block. `admit` evicts
+/// nothing either when all tensors together are smaller than the shortfall. Their blocks can still be
+/// larger, so then `drop_all` drops every prefix.
 pub(super) fn admit_measured(
     required: u64,
-    mut available: u64,
-    admit: impl Fn(u64) -> CoreResult<Admitted>,
-    measure: impl Fn(Option<u64>) -> CoreResult<Option<u64>>,
+    admit: impl Fn(u64, bool) -> CoreResult<Admitted>,
+    drop_all: impl Fn(),
+    measure: impl Fn() -> CoreResult<DriverMemory>,
 ) -> CoreResult<Admitted> {
+    let mut memory = measure()?;
     loop {
-        let mut admitted = admit(available)?;
+        let available = memory.available;
+        if required > memory.most {
+            return Ok(without_snapshots(available));
+        }
+        let mut admitted = admit(available, memory.rises)?;
         let (_, costs, admission) = &mut admitted;
         let promised = admission.admission.available;
-        let measured = if promised > available {
-            measure(None)?
-        } else if required > available {
-            measure(Some(required - available))?
-        } else {
-            None
-        };
-        let Some(measured) = measured else {
-            return Ok(admitted);
-        };
+        if promised == available {
+            if required <= available {
+                return Ok(admitted);
+            }
+            drop_all();
+        }
+        memory = measure()?;
         let kept = costs.iter().filter(|(b, _)| admission.kept.contains(b));
         let needed = kept.fold(required, |sum, (_, bytes)| sum.saturating_add(*bytes));
-        if promised > available && measured >= needed {
-            admission.admission.available = promised.min(measured);
+        if promised > available && memory.available >= needed {
+            admission.admission.available = promised.min(memory.available);
             return Ok(admitted);
         }
-        available = measured;
     }
 }
 
@@ -1206,36 +1236,34 @@ fn is_shortage(error: &CoreError) -> bool {
 }
 
 impl LlamaProvider {
-    /// The memory that a request to this model may count on. For Glimmer that is what the driver has:
-    /// see [`keep_pool`].
+    /// The memory that a request to this model may count on. For Glimmer on CUDA that is what the
+    /// driver has: see [`keep_pool`].
     pub(super) fn request_memory(&self) -> CoreResult<u64> {
-        let free = if self.architecture == Architecture::Glimmer {
-            Free::Driver
-        } else {
-            Free::WithIdle
-        };
-        request_available_memory_for_devices(&self.model.all_devices(), free)
+        let devices = self.model.all_devices();
+        if self.architecture == Architecture::Glimmer && self.model.device().is_cuda() {
+            return driver_memory(&devices, 0).map(|memory| memory.available);
+        }
+        request_available_memory_for_devices(&devices)
     }
 
-    /// The memory that a request has after evictions, for [`admit_measured`]. With a shortfall it
-    /// first drops every stored prefix, or returns `None` if that cannot cover it.
-    pub(super) fn memory_after_evictions(&self, short: Option<u64>) -> CoreResult<Option<u64>> {
+    /// Admit a Glimmer request with [`admit_measured`]. Off CUDA the bytes of an evicted prefix are
+    /// available at once. A group evicts nothing: what does not fit into it runs alone, and is then
+    /// admitted here.
+    pub(super) fn admit_glimmer(
+        &self,
+        required: u64,
+        admit: impl Fn(u64, bool) -> CoreResult<Admitted>,
+    ) -> CoreResult<Admitted> {
         if !self.model.device().is_cuda() {
-            return Ok(None);
+            return admit(self.request_memory()?, true);
         }
-        if let Some(short) = short {
-            let devices = self.model.all_devices();
-            let usable = request_available_memory_for_devices(&devices, Free::WithIdle)?;
-            let idle = usable.saturating_sub(self.request_memory()?);
-            let mut prefix = self.prefix_cache();
-            let stored = prefix.resident_bytes();
-            // The blocks of the prefixes hold no more than the prefixes and all idle memory.
-            if stored == 0 || stored.saturating_add(idle) < short {
-                return Ok(None);
-            }
-            prefix.reclaim_for(stored, 0);
-        }
-        self.request_memory().map(Some)
+        let stored = || self.prefix_cache().resident_bytes();
+        let drop_all = || {
+            let all = stored();
+            self.prefix_cache().reclaim_for(all, 0);
+        };
+        let measure = || driver_memory(&self.model.all_devices(), stored());
+        admit_measured(required, admit, drop_all, measure)
     }
 
     /// The typed error of an admitted request to a decoder with streamed layers that ended because
@@ -1409,7 +1437,11 @@ impl LlamaProvider {
         let bytes = batch_bytes(model, p.ids.len(), 0, 1, self.glimmer_workspace(p, req)?)
             .and_then(|n| n.checked_add((16 * g::VOCAB_SIZE * 16) as u64))
             .ok_or_else(|| CoreError::InvalidRequest("inspection memory overflow".into()))?;
-        let available = self.request_memory()?;
+        let (.., admitted) = self.admit_glimmer(bytes, |available, _| {
+            let available = self.prefix_cache().reclaim_for(bytes, available);
+            Ok(without_snapshots(available))
+        })?;
+        let available = admitted.admission.available;
         core_llm::admit_request_memory_with_geometry(p.ids.len(), 0, max, bytes, available)?;
         let _pool = keep_pool(model.device());
         run().map_err(|error| self.shortage_error(error, p.ids.len(), 0, bytes))

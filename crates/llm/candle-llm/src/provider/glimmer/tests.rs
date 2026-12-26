@@ -38,7 +38,7 @@ fn glimmer_loads_give_idle_memory_back_first() {
 
 /// Prefixes of 14 units lie two to a block of 33, so the device gets less back than admission counts
 /// after the first eviction, and more after the last. Admission evicts, then gives up the snapshot,
-/// and refuses only what an empty cache would not hold.
+/// and refuses only what an empty cache would not hold. It evicts nothing when that cannot help.
 #[test]
 fn admission_measures_what_an_eviction_gives_back() {
     use core_llm::prefix::{PrefixReuse, PrefixStore};
@@ -49,19 +49,39 @@ fn admission_measures_what_an_eviction_gives_back() {
         protected: false,
     };
     let snapshot = [(boundary, 14)];
-    // (needed, taken by another process meanwhile, prefixes, snapshots, prefixes left, available,
-    // whether the snapshot stays)
-    for (required, taken, held, items, left, available, kept) in [
-        (90, 0, 2, &snapshot[..0], 2, 100, false),
-        (110, 0, 2, &snapshot[..0], 0, 114, false),
-        (104, 20, 1, &snapshot[..0], 0, 113, false),
-        (110, 0, 3, &snapshot[..0], 2, 114, false),
-        (86, 0, 1, &snapshot[..], 1, 100, true),
-        (90, 0, 2, &snapshot[..], 0, 114, true),
-        (100, 25, 1, &snapshot[..], 0, 108, false),
-        (130, 0, 2, &snapshot[..0], 0, 133, false),
-        (125, 0, 2, &snapshot[..], 0, 128, false),
-        (140, 0, 2, &snapshot[..], 2, 100, false),
+    let none = &snapshot[..0];
+    let one = &snapshot[..];
+    // What the reading cannot rise above: nothing, another request that runs, or a budget.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Limit {
+        None,
+        Running,
+        Budget(u64),
+    }
+    use Limit::{Budget, Running};
+    // (needed, taken by another process after the first reading, prefixes, snapshots, limit,
+    // prefixes left, available, whether the snapshot stays)
+    for (required, taken, held, items, limit, left, available, kept) in [
+        (90, 0, 2, none, Limit::None, 2, 100, false),
+        (110, 0, 2, none, Limit::None, 0, 114, false),
+        (104, 20, 1, none, Limit::None, 0, 113, false),
+        (110, 0, 3, none, Limit::None, 2, 114, false),
+        // The first eviction leaves the reading as it is, and the second one raises it.
+        (110, 0, 4, none, Limit::None, 2, 114, false),
+        (86, 0, 1, one, Limit::None, 1, 100, true),
+        (90, 0, 2, one, Limit::None, 0, 114, true),
+        (100, 25, 1, one, Limit::None, 0, 108, false),
+        (130, 0, 2, none, Limit::None, 0, 133, false),
+        (125, 0, 2, one, Limit::None, 0, 128, false),
+        (140, 0, 2, one, Limit::None, 2, 100, false),
+        // The reading never rises.
+        (90, 0, 2, one, Running, 2, 100, false),
+        (86, 0, 2, one, Running, 2, 100, true),
+        (110, 0, 4, one, Running, 4, 100, false),
+        (90, 0, 2, one, Budget(95), 2, 95, false),
+        (110, 0, 4, one, Budget(105), 4, 100, false),
+        // It rises to the budget, which has no room for the snapshot.
+        (104, 0, 4, one, Budget(110), 2, 110, false),
     ] {
         let store = std::cell::RefCell::new(PrefixStore::new(1000));
         for i in 0..held {
@@ -71,22 +91,32 @@ fn admission_measures_what_an_eviction_gives_back() {
             assert!(stored.stored);
         }
         let blocks = |prefixes: usize| BLOCK * prefixes.div_ceil(2) as u64;
-        let all = 100 + blocks(held as usize) - taken;
-        let measured = |short: Option<u64>| {
-            let mut store = store.borrow_mut();
-            if let Some(short) = short {
-                if store.is_empty() || blocks(store.len()) < short {
-                    return Ok(None);
-                }
-                store.clear();
-            }
-            Ok(Some(all - blocks(store.len())))
+        let all = 100 + blocks(held as usize);
+        let taken = std::cell::Cell::new((0, taken));
+        let budget = match limit {
+            Budget(bytes) => Some(bytes),
+            _ => None,
         };
-        let admit = |available| {
+        let measure = || {
+            let (now, later) = taken.get();
+            taken.set((later, later));
+            let stored = store.borrow().resident_bytes();
+            let usable = all - now - stored;
+            let free = if limit == Running {
+                100
+            } else {
+                all - now - blocks(store.borrow().len())
+            };
+            DriverMemory::new(free, usable, limit != Running, stored, budget)
+        };
+        let admit = |available, evict| {
+            let given_up = gives_up(evict, required, items, available);
+            let items = if given_up { none } else { items };
             let admission = store.borrow_mut().admit_planned(required, items, available);
             Ok((Default::default(), items.to_vec(), admission))
         };
-        let (.., admission) = admit_measured(required, 100, admit, measured).unwrap();
+        let drop_all = || store.borrow_mut().clear();
+        let (.., admission) = admit_measured(required, admit, drop_all, measure).unwrap();
         let got = (
             store.borrow().len(),
             admission.admission.available,
@@ -94,22 +124,41 @@ fn admission_measures_what_an_eviction_gives_back() {
         );
         assert_eq!(got, (left, available, kept), "{required} beside {held}");
         // What admission relies on after an eviction is there.
-        assert!(left == held as usize || available <= all - blocks(left));
+        assert!(left == held as usize || available <= measure().unwrap().available);
     }
 }
 
+/// Idle memory counts for what an eviction can bring, and never for what is available now.
+#[test]
+fn a_request_counts_on_the_memory_of_the_driver_alone() {
+    let read = |released, stored, budget| {
+        let memory = DriverMemory::new(100, 130, released, stored, budget).unwrap();
+        (memory.available, memory.most, memory.rises)
+    };
+    assert_eq!(read(true, 50, None), (100, 180, true));
+    assert_eq!(read(true, 0, None), (100, 100, true));
+    assert_eq!(read(false, 50, None), (100, 100, false));
+    assert_eq!(read(true, 50, Some(120)), (100, 120, false));
+    assert_eq!(read(true, 50, Some(90)), (90, 90, false));
+    // Counters that contradict each other say that nothing is usable.
+    let memory = DriverMemory::new(100, 0, true, 50, None).unwrap();
+    assert_eq!((memory.available, memory.most), (100, 150));
+}
+
 /// Reads the source, because it takes a CUDA device. Every admission of a Glimmer request reads the
-/// memory through `request_memory`, which leaves idle memory out for that architecture alone.
+/// memory through `request_memory` or `admit_glimmer`, which leave idle memory out.
 #[test]
 fn glimmer_requests_count_only_what_the_driver_has() {
     let glimmer = include_str!("../glimmer.rs");
-    let body = glimmer.split_once("fn request_memory(").unwrap().1;
-    let body = body.split_once("\n    }\n").unwrap().0;
-    let rule = "if self.architecture == Architecture::Glimmer {\n            Free::Driver\n";
-    assert!(body.contains(rule), "{body}");
-    assert_eq!(glimmer.matches("self.request_memory()").count(), 4);
-    for (source, direct) in [(glimmer, 2), (include_str!("../generate.rs"), 0)] {
+    let rule = "if self.architecture == Architecture::Glimmer && self.model.device().is_cuda() {
+            return driver_memory(&devices, 0)";
+    assert!(glimmer.contains(rule));
+    assert!(
+        glimmer.contains("let measure = || driver_memory(&self.model.all_devices(), stored());")
+    );
+    for (source, direct, admitted) in [(glimmer, 1, 1), (include_str!("../generate.rs"), 0, 1)] {
         assert_eq!(source.matches("request_available_memory").count(), direct);
+        assert_eq!(source.matches("self.admit_glimmer(").count(), admitted);
     }
 }
 

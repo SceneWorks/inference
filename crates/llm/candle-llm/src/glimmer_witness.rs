@@ -16,9 +16,9 @@ pub(crate) struct Capture {
     pub admitted: Option<u64>,
     /// The bytes of the stored prefixes that the admission of the last request left.
     pub earlier: u64,
-    /// What the CUDA pool held after that admission, and what of it was in use.
+    /// What each admission reading of a Glimmer request counted on, and the counters that it comes from.
     #[cfg(feature = "cuda")]
-    pub held: Option<(u64, u64)>,
+    pub readings: Vec<(u64, candle_quant_kernels::cuda_mempool::DeviceMemory)>,
     /// Every prefix stored by the capture: the address and the bytes of each of its tensors.
     pub stored: Vec<Vec<(usize, usize)>>,
     pub prompt: Vec<i32>,

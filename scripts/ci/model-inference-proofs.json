@@ -325193,7 +325193,7 @@
     "configuration_source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/stored.rs::provider::glimmer::tests::streamed::stored::glimmer_streamed_prefill_beside_stored_prefixes_stays_inside_its_price_on_cuda",
     "required_environment": [],
     "device_witness": "Successful prefill logits on the CUDA device in every request before the pool counters are compared with the price",
-    "output_contract": "Exactly one successful libtest summary and one late BODY. 18 GLIMMER_STREAMED_STORED lines, six for each variant. In every case the pool takes at most the price, or the sum of the two prices, from the driver after the evictions.",
+    "output_contract": "Exactly one successful libtest summary and one late BODY. 18 GLIMMER_STREAMED_STORED lines, six for each variant. In every case the pool takes at most the price, or the sum of the two prices, from the driver after the evictions. One GLIMMER_STREAMED_SHORT line for each variant: a prompt that starts 32 MiB short on a card that has no more memory evicts prefixes, reads the memory again and stays within that card.",
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/stored.rs::provider::glimmer::tests::streamed::stored::glimmer_streamed_prefill_beside_stored_prefixes_stays_inside_its_price_on_cuda",
@@ -325499,7 +325499,7 @@
       }
     ],
     "device_witness": "Learned projection output on the CUDA device in the requests to every loaded build",
-    "output_contract": "Exactly one successful libtest summary and one late BODY. 12 GLIMMER_STREAMED_STORED lines: four for each of the three builds. The fourth prompt of the BF16 build without a draft evicts the first prefix, and no request restores one. In every case the pool takes at most the price from the driver after the evictions.",
+    "output_contract": "Exactly one successful libtest summary and one late BODY. 12 GLIMMER_STREAMED_STORED lines: four for each of the three builds. The fourth prompt of the BF16 build without a draft evicts the first prefix, and no request restores one. In every case the pool takes at most the price from the driver after the evictions. One GLIMMER_STREAMED_SHORT line: a fifth prompt to the W4A16 build starts 32 MiB short on a card that has no more memory, evicts prefixes and stays within that card.",
     "input_contract": {
       "fixture_kind": "external",
       "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed_price.rs::provider::glimmer::tests::streamed_price::glimmer_streamed_builds_beside_stored_prefixes_stay_within_their_price",

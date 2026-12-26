@@ -3,9 +3,12 @@
 //! The rule was written before the run, and it is the one of admission: after the evictions for a
 //! request, the pool takes at most the price of the request from the driver. Two requests that run at
 //! the same time may take the sum of their prices. One case above its price fails the proof.
+//! Another request starts one block short on a card that has no more memory. It has to evict, and
+//! then stays within that card.
 //! `margin_with_idle_bytes` counts the idle memory that the pool still held as taken by the request,
 //! as admission did before.
 use super::*;
+use candle_quant_kernels::cuda_mempool::MemPool;
 
 /// The prompts after each other. The cache has room for the prefixes of three, so later ones evict.
 const IN_TURN: usize = PROMPTS - 2;
@@ -115,6 +118,57 @@ fn judge(full: &FullWidth, model: &CausalLm, cases: &[Case], prefix: &mut Prefix
     taken.saturating_sub(price)
 }
 
+/// Admit and run `case` on a card so small that the driver has a block less than the request needs
+/// without storing its prefixes.
+fn starts_short(full: &FullWidth, model: &CausalLm, case: Case, prefix: &mut PrefixCache) {
+    let snapshots = full.captured(model, case);
+    let bytes = |(_, bytes): &(PlannedBoundary, u64)| *bytes;
+    let required = full.price(model, case).0 - snapshots.iter().map(bytes).sum::<u64>();
+    crate::device::release_idle_memory(&full.device);
+    let pool = MemPool::device_current(0).unwrap();
+    let card = pool.reserved().unwrap() + required - POOL_STEP as u64;
+    let earlier = prefix.resident_bytes();
+    let prefix = std::cell::RefCell::new(prefix);
+    let admit = |available, evict| {
+        let given_up = gives_up(evict, required, &snapshots, available);
+        let planned = if given_up { &[] } else { &snapshots[..] };
+        let mut prefix = prefix.borrow_mut();
+        let admission = prefix.admit_planned_for(required, planned, available, Default::default());
+        Ok((Default::default(), planned.to_vec(), admission))
+    };
+    let drop_all = || prefix.borrow_mut().clear();
+    let measure = || {
+        let stored = prefix.borrow().resident_bytes();
+        driver_memory(std::slice::from_ref(&full.device), stored)
+    };
+    let (admitted, seen) = crate::glimmer_witness::capture(|| {
+        with_small_card(card, || admit_measured(required, admit, drop_all, measure))
+    });
+    let (.., admitted) = admitted.unwrap();
+    let readings: Vec<_> = seen.readings.iter().map(|(bytes, _)| *bytes).collect();
+    let kept = snapshots.iter().filter(|(b, _)| admitted.kept.contains(b));
+    let needed = required + kept.map(bytes).sum::<u64>();
+    let captures = if admitted.kept.len() == snapshots.len() {
+        case.captures
+    } else {
+        &[]
+    };
+    let ran = full.window(|| full.run(model, Case { captures, ..case }, &mut None));
+    let left = prefix.borrow().resident_bytes();
+    println!(
+        "\nGLIMMER_STREAMED_SHORT {}",
+        serde_json::json!({"case": case.name(), "card_bytes": card, "needed_bytes": needed,
+            "readings": readings, "earlier_prefix_bytes": earlier, "left_prefix_bytes": left,
+            "stores": admitted.kept.len(), "held_before_bytes": ran.reserved,
+            "pool_peak_bytes": ran.reserved_peak,
+            "margin_bytes": card as i64 - ran.reserved_peak as i64})
+    );
+    assert_eq!(readings[0], required - POOL_STEP as u64);
+    assert!(left < earlier, "nothing was evicted");
+    assert!(*readings.last().unwrap() >= needed, "{readings:?}");
+    assert!(ran.reserved_peak <= card, "more than the card has");
+}
+
 /// Several prompts of 17,161 tokens after each other and two at the same time, on five layers of
 /// the full width.
 #[test]
@@ -147,6 +201,7 @@ fn glimmer_streamed_prefill_beside_stored_prefixes_stays_inside_its_price_on_cud
                 }
             }
             assert!(prefix.stats().evicted > 0);
+            starts_short(&full, &model, prompt(0), &mut prefix);
         }
     });
     assert!(

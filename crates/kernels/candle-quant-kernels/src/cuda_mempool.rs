@@ -326,7 +326,7 @@ pub fn release_idle(device: &candle_core::Device) -> bool {
 }
 
 /// [`release_idle`], but only while no [`retain`] scope is open on `device`, whose request would have
-/// to get its memory from the driver again.
+/// to get its memory from the driver again. `false` when nothing was handed back.
 pub fn release_unkept(device: &candle_core::Device) -> bool {
     DevicePool::current(device)
         .is_some_and(|pool| pool_retention::release_unkept(&pool, &RETAINING))
@@ -374,7 +374,9 @@ pub struct DeviceMemory {
 
 /// Read what this process can still allocate on `device`, or `None` off CUDA and on a driver
 /// error. A check of free memory must use this and not the driver's free bytes: a [`retain`] scope
-/// of any model keeps freed memory in the pool, where every later allocation can reuse it.
+/// of any model keeps freed memory in the pool, where every later allocation can reuse it. The
+/// exception is a Glimmer request: its price leaves no room for idle memory in pieces, so it counts on
+/// the driver's free bytes, read after [`release_unkept`].
 ///
 /// Nothing waits here. Memory freed on this stream but not yet waited for already counts as idle.
 pub fn device_memory(device: &candle_core::Device) -> Option<DeviceMemory> {
