@@ -78,6 +78,12 @@ in the versioned companion before cutting the candidate.
   The same link also completes the `draft` proof of that mode without an adapter: that
   proof needs the same source, references and resident placement, and target matrices
   with the same digests.
+  The same rules apply to `int4` with `w4a16-q4kv` or `w4a16-bf16kv` on MLX, with the policy
+  `glimmer-w4a16-steps-mlx-v1`, and `glimmer-w4a16-steps-mlx-applegpu_g16s-v1` for the proof in
+  `older_mac_proofs`. Its [step check](../crates/llm/testdata/glimmer/quant_native.md#mlx-w4a16-step-check-on-identical-inputs)
+  has its own projection bound. The artifact has the same name as for W4A8, because the same controller writes it.
+  W4A16 on CUDA, and W4A16 with an adapter on either backend, take no step receipt and keep their
+  whole-model limits.
   A missing, refused, repeated or foreign step receipt fails the gate. The array is
   not inside `proofs` because the runtime admission refuses unknown links there.
   The runtime does not read `step_proofs`. Only this gate enforces it. Omit the array
@@ -85,7 +91,7 @@ in the versioned companion before cutting the candidate.
   The step check is loose at long contexts, so these modes also need an accepted run of the
   FP64 attention test of their backend from the same source:
   `glimmer_attention_keeps_fp32_sums_on_cuda` on CUDA and `glimmer_attention_kernels` on MLX. Add one link per backend and source to the top-level array `attention_proofs`,
-  with the common link fields and `"backend": "candle-cuda"` or `"mlx"`. One run serves both
+  with the common link fields and `"backend": "candle-cuda"` or `"mlx"`. One run serves all step-checked
   modes and the drafting proofs, and on MLX the kernels of older Macs too. The gate
   replays the published receipt for that exact test. A missing or refused run, or one of
   another source or test, fails the gate. The runtime does not read `attention_proofs`.
@@ -146,7 +152,7 @@ in the versioned companion before cutting the candidate.
 After the dedicated native proofs succeed, the coordinator copies
 `release/glimmer-evidence.json` to a task-owned path outside the checkout.
 Set `CANDIDATE_EVIDENCE` to that file. Edit only `qualifications`,
-`older_mac_proofs`, for the W4A8 modes `step_proofs` and `attention_proofs`, and for LoRA on CUDA
+`older_mac_proofs`, for the W4A8 modes, and on MLX the W4A16 modes, `step_proofs` and `attention_proofs`, and for LoRA on CUDA
 `mixed-bf16kv` `layer_proofs` in the copy.
 Keep the source checkout clean and supply an Actions read token in `GH_TOKEN`.
 

@@ -45,14 +45,16 @@ def row(backend, key, adapter=None, draft=None, mode=None):
 
 def step(mode, backend="candle-cuda", older=False):
     """The step receipt link that belongs to row(backend, "int4", mode=mode), or to its proof with older kernels."""
-    policy = "gpu0-v1" if backend == "candle-cuda" else "mlx-applegpu_g16s-v2" if older else "mlx-v2"
+    check, version = ("w4a16", "v1") if mode.startswith("w4a16") else ("w4a8", "v2")
+    policy = "gpu0-v1" if backend == "candle-cuda" else f"mlx-applegpu_g16s-{version}" if older else f"mlx-{version}"
     return dict(LINK, artifact_id=300 + len(mode) + 20*(backend == "mlx") + 20*older, run_id=91, request=dict(
-        backend=backend, build="int4", mode=mode, policy="glimmer-w4a8-steps-" + policy))
+        backend=backend, build="int4", mode=mode, policy=f"glimmer-{check}-steps-{policy}"))
 
 
 def steps_of(rows):
     """Every step receipt link that belongs to these rows."""
-    modes = sorted({(entry["backend"], entry["mode"]) for entry in rows if entry["mode"].startswith("w4a8")})
+    modes = sorted({(entry["backend"], entry["mode"]) for entry in rows
+                    if entry["mode"].startswith("w4a8") or (entry["backend"] == "mlx" and entry["mode"].startswith("w4a16"))})
     return [step(mode, backend, older) for backend, mode in modes for older in ((False, True) if backend == "mlx" else (False,))]
 
 
@@ -286,7 +288,8 @@ class GlimmerReleaseTests(unittest.TestCase):
                 link for link in steps_of(rows) for _ in range(1 if "applegpu" in link["request"]["policy"] else 2)])
             self.assertCountEqual([(call.args[2]["build"], call.args[2]["mode"], call.args[2]["draft"], call.args[2]["adapter_digest"])
                               for call in paired.call_args_list if call.kwargs.get("step")],
-                             [("int4", mode, "int4", None) for mode in ("w4a8-bf16kv", "w4a8-q4kv") for _ in gate.DEVICES])
+                             [("int4", mode, "int4", None) for mode in ("w4a8-bf16kv", "w4a8-q4kv") for _ in gate.DEVICES]
+                             + [("int4", mode, "int4", None) for mode in ("w4a16-bf16kv", "w4a16-q4kv")])
             layers.assert_called_once()
             self.assertEqual({key: layers.call_args.args[1][key] for key in ("build", "mode", "draft")},
                              dict(build="nvfp4", mode="mixed-bf16kv", draft=None))
@@ -351,7 +354,7 @@ class GlimmerReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "step check refused"):
                 check([target], [step(mode)], ValueError("step check refused"))
         # Every other route keeps its evidence format, and takes no step receipt.
-        for backend, key, mode in (("mlx", "int4", "w4a16-q4kv"), ("mlx", "int4", "w4a16-bf16kv"), ("candle-cuda", "int4", "w4a16-q4kv"),
+        for backend, key, mode in (("candle-cuda", "int4", "w4a16-bf16kv"), ("candle-cuda", "int4", "w4a16-q4kv"),
                                    ("candle-cuda", "nvfp4", None), ("mlx", "mlx_q8", None)):
             entry = row(backend, key, mode=mode)
             entry["proofs"]["native"]["request"].update(layer_residency="sequential", offload_policy="sequential")
@@ -405,6 +408,13 @@ class GlimmerReleaseTests(unittest.TestCase):
         self.assertEqual(gate._select_attention(dict(attention_proofs=[attention("mlx")]), rows, steps), {("mlx", SHA): attention("mlx")})
         with self.assertRaisesRegex(ValueError, "missing FP64 attention receipt for W4A8 on mlx"):
             gate._select_attention(dict(attention_proofs=[attention()]), rows, steps)
+        # The same run serves W4A16 on MLX, which needs it too.
+        for modes, named in ((("w4a16-bf16kv",), "W4A16"), (("w4a8-q4kv", "w4a16-q4kv"), "W4A8 and W4A16")):
+            entries = {("mlx", "int4", mode, None, None): row("mlx", "int4", mode=mode) for mode in modes}
+            steps = {("mlx", entry["request"]["policy"], entry["request"]["mode"]): entry for entry in steps_of(entries.values())}
+            self.assertEqual(gate._select_attention(dict(attention_proofs=[attention("mlx")]), entries, steps), {("mlx", SHA): attention("mlx")})
+            with self.assertRaisesRegex(ValueError, f"missing FP64 attention receipt for {named} on mlx"):
+                gate._select_attention({}, entries, steps)
 
     def test_fp64_attention_receipt_is_replayed_for_its_exact_test(self):
         from scripts.ci import model_inference_proofs as native
@@ -434,7 +444,28 @@ class GlimmerReleaseTests(unittest.TestCase):
                         gate.attention_receipt(attention(backend), backend, dict(revision=SHA, tree="other"))
 
     def test_mlx_w4a8_needs_a_step_receipt_for_its_own_kernels_and_for_those_of_an_older_mac(self):
-        mode = "w4a8-q4kv"
+        self.each_mlx_kernel_needs_a_step_receipt("w4a8-q4kv", "W4A8")
+
+    def test_mlx_w4a16_needs_a_step_receipt_for_its_own_kernels_and_for_those_of_an_older_mac(self):
+        for mode in ("w4a16-bf16kv", "w4a16-q4kv"):
+            with self.subTest(mode=mode):
+                self.each_mlx_kernel_needs_a_step_receipt(mode, "W4A16")
+                # The policy of the other arithmetic, and a receipt of the other cache mode.
+                rows = {("mlx", "int4", mode, None, None): row("mlx", "int4", mode=mode)}
+                older = {("mlx", "int4", mode): older_mac(rows.values())[0]}
+                for policy in ("glimmer-w4a8-steps-mlx-v2", "glimmer-quant-native-mlx-nax-packed-resident-v1"):
+                    links = steps_of(rows.values())
+                    links[0]["request"]["policy"] = policy
+                    with self.assertRaisesRegex(ValueError, "does not select the W4A16"):
+                        gate._select_steps(dict(step_proofs=links), rows, older)
+                other = step({"w4a16-bf16kv": "w4a16-q4kv", "w4a16-q4kv": "w4a16-bf16kv"}[mode], "mlx")
+                for links in ([other], [step(mode.replace("w4a16", "w4a8"), "mlx")]):
+                    with self.assertRaisesRegex(ValueError, "mode without native evidence"):
+                        gate._select_steps(dict(step_proofs=links), rows, older)
+                with self.assertRaisesRegex(ValueError, "does not select a step check"):
+                    gate._select_steps(dict(step_proofs=[step(mode)]), {}, {})
+
+    def each_mlx_kernel_needs_a_step_receipt(self, mode, check):
         target = row("mlx", "int4", mode=mode)
         scope, links, older = ("mlx", "int4", mode), steps_of([target]), older_mac([target])
 
@@ -453,11 +484,11 @@ class GlimmerReleaseTests(unittest.TestCase):
         own, other = links
         cuda = deepcopy(own)
         cuda["request"]["policy"] = "glimmer-w4a8-steps-gpu0-v1"
-        swapped = deepcopy(step(mode))
+        swapped, stray = deepcopy(step(mode)), step("w4a8-q4kv")
         swapped["request"]["policy"] = own["request"]["policy"]
-        for value, message in (([], f"missing W4A8 step receipt for {mode}$"), ([other], f"missing W4A8 step receipt for {mode}$"),
+        for value, message in (([], f"missing {check} step receipt for {mode}$"), ([other], f"missing {check} step receipt for {mode}$"),
                                ([own], "with the kernels of an older Mac"), ([own, own], "duplicate"), ([cuda, other], "does not select"),
-                               ([swapped, *links], "does not select"), ([*links, step(mode)], "mode without native evidence"),
+                               ([swapped, *links], "does not select"), ([*links, stray], "mode without native evidence"),
                                ([own, other | dict(source_sha="b" * 40)], "another source"),
                                ([own, other | dict(artifact_id=older[0]["artifact_id"])], "reused")):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
@@ -592,6 +623,17 @@ class GlimmerReleaseTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "list different whole-model misses"):
                     gate.step_receipt(mlx, build, source, rows, misses)
             self.assertEqual(fetch.call_args.args[2], f"glimmer-mlx-w4a8-steps-{SHA}")
+            direct = step("w4a16-q4kv", "mlx")
+            direct["request"].update(bf16_reference={}, quant_reference={})
+            plan["request"], plain = direct["request"], plan["request"]
+            raw["plan.json"] = native.canonical(plan)
+            gate.step_receipt(direct, build, source, rows, [dict(case="tool", row=0)])
+            with self.assertRaisesRegex(ValueError, "the W4A16 step run and the native proof list different"):
+                gate.step_receipt(direct, build, source, rows, [])
+            with self.assertRaisesRegex(ValueError, "the W4A16 step run and the native proof have different whole-model rows"):
+                gate.step_receipt(direct, build, source, dict.fromkeys(rows, "f" * 64), [dict(case="tool", row=0)])
+            plan["request"] = plain
+            raw["plan.json"] = native.canonical(plan)
             raw["plan.json"] += b" "
             with self.assertRaisesRegex(ValueError, "another plan"):
                 gate.step_receipt(link, build, source, rows, [])
@@ -881,7 +923,8 @@ class GlimmerReleaseTests(unittest.TestCase):
         files = {"plan.json": "0"} | {"rows/" + name: str(i) for i, name in enumerate(reversed(names))} | {"rows/native.json": "0"}
         for backend, mode, returned in (("candle-cuda", "w4a8-q4kv", True), ("candle-cuda", "w4a8-bf16kv", True),
                                         ("mlx", "w4a8-q4kv", True), ("mlx", "w4a8-bf16kv", True),
-                                        ("candle-cuda", "w4a16-q4kv", False), ("mlx", "w4a16-q4kv", False)):
+                                        ("mlx", "w4a16-q4kv", True), ("mlx", "w4a16-bf16kv", True),
+                                        ("candle-cuda", "w4a16-q4kv", False), ("candle-cuda", "w4a16-bf16kv", False)):
             target, build = row(backend, "int4", mode=mode), self.builds["int4"]
             link = target["proofs"]["native"]
             link["request"].update(bf16_reference={}, quant_reference={})
@@ -996,6 +1039,15 @@ class GlimmerReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing native Glimmer draft acceptance"):
             verify(proof, None)
         verify(accepted, None)
+        # The MLX W4A16 drafting proof names the rule of its own mode.
+        plain = row("mlx", "int4", draft="int4", mode="w4a16-q4kv")
+        direct = proof | dict(backend="mlx", mode="w4a16-q4kv", device=gate.DEVICES["mlx"], whole_model_limits=native.whole_model(plain))
+        verify(direct, target=plain)
+        self.assertEqual(direct["whole_model_limits"]["requires"], "glimmer-w4a16-steps-v1")
+        with self.assertRaisesRegex(ValueError, "missing native Glimmer draft acceptance"):
+            verify(direct | dict(whole_model_limits=native.WHOLE_MODEL), target=plain)
+        with self.assertRaisesRegex(ValueError, "the W4A16 step receipt used other references"):
+            verify(direct | dict(request=proof["request"] | dict(base_reference=dict(run_id=9))), target=plain)
         # The step receipt must come from the drafting proof's source and show its exact target rows.
         rows = {("candle-cuda", "int4", mode, None, None): row("candle-cuda", "int4", mode=mode),
                 ("candle-cuda", "int4", mode, "int4", None): target}
@@ -1015,12 +1067,14 @@ class GlimmerReleaseTests(unittest.TestCase):
         self.assertEqual(replay.call_args_list[-1].args, (link, base, dict(revision=SHA), dict.fromkeys(names, "3" * 64), ["miss"]))
         self.assertEqual(replay.call_count, 2)
         # Every other drafting proof, and every combined one, keeps its limits.
-        others = [("mlx", "int4", "w4a16-q4kv", "int4", None), ("mlx", "mlx_q8", gate.ORIGINAL, "bf16", None), ("mlx", "bf16", gate.ORIGINAL, "bf16", None),
+        others = [("mlx", "int4", "w4a16-q4kv", "int4", "sha256:x"), ("candle-cuda", "int4", "w4a16-bf16kv", "int4", None), ("mlx", "mlx_q8", gate.ORIGINAL, "bf16", None), ("mlx", "bf16", gate.ORIGINAL, "bf16", None),
                   ("candle-cuda", "int4", "w4a16-q4kv", "int4", None), ("candle-cuda", "bf16", gate.ORIGINAL, "bf16", None),
                   ("candle-cuda", "candle_q8", "w8a16-bf16kv", "bf16", None), ("candle-cuda", "nvfp4", "mixed-bf16kv", "nvfp4", None),
                   ("candle-cuda", "int4", mode, "int4", "sha256:x"), ("mlx", "int4", mode, "int4", "sha256:x"), ("candle-cuda", "int4", mode, None, None)]
         for backend in gate.DEVICES:
             self.assertTrue(gate.drafting_step_checked((backend, "int4", mode, "int4", None)))
+        for name in ("w4a16-q4kv", "w4a16-bf16kv"):
+            self.assertTrue(gate.drafting_step_checked(("mlx", "int4", name, "int4", None)))
         self.assertEqual([identity for identity in others if gate.drafting_step_checked(identity)], [])
 
     def test_successful_workflow_and_exact_archive_receipt_required(self):

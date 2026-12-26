@@ -69,7 +69,7 @@ runtime mode, cache, source, load estimates and ordinary short generation
 result. The parent recomputes each comparison from the independent stored
 primary/shadow rows with the frozen limits and checks Q8's BF16 fidelity gate.
 QAD fidelity remains report-only against the separately optimized BF16 source.
-For the two Candle CUDA W4A8 modes, the
+For the INT4 W4A8 modes, and for the W4A16 modes on MLX, the
 [step check replaces the whole-model limits](#whole-model-limits-replaced-by-this-check).
 
 The uploaded `glimmer-quant-native-<sha>-<run>-<attempt>` archive includes the
@@ -348,9 +348,14 @@ Later on 2026-12-25 the owner extended both decisions to MLX W4A8, `int4` with
 proof and the plain target of its drafting proof, with the same receipts, the same
 listed misses and the same release rules as above.
 
-These decisions do not cover any other build or mode (MLX and Candle W4A16, BF16, Q8
+On 2026-12-26 the owner extended them to MLX W4A16, `int4` with `w4a16-q4kv` or `w4a16-bf16kv`, after one
+whole-model miss. The [MLX W4A16 step check](#mlx-w4a16-step-check-on-identical-inputs) then decides
+its generation proof and the plain target of its drafting proof. Those receipts name
+`glimmer-w4a16-steps-v1` in `requires`. Everything else in this section applies to them.
+
+These decisions do not cover any other build or mode (Candle W4A16, BF16, Q8
 and NVFP4), the Q8 fidelity limits, training, or the draft and adapter rules. The
-adapter proofs and the combined adapter and draft proofs of the W4A8 modes keep their
+adapter proofs and the combined adapter and draft proofs of the W4A8 and W4A16 modes keep their
 own whole-model limits.
 
 The step rule is loose at long contexts. Its attention bound grows with the number
@@ -747,6 +752,15 @@ their whole-model limits.
 Those two facts are all that was known here about native W4A16 results. No W4A16 step had been checked.
 No native output was read to write this rule, and every limit below was committed before the first run.
 A change to a bound, case, layer or control after a run needs a recorded reason and a new run.
+
+### What it decides
+
+Its accepted receipt decides the generation proof of the same mode, kernels and source, and the plain
+target of its drafting proof, in place of the v2 whole-model limits. Those requests take no
+`limits_reference`. As for W4A8, the proofs list every miss of the v1 whole-model limits. The generation,
+cache, cancellation, top-token and draft checks refuse as before. Two checks took their numbers from v2 for
+W4A16 and now take them from v1, as for W4A8: the largest gap of the native top token, and the limit of the
+vision tower output.
 
 ### What differs from W4A8
 

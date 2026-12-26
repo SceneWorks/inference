@@ -461,7 +461,7 @@ class NativeGlimmerMetadata(unittest.TestCase):
                 run(**dict(bad,image_layer1_attn_post=[3.,1.,1.,math.nan]))
             self.assertFalse(hasattr(failure.exception,'limit_misses'))
 
-    def test_only_plain_w4a8_drafting_proofs_wait_for_a_step_receipt(self):
+    def test_only_plain_step_checked_drafting_proofs_wait_for_a_step_receipt(self):
         limits={controller.variants.FIELD:COORD}
         scopes=[(backend,build,mode) for backend in ('mlx','candle-cuda') for build in ('bf16','mlx_q8' if backend=='mlx' else 'candle_q8','int4','nvfp4')
                 for mode in draft.TARGET_MODES[build] if (backend,build)!=('mlx','nvfp4')]
@@ -471,14 +471,16 @@ class NativeGlimmerMetadata(unittest.TestCase):
                 value=request(kind,backend,build,mode,with_draft=kind=='draft',with_adapter=with_adapter)
                 if backend=='mlx' and build!='bf16':
                     value['policy']=value['policy'].removesuffix('-v1')+('-q8-resident-v3' if build=='mlx_q8' else '-packed-resident-v1')
-                expected=(build,with_adapter)==('int4',False) and mode in ('w4a8-q4kv','w4a8-bf16kv')
+                expected=(build,with_adapter)==('int4',False) and (
+                    mode in ('w4a8-q4kv','w4a8-bf16kv') or (backend,mode) in (('mlx','w4a16-q4kv'),('mlx','w4a16-bf16kv')))
                 with self.subTest(kind=kind,backend=backend,mode=mode,adapter=with_adapter):
                     self.assertIs(controller.step_checked(value),expected)
                     layers=controller.layer_checked(value)
                     controller.exact_request(kind,value|(limits if layers else {}),SOURCE)
                     receipt=self.receipt_acceptance(kind,value)
                     pending=dict(accepted=False,target_parity=False,
-                                 whole_model_limits=controller.WHOLE_MODEL if layers else controller.quant_native.WHOLE_MODEL)
+                                 whole_model_limits=controller.WHOLE_MODEL if layers else dict(
+                                     controller.quant_native.WHOLE_MODEL,requires='glimmer-w4a16-steps-v1' if 'w4a16' in mode else 'glimmer-w4a8-steps-v2'))
                     self.assertEqual({key:receipt[key] for key in pending if key in receipt},
                                      pending if expected or layers else dict(accepted=True,target_parity=True))
                     if expected:
@@ -486,7 +488,7 @@ class NativeGlimmerMetadata(unittest.TestCase):
                         self.assertIs(receipt['draft_parity'],True)
                         with self.assertRaisesRegex(ValueError,'takes no v2 limits'):
                             controller.exact_request(kind,value|limits,SOURCE)
-        self.assertEqual(checked,4)
+        self.assertEqual(checked,6)
 
     def receipt_acceptance(self,kind,value):
         document=dict(request=value,source=dict(revision=SOURCE),model=dict(revision=SOURCE,sha256={'config.json':'c'*64}),

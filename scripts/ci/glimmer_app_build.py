@@ -33,8 +33,9 @@ FIELD = "metal_architecture"
 OLDER_POLICY_PREFIX = f"glimmer-quant-native-mlx-nax-{FULL_MODEL_ARCHITECTURE}-"
 # The Q8 build alone with its adapter. Adapted prefills take LoRA products that no generation proof runs.
 OLDER_ADAPTER_POLICY = f"glimmer-adapter-native-mlx-nax-{FULL_MODEL_ARCHITECTURE}-q8-resident-v1"
-# The step check beside the generation proof of a W4A8 mode with those kernels.
+# The step checks beside the generation proof of an INT4 mode with those kernels.
 OLDER_STEP_POLICY = f"glimmer-w4a8-steps-mlx-{FULL_MODEL_ARCHITECTURE}-v2"
+OLDER_W4A16_STEP_POLICY = f"glimmer-w4a16-steps-mlx-{FULL_MODEL_ARCHITECTURE}-v1"
 
 
 def has_accelerator(chip):
@@ -49,7 +50,8 @@ def requested(request):
             raise ValueError(f"only {FULL_MODEL_ARCHITECTURE} is a registered older Mac")
         return request[FIELD]
     policy = request.get("policy")
-    older = isinstance(policy, str) and (policy.startswith(OLDER_POLICY_PREFIX) or policy in (OLDER_ADAPTER_POLICY, OLDER_STEP_POLICY))
+    older = isinstance(policy, str) and (
+        policy.startswith(OLDER_POLICY_PREFIX) or policy in (OLDER_ADAPTER_POLICY, OLDER_STEP_POLICY, OLDER_W4A16_STEP_POLICY))
     return FULL_MODEL_ARCHITECTURE if older else None
 
 
