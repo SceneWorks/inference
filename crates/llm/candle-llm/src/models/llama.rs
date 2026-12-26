@@ -10087,7 +10087,7 @@ pub(crate) mod tests {
                         .expect("varlen-eligible");
                         sync();
                         let l5 = Instant::now();
-                        let attn = a.output(&out).unwrap();
+                        let attn = a.output(&xn, &out).unwrap();
                         sync();
                         let l6 = Instant::now();
                         h = layer.combine_ffn(&h, &attn).unwrap();
@@ -10243,7 +10243,7 @@ pub(crate) mod tests {
                     .unwrap();
                     sync();
                     let l4 = Instant::now();
-                    let attn = a.output(&out).unwrap();
+                    let attn = a.output(&xn, &out).unwrap();
                     sync();
                     let l5 = Instant::now();
                     h = layer.combine_ffn(&h, &attn).unwrap();

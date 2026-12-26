@@ -10,7 +10,7 @@
 //! [`dense`], [`q8_0`] and [`int4`] take any number of rows and launch at most [`MAX_ROWS`] at a
 //! time. [`peft_lora`] adds an FP32 LoRA residual under the same contract, and [`quantize_rows`]
 //! gives each row the eight-bit activation codes that [`int4`] multiplies. Another weight format
-//! needs one struct in `block_gemv.cu` and one [`Format`] here.
+//! needs one struct in `block_gemv.cu` and one `Format` here.
 //!
 //! On a CPU tensor the same functions run the kernel's exact arithmetic on the host.
 
