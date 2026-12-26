@@ -41,6 +41,11 @@ site packages, unset Python path/home, pinned numpy 2.4.3, safetensors 0.8.0 and
 PyYAML 6.0.3, and asserts that Torch, MLX, transformers, diffusers, accelerate and
 tokenizers are absent before running tooling tests.
 
+CI runs that script through `scripts/ci/check_model_inference_policy_fast.py`. The script's bytes are
+sealed by the Glimmer reference campaigns, so the fast route leaves it unchanged, swaps in equivalents
+for its slow functions and checks workflows in up to six processes. The rules and error messages are
+the script's own. Run the script directly for the slow reference result.
+
 ## Required baseline and exhaustive validation
 
 Dispatch the existing workflow against the prepared candidate:
