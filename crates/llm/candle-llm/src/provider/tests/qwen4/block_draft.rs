@@ -152,15 +152,23 @@ fn a_qwen4_tier_is_the_one_auto_looks_the_draft_up_by() {
 /// A named draft is loaded where the model with it leaves room to describe a picture, as the head is.
 #[test]
 fn a_draft_without_room_to_work_is_left_out() {
+    // The budget is the load device's: its own memory on CUDA, the host's otherwise.
+    let device = crate::device::select_device().unwrap();
+    let cuda = device.is_cuda();
+    let required = |price: LoadMemoryEstimate| {
+        assert_eq!(price.device_required_bytes.is_some(), cuda);
+        price
+            .device_required_bytes
+            .unwrap_or(price.host_required_bytes)
+    };
     let dir = snapshot();
     let mut spec = spec_at(dir.path(), None);
-    let target = LlamaProvider::load_memory_estimate(&spec, false).unwrap();
+    let target = LlamaProvider::load_memory_estimate(&spec, cuda).unwrap();
     let draft = LoadSpec::dense(testdata("tiny_dflash2").display().to_string());
-    let draft = LlamaProvider::draft_memory_estimate(&draft, false, Some(&Device::Cpu)).unwrap();
+    let draft = LlamaProvider::draft_memory_estimate(&draft, cuda, Some(&device)).unwrap();
     let config = read_json(dir.path(), "config.json").unwrap();
-    let needed = target.host_required_bytes
-        + draft.host_required_bytes
-        + describe_bytes(dir.path(), &Device::Cpu, &config).unwrap();
+    let needed =
+        required(target) + required(draft) + describe_bytes(dir.path(), &device, &config).unwrap();
     spec.draft_source = Some(testdata("tiny_dflash2").display().to_string());
     for (memory, loaded) in [(needed, true), (needed - 1, false)] {
         let provider = with_load_budget(memory, || LlamaProvider::load(&spec)).unwrap();

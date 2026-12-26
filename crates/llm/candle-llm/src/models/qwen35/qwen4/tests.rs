@@ -332,6 +332,16 @@ fn fused_kernels_match_the_op_chains() {
         let values = Tensor::from_vec(values, dims, &device).unwrap();
         values.to_dtype(dtype).unwrap()
     };
+    // Every stream count the mix takes, so every shape of its sum.
+    for (count, dtype) in (1..=candle_quant_kernels::fused_decode::FUSED_MAX_STREAMS)
+        .flat_map(|count| [(count, DType::F32), (count, DType::BF16)])
+    {
+        let gate = sample(&[1, 3, count, 256], 12.0, dtype);
+        let x = sample(&[1, 3, count, 256], 3.0, dtype);
+        check(&format!("stream mix, {count} streams, {dtype:?}"), || {
+            Ok(vec![stream_mix(&gate, &x)?])
+        });
+    }
     for (s, dtype) in [1, 4, 9]
         .into_iter()
         .flat_map(|s| [(s, DType::F32), (s, DType::BF16)])
