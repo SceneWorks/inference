@@ -741,16 +741,26 @@ refused value, one accepted control or one refused reference step refuses the so
 
 ### What was known before
 
-This check was chosen after a failure was seen. Run 51960364235 (`w4a16-bf16kv`) missed one of its 44
-v2 whole-model limits: `tool.tap49` row 0, `max_abs` 3.125 against 2.515. The attention kernels had
+This check was chosen after a failure was seen. Run 51960364235 (`w4a16-bf16kv`) failed the v2
+whole-model limits in one of its 44 matrices: `tool.tap49` row 0, `max_abs` 3.125 against 2.515. The attention kernels had
 just changed to FP32 sums, which changed the rounding. The same build passed all its limits with the
 kernels of an older Mac, and `w4a16-q4kv` passed too. On 2026-12-26 the owner decided to check INT4
 W4A16 on the Mac layer by layer, as for W4A8. The miss stays published and that run stays refused.
 The decision does not cover CUDA W4A16, and not W4A16 with a LoRA adapter on either backend. Both keep
 their whole-model limits.
 
-Those two facts are all that was known here about native W4A16 results. No W4A16 step had been checked.
-No native output was read to write this rule, and every limit below was committed before the first run.
+Those two facts are what the author of this rule was told about native MLX W4A16 results. More was known in
+the project:
+
+- Two CUDA W4A16 runs had missed whole-model limits before: 51380485257 (`tool.tap13` row 1, `max_abs` 1.0
+  against 0.693) and 51380674536 (`short.tap37` row 0, 1.5 against 1.49995). Two CUDA controllers,
+  `glimmer_w4a16_components.py` and `glimmer_w4a16_q4_components.py`, were written to look at the steps behind
+  those misses. No MLX W4A16 step had been checked.
+- The coordinator of this work, who proposed this check to the owner, had compared the `tool` tap rows of run
+  51960364235 with those of an earlier passing MLX run and with the reference. The author did not see that
+  comparison. It gave no limit.
+
+The author read no native output, and every limit below was committed before the first run.
 A change to a bound, case, layer or control after a run needs a recorded reason and a new run.
 
 ### What it decides
@@ -769,7 +779,9 @@ after its lock. Commit `22ae9bf16` changed that file again, after `c82308675`, `
 and `cba29a0a1`. It adds the two MLX W4A16 modes to the step-checked modes, registers the two policies above,
 names the rule of each mode in the receipts, and names W4A8 or W4A16 in messages. It changes no limit, no
 resource policy and none of the shared guards that the v3 programs call. The file is in no seal of the v3,
-quantized, draft, adapter, training or variant references.
+quantized, draft, adapter, training or variant references. `nvfp4_lora_layers_v1.lock.json` does list it, with a
+hash that was already out of date before this commit. That check allows it: it runs its method from the locked
+commit, and its native replay refuses changes only to the files that decide.
 
 ### What differs from W4A8
 
@@ -808,7 +820,8 @@ inputs. One correct projection is refused with probability below `1e-12`, and al
 ### How MLX adds these products
 
 The bound assumes FP32 sums. This was read in the pinned MLX source (0.32.0, fingerprint `8da43452`; paths
-below `mlx/backend/metal/`). No path adds in BF16:
+below `mlx/backend/metal/`). No MLX code adds in BF16. Apple's part
+of the M5 paths is described below the table:
 
 | Path | When | Accumulator |
 | --- | --- | --- |
@@ -824,9 +837,13 @@ take the older ones. Each path rounds to BF16 once, when it stores the result.
 
 **One part is not documented.** The two M5 paths call Apple's `matmul2d` with `relaxed_precision`
 (`nax.h:401-448`). It takes BF16 inputs and adds to FP32. Apple does not state how it adds the 16 products
-inside one call. The W4A8 check relies on the same call. If it were less exact than FP32 sums, this
-check would refuse the source. It could not accept a wrong sum for that reason, because the limits do not
-allow for it.
+inside one call, so FP32 sums are an assumption there. The W4A8 check uses the same function with FP32 inputs, so its
+accepted runs say nothing about BF16 inputs.
+
+The limits do not allow for a less exact unit. A reviewer simulated one with random operands: sums rounded to 14
+bits were refused, and sums rounded to 17 to 22 bits were accepted. So a much less exact unit refuses a correct
+source, and a slightly less exact one passes unnoticed. Every accepted value still lies inside the
+FP32 bound above.
 
 ### Controls
 
