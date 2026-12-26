@@ -96,6 +96,14 @@ pub fn step_launches(keys: usize, rows: usize) -> Vec<std::ops::Range<i32>> {
     parts
 }
 
+/// Whether [`step_attention`] holds these queries and keys: the heads of Glimmer 1.5 30B. The small
+/// reference checkpoint has others.
+pub fn step_holds(q: &Array, k: &Array) -> bool {
+    let (heads, kv_heads, dim) = (NUM_HEADS as i32, KV_HEADS as i32, HEAD_DIM as i32);
+    matches!((q.shape(), k.shape()), (&[_, h, _, d], &[_, kv, _, kd])
+        if [h, kv, d, kd] == [heads, kv_heads, dim, dim])
+}
+
 /// The attention of a decode step's BF16 queries `[batch, heads, rows, dim]` over BF16 K/V
 /// `[batch, K/V heads, tokens, dim]`. The last row sees the last `window` tokens, and each row before it
 /// those that end one token earlier. A row has the same bits in every block and group. `check` runs
@@ -349,6 +357,9 @@ mod tests {
     fn a_step_refuses_operands_of_another_layout() -> Result<()> {
         let bf = |shape: &[i32]| Array::zeros::<half::bf16>(shape);
         let (q, k) = (bf(&[2, 32, 3, 128])?, bf(&[2, 2, 9, 128])?);
+        assert!(step_holds(&q, &k));
+        assert!(!step_holds(&bf(&[1, 4, 1, 16])?, &bf(&[1, 2, 9, 16])?));
+        assert!(!step_holds(&q, &bf(&[2, 4, 9, 128])?));
         let run = |q: &Array, k: &Array, v: &Array, window| {
             step_attention(q, [k, v], 1., window, || Err("reached a launch".into()))
                 .unwrap_err()

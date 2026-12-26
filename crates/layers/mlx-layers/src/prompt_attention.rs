@@ -132,6 +132,11 @@ pub(crate) fn available() -> bool {
     crate::glimmer_attention::available()
 }
 
+/// Whether the kernel holds queries of this shape: one sequence with heads of 128 elements.
+pub(crate) fn holds(queries: &[i32]) -> bool {
+    matches!(queries, [1, _, _, DIM])
+}
+
 /// The attention of BF16 queries `[1, heads, rows, 128]` over the K/V of `tokens` positions. The last row
 /// sees every position and each row before it one less, and a row sees at most `window` of them.
 pub(crate) fn attention(q: &Array, stored: Stored<'_>, scale: f32, window: i32) -> Result<Array> {
@@ -200,6 +205,15 @@ mod tests {
         for (name, value) in [("DIM", DIM), ("QUERIES", QUERIES)] {
             let line = format!("constant constexpr int {name} = {value};");
             assert!(HEADER.contains(&line), "{line}");
+        }
+    }
+
+    /// The small reference checkpoint has heads of 16 elements and keeps the route without the kernel.
+    #[test]
+    fn heads_of_another_width_are_not_held() {
+        assert!(holds(&[1, 32, 5, 128]));
+        for shape in [&[1, 4, 5, 16][..], &[2, 32, 5, 128], &[32, 5, 128]] {
+            assert!(!holds(shape), "{shape:?}");
         }
     }
 
