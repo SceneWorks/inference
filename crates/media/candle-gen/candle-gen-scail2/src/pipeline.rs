@@ -758,6 +758,18 @@ impl Scail2 {
         Ok(ScailClip::new(clip_vb, &ClipVisionConfig::vit_h_14())?)
     }
 
+    /// DiT block and text-encoder bytes held by the component cache, or `None` when it is empty or a
+    /// render is using it. The small remaining weights are left out, so this never over-credits.
+    fn cached_weight_bytes(&self) -> Option<u64> {
+        let ready = self.components.try_lock().ok()?;
+        let components = ready.as_ref()?;
+        let weights = components
+            .dit
+            .resident_block_weight_bytes()
+            .checked_add(components.te.resident_weight_bytes())?;
+        u64::try_from(weights).ok()
+    }
+
     fn evict_cached_components(&self) -> CResult<()> {
         let mut cached = candle_gen::lock_recover(&self.components);
         if cached.is_some() {
@@ -1015,13 +1027,15 @@ impl Generator for Scail2 {
         {
             return None;
         }
-        let ready = self.components.lock().ok()?;
-        let components = ready.as_ref()?;
-        let weights = components
-            .dit
-            .resident_block_weight_bytes()
-            .checked_add(components.te.resident_weight_bytes())?;
-        u64::try_from(weights).ok()
+        self.cached_weight_bytes()
+    }
+
+    /// What a fully loaded render left on the device. A staged render leaves nothing.
+    fn retained_weight_bytes(&self) -> Option<u64> {
+        self.device
+            .is_cuda()
+            .then(|| self.cached_weight_bytes())
+            .flatten()
     }
 
     fn video_load_binding(&self) -> Option<&gen_core::RenderLoadBinding> {
@@ -1079,6 +1093,7 @@ impl Generator for Scail2 {
             self.descriptor.backend,
             req,
             plan.geometry(),
+            &memory.contract,
             &memory.structural_evidence,
             revision,
             context,
@@ -1550,6 +1565,80 @@ mod tests {
             &req,
             context,
         );
+    }
+
+    /// The fully optimized composition the app selects when the resident one does not fit: accepted
+    /// on a deferred load without adapters, refused where the loaded contract cannot stream blocks.
+    #[test]
+    fn scail2_video_plan_projects_the_optimized_composition_only_where_it_can_run() {
+        use crate::memory_strategy::{tests, PreparedMemory};
+        let optimize = |context: &mut gen_core::MemoryRunContext,
+                        memory: &PreparedMemory,
+                        req: &GenerationRequest| {
+            context.selection.strategy = gen_core::MemoryStrategy::BoundedTransformerResidency;
+            context.selection.parameters = gen_core::MemoryStrategyParameters {
+                stage_residency: Some(true),
+                decode_tile_edge: Some(192),
+                decode_overlap: Some(64),
+                attention_chunk_size: Some(16_777_216),
+                transformer_window_size: Some(1),
+                transformer_window_component: Some(gen_core::TransformerComponent::Dit),
+            };
+            context.optimization_authority = gen_core::MemoryOptimizationAuthority::Estimated;
+            context.evidence_revision = crate::memory_strategy::request_evidence_revision(
+                &memory.structural_evidence,
+                req,
+                context.selection,
+            )
+            .unwrap();
+        };
+        let build = |spec: &LoadSpec, memory: PreparedMemory| {
+            let mut generator = unloaded();
+            generator.load_binding = gen_core::RenderLoadBinding::from_video_spec(spec);
+            generator.adapters = spec.adapters.clone();
+            generator.memory_strategy = Some(memory);
+            generator
+        };
+        for mode in ["animation", "replacement"] {
+            let (_temp, spec) = tests::candle_fixture(None);
+            let spec = spec.with_load_shape(gen_core::LoadShape::DeferredMaterialization);
+            let memory = PreparedMemory::prepare(&spec).unwrap();
+            let req = tests::request(mode, 1280, 704, 77);
+            let mut context =
+                tests::admitted_context(&memory, &req, gen_core::MemoryCacheState::Cold);
+            context.overlay = None;
+            optimize(&mut context, &memory, &req);
+            gen_core_testkit::scail2::assert_projected_context(
+                crate::provider_registry().unwrap(),
+                &build(&spec, memory),
+                &spec,
+                &req,
+                context,
+            );
+        }
+
+        // Eager loads and adapter loads cannot stream transformer blocks.
+        let (_eager_temp, eager) = tests::candle_fixture(None);
+        let (_adapter_temp, adapted) = tests::candle_fixture(Some("hybrid"));
+        let adapted = adapted.with_load_shape(gen_core::LoadShape::DeferredMaterialization);
+        for spec in [eager, adapted] {
+            let memory = PreparedMemory::prepare(&spec).unwrap();
+            let req = tests::request("animation", 832, 480, 45);
+            let mut context =
+                tests::admitted_context(&memory, &req, gen_core::MemoryCacheState::Cold);
+            context.overlay = (!spec.adapters.is_empty()).then(|| "adapter".to_owned());
+            optimize(&mut context, &memory, &req);
+            let plan = crate::provider_registry()
+                .unwrap()
+                .compile_video_plan(MODEL_ID, &spec, &req)
+                .unwrap()
+                .unwrap();
+            let error = build(&spec, memory)
+                .project_video_memory_context(&plan, &req, &mut context)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("BoundedTransformerResidency"), "{error}");
+        }
     }
 
     #[test]

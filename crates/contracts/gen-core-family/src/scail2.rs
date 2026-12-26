@@ -389,12 +389,15 @@ pub fn video_layout(
     })
 }
 
-/// Project the catalog mode and content receipt onto the native Resident scope. A caller
-/// supplying an already-native scope must present the exact previously sealed revision.
+/// Project the catalog mode and content receipt onto the provider's native scope. The selection may
+/// be any composition the loaded provider's `contract` can execute; one it cannot execute is refused
+/// with the contract's own reason. A caller supplying an already-native scope must present the exact
+/// previously sealed revision.
 pub fn project_catalog_context(
     backend: &str,
     req: &gen_core::GenerationRequest,
     geometry: MemoryGeometry,
+    contract: &gen_core::MemoryProviderContract,
     evidence: &gen_core::MemoryStructuralResidentEvidence,
     native_revision: String,
     context: &mut gen_core::MemoryRunContext,
@@ -406,7 +409,6 @@ pub fn project_catalog_context(
     };
     if context.geometry != geometry
         || context.selection.tier != evidence.tier
-        || context.selection.strategy != gen_core::MemoryStrategy::Resident
         || !context.has_reference
         || context.has_phases
         || context.use_pid
@@ -414,6 +416,7 @@ pub fn project_catalog_context(
     {
         return Err(crossed());
     }
+    contract.validate_selection(&context.selection)?;
     let mode = req.video_mode.as_deref().ok_or_else(crossed)?;
     let catalog_mode = match mode {
         "animation" => "animate_character",
