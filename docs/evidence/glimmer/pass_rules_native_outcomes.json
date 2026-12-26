@@ -1,0 +1,24 @@
+{
+  "schema": "glimmer-pass-rules-native-outcomes-v1",
+  "list_sha256": null,
+  "refused": [
+    {
+      "code_sha256": "e10e7678852c5eb3dfa5b0d40e879c0f9fc606879a930ee9a0daa3712da15c5b",
+      "group": "mlx draft int4 w4a16",
+      "run_attempt": 1,
+      "run_id": 52008581978,
+      "source_sha": "cef5d112461595c61a8a36c488355cfc97c3ee9a"
+    }
+  ],
+  "fixed": [
+    {
+      "group": "mlx draft int4 w4a16",
+      "runs": [
+        52008581978
+      ],
+      "commit": "73b5d348b4ee5592324ee56aa4cfed3e4d558037",
+      "defect": "The MLX DFlash2 selector scored candidates with an FP32 GEMM, which MLX runs as TF32 on an M5. Scores missed the exact FP32 bound by up to 1.2 times. Both v3 scores had passed. The fix uses FP32 matrix-vector products."
+    }
+  ],
+  "confirmed": []
+}
