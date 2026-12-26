@@ -324993,7 +324993,7 @@
       "cuda",
       "model-inference-proof"
     ],
-    "fixture_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed.rs::provider::glimmer::tests::streamed::glimmer_streamed_prefill_matches_resident_layers_on_cuda; source setup helpers=every_kv_format_matches,full_width_stays_inside_its_price,compared,beyond_one_pass,synthetic_weights,four_layers,weights_of,streamed,resident,left,set_glimmer_mode,attach_random_glimmer_lora; random BF16 weights of 52 layers with narrow rows, a 2,600-token prompt, K/V in BF16, INT4 and NVFP4; generated BF16 weights of 4 full-width layers, a prompt one tile longer than one pass holds, FP32 adapter factors of rank 4 on layers 1 and 3",
+    "fixture_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed.rs::provider::glimmer::tests::streamed::glimmer_streamed_prefill_matches_resident_layers_on_cuda; source setup helpers=on_loaded_device,every_kv_format_matches,full_width_stays_inside_its_price,full_width_cases,for_each_case,full_width_weights,FullWidth,compared,beyond_one_pass,synthetic_weights,first_layers,weights_of,full_width_context_recorder_draft,streamed,resident,left,set_glimmer_mode,attach_random_glimmer_lora; random BF16 weights of 52 layers with narrow rows, a 2,600-token prompt, K/V in BF16, INT4 and NVFP4; generated BF16 weights of 5 full-width layers, prompts of 156 and 256 tokens and one a tile longer than one pass holds, the last also with a recording draft that reads all 5 layers, also drafted prompts of 156 and 256 tokens and one of 17,161 tokens with captured prefixes, and the first four with FP32 adapter factors of rank 4 on layers 1 and 3, there also a drafted prompt of 17,161 tokens and a drafted prompt with NVFP4 K/V, also a drafted prompt of 17,161 tokens from a captured prefix on and one with captured prefixes, factors and NVFP4 K/V, and one with captured prefixes right after another one whose prefixes stay",
     "configuration_source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed.rs::provider::glimmer::tests::streamed::glimmer_streamed_prefill_matches_resident_layers_on_cuda",
     "required_environment": [],
     "device_witness": "Successful prefill logits on the CUDA device before the bits of the streamed and resident routes are compared and the pool counters with the price",
@@ -325002,6 +325002,793 @@
       "fixture_kind": "source-defined",
       "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed.rs::provider::glimmer::tests::streamed::glimmer_streamed_prefill_matches_resident_layers_on_cuda",
       "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "provider::glimmer::tests::streamed::shortage::glimmer_streamed_requests_end_cleanly_without_memory",
+    "source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/shortage.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/shortage.rs::provider::glimmer::tests::streamed::shortage::glimmer_streamed_requests_end_cleanly_without_memory; source setup helpers=provider,answer,asked,stored_bits,interrupt::writes,synthetic,streamed; random FP32 weights of 4 layers, tokenizer subset, a simulated failed allocation in every K/V write in turn",
+    "configuration_source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/shortage.rs::provider::glimmer::tests::streamed::shortage::glimmer_streamed_requests_end_cleanly_without_memory",
+    "required_environment": [],
+    "device_witness": "Successful learned projection output on the CPU in every request that completes",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/shortage.rs::provider::glimmer::tests::streamed::shortage::glimmer_streamed_requests_end_cleanly_without_memory",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "provider::glimmer::tests::streamed::shortage::glimmer_streamed_requests_end_cleanly_in_a_full_pool_on_cuda",
+    "source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/shortage.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "The pinned BF16 build of Muse Glimmer 1.5 30B with streamed layers and its DFlash2 draft in a CUDA pool of 20 GiB. The test fills the pool during the prefill and while decoding, without and with the draft.",
+    "configuration_source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/shortage.rs::provider::glimmer::tests::streamed::shortage::glimmer_streamed_requests_end_cleanly_in_a_full_pool_on_cuda",
+    "required_environment": [
+      "GLIMMER_BF16_DIR",
+      "GLIMMER_BF16_DRAFT_DIR"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "GLIMMER_BF16_DIR",
+        "pin": "meta-models/Muse-Glimmer-1.5-30B@4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa"
+      },
+      {
+        "environment": "GLIMMER_BF16_DRAFT_DIR",
+        "pin": "meta-models/Muse-Glimmer-1.5-30B-assistant@f8417c127ef82fd30337acd210ea2a89c9f9f65c"
+      }
+    ],
+    "device_witness": "Learned projection output on the CUDA device in the requests that complete",
+    "output_contract": "Exactly one successful libtest summary and one late BODY. Six GLIMMER_SHORTAGE lines, and a GLIMMER_SHORTAGE_MEMORY line after every step. A request that finds the pool full ends with RequestResourceExhausted with mid_request and stores no prefix, and the next one has the bits of an undisturbed one.",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/shortage.rs::provider::glimmer::tests::streamed::shortage::glimmer_streamed_requests_end_cleanly_in_a_full_pool_on_cuda",
+      "requirements": [
+        {
+          "slot": "sealed-model-shards",
+          "role": "model-weights",
+          "readers": [
+            "candle-llm::models::block_draft::BlockDraft::load_glimmer",
+            "candle-llm::models::block_draft::DraftSource::open_glimmer_shard",
+            "candle-llm::primitives::Weights::from_dir",
+            "candle-llm::primitives::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "core-llm::tokenizer::Tokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-config",
+          "role": "artifact-input",
+          "readers": [
+            "crates/llm/candle-llm/src/provider.rs::read_json::std::fs::read_to_string@267613"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "provider::glimmer::tests::streamed::repeats::glimmer_streamed_prefill_repeats_inside_its_price_on_cuda",
+    "source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/repeats.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "indexed_children",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/repeats.rs::provider::glimmer::tests::streamed::repeats::glimmer_streamed_prefill_repeats_inside_its_price_on_cuda; source setup helpers=on_loaded_device,this_run,this_process,again,repeat,report,child,order,prepare,full_width_cases,full_width_config,full_width_weights,FullWidth,full_width_context_recorder_draft,streamed_from; generated BF16 weights of 5 full-width layers, the 4 cases with the smallest margins and a prompt right after another one of 17,161 tokens in 5 processes with different orders",
+    "configuration_source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/repeats.rs::provider::glimmer::tests::streamed::repeats::glimmer_streamed_prefill_repeats_inside_its_price_on_cuda",
+    "required_environment": [],
+    "output_contract": "Exactly 6 successful libtest summaries; one late BODY exactFQN#child=ID and actual learned DEVICE for each of the 5 declared children, one root PARENT; no unindexed root BODY; one GLIMMER_STREAMED_MARGIN line with the margins of every process and the cases in which they vary",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/repeats.rs::provider::glimmer::tests::streamed::repeats::glimmer_streamed_prefill_repeats_inside_its_price_on_cuda",
+      "requirements": []
+    },
+    "expected_child_ids": [
+      "0",
+      "1",
+      "2",
+      "3",
+      "4"
+    ],
+    "device_witness": "Successful prefill logits on the CUDA device in every child before the pool counters are compared with the price"
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "provider::glimmer::tests::streamed::stored::glimmer_streamed_prefill_beside_stored_prefixes_stays_inside_its_price_on_cuda",
+    "source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/stored.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/stored.rs::provider::glimmer::tests::streamed::stored::glimmer_streamed_prefill_beside_stored_prefixes_stays_inside_its_price_on_cuda; source setup helpers=on_loaded_device,variants,judge,places,prepare,full_width_config,full_width_weights,FullWidth,full_width_context_recorder_draft,streamed_from; generated BF16 weights of 5 full-width layers; for captured prefixes without a draft, with one, and with a draft, adapter factors and packed K/V: five prompts of 17,161 tokens after each other, whose prefixes stay in a cache with room for those of three, and then two prompts at the same time",
+    "configuration_source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/stored.rs::provider::glimmer::tests::streamed::stored::glimmer_streamed_prefill_beside_stored_prefixes_stays_inside_its_price_on_cuda",
+    "required_environment": [],
+    "device_witness": "Successful prefill logits on the CUDA device in every request before the pool counters are compared with the price",
+    "output_contract": "Exactly one successful libtest summary and one late BODY. 47 GLIMMER_STREAMED_STORED lines: five prompts one after the other for each variant, and then 30 pairs at the same time without a draft and one pair for each other variant. In every case the pool takes at most the price, or the sum of the two prices, from the driver after the evictions. One GLIMMER_STREAMED_SHORT line for each variant: a prompt that starts 32 MiB short on a card that has no more memory evicts prefixes, reads the memory again and stays within that card.",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/stored.rs::provider::glimmer::tests::streamed::stored::glimmer_streamed_prefill_beside_stored_prefixes_stays_inside_its_price_on_cuda",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "provider::glimmer::tests::streamed::edge::glimmer_streamed_prefill_fits_the_edge_of_admission_on_cuda",
+    "source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/edge.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "indexed_children",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/edge.rs::provider::glimmer::tests::streamed::edge::glimmer_streamed_prefill_fits_the_edge_of_admission_on_cuda; source setup helpers=on_loaded_device,this_process,again,cap_pool,processes,reference,uncapped,twice,at_the_edge,case,prepare,full_width_cases,full_width_config,full_width_weights,FullWidth,full_width_context_recorder_draft,streamed_from,resident; generated BF16 weights of 5 full-width layers; prompts of 17,161 tokens with a draft in pools that can grow by the price of the request beyond what they hold before it: 60 processes from a restored prefix, 30 with captured prefixes, adapter factors and packed K/V, and 30 with captured prefixes right after another prompt whose prefixes stay",
+    "configuration_source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/edge.rs::provider::glimmer::tests::streamed::edge::glimmer_streamed_prefill_fits_the_edge_of_admission_on_cuda",
+    "required_environment": [],
+    "output_contract": "Exactly 127 successful libtest summaries; one late BODY exactFQN#child=ID and actual learned DEVICE for each of the 126 declared children, one root PARENT; no unindexed root BODY; one GLIMMER_STREAMED_EDGE_MARGIN line for each of the 120 processes with a capped pool and the 3 without, whose last requests have the bits of resident layers, and one GLIMMER_STREAMED_EDGE line without a failed process",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed/edge.rs::provider::glimmer::tests::streamed::edge::glimmer_streamed_prefill_fits_the_edge_of_admission_on_cuda",
+      "requirements": []
+    },
+    "expected_child_ids": [
+      "reference-17161-draft-restored",
+      "reference-17161-draft-captures-adapted-packed",
+      "reference-17161-draft-captures-second",
+      "uncapped-17161-draft-restored",
+      "uncapped-17161-draft-captures-adapted-packed",
+      "uncapped-17161-draft-captures-second",
+      "17161-draft-restored.0",
+      "17161-draft-captures-adapted-packed.0",
+      "17161-draft-captures-second.0",
+      "17161-draft-restored.1",
+      "17161-draft-captures-adapted-packed.1",
+      "17161-draft-captures-second.1",
+      "17161-draft-restored.2",
+      "17161-draft-captures-adapted-packed.2",
+      "17161-draft-captures-second.2",
+      "17161-draft-restored.3",
+      "17161-draft-captures-adapted-packed.3",
+      "17161-draft-captures-second.3",
+      "17161-draft-restored.4",
+      "17161-draft-captures-adapted-packed.4",
+      "17161-draft-captures-second.4",
+      "17161-draft-restored.5",
+      "17161-draft-captures-adapted-packed.5",
+      "17161-draft-captures-second.5",
+      "17161-draft-restored.6",
+      "17161-draft-captures-adapted-packed.6",
+      "17161-draft-captures-second.6",
+      "17161-draft-restored.7",
+      "17161-draft-captures-adapted-packed.7",
+      "17161-draft-captures-second.7",
+      "17161-draft-restored.8",
+      "17161-draft-captures-adapted-packed.8",
+      "17161-draft-captures-second.8",
+      "17161-draft-restored.9",
+      "17161-draft-captures-adapted-packed.9",
+      "17161-draft-captures-second.9",
+      "17161-draft-restored.10",
+      "17161-draft-captures-adapted-packed.10",
+      "17161-draft-captures-second.10",
+      "17161-draft-restored.11",
+      "17161-draft-captures-adapted-packed.11",
+      "17161-draft-captures-second.11",
+      "17161-draft-restored.12",
+      "17161-draft-captures-adapted-packed.12",
+      "17161-draft-captures-second.12",
+      "17161-draft-restored.13",
+      "17161-draft-captures-adapted-packed.13",
+      "17161-draft-captures-second.13",
+      "17161-draft-restored.14",
+      "17161-draft-captures-adapted-packed.14",
+      "17161-draft-captures-second.14",
+      "17161-draft-restored.15",
+      "17161-draft-captures-adapted-packed.15",
+      "17161-draft-captures-second.15",
+      "17161-draft-restored.16",
+      "17161-draft-captures-adapted-packed.16",
+      "17161-draft-captures-second.16",
+      "17161-draft-restored.17",
+      "17161-draft-captures-adapted-packed.17",
+      "17161-draft-captures-second.17",
+      "17161-draft-restored.18",
+      "17161-draft-captures-adapted-packed.18",
+      "17161-draft-captures-second.18",
+      "17161-draft-restored.19",
+      "17161-draft-captures-adapted-packed.19",
+      "17161-draft-captures-second.19",
+      "17161-draft-restored.20",
+      "17161-draft-captures-adapted-packed.20",
+      "17161-draft-captures-second.20",
+      "17161-draft-restored.21",
+      "17161-draft-captures-adapted-packed.21",
+      "17161-draft-captures-second.21",
+      "17161-draft-restored.22",
+      "17161-draft-captures-adapted-packed.22",
+      "17161-draft-captures-second.22",
+      "17161-draft-restored.23",
+      "17161-draft-captures-adapted-packed.23",
+      "17161-draft-captures-second.23",
+      "17161-draft-restored.24",
+      "17161-draft-captures-adapted-packed.24",
+      "17161-draft-captures-second.24",
+      "17161-draft-restored.25",
+      "17161-draft-captures-adapted-packed.25",
+      "17161-draft-captures-second.25",
+      "17161-draft-restored.26",
+      "17161-draft-captures-adapted-packed.26",
+      "17161-draft-captures-second.26",
+      "17161-draft-restored.27",
+      "17161-draft-captures-adapted-packed.27",
+      "17161-draft-captures-second.27",
+      "17161-draft-restored.28",
+      "17161-draft-captures-adapted-packed.28",
+      "17161-draft-captures-second.28",
+      "17161-draft-restored.29",
+      "17161-draft-captures-adapted-packed.29",
+      "17161-draft-captures-second.29",
+      "17161-draft-restored.30",
+      "17161-draft-restored.31",
+      "17161-draft-restored.32",
+      "17161-draft-restored.33",
+      "17161-draft-restored.34",
+      "17161-draft-restored.35",
+      "17161-draft-restored.36",
+      "17161-draft-restored.37",
+      "17161-draft-restored.38",
+      "17161-draft-restored.39",
+      "17161-draft-restored.40",
+      "17161-draft-restored.41",
+      "17161-draft-restored.42",
+      "17161-draft-restored.43",
+      "17161-draft-restored.44",
+      "17161-draft-restored.45",
+      "17161-draft-restored.46",
+      "17161-draft-restored.47",
+      "17161-draft-restored.48",
+      "17161-draft-restored.49",
+      "17161-draft-restored.50",
+      "17161-draft-restored.51",
+      "17161-draft-restored.52",
+      "17161-draft-restored.53",
+      "17161-draft-restored.54",
+      "17161-draft-restored.55",
+      "17161-draft-restored.56",
+      "17161-draft-restored.57",
+      "17161-draft-restored.58",
+      "17161-draft-restored.59"
+    ],
+    "device_witness": "Successful prefill logits on the CUDA device in every child, before the bits are compared"
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "provider::glimmer::tests::streamed_price::glimmer_streamed_bf16_build_stays_within_its_price",
+    "source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed_price.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "The pinned BF16 build of Muse Glimmer 1.5 30B with streamed layers, without and with its own DFlash2 draft and an adapter: rank 16 zero factors for every projection. Each answers a short prompt, one of at least 17,161 tokens and another one of that length right after it, whose prefixes stay: two tokens without a draft, at most eight with it. Without a draft each also answers two of the long prompts as one group, and a prompt with a generated image of 1120 x 1120 pixels.",
+    "configuration_source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed_price.rs::provider::glimmer::tests::streamed_price::glimmer_streamed_bf16_build_stays_within_its_price",
+    "required_environment": [
+      "GLIMMER_BF16_DIR",
+      "GLIMMER_BF16_DRAFT_DIR"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "GLIMMER_BF16_DIR",
+        "pin": "meta-models/Muse-Glimmer-1.5-30B@4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa"
+      },
+      {
+        "environment": "GLIMMER_BF16_DRAFT_DIR",
+        "pin": "meta-models/Muse-Glimmer-1.5-30B-assistant@f8417c127ef82fd30337acd210ea2a89c9f9f65c"
+      }
+    ],
+    "device_witness": "Learned projection output on the CUDA device in the requests to every loaded combination",
+    "output_contract": "Exactly one successful libtest summary and one late BODY. Four GLIMMER_STREAMED_PRICE lines with 16 cases. Every case with a draft verifies at least three draft tokens, every group runs as one group, and no request restores a prefix. In every case the pool takes at most the price from the driver.",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed_price.rs::provider::glimmer::tests::streamed_price::glimmer_streamed_bf16_build_stays_within_its_price",
+      "requirements": [
+        {
+          "slot": "sealed-model-shards",
+          "role": "model-weights",
+          "readers": [
+            "candle-llm::models::block_draft::BlockDraft::load_glimmer",
+            "candle-llm::models::block_draft::DraftSource::open_glimmer_shard",
+            "candle-llm::primitives::Weights::from_dir",
+            "candle-llm::primitives::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "core-llm::tokenizer::Tokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-config",
+          "role": "artifact-input",
+          "readers": [
+            "crates/llm/candle-llm/src/provider.rs::read_json::std::fs::read_to_string@267613"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "provider::glimmer::tests::streamed_price::glimmer_streamed_builds_beside_stored_prefixes_stay_within_their_price",
+    "source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed_price.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "The pinned builds of Muse Glimmer 1.5 30B with streamed layers: BF16 without and with its DFlash2 draft, and W4A16 with INT4 K/V, its draft and its adapter fixture. Each answers four different prompts of at least 17,161 tokens after each other, whose prefixes stay in the prefix cache of the product.",
+    "configuration_source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed_price.rs::provider::glimmer::tests::streamed_price::glimmer_streamed_builds_beside_stored_prefixes_stay_within_their_price",
+    "required_environment": [
+      "GLIMMER_BF16_DIR",
+      "GLIMMER_BF16_DRAFT_DIR",
+      "GLIMMER_INT4_DIR",
+      "GLIMMER_INT4_DRAFT_DIR"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "GLIMMER_BF16_DIR",
+        "pin": "meta-models/Muse-Glimmer-1.5-30B@4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa"
+      },
+      {
+        "environment": "GLIMMER_BF16_DRAFT_DIR",
+        "pin": "meta-models/Muse-Glimmer-1.5-30B-assistant@f8417c127ef82fd30337acd210ea2a89c9f9f65c"
+      },
+      {
+        "environment": "GLIMMER_INT4_DIR",
+        "pin": "meta-models/Muse-Glimmer-1.5-30B-INT4@a40eef960bfbb0afd41ced4ba1fc168f46d968bf"
+      },
+      {
+        "environment": "GLIMMER_INT4_DRAFT_DIR",
+        "pin": "meta-models/Muse-Glimmer-1.5-30B-INT4-assistant@1966a87abdb368b106ae19d1382667ecf6d0b928"
+      }
+    ],
+    "device_witness": "Learned projection output on the CUDA device in the requests to every loaded build",
+    "output_contract": "Exactly one successful libtest summary and one late BODY. 12 GLIMMER_STREAMED_STORED lines: four for each of the three builds. The fourth prompt of the BF16 build without a draft evicts the first prefix, and no request restores one. In every case the pool takes at most the price from the driver after the evictions. One GLIMMER_STREAMED_SHORT line: a fifth prompt to the W4A16 build starts 32 MiB short on a card that has no more memory, evicts prefixes and stays within that card.",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed_price.rs::provider::glimmer::tests::streamed_price::glimmer_streamed_builds_beside_stored_prefixes_stay_within_their_price",
+      "requirements": [
+        {
+          "slot": "sealed-model-shards",
+          "role": "model-weights",
+          "readers": [
+            "candle-llm::models::block_draft::BlockDraft::load_glimmer",
+            "candle-llm::models::block_draft::DraftSource::open_glimmer_shard",
+            "candle-llm::primitives::Weights::from_dir",
+            "candle-llm::primitives::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "core-llm::tokenizer::Tokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-config",
+          "role": "artifact-input",
+          "readers": [
+            "crates/llm/candle-llm/src/provider.rs::read_json::std::fs::read_to_string@267613"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "provider::glimmer::tests::streamed_price::glimmer_two_streamed_loads_stay_within_the_sum_of_their_prices",
+    "source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed_price.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "The pinned BF16 build of Muse Glimmer 1.5 30B with streamed layers, loaded twice in two threads of one process. Each load answers a prompt of at least 17,161 tokens and then, at the same time as the other, a different one beside the stored prefix of the first.",
+    "configuration_source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed_price.rs::provider::glimmer::tests::streamed_price::glimmer_two_streamed_loads_stay_within_the_sum_of_their_prices",
+    "required_environment": [
+      "GLIMMER_BF16_DIR"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "GLIMMER_BF16_DIR",
+        "pin": "meta-models/Muse-Glimmer-1.5-30B@4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa"
+      }
+    ],
+    "device_witness": "Learned projection output on the CUDA device in the requests to every loaded build",
+    "output_contract": "Exactly one successful libtest summary and one late BODY. One GLIMMER_STREAMED_STORED line and a GLIMMER_TWO_LOADS line for every step of a thread. Both requests write their first K/V together. The pool takes at most the sum of the two prices from the driver. The test waits for at most 15 minutes for the next step.",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed_price.rs::provider::glimmer::tests::streamed_price::glimmer_two_streamed_loads_stay_within_the_sum_of_their_prices",
+      "requirements": [
+        {
+          "slot": "sealed-model-shards",
+          "role": "model-weights",
+          "readers": [
+            "candle-llm::primitives::Weights::from_dir",
+            "candle-llm::primitives::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "core-llm::tokenizer::Tokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-config",
+          "role": "artifact-input",
+          "readers": [
+            "crates/llm/candle-llm/src/provider.rs::read_json::std::fs::read_to_string@267613"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "provider::glimmer::tests::streamed_price::glimmer_streamed_int4_build_stays_within_its_price",
+    "source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed_price.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "The pinned INT4 build of Muse Glimmer 1.5 30B with streamed layers, without and with its own DFlash2 draft and an adapter: the repository PEFT fixture. Each answers a short prompt, one of at least 17,161 tokens and another one of that length right after it, whose prefixes stay: two tokens without a draft, at most eight with it. Without a draft each also answers two of the long prompts as one group, and a prompt with a generated image of 1120 x 1120 pixels.",
+    "configuration_source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed_price.rs::provider::glimmer::tests::streamed_price::glimmer_streamed_int4_build_stays_within_its_price",
+    "required_environment": [
+      "GLIMMER_INT4_DIR",
+      "GLIMMER_INT4_DRAFT_DIR"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "GLIMMER_INT4_DIR",
+        "pin": "meta-models/Muse-Glimmer-1.5-30B-INT4@a40eef960bfbb0afd41ced4ba1fc168f46d968bf"
+      },
+      {
+        "environment": "GLIMMER_INT4_DRAFT_DIR",
+        "pin": "meta-models/Muse-Glimmer-1.5-30B-INT4-assistant@1966a87abdb368b106ae19d1382667ecf6d0b928"
+      }
+    ],
+    "device_witness": "Learned projection output on the CUDA device in the requests to every loaded combination",
+    "output_contract": "Exactly one successful libtest summary and one late BODY. Four GLIMMER_STREAMED_PRICE lines with 16 cases. Every case with a draft verifies at least three draft tokens, every group runs as one group, and no request restores a prefix. In every case the pool takes at most the price from the driver.",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed_price.rs::provider::glimmer::tests::streamed_price::glimmer_streamed_int4_build_stays_within_its_price",
+      "requirements": [
+        {
+          "slot": "sealed-model-shards",
+          "role": "model-weights",
+          "readers": [
+            "candle-llm::models::block_draft::BlockDraft::load_glimmer",
+            "candle-llm::models::block_draft::DraftSource::open_glimmer_shard",
+            "candle-llm::primitives::Weights::from_dir",
+            "candle-llm::primitives::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "core-llm::tokenizer::Tokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-config",
+          "role": "artifact-input",
+          "readers": [
+            "crates/llm/candle-llm/src/provider.rs::read_json::std::fs::read_to_string@267613"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "provider::glimmer::tests::streamed_price::glimmer_streamed_nvfp4_build_stays_within_its_price",
+    "source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed_price.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "The pinned NVFP4 build of Muse Glimmer 1.5 30B with streamed layers, without and with its own DFlash2 draft and an adapter: the repository PEFT fixture. Each answers a short prompt, one of at least 17,161 tokens and another one of that length right after it, whose prefixes stay: two tokens without a draft, at most eight with it. Without a draft each also answers two of the long prompts as one group, and a prompt with a generated image of 1120 x 1120 pixels.",
+    "configuration_source": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed_price.rs::provider::glimmer::tests::streamed_price::glimmer_streamed_nvfp4_build_stays_within_its_price",
+    "required_environment": [
+      "GLIMMER_NVFP4_DIR",
+      "GLIMMER_NVFP4_DRAFT_DIR"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "GLIMMER_NVFP4_DIR",
+        "pin": "meta-models/Muse-Glimmer-1.5-30B-NVFP4@10be8b0abc62ea899ac715f7d9ad29517b203604"
+      },
+      {
+        "environment": "GLIMMER_NVFP4_DRAFT_DIR",
+        "pin": "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant@29586efd3008f8df8f0c6fd573ec283e3cd85e43"
+      }
+    ],
+    "device_witness": "Learned projection output on the CUDA device in the requests to every loaded combination",
+    "output_contract": "Exactly one successful libtest summary and one late BODY. Four GLIMMER_STREAMED_PRICE lines with 16 cases. Every case with a draft verifies at least three draft tokens, every group runs as one group, and no request restores a prefix. In every case the pool takes at most the price from the driver.",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed_price.rs::provider::glimmer::tests::streamed_price::glimmer_streamed_nvfp4_build_stays_within_its_price",
+      "requirements": [
+        {
+          "slot": "sealed-model-shards",
+          "role": "model-weights",
+          "readers": [
+            "candle-llm::models::block_draft::BlockDraft::load_glimmer",
+            "candle-llm::models::block_draft::DraftSource::open_glimmer_shard",
+            "candle-llm::primitives::Weights::from_dir",
+            "candle-llm::primitives::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "core-llm::tokenizer::Tokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-config",
+          "role": "artifact-input",
+          "readers": [
+            "crates/llm/candle-llm/src/provider.rs::read_json::std::fs::read_to_string@267613"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
     }
   },
   {

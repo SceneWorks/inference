@@ -243,43 +243,45 @@ impl LlamaProvider {
                 ));
             }
             p.ids.extend_from_slice(continuation);
-            self.admit_glimmer_inspection(model, &p, req)?;
-            let (patches, features) =
-                glimmer_host_buffers(&p, request_available_memory(&Device::Cpu)?)?;
-            let row = self.glimmer_embeds(model, &p, req)?;
-            crate::decode::cancel::check_canceled().map_err(to_core)?;
-            let mut pixels = Vec::with_capacity(patches);
-            let mut image_features = Vec::with_capacity(features);
-            for media in &p.media {
+            return self.glimmer_inspection(model, &p, req, || {
+                let (patches, features) =
+                    glimmer_host_buffers(&p, request_available_memory(&Device::Cpu)?)?;
+                let row = self.glimmer_embeds(model, &p, req)?;
                 crate::decode::cancel::check_canceled().map_err(to_core)?;
-                pixels.extend(media.patches()?.values);
-                crate::decode::cancel::check_canceled().map_err(to_core)?;
-                image_features.extend(values(
-                    &row.narrow(0, media.tokens.start, media.tokens.len())
-                        .map_err(|e| to_core(e.into()))?,
-                )?);
-            }
-            crate::decode::cancel::check_canceled().map_err(to_core)?;
-            let mut cache = model.new_static_cache(p.ids.len()).map_err(to_core)?;
-            for start in (0..p.ids.len()).step_by(16) {
-                crate::decode::cancel::check_canceled().map_err(to_core)?;
-                let chunk = row
-                    .narrow(0, start, 16.min(p.ids.len() - start))
-                    .and_then(|t| t.unsqueeze(0))
-                    .map_err(|e| to_core(e.into()))?;
-                let logits = model
-                    .decode_logits_all_from_embeds_vision(&chunk, &mut cache, None)
-                    .map_err(to_core)?;
-                for logits in values(&logits)?.chunks_exact(model.config().vocab_size as usize) {
-                    on_row(logits);
+                let mut pixels = Vec::with_capacity(patches);
+                let mut image_features = Vec::with_capacity(features);
+                for media in &p.media {
+                    crate::decode::cancel::check_canceled().map_err(to_core)?;
+                    pixels.extend(media.patches()?.values);
+                    crate::decode::cancel::check_canceled().map_err(to_core)?;
+                    image_features.extend(values(
+                        &row.narrow(0, media.tokens.start, media.tokens.len())
+                            .map_err(|e| to_core(e.into()))?,
+                    )?);
                 }
-            }
-            let pos: Vec<_> = (0..p.ids.len() as i32).collect();
-            return Ok(SequenceInputs {
-                ids: p.ids.into_iter().map(|i| i as i32).collect(),
-                positions: [pos.clone(), pos.clone(), pos],
-                pixels,
-                image_features,
+                crate::decode::cancel::check_canceled().map_err(to_core)?;
+                let mut cache = model.new_static_cache(p.ids.len()).map_err(to_core)?;
+                for start in (0..p.ids.len()).step_by(16) {
+                    crate::decode::cancel::check_canceled().map_err(to_core)?;
+                    let chunk = row
+                        .narrow(0, start, 16.min(p.ids.len() - start))
+                        .and_then(|t| t.unsqueeze(0))
+                        .map_err(|e| to_core(e.into()))?;
+                    let logits = model
+                        .decode_logits_all_from_embeds_vision(&chunk, &mut cache, None)
+                        .map_err(to_core)?;
+                    for logits in values(&logits)?.chunks_exact(model.config().vocab_size as usize)
+                    {
+                        on_row(logits);
+                    }
+                }
+                let pos: Vec<_> = (0..p.ids.len() as i32).collect();
+                Ok(SequenceInputs {
+                    ids: p.ids.iter().map(|&i| i as i32).collect(),
+                    positions: [pos.clone(), pos.clone(), pos],
+                    pixels,
+                    image_features,
+                })
             });
         }
         let images = collect_images(&req.messages);

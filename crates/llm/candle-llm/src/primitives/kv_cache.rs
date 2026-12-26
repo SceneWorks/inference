@@ -509,6 +509,40 @@ pub struct StaticKvCache {
     retention: Option<Retention>,
 }
 
+/// Lets a test act between the keys and the values of a write into a [`StaticKvCache`], where a
+/// failure leaves half a row behind.
+#[cfg(test)]
+pub(crate) mod interrupt {
+    use super::Result;
+    use std::cell::RefCell;
+
+    type Act = Box<dyn FnMut() -> Result<()>>;
+
+    thread_local! {
+        static ACT: RefCell<Option<Act>> = const { RefCell::new(None) };
+    }
+
+    /// Call `act` in every write of `run`, which fails if `act` does.
+    pub(crate) fn writes<T>(
+        act: impl FnMut() -> Result<()> + 'static,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                ACT.take();
+            }
+        }
+        let _reset = Reset;
+        assert!(ACT.replace(Some(Box::new(act))).is_none());
+        run()
+    }
+
+    pub(super) fn reach() -> Result<()> {
+        ACT.with_borrow_mut(|act| act.as_mut().map_or(Ok(()), |act| act()))
+    }
+}
+
 impl StaticKvCache {
     /// Allocate `num_layers` zero-filled K/V buffers of `[batch, n_kv_heads, capacity, head_dim]`
     /// in `dtype` on `device`. `capacity == 0` or an empty shape is [`Error::Msg`]; an allocation
@@ -750,6 +784,44 @@ impl StaticKvCache {
         Ok((read(&self.k[layer])?, read(&self.v[layer])?))
     }
 
+    /// Room for a copy of the rows that `layer` holds once its first `end` positions are written.
+    pub(super) fn room(&self, layer: usize, end: usize) -> Result<(Tensor, Tensor)> {
+        let capacity = self.k[layer].dim(SEQ_AXIS)?;
+        let first = self
+            .retention
+            .as_ref()
+            .map_or(self.pad, |r| r.first.max(end.saturating_sub(capacity)));
+        let room = |buf: &Tensor| {
+            let mut dims = buf.dims().to_vec();
+            dims[SEQ_AXIS] = end - first;
+            Tensor::zeros(dims, buf.dtype(), buf.device())
+        };
+        Ok((room(&self.k[layer])?, room(&self.v[layer])?))
+    }
+
+    /// Copy the rows that `layer` holds now into its [`Self::room`], oldest first.
+    pub(super) fn copy_into(&self, layer: usize, room: &(Tensor, Tensor)) -> Result<()> {
+        let HeldColumns { at: start, len: n } = self.held(layer)?;
+        for (buf, room) in [(&self.k[layer], &room.0), (&self.v[layer], &room.1)] {
+            if room.dim(SEQ_AXIS)? != n {
+                return Err(Error::Msg(format!(
+                    "a KV snapshot of {} rows has {n} to copy",
+                    room.dim(SEQ_AXIS)?
+                )));
+            }
+            let left = n.min(buf.dim(SEQ_AXIS)? - start);
+            // The rows of one head are contiguous.
+            for head in 0..buf.dim(1)? {
+                let (buf, room) = (buf.narrow(1, head, 1)?, room.narrow(1, head, 1)?);
+                room.slice_set(&buf.narrow(SEQ_AXIS, start, left)?, SEQ_AXIS, 0)?;
+                if left < n {
+                    room.slice_set(&buf.narrow(SEQ_AXIS, 0, n - left)?, SEQ_AXIS, left)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The storage addresses of `layer`'s `(keys, values)` buffers (see [`storage_address`]) —
     /// the identity the pointer-stability gate (AC3) and the CUDA-graph runner (S6) rely on.
     pub fn storage_addresses(&self, layer: usize) -> Result<(usize, usize)> {
@@ -817,6 +889,8 @@ impl StaticKvCache {
             Ok(())
         };
         write(&self.k[layer], keys)?;
+        #[cfg(test)]
+        interrupt::reach()?;
         write(&self.v[layer], values)?;
         if let Some(r) = self.retention.as_mut() {
             r.first = r.first.max(end.saturating_sub(cap));

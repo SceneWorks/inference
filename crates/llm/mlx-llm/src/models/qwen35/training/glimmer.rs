@@ -130,6 +130,7 @@ fn public_error(error: QwenTrainingError, job: &NativeTrainingJobSpec) -> core_l
             effective_budget_bytes,
             ..
         } => core_llm::Error::RequestResourceExhausted(core_llm::RequestResourceExhausted {
+            mid_request: false,
             prompt_tokens: job.max_seq_len,
             max_new_tokens: 0,
             max_context_tokens: job.max_seq_len,

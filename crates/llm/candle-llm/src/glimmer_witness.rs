@@ -12,6 +12,15 @@ pub(crate) struct Capture {
     pub tokens: Vec<i32>,
     /// Ordered (expanded prompt, generated IDs) for the embedded Glimmer wave.
     pub batch: Vec<(Vec<i32>, Vec<i32>)>,
+    /// The price that admitted the last request or group, prefixes to store included.
+    pub admitted: Option<u64>,
+    /// The bytes of the stored prefixes that the admission of the last request left.
+    pub earlier: u64,
+    /// What each admission reading of a Glimmer request counted on, and the counters that it comes from.
+    #[cfg(feature = "cuda")]
+    pub readings: Vec<(u64, candle_quant_kernels::cuda_mempool::DeviceMemory)>,
+    /// Every prefix stored by the capture: the address and the bytes of each of its tensors.
+    pub stored: Vec<Vec<(usize, usize)>>,
     pub prompt: Vec<i32>,
     pub prefix_key: Vec<i32>,
     pub adapter_key: Option<String>,

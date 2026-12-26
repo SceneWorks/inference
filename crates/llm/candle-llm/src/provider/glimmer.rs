@@ -8,19 +8,63 @@ use crate::models::llama::{PromptTiles, GLIMMER_BLOCK};
 use core_llm::glimmer as g;
 use g::draft::{DraftPlan, DraftTier};
 
-/// Keep the memory that a request frees in the pool of a CUDA device until the returned value
-/// drops. The pool otherwise hands it back at every device wait, so that each decode step maps its
-/// buffers again. The request's price is expected to cover the kept memory. The kernel probe
-/// (`glimmer_kernel_probe.py`) compares the two.
+/// The pool of a CUDA device as a request has it, until the value drops.
+///
+/// It keeps the memory that the request frees. It otherwise hands that back at every device wait, so
+/// that each decode step maps its buffers again. And it does not reuse memory opportunistically.
+///
+/// Admission accepts a request whose price is at most the memory that the driver has, after the pool
+/// has handed back the idle memory that it can ([`LlamaProvider::request_memory`]). The idle memory
+/// that stays lies between live tensors, as stored prefixes, and is in pieces: when admission counted
+/// it, the 30B build needed 56 MB more than its price for a second long prompt.
+///
+/// The price counts live memory, and the pool can need more: how much depends on where it puts what.
+/// With opportunistic reuse that differed between equal requests in two cases of five generated
+/// layers, sometimes beyond the price, and in a pool of no more than admission asks for 2 of 30
+/// processes ran out of memory. Without it each case had one peak in 8 processes, within the price.
+/// That holds for a request or a group that runs alone, because one thread makes all its calls. Two
+/// requests that overlap on the device do not repeat: the order in which their threads allocate and
+/// free differs between runs, and with it their common peak, of live memory too. In three runs two
+/// plain prompts for five generated layers took 98, 99 and 105 blocks of 32 MiB, with a price of 110.
+/// A driver that refuses to turn this reuse off leaves requests with that risk.
+///
+/// That the price covers the pool is a measurement and no guarantee. With streamed layers
+/// `tests/streamed.rs` compares the two for the prefill of five generated layers,
+/// `tests/streamed/edge.rs` repeats some of those with the least memory that admission accepts, and
+/// `tests/streamed_price.rs` for requests to the 30B builds: short and long text without and with
+/// a draft, long texts beside the prefixes of earlier ones, two at the same time, one group of two
+/// long prompts and one prompt with an image. For resident layers the kernel probe
+/// (`glimmer_kernel_probe.py`) compares them, but its readings are from before opportunistic reuse
+/// was turned off. An allocation that fails anyway ends a request to streamed layers with a typed
+/// error, see [`LlamaProvider::shortage_error`].
 #[cfg(feature = "cuda")]
-pub(super) fn keep_pool(
-    device: &Device,
-) -> Option<candle_quant_kernels::cuda_mempool::PoolRetention> {
+pub(super) struct RequestPool {
+    // Fields drop in this order: the memory goes back before reuse is on again.
+    _kept: candle_quant_kernels::cuda_mempool::PoolRetention,
+    _ordered: Option<candle_quant_kernels::cuda_mempool::ReuseInOrder>,
+}
+
+/// Open the [`RequestPool`] of `device`. `None` off CUDA and when the driver cannot keep memory.
+#[cfg(feature = "cuda")]
+pub(super) fn keep_pool(device: &Device) -> Option<RequestPool> {
     #[cfg(all(test, feature = "model-inference-proof"))]
     if crate::glimmer_phases::pool_released() {
         return None;
     }
-    candle_quant_kernels::cuda_mempool::retain(device)
+    let pool = candle_quant_kernels::cuda_mempool::retain(device).map(|kept| RequestPool {
+        _kept: kept,
+        _ordered: candle_quant_kernels::cuda_mempool::reuse_in_order(device),
+    });
+    if device.is_cuda() && pool.as_ref().is_none_or(|pool| pool._ordered.is_none()) {
+        static REFUSED: std::sync::Once = std::sync::Once::new();
+        REFUSED.call_once(|| {
+            tracing::warn!(
+                "the CUDA driver refused a setting of the memory pool; \
+                 Glimmer requests can run out of memory after admission"
+            )
+        });
+    }
+    pool
 }
 #[cfg(not(feature = "cuda"))]
 pub(super) fn keep_pool(_: &Device) -> Option<()> {
@@ -618,6 +662,82 @@ pub(super) const TILE_NEAR_TAIL: NearTailConfig = NearTailConfig {
     window: 128,
 };
 
+/// The boundaries of a request, the bytes of a snapshot at each, and what admission made of them.
+pub(super) type Admitted = (
+    core_llm::BoundaryPlan,
+    Vec<(PlannedBoundary, u64)>,
+    core_llm::prefix::PlannedAdmission,
+);
+
+/// The admission of a request that stores no prefix, with what is available after the evictions for it.
+pub(super) fn without_snapshots(available: u64) -> Admitted {
+    let admission = core_llm::prefix::PlannedAdmission {
+        admission: core_llm::PrefixAdmission {
+            available,
+            snapshot: false,
+        },
+        kept: Vec::new(),
+        evicted_entries: 0,
+        fallback: None,
+    };
+    (Default::default(), Vec::new(), admission)
+}
+
+/// Whether a request for `required` bytes gives up storing its snapshots: they do not fit beside it in
+/// `available`, and it may not evict for them.
+pub(super) fn gives_up<T>(
+    evict: bool,
+    required: u64,
+    snapshots: &[(T, u64)],
+    available: u64,
+) -> bool {
+    let bytes = snapshots.iter().map(|(_, bytes)| *bytes);
+    !evict && bytes.fold(required, u64::saturating_add) > available
+}
+
+/// Admit a request for `required` bytes, beside the prefixes that it may store, with what the driver
+/// has after evictions.
+///
+/// `admit` evicts prefixes for it and counts the bytes of their tensors as available. But a block of
+/// the pool that another tensor also touches stays, so `measure` then reads what there is. If that is
+/// too little, `admit` runs again with it: it evicts more, or gives up snapshots. Its second argument
+/// is whether it may evict for snapshots.
+///
+/// Nothing is evicted when no eviction can make the request fit, as [`DriverMemory::most`] says. An
+/// unchanged reading alone does not say that, because two prefixes can share a block. `admit` evicts
+/// nothing either when all tensors together are smaller than the shortfall. Their blocks can still be
+/// larger, so then `drop_all` drops every prefix.
+pub(super) fn admit_measured(
+    required: u64,
+    admit: impl Fn(u64, bool) -> CoreResult<Admitted>,
+    drop_all: impl Fn(),
+    measure: impl Fn() -> CoreResult<DriverMemory>,
+) -> CoreResult<Admitted> {
+    let mut memory = measure()?;
+    loop {
+        let available = memory.available;
+        if required > memory.most {
+            return Ok(without_snapshots(available));
+        }
+        let mut admitted = admit(available, memory.rises)?;
+        let (_, costs, admission) = &mut admitted;
+        let promised = admission.admission.available;
+        if promised == available {
+            if required <= available {
+                return Ok(admitted);
+            }
+            drop_all();
+        }
+        memory = measure()?;
+        let kept = costs.iter().filter(|(b, _)| admission.kept.contains(b));
+        let needed = kept.fold(required, |sum, (_, bytes)| sum.saturating_add(*bytes));
+        if promised > available && memory.available >= needed {
+            admission.admission.available = promised.min(memory.available);
+            return Ok(admitted);
+        }
+    }
+}
+
 /// Move each prefix boundary down to a multiple of [`GLIMMER_BLOCK`], or drop it.
 ///
 /// cuBLAS rounds by row count, so a prompt row's bits depend on the tile it is in. With
@@ -870,15 +990,22 @@ fn run_tiles(
     }
     // While a later layer runs an earlier tile, the first layers have run past its end. So each
     // layer copies its part of a snapshot, and keeps its tapped rows, right after the tile.
+    // The room for the snapshots exists from before the first layer on. Made between the layers it
+    // would keep the CUDA pool from reusing the memory that a layer frees.
+    let started = std::time::Instant::now();
+    let mut rooms: Vec<_> = snapshots
+        .iter()
+        .map(|end| end.map(|end| cache.snapshot_room(end)).transpose())
+        .collect::<crate::Result<_>>()?;
+    *capture += started.elapsed();
     let mut tapped: Vec<Vec<Tensor>> = vec![Vec::new(); tiles.len()];
-    let mut copies: Vec<Vec<_>> = vec![Vec::new(); tiles.len()];
     let mut after = |layer: usize, t: usize, rows: &Tensor, cache: &StepKvCache| {
         if taps[t].contains(&layer) {
             tapped[t].push(rows.clone());
         }
-        if let Some(end) = snapshots[t] {
+        if let Some(room) = &mut rooms[t] {
             let started = std::time::Instant::now();
-            copies[t].push(cache.snapshot_layer(layer, end)?);
+            cache.fill_snapshot_room(layer, &mut room[layer])?;
             *capture += started.elapsed();
         }
         Ok(())
@@ -891,15 +1018,17 @@ fn run_tiles(
         after: Some(&mut after),
     }])?;
     let hidden = ran.pop().expect("one prompt")?;
-    let kept = tapped.into_iter().zip(copies);
+    let kept = tapped.into_iter().zip(rooms);
     let mut done = Vec::with_capacity(hidden.len());
-    for (t, (hidden, (tapped, copies))) in hidden.into_iter().zip(kept).enumerate() {
+    for (t, (hidden, (tapped, room))) in hidden.into_iter().zip(kept).enumerate() {
         done.push(RanTile {
             hidden,
             taps: (!tapped.is_empty())
                 .then(|| Tensor::cat(&tapped, 2))
                 .transpose()?,
-            snapshot: snapshots[t].map(|end| cache.snapshot_of(copies, end)),
+            snapshot: room
+                .zip(snapshots[t])
+                .map(|(room, end)| cache.snapshot_of(room, end)),
         });
     }
     Ok(done)
@@ -1101,7 +1230,77 @@ impl LanePrompts for WavePrompts<'_> {
     }
 }
 
+/// Whether `error` says that CUDA or cuBLAS had no memory. The kernels pass on the error of the
+/// driver as text only, so the text decides.
+fn is_shortage(error: &CoreError) -> bool {
+    let text = error.to_string();
+    ["CUDA_ERROR_OUT_OF_MEMORY", "CUBLAS_STATUS_ALLOC_FAILED"]
+        .iter()
+        .any(|code| text.contains(code))
+}
+
 impl LlamaProvider {
+    /// The memory that a request to this model may count on. For Glimmer on CUDA that is what the
+    /// driver has: see [`keep_pool`].
+    pub(super) fn request_memory(&self) -> CoreResult<u64> {
+        let devices = self.model.all_devices();
+        if self.architecture == Architecture::Glimmer && self.model.device().is_cuda() {
+            return driver_memory(&devices, 0).map(|memory| memory.available);
+        }
+        request_available_memory_for_devices(&devices)
+    }
+
+    /// Admit a Glimmer request with [`admit_measured`]. Off CUDA the bytes of an evicted prefix are
+    /// available at once. A group evicts nothing: what does not fit into it runs alone, and is then
+    /// admitted here.
+    pub(super) fn admit_glimmer(
+        &self,
+        required: u64,
+        admit: impl Fn(u64, bool) -> CoreResult<Admitted>,
+    ) -> CoreResult<Admitted> {
+        if !self.model.device().is_cuda() {
+            return admit(self.request_memory()?, true);
+        }
+        let stored = || self.prefix_cache().resident_bytes();
+        let drop_all = || {
+            let all = stored();
+            self.prefix_cache().reclaim_for(all, 0);
+        };
+        let measure = || driver_memory(&self.model.all_devices(), stored());
+        admit_measured(required, admit, drop_all, measure)
+    }
+
+    /// The typed error of an admitted request to a decoder with streamed layers that ended because
+    /// CUDA had no memory for an allocation. `required` is the price that admitted it. Every other
+    /// error stays as it is.
+    ///
+    /// During the prefill the client has received nothing. During decoding it may already have
+    /// received tokens. They are the tokens of the full answer, which this error cuts short.
+    pub(super) fn shortage_error(
+        &self,
+        error: CoreError,
+        prompt_tokens: usize,
+        max_new_tokens: u32,
+        required: u64,
+    ) -> CoreError {
+        let streamed = matches!(&self.model, Decoder::Causal(m) if m.is_sequential());
+        let glimmer = self.architecture == Architecture::Glimmer;
+        if !(streamed && glimmer && is_shortage(&error)) {
+            return error;
+        }
+        tracing::warn!(%error, "the request ran out of CUDA memory");
+        let available = self.request_memory();
+        CoreError::RequestResourceExhausted(core_llm::RequestResourceExhausted {
+            // Admission had accepted it.
+            mid_request: true,
+            prompt_tokens,
+            max_new_tokens,
+            max_context_tokens: self.descriptor.capabilities.max_context_tokens,
+            required_bytes: required,
+            available_bytes: available.unwrap_or(0),
+        })
+    }
+
     /// Prefill a wave with the [`Tiles`] of each request alone. `failed[i]` receives an error
     /// that ends sequence `i` only.
     pub(super) fn glimmer_wave_prefill(
@@ -1227,21 +1426,29 @@ pub(super) fn batch_bytes(
 }
 
 impl LlamaProvider {
-    pub(super) fn admit_glimmer_inspection(
+    /// Admit a request for the logits of `p` and then `run` it, with the pool and the errors of
+    /// any other request.
+    pub(super) fn glimmer_inspection<T>(
         &self,
         model: &CausalLm,
         p: &g::Prompt<'_>,
         req: &TextLlmRequest,
-    ) -> CoreResult<()> {
+        run: impl FnOnce() -> CoreResult<T>,
+    ) -> CoreResult<T> {
         crate::decode::cancel::check_canceled().map_err(to_core)?;
         let max = self.descriptor.capabilities.max_context_tokens;
         generate::validate_context_window(max, p.ids.len(), 0)?;
         let bytes = batch_bytes(model, p.ids.len(), 0, 1, self.glimmer_workspace(p, req)?)
             .and_then(|n| n.checked_add((16 * g::VOCAB_SIZE * 16) as u64))
             .ok_or_else(|| CoreError::InvalidRequest("inspection memory overflow".into()))?;
-        let available = request_available_memory_for_devices(&self.model.all_devices())?;
+        let (.., admitted) = self.admit_glimmer(bytes, |available, _| {
+            let available = self.prefix_cache().reclaim_for(bytes, available);
+            Ok(without_snapshots(available))
+        })?;
+        let available = admitted.admission.available;
         core_llm::admit_request_memory_with_geometry(p.ids.len(), 0, max, bytes, available)?;
-        Ok(())
+        let _pool = keep_pool(model.device());
+        run().map_err(|error| self.shortage_error(error, p.ids.len(), 0, bytes))
     }
 }
 

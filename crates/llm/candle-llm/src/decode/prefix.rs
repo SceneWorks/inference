@@ -136,6 +136,28 @@ impl PrefixEntry {
         }
     }
 
+    /// The address and the bytes of every tensor of a K/V entry, its draft's included.
+    #[cfg(test)]
+    fn addresses_for_test(&self) -> Vec<(usize, usize)> {
+        let PrefixEntry::Kv {
+            layers,
+            block_draft,
+            ..
+        } = self
+        else {
+            return Vec::new();
+        };
+        let target = layers.iter().flatten().flat_map(|(k, v)| [k, v]);
+        let draft = block_draft
+            .iter()
+            .flat_map(|d| d.keys.iter().chain(&d.values));
+        let of = |t| crate::primitives::kv_cache::storage_address(t).unwrap();
+        target
+            .chain(draft)
+            .map(|t| (of(t), tensor_bytes(t)))
+            .collect()
+    }
+
     /// Attach an optional [`BlockDraftPrefixSnapshot`] to a KV or hybrid entry.
     pub fn with_block_draft(self, draft: Option<BlockDraftPrefixSnapshot>) -> Self {
         match self {
@@ -332,7 +354,7 @@ fn restore_kv(cache: &mut dyn KvCache, entry: &PrefixEntry, len: usize) -> Resul
 /// The parts of [`PrefixSnapshot::snapshot`], for a prefill whose layers do not reach `len`
 /// together.
 impl StepKvCache {
-    /// A copy of the first `len` positions of `layer`, which has written exactly those.
+    /// A copy of the first `len` positions of `layer`.
     pub(crate) fn snapshot_layer(
         &self,
         layer: usize,
@@ -343,7 +365,7 @@ impl StepKvCache {
             .transpose()
     }
 
-    /// The snapshot at `len` from the [`Self::snapshot_layer`] of every layer.
+    /// The snapshot at `len` from a copy of every layer.
     pub(crate) fn snapshot_of(
         &self,
         layers: Vec<Option<(Tensor, Tensor)>>,
@@ -1404,7 +1426,11 @@ impl PrefixCache {
             PrefixEntry::Kv { .. } => PrefixReuse::AnyPrefix,
             PrefixEntry::Hybrid { .. } => PrefixReuse::WholeEntry,
         };
-        self.store.insert_with_meta_for_adapter(
+        #[cfg(test)]
+        let mut addresses = None;
+        #[cfg(test)]
+        crate::glimmer_witness::update(|_| addresses = Some(entry.addresses_for_test()));
+        let out = self.store.insert_with_meta_for_adapter(
             adapter_key,
             tokens,
             reuse,
@@ -1412,7 +1438,12 @@ impl PrefixCache {
             entry,
             kind,
             protected,
-        )
+        );
+        #[cfg(test)]
+        if out.stored {
+            crate::glimmer_witness::update(|c| c.stored.extend(addresses));
+        }
+        out
     }
 
     #[cfg(test)]
@@ -1459,6 +1490,15 @@ impl Boundary {
     /// Whether this boundary is protected from unprotected eviction.
     pub fn is_protected(&self) -> bool {
         self.protected
+    }
+
+    /// The decoder's stored K/V.
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) fn tensors_for_test(&self) -> impl Iterator<Item = &Tensor> {
+        let PrefixEntry::Kv { layers, .. } = &self.entry else {
+            panic!("expected K/V")
+        };
+        layers.iter().flatten().flat_map(|(k, v)| [k, v])
     }
 }
 

@@ -756,6 +756,24 @@ impl MmapedSafetensors {
         tensors.into_iter().flatten().collect()
     }
 
+    /// [`Self::tensors`] shard by shard, those of a shard in the order of its file. The index of a
+    /// file is a hash map, so [`Self::tensors`] returns them in another order every time.
+    pub fn tensors_in_file_order(&self) -> Vec<(String, st::TensorView<'_>)> {
+        let mapped = self.safetensors.iter().map(|s| s.get().0.tensors());
+        let owned = self.owned.iter().map(BufferedSafetensors::tensors);
+        mapped
+            .chain(owned)
+            .flat_map(|mut shard| {
+                // An empty tensor starts where the next one does.
+                shard.sort_by(|(a, x), (b, y)| {
+                    let start = |v: &st::TensorView<'_>| (v.data().as_ptr() as usize, v.data().len());
+                    start(x).cmp(&start(y)).then_with(|| a.cmp(b))
+                });
+                shard
+            })
+            .collect()
+    }
+
     pub fn get(&self, name: &str) -> Result<st::TensorView<'_>> {
         let index = match &self.routing {
             None => 0,

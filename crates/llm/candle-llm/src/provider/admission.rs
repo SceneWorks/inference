@@ -2112,50 +2112,7 @@ pub(super) fn request_available_memory(device: &Device) -> CoreResult<u64> {
     let capacity = if device.is_cuda() {
         #[cfg(feature = "cuda")]
         {
-            // Candle frees asynchronous allocations on this device's stream. Complete those frees
-            // before sampling the pool so admission observes the reusable post-load/request state.
-            sync_device(device).map_err(|e| to_core(e.into()))?;
-            device.as_cuda_device().ok().and_then(|d| {
-                let stream = d.cuda_stream();
-                let context = stream.context();
-                // Graph allocations use a separate allocator from the ordinary async pool.
-                // Recover idle graph reservations after the synchronization above, including
-                // captures abandoned on an earlier error/demotion path. Crediting the ordinary
-                // pool alone can otherwise refuse a fresh chat while its VRAM is reclaimable.
-                use candle_core::cuda_backend::cudarc::driver::sys;
-                context.bind_to_thread().ok()?;
-                let mut graph_reserved = 0_u64;
-                // SAFETY: the live context is bound, the device belongs to it and the out
-                // pointer is a u64 as required by the graph-memory attribute.
-                let graph_status = unsafe {
-                    sys::cuDeviceGetGraphMemAttribute(
-                        context.cu_device(),
-                        sys::CUgraphMem_attribute::CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT,
-                        (&mut graph_reserved as *mut u64).cast(),
-                    )
-                };
-                // SAFETY: all work on this stream was synchronized above; CUDA releases only
-                // unused graph memory, preserving allocations used by any other live launch.
-                let trim_status = unsafe { sys::cuDeviceGraphMemTrim(context.cu_device()) };
-                if trim_status != sys::CUresult::CUDA_SUCCESS {
-                    tracing::warn!(
-                        ?trim_status,
-                        "Could not reclaim unused CUDA graph memory before admission"
-                    );
-                }
-                let memory = candle_quant_kernels::cuda_mempool::device_memory(device)?;
-                tracing::debug!(
-                    event = "llm_cuda_memory_admission",
-                    driver_free_bytes = memory.driver_free,
-                    device_total_bytes = memory.total,
-                    async_pool_reserved_bytes = memory.pool.map(|(reserved, _)| reserved),
-                    async_pool_used_bytes = memory.pool.map(|(_, used)| used),
-                    graph_reserved_before_trim_bytes =
-                        (graph_status == sys::CUresult::CUDA_SUCCESS).then_some(graph_reserved),
-                    usable_bytes = memory.usable,
-                );
-                Some(memory.usable)
-            })
+            settled_memory(device)?.map(|memory| memory.usable)
         }
         #[cfg(not(feature = "cuda"))]
         {
@@ -2165,6 +2122,167 @@ pub(super) fn request_available_memory(device: &Device) -> CoreResult<u64> {
         core_llm::available_host_memory_bytes()
     };
     core_llm::effective_memory_budget(capacity, load_memory_budget()?)
+}
+
+/// Wait for a CUDA device, hand back unused graph memory and read what there is. `None` when the
+/// driver does not say.
+#[cfg(feature = "cuda")]
+fn settled_memory(
+    device: &Device,
+) -> CoreResult<Option<candle_quant_kernels::cuda_mempool::DeviceMemory>> {
+    // Candle frees asynchronous allocations on this device's stream. Complete those frees
+    // before sampling the pool so admission observes the reusable post-load/request state.
+    sync_device(device).map_err(|e| to_core(e.into()))?;
+    Ok(device.as_cuda_device().ok().and_then(|d| {
+        let stream = d.cuda_stream();
+        let context = stream.context();
+        // Graph allocations use a separate allocator from the ordinary async pool.
+        // Recover idle graph reservations after the synchronization above, including
+        // captures abandoned on an earlier error/demotion path. Crediting the ordinary
+        // pool alone can otherwise refuse a fresh chat while its VRAM is reclaimable.
+        use candle_core::cuda_backend::cudarc::driver::sys;
+        context.bind_to_thread().ok()?;
+        let mut graph_reserved = 0_u64;
+        // SAFETY: the live context is bound, the device belongs to it and the out
+        // pointer is a u64 as required by the graph-memory attribute.
+        let graph_status = unsafe {
+            sys::cuDeviceGetGraphMemAttribute(
+                context.cu_device(),
+                sys::CUgraphMem_attribute::CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT,
+                (&mut graph_reserved as *mut u64).cast(),
+            )
+        };
+        // SAFETY: all work on this stream was synchronized above; CUDA releases only
+        // unused graph memory, preserving allocations used by any other live launch.
+        let trim_status = unsafe { sys::cuDeviceGraphMemTrim(context.cu_device()) };
+        if trim_status != sys::CUresult::CUDA_SUCCESS {
+            tracing::warn!(
+                ?trim_status,
+                "Could not reclaim unused CUDA graph memory before admission"
+            );
+        }
+        let memory = candle_quant_kernels::cuda_mempool::device_memory(device)?;
+        tracing::debug!(
+            event = "llm_cuda_memory_admission",
+            driver_free_bytes = memory.driver_free,
+            device_total_bytes = memory.total,
+            async_pool_reserved_bytes = memory.pool.map(|(reserved, _)| reserved),
+            async_pool_used_bytes = memory.pool.map(|(_, used)| used),
+            graph_reserved_before_trim_bytes =
+                (graph_status == sys::CUresult::CUDA_SUCCESS).then_some(graph_reserved),
+            usable_bytes = memory.usable,
+        );
+        Some(memory)
+    }))
+}
+
+/// The memory that a Glimmer request may count on, and what evictions can make of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct DriverMemory {
+    /// What the driver has, after the pool has handed back the idle memory that it can. What stays idle
+    /// lies in blocks that live tensors hold, and a request may not find it large enough.
+    pub available: u64,
+    /// The most that `available` can become if every stored prefix goes.
+    pub most: u64,
+    /// Whether `available` can rise by all that is stored.
+    pub rises: bool,
+}
+
+#[cfg(any(test, feature = "cuda"))]
+impl DriverMemory {
+    /// From what the driver has and what is `usable` with the idle memory, for `stored` bytes of
+    /// prefixes. The pool hands nothing back while another request runs, so then it is not
+    /// `released`, and evictions add nothing that the driver could give.
+    ///
+    /// An operational `budget` caps what a request may count on. Evicted prefixes do not raise it:
+    /// otherwise whether a request fits the budget would depend on what earlier ones left behind.
+    pub(super) fn new(
+        driver_free: u64,
+        usable: u64,
+        released: bool,
+        stored: u64,
+        budget: Option<u64>,
+    ) -> CoreResult<Self> {
+        let capped = |bytes| core_llm::effective_memory_budget(Some(bytes), budget);
+        // The blocks of the prefixes hold no more than the prefixes and all idle memory.
+        let most = if released && stored > 0 {
+            usable.max(driver_free).saturating_add(stored)
+        } else {
+            driver_free
+        };
+        let (available, most) = (capped(driver_free)?, capped(most)?);
+        Ok(Self {
+            available,
+            most,
+            rises: most >= available.saturating_add(stored),
+        })
+    }
+}
+
+/// Read [`DriverMemory`] for a decoder on `devices`: the least of them, as in
+/// [`request_available_memory_for_devices`].
+#[cfg(feature = "cuda")]
+pub(super) fn driver_memory(devices: &[Device], stored: u64) -> CoreResult<DriverMemory> {
+    let mut least: Option<DriverMemory> = None;
+    for device in devices {
+        let released = candle_quant_kernels::cuda_mempool::release_unkept(device);
+        let memory = settled_memory(device)?.ok_or_else(|| {
+            CoreError::InvalidRequest("request admission could not read the CUDA memory".into())
+        })?;
+        #[cfg(test)]
+        let memory = on_small_card(memory);
+        let budget = load_memory_budget()?;
+        let (free, usable) = (memory.driver_free, memory.usable);
+        let read = DriverMemory::new(free, usable, released, stored, budget)?;
+        #[cfg(test)]
+        crate::glimmer_witness::update(|c| c.readings.push((read.available, memory)));
+        least = Some(least.map_or(read, |least| DriverMemory {
+            available: least.available.min(read.available),
+            most: least.most.min(read.most),
+            rises: least.rises && read.rises,
+        }));
+    }
+    least.ok_or_else(|| CoreError::Load("no devices available for memory admission".into()))
+}
+#[cfg(not(feature = "cuda"))]
+pub(super) fn driver_memory(_: &[Device], _: u64) -> CoreResult<DriverMemory> {
+    Err(CoreError::Load("no CUDA support in this build".into()))
+}
+
+#[cfg(all(test, feature = "cuda"))]
+thread_local! {
+    static SMALL_CARD: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` as if its device had `bytes` in all and only the pool of this process on it, for the
+/// readings of [`driver_memory`] on this thread. What other processes take does not change them.
+#[cfg(all(test, feature = "cuda"))]
+pub(super) fn with_small_card<R>(bytes: u64, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SMALL_CARD.set(self.0);
+        }
+    }
+    let _restore = Restore(SMALL_CARD.replace(Some(bytes)));
+    f()
+}
+
+#[cfg(all(test, feature = "cuda"))]
+fn on_small_card(
+    memory: candle_quant_kernels::cuda_mempool::DeviceMemory,
+) -> candle_quant_kernels::cuda_mempool::DeviceMemory {
+    let Some(total) = SMALL_CARD.get() else {
+        return memory;
+    };
+    let (reserved, used) = memory.pool.unwrap();
+    let driver_free = total.saturating_sub(reserved);
+    candle_quant_kernels::cuda_mempool::DeviceMemory {
+        driver_free,
+        total,
+        usable: driver_free + (reserved - used),
+        ..memory
+    }
 }
 
 /// Available memory across all devices backing a decoder (`min(avail_0, avail_1)` under TP=2 so

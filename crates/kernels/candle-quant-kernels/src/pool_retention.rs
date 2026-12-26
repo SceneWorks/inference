@@ -1,5 +1,5 @@
-//! When a device's memory pool keeps freed memory across device waits, and how much memory that
-//! leaves for others. `cuda_mempool` applies both to the CUDA driver, and the tests to a stand-in.
+//! When a device's memory pool keeps freed memory across device waits, when it reuses freed memory
+//! without regard to how far the GPU is, and how much memory that leaves for others. `cuda_mempool` applies both to the CUDA driver, and the tests to a stand-in.
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -21,7 +21,27 @@ pub(crate) trait Pool {
     fn set_threshold(&self, bytes: u64) -> bool;
     /// Wait for the device, so that memory freed before now can go back to the driver.
     fn synchronize(&self) -> bool;
-    fn trim(&self);
+    /// Whether the driver took the call.
+    fn trim(&self) -> bool;
+    /// Whether the pool looks for frees that the GPU has already reached.
+    fn opportunistic(&self) -> Option<bool>;
+    fn set_opportunistic(&self, on: bool) -> bool;
+}
+
+/// Hand back the memory that earlier work freed. A wait has to come first, because the driver keeps
+/// memory whose last use it has not seen end. `false` when either call fails.
+pub(crate) fn release_idle(pool: &impl Pool) -> bool {
+    let waited = pool.synchronize();
+    pool.trim() && waited
+}
+
+/// [`release_idle`], but trim only while no scope in `open` keeps the memory of this device: a request
+/// that is running counts on it. `false` when nothing was handed back.
+pub(crate) fn release_unkept(pool: &impl Pool, open: &Open) -> bool {
+    let waited = pool.synchronize();
+    // Locked until after the trim, so that no scope opens in between.
+    let scopes = open.lock().unwrap_or_else(|e| e.into_inner());
+    !scopes.contains_key(&pool.device()) && pool.trim() && waited
 }
 
 /// The open scopes of each device: how many, and the threshold that the first one found.
@@ -86,6 +106,47 @@ impl<P: Pool> Drop for Retention<P> {
     }
 }
 
+/// The open scopes of each device without opportunistic reuse: how many, and whether the first one
+/// found it on.
+pub(crate) type OpenOrdered = Mutex<BTreeMap<usize, (usize, bool)>>;
+
+pub(crate) struct Ordered<P: Pool> {
+    pool: P,
+    open: &'static OpenOrdered,
+}
+
+impl<P: Pool> Ordered<P> {
+    /// `None`, with nothing changed, when the driver refuses.
+    pub(crate) fn begin(pool: P, open: &'static OpenOrdered) -> Option<Self> {
+        let mut scopes = open.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((count, _)) = scopes.get_mut(&pool.device()) {
+            *count += 1;
+        } else {
+            let found = pool.opportunistic()?;
+            if !pool.set_opportunistic(false) {
+                return None;
+            }
+            scopes.insert(pool.device(), (1, found));
+        }
+        drop(scopes);
+        Some(Self { pool, open })
+    }
+}
+
+impl<P: Pool> Drop for Ordered<P> {
+    fn drop(&mut self) {
+        let mut scopes = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((count, found)) = scopes.get_mut(&self.pool.device()) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            self.pool.set_opportunistic(*found);
+            scopes.remove(&self.pool.device());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,6 +161,7 @@ mod tests {
         idle: u64,
         waits: usize,
         trims: usize,
+        opportunistic: bool,
         refuse: bool,
     }
 
@@ -148,10 +210,54 @@ mod tests {
             state.idle = (state.idle + freed).min(state.threshold);
             true
         }
-        fn trim(&self) {
+        fn trim(&self) -> bool {
             let mut state = self.state.lock().unwrap();
+            if state.refuse {
+                return false;
+            }
             state.trims += 1;
             state.idle = 0;
+            true
+        }
+        fn opportunistic(&self) -> Option<bool> {
+            Some(self.state.lock().unwrap().opportunistic)
+        }
+        fn set_opportunistic(&self, on: bool) -> bool {
+            let mut state = self.state.lock().unwrap();
+            if !state.refuse {
+                state.opportunistic = on;
+            }
+            !state.refuse
+        }
+    }
+
+    #[test]
+    fn opportunistic_reuse_returns_with_the_last_scope() {
+        for found in [true, false] {
+            let fake = Fake::default();
+            fake.set_opportunistic(found);
+            let open: &'static OpenOrdered = Box::leak(Box::default());
+            let begin = || Ordered::begin(fake.clone(), open);
+            // The first opened ends first, and one that panics ends too.
+            let (first, last) = (begin().unwrap(), begin().unwrap());
+            let panicked = std::panic::catch_unwind(|| {
+                let _scope = begin();
+                panic!("request");
+            });
+            assert!(panicked.is_err());
+            drop(first);
+            assert_eq!(fake.opportunistic(), Some(false), "one is still open");
+            drop(last);
+            assert_eq!(fake.opportunistic(), Some(found));
+            // The next scope reads the setting afresh.
+            fake.set_opportunistic(!found);
+            drop(begin().unwrap());
+            assert_eq!(fake.opportunistic(), Some(!found));
+
+            fake.state.lock().unwrap().refuse = true;
+            assert!(begin().is_none());
+            assert!(open.lock().unwrap().is_empty());
+            assert_eq!(fake.opportunistic(), Some(!found));
         }
     }
 
@@ -245,6 +351,43 @@ mod tests {
             drop(ends_last);
             assert_eq!(first.released(), !poisoned);
         }
+    }
+
+    /// Inside a scope too, where a wait alone keeps what was freed.
+    #[test]
+    fn idle_memory_goes_back_only_after_a_wait() {
+        let (fake, open) = (Fake::default(), open());
+        let kept = Retention::begin(fake.clone(), open).unwrap();
+        fake.free(7);
+        assert!(release_idle(&fake));
+        let state = fake.state.lock().unwrap();
+        assert_eq!((state.pending, state.idle), ([0, 0], 0));
+        drop(state);
+        fake.state.lock().unwrap().refuse = true;
+        assert!(!release_idle(&fake), "the driver refused the trim");
+        drop(kept);
+    }
+
+    /// Admission hands idle memory back, but not that of a request that is running.
+    #[test]
+    fn idle_memory_stays_while_a_scope_keeps_it() {
+        let (fake, open) = (Fake::default(), open());
+        fake.set_threshold(9);
+        fake.free(7);
+        assert!(release_unkept(&fake, open));
+        assert_eq!(fake.state.lock().unwrap().idle, 0);
+
+        let kept = Retention::begin(fake.clone(), open).unwrap();
+        fake.free(5);
+        assert!(!release_unkept(&fake, open));
+        let state = |fake: &Fake| {
+            let state = fake.state.lock().unwrap();
+            (state.pending, state.idle)
+        };
+        assert_eq!(state(&fake), ([0, 0], 5));
+        drop(kept);
+        assert!(release_unkept(&fake, open));
+        assert_eq!(fake.state.lock().unwrap().idle, 0);
     }
 
     #[test]

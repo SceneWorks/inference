@@ -8,7 +8,13 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-/// Exact, backend-neutral evidence for request admission that failed before native allocation.
+/// Exact, backend-neutral evidence for a request that ended because memory was short: admission
+/// refused it before native allocation, or, with [`mid_request`](Self::mid_request), an allocation
+/// failed after admission.
+///
+/// Candle returns the second kind for Glimmer with streamed layers when CUDA has no memory for an
+/// allocation. The client has received nothing if that happens in the prefill. If it happens while
+/// decoding, tokens may already have been sent, and a repeated request sends them again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequestResourceExhausted {
     /// Actual prompt tokens after template rendering and visual expansion.
@@ -19,12 +25,24 @@ pub struct RequestResourceExhausted {
     pub max_context_tokens: usize,
     /// Checked native workspace estimate for this request.
     pub required_bytes: u64,
-    /// Fresh observed capacity after applying the operational cap.
+    /// Fresh observed capacity after applying the operational cap. With `mid_request` it is read
+    /// after the failure and may exceed `required_bytes`: free memory can be in pieces that are too
+    /// small, and other work can have returned memory since.
     pub available_bytes: u64,
+    /// Whether a device allocation failed after admission. Any other limit, a full K/V cache at a
+    /// decode step too, has `false`.
+    pub mid_request: bool,
 }
+
+/// What a request shows whose memory ran out while it was running. It names no figures: the memory
+/// that is free after the failure does not explain it.
+const MID_REQUEST: &str = "the device ran out of memory while the request was running, after its memory estimate had been accepted; try again, close other programs that use the device, or reduce prompt/media length or max_new_tokens";
 
 impl std::fmt::Display for RequestResourceExhausted {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.mid_request {
+            return formatter.write_str(MID_REQUEST);
+        }
         write!(
             formatter,
             "request requires an estimated {} bytes of native workspace but only {} bytes are available; reduce prompt/media length or max_new_tokens",
@@ -122,8 +140,9 @@ pub enum Error {
     #[error("invalid request: {0}")]
     InvalidRequest(String),
 
-    /// An architecturally valid request exceeded the measured preallocation memory budget.
-    #[error("invalid request: {0}")]
+    /// An architecturally valid request exceeded the measured preallocation memory budget, or the
+    /// memory ran out while it was running ([`RequestResourceExhausted::mid_request`]).
+    #[error("{prefix}{0}", prefix = if .0.mid_request { "" } else { "invalid request: " })]
     RequestResourceExhausted(RequestResourceExhausted),
 
     /// A requested capability is genuinely unsupported (keep typed; do not stringify).
@@ -211,7 +230,7 @@ impl From<&str> for Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{with_load_failure_fence, Error};
+    use super::{with_load_failure_fence, Error, RequestResourceExhausted};
     use std::cell::Cell;
 
     struct PartialTensors<'a>(&'a Cell<bool>);
@@ -282,6 +301,30 @@ mod tests {
             assert!(
                 matches!(&failure.synchronization, Error::Io(e) if e.to_string() == "device lost")
             );
+        }
+    }
+
+    #[test]
+    fn a_shortage_of_an_admitted_request_is_not_called_invalid() {
+        for available_bytes in [1, 100] {
+            let refused = RequestResourceExhausted {
+                prompt_tokens: 80,
+                max_new_tokens: 16,
+                max_context_tokens: 128,
+                required_bytes: 50,
+                available_bytes,
+                mid_request: false,
+            };
+            let text = Error::RequestResourceExhausted(refused).to_string();
+            assert!(text.starts_with("invalid request: request requires an estimated 50 bytes"));
+            let short = RequestResourceExhausted {
+                mid_request: true,
+                ..refused
+            };
+            let text = Error::RequestResourceExhausted(short).to_string();
+            assert!(text.starts_with("the device ran out of memory while the request was running"));
+            // No figures, which could contradict it.
+            assert!(!text.contains(|c: char| c.is_ascii_digit()), "{text}");
         }
     }
 

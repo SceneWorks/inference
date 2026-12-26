@@ -60,7 +60,8 @@ PHASE_NOTES = ('Split runs add two device waits per decoded KV tile, so kv_tiles
                'A request keeps the memory that it frees until it ends. The released runs hand it back to the driver at every device wait, '
                'as before. The full runs start with as much idle memory in the pool as the request is priced at. The others start with an empty pool.',
                'request_bytes is the most that the pool held for the request, unused parts included, and live_bytes the most that was in use. '
-               'price_covers_pool compares request_bytes with the price that admits the request and with the prefix cache.',
+               'price_covers_pool compares new_bytes, what the pool took from the driver, with the price that admits the request and with the '
+               'prefix cache. price_covers_pool_with_idle compares request_bytes, as admission did when it counted idle memory as available.',
                'The state after a request is read before anything waits. released_by_wait_bytes is what a wait then still handed back.')
 # The pool probe (SW-7688): the most tokens of each lane's answer. More than one lane makes a group.
 POOL_CASES = [dict(case='long_answer', max_new_tokens=[2048]), dict(case='shrinking_group', max_new_tokens=[16, 128, 256]),
@@ -73,6 +74,8 @@ POLICIES = {
     'glimmer-draft-native-kernel-probe-w8a16-gpu1-v1':
         (1, 'candle_q8', 'w8a16-bf16kv', 'bf16', [*DENSE, *Q8, MLP+'down_proj.weight', 'lm_head.weight']),
     'glimmer-draft-native-kernel-probe-nvfp4kv-gpu1-v1': (1, 'nvfp4', 'mixed-nvfp4kv', 'nvfp4', []),
+    'glimmer-draft-native-kernel-probe-bf16-gpu0-v1':
+        (0, 'bf16', 'native-bf16kv', 'bf16', [*DENSE, MLP+'gate_proj.weight', MLP+'down_proj.weight', 'lm_head.weight']),
 }
 # The packed probe (SW-7688): the loaded model's own products and its packed global cache.
 PACKED_POLICIES = {
@@ -359,8 +362,9 @@ def read_pool(value, extra):
     # Idle memory at the start serves the request before the pool grows.
     used = value['peak_bytes']-value['held_bytes']+value['idle_bytes']
     # A full pool holds the priced bytes from the start, whatever the request uses.
-    covers = None if value.get('start') == 'full' else used <= value['price_bytes']+value['prefix_bytes']
-    return dict(value, request_bytes=used, price_covers_pool=covers)
+    covers = lambda taken: None if value.get('start') == 'full' else taken <= value['price_bytes']+value['prefix_bytes']
+    new = value['peak_bytes']-value['held_bytes']
+    return dict(value, request_bytes=used, new_bytes=new, price_covers_pool=covers(new), price_covers_pool_with_idle=covers(used))
 
 
 def read_ended(value, extra):

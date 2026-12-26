@@ -9911,6 +9911,7 @@ impl LlamaProvider {
                                         )
                                     })?,
                                     core_llm::RequestResourceExhausted {
+                                        mid_request: false,
                                         prompt_tokens: admitted_prompt,
                                         max_new_tokens: req.max_new_tokens,
                                         max_context_tokens: self

@@ -118,14 +118,26 @@ pub fn select_device() -> Result<Device> {
 /// the BF16 projections retained by packed builds. Both CUDA stream choices
 /// construct a fresh cuBLAS handle. Set it once before cloning the device.
 /// Never change a borrowed device or the backend's process-wide GEMM flags.
+///
+/// Idle pool memory goes back first, so that the weights do not land between what earlier work
+/// freed.
 pub(crate) fn select_glimmer_device() -> Result<Device> {
     let device = select_device()?;
     #[cfg(feature = "cuda")]
     if let Device::Cuda(cuda) = &device {
         bind_glimmer_context(cuda)?;
         configure_glimmer_handle(&cuda.cublas_handle())?;
+        release_idle_memory(&device);
     }
     Ok(device)
+}
+
+/// Hand the memory that earlier work freed back to the driver, before a model is loaded.
+#[cfg(feature = "cuda")]
+pub(crate) fn release_idle_memory(device: &Device) {
+    if !candle_quant_kernels::cuda_mempool::release_idle(device) {
+        tracing::warn!("could not hand idle CUDA memory back before loading a model");
+    }
 }
 
 /// One stream-local buffer per W8A16 model, shared across all decoder,
@@ -559,6 +571,34 @@ mod tests {
             None => std::env::remove_var(CUDA_STREAM_ENV),
         }
         assert_eq!(second, first, "the cached value, not a re-read");
+    }
+
+    /// Two threads of one test load a model each, so both open a device at the same time.
+    #[test]
+    fn threads_that_share_the_cuda_test_lock_do_not_wait_for_it() {
+        use crate::decode::graph::{hold_cuda_test_lock, share_cuda_test_lock, try_cuda_test_lock};
+        use std::sync::mpsc::channel;
+        hold_cuda_test_lock();
+        let (opened, all_opened) = channel();
+        let (finish, finished): (Vec<_>, Vec<_>) = (0..2).map(|_| channel::<()>()).unzip();
+        for finished in finished {
+            let opened = opened.clone();
+            std::thread::spawn(move || {
+                share_cuda_test_lock();
+                hold_cuda_test_lock();
+                opened.send(()).unwrap();
+                // Neither ends before both have it.
+                let _ = finished.recv();
+            });
+        }
+        for _ in 0..2 {
+            let opened = all_opened.recv_timeout(std::time::Duration::from_secs(60));
+            opened.expect("a thread waits for the lock of its test");
+        }
+        drop(finish);
+        // The lock itself still keeps every other thread out.
+        let other = std::thread::spawn(|| try_cuda_test_lock().is_some());
+        assert!(!other.join().unwrap());
     }
 
     /// sc-24140 feature-end review: a unit test opens a CUDA device only through `select_device`

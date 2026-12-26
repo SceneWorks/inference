@@ -213,6 +213,7 @@ fn measure_case_inner(
                 .checked_add(evidence.max_new_tokens as usize)
                 .is_some_and(|total| total <= evidence.max_context_tokens);
             let valid = events.is_empty()
+                && !evidence.mid_request
                 && evidence.prompt_tokens > 0
                 && evidence.max_new_tokens == case.request.max_new_tokens
                 && evidence.max_context_tokens
@@ -1246,6 +1247,7 @@ mod tests {
         required_bytes: u64,
         available_bytes: u64,
         emit_before_error: bool,
+        mid_request: bool,
         fail_short: bool,
     }
 
@@ -1283,6 +1285,7 @@ mod tests {
                 }
                 return Err(core_llm::Error::RequestResourceExhausted(
                     core_llm::RequestResourceExhausted {
+                        mid_request: self.mid_request,
                         prompt_tokens: self.prompt_tokens,
                         max_new_tokens: request.max_new_tokens,
                         max_context_tokens: self.inner.descriptor.capabilities.max_context_tokens,
@@ -1308,6 +1311,7 @@ mod tests {
             required_bytes: 200,
             available_bytes: 100,
             emit_before_error: false,
+            mid_request: false,
             fail_short: false,
         }
     }
@@ -1361,6 +1365,12 @@ mod tests {
             "failed"
         );
         provider.emit_before_error = false;
+        provider.mid_request = true;
+        assert_eq!(
+            measure_context_with_recovery(&provider, &selected[1], &selected)["status"],
+            "failed"
+        );
+        provider.mid_request = false;
         provider.fail_short = true;
         let record = measure_context_with_recovery(&provider, &selected[1], &selected);
         assert_eq!(record["status"], "resource_declined");

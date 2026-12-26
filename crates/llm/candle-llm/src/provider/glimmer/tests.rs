@@ -10,6 +10,8 @@ mod draft_source;
 #[cfg(test)]
 mod lora_layers;
 mod streamed;
+#[cfg(feature = "cuda")]
+mod streamed_price;
 
 fn config() -> ModelConfig {
     ModelConfig::from_json(
@@ -19,6 +21,145 @@ fn config() -> ModelConfig {
         .unwrap(),
     )
     .unwrap()
+}
+
+/// Reads the source, because it takes a CUDA device. A load gives back idle memory before it reads
+/// any weight, so the device that it selects has already done that.
+#[test]
+fn glimmer_loads_give_idle_memory_back_first() {
+    let source = include_str!("../../device.rs");
+    let select = "pub(crate) fn select_glimmer_device() -> Result<Device> {";
+    let body = source.split_once(select).unwrap().1;
+    let body = body.split_once("\n}\n").unwrap().0;
+    assert_eq!(body.matches("release_idle_memory(&device);").count(), 1);
+    let loads = include_str!("../../provider.rs");
+    assert_eq!(loads.matches("select_glimmer_device()").count(), 1);
+}
+
+/// Prefixes of 14 units lie two to a block of 33, so the device gets less back than admission counts
+/// after the first eviction, and more after the last. Admission evicts, then gives up the snapshot,
+/// and refuses only what an empty cache would not hold. It evicts nothing when that cannot help.
+#[test]
+fn admission_measures_what_an_eviction_gives_back() {
+    use core_llm::prefix::{PrefixReuse, PrefixStore};
+    const BLOCK: u64 = 33;
+    let boundary = PlannedBoundary {
+        position: 256,
+        kind: PrefixKind::Conversation,
+        protected: false,
+    };
+    let snapshot = [(boundary, 14)];
+    let none = &snapshot[..0];
+    let one = &snapshot[..];
+    // What the reading cannot rise above: nothing, another request that runs, or a budget.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Limit {
+        None,
+        Running,
+        Budget(u64),
+    }
+    use Limit::{Budget, Running};
+    // (needed, taken by another process after the first reading, prefixes, snapshots, limit,
+    // prefixes left, available, whether the snapshot stays)
+    for (required, taken, held, items, limit, left, available, kept) in [
+        (90, 0, 2, none, Limit::None, 2, 100, false),
+        (110, 0, 2, none, Limit::None, 0, 114, false),
+        (104, 20, 1, none, Limit::None, 0, 113, false),
+        (110, 0, 3, none, Limit::None, 2, 114, false),
+        // The first eviction leaves the reading as it is, and the second one raises it.
+        (110, 0, 4, none, Limit::None, 2, 114, false),
+        (86, 0, 1, one, Limit::None, 1, 100, true),
+        (90, 0, 2, one, Limit::None, 0, 114, true),
+        (100, 25, 1, one, Limit::None, 0, 108, false),
+        (130, 0, 2, none, Limit::None, 0, 133, false),
+        (125, 0, 2, one, Limit::None, 0, 128, false),
+        (140, 0, 2, one, Limit::None, 2, 100, false),
+        // The reading never rises.
+        (90, 0, 2, one, Running, 2, 100, false),
+        (86, 0, 2, one, Running, 2, 100, true),
+        (110, 0, 4, one, Running, 4, 100, false),
+        (90, 0, 2, one, Budget(95), 2, 95, false),
+        (110, 0, 4, one, Budget(105), 4, 100, false),
+        // It rises to the budget, which has no room for the snapshot.
+        (104, 0, 4, one, Budget(110), 2, 110, false),
+    ] {
+        let store = std::cell::RefCell::new(PrefixStore::new(1000));
+        for i in 0..held {
+            let stored = store
+                .borrow_mut()
+                .insert(vec![i; 256], PrefixReuse::WholeEntry, 14, ());
+            assert!(stored.stored);
+        }
+        let blocks = |prefixes: usize| BLOCK * prefixes.div_ceil(2) as u64;
+        let all = 100 + blocks(held as usize);
+        let taken = std::cell::Cell::new((0, taken));
+        let budget = match limit {
+            Budget(bytes) => Some(bytes),
+            _ => None,
+        };
+        let measure = || {
+            let (now, later) = taken.get();
+            taken.set((later, later));
+            let stored = store.borrow().resident_bytes();
+            let usable = all - now - stored;
+            let free = if limit == Running {
+                100
+            } else {
+                all - now - blocks(store.borrow().len())
+            };
+            DriverMemory::new(free, usable, limit != Running, stored, budget)
+        };
+        let admit = |available, evict| {
+            let given_up = gives_up(evict, required, items, available);
+            let items = if given_up { none } else { items };
+            let admission = store.borrow_mut().admit_planned(required, items, available);
+            Ok((Default::default(), items.to_vec(), admission))
+        };
+        let drop_all = || store.borrow_mut().clear();
+        let (.., admission) = admit_measured(required, admit, drop_all, measure).unwrap();
+        let got = (
+            store.borrow().len(),
+            admission.admission.available,
+            admission.admission.snapshot,
+        );
+        assert_eq!(got, (left, available, kept), "{required} beside {held}");
+        // What admission relies on after an eviction is there.
+        assert!(left == held as usize || available <= measure().unwrap().available);
+    }
+}
+
+/// Idle memory counts for what an eviction can bring, and never for what is available now.
+#[test]
+fn a_request_counts_on_the_memory_of_the_driver_alone() {
+    let read = |released, stored, budget| {
+        let memory = DriverMemory::new(100, 130, released, stored, budget).unwrap();
+        (memory.available, memory.most, memory.rises)
+    };
+    assert_eq!(read(true, 50, None), (100, 180, true));
+    assert_eq!(read(true, 0, None), (100, 100, true));
+    assert_eq!(read(false, 50, None), (100, 100, false));
+    assert_eq!(read(true, 50, Some(120)), (100, 120, false));
+    assert_eq!(read(true, 50, Some(90)), (90, 90, false));
+    // Counters that contradict each other say that nothing is usable.
+    let memory = DriverMemory::new(100, 0, true, 50, None).unwrap();
+    assert_eq!((memory.available, memory.most), (100, 150));
+}
+
+/// Reads the source, because it takes a CUDA device. Every admission of a Glimmer request reads the
+/// memory through `request_memory` or `admit_glimmer`, which leave idle memory out.
+#[test]
+fn glimmer_requests_count_only_what_the_driver_has() {
+    let glimmer = include_str!("../glimmer.rs");
+    let rule = "if self.architecture == Architecture::Glimmer && self.model.device().is_cuda() {
+            return driver_memory(&devices, 0)";
+    assert!(glimmer.contains(rule));
+    assert!(
+        glimmer.contains("let measure = || driver_memory(&self.model.all_devices(), stored());")
+    );
+    for (source, direct, admitted) in [(glimmer, 1, 1), (include_str!("../generate.rs"), 0, 1)] {
+        assert_eq!(source.matches("request_available_memory").count(), direct);
+        assert_eq!(source.matches("self.admit_glimmer(").count(), admitted);
+    }
 }
 
 /// Reads the source, because opening the scope for real takes a CUDA device and a model. Each entry
@@ -49,6 +190,27 @@ fn glimmer_requests_keep_their_memory_from_before_the_prefill() {
     // No other place prefills a request.
     assert_eq!(source.matches("self.glimmer_prefill(").count(), 1);
     assert_eq!(source.matches("self.glimmer_wave_prefill(").count(), 1);
+    // Except for the logits of a prompt, which one function admits and runs.
+    let inspection = include_str!("../glimmer.rs");
+    let inspection = inspection
+        .split_once("fn glimmer_inspection<T>(")
+        .unwrap()
+        .1;
+    let inspection = inspection.split_once("\n    }\n").unwrap().0;
+    let (_, run) = inspection.split_once("admit_request_memory").unwrap();
+    let words = run.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(words.contains("let _pool = keep_pool(model.device()); run().map_err(|error|"));
+    for (source, work) in [
+        (include_str!("../../provider.rs"), "self.glimmer_prefill("),
+        (
+            include_str!("../sequence_logits.rs"),
+            "self.glimmer_embeds(",
+        ),
+    ] {
+        let (before, after) = source.split_once("self.glimmer_inspection(").unwrap();
+        assert!(!before.contains(work) && after.contains(work), "{work}");
+        assert!(!after.contains("self.glimmer_inspection("));
+    }
 }
 
 #[test]
@@ -544,17 +706,17 @@ fn glimmer_tiles_do_not_depend_on_the_prefix_cache() {
     println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::glimmer_tiles_do_not_depend_on_the_prefix_cache");
 }
 
-/// Three local layers of the shipped model, but with this window, and a global one.
-fn four_layers(window: usize) -> ModelConfig {
+/// The first layers of the shipped model, but with this window. The fourth is global.
+fn first_layers(count: usize, window: usize) -> ModelConfig {
     let mut cfg = config();
-    cfg.num_layers = 4;
-    let schedule = serde_json::json!({"sliding_window": window, "layer_types": [
-        "sliding_attention", "sliding_attention", "sliding_attention", "full_attention"
-    ]});
+    cfg.num_layers = count;
+    let mut types = vec!["sliding_attention"; count];
+    types[3] = "full_attention";
+    let schedule = serde_json::json!({"sliding_window": window, "layer_types": types});
     cfg.uniform_sliding = core_llm::model_config::UniformSlidingAttention::from_json(
         &schedule,
         Architecture::Glimmer,
-        4,
+        count,
     )
     .unwrap()
     .map(Box::new);
@@ -564,7 +726,7 @@ fn four_layers(window: usize) -> ModelConfig {
 /// The shape and random weights of a small Glimmer decoder: three local layers, whose window of 40
 /// tokens wraps on a long prompt, and a global one.
 fn synthetic() -> (ModelConfig, std::collections::HashMap<String, Tensor>) {
-    let mut cfg = four_layers(40);
+    let mut cfg = first_layers(4, 40);
     cfg.num_heads = 4;
     cfg.head_dim = 16;
     cfg.hidden_size = 64;

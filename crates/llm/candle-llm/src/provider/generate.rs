@@ -1256,7 +1256,7 @@ impl LlamaProvider {
             }
             Ok::<_, CoreError>((plan, items))
         };
-        let available = request_available_memory_for_devices(&self.model.all_devices())?;
+        let available = self.request_memory()?;
         // An on-demand vision encoder is freed right after visual encoding whenever sequential
         // residency is active (`SW-7429`) or a short request cannot keep it beside the decode.
         let sequential_release = self.offload_policy.is_sequential();
@@ -1270,127 +1270,140 @@ impl LlamaProvider {
                 (sequential_release || freed < required).then_some((vision, freed))
             });
         let required = without_tower.map_or(required, |(_, freed)| freed);
-        let (boundary_plan, planned_with_costs, planned_admission) = if prefix_store {
-            let mut prefix = self.prefix_cache();
-            let hit = prefix.peek_for_draft(adapter_key, lookup_prompt, prefix_mtp, glimmer_draft);
-            let match_idx = hit.map(|(idx, _)| idx);
-            let peeked_reused = hit.map_or(0, |(_, len)| len);
-            let budget = prefix.budget_bytes();
-            let include_draft_initial = if glimmer_draft.is_some() {
-                // Never allocate or offer a partial Glimmer checkpoint.
-                true
-            } else if use_block_draft {
-                let (_, probe_items) = build_plan(&prefix, peeked_reused, true)?;
-                !probe_items.iter().any(|&(b, full_bytes)| {
-                    full_bytes > budget
-                        && self
-                            .boundary_snapshot_bytes_for(b, prefix_mtp, false)
-                            .is_some_and(|target_only| target_only <= budget)
-                })
-            } else {
-                false
-            };
-            let (mut plan, mut items) = build_plan(&prefix, peeked_reused, include_draft_initial)?;
-            // Held prefix-cache entries are reclaimable memory (E7): a request that would not fit
-            // evicts them least-recently-used first while pinning the matched hit entry against
-            // optional snapshot eviction.
-            let adm = prefix.admit_planned_for(
-                required,
-                &items,
-                available,
-                PrefixPlannedContext {
-                    prompt: Some(lookup_prompt),
-                    adapter_key,
-                    keep_match: match_idx,
-                    promote_reused: plan.promote_reused,
-                    conversation_reuse: Some(reuse_mode),
-                    conversation_lasts: boundary_candidates.conversation_lasts,
-                },
-            );
-            let after_hit =
-                prefix.peek_for_draft(adapter_key, lookup_prompt, prefix_mtp, glimmer_draft);
-            let reused_after = after_hit.map_or(0, |(_, len)| len);
-            let mut final_adm = if reused_after < peeked_reused {
-                let (new_plan, new_items) =
-                    build_plan(&prefix, reused_after, include_draft_initial)?;
-                plan = new_plan;
-                items = new_items;
-                if !adm.admission.snapshot {
-                    PlannedAdmission {
-                        admission: core_llm::PrefixAdmission {
-                            available: adm.admission.available,
-                            snapshot: false,
-                        },
-                        kept: Vec::new(),
-                        evicted_entries: adm.evicted_entries,
-                        fallback: adm.fallback,
-                    }
+        // Without `evict` it stores only what fits beside the request as it is.
+        let admit = |available: u64, evict: bool| -> CoreResult<glimmer::Admitted> {
+            Ok(if prefix_store {
+                let mut prefix = self.prefix_cache();
+                let hit =
+                    prefix.peek_for_draft(adapter_key, lookup_prompt, prefix_mtp, glimmer_draft);
+                let match_idx = hit.map(|(idx, _)| idx);
+                let peeked_reused = hit.map_or(0, |(_, len)| len);
+                let budget = prefix.budget_bytes();
+                let include_draft_initial = if glimmer_draft.is_some() {
+                    // Never allocate or offer a partial Glimmer checkpoint.
+                    true
+                } else if use_block_draft {
+                    let (_, probe_items) = build_plan(&prefix, peeked_reused, true)?;
+                    !probe_items.iter().any(|&(b, full_bytes)| {
+                        full_bytes > budget
+                            && self
+                                .boundary_snapshot_bytes_for(b, prefix_mtp, false)
+                                .is_some_and(|target_only| target_only <= budget)
+                    })
                 } else {
-                    let second = prefix.admit_planned_for(
-                        required,
-                        &items,
-                        adm.admission.available,
-                        PrefixPlannedContext {
-                            prompt: Some(lookup_prompt),
-                            adapter_key,
-                            keep_match: after_hit.map(|(idx, _)| idx),
-                            promote_reused: plan.promote_reused,
-                            conversation_reuse: Some(reuse_mode),
-                            conversation_lasts: boundary_candidates.conversation_lasts,
-                        },
-                    );
-                    PlannedAdmission {
-                        evicted_entries: adm.evicted_entries.saturating_add(second.evicted_entries),
-                        ..second
-                    }
+                    false
+                };
+                let (mut plan, mut items) =
+                    build_plan(&prefix, peeked_reused, include_draft_initial)?;
+                let given_up = glimmer::gives_up(evict, required, &items, available);
+                if given_up {
+                    (plan, items) = Default::default();
                 }
-            } else {
-                adm
-            };
-            if glimmer_draft.is_none()
-                && include_draft_initial
-                && (!final_adm.admission.snapshot || final_adm.kept.len() < items.len())
-            {
-                let (to_plan, to_items) = build_plan(&prefix, reused_after, false)?;
-                let target_adm = prefix.admit_planned_for(
+                // Held prefix-cache entries are reclaimable memory (E7): a request that would not fit
+                // evicts them least-recently-used first while pinning the matched hit entry against
+                // optional snapshot eviction.
+                let mut adm = prefix.admit_planned_for(
                     required,
-                    &to_items,
-                    final_adm.admission.available,
+                    &items,
+                    available,
                     PrefixPlannedContext {
                         prompt: Some(lookup_prompt),
                         adapter_key,
-                        keep_match: after_hit.map(|(idx, _)| idx),
-                        promote_reused: to_plan.promote_reused,
+                        keep_match: match_idx,
+                        promote_reused: plan.promote_reused,
                         conversation_reuse: Some(reuse_mode),
                         conversation_lasts: boundary_candidates.conversation_lasts,
                     },
                 );
-                if target_adm.admission.snapshot && target_adm.kept.len() >= final_adm.kept.len() {
-                    plan = to_plan;
-                    items = to_items;
-                    final_adm = PlannedAdmission {
-                        evicted_entries: final_adm
-                            .evicted_entries
-                            .saturating_add(target_adm.evicted_entries),
-                        ..target_adm
-                    };
+                if given_up {
+                    adm.fallback = Some(core_llm::PREFIX_NOT_ADMITTED);
                 }
-            }
-            (plan, items, final_adm)
+                let after_hit =
+                    prefix.peek_for_draft(adapter_key, lookup_prompt, prefix_mtp, glimmer_draft);
+                let reused_after = after_hit.map_or(0, |(_, len)| len);
+                let mut final_adm = if reused_after < peeked_reused {
+                    let (new_plan, new_items) =
+                        build_plan(&prefix, reused_after, include_draft_initial)?;
+                    plan = new_plan;
+                    items = new_items;
+                    if !adm.admission.snapshot {
+                        PlannedAdmission {
+                            admission: core_llm::PrefixAdmission {
+                                available: adm.admission.available,
+                                snapshot: false,
+                            },
+                            kept: Vec::new(),
+                            evicted_entries: adm.evicted_entries,
+                            fallback: adm.fallback,
+                        }
+                    } else {
+                        let second = prefix.admit_planned_for(
+                            required,
+                            &items,
+                            adm.admission.available,
+                            PrefixPlannedContext {
+                                prompt: Some(lookup_prompt),
+                                adapter_key,
+                                keep_match: after_hit.map(|(idx, _)| idx),
+                                promote_reused: plan.promote_reused,
+                                conversation_reuse: Some(reuse_mode),
+                                conversation_lasts: boundary_candidates.conversation_lasts,
+                            },
+                        );
+                        PlannedAdmission {
+                            evicted_entries: adm
+                                .evicted_entries
+                                .saturating_add(second.evicted_entries),
+                            ..second
+                        }
+                    }
+                } else {
+                    adm
+                };
+                if glimmer_draft.is_none()
+                    && include_draft_initial
+                    && (!final_adm.admission.snapshot || final_adm.kept.len() < items.len())
+                {
+                    let (to_plan, to_items) = build_plan(&prefix, reused_after, false)?;
+                    let target_adm = prefix.admit_planned_for(
+                        required,
+                        &to_items,
+                        final_adm.admission.available,
+                        PrefixPlannedContext {
+                            prompt: Some(lookup_prompt),
+                            adapter_key,
+                            keep_match: after_hit.map(|(idx, _)| idx),
+                            promote_reused: to_plan.promote_reused,
+                            conversation_reuse: Some(reuse_mode),
+                            conversation_lasts: boundary_candidates.conversation_lasts,
+                        },
+                    );
+                    if target_adm.admission.snapshot
+                        && target_adm.kept.len() >= final_adm.kept.len()
+                    {
+                        plan = to_plan;
+                        items = to_items;
+                        final_adm = PlannedAdmission {
+                            evicted_entries: final_adm
+                                .evicted_entries
+                                .saturating_add(target_adm.evicted_entries),
+                            ..target_adm
+                        };
+                    }
+                }
+                (plan, items, final_adm)
+            } else {
+                glimmer::without_snapshots(self.prefix_cache().reclaim_for(required, available))
+            })
+        };
+        let (boundary_plan, planned_with_costs, planned_admission) = if glimmer.is_some() {
+            let evicted = || self.prefix_cache().stats().evicted;
+            let before = evicted();
+            let mut admitted = self.admit_glimmer(required, admit)?;
+            admitted.2.evicted_entries = (evicted() - before) as u32;
+            admitted
         } else {
-            (
-                core_llm::BoundaryPlan::default(),
-                Vec::new(),
-                PlannedAdmission {
-                    admission: core_llm::PrefixAdmission {
-                        available: self.prefix_cache().reclaim_for(required, available),
-                        snapshot: false,
-                    },
-                    kept: Vec::new(),
-                    evicted_entries: 0,
-                    fallback: None,
-                },
-            )
+            admit(available, true)?
         };
         let keep_prefix = planned_admission.admission.snapshot;
         let kept_boundaries = planned_admission.kept;
@@ -1411,11 +1424,12 @@ impl LlamaProvider {
         } else {
             0
         };
+        let admitted = required.saturating_add(snapshot_bytes);
         if let Err(error) = core_llm::admit_request_memory_with_geometry(
             admitted_prompt,
             req.max_new_tokens,
             self.descriptor.capabilities.max_context_tokens,
-            required.saturating_add(snapshot_bytes),
+            admitted,
             planned_admission.admission.available,
         ) {
             if !flags.small_pieces
@@ -1518,6 +1532,11 @@ impl LlamaProvider {
             }
             return Err(error);
         }
+        #[cfg(test)]
+        crate::glimmer_witness::update(|c| {
+            c.admitted = Some(admitted);
+            c.earlier = self.prefix_cache().resident_bytes();
+        });
         let mut prefix_hit = 0usize;
         let mut checkpoint_telemetry = CheckpointTelemetry {
             evicted_entries: checkpoint_evictions,
@@ -2445,8 +2464,7 @@ impl LlamaProvider {
                             .ok_or_else(|| {
                                 CoreError::InvalidRequest("request memory estimate overflow".into())
                             })?;
-                        let available =
-                            request_available_memory_for_devices(&self.model.all_devices())?;
+                        let available = self.request_memory()?;
                         core_llm::admit_request_memory_with_geometry(
                             m.expanded_ids.len(),
                             req.max_new_tokens,
@@ -2537,6 +2555,8 @@ impl LlamaProvider {
                     (None, None) => {
                         // Text: prefill on top of the longest prefix the cross-turn cache
                         // restores (sc-24437), decode, then keep a copy of the request's KV.
+                        let request_error =
+                            |e| self.shortage_error(e, prompt_len, req.max_new_tokens, admitted);
                         sync_device(model.device()).map_err(|e| to_core(e.into()))?;
                         let capacity = prompt_ids.len().saturating_add(config.max_new_tokens);
                         let mut cache = model
@@ -2544,7 +2564,9 @@ impl LlamaProvider {
                                 capacity + tree_extra_positions(provisioned_drafts, tree_workspace),
                                 provisioned_drafts,
                             )
-                            .map_err(|e| self.request_error(e, prompt_len, req.max_new_tokens))?;
+                            .map_err(|e| {
+                                request_error(self.request_error(e, prompt_len, req.max_new_tokens))
+                            })?;
                         let restore_outcome = if prefix_on && prefix_route {
                             let block_draft_id = block.map(|b| b.model.identity());
                             if let Some(draft_id) = block_draft_id {
@@ -2556,7 +2578,7 @@ impl LlamaProvider {
                                         false,
                                         Some(draft_id),
                                     )
-                                    .map_err(to_core)?
+                                    .map_err(|e| request_error(to_core(e)))?
                             } else {
                                 self.prefix_cache()
                                     .restore_with_diagnostic_for_adapter(
@@ -2565,7 +2587,7 @@ impl LlamaProvider {
                                         lookup_prompt,
                                         false,
                                     )
-                                    .map_err(to_core)?
+                                    .map_err(|e| request_error(to_core(e)))?
                             }
                         } else {
                             PrefixRestoreOutcome {
@@ -2588,7 +2610,8 @@ impl LlamaProvider {
                                 &kept_boundaries,
                                 want_prefill_hidden,
                                 block_proposer.as_mut(),
-                            )?
+                            )
+                            .map_err(request_error)?
                         } else {
                             prefill_restored_with_plan(
                                 stepper,
@@ -2670,7 +2693,9 @@ impl LlamaProvider {
                             tree_rows,
                             adaptive_cfg.clone(),
                         )
-                        .map_err(|e| self.request_error(e, prompt_len, req.max_new_tokens))?;
+                        .map_err(|e| {
+                            request_error(self.request_error(e, prompt_len, req.max_new_tokens))
+                        })?;
                         sync_device(model.device()).map_err(|e| to_core(e.into()))?;
                         phase_prefill = prefill.unwrap_or_else(|| generation_started.elapsed());
                         phase_decode_started =
@@ -4039,7 +4064,7 @@ impl LlamaProvider {
         }
         let mut results = Vec::new();
         let mut admitted: Vec<(usize, bool, Vec<i32>)> = Vec::new();
-        let available = match request_available_memory_for_devices(&self.model.all_devices()) {
+        let available = match self.request_memory() {
             Ok(bytes) => bytes,
             Err(error) => {
                 for &i in indices {
@@ -4341,7 +4366,7 @@ impl LlamaProvider {
                 block_ids: Vec<i32>,
             },
         }
-        let available = match request_available_memory_for_devices(&self.model.all_devices()) {
+        let available = match self.request_memory() {
             Ok(bytes) => bytes,
             Err(error) => {
                 for &i in indices {
@@ -4496,6 +4521,8 @@ impl LlamaProvider {
                     )
                     .is_ok()
                     {
+                        #[cfg(test)]
+                        crate::glimmer_witness::update(|c| c.admitted = Some(required));
                         out.push(cand.clone());
                     }
                 }
@@ -4539,6 +4566,7 @@ impl LlamaProvider {
             if uncancelled_cands.len() < 2 {
                 continue;
             }
+            let vision_ws = uncancelled_cands.iter().map(|c| c.vision_ws).max();
             let wave_drafts = uncancelled_cands
                 .iter()
                 .filter_map(|c| c.assistant_plan.map(|(d, _)| d))
@@ -4613,6 +4641,26 @@ impl LlamaProvider {
                 .collect();
             let is_glimmer = self.architecture == Architecture::Glimmer;
             let _pool = is_glimmer.then(|| glimmer::keep_pool(self.model.device()));
+            // The typed error of one request of a Glimmer wave whose memory was short.
+            let wave_error = |slot: &PreparedSlot<'_>, error| {
+                if !is_glimmer {
+                    return error;
+                }
+                let budget = |slot: &PreparedSlot<'_>| reqs[slot.orig_index].max_new_tokens;
+                let price = glimmer::batch_bytes(
+                    model,
+                    admitted
+                        .iter()
+                        .map(|s| s.expanded_ids.len())
+                        .max()
+                        .unwrap_or(0),
+                    admitted.iter().map(budget).max().unwrap_or(0),
+                    admitted.len(),
+                    vision_ws.unwrap_or(0),
+                );
+                let prompt = slot.expanded_ids.len();
+                self.shortage_error(error, prompt, budget(slot), price.unwrap_or(u64::MAX))
+            };
             let mut masks = Vec::new();
             if is_glimmer {
                 let initialized = admitted.iter().zip(&mut pipelines).try_for_each(
@@ -4766,7 +4814,7 @@ impl LlamaProvider {
                 Err(error) => {
                     let errors = embedded_lane_errors(to_core(error), &cancels);
                     for (slot, err) in admitted.iter().zip(errors) {
-                        results.push((slot.orig_index, Err(err)));
+                        results.push((slot.orig_index, Err(wave_error(slot, err))));
                     }
                     continue;
                 }
@@ -4823,12 +4871,11 @@ impl LlamaProvider {
                 nvfp4_path,
                 on_event,
             );
-            results.extend(
-                finished
-                    .into_iter()
-                    .zip(failed)
-                    .map(|((index, result), failed)| (index, failed.map_or(result, Err))),
-            );
+            results.extend(finished.into_iter().zip(admitted.iter().zip(failed)).map(
+                |((index, result), (slot, failed))| {
+                    (index, failed.map_or(result, |e| Err(wave_error(slot, e))))
+                },
+            ));
         }
         results
     }
@@ -5231,7 +5278,7 @@ impl LlamaProvider {
         if prepared.len() < 2 {
             return results;
         }
-        let available = match request_available_memory_for_devices(&self.model.all_devices()) {
+        let available = match self.request_memory() {
             Ok(bytes) => bytes,
             Err(error) => {
                 for p in &prepared {

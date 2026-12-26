@@ -284,6 +284,7 @@ mod tests {
             gen_core::Error::Canceled
         ));
         let evidence = RequestResourceExhausted {
+            mid_request: false,
             prompt_tokens: 0,
             max_new_tokens: 0,
             max_context_tokens: 0,
