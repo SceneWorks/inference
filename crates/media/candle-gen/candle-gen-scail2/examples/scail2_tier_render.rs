@@ -7,15 +7,16 @@
 //! SCAIL2_TIER=q4|q8|bf16 SCAIL2_TIER_OUT=<dir for frames + report> \
 //! SCAIL2_TIER_REF=<reference character png> SCAIL2_TIER_REF_MASK=<its color-coded mask png> \
 //! SCAIL2_TIER_DRIVING_DIR=<driving pose frames *.png> SCAIL2_TIER_DRIVING_MASK_DIR=<per-frame masks *.png> \
-//! [SCAIL2_TIER_FRAMES=9 SCAIL2_TIER_W=384 SCAIL2_TIER_H=640 SCAIL2_TIER_STEPS=<default 40>] \
+//! [SCAIL2_TIER_FRAMES=9 SCAIL2_TIER_W=384 SCAIL2_TIER_H=640 SCAIL2_TIER_STEPS=<default 40> \
+//!  SCAIL2_TIER_MODE=animation|replacement SCAIL2_TIER_SAVE_ALL=1] \
 //!   cargo run --release --features cuda --example scail2_tier_render -p candle-gen-scail2
 //! ```
 //!
 //! Driving frames and masks are read in file-name order and truncated to `SCAIL2_TIER_FRAMES`. A
 //! counting `QuantizationArtifactCache` is installed for the whole load + render. A Candle-native
 //! (GGML) tier must leave it at **zero** materializations in every phase; an MLX-affine tier routes
-//! every packed projection through it. Writes the first, middle and last frames as PNG plus
-//! `report.json`.
+//! every packed projection through it. Writes the first, middle and last frames (every
+//! frame with `SCAIL2_TIER_SAVE_ALL`) as PNG plus `report.json`.
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -186,6 +187,12 @@ fn main() {
         vec![("afterLoad".into(), cache.requests.load(Ordering::SeqCst))];
     let mut first_step_secs: Option<f64> = None;
     let mut steps_total: Option<u32> = None;
+    let mode = env("SCAIL2_TIER_MODE").unwrap_or_else(|| "animation".into());
+    let video_mode = match mode.as_str() {
+        "animation" => VideoMode::Animation,
+        "replacement" => VideoMode::Replacement,
+        other => panic!("SCAIL2_TIER_MODE must be animation or replacement, got {other:?}"),
+    };
     let mut on_progress = |p: Progress| {
         let label = match &p {
             Progress::Step { current: 1, .. } => Some("firstStep".to_string()),
@@ -212,7 +219,7 @@ fn main() {
         fps: Some(16),
         seed: Some(seed),
         steps,
-        video_mode: Some(VideoMode::Animation),
+        video_mode: Some(video_mode),
         conditioning: vec![
             Conditioning::Reference {
                 image: reference,
@@ -246,9 +253,13 @@ fn main() {
         panic!("SCAIL-2 must produce video");
     };
     assert!(!frames.is_empty(), "SCAIL-2 returned no frames");
-    let picks = [0, frames.len() / 2, frames.len() - 1];
+    let picks = if env("SCAIL2_TIER_SAVE_ALL").is_some() {
+        (0..frames.len()).collect()
+    } else {
+        vec![0, frames.len() / 2, frames.len() - 1]
+    };
     let mut pngs = Vec::new();
-    for i in picks {
+    for &i in &picks {
         let png = out.join(format!("frame_{i:04}.png"));
         save_png(&frames[i], &png);
         pngs.push(png);
@@ -258,6 +269,7 @@ fn main() {
     let report = serde_json::json!({
         "id": candle_gen_scail2::MODEL_ID,
         "tier": tier,
+        "mode": mode,
         "tierDir": tier_dir,
         "prompt": prompt,
         "width": frames[0].width, "height": frames[0].height,

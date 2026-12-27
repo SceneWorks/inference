@@ -334,7 +334,8 @@ pub struct Scail2Inputs<'a> {
     pub context: &'a Tensor,
     /// Diffusion timestep.
     pub t: f64,
-    /// `true` = cross-identity replacement (ref H-shift 120), `false` = animation (H-shift 0).
+    /// `true` = cross-identity replacement (ref H-shift 120, video/pose T-shift 0), `false` =
+    /// animation (ref H-shift 0, video/pose T-shift 1).
     pub replace_flag: bool,
     /// NAG on the text cross-attention (SW-7522); `None` is the ordinary forward.
     pub nag: Option<Scail2Nag<'a>>,
@@ -371,14 +372,15 @@ pub struct Scail2Dit {
     device: Device,
     /// Per-render RoPE-table cache (sc-8992). The packed `[additional_ref | ref | video | pose]`
     /// `(cos, sin)` tables depend only on the fixed patch-grid geometry `(rope_t, rope_h, rope_w)`, the
-    /// additional-reference count, and the H-shift — not on σ / the current latent — so they are
+    /// additional-reference count, and the mode — not on σ / the current latent — so they are
     /// identical across every denoise step (×2 under CFG) within a segment, and rebuild only when the
     /// segment geometry changes (single slot).
     rope_cache: GeometryCache<ScailRopeGeom, (Tensor, Tensor)>,
 }
 
-/// `(rope_t, rope_h, rope_w, addref_count, h_shift)` — the per-segment RoPE geometry.
-type ScailRopeGeom = (usize, usize, usize, usize, usize);
+/// `(rope_t, rope_h, rope_w, addref_count, replace_flag)` — the per-segment RoPE geometry. The mode is
+/// the key, not a shift derived from it: it moves both the reference H-shift and the video/pose T-shift.
+type ScailRopeGeom = (usize, usize, usize, usize, bool);
 
 impl Scail2Dit {
     /// All independently owned block projection weights. RoPE caches, activations and
@@ -557,62 +559,25 @@ impl Scail2Dit {
 
     /// Build (or reuse) the packed `[additional_ref | ref | video | pose]` RoPE `(cos, sin)` tables for
     /// this render's fixed geometry (sc-8992). Recomputed only when `(rope_t, rope_h, rope_w,
-    /// addref_count, h_shift)` changes (e.g. a new segment); otherwise the Arc-backed handles are
+    /// addref_count, replace_flag)` changes (e.g. a new segment); otherwise the Arc-backed handles are
     /// cloned. The chunk assembly is identical to computing it inline, so every step is byte-identical.
-    #[allow(clippy::too_many_arguments)]
     fn rope_tables(
         &self,
         rope_t: usize,
         rope_h: usize,
         rope_w: usize,
         addref_count: usize,
-        h_shift: usize,
+        replace_flag: bool,
     ) -> Result<(Tensor, Tensor)> {
-        let key = (rope_t, rope_h, rope_w, addref_count, h_shift);
+        let key = (rope_t, rope_h, rope_w, addref_count, replace_flag);
         self.rope_cache.get_or_build(key, || {
-            let dev = &self.device;
-            let base_video_shift = 1usize;
-            let mut cos_list: Vec<Tensor> = Vec::new();
-            let mut sin_list: Vec<Tensor> = Vec::new();
-
-            if addref_count > 0 {
-                let (c, s) =
-                    self.rope
-                        .chunk((addref_count, rope_h, rope_w), (0, h_shift, 0), false, dev)?;
-                cos_list.push(c);
-                sin_list.push(s);
-            }
-
-            // ref+video tokens (one block); RoPE splits ref (1 frame) and video (rope_t frames).
-            let (rc, rs) =
-                self.rope
-                    .chunk((1, rope_h, rope_w), (addref_count, h_shift, 0), false, dev)?;
-            let (vc, vs) = self.rope.chunk(
+            self.rope.packed(
+                &self.cfg,
                 (rope_t, rope_h, rope_w),
-                (base_video_shift + addref_count, 0, 0),
-                false,
-                dev,
-            )?;
-            cos_list.push(rc);
-            cos_list.push(vc);
-            sin_list.push(rs);
-            sin_list.push(vs);
-
-            // pose tokens (W-shifted, freq avg-pool downsampled).
-            let (pc, psn) = self.rope.chunk(
-                (rope_t, rope_h, rope_w),
-                (base_video_shift + addref_count, 0, self.cfg.pose_w_shift),
-                true,
-                dev,
-            )?;
-            cos_list.push(pc);
-            sin_list.push(psn);
-
-            let cos_refs: Vec<&Tensor> = cos_list.iter().collect();
-            let sin_refs: Vec<&Tensor> = sin_list.iter().collect();
-            let cos = Tensor::cat(&cos_refs, 0)?; // [L_total, half_d]
-            let sin = Tensor::cat(&sin_refs, 0)?;
-            Ok((cos, sin))
+                addref_count,
+                replace_flag,
+                &self.device,
+            )
         })
     }
 
@@ -730,11 +695,6 @@ impl Scail2Dit {
         let rope_w = ww / ps.2;
         let ref_length = rope_h * rope_w;
         let seq_length = rope_t * rope_h * rope_w;
-        let h_shift = if inp.replace_flag {
-            cfg.replace_h_shift
-        } else {
-            0
-        };
 
         // --- patch-embed stems (ref+video share patch_embedding; mask/pose added) ---
         let refvid = Tensor::cat(&[&ref20, &x20], 1)?; // [20, 1+T, H, W]
@@ -778,7 +738,8 @@ impl Scail2Dit {
         // pose tokens.
         tok_list.push(pose_emb);
 
-        let (cos, sin) = self.rope_tables(rope_t, rope_h, rope_w, addref_count, h_shift)?;
+        let (cos, sin) =
+            self.rope_tables(rope_t, rope_h, rope_w, addref_count, inp.replace_flag)?;
 
         let tok_refs: Vec<&Tensor> = tok_list.iter().collect();
         let tokens = Tensor::cat(&tok_refs, 0)?; // [L_total, dim]
@@ -1070,6 +1031,30 @@ mod tests {
             .into_iter()
             .all(QLinear::is_quantized)
         })
+    }
+
+    /// Switching mode on a warm DiT with the same geometry must rebuild the RoPE tables. The
+    /// reference H-shift is zeroed so that only the mode itself can tell the two entries apart.
+    #[test]
+    fn rope_cache_never_shares_an_entry_between_replacement_and_animation() {
+        let dev = Device::Cpu;
+        let mut cfg = tiny_config(Quant::Q8);
+        cfg.replace_h_shift = 0;
+        let dit = Scail2Dit::new(
+            VarBuilder::from_tensors(tiny_weights(&cfg, 8, &dev), DType::F32, &dev),
+            &cfg,
+        )
+        .expect("synthetic SCAIL2 DiT");
+        let values = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let tables = |replace_flag| {
+            let (cos, sin) = dit.rope_tables(2, 2, 2, 0, replace_flag).unwrap();
+            (values(&cos), values(&sin))
+        };
+        let animation = tables(false);
+        let replacement = tables(true);
+        assert!(animation != replacement, "replacement reused animation");
+        assert!(tables(false) == animation, "animation reused replacement");
+        assert!(tables(true) == replacement);
     }
 
     #[test]
