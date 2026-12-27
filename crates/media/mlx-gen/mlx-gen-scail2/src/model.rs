@@ -216,10 +216,16 @@ impl SelfAttn {
         let (n, d) = (self.n, self.d);
         let xw = x.as_dtype(cdt)?;
         // K and V over the full sequence (shared by every query block); RoPE in f32 → compute dtype.
-        let k = rms_norm(&self.k.forward(&xw)?, &self.norm_k, self.eps)?;
-        let k = rope_apply(&to_f32(&k)?.reshape(&[b, s, n, d])?, cos, sin)?
-            .as_dtype(cdt)?
-            .transpose_axes(&[0, 2, 1, 3])?;
+        // Neither K nor Q shadows its pre-RoPE array: a bounded budget evaluates inside the attention
+        // call, and full-sequence inputs still bound would stay resident through it.
+        let k = rope_apply(
+            &to_f32(&rms_norm(&self.k.forward(&xw)?, &self.norm_k, self.eps)?)?
+                .reshape(&[b, s, n, d])?,
+            cos,
+            sin,
+        )?
+        .as_dtype(cdt)?
+        .transpose_axes(&[0, 2, 1, 3])?;
         let v = self
             .v
             .forward(&xw)?
@@ -228,12 +234,16 @@ impl SelfAttn {
         // Query path (optionally chunked over query rows; `None` ⇒ the whole sequence at once).
         let attn = map_seq_chunks(&xw, q_chunk, |xq, start| {
             let len = xq.shape()[1];
-            let q = rms_norm(&self.q.forward(xq)?, &self.norm_q, self.eps)?;
             let cos_c = slice_axis0(cos, start, len)?;
             let sin_c = slice_axis0(sin, start, len)?;
-            let q = rope_apply(&to_f32(&q)?.reshape(&[b, len, n, d])?, &cos_c, &sin_c)?
-                .as_dtype(cdt)?
-                .transpose_axes(&[0, 2, 1, 3])?;
+            let q = rope_apply(
+                &to_f32(&rms_norm(&self.q.forward(xq)?, &self.norm_q, self.eps)?)?
+                    .reshape(&[b, len, n, d])?,
+                &cos_c,
+                &sin_c,
+            )?
+            .as_dtype(cdt)?
+            .transpose_axes(&[0, 2, 1, 3])?;
             let out = AttentionOp::attend_bhsd(
                 &q,
                 &k,

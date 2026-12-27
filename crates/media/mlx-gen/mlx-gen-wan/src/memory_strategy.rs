@@ -851,7 +851,7 @@ pub(crate) fn ti2v_memory_contract_spec() -> gen_core::RouteMemoryContractSpec {
         },
         pid_decode: None,
         attention: gen_core::RouteAttentionMemorySpec::Chunked {
-            chunk_sizes: gen_core_memory_wan::ATTENTION_CHUNK_SIZES,
+            chunk_sizes: gen_core_memory_wan::MLX_ATTENTION_CHUNK_SIZES,
             clean_base_only: false,
             requires_staged_residency: false,
         },
@@ -1244,7 +1244,9 @@ pub(crate) fn registered_valid_fixtures(
     }
     if contract.engages(strategy, MemoryStrategy::BoundedAttention) {
         context.selection.parameters.attention_chunk_size =
-            gen_core_memory_wan::ATTENTION_CHUNK_SIZES.first().copied();
+            gen_core_memory_wan::MLX_ATTENTION_CHUNK_SIZES
+                .first()
+                .copied();
     }
     if contract.engages(strategy, MemoryStrategy::BoundedTransformerResidency) {
         context.selection.parameters.transformer_window_size =
@@ -2847,7 +2849,7 @@ mod tests {
                 decode_tile_edge: Some(448),
                 decode_overlap: Some(64),
                 chunk_attention: true,
-                attention_chunk_size: Some(16_777_216),
+                attention_chunk_size: Some(gen_core_memory_wan::MLX_ATTENTION_CHUNK_SIZES[0]),
                 stream_transformer_blocks: true,
                 transformer_window_size: Some(2),
                 ..Default::default()

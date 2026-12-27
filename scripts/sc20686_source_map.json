@@ -441,7 +441,7 @@
             {
               "path": "crates/media/mlx-gen/mlx-gen-wan/src/transformer.rs",
               "symbol": "sc20686::cross_kv_cache_id",
-              "line": 726
+              "line": 729
             }
           ],
           "release": [
@@ -490,7 +490,7 @@
             {
               "path": "crates/media/mlx-gen/mlx-gen-wan/src/transformer.rs",
               "symbol": "sc20686::cross_kv_cache_id",
-              "line": 726
+              "line": 729
             }
           ],
           "release": [
@@ -548,7 +548,7 @@
             {
               "path": "crates/media/mlx-gen/mlx-gen-wan/src/transformer.rs",
               "symbol": "sc20686::cross_kv_cache_id",
-              "line": 726
+              "line": 729
             }
           ],
           "release": [
@@ -599,14 +599,14 @@
             {
               "path": "crates/media/mlx-gen/mlx-gen-wan/src/vace.rs",
               "symbol": "sc20686::record_recomputed_kv",
-              "line": 235
+              "line": 233
             }
           ],
           "reads": [
             {
               "path": "crates/media/mlx-gen/mlx-gen-wan/src/vace.rs",
               "symbol": "sc20686::begin_read",
-              "line": 241
+              "line": 239
             }
           ],
           "release": [
@@ -648,14 +648,14 @@
             {
               "path": "crates/media/mlx-gen/mlx-gen-wan/src/vace.rs",
               "symbol": "sc20686::record_recomputed_kv",
-              "line": 235
+              "line": 233
             }
           ],
           "reads": [
             {
               "path": "crates/media/mlx-gen/mlx-gen-wan/src/vace.rs",
               "symbol": "sc20686::begin_read",
-              "line": 241
+              "line": 239
             }
           ],
           "release": [

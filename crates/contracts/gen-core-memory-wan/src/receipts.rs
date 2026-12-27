@@ -17,8 +17,15 @@ pub const LIGHTNING_REVISION: &str = "18bccf8884ec0a078eed79785eb4ef13ea16ce1e";
 pub const NATIVE_SCHEDULE: &str = "wan-flow-match-native";
 pub const DECODE_TILE_EDGES: &[u32] = &[192, 256, 384];
 pub const DECODE_OVERLAPS: &[u32] = &[64];
-/// Rung 3 (`BoundedAttention`) score-element budgets shared across Wan-family video routes (SW-7440).
+/// Rung 3 (`BoundedAttention`) score-element budgets for Candle Wan-family video routes (SW-7440).
 pub const ATTENTION_CHUNK_SIZES: &[u32] = &[67_108_864, 16_777_216];
+/// Rung 3 (`BoundedAttention`) score-element budget for MLX Wan-family video routes, SCAIL-2 included.
+///
+/// MLX's fused attention never materializes the scores, so a smaller budget saves no memory; it only
+/// adds one GPU synchronization per chunk. Two real q4 blocks on an M5 Max, same peak at every size:
+/// SCAIL-2 at 832x480x77 took 11 s at 1 Gi and 80 s at 16 Mi (about 10 query rows per chunk); Wan
+/// T2V A14B at 1280x720x77 took 12 s at 1 Gi and 66 s at 64 Mi.
+pub const MLX_ATTENTION_CHUNK_SIZES: &[u32] = &[1 << 30];
 /// Rung 4 (`BoundedTransformerResidency`) block window cadences over Wan-family DiT trunks (SW-7440).
 pub const TRANSFORMER_WINDOW_SIZES: &[u32] = &[1, 2, 4, 8];
 /// Rung 4 windowed component scope: Wan-family DiT trunk (`BlockStack`).

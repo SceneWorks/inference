@@ -977,7 +977,9 @@ fn static_preset_architecture_facts() -> RouteStaticArchitectureFacts {
 
 const SCAIL2_DECODE_TILE_EDGES: &[u32] = &[384, 320, 256, 192];
 const SCAIL2_DECODE_OVERLAPS: &[u32] = &[64];
-const SCAIL2_ATTENTION_CHUNK_SIZES: &[u32] = &[67_108_864, 16_777_216];
+/// Same trunk and token counts as Wan 14B; see `gen_core_memory_wan::MLX_ATTENTION_CHUNK_SIZES` for
+/// the measurement behind the value.
+pub(crate) const SCAIL2_ATTENTION_CHUNK_SIZES: &[u32] = &[1 << 30];
 const SCAIL2_TRANSFORMER_WINDOW_SIZES: &[u32] = &[1, 2, 4, 8];
 const SCAIL2_TRANSFORMER_WINDOW_COMPONENTS: &[gen_core::TransformerComponent] =
     &[gen_core::TransformerComponent::Dit];
@@ -1468,6 +1470,23 @@ pub(crate) mod tests {
     use super::*;
     use mlx_gen::{Conditioning, GenerationRequest, Image, ReplacementMode};
 
+    /// Each chunk costs a GPU evaluation, so a small budget dominates render time. 40,560 tokens is
+    /// 832x480 at 77 frames.
+    #[test]
+    fn attention_budget_keeps_video_chunks_large() {
+        for size in SCAIL2_ATTENTION_CHUNK_SIZES {
+            let rows = gen_core::attention_budget::AttentionBudget::from_score_elements(
+                u64::from(*size),
+                true,
+            )
+            .query_block(1, 40, 40_560, 40_560);
+            assert!(
+                rows >= 256,
+                "{size} leaves only {rows} query rows per chunk"
+            );
+        }
+    }
+
     /// sc-22736 (epic sc-22723, E1): the MLX witness set covers EVERY shipped tier.
     ///
     /// `SceneWorks/scail2-mlx` ships `bf16`, `q8` and `q4`, and this lane opens all three, but the
@@ -1911,7 +1930,7 @@ pub(crate) mod tests {
                 stage_residency: Some(true),
                 decode_tile_edge: Some(192),
                 decode_overlap: Some(64),
-                attention_chunk_size: Some(16_777_216),
+                attention_chunk_size: Some(SCAIL2_ATTENTION_CHUNK_SIZES[0]),
                 transformer_window_size: Some(1),
                 transformer_window_component: Some(gen_core::TransformerComponent::Dit),
             };

@@ -132,11 +132,11 @@ pub(crate) fn attention_budget_from_request(
     }
     let size = memory
         .attention_chunk_size
-        .unwrap_or(gen_core_memory_wan::ATTENTION_CHUNK_SIZES[0]);
-    if !gen_core_memory_wan::ATTENTION_CHUNK_SIZES.contains(&size) {
+        .unwrap_or(gen_core_memory_wan::MLX_ATTENTION_CHUNK_SIZES[0]);
+    if !gen_core_memory_wan::MLX_ATTENTION_CHUNK_SIZES.contains(&size) {
         return Err(mlx_gen::Error::Unsupported(format!(
             "Wan attention_chunk_size {size} is outside {:?}",
-            gen_core_memory_wan::ATTENTION_CHUNK_SIZES
+            gen_core_memory_wan::MLX_ATTENTION_CHUNK_SIZES
         )));
     }
     Ok(mlx_gen::attention::AttentionBudget::from_score_elements(
@@ -530,7 +530,7 @@ pub(crate) fn a14b_memory_contract_spec(
         },
         pid_decode: None,
         attention: gen_core::RouteAttentionMemorySpec::Chunked {
-            chunk_sizes: gen_core_memory_wan::ATTENTION_CHUNK_SIZES,
+            chunk_sizes: gen_core_memory_wan::MLX_ATTENTION_CHUNK_SIZES,
             clean_base_only: false,
             requires_staged_residency: false,
         },
@@ -732,7 +732,9 @@ fn a14b_valid_fixtures(
     }
     if contract.engages(strategy, MemoryStrategy::BoundedAttention) {
         context.selection.parameters.attention_chunk_size =
-            gen_core_memory_wan::ATTENTION_CHUNK_SIZES.first().copied();
+            gen_core_memory_wan::MLX_ATTENTION_CHUNK_SIZES
+                .first()
+                .copied();
     }
     if contract.engages(strategy, MemoryStrategy::BoundedTransformerResidency) {
         context.selection.parameters.transformer_window_size =
