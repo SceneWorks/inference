@@ -1,8 +1,10 @@
 # Glimmer LoRA: the Q8 drift limit on the Mac, and drafting limits without a v3 adapter campaign, v1
 
-The owner approved both rules on 2026-12-27 ("Approve all four"), in these words:
+The owner approved both rules on 2026-12-27 ("Approve all four"), in these words. Rule A was corrected on the same day, and its first wording no longer applies:
 
 - **A.** "Q8 with LoRA on the Mac: the 10% drift limit applies to the full-accuracy Q8 calculation (about 8%). The real run must still match its Q8 reference."
+- **A, corrected.** "Text: apply the 10% limit to the full-accuracy calculation, where the highest value is 8.05%. Vision: keep the current check of the real run, which passes at 8.0% and 8.6%."
+  The owner's answer was "Yes, make the Q8 rule change". The section "Why rule A was corrected" gives the reason.
 - **B.** "LoRA with drafting on W4A8 (Q4 cache) and NVFP4 (BF16 cache): use the December 24 drafting limits. On NVFP4, also use the layer check you already approved for its LoRA part."
 
 "December 24 drafting limits" are the locked v3 draft limits of [pass_rules_v3.md](pass_rules_v3.md), section 5.3.
@@ -15,17 +17,23 @@ The owner approved both rules on 2026-12-27 ("Approve all four"), in these words
 **Scope:** backend `mlx`, build `mlx_q8`, with an adapter, with or without a draft model, and also with the kernels of an older Mac.
 CUDA Q8, and Q8 without an adapter, keep their rules.
 
+"Text" means the logits and every tap. "Vision" means the `projection` matrix of the image and of the video case, the output of the vision tower.
+
 | Quantity | Limit | Before | Now |
 | --- | --- | --- | --- |
-| Native output against the adapted BF16 reference: relative RMSE and cosine distance | 0.1 and 0.005 | refuses | recorded and printed, never refuses |
-| FP32 output of the adapted Q8 reference against the same adapted BF16 reference: the same two metrics | 0.1 and 0.005 | not graded | refuses |
-| Native output against the adapted BF16 reference: relative maximum error, KL, JS and NLL | as in `adapter_reference.md` | refuses | refuses |
-| Native output against its Q8 reference: whole-model limits (v1, or v2 when the request names them), v3 limits, exact adapter arithmetic, stable top tokens | unchanged | refuses | refuses |
+| Logits and taps: native output against the adapted BF16 reference, relative RMSE and cosine distance | 0.1 and 0.005 | refuses | recorded and printed, never refuses |
+| Logits and taps: FP32 output of the adapted Q8 reference against the same adapted BF16 reference, the same two metrics | 0.1 and 0.005 | not graded | refuses |
+| Projections: native output against the adapted BF16 reference, the same two metrics | 0.1 and 0.005 | refuses | refuses |
+| Projections: FP32 output of the adapted Q8 reference, the same two metrics | none | not graded | recorded and printed, never refuses |
+| Every matrix: native output against the adapted BF16 reference, relative maximum error, KL, JS and NLL | as in `adapter_reference.md` | refuses | refuses |
+| Every matrix: native output against its Q8 reference, with the whole-model limits (v1, or v2 when the request names them), v3 limits, exact adapter arithmetic and stable top tokens | unchanged | refuses | refuses |
 
 - The FP32 output is the `shadow` plane of the sealed adapter reference. The BF16 side is the `primary` plane of the sealed adapted BF16 reference. Both are in every request already.
-- Every matrix of the seven frozen cases counts: logits, projections and taps.
-- The receipt field `q8_drift_limit` names the limited quantity. The release gate requires it for these rows and refuses it for all others.
-- The receipt lists each native value above 0.1 or 0.005 in `result.target.adapter_decisions.adapted_bf16_fidelity.native_over_limit`.
+- All 44 matrices of the seven frozen cases count.
+- The receipt field `q8_drift_limit` names the limited output for the logits, the taps and the projections. The release gate requires exactly this value for these rows and refuses it for all others.
+  It also refuses the value of the first wording.
+- `result.target.adapter_decisions.adapted_bf16_fidelity` of the receipt has both drifts of every matrix. `native_over_limit` lists each native value above 0.1 or 0.005,
+  and `reference_over_limit` lists each FP32 value above them.
 
 ## B. LoRA with drafting where the adapter has no valid v3 limits
 
@@ -59,6 +67,8 @@ The draft campaigns are valid: run 51682041501 for INT4 and run 51682044793 for 
 - The FP32 output of the Q8 reference gives 0.0805 and 0.00324 there.
 - 4 of 8 valid rounding variants of the MLX Q8 reference exceed 0.1 too: 0.1013, 0.1428, 0.1135 and 0.1128.
 - CUDA Q8 gives 0.0666 and passes its unchanged rule.
+- Known before the correction: at `image.projection` the FP32 output of the Q8 reference gives 0.1223 and 0.00748. The native relative RMSE is 0.0801 at `image.projection` and 0.0861 at `video.projection`.
+  The largest FP32 value of the logits and taps is the 0.0805 above.
 
 **B.** All three runs had an adapter, a draft model and no v3 limits.
 
@@ -69,13 +79,15 @@ The draft campaigns are valid: run 51682041501 for INT4 and run 51682044793 for 
 
 These runs keep their refusals. New runs decide.
 
-## Found after the decision, while checking the code: rule A as written refuses every run
+## Why rule A was corrected
 
-A replay of the archived rows of runs 52016278338 and 52029214729 showed that the FP32 output of the sealed Q8 reference itself exceeds the limits at one of the 44 matrices.
-At `image.projection` its relative RMSE is 0.1223 and its cosine distance 0.00748. All 43 others pass, and the largest of them is `long.tap49` with 0.0805 and 0.00324.
+The first wording applied the limits to the FP32 output at every matrix. That refused every run, whatever the native run did.
+A replay of the archived rows of runs 52016278338 and 52029214729 showed it: the FP32 output of the sealed Q8 reference itself exceeds the limits at one of the 44 matrices.
+At `image.projection` its relative RMSE is 0.1223 and its cosine distance 0.00748. All 43 others pass.
 
-- `image.projection` is the output of the vision tower. The adapter does not touch it: the Q8 and BF16 reference planes equal those without an adapter, byte for byte.
+- The adapter does not touch the vision tower. At `image.projection` the Q8 and BF16 reference planes equal those without an adapter, byte for byte.
 - The FP32 output of the BF16 reference is already 0.1121 away from its BF16 output there, so most of this distance is BF16 rounding and not Q8.
-- The native output of that matrix is within the limits (0.0801 and 0.00321).
+- The native output of both projections is within the limits.
 
-The rule was not changed because of this. The code refuses until the owner decides which matrices or which BF16 plane rule A means.
+The owner corrected the rule on 2026-12-27, after seeing these values. It is not a blind prediction either.
+For the projections the correction restores the check that was in force before rule A. For the logits and taps it keeps the first wording.
