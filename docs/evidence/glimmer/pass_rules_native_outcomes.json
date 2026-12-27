@@ -8,6 +8,13 @@
       "run_attempt": 1,
       "run_id": 52008581978,
       "source_sha": "cef5d112461595c61a8a36c488355cfc97c3ee9a"
+    },
+    {
+      "code_sha256": "c9cc9bd81805c83fb3ee98c2be76f3b3aebd32d3436426182da6685f98aa6623",
+      "group": "candle-cuda training bf16",
+      "run_attempt": 1,
+      "run_id": 52146748293,
+      "source_sha": "b4fffd76c4ec2f568816c8b2c05a2f8f5241e275"
     }
   ],
   "fixed": [
@@ -18,6 +25,14 @@
       ],
       "commit": "73b5d348b4ee5592324ee56aa4cfed3e4d558037",
       "defect": "The MLX DFlash2 selector scored candidates with an FP32 GEMM, which MLX runs as TF32 on an M5. Scores missed the exact FP32 bound by up to 1.2 times. Both v3 scores had passed. The fix uses FP32 matrix-vector products."
+    },
+    {
+      "group": "candle-cuda training bf16",
+      "runs": [
+        52146748293
+      ],
+      "commit": "597c6b47802f93db50b5f5e1386090641fb4bb51",
+      "defect": "The FP32 half of the CUDA training proof runs a two-token self-check at the start of each stage while the math record is active. The record kept its RoPE tables (2 x 2,048 bytes), so the tables of the two halves always differed. Every v3 score had passed. Without those two tables the saved files of run 52146748293 are byte-identical. The fix keeps the check out of the record."
     }
   ],
   "confirmed": []
