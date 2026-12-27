@@ -5,7 +5,7 @@
 //! changed, so the region read from the early prediction is compared with the region read from it.
 //!
 //! `cargo run --release -p mlx-gen-krea --example krea_edit_region_check -- \
-//!    <turbo|raw> <snapshot> <identity-edit LoRA> <output dir> <memory cap in GiB> <case file>`
+//!    <turbo|raw> <snapshot> <identity-edit LoRA> <output dir> <memory cap in GiB> <case file> [steps]`
 //!
 //! Each line of the case file is `name | source.png[, second.png] | instruction`. With the source
 //! `new:WIDTHxHEIGHT:prompt` the picture is rendered first, by the same weights' text-to-image route.
@@ -79,9 +79,10 @@ fn render(
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [variant, snapshot, lora, out, cap, cases] = &args[..] else {
-        panic!("usage: <turbo|raw> <snapshot> <lora> <output dir> <cap GiB> <case file>");
+    let [variant, snapshot, lora, out, cap, cases, steps @ ..] = &args[..] else {
+        panic!("usage: <turbo|raw> <snapshot> <lora> <output dir> <cap GiB> <case file> [steps]");
     };
+    let steps = steps.first().map(|steps| steps.parse().expect("steps"));
     let out = Path::new(out);
     std::fs::create_dir_all(out).expect("output directory");
     let cancel = CancelFlag::new();
@@ -180,6 +181,7 @@ fn main() {
             count: 1,
             seed: Some(SEED),
             conditioning: vec![conditioning],
+            steps,
             cancel: cancel.clone(),
             ..Default::default()
         };
