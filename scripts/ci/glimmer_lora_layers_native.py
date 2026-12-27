@@ -204,8 +204,8 @@ def judge(kind, report, plan_sha, backend):
     for adapter, files in report['files'].items():
         if set(files) != set(tables.sizes(kind, adapter)) or not all(isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value) for value in files.values()):
             raise ValueError('the report does not name every captured file')
-    found, exempt = tables.verdict(kind, report['places'])
-    return dict(accepted=not found, failures=found, exempt=exempt, exempt_places=tables.exemptions(exempt))
+    found, exempt, covered = tables.verdict(kind, report['places'])
+    return dict(accepted=not found, failures=found, covered=covered, exempt=exempt, exempt_places=tables.exemptions(exempt))
 
 
 def grading_policy(document):
@@ -302,6 +302,8 @@ def summary(document, verdict):
              '| Adapter | Broken version | Exempt, refused anyway | Exempt, accepted |', '| --- | --- | --- | --- |']
     lines += [f"| {adapter} | {name} | {' | '.join(map(str, row))} |"
               for adapter, rows in verdict['exempt_places'].items() for name, row in rows.items()]
+    if verdict['covered']:
+        lines += ['', 'Covered only by the exception of section 4:', '', *(f'- {line}' for line in verdict['covered'])]
     return '\n'.join([*lines, '', *(f'- {line}' for line in verdict['failures'][:50]), ''])
 
 

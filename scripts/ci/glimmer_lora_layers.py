@@ -245,9 +245,15 @@ def required(row, total, control):
     return 2*row['permitted'] < row['predicted'][control]*total
 
 
+def elsewhere(category, needed):
+    """Whether a rounding defect has a required place only with the other adapter, for the same projection and row group."""
+    _, *defect = category
+    return len(defect) == 3 and not needed[category] and any(needed.get((adapter, *defect), False) for adapter in ADAPTERS)
+
+
 def verdict(kind, report):
-    """Every refused step, every accepted broken version and every exempt place. Raises on an incomplete report."""
-    found, exempt, needed = [], [], {}
+    """Every failure, every exempt place, and every kind that only the other adapter had to refuse. Raises on an incomplete report."""
+    found, exempt, needed, results = [], [], {}, {}
     prompts = {name: nvfp4.prompt(case) for name, case in steps.frozen().items()}
 
     def tally(row, total, label):
@@ -266,6 +272,7 @@ def verdict(kind, report):
     def judged(category, must, refused, label):
         """Every kind of broken version that can be exempt needs a place that had to refuse it."""
         needed[category] = needed.get(category, False) or must
+        results.setdefault(category, []).append(refused)
         if not must:
             exempt.append(label + (nvfp4.REFUSED if refused else ', accepted'))
         elif not refused:
@@ -321,7 +328,10 @@ def verdict(kind, report):
                 for control, count in row['controls'].items():
                     judged((adapter, control, key, group), required(row, total, control), count > row['permitted'],
                            f"{label} {control}: {count} of {total} differ, {row['permitted']} permitted")
-    return found + [nvfp4.UNMET + name for name in nvfp4.unmet(needed)], exempt
+    covered = {kind: ' '.join(kind) + f': refused at all {len(refused)} places, required only with the other adapter'
+               for kind, refused in sorted(results.items()) if elsewhere(kind, needed) and all(refused)}
+    unmet = nvfp4.unmet({kind: seen for kind, seen in needed.items() if kind not in covered})
+    return found + [nvfp4.UNMET + name for name in unmet], exempt, list(covered.values())
 
 
 def exemptions(exempt):
