@@ -154,56 +154,6 @@ pub(crate) fn estimate(
     on_cpu: bool,
 ) -> gen_core::Result<u64> {
     let enhancer = crate::enhancer::memory_demand(&s.text_config, req, on_cpu)?;
-    estimate_with_attention(
-        s,
-        r,
-        req,
-        images,
-        staged,
-        inference_attention_budget(),
-        enhancer,
-        on_cpu,
-    )
-}
-
-// Edit's BF16-rounded eager attention is not query-chunked. Its reference scratch also
-// subtracts the dense body allowance, so both edit admission paths must retain that allowance.
-// Edit requests refuse prompt enhancement, so they never carry its memory.
-pub(crate) fn edit_estimate(
-    s: &Sources,
-    r: &MossImageResolved,
-    req: &GenerationRequest,
-    images: usize,
-    staged: bool,
-    on_cpu: bool,
-) -> gen_core::Result<u64> {
-    estimate_with_attention(
-        s,
-        r,
-        req,
-        images,
-        staged,
-        AttentionBudget::UNBOUNDED,
-        None,
-        on_cpu,
-    )
-}
-
-fn inference_attention_budget() -> AttentionBudget {
-    candle_gen::attention::attention_budget_from_usize(candle_gen::ATTN_SCORES_BUDGET)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn estimate_with_attention(
-    s: &Sources,
-    r: &MossImageResolved,
-    req: &GenerationRequest,
-    images: usize,
-    staged: bool,
-    attention: AttentionBudget,
-    enhancer: Option<MemoryDemand>,
-    on_cpu: bool,
-) -> gen_core::Result<u64> {
     let f = request_facts(s, r.acceleration, enhancer, on_cpu)?;
     let mut w = workspace(
         req.width,
@@ -211,7 +161,7 @@ fn estimate_with_attention(
         images,
         r.max_sequence_length,
         branches(r),
-        attention,
+        inference_attention_budget(),
     )?;
     if let Some(enhancer) = enhancer {
         // Captions decode before the prompts encode, on the same stream, so the phases share.
@@ -235,6 +185,62 @@ fn estimate_with_attention(
     Ok(resident
         .saturating_add(FIXED_OVERHEAD_BYTES)
         .saturating_add(owned))
+}
+
+/// The structural peak of an edit: the larger of encoding its references and of rendering with
+/// them. Cold and execution-time admission both price it here.
+/// Edit requests refuse prompt enhancement, so they never carry its memory.
+pub(crate) fn edit_estimate(
+    s: &Sources,
+    r: &MossImageResolved,
+    req: &GenerationRequest,
+    inputs: gen_core::moss_image_edit::MossImageEditInputs<'_>,
+    images: usize,
+    staged: bool,
+    on_cpu: bool,
+) -> gen_core::Result<u64> {
+    let overflow = || gen_core::Error::Unsupported("MOSS edit peak overflow".into());
+    let render = estimate(s, r, req, images, staged, on_cpu)?
+        .checked_add(crate::edit::extra_peak(inputs, req)?)
+        .ok_or_else(overflow)?;
+    let text = if staged {
+        0
+    } else {
+        selected_facts(s, r.acceleration, on_cpu)?.conditioning_bytes
+    };
+    let owned = owned_shard_bytes(s, r.acceleration)?;
+    let encode = crate::edit::reference_encode_peak(inputs)?
+        .checked_add(text)
+        .and_then(|n| n.checked_add(FIXED_OVERHEAD_BYTES))
+        .and_then(|n| n.checked_add(owned))
+        .ok_or_else(overflow)?;
+    Ok(render.max(encode))
+}
+
+/// FP32 bytes an edit's attention holds above the text-to-image workspace, which prices only the
+/// body attending to itself. The reference prefix attends to itself (`R x R`); the body attends to
+/// both (`B x (B + R)`).
+///
+/// The fused kernel writes no scores at all. Without it the edit path keeps five values per score
+/// (scores, exponentials, rounding and normalization) in blocks of [`ATTENTION_CHUNK_SIZE`], and
+/// NAG keeps two within the ordinary budget, which its own workspace relies on being priced here.
+pub(crate) fn edit_attention_bytes(body: u64, references: u64) -> u64 {
+    let planned = |rows: u64, keys: u64, budget: AttentionBudget| {
+        let per_row = keys.saturating_mul(24);
+        per_row.saturating_mul(budget.query_block_rows(per_row, rows))
+    };
+    let eager = candle_gen::attention::attention_budget_from_usize(ATTENTION_CHUNK_SIZE as usize);
+    let ordinary = inference_attention_budget();
+    let keys = body.saturating_add(references);
+    let peak = planned(references, references, eager)
+        .max(planned(body, keys, eager))
+        .saturating_mul(5 * 4)
+        .max(planned(body, keys, ordinary).saturating_mul(2 * 4));
+    peak.saturating_sub(planned(body, body, ordinary).saturating_mul(2 * 4))
+}
+
+fn inference_attention_budget() -> AttentionBudget {
+    candle_gen::attention::attention_budget_from_usize(candle_gen::ATTN_SCORES_BUDGET)
 }
 
 pub(crate) fn adapter_bytes(s: &Sources) -> gen_core::Result<u64> {
@@ -539,13 +545,22 @@ fn workspace(
 /// time, so the buffers do not scale with `images`.
 fn decode_workspace(pixels: u64, images: u64) -> u64 {
     let [last, widest, ..] = MOSS_VAE_DECODER_CHANNELS.map(|c| c as u64);
+    vae_workspace(pixels, images, last, widest)
+}
+/// Scratch of encoding one reference, on [`decode_workspace`]'s terms: the FLUX.2 encoder's
+/// full-resolution stage reads and writes this one width.
+pub(crate) fn encode_workspace(pixels: u64) -> u64 {
+    const ENCODER_CHANNELS: u64 = 128;
+    vae_workspace(pixels, 1, ENCODER_CHANNELS, ENCODER_CHANNELS)
+}
+fn vae_workspace(pixels: u64, images: u64, activations: u64, widest: u64) -> u64 {
     let im2col = pixels
         .saturating_mul(widest * 9)
         .min(candle_gen::CONV_IM2COL_BUDGET as u64)
         .saturating_mul(4);
     images
         .saturating_mul(pixels)
-        .saturating_mul(last * 4 * 13)
+        .saturating_mul(activations * 4 * 13)
         .saturating_add(im2col.saturating_mul(2))
 }
 /// Structural scratch plus fixed overhead. Unlike MLX's existing helper, this excludes owned
@@ -731,7 +746,6 @@ pub(crate) fn edit_request_peak_on(
         ));
     }
     crate::transformer::check_cancel(&request.cancel)?;
-    let edit = crate::edit::extra_peak(inputs, &request)?;
     crate::edit::EditAssets::prepare(spec)?;
     // An accelerated edit loads its distillation LoRA (or merged transformer) under the adapter.
     let sources =
@@ -740,12 +754,11 @@ pub(crate) fn edit_request_peak_on(
         &sources,
         &resolved,
         &request,
+        inputs,
         images,
         mem_opts.stage_residency,
         on_cpu,
-    )?
-    .checked_add(edit)
-    .ok_or_else(|| gen_core::Error::Unsupported("MOSS edit peak overflow".into()))
+    )
 }
 pub(crate) fn safety_check(
     spec: &LoadSpec,
@@ -906,6 +919,15 @@ mod tests {
         let mut r = MossImageResolved::resolve(MossImageVariant::Sft, &request).unwrap();
         r.max_sequence_length = 64;
         r.guidance = 1.0;
+        let references = [Image {
+            width: 16,
+            height: 16,
+            pixels: vec![0; 16 * 16 * 3],
+        }];
+        let inputs = gen_core::moss_image_edit::MossImageEditInputs {
+            references: &references,
+            ..Default::default()
+        };
         let staged_text = |on_cpu| {
             let w = workspace(256, 256, 1, 64, 1, inference_attention_budget()).unwrap();
             let f = selected_facts(&s, r.acceleration, on_cpu).unwrap();
@@ -923,7 +945,7 @@ mod tests {
                 want
             );
             assert_eq!(
-                saved(&|cpu| edit_estimate(&s, &r, &request, 1, staged, cpu).unwrap()),
+                saved(&|cpu| edit_estimate(&s, &r, &request, inputs, 1, staged, cpu).unwrap()),
                 want
             );
         }
@@ -1205,7 +1227,7 @@ mod tests {
         assert!(request_workspace_bytes(16, 16, 1, 1, 4).is_err());
     }
     #[test]
-    fn four_megapixel_eight_step_admission_uses_bounded_attention_but_edit_stays_dense() {
+    fn four_megapixel_eight_step_admission_uses_bounded_attention() {
         let mut s = crate::tests::synthetic_sources();
         s.mixed = Some(vec![]);
         let mut request = GenerationRequest {
@@ -1224,24 +1246,91 @@ mod tests {
         let bounded = estimate(&s, &resolved, &request, 1, false, true).unwrap();
         let facts = selected_facts(&s, resolved.acceleration, true).unwrap();
         let assets = facts.base_bytes + facts.overlay_bytes;
-        let dense = edit_estimate(&s, &resolved, &request, 1, false, true).unwrap();
         // At 4MP the bounded transformer scratch is below the VAE's: 19.5 GiB of activations and
         // two 4 GiB convolution buffers.
         assert_eq!(
             bounded,
             assets + (39 * 1024_u64.pow(3)) / 2 + 8 * 1024_u64.pow(3) + 512 * 1024 * 1024
         );
-        let tokens = 2048_u64 * 2048 / 256 + 4096;
-        let linear = tokens * 3072 * 4 * 24;
-        assert_eq!(
-            dense,
-            assets + linear + 24 * tokens * tokens * 8 + 512 * 1024 * 1024
-        );
         assert_eq!(
             bounded,
             assets + request_workspace_bytes(2048, 2048, 1, 4096, 1).unwrap()
         );
         assert!(estimate(&s, &resolved, &request, 2, false, true).unwrap() > bounded);
+    }
+
+    /// SW-7692: what the reference encoder reserved above the loaded text encoder on an RTX PRO 6000
+    /// (CUDA pool high-water). Loading the transformer shares the phase, so 1024 is an upper bound.
+    #[test]
+    fn encode_price_covers_the_measured_encoder() {
+        for (edge, reserved_gb) in [(1024u64, 14.9), (1536, 18.5), (2048, 25.2)] {
+            let priced = encode_workspace(edge * edge) as f64 / 1e9;
+            assert!(
+                priced >= reserved_gb && priced <= reserved_gb * 1.5,
+                "{edge}: priced {priced:.2} GB, measured {reserved_gb} GB"
+            );
+        }
+    }
+
+    /// SW-7692: an edit used to be priced for whole FP32 score matrices, 271 GB at 2048x2048.
+    #[test]
+    fn edit_attention_is_priced_at_the_blocks_it_runs_in() {
+        let eager = 5 * 4 * u64::from(ATTENTION_CHUNK_SIZE);
+        let ordinary = 2 * 4 * candle_gen::ATTN_SCORES_BUDGET as u64;
+        // Small enough to run whole: five values per score, less the two already priced.
+        assert_eq!(
+            edit_attention_bytes(300, 200),
+            24 * (300 * 500 * 20 - 300 * 300 * 8)
+        );
+        // References far larger than the body: only their own blocks are left to price.
+        let wide = edit_attention_bytes(16, 65_536);
+        assert!(wide <= eager && wide > eager / 2, "{wide}");
+        // The text-to-image budget already covers a large body, whatever it attends to.
+        for references in [1024, 16_384, 65_536] {
+            let bytes = edit_attention_bytes(20_480, references);
+            assert!(bytes < ordinary / 100, "{references}: {bytes}");
+        }
+        // Between the two, a body under budget alone is priced up to the budget it now fills.
+        let filled = edit_attention_bytes(5_120, 4_096);
+        assert!(
+            filled > ordinary / 3 && filled + 24 * 5_120 * 5_120 * 8 <= ordinary,
+            "{filled}"
+        );
+    }
+
+    /// The transformer is never loaded while references encode, so an edit is priced at the larger
+    /// phase, and only the encode phase grows with the encoder's scratch.
+    #[test]
+    fn edit_estimate_is_the_larger_of_encoding_and_rendering() {
+        let s = crate::tests::synthetic_sources();
+        let request = GenerationRequest {
+            width: 512,
+            height: 512,
+            ..Default::default()
+        };
+        let r = MossImageResolved::resolve(MossImageVariant::Sft, &request).unwrap();
+        let references = [Image {
+            width: 2048,
+            height: 2048,
+            pixels: vec![0; 2048 * 2048 * 3],
+        }];
+        let price = |reference_max_edge| {
+            let inputs = gen_core::moss_image_edit::MossImageEditInputs {
+                references: &references,
+                reference_max_edge,
+                ..Default::default()
+            };
+            let render = estimate(&s, &r, &request, 1, false, false).unwrap()
+                + crate::edit::extra_peak(inputs, &request).unwrap();
+            let encode = crate::edit::reference_encode_peak(inputs).unwrap() + FIXED_OVERHEAD_BYTES;
+            let priced = edit_estimate(&s, &r, &request, inputs, 1, false, false).unwrap();
+            assert_eq!(priced, render.max(encode));
+            (render, encode)
+        };
+        let (render, encode) = price(256);
+        assert!(render > encode);
+        let (render, encode) = price(2048);
+        assert!(encode > render);
     }
 
     #[test]

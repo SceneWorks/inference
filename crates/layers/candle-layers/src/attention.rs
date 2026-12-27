@@ -3163,10 +3163,7 @@ impl AttentionOp {
         // operands after conversion so transposed BHSD views also reach CUDA GEMM.
         let k_t = k.transpose(2, 3)?.to_dtype(DType::F32)?.contiguous()?;
         let v = v.contiguous()?;
-        let attend = |start: usize, len: usize| -> Result<Tensor> {
-            if plan.is_cancelled() {
-                return Err(CandleError::Canceled);
-            }
+        Self::attend_query_blocks(sq, (b * h * sk) as u64, plan, |start, len| {
             let probs = {
                 let q = q
                     .narrow(2, start, len)?
@@ -3179,8 +3176,24 @@ impl AttentionOp {
             // value stream keeps those strides through the cast, so pack before PV.
             let probs = transform(probs)?.to_dtype(v.dtype())?.contiguous()?;
             Ok(probs.matmul(&v)?)
+        })
+    }
+
+    /// Run `attend(start, len)` over the query rows in the blocks `plan` allows, given the score
+    /// elements one row holds, and join them along the query axis.
+    fn attend_query_blocks(
+        sq: usize,
+        row_scores: u64,
+        plan: AttentionPlan<'_>,
+        attend: impl Fn(usize, usize) -> Result<Tensor>,
+    ) -> Result<Tensor> {
+        let attend = |start: usize, len: usize| {
+            if plan.is_cancelled() {
+                return Err(CandleError::Canceled);
+            }
+            attend(start, len)
         };
-        let block = plan.budget.query_block_rows((b * h * sk) as u64, sq as u64) as usize;
+        let block = plan.budget.query_block_rows(row_scores, sq as u64) as usize;
         if block >= sq {
             let output = attend(0, sq)?;
             chunk_probe::record_chunk_count(1);
@@ -3275,24 +3288,43 @@ impl AttentionOp {
     /// unnormalized `bf16` exponentials for `BF16` values (exact PyTorch SDPA operand boundary),
     /// `f32` value product and normalization, cast back to `v.dtype()`.
     pub fn attend_bhsd_bf16_rounded(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
+        Self::attend_bhsd_bf16_rounded_planned(q, k, v, AttentionPlan::UNBOUNDED)
+    }
+
+    /// [`Self::attend_bhsd_bf16_rounded`] in the query blocks `plan` allows. Every query row is
+    /// scored and normalized alone, so blocks only bound memory; the keys and values are converted
+    /// once for all of them.
+    pub fn attend_bhsd_bf16_rounded_planned(
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        plan: AttentionPlan<'_>,
+    ) -> Result<Tensor> {
         let composable = crate::op_mode::any_composable(&[q, k, v]);
+        let (b, h, sq, d) = q.dims4()?;
         let (k, v) = expand_kv_bhsd_if_grouped(q, k, v)?;
-        let q = q.to_dtype(DType::F32)?.contiguous()?;
+        let row_scores = (b * h * k.dim(2)?) as u64;
         let k_t = k.to_dtype(DType::F32)?.contiguous()?.transpose(2, 3)?;
-        let scores = (q.matmul(&k_t)? / (q.dim(3)? as f64).sqrt())?;
         let values = v.to_dtype(DType::F32)?.contiguous()?;
-        let output = if v.dtype() == DType::BF16 {
-            let exponentials = scores.broadcast_sub(&scores.max_keepdim(3)?)?.exp()?;
-            let denominator = exponentials.sum_keepdim(3)?;
-            exponentials
-                .to_dtype(DType::BF16)?
+        Self::attend_query_blocks(sq, row_scores, plan, |start, len| {
+            let q = q
+                .narrow(2, start, len)?
                 .to_dtype(DType::F32)?
-                .matmul(&values)?
-                .broadcast_div(&denominator)?
-        } else {
-            select_softmax(&scores, composable)?.matmul(&values)?
-        };
-        Ok(output.to_dtype(v.dtype())?)
+                .contiguous()?;
+            let scores = (q.matmul(&k_t)? / (d as f64).sqrt())?;
+            let output = if v.dtype() == DType::BF16 {
+                let exponentials = scores.broadcast_sub(&scores.max_keepdim(3)?)?.exp()?;
+                let denominator = exponentials.sum_keepdim(3)?;
+                exponentials
+                    .to_dtype(DType::BF16)?
+                    .to_dtype(DType::F32)?
+                    .matmul(&values)?
+                    .broadcast_div(&denominator)?
+            } else {
+                select_softmax(&scores, composable)?.matmul(&values)?
+            };
+            Ok(output.to_dtype(v.dtype())?)
+        })
     }
 
     /// Accelerated Metal SDPA via `candle_nn::ops::sdpa` ([`AttnPolicy::metal_sdpa`]), falling

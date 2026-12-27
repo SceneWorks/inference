@@ -1255,3 +1255,38 @@ fn options(req: &mut GenerationRequest) -> &mut MossImageOptions {
         .options
         .get_or_insert_with(Default::default)
 }
+
+/// SW-7692: the materialized fallback runs in query blocks, and says what one call would.
+#[test]
+fn blocked_fallback_matches_the_whole_call() {
+    let device = Device::Cpu;
+    for dtype in [DType::BF16, DType::F32] {
+        let heads = |rows: usize| {
+            Tensor::randn(0f32, 1., (1, 2, rows, 8), &device)
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap()
+        };
+        let (q, k, v) = (heads(7), heads(11), heads(11));
+        let values = |t: Tensor| {
+            t.to_dtype(DType::F32)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+        };
+        let whole = values(AttentionOp::attend_bhsd_bf16_rounded(&q, &k, &v).unwrap());
+        // 2 heads x 11 keys: one row, then three rows (7 = 3 + 3 + 1) per block.
+        for budget in [1, 66] {
+            let blocked = with_attention_budget(Some(budget), || attention(&q, &k, &v)).unwrap();
+            assert_eq!(blocked.dims(), q.dims());
+            for (a, b) in values(blocked).iter().zip(&whole) {
+                assert!(
+                    (a - b).abs() <= 1e-2,
+                    "{dtype:?} budget {budget}: {a} vs {b}"
+                );
+            }
+        }
+    }
+}

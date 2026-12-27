@@ -178,16 +178,34 @@ impl EditAssets {
         self.ensure_unchanged()
     }
 }
+/// What an edit holds while it encodes its references, beside the resident text encoder. The
+/// transformer loads only after this (every edit releases it first), so the two never add up.
+pub(crate) fn reference_encode_peak(inputs: MossImageEditInputs<'_>) -> Result<u64> {
+    let references = MossEditReferenceMemory::checked(inputs)?;
+    // References encode one at a time.
+    let encoder = inputs
+        .validate()?
+        .into_iter()
+        .map(|[width, height]| {
+            crate::memory_strategy::encode_workspace(u64::from(width) * u64::from(height))
+        })
+        .max()
+        .unwrap_or(0);
+    references
+        .persistent_bytes
+        .checked_add(encoder)
+        .and_then(|n| n.checked_add(EDIT_HEADROOM_BYTES))
+        .ok_or_else(|| Error::Unsupported("MOSS edit reference bound overflow".into()))
+}
+/// Allowance for the FP32 reference VAE and other small request-owned tensors.
+const EDIT_HEADROOM_BYTES: u64 = 2_000_000_000;
+/// What an edit adds to the text-to-image denoise and decode phases.
 pub(crate) fn extra_peak(
     inputs: MossImageEditInputs<'_>,
     request: &candle_gen::gen_core::GenerationRequest,
 ) -> Result<u64> {
     let references = MossEditReferenceMemory::checked(inputs)?;
     let reference_tokens = references.tokens;
-    let total = references
-        .persistent_bytes
-        .checked_add(references.encoder_bytes)
-        .ok_or_else(|| Error::Unsupported("MOSS edit reference bound overflow".into()))?;
     // Edit-only biased projections cast temporarily, never retaining an FP32 backbone.
     // Bound the text embedder plus one evaluated text block: text*d + 4*d*d + 3*d*f
     // weight elements, plus both latent projections (2*latent*d). This exceeds
@@ -224,10 +242,6 @@ pub(crate) fn extra_peak(
         .checked_add(image_tokens)
         .and_then(|n| n.checked_mul(F * 8 * 4))
         .ok_or_else(|| Error::Unsupported("MOSS edit SiTU scratch overflow".into()))?;
-    // F32 scores, exponentials, normalization and BF16-rounded operand scratch.
-    // Two F32 matrices are already reserved by the ordinary B*B workspace; replace
-    // that reservation with five full matrices at max(R*R, B*(B+R)). This includes
-    // the rounded BF16 operand and avoids adding the old per-reference sum(r_i*r_i).
     let body_tokens = text_tokens
         .checked_add(request.width as u64 * request.height as u64 / 256)
         .ok_or_else(|| Error::Unsupported("MOSS edit body scratch overflow".into()))?;
@@ -237,23 +251,15 @@ pub(crate) fn extra_peak(
         .saturating_sub(body_tokens)
         .checked_mul(4 * (12 * D + 4 * F))
         .ok_or_else(|| Error::Unsupported("MOSS edit reference scratch overflow".into()))?;
-    let attention_bytes = references
-        .attention_elements(body_tokens)?
-        .checked_mul(5)
-        .and_then(|n| {
-            body_tokens
-                .checked_mul(body_tokens)
-                .and_then(|ordinary| ordinary.checked_mul(2))
-                .and_then(|ordinary| n.checked_sub(ordinary))
-        })
-        .and_then(|n| n.checked_mul(24 * 4))
-        .ok_or_else(|| Error::Unsupported("MOSS edit attention scratch overflow".into()))?;
-    total
+    let attention_bytes =
+        crate::memory_strategy::edit_attention_bytes(body_tokens, reference_tokens);
+    references
+        .persistent_bytes
         .checked_add(precise_bytes)
         .and_then(|n| n.checked_add(reference_work))
         .and_then(|n| n.checked_add(situ_bytes))
         .and_then(|n| n.checked_add(attention_bytes))
-        .and_then(|n| n.checked_add(2_000_000_000 + 297_271_296 * 2))
+        .and_then(|n| n.checked_add(EDIT_HEADROOM_BYTES + 297_271_296 * 2))
         .ok_or_else(|| Error::Unsupported("MOSS edit bound overflow".into()))
 }
 
