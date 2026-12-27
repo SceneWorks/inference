@@ -45,7 +45,7 @@ use candle_gen::{candle_core::Tensor, Result};
 /// Project one Krea denoise latent. The single place the Qwen fit is applied on the candle side —
 /// every route's hook routes through here, so a family-level projection change cannot reach some
 /// routes and miss others.
-fn project(latents: &Tensor) -> Result<Image> {
+pub(crate) fn project(latents: &Tensor) -> Result<Image> {
     candle_gen_qwen_image::preview::project_spatial_latents(latents)
 }
 

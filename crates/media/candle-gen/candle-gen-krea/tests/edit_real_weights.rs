@@ -233,6 +233,7 @@ fn edit_renders_coherent_with_dual_conditioning() {
         &references,
         distilled,
         &device,
+        &mut Vec::new(),
         &mut |_| {},
     )
     .expect("render_edit");

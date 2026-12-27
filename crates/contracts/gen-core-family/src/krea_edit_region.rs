@@ -9,7 +9,7 @@
 //! Decoded pixels cross this boundary as RGB HWC `f32` in `0..=1`; the source is the RGB8 image the
 //! edit received, already fitted to the output size.
 
-use gen_core::imageops::{resize_bicubic_f32, resize_bilinear_f32, resize_lanczos_u8};
+use gen_core::imageops::{resize_bicubic_f32, resize_bilinear_f32};
 use gen_core::{Error, Image, Result};
 
 /// Blur applied to both pictures before they are compared.
@@ -162,9 +162,20 @@ pub fn paste_edit_region(source: &Image, crop: &[f32], region: &EditRegion) -> R
 /// How far a reference may be cropped to fill the target grid instead of leaving a thin margin.
 const FILL_TOLERANCE: f64 = 0.08;
 
-/// The edit's source at the output size: the pixels the model sees and the paste-back keeps.
-pub fn fit_source(source: &Image, width: u32, height: u32) -> Result<Image> {
-    resized(source, (0, 0, source.width, source.height), width, height)
+/// The resize a provider fits its edit references with, `(pixels, in_h, in_w, out_h, out_w)`:
+/// `resize_lanczos_u8` or `resize_bicubic_u8` of `gen_core::imageops`.
+pub type ReferenceResize = fn(&[u8], usize, usize, usize, usize) -> Result<Vec<f32>>;
+
+/// The edit's source at the output size: with the provider's own `resize`, the pixels the model sees
+/// and the paste-back keeps.
+pub fn fit_source(
+    source: &Image,
+    width: u32,
+    height: u32,
+    resize: ReferenceResize,
+) -> Result<Image> {
+    let whole = (0, 0, source.width, source.height);
+    resized(source, whole, width, height, resize)
 }
 
 /// Cut `bounds` out of `image`.
@@ -190,7 +201,12 @@ pub fn crop_image(image: &Image, bounds: &RegionBox) -> Result<Image> {
 /// sides are multiples of 16 and no larger than the region's; the provider centres it on the
 /// region's token grid. Port of the `fit` mode of <https://github.com/lbouaraba/comfyui-krea2edit>,
 /// which matches how the edit LoRA was trained.
-pub fn fit_reference(image: &Image, width: u32, height: u32) -> Result<Image> {
+pub fn fit_reference(
+    image: &Image,
+    width: u32,
+    height: u32,
+    resize: ReferenceResize,
+) -> Result<Image> {
     frame_size(image)?;
     let (from_w, from_h) = (f64::from(image.width), f64::from(image.height));
     let (to_w, to_h) = (f64::from(width), f64::from(height));
@@ -210,11 +226,23 @@ pub fn fit_reference(image: &Image, width: u32, height: u32) -> Result<Image> {
     let cut = |out: u32, side: u32| ((f64::from(out) / scale).round() as u32).clamp(1, side);
     let (cut_w, cut_h) = (cut(out_w, image.width), cut(out_h, image.height));
     let corner = ((image.width - cut_w) / 2, (image.height - cut_h) / 2);
-    resized(image, (corner.0, corner.1, cut_w, cut_h), out_w, out_h)
+    resized(
+        image,
+        (corner.0, corner.1, cut_w, cut_h),
+        out_w,
+        out_h,
+        resize,
+    )
 }
 
-/// The `(x, y, width, height)` part of `image`, resized with Lanczos as every Krea reference is.
-fn resized(image: &Image, part: (u32, u32, u32, u32), width: u32, height: u32) -> Result<Image> {
+/// The `(x, y, width, height)` part of `image`, resized.
+fn resized(
+    image: &Image,
+    part: (u32, u32, u32, u32),
+    width: u32,
+    height: u32,
+    resize: ReferenceResize,
+) -> Result<Image> {
     frame_size(image)?;
     let (x, y, part_w, part_h) = (part.0 as usize, part.1 as usize, part.2, part.3);
     let bounds = RegionBox {
@@ -227,7 +255,7 @@ fn resized(image: &Image, part: (u32, u32, u32, u32), width: u32, height: u32) -
     if (cut.width, cut.height) == (width, height) {
         return Ok(cut);
     }
-    let pixels = resize_lanczos_u8(
+    let pixels = resize(
         &cut.pixels,
         part_h as usize,
         part_w as usize,

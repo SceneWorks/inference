@@ -38,6 +38,7 @@ use rand::{rngs::StdRng, SeedableRng};
 const PID_BACKBONE: &str = "qwenimage";
 
 use crate::config::Krea2Config;
+use crate::edit_region::{render_region, splittable, RegionModel, RegionRender};
 use crate::loader::Weights;
 use crate::schedule::{dynamic_mu, krea_sigmas, turbo_sigmas, TURBO_MU, TURBO_STEPS};
 use crate::text_encoder::{KreaTeConfig, KreaTextEncoder};
@@ -2882,6 +2883,7 @@ pub fn load_edit_components(root: &Path, device: &Device) -> Result<EditComponen
 /// the image-grounded Qwen3-VL encoding (references run through the vision tower, spliced into the
 /// condition encoder — [`KreaTextEncoder::forward_with_images`]). The vision tower runs once per
 /// reference and is reused across the positive/negative instruction encodings.
+#[allow(clippy::too_many_arguments)]
 pub fn render_edit(
     comps: &Components,
     edit: &EditComponents,
@@ -2893,6 +2895,7 @@ pub fn render_edit(
     // full CFG. Mirrors mlx-gen-krea `render_edit(distilled)`.
     distilled: bool,
     device: &Device,
+    edit_regions: &mut Vec<gen_core::EditRegionReport>,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Vec<Image>> {
     validate_render_nag(
@@ -2913,6 +2916,7 @@ pub fn render_edit(
         req,
         references,
         device,
+        edit_regions,
         on_progress,
     )
 }
@@ -2987,12 +2991,14 @@ pub(crate) fn encode_edit_context(
 
 /// Render a sequential edit after its grounded context escaped the text phase. [`ResidencyHeavy`]
 /// supplies the same DiT/VAE/PiD bundle and VAE encoder used by the existing img2img residency path.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_edit_residency(
     heavy: &ResidencyHeavy,
     encoded: EditContext,
     req: &GenerationRequest,
     references: &[Image],
     device: &Device,
+    edit_regions: &mut Vec<gen_core::EditRegionReport>,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Vec<Image>> {
     render_edit_from_context(
@@ -3002,10 +3008,12 @@ pub(crate) fn render_edit_residency(
         req,
         references,
         device,
+        edit_regions,
         on_progress,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_edit_from_context(
     heavy: &KreaHeavy,
     vae_encoder: &QwenVaeEncoder,
@@ -3013,6 +3021,7 @@ fn render_edit_from_context(
     req: &GenerationRequest,
     references: &[Image],
     device: &Device,
+    edit_regions: &mut Vec<gen_core::EditRegionReport>,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Vec<Image>> {
     let EditContext {
@@ -3048,7 +3057,12 @@ fn render_edit_from_context(
             }
         })
         .transpose()?;
-    let (prepared, prepared_neg) = prepared.bind_negative(prepared_neg, req.active_nag())?;
+    // A region edit rebuilds the conditioning from each prompt's own text.
+    let unbound = req
+        .features
+        .edit_region
+        .map(|_| (prepared.clone(), prepared_neg.clone()));
+    let conditioning = prepared.bind_negative(prepared_neg, req.active_nag())?;
 
     // Turbo edit runs the distilled few-step `turbo_schedule` (fixed mu) the CFG-free student expects;
     // Raw edit runs the resolution-dynamic `base_schedule` (undistilled, like `render_base`).
@@ -3085,6 +3099,74 @@ fn render_edit_from_context(
 
     candle_gen::for_each_image_seed(base_seed, req.count, |seed| {
         let noise = init_noise(req.height, req.width, seed, device)?;
+        if let (Some(spec), Some((whole, whole_neg))) = (req.features.edit_region, &unbound) {
+            match splittable(pid_decoder.is_some(), spec.read_step(total_steps)) {
+                Ok(read_step) => {
+                    let (image, report) = render_region(
+                        RegionRender {
+                            sources: references,
+                            source_latent: &ref_latents[0],
+                            size: (req.width, req.height),
+                            spec,
+                            read_step,
+                            sigmas: &sigmas,
+                            noise,
+                            seed,
+                            sampler: req.sampler.as_deref(),
+                            cancel: &req.cancel,
+                            preview: &req.preview,
+                        },
+                        RegionModel {
+                            encode: &|image| {
+                                encode_reference(
+                                    vae_encoder,
+                                    image,
+                                    image.width,
+                                    image.height,
+                                    device,
+                                )
+                            },
+                            decode: &|latent| {
+                                to_image(&decode_via_seam(
+                                    heavy.vae.as_ref(),
+                                    None,
+                                    latent,
+                                    None,
+                                    Some(&req.cancel),
+                                )?)
+                            },
+                            condition: &|size, references| {
+                                edit_region_conditioning(
+                                    &heavy.dit,
+                                    (whole, whole_neg.as_ref()),
+                                    req.active_nag(),
+                                    size,
+                                    references,
+                                )
+                            },
+                            velocity: &|x, sigma, step, region| {
+                                edit_velocity(
+                                    &heavy.dit,
+                                    x,
+                                    sigma,
+                                    region.unwrap_or(&conditioning),
+                                    guidance,
+                                    PagStep::for_step(pag.as_ref(), step, total_steps),
+                                    &req.cancel,
+                                )
+                            },
+                        },
+                        on_progress,
+                    )?;
+                    edit_regions.push(report);
+                    return Ok(image);
+                }
+                Err(reason) => edit_regions.push(gen_core::EditRegionReport::WholeFrame {
+                    reason,
+                    frame_share: None,
+                }),
+            }
+        }
         // The running latent `x` is the TARGET alone: `forward_edit_with_memory` concatenates the
         // encoded reference latents into the DiT sequence internally, and both CFG legs are combined
         // inside the closure. A preview here can therefore only ever be the image being generated.
@@ -3104,39 +3186,17 @@ fn render_edit_from_context(
             on_progress,
             Some(&preview),
             |x, timestep| -> Result<Tensor> {
-                let t = Tensor::from_vec(vec![timestep], (1,), device)?;
                 let pag_step =
                     PagStep::for_eval(pag.as_ref(), &mut eval_idx, canonical_solver, total_steps);
-                // Thread the request's cancel flag into the block loop (sc-16003): an edit step at
-                // 2048² is ~45 s (a ~37k-token joint sequence), far too long for the sampler's
-                // between-steps poll to be the only checkpoint. Both CFG legs honor it.
-                let forward_edit = |prepared: &crate::transformer::PreparedConditioning,
-                                    layers: &[u32]| {
-                    heavy.dit.forward_edit_prepared_with_memory_and_pag(
-                        x,
-                        &t,
-                        prepared,
-                        layers,
-                        candle_gen::ATTN_SCORES_BUDGET,
-                        &req.cancel,
-                    )
-                };
-                let cond = forward_edit(&prepared, &[])?;
-                let v_base = match &prepared_neg {
-                    Some(negative) => {
-                        let uncond = forward_edit(negative, &[])?;
-                        krea_cfg_combine(&cond, &uncond, guidance)?
-                    }
-                    None => cond.clone(),
-                };
-                let v = match pag_step {
-                    Some(pag_step) => {
-                        let perturbed = forward_edit(&prepared, pag_step.layers)?;
-                        krea_pag_combine(&v_base, &cond, &perturbed, pag_step.scale)?
-                    }
-                    None => v_base,
-                };
-                Ok(v.to_dtype(DType::F32)?)
+                edit_velocity(
+                    &heavy.dit,
+                    x,
+                    timestep,
+                    &conditioning,
+                    guidance,
+                    pag_step,
+                    &req.cancel,
+                )
             },
         )?;
         on_progress(Progress::Decoding);
@@ -3154,6 +3214,69 @@ fn render_edit_from_context(
     })
 }
 
+/// An edit's positive conditioning and, for separate-pass CFG, its negative one.
+pub(crate) type EditConditioning = (PreparedConditioning, Option<PreparedConditioning>);
+
+/// One guided edit velocity: the conditional pass, then CFG and PAG when they are active.
+pub(crate) fn edit_velocity(
+    dit: &Krea2Transformer,
+    x: &Tensor,
+    sigma: f32,
+    (positive, negative): &EditConditioning,
+    guidance: f32,
+    pag_step: Option<PagStep<'_>>,
+    cancel: &gen_core::CancelFlag,
+) -> Result<Tensor> {
+    let t = Tensor::from_vec(vec![sigma], (1,), x.device())?;
+    // Thread the request's cancel flag into the block loop (sc-16003): an edit step at
+    // 2048² is ~45 s (a ~37k-token joint sequence), far too long for the sampler's
+    // between-steps poll to be the only checkpoint. Both CFG legs honor it.
+    let forward_edit = |prepared: &PreparedConditioning, layers: &[u32]| {
+        dit.forward_edit_prepared_with_memory_and_pag(
+            x,
+            &t,
+            prepared,
+            layers,
+            candle_gen::ATTN_SCORES_BUDGET,
+            cancel,
+        )
+    };
+    let cond = forward_edit(positive, &[])?;
+    let v_base = match negative {
+        Some(negative) => {
+            let uncond = forward_edit(negative, &[])?;
+            krea_cfg_combine(&cond, &uncond, guidance)?
+        }
+        None => cond.clone(),
+    };
+    let v = match pag_step {
+        Some(pag_step) => {
+            let perturbed = forward_edit(positive, pag_step.layers)?;
+            krea_pag_combine(&v_base, &cond, &perturbed, pag_step.scale)?
+        }
+        None => v_base,
+    };
+    Ok(v.to_dtype(DType::F32)?)
+}
+
+/// The whole-frame edit's conditioning rebuilt for a `(width, height)` region: the same instructions
+/// and guidance with the region's own references.
+pub(crate) fn edit_region_conditioning(
+    dit: &Krea2Transformer,
+    (positive, negative): (&PreparedConditioning, Option<&PreparedConditioning>),
+    nag: Option<&gen_core::NagConfig>,
+    (width, height): (u32, u32),
+    references: &[Tensor],
+) -> Result<EditConditioning> {
+    // Under NAG the negative prompt shares the positive reference tokens.
+    let negative_references = if nag.is_some() { &[] } else { references };
+    let negative = negative
+        .map(|whole| dit.prepare_edit_region(whole, negative_references, width, height))
+        .transpose()?;
+    dit.prepare_edit_region(positive, references, width, height)?
+        .bind_negative(negative, nag)
+}
+
 /// VAE-encode each source `references` image at the target `(width, height)` → the normalized 16-ch
 /// latent `[1, 16, H/8, W/8]` the DiT's `img_in` consumes (same space as the noise). Fixed order is
 /// preserved (the returned vec is in `references` order — image 1, then image 2; sc-10878).
@@ -3164,18 +3287,23 @@ fn encode_references(
     height: u32,
     device: &Device,
 ) -> Result<Vec<Tensor>> {
-    let mut out = Vec::with_capacity(references.len());
-    for im in references {
-        let pixels = image_to_pixels(im, width, height, device)?;
-        let encoded = vae_encoder.encode(&pixels)?;
-        candle_gen::execution::component_runtime(
-            "krea/vae_encoder",
-            encoded.device(),
-            encoded.dtype(),
-        );
-        out.push(encoded);
-    }
-    Ok(out)
+    references
+        .iter()
+        .map(|image| encode_reference(vae_encoder, image, width, height, device))
+        .collect()
+}
+
+fn encode_reference(
+    vae_encoder: &QwenVaeEncoder,
+    image: &Image,
+    width: u32,
+    height: u32,
+    device: &Device,
+) -> Result<Tensor> {
+    let pixels = image_to_pixels(image, width, height, device)?;
+    let encoded = vae_encoder.encode(&pixels)?;
+    candle_gen::execution::component_runtime("krea/vae_encoder", encoded.device(), encoded.dtype());
+    Ok(encoded)
 }
 
 /// Validate the source-reference count against the fixed-order [`MAX_EDIT_REFERENCES`] cap (sc-10878):
@@ -3254,7 +3382,12 @@ fn encode_vision(
 /// One RGB8 [`Image`] (HWC, `[0, 255]`) resized to `(target_w, target_h)` → the VAE input tensor
 /// `[1, 3, H, W]` in `[-1, 1]` (f32, on `device`). BICUBIC resample (gen-core's PIL-exact
 /// [`resize_bicubic_u8`], the same used by the vision preprocess), then `(x/255)·2 − 1`.
-fn image_to_pixels(im: &Image, target_w: u32, target_h: u32, device: &Device) -> Result<Tensor> {
+pub(crate) fn image_to_pixels(
+    im: &Image,
+    target_w: u32,
+    target_h: u32,
+    device: &Device,
+) -> Result<Tensor> {
     let (w, h) = (target_w as usize, target_h as usize);
     if im.pixels.len()
         != candle_gen::gen_core::imageops::checked_image_buffer_len(
@@ -3647,7 +3780,7 @@ fn preprocess_img2img_init(
 /// Seeded initial Gaussian latent noise `[1, 16, H/8, W/8]` (f32; the VAE's 8× spatial compression).
 /// Deterministic, launch-portable CPU RNG (sc-3673 parity), exactly as the z-image/ideogram/boogu
 /// providers. The model layer offsets `seed` per image in a batch (reference `seed + i`).
-fn init_noise(height: u32, width: u32, seed: u64, device: &Device) -> Result<Tensor> {
+pub(crate) fn init_noise(height: u32, width: u32, seed: u64, device: &Device) -> Result<Tensor> {
     let (lat_h, lat_w) = (
         (height / SPATIAL_SCALE) as usize,
         (width / SPATIAL_SCALE) as usize,

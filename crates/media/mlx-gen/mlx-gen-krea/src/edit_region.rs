@@ -2,7 +2,7 @@
 //! frame; [`gen_core_family::krea_edit_region`] reads where the edit is going from the model's clean
 //! prediction; the remaining steps run on that region's crop, which is pasted back into the source.
 //! With no region, or one that covers too much of the frame, the same trajectory simply continues on
-//! the whole frame, so the result is the ordinary edit.
+//! the whole frame and is read once more; failing that too, the result is the ordinary edit.
 
 use std::cell::{Cell, RefCell};
 
@@ -12,6 +12,7 @@ use gen_core_family::krea_edit_region::{
 };
 use mlx_gen::attention::slice_axis;
 use mlx_gen::exec_policy::{materialize, materialize_all};
+use mlx_gen::gen_core::imageops::resize_lanczos_u8;
 use mlx_gen::gen_core::sampling::{
     canonical_solver_or_euler, step_index_for_eval, SolverRunState, TimestepConvention,
 };
@@ -23,40 +24,46 @@ use mlx_rs::ops::{concatenate_axis, multiply, subtract};
 use mlx_rs::{Array, Dtype};
 
 use crate::pipeline::{EditPlan, KreaHeavy, KreaPreview, PagStep, TurboOptions};
-use crate::transformer::Krea2Transformer;
 use crate::vae::VAE_COMPRESSION;
 
-/// The VAE work the region path needs, apart from the denoiser.
-pub(crate) struct RegionCodec<'a> {
+/// The model work of a region edit. `C` is the conditioning for finishing on a crop.
+#[allow(clippy::type_complexity)]
+pub(crate) struct RegionModel<'a, C> {
     /// Encode a picture whose sides are multiples of 16 to its clean latent.
     pub(crate) encode: &'a dyn Fn(&Image) -> Result<Array>,
     /// Decode the early prediction, at the output size.
     pub(crate) decode_prediction: &'a dyn Fn(&Array) -> Result<Image>,
     /// Decode the finished latent.
     pub(crate) decode_final: &'a dyn Fn(&Array) -> Result<Image>,
+    /// The conditioning for finishing on a cropped latent with its references' clean latents.
+    pub(crate) condition: &'a dyn Fn(&Array, &[Array]) -> Result<C>,
+    /// The velocity at a sigma and step, on the whole frame or on the crop conditioned by `C`.
+    pub(crate) velocity: &'a dyn Fn(&Array, f32, usize, Option<&C>) -> Result<Array>,
 }
 
 /// One image's inputs to [`render_region`].
 pub(crate) struct RegionRender<'a> {
-    pub(crate) dit: &'a Krea2Transformer,
-    pub(crate) plan: &'a EditPlan,
     pub(crate) sources: &'a [&'a Image],
+    /// The first source's clean latent on the whole frame.
+    pub(crate) source_latent: &'a Array,
+    pub(crate) size: (u32, u32),
     pub(crate) spec: EditRegionSpec,
-    /// Whole-frame steps before the region is read; `1..steps`.
+    /// Whole-frame steps before the region is first read; `1..steps`.
     pub(crate) read_step: usize,
     pub(crate) sigmas: &'a [f32],
     pub(crate) noise: Array,
-    pub(crate) guidance: f32,
-    pub(crate) opts: &'a TurboOptions,
+    pub(crate) seed: u64,
+    pub(crate) sampler: Option<&'a str>,
     pub(crate) cancel: &'a CancelFlag,
     pub(crate) preview: &'a PreviewSink,
 }
 
 /// The crop the remaining steps run on.
-struct ActiveRegion {
+struct ActiveRegion<C> {
     region: EditRegion,
     source: Image,
-    plan: EditPlan,
+    conditioning: C,
+    read_after_steps: usize,
 }
 
 impl KreaHeavy {
@@ -105,26 +112,43 @@ impl KreaHeavy {
             }
         };
         let tiling = opts.decode_tiling(false)?;
+        let total_steps = sigmas.len().saturating_sub(1);
+        let dit = self.dit();
+        let block_window = dit.block_window(opts.transformer_window_size, cancel)?;
+        let attention = opts.attention_plan(cancel);
         render_region(
             RegionRender {
-                dit: self.dit(),
-                plan,
                 sources,
+                source_latent: plan.source_latent(),
+                size: (opts.width, opts.height),
                 spec,
                 read_step,
                 sigmas,
                 noise: crate::pipeline::init_noise(opts.height, opts.width, opts.seed)?,
-                guidance,
-                opts,
+                seed: opts.seed,
+                sampler: opts.sampler.as_deref(),
                 cancel,
                 preview,
             },
-            RegionCodec {
+            RegionModel {
                 encode: &|image| self.encode_reference(image, image.width, image.height),
                 decode_prediction: &|latent| {
                     self.decode_latents_with_tiling(latent, None, tiling.as_ref(), cancel)
                 },
                 decode_final: &|latent| self.decode_latents(latent, decoder, opts, cancel),
+                condition: &|latent, references| plan.for_region(dit, latent, references),
+                velocity: &|x, sigma, step, region| {
+                    Self::edit_velocity_budgeted(
+                        dit,
+                        x,
+                        &Array::from_slice(&[sigma], &[1]),
+                        region.unwrap_or(plan),
+                        guidance,
+                        PagStep::for_step(plan.pag.as_ref(), step, total_steps),
+                        block_window,
+                        attention,
+                    )
+                },
             },
             on_progress,
         )
@@ -142,21 +166,21 @@ fn splittable(
     read_step.ok_or(WholeFrameReason::TooFewSteps)
 }
 
-pub(crate) fn render_region(
+pub(crate) fn render_region<C>(
     render: RegionRender<'_>,
-    codec: RegionCodec<'_>,
+    model: RegionModel<'_, C>,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<(Image, EditRegionReport)> {
     let RegionRender {
-        dit,
-        plan,
         sources,
+        source_latent,
+        size: (width, height),
         spec,
         read_step,
         sigmas,
         noise,
-        guidance,
-        opts,
+        seed,
+        sampler,
         cancel,
         preview,
     } = render;
@@ -169,15 +193,14 @@ pub(crate) fn render_region(
     let (scene, others) = sources
         .split_first()
         .ok_or_else(|| Error::Msg("krea edit region: a source image is required".into()))?;
-    let source = fit_source(scene, opts.width, opts.height)?;
-
-    let block_window = dit.block_window(opts.transformer_window_size, cancel)?;
-    let attention = opts.attention_plan(cancel);
-    let solver = canonical_solver_or_euler(opts.sampler.as_deref());
+    let source = fit_source(scene, width, height, resize_lanczos_u8)?;
+    let solver = canonical_solver_or_euler(sampler);
+    let second_read = EditRegionSpec::second_read_step(read_step, total_steps);
+    let next_read = Cell::new(read_step);
     let previews = KreaPreview::new(preview, sigmas);
 
     let prediction: RefCell<Option<Array>> = RefCell::new(None);
-    let active: RefCell<Option<ActiveRegion>> = RefCell::new(None);
+    let active: RefCell<Option<ActiveRegion<C>>> = RefCell::new(None);
     let share = Cell::new(None);
     let mut evaluations = 0usize;
 
@@ -185,20 +208,11 @@ pub(crate) fn render_region(
         let step = step_index_for_eval(solver, evaluations, total_steps);
         evaluations += 1;
         let active = active.borrow();
-        let velocity = KreaHeavy::edit_velocity_budgeted(
-            dit,
-            x,
-            &Array::from_slice(&[sigma], &[1]),
-            active.as_ref().map_or(plan, |region| &region.plan),
-            guidance,
-            PagStep::for_step(plan.pag.as_ref(), step, total_steps),
-            block_window,
-            attention,
-        )?
-        .as_dtype(Dtype::Float32)?;
-        // The last evaluation at the last whole-frame step's own sigma is that step's prediction;
+        let crop = active.as_ref().map(|active| &active.conditioning);
+        let velocity = (model.velocity)(x, sigma, step, crop)?.as_dtype(Dtype::Float32)?;
+        // The last evaluation at the last step before the read, at its own sigma, is its prediction;
         // a Heun corrector of the step before evaluates there first.
-        if active.is_none() && sigma == sigmas[read_step - 1] {
+        if active.is_none() && sigma == sigmas[next_read.get() - 1] {
             let clean = subtract(x, &multiply(&velocity, Array::from_slice(&[sigma], &[1]))?)?;
             prediction.replace(Some(clean));
         }
@@ -220,25 +234,29 @@ pub(crate) fn render_region(
         // MLX is lazy: run the last whole-frame step here, so a cancel during it skips the decode.
         materialize_all([&clean, latents])?;
         check_cancel()?;
-        let picture = (codec.decode_prediction)(&clean)?;
+        let picture = (model.decode_prediction)(&clean)?;
         check_cancel()?;
         let found = find_edit_region(&unit_pixels(&picture), &source)?;
         check_cancel()?;
+        share.set(None);
         Ok(found.filter(|region| {
-            let covers = region
-                .bounds
-                .frame_share(opts.width as usize, opts.height as usize)
-                as f32;
+            let covers = region.bounds.frame_share(width as usize, height as usize) as f32;
             share.set(Some(covers));
             covers <= spec.max_share
         }))
     };
     let encode = |image: &Image| -> Result<Array> {
-        let latent = (codec.encode)(image)?;
+        let latent = (model.encode)(image)?;
         materialize(&latent)?;
         check_cancel()?;
         Ok(latent)
     };
+    let edges: Vec<usize> = std::iter::once(0)
+        .chain([read_step])
+        .chain(second_read)
+        .chain([total_steps])
+        .collect();
+    let spans: Vec<_> = edges.windows(2).map(|edge| edge[0]..edge[1]).collect();
     let mut at_boundary = |_phase: usize,
                            step: usize,
                            _ops: &mlx_gen::sampler::MlxLatentOps,
@@ -246,20 +264,30 @@ pub(crate) fn render_region(
                            latents: &Array,
                            state: &mut SolverRunState<mlx_gen::sampler::MlxLatentOps>|
      -> Result<Array> {
+        if active.borrow().is_some() {
+            return Ok(latents.clone());
+        }
         let Some(region) = read_region(latents)? else {
+            next_read.set(second_read.unwrap_or(read_step));
             return Ok(latents.clone());
         };
         let crop = crop_image(&source, &region.bounds)?;
         let mut references = vec![encode(&crop)?];
         for other in others {
-            references.push(encode(&fit_reference(other, crop.width, crop.height)?)?);
+            references.push(encode(&fit_reference(
+                other,
+                crop.width,
+                crop.height,
+                resize_lanczos_u8,
+            )?)?);
         }
         let latent = crop_latent(latents, &region.bounds)?;
-        let region_plan = plan.for_region(dit, &latent, &references)?;
+        let conditioning = (model.condition)(&latent, &references)?;
         active.replace(Some(ActiveRegion {
             region,
             source: crop,
-            plan: region_plan,
+            conditioning,
+            read_after_steps: step,
         }));
         // What a multistep solver or the step cache remembers belongs to the whole frame.
         *state = SolverRunState::new_at_step(solver, sigmas, step);
@@ -271,15 +299,15 @@ pub(crate) fn render_region(
         let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         run_flow_sampler_with_phase_transition_spans(
             SamplerRun {
-                sampler_name: opts.sampler.as_deref(),
+                sampler_name: sampler,
                 sigmas,
-                seed: opts.seed,
+                seed,
                 cancel,
                 on_progress,
             },
             TimestepConvention::Sigma,
             noise,
-            &[0..read_step, read_step..total_steps],
+            &spans,
             None,
             |x, sigma| {
                 if !preview.is_active() {
@@ -289,7 +317,7 @@ pub(crate) fn render_region(
                 let framed = active
                     .borrow()
                     .as_ref()
-                    .map(|active| place_latent(plan.source_latent(), x, &active.region.bounds));
+                    .map(|active| place_latent(source_latent, x, &active.region.bounds));
                 match framed {
                     Some(Ok(framed)) => previews.emit(sigma, &framed),
                     Some(Err(_)) => {}
@@ -302,10 +330,11 @@ pub(crate) fn render_region(
     };
 
     on_progress(Progress::Decoding);
-    let decoded = (codec.decode_final)(&latent)?;
+    let decoded = (model.decode_final)(&latent)?;
     let Some(ActiveRegion {
         region,
         source: crop,
+        read_after_steps,
         ..
     }) = active.into_inner()
     else {
@@ -336,7 +365,7 @@ pub(crate) fn render_region(
         width: crop.width,
         height: crop.height,
         frame_share: share.get().unwrap_or_default(),
-        read_after_steps: read_step as u32,
+        read_after_steps: read_after_steps as u32,
     };
     Ok((image, report))
 }

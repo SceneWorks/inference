@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gen_core_family::krea_edit_region::{find_edit_region, fit_source, unit_pixels};
+use mlx_gen::gen_core::imageops::resize_lanczos_u8;
 use mlx_gen::gen_core::{
     CancelFlag, Conditioning, EditRegionReport, EditRegionSpec, GenerationOutput,
     GenerationRequest, Generator, LoadSpec, WeightsSource,
@@ -165,7 +166,7 @@ fn main() {
                 .collect()
         };
         let (width, height) = (images[0].width / 16 * 16, images[0].height / 16 * 16);
-        let fitted = fit_source(&images[0], width, height).expect("fit source");
+        let fitted = fit_source(&images[0], width, height, resize_lanczos_u8).expect("fit source");
         let conditioning = if images.len() == 1 {
             Conditioning::Reference {
                 image: images.remove(0),

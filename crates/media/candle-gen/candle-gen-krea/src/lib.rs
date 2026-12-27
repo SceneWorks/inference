@@ -42,6 +42,7 @@ const _: fn() = || {
 pub mod adapters;
 pub mod config;
 pub mod convert;
+mod edit_region;
 pub mod loader;
 /// Multi-phase Krea denoise primitive (epic 13879, sc-13887 — the candle mirror of mlx-gen-krea's
 /// sc-13884). Pure host-side decomposition of an ordered phase list over ONE shared sigma schedule.
@@ -1266,6 +1267,10 @@ impl KreaGenerator {
             .capabilities
             .resolve_pag(self.descriptor.id, req)?;
         candle_gen::execution::policy("krea/pipeline/pag", format!("{resolved_pag:?}").into());
+        if let Some(spec) = &req.features.edit_region {
+            candle_gen::execution::policy("krea/pipeline/edit_region", format!("{spec:?}").into());
+        }
+        let mut edit_regions = Vec::new();
 
         let raw = self.descriptor.id == KREA_2_RAW_ID;
         let turbo_edit = self.descriptor.id == KREA_2_TURBO_EDIT_ID;
@@ -1554,6 +1559,7 @@ impl KreaGenerator {
                         req,
                         &edit_references,
                         &self.device,
+                        &mut edit_regions,
                         on_progress,
                     ))
                 }
@@ -1580,6 +1586,7 @@ impl KreaGenerator {
                             &edit_references,
                             turbo_edit,
                             &self.device,
+                            &mut edit_regions,
                             on_progress,
                         )
                     } else if raw {
@@ -1646,6 +1653,7 @@ impl KreaGenerator {
             .filter(|_| executed_steps > 0)
             .map(|nag| nag.execution_report(executed_steps));
         report.pag = pag_report;
+        report.edit_regions = edit_regions;
         if let Some(plan) = plan {
             report.low_res_start = low_res_start_report(plan)?;
         }
@@ -1872,7 +1880,8 @@ pub(crate) fn route_edit() -> gen_core::RouteRecord {
             .with_nag(
                 gen_core::NagCapability::new(pipeline::RAW_GUIDANCE, 0.0)
                     .with_workspace(gen_core_family::KREA_NAG_WORKSPACE),
-            ),
+            )
+            .with_edit_region(),
     );
     route.structure.memory_contract = Some(krea_request_scoped_memory_contract_spec("krea-2-edit"));
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
@@ -1900,7 +1909,8 @@ pub(crate) fn route_turbo_edit() -> gen_core::RouteRecord {
             .with_nag(
                 gen_core::NagCapability::new(0.0, 0.0)
                     .with_workspace(gen_core_family::KREA_NAG_WORKSPACE),
-            ),
+            )
+            .with_edit_region(),
     );
     route.structure.memory_contract = Some(krea_request_scoped_memory_contract_spec(
         "krea-2-turbo-edit",
