@@ -37,6 +37,9 @@ mod e2e_real_weights;
 #[path = "edit_real_weights.rs"]
 mod edit_real_weights;
 
+#[path = "edit_region_real_weights.rs"]
+mod edit_region_real_weights;
+
 #[path = "img2img_real_weights.rs"]
 mod img2img_real_weights;
 

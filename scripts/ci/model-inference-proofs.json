@@ -66744,6 +66744,384 @@
     }
   },
   {
+    "package": "candle-gen-krea",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "edit_region_real_weights::turbo_edits_finish_on_their_region",
+    "source": "crates/media/candle-gen/candle-gen-krea/tests/edit_region_real_weights.rs",
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "fixture_identity": "SceneWorks/krea-2-turbo-candle@fcbf32a0956b5c7d3e4785e537177c7519be20b1/q8, conradlocke/krea2-identity-edit@89e9e7a09ee2e5c9331e952063d79b1b8a703280/krea2_identity_edit_v1_2.safetensors and tests/fixtures/iris/dog.jpg, fixed seed 1234",
+    "configuration_source": "crates/media/candle-gen/candle-gen-krea/tests/edit_region_real_weights.rs::edit_region_real_weights::turbo_edits_finish_on_their_region",
+    "required_environment": [
+      "KREA_TURBO_DIR",
+      "KREA_EDIT_LORA"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "KREA_TURBO_DIR",
+        "pin": "SceneWorks/krea-2-turbo-candle@fcbf32a0956b5c7d3e4785e537177c7519be20b1/q8"
+      },
+      {
+        "environment": "KREA_EDIT_LORA",
+        "pin": "conradlocke/krea2-identity-edit@89e9e7a09ee2e5c9331e952063d79b1b8a703280/krea2_identity_edit_v1_2.safetensors"
+      }
+    ],
+    "device_witness": "Actual learned CUDA tensor boundaries of the completed renders.",
+    "output_contract": "Local 1024x1024 eight-step Turbo edits finish on a region, resident and sequential, with one and two references and as a batch; a whole-scene edit equals the ordinary edit. Every pixel outside a region equals the source. Retain the PNGs; exact BODY and DEVICE.",
+    "output_artifacts": [
+      "turbo-resident-region-0.png",
+      "turbo-ordinary-0.png",
+      "turbo-warm-region-0.png",
+      "turbo-batch-0.png",
+      "turbo-batch-1.png",
+      "turbo-two-references-0.png",
+      "turbo-scene-ordinary-0.png",
+      "turbo-scene-region-0.png",
+      "turbo-sequential-region-0.png"
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-krea/tests/edit_region_real_weights.rs::edit_region_real_weights::turbo_edits_finish_on_their_region",
+      "requirements": [
+        {
+          "slot": "krea-model-source-tensors",
+          "role": "tensor-input",
+          "readers": [
+            "candle-core::safetensors::MmapedSafetensors::multi",
+            "candle-core::safetensors::MmapedSafetensors::new"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "krea-vae-component",
+          "role": "model-weights",
+          "readers": [
+            "candle-gen::loader::mmap_var_builder"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "krea-retained-runtime-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "gen-core::ValidatedTokenizerSource::read_unchanged"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "content",
+          "scope": "case"
+        },
+        {
+          "slot": "krea-retained-runtime-encoder",
+          "role": "artifact-input",
+          "readers": [
+            "gen-core::ValidatedEncoderSource::read_unchanged"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "content",
+          "scope": "case"
+        },
+        {
+          "slot": "actual-retained-file-batch-postchecked",
+          "role": "artifact-input",
+          "readers": [
+            "gen-core::LoadSpec::read_files_unchanged"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "validated-content",
+          "scope": "case",
+          "when": "external-present"
+        },
+        {
+          "slot": "krea-edit-lora",
+          "role": "artifact-input",
+          "readers": [
+            "crates/media/candle-gen/candle-gen/src/train/merge.rs::read_adapter_capped::std::fs::read@8751"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "cargo_profile": "release"
+  },
+  {
+    "package": "candle-gen-krea",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "edit_region_real_weights::a_raw_edit_finishes_on_its_region",
+    "source": "crates/media/candle-gen/candle-gen-krea/tests/edit_region_real_weights.rs",
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "fixture_identity": "SceneWorks/krea-2-raw-candle@9c623a2cb4bca8f9e21e1f0f2406d15320e918a6/q8, conradlocke/krea2-identity-edit@89e9e7a09ee2e5c9331e952063d79b1b8a703280/krea2_identity_edit_v1_2.safetensors and tests/fixtures/iris/dog.jpg, fixed seed 1234",
+    "configuration_source": "crates/media/candle-gen/candle-gen-krea/tests/edit_region_real_weights.rs::edit_region_real_weights::a_raw_edit_finishes_on_its_region",
+    "required_environment": [
+      "KREA_RAW_DIR",
+      "KREA_EDIT_LORA"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "KREA_RAW_DIR",
+        "pin": "SceneWorks/krea-2-raw-candle@9c623a2cb4bca8f9e21e1f0f2406d15320e918a6/q8"
+      },
+      {
+        "environment": "KREA_EDIT_LORA",
+        "pin": "conradlocke/krea2-identity-edit@89e9e7a09ee2e5c9331e952063d79b1b8a703280/krea2_identity_edit_v1_2.safetensors"
+      }
+    ],
+    "device_witness": "Actual learned CUDA tensor boundaries of the completed renders.",
+    "output_contract": "One local 1024x1024 28-step Raw edit with CFG finishes on a region. Every pixel outside a region equals the source. Retain the PNGs; exact BODY and DEVICE.",
+    "output_artifacts": [
+      "raw-ordinary-0.png",
+      "raw-region-0.png"
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-krea/tests/edit_region_real_weights.rs::edit_region_real_weights::a_raw_edit_finishes_on_its_region",
+      "requirements": [
+        {
+          "slot": "krea-model-source-tensors",
+          "role": "tensor-input",
+          "readers": [
+            "candle-core::safetensors::MmapedSafetensors::multi",
+            "candle-core::safetensors::MmapedSafetensors::new"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "krea-vae-component",
+          "role": "model-weights",
+          "readers": [
+            "candle-gen::loader::mmap_var_builder"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "krea-retained-runtime-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "gen-core::ValidatedTokenizerSource::read_unchanged"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "content",
+          "scope": "case"
+        },
+        {
+          "slot": "krea-retained-runtime-encoder",
+          "role": "artifact-input",
+          "readers": [
+            "gen-core::ValidatedEncoderSource::read_unchanged"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "content",
+          "scope": "case"
+        },
+        {
+          "slot": "actual-retained-file-batch-postchecked",
+          "role": "artifact-input",
+          "readers": [
+            "gen-core::LoadSpec::read_files_unchanged"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "validated-content",
+          "scope": "case",
+          "when": "external-present"
+        },
+        {
+          "slot": "krea-edit-lora",
+          "role": "artifact-input",
+          "readers": [
+            "crates/media/candle-gen/candle-gen/src/train/merge.rs::read_adapter_capped::std::fs::read@8751"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "cargo_profile": "release"
+  },
+  {
+    "package": "candle-gen-krea",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "edit_region_real_weights::an_imported_checkpoint_edit_finishes_on_its_region",
+    "source": "crates/media/candle-gen/candle-gen-krea/tests/edit_region_real_weights.rs",
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "fixture_identity": "Comfy-Org/Krea-2@952f49d49653cb42e7d6cf7cbfad74738073ec7d/diffusion_models/krea2_turbo_nvfp4.safetensors, SceneWorks/krea-2-turbo-candle@fcbf32a0956b5c7d3e4785e537177c7519be20b1/q8, conradlocke/krea2-identity-edit@89e9e7a09ee2e5c9331e952063d79b1b8a703280/krea2_identity_edit_v1_2.safetensors and tests/fixtures/iris/dog.jpg, fixed seed 1234",
+    "configuration_source": "crates/media/candle-gen/candle-gen-krea/tests/edit_region_real_weights.rs::edit_region_real_weights::an_imported_checkpoint_edit_finishes_on_its_region",
+    "required_environment": [
+      "KREA_IMPORTED_DIT",
+      "KREA_TURBO_DIR",
+      "KREA_EDIT_LORA"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "KREA_IMPORTED_DIT",
+        "pin": "Comfy-Org/Krea-2@952f49d49653cb42e7d6cf7cbfad74738073ec7d/diffusion_models/krea2_turbo_nvfp4.safetensors"
+      },
+      {
+        "environment": "KREA_TURBO_DIR",
+        "pin": "SceneWorks/krea-2-turbo-candle@fcbf32a0956b5c7d3e4785e537177c7519be20b1/q8"
+      },
+      {
+        "environment": "KREA_EDIT_LORA",
+        "pin": "conradlocke/krea2-identity-edit@89e9e7a09ee2e5c9331e952063d79b1b8a703280/krea2_identity_edit_v1_2.safetensors"
+      }
+    ],
+    "device_witness": "Actual learned CUDA tensor boundaries of the completed renders.",
+    "output_contract": "Local 1024x1024 eight-step edits on an imported NVFP4 Turbo checkpoint finish on a region with one and two references. Every pixel outside a region equals the source. Retain the PNGs; exact BODY and DEVICE.",
+    "output_artifacts": [
+      "imported-one-reference-0.png",
+      "imported-two-references-0.png"
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-krea/tests/edit_region_real_weights.rs::edit_region_real_weights::an_imported_checkpoint_edit_finishes_on_its_region",
+      "requirements": [
+        {
+          "slot": "krea-model-source-tensors",
+          "role": "tensor-input",
+          "readers": [
+            "candle-core::safetensors::MmapedSafetensors::multi",
+            "candle-core::safetensors::MmapedSafetensors::new"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "krea-vae-component",
+          "role": "model-weights",
+          "readers": [
+            "candle-gen::loader::mmap_var_builder"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "krea-retained-runtime-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "gen-core::ValidatedTokenizerSource::read_unchanged"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "content",
+          "scope": "case"
+        },
+        {
+          "slot": "krea-retained-runtime-encoder",
+          "role": "artifact-input",
+          "readers": [
+            "gen-core::ValidatedEncoderSource::read_unchanged"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "content",
+          "scope": "case"
+        },
+        {
+          "slot": "actual-retained-file-batch-postchecked",
+          "role": "artifact-input",
+          "readers": [
+            "gen-core::LoadSpec::read_files_unchanged"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "validated-content",
+          "scope": "case",
+          "when": "external-present"
+        },
+        {
+          "slot": "krea-edit-lora",
+          "role": "artifact-input",
+          "readers": [
+            "crates/media/candle-gen/candle-gen/src/train/merge.rs::read_adapter_capped::std::fs::read@8751"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "cargo_profile": "release"
+  },
+  {
     "package": "candle-gen-minimax-h3",
     "target": "integration",
     "target_kind": "test",
