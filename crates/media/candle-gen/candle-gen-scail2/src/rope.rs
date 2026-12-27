@@ -7,9 +7,10 @@
 //!
 //! - `rope_apply_ref` / `rope_apply_additional_ref` — the reference frame(s); the `replace_flag`
 //!   toggles their **H-shift** between 0 (animation) and 120 (cross-identity replacement).
-//! - `rope_apply_video` — the denoised video tokens; T-shifted past the reference frame.
-//! - `rope_apply_pose` — the driving-pose tokens; **W-shifted by 120** and **avg-pooled 2× over
-//!   (H,W)** because the pose latent is half-resolution.
+//! - `rope_apply_video` — the denoised video tokens; T-shifted one frame past the reference in
+//!   animation, starting on the reference frame in replacement.
+//! - `rope_apply_pose` — the driving-pose tokens; the video's T-shift, **W-shifted by 120** and
+//!   **avg-pooled 2× over (H,W)** because the pose latent is half-resolution.
 //!
 //! The 3-axis factorization (temporal / height / width frequency lanes), inverse-frequency formula,
 //! and band layout `[t(0..22) | h(22..43) | w(43..64)]` are byte-identical to
@@ -19,6 +20,8 @@
 //! [`candle_gen_wan::rope::apply_rope`] (candle interleaved `rope_i`).
 
 use candle_gen::candle_core::{Device, Result, Tensor};
+
+use crate::config::Scail2Config;
 
 /// RoPE base, matching upstream `rope_params(theta=10000)` and [`candle_gen_wan`].
 const ROPE_THETA: f64 = 10000.0;
@@ -164,6 +167,43 @@ impl ScailRope {
             Tensor::from_vec(sin, (seq, hd), dev)?,
         ))
     }
+
+    /// The packed `[additional_ref | ref | video | pose]` rotary `(cos, sin)` for one segment, in
+    /// upstream `SCAIL2Model.forward`'s per-chunk positions. `grid` is the full-resolution
+    /// `(T, H, W)` patch grid of the video.
+    ///
+    /// `replace_flag` moves two axes. In animation the video and pose start one frame past the
+    /// reference and the reference keeps H-shift 0. In replacement they start on the reference's
+    /// own frame (`base_video_shift = 0`, upstream "fix: rope_T_shift in replacement") and only the
+    /// reference H-shift separates the two.
+    pub fn packed(
+        &self,
+        cfg: &Scail2Config,
+        grid: (usize, usize, usize),
+        addref_count: usize,
+        replace_flag: bool,
+        dev: &Device,
+    ) -> Result<(Tensor, Tensor)> {
+        let (_, h, w) = grid;
+        let (ref_h_shift, base_video_shift) = if replace_flag {
+            (cfg.replace_h_shift, 0)
+        } else {
+            (0, 1)
+        };
+        let video_t_shift = base_video_shift + addref_count;
+
+        let mut chunks = Vec::with_capacity(4);
+        if addref_count > 0 {
+            chunks.push(self.chunk((addref_count, h, w), (0, ref_h_shift, 0), false, dev)?);
+        }
+        chunks.push(self.chunk((1, h, w), (addref_count, ref_h_shift, 0), false, dev)?);
+        chunks.push(self.chunk(grid, (video_t_shift, 0, 0), false, dev)?);
+        chunks.push(self.chunk(grid, (video_t_shift, 0, cfg.pose_w_shift), true, dev)?);
+
+        let cos: Vec<&Tensor> = chunks.iter().map(|(cos, _)| cos).collect();
+        let sin: Vec<&Tensor> = chunks.iter().map(|(_, sin)| sin).collect();
+        Ok((Tensor::cat(&cos, 0)?, Tensor::cat(&sin, 0)?))
+    }
 }
 
 #[cfg(test)]
@@ -205,5 +245,39 @@ mod tests {
         let plain: Vec<f32> = cos_t.flatten_all().unwrap().to_vec1().unwrap();
         // Frame 0, lane 1 (a temporal lane) must match between pooled pose and plain temporal.
         assert!((pooled[1] - plain[1]).abs() < 1e-5);
+    }
+
+    /// Upstream `rope_T_shift` / `rope_H_shift` / `rope_W_shift` per chunk for both modes, with and
+    /// without extra references. The expected shifts are written out as literals.
+    #[test]
+    fn packed_chunks_take_the_upstream_shifts_in_both_modes() {
+        let r = ScailRope::new(128);
+        let cfg = Scail2Config::default();
+        let dev = Device::Cpu;
+        let values =
+            |t: &Tensor| -> Vec<f32> { t.flatten_all().unwrap().to_vec1::<f32>().unwrap() };
+        let grid = (3, 4, 4);
+        // (replace_flag, additional references, reference H-shift, video + pose T-shift)
+        for (replace_flag, addref, ref_h, video_t) in [
+            (false, 0, 0, 1),
+            (false, 2, 0, 3),
+            (true, 0, 120, 0),
+            (true, 2, 120, 2),
+        ] {
+            let mut expected = Vec::new();
+            if addref > 0 {
+                expected.push(r.chunk((addref, 4, 4), (0, ref_h, 0), false, &dev).unwrap());
+            }
+            expected.push(r.chunk((1, 4, 4), (addref, ref_h, 0), false, &dev).unwrap());
+            expected.push(r.chunk(grid, (video_t, 0, 0), false, &dev).unwrap());
+            expected.push(r.chunk(grid, (video_t, 0, 120), true, &dev).unwrap());
+
+            let (cos, sin) = r.packed(&cfg, grid, addref, replace_flag, &dev).unwrap();
+            let expected_cos: Vec<f32> = expected.iter().flat_map(|(c, _)| values(c)).collect();
+            let expected_sin: Vec<f32> = expected.iter().flat_map(|(_, s)| values(s)).collect();
+            let case = format!("replace_flag={replace_flag} addref={addref}");
+            assert!(values(&cos) == expected_cos, "cos: {case}");
+            assert!(values(&sin) == expected_sin, "sin: {case}");
+        }
     }
 }

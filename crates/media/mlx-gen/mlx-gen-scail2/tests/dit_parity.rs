@@ -10,6 +10,9 @@
 //!   ~/mlx-flux-venv/bin/python _vendor/scail2/_gen_dit_parity_fixtures.py
 //! ```
 //!
+//! Generate them from upstream `wan-scail2` at `e35fed94` (2026-06-14) or later: earlier revisions
+//! place the replacement video/pose one frame late, so their `base_replace` output no longer matches.
+//!
 //! `#[ignore]` because it needs those locally-generated fixtures (the mandatory CLIP `img_emb` makes
 //! a committed fixture ~16 MB). Run with `cargo test -p mlx-gen-scail2 -- --ignored`. The
 //! lane-split / config / registration unit tests carry CI.
