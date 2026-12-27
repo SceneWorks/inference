@@ -164,14 +164,14 @@ fn turbo_edits_finish_on_their_region() {
         ("eyes", source(), "Make the dog's eyes bright blue."),
     ] {
         let request = request(prompt, vec![source]);
-        render(
-            &format!("{name}-region"),
-            generator.as_ref(),
-            &with_region(&request),
-        );
-        for (kind, image) in candle_gen_krea::DIAG.lock().unwrap().drain(..) {
-            let path = env_path("MODEL_PROOF_OUTPUT_DIR").join(format!("{name}-{kind}.rgb"));
-            std::fs::write(path, &image.pixels).unwrap();
+        for steps in [2, 3, 4] {
+            let mut region = with_region(&request);
+            region.features.edit_region.as_mut().unwrap().read_after = steps as f32 / 8.0;
+            render(&format!("{name}-{steps}"), generator.as_ref(), &region);
+            for (kind, image) in candle_gen_krea::DIAG.lock().unwrap().drain(..) {
+                let output = env_path("MODEL_PROOF_OUTPUT_DIR");
+                save(&output, &format!("{name}-{steps}-{kind}.png"), &image);
+            }
         }
         render(&format!("{name}-whole"), generator.as_ref(), &request);
     }
