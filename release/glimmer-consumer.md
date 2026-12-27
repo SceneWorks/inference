@@ -99,12 +99,14 @@ in the versioned companion before cutting the candidate.
   `"runner":"nax-cv-validation"`. Without it the job goes to a GitHub-hosted Mac, which has too
   little memory: the job stops at the memory check before the test runs. The CUDA request takes
   no `runner`.
-* For CUDA `nvfp4` with `mixed-bf16kv` and an adapter without a drafter, the adapter receipt alone
+* For CUDA `nvfp4` with `mixed-bf16kv` and an adapter, with or without a drafter, the adapter receipt alone
   is not complete. It says `"accepted": false` and names the
   [layer check](../crates/llm/testdata/glimmer/nvfp4_lora_layers_v1.md#1-what-it-replaces-and-disclosure)
   that decides instead of its whole-model limits. Add one link to the top-level array
   `layer_proofs`, with the same fields as a packed native link. It names the
   `glimmer-nvfp4-lora-native-<source>-<run>-<attempt>` artifact, and `request` is its exact request.
+  One link serves the row without a drafter and the row with one. With a drafter, the run must also name the v3 `draft` limits
+  ([section B](../crates/llm/testdata/glimmer/lora_q8_draft_rules_v1.md#b-lora-with-drafting-where-the-adapter-has-no-valid-v3-limits)).
   The gate requires the adapter proof's `source_sha`, a resident adapter run, and an accepted layer
   check of the same base and adapter. It replays the check from its published report. The logits of
   all seven cases must have the same SHA-256 digest in both runs, so run both on the same card model.
@@ -117,7 +119,10 @@ in the versioned companion before cutting the candidate.
   ordinary adapter workflow, `receipt_sha256` is the digest of its `diagnostic.json`, and `request` is its exact
   request. One accepted check serves the adapter row and the combined row, and both links of the combined row.
   The gate requires the same source, mode, adapter and reference runs, and equal digests of the logits of all
-  seven cases. An adapter proof that kept the old limits of these builds does not count.
+  seven cases. With a drafter, the run must also name the v3 `draft` limits, and on MLX `w4a8-q4kv` only those. The other
+  three builds also need their v3 `adapter` limits. An adapter proof that kept the old limits of these builds does not count.
+* For `mlx_q8` with an adapter, the receipt must contain the exact `q8_drift_limit` of
+  [section A](../crates/llm/testdata/glimmer/lora_q8_draft_rules_v1.md#a-q8-drift-with-lora-on-mlx). No other row may contain that field.
 * Each MLX build and mode needs a second generation proof, because M1 to M4 run the same app
   without MLX's accelerator kernels. Add its link to the top-level array `older_mac_proofs`,
   with the fields of the native link. The gate requires the same `source_sha`, references and

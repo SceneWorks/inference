@@ -275,9 +275,9 @@ def layer_component(identity):
 
 
 def layer_checked(identity):
-    """An adapter proof whose whole-model limits a layer check replaces. On NVFP4 only the adapter without a draft model."""
+    """An adapter proof, with or without a draft model, whose whole-model limits a layer check replaces."""
     from scripts.ci.glimmer_native import LAYER_CHECKED
-    return layer_component(identity) or identity[:3] == LAYER_CHECKED and identity[3] is None and identity[4] is not None
+    return layer_component(identity) or identity[:3] == LAYER_CHECKED and identity[4] is not None
 
 
 def layer_receipt(link, row, build, source, adapter):
@@ -323,6 +323,7 @@ def combination_receipt(kind, link, row, build, draft, architecture=None, step=N
     schemas = {f"glimmer-{name}-receipt-v1" for name in components}
     # Such a run records its misses against the whole-model limits. Only its layer or step check can accept the component.
     from scripts.ci import glimmer_lora_layers_native as lora_layers
+    from scripts.ci.glimmer_lora_layers import COMPONENTS
     from scripts.ci.glimmer_native import WHOLE_MODEL
     identity = (backend, row["build"], row["mode"], draft, row["adapter_digest"])
     replaced, component = layer_checked(identity), layer_component(identity)
@@ -330,6 +331,14 @@ def combination_receipt(kind, link, row, build, draft, architecture=None, step=N
     require(not replaced or all(receipt["request"].get(key) == "resident" for key in
                                 ("layer_residency", *(() if component else ("offload_policy",)))),
             "whole-model limits are replaced only for a resident adapter proof")
+    # v3 grades each part that has valid limits: the draft model always, the adapter only where its campaign was valid.
+    graded = {name for name, valid in (("draft", draft is not None), ("adapter", component and COMPONENTS[identity[:3]].v3)) if valid}
+    require(not replaced or set(((receipt["request"].get("pass_rules") or {}).get("limits") or {})) == graded,
+            "an adapter proof beside a layer check needs its v3 draft limits, and v3 adapter limits exactly where valid ones exist")
+    # The receipt names what the Q8 drift limits applied to. Only MLX Q8 with an adapter may record its native drift.
+    from scripts.ci import glimmer_adapted_q8 as adapted_q8
+    moved = adapted_q8.LIMITED if row["adapter_digest"] and (backend, row["build"]) == ("mlx", "mlx_q8") else None
+    require(oracle.equivalent(receipt.get("q8_drift_limit"), moved), "wrong Q8 drift limit for this build and adapter")
     recorded = lora_layers.whole_model(row) if component else WHOLE_MODEL if replaced else native.whole_model(row) if step is not None else None
     require(receipt["schema"] in schemas and receipt["accepted"] is (recorded is None)
             and receipt.get("whole_model_limits") == recorded
@@ -469,6 +478,7 @@ def _select_layers(doc, rows):
     One check serves the adapter proof and the combined proof of its backend, build and mode.
     """
     from scripts.ci import glimmer_lora_layers_native as lora_layers, glimmer_native, glimmer_nvfp4_lora_native as nvfp4
+    from scripts.ci.glimmer_lora_layers import COMPONENTS
     links = doc.get("layer_proofs", [])
     require(isinstance(links, list), "wrong layer check inventory")
     checks = {}
@@ -480,6 +490,7 @@ def _select_layers(doc, rows):
         else:
             require(request.get("policy") in lora_layers.ROUTES, "this link does not select the layer check")
             scope = tuple(request.get(key) for key in ("backend", "build", "mode"))
+            require(scope in COMPONENTS, "this layer check does not cover the build and mode that it names")
         require(scope not in checks, "duplicate layer check receipt")
         checks[scope] = link
     proofs = [(identity, row["proofs"][kind]) for identity, row in rows.items() if layer_checked(identity)
@@ -643,7 +654,7 @@ def verify_candidate(expected, path):
             "verified_rows": list(rows.values()),
             **({"verified_steps": list(steps.values())} if steps else {}),
             **({"verified_attention": list(attention.values())} if attention else {}),
-            **({"verified_layers": list({link["artifact_id"]: link for link in layers.values()}.values())} if layers else {}),
+            **({"verified_layers": list(layers.values())} if layers else {}),
             **({"verified_older_mac": list(older.values())} if older else {}),
             **({"verified_training": list(trainers.values())} if trainers else {})}
 

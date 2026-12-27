@@ -72,7 +72,8 @@ def covers(request):
     graded = pass_rules.requested_limits(request) is not None and request[pass_rules.FIELD]['input'] == 'first'
     if kind.v3:
         return graded and variants.FIELD in request
-    return variants.FIELD not in request and (graded or request.get(pass_rules.FIELD) is None)
+    # v3 can grade the draft model of this component only (lora_q8_draft_rules_v1.md, section B).
+    return variants.FIELD not in request and (request.get(pass_rules.FIELD) is None or graded and request['draft_tier'] is not None)
 
 
 def whole_model(value):
@@ -104,13 +105,6 @@ def require_vision(misses):
         if entry['matrix'] == 'projection':
             raise ValueError(f"{entry['case']}.projection native row {entry['row']} fails the vision tower limits: {entry['metric']} {entry['value']}")
     return misses
-
-
-def require_scores(request, graded):
-    """Every v3 score passes. Only a component without valid v3 adapter limits may leave its adapter not graded."""
-    if covers(request) and not tables.component(request).v3:
-        graded = {name: value for name, value in graded.items() if name != 'adapter' or value['status'] != pass_rules.NOT_GRADED}
-    pass_rules.require_accepted(graded)
 
 
 # The request and the plan of the check

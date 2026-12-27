@@ -173,6 +173,8 @@ in the optional `pass_rules` field:
 ```
 
 - Name the limits of `draft`, `adapter` or both, exactly as the request uses them.
+- Exception: with an adapter and a draft model, `w4a8-q4kv` on either backend and `mixed-bf16kv` on CUDA name only `draft`.
+  The adapter keeps the rules it has without drafting. See [lora_q8_draft_rules_v1.md](lora_q8_draft_rules_v1.md), section B.
 - With `"limits": null` the job only records its rows and ends red without a verdict. Add the run to a committed
   list `docs/evidence/glimmer/pass_rules_native_runs.json` with `scripts/ci/glimmer_pass_rules_grade.py describe`,
   commit the list, run `grade`, and commit its `outcomes.json` beside the list as `pass_rules_native_outcomes.json`.
@@ -185,3 +187,9 @@ in the optional `pass_rules` field:
   of this one. It never accepts the run.
 
 The whole-model rows and the generation checks keep their own limits.
+
+## Q8 with an adapter on MLX
+
+The relative RMSE limit of 0.1 and the cosine distance limit of 0.005 against adapted BF16 apply to the FP32 output of the sealed
+adapted Q8 reference. The native drift is recorded and printed. All other checks of the native output stay, above all those against its Q8 reference.
+The receipt names the limited quantity in `q8_drift_limit`. See [lora_q8_draft_rules_v1.md](lora_q8_draft_rules_v1.md), section A.

@@ -33,6 +33,8 @@ def proof(scope, combined=False, **change):
     if kind.v3:
         value[g.variants.FIELD] = COORD
         value[g.pass_rules.FIELD] = dict(input='first', limits={name: COORD for name in ('adapter', *(('draft',) if combined else ()))})
+    elif combined:
+        value[g.pass_rules.FIELD] = dict(input='first', limits=dict(draft=COORD))
     return value | change
 
 
@@ -101,7 +103,15 @@ class Scope(unittest.TestCase):
                         self.assertFalse(check.covers({key: item for key, item in value.items() if key != g.variants.FIELD}))
                     else:
                         changes += [{g.variants.FIELD: COORD}, {g.pass_rules.FIELD: dict(input='first', limits=None)}]
-                        self.assertTrue(check.covers(value | {g.pass_rules.FIELD: dict(input='first', limits=dict(draft=COORD, adapter=COORD))}))
+                        # Without v3 the old fixed draft limits decide the draft. v3 never grades the adapter of this component.
+                        self.assertTrue(check.covers(value | {g.pass_rules.FIELD: None}))
+                        for parts in (('adapter',), ('adapter', 'draft')):
+                            named = value | {g.pass_rules.FIELD: dict(input='first', limits=dict.fromkeys(parts, COORD))}
+                            if combined:
+                                with self.assertRaisesRegex(ValueError, 'need limits for exactly draft'):
+                                    g.exact_request('adapter', named, SOURCE)
+                            else:
+                                self.assertFalse(check.covers(named))
                     for change in changes:
                         self.assertFalse(check.covers(value | change), change)
 
@@ -187,21 +197,31 @@ class Decisions(unittest.TestCase):
                 check.recorded_rows(root / 'native', root, {}, case, 'tap1', shape, root)
 
     def test_every_v3_score_still_decides(self):
+        """A refused or ungraded part stops the proof of every component before the receipt."""
         good, bad, none = dict(refused=False, status='accepted'), dict(refused=True, status='refused'), dict(refused=False, status=g.pass_rules.NOT_GRADED)
         for scope in SCOPES:
-            v3, value = tables.COMPONENTS[scope].v3, proof(scope, True)
-            if not v3:
-                value[g.pass_rules.FIELD] = dict(input='first', limits=dict(draft=COORD, adapter=COORD))
-            with self.subTest(scope=scope):
-                check.require_scores(value, dict(adapter=good, draft=good))
-                for graded in (dict(adapter=bad, draft=good), dict(adapter=good, draft=bad), dict(adapter=good, draft=none), dict(adapter=none, draft=none)):
-                    with self.assertRaises(ValueError):
-                        check.require_scores(value, graded)
-                with contextlib.nullcontext() if not v3 else self.assertRaisesRegex(ValueError, 'no valid v3 limits'):
-                    check.require_scores(value, dict(adapter=none, draft=good))
-        # Without this rule an ungraded adapter stays refused.
-        with self.assertRaisesRegex(ValueError, 'no valid v3 limits'):
-            check.require_scores(proof(('mlx', 'int4', 'w4a8-q4kv'), mode='w4a8-bf16kv'), dict(adapter=none))
+            value = proof(scope, True)
+            names = tuple(value[g.pass_rules.FIELD]['limits'])
+            self.assertEqual(set(names), {'draft', 'adapter'} if tables.COMPONENTS[scope].v3 else {'draft'})
+            document = {key: None for key in ('source', 'model', 'proof')} | dict(request=value, draft={}, adapter={})
+            child = dict(schema='glimmer-adapter-native-child-v1', request=value, source=None, model=None, proof=None, plan_sha256='p', bindings={},
+                         inputs={}, rows={}, runtime={}, generation=dict(sampled=dict(rows=1)))
+            with (tempfile.TemporaryDirectory() as tmp, mock.patch.object(g.quant_art, 'read_json', return_value=child),
+                  mock.patch.multiple(g, expected_inputs=dict, matrix_inventory=lambda *_: {}, verify_runtime=lambda *_: None,
+                                      verify_generation=lambda *_: {}, limit_misses=lambda *_: []),
+                  mock.patch.object(g.pass_rules, 'require_bound'), mock.patch.object(g.pass_rules, 'report'),
+                  mock.patch.object(g, 'target_comparison', return_value={}) as compared, mock.patch.object(g, 'grade_pass_rules') as grading):
+                (Path(tmp) / 'native.json').touch()
+
+                def verify(**graded):
+                    grading.return_value = dict.fromkeys(names, good) | graded
+                    return g.verify_child('adapter', document, Path(tmp), {}, {}, 'p', None, v3={})
+                self.assertEqual(verify()['draft'], ['accepted'])
+                self.assertEqual(set(compared.call_args.kwargs['graded']), set(names))
+                for name in names:
+                    for result, message in ((bad, 'refused under the v3 pass rules: ' + name), (none, 'no valid v3 limits')):
+                        with self.subTest(scope=scope, name=name), self.assertRaisesRegex(ValueError, message):
+                            verify(**{name: result})
 
     def test_receipts_are_not_accepted_and_name_the_check(self):
         for scope in SCOPES:

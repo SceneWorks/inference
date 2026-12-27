@@ -44,7 +44,8 @@ The adapter campaign of the last component (51682063651) was invalid, so it has 
 - the exact adapter arithmetic check (`verify_witnesses`),
 - the v3 adapter score and the v3 draft score wherever v3 limits exist. A request of the first three components that does not name its v2 and v3 limits keeps the old rule in full,
 - **drafting on MLX W4A8:** this check does not see the draft model. So the draft keeps its own rule: the v3 draft score if the request names v3 limits, and the old fixed draft limits if it does not.
-  Such a request names the invalid adapter campaign beside the valid draft limits. The adapter is then "not graded", and this check decides for it.
+  With v3 it names the `draft` limits only, as section B of [lora_q8_draft_rules_v1.md](lora_q8_draft_rules_v1.md) says. A request that names the invalid adapter campaign is refused. This check decides for the adapter.
+  The release check accepts such a run only with the v3 draft limits.
 
 Their receipts say `accepted: false`, `target_parity: false` and `whole_model_limits: {verdict: replaced, requires: glimmer-lora-layers-v1}`.
 The release check accepts such a receipt only beside an accepted layer check of the same backend, build, mode and source, whose logits for all seven cases have the same bytes.
@@ -216,3 +217,8 @@ A component passes only if every step passes with both adapters, every broken ve
 After a refusal the result stands and is published. Running the same source again does not change it. It closes in one of two ways: a defect in the native code is found, explained by the refused step, fixed and reviewed; or a new version of this document is reviewed and locked.
 If the only failure is a broken version that was accepted, native code is not shown to be wrong, but the component does not pass either.
 A run that stopped before it graded any value may be repeated, with the cause recorded.
+
+## 10. History
+
+- 2026-12-27: written and first locked in commit `c5e750de8`.
+- 2026-12-27: joined with [lora_q8_draft_rules_v1.md](lora_q8_draft_rules_v1.md) and locked again. Only the text about drafting on MLX W4A8 in section 1 and this history changed. The method, bounds, rows and broken versions are the same, and so is every other locked file. No native run was graded with the first lock.
