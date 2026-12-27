@@ -7445,6 +7445,8 @@ impl LlamaAttention {
     ) -> Result<Tensor> {
         #[cfg(all(test, feature = "model-inference-proof"))]
         let _phase = crate::glimmer_phases::scope(crate::glimmer_phases::Phase::Attention);
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        glimmer_components::steps::attended_packed("stored");
         if q.dim(2)? > 1 {
             crate::decode::cancel::check_canceled()?;
         }
@@ -7645,6 +7647,8 @@ impl LlamaAttention {
                             let _phase = crate::glimmer_phases::scope(
                                 crate::glimmer_phases::Phase::Attention,
                             );
+                            #[cfg(all(test, feature = "model-inference-proof"))]
+                            glimmer_components::steps::attended_packed("tiled");
                             Ok(candle_layers::attention::AttentionOp::attend_llm_gqa_tiled(
                                 &q,
                                 self.num_kv_heads,

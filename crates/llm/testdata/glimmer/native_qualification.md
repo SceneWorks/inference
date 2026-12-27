@@ -155,6 +155,12 @@ components actually passed. There is no source-only or summary-only acceptance.
 The controller accepts a bounded native artifact (384 MiB), never embeds full
 checkpoint weights, and publishes separate unaccepted diagnostics on failure.
 
+## LoRA layer check
+
+For LoRA on BF16 (both backends), on CUDA `w4a16-q4kv` and on MLX `w4a8-q4kv`, with and without drafting, the
+older whole-model limits still list every miss but no longer refuse. The receipt is not accepted alone. It
+names `glimmer-lora-layers-v1`, which checks every decoder layer with the adapter: [lora_layers_v1.md](lora_layers_v1.md).
+
 ## The v3 pass rules
 
 [pass_rules_v3.md](pass_rules_v3.md) defines new limits for the draft matrices and the

@@ -477,6 +477,9 @@ class DraftingTarget(Tiny, unittest.TestCase):
             regrade(misses_found + fixed)
         with self.assertRaisesRegex(ValueError, "not an accepted"):
             regrade(misses_found, accepted=True)
+        # An adapter proof that waits for its layer check keeps the table at the same place.
+        (folder / "receipt.json").write_text(json.dumps(receipt | dict(request=receipt["request"] | dict(selection="glimmer-adapter-native"))), encoding="utf-8")
+        self.assertEqual(misses.accepted_record(folder)["misses"], misses_found)
 
 
 class FixedLimits(unittest.TestCase):

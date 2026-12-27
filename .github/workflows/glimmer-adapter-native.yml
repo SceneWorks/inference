@@ -30,6 +30,7 @@ jobs:
       softmax: ${{ steps.plan.outputs.softmax }}
       sha256: ${{ steps.plan.outputs.sha256 }}
       image: ${{ steps.plan.outputs.image }}
+      lora_layers: ${{ steps.plan.outputs.lora_layers }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
@@ -58,6 +59,7 @@ jobs:
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
               print('image=' + str(plan['request']['policy'] == 'glimmer-adapter-native-mlx-nax-cv-validation-image-v1').lower(), file=output)
               print('w8_window=' + str('w8a16_adapter_window' in plan).lower(), file=output)
+              print('lora_layers=' + str('lora_layers' in plan).lower(), file=output)
               print('softmax=' + str('scripts/ci/glimmer_softmax_components.py' in plan['native_files']).lower(), file=output)
               print('runner=' + json.dumps(plan['runner'], separators=(',', ':')), file=output)
               print('sha256=' + hashlib.sha256(canonical).hexdigest(), file=output)
@@ -140,13 +142,17 @@ jobs:
           GLIMMER_NATIVE_PLAN_SHA256: ${{ needs.plan.outputs.sha256 }}
           GH_TOKEN: ${{ github.token }}
           MODEL_PROOF_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          LORA_LAYERS: ${{ needs.plan.outputs.lora_layers }}
         run: |
           VENV="$RUNNER_TEMP/glimmer-adapter-native-venv-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           uv venv --no-config --python "$REVIEWED_PYTHON" "$VENV"
           uv pip install --no-config --only-binary=:all: --require-hashes --python "$VENV/bin/python" -r .github/requirements/real-weights-huggingface-hub-macos-arm64-py312.txt
+          if [ "$LORA_LAYERS" = true ]; then
+            uv pip install --no-config --only-binary=:all: --require-hashes --python "$VENV/bin/python" -r .github/requirements/glimmer-mlx-steps-macos-arm64-py312.txt
+          fi
           "$VENV/bin/python" -I scripts/ci/glimmer_adapter_native.py --execute --request-env MODEL_PROOF_REQUEST --expected-sha "$GITHUB_SHA"
       - name: Prepare hash-locked same-input Torch teacher
-        if: runner.os == 'Windows' && needs.plan.outputs.w8_window == 'true'
+        if: runner.os == 'Windows' && (needs.plan.outputs.w8_window == 'true' || needs.plan.outputs.lora_layers == 'true')
         working-directory: ${{ env.GLIMMER_NATIVE_CWD }}
         shell: cmd
         run: |
@@ -196,8 +202,18 @@ jobs:
             ${{ runner.temp }}/glimmer-adapter-native-${{ github.run_id }}-${{ github.run_attempt }}/plan.json
             ${{ runner.temp }}/glimmer-adapter-native-${{ github.run_id }}-${{ github.run_attempt }}/diagnostic.json
           if-no-files-found: error
+      - name: Publish the LoRA layer check, passed or refused
+        if: always() && needs.plan.outputs.lora_layers == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-lora-layers-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/glimmer-adapter-native-${{ github.run_id }}-${{ github.run_attempt }}/plan.json
+            ${{ runner.temp }}/glimmer-adapter-native-${{ github.run_id }}-${{ github.run_attempt }}/diagnostic.json
+            ${{ runner.temp }}/glimmer-adapter-native-${{ github.run_id }}-${{ github.run_attempt }}/refused/
+          if-no-files-found: ignore
       - name: Publish sealed complete native proof
-        if: success() && needs.plan.outputs.image == 'false' && needs.plan.outputs.softmax == 'false' && needs.plan.outputs.w8_window == 'false'
+        if: success() && needs.plan.outputs.lora_layers == 'false' && needs.plan.outputs.image == 'false' && needs.plan.outputs.softmax == 'false' && needs.plan.outputs.w8_window == 'false'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: glimmer-adapter-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}

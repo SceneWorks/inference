@@ -612,11 +612,13 @@ pub enum Adapter {
     LokrStructured { factors: LokrFactors },
 }
 
-/// `x · A · B` for LoRA factors `A: [in, rank]` and `B: [rank, out]`.
-pub(crate) type LoraProduct = fn(&Array, &Array, &Array) -> Result<Array>;
+/// `x · A` and `x · A · B` for LoRA factors `A: [in, rank]` and `B: [rank, out]`.
+pub(crate) type LoraProduct = fn(&Array, &Array, &Array) -> Result<[Array; 2]>;
 
-fn lora_product(x: &Array, a: &Array, b: &Array) -> Result<Array> {
-    Ok(matmul(&matmul(x, a)?, b)?)
+fn lora_product(x: &Array, a: &Array, b: &Array) -> Result<[Array; 2]> {
+    let h = matmul(x, a)?;
+    let product = matmul(&h, b)?;
+    Ok([h, product])
 }
 
 impl Adapter {
@@ -681,12 +683,23 @@ impl Adapter {
 
     /// Evaluate this adapter's residual under a request-scoped `override_scale` (`PIPE-14`).
     pub fn residual_with_scale(&self, x: &Array, override_scale: f32) -> Result<Array> {
-        self.residual_by(x, override_scale, lora_product)
+        self.residual_by(x, override_scale, lora_product, |_| {})
     }
 
-    fn residual_by(&self, x: &Array, override_scale: f32, lora: LoraProduct) -> Result<Array> {
+    /// `inner` sees `x · A` of a LoRA.
+    fn residual_by(
+        &self,
+        x: &Array,
+        override_scale: f32,
+        lora: LoraProduct,
+        inner: impl FnOnce(&Array),
+    ) -> Result<Array> {
         let (r, scale) = match self {
-            Adapter::Lora { a, b, .. } => (lora(x, a, b)?, override_scale),
+            Adapter::Lora { a, b, .. } => {
+                let [h, product] = lora(x, a, b)?;
+                inner(&h);
+                (product, override_scale)
+            }
             Adapter::Lokr { delta, .. } => {
                 let d = delta.as_dtype(x.dtype())?;
                 (matmul(x, d.t())?, override_scale)
@@ -1916,7 +1929,12 @@ impl AdaptableLinear {
             };
             crate::strict_training::lora_residual(adapter_x, a, b, scale)?
         } else {
-            adapter.residual_by(adapter_x, scale, lora)?
+            adapter.residual_by(adapter_x, scale, lora, |_h| {
+                #[cfg(feature = "model-inference-proof")]
+                if let Some((key, observe)) = &self.peft_observer {
+                    observe(key, "h", _h);
+                }
+            })?
         };
         let residual = if matches!(
             self.peft_precision,

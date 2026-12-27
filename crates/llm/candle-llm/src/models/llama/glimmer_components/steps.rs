@@ -1,7 +1,7 @@
-//! Decoder operands for two own-input step checks (SW-7687). They copy selected rows of the
+//! Decoder operands for three own-input step checks (SW-7687). They copy selected rows of the
 //! ordinary frozen cases and change no operand. The policy of the sealed plan enables the W4A8
-//! check, see `quant_native.md`. [`capture_lora`] runs the one of LoRA on NVFP4, see
-//! `nvfp4_lora_layers_v1.md`.
+//! check, see `quant_native.md`. [`capture_lora`] runs those of LoRA: on NVFP4, see
+//! `nvfp4_lora_layers_v1.md`, and on BF16 and W4A16, see `lora_layers_v1.md`.
 #[cfg(feature = "cuda")]
 use super::{save_bytes, TEXT_WIDTH};
 use super::{save_tensor, DType, Tensor, TEXT_LAYERS};
@@ -37,47 +37,55 @@ const CASES: [Case; 7] = [
 #[derive(Clone, Copy, PartialEq)]
 enum Check {
     W4a8,
-    /// LoRA on NVFP4 with the published fixture, or with the adapter that has all 416 targets.
+    /// LoRA with the published fixture, or with the adapter that has all 416 targets. Only NVFP4
+    /// has W4A4 products.
     Lora {
         full: bool,
+        w4a4: bool,
     },
 }
 
 impl Check {
     fn cases(self) -> &'static [Case] {
         match self {
-            Self::Lora { full: true } => &CASES[..1],
+            Self::Lora { full: true, .. } => &CASES[..1],
             _ => &CASES,
         }
     }
 
     /// The rows saved for this layer of this case.
     fn spans(self, case: usize, layer: usize) -> Option<&'static [(usize, usize)]> {
-        if self != (Self::Lora { full: true }) && LAYERS.contains(&layer) {
+        if !matches!(self, Self::Lora { full: true, .. }) && LAYERS.contains(&layer) {
             Some(CASES[case].3)
         } else {
             (case == 0).then_some(EVERY_LAYER)
         }
     }
 
+    fn w4a4(self) -> bool {
+        matches!(self, Self::Lora { w4a4: true, .. })
+    }
+
     /// Start or stop observing the activation codes that the kernels multiply.
     fn observe_codes(self, on: bool) {
         if self == Self::W4a8 {
             w4a8_witness(on.then_some(activation));
-        } else {
+        } else if self.w4a4() {
             #[cfg(feature = "cuda")]
             candle_quant_kernels::cublaslt::modelopt_static_witness(on.then_some(packed));
         }
     }
 }
 
-/// How production computed the rows of one forward. Every layer of it agrees.
+/// How production computed the rows of one forward. Every layer of it agrees. Global layers over a
+/// packed cache have their own attention.
 #[derive(Default)]
 struct Forward {
     first: usize,
     rows: usize,
     products: Option<&'static str>,
     attention: Option<&'static str>,
+    packed_attention: Option<&'static str>,
 }
 
 struct Steps {
@@ -155,7 +163,7 @@ impl Steps {
         self.rows[layer] += self.chunk;
         let (_, total, predictors, _) = CASES[self.case];
         assert!(self.rows[layer] <= total);
-        let packed = self.check != Check::W4a8 && self.spans(layer).is_some();
+        let packed = self.check.w4a4() && self.spans(layer).is_some();
         assert_eq!(self.packed, if packed { 3 } else { 0 });
         // Earlier prompt tiles also reach the head, but nothing reads their logits.
         self.head = layer + 1 == TEXT_LAYERS && self.rows[layer] > total - predictors;
@@ -287,8 +295,12 @@ impl Steps {
             paths
                 .into_iter()
                 .map(|path| {
-                    serde_json::json!({"first": path.first, "rows": path.rows,
-                        "products": path.products.unwrap(), "attention": path.attention.unwrap()})
+                    let mut row = serde_json::json!({"first": path.first, "rows": path.rows,
+                        "products": path.products.unwrap(), "attention": path.attention.unwrap()});
+                    if let Some(packed) = path.packed_attention {
+                        row["packed_attention"] = packed.into();
+                    }
+                    row
                 })
                 .collect()
         };
@@ -303,7 +315,12 @@ impl Steps {
 
 /// Run every case of this adapter once and save its operands. Returns the product and attention
 /// path of each forward.
-pub(crate) fn capture_lora(root: &Path, full: bool, forward: impl FnOnce()) -> serde_json::Value {
+pub(crate) fn capture_lora(
+    root: &Path,
+    full: bool,
+    w4a4: bool,
+    forward: impl FnOnce(),
+) -> serde_json::Value {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -313,7 +330,7 @@ pub(crate) fn capture_lora(root: &Path, full: bool, forward: impl FnOnce()) -> s
             }
         }
     }
-    let steps = Steps::new(Check::Lora { full }, root.to_owned());
+    let steps = Steps::new(Check::Lora { full, w4a4 }, root.to_owned());
     assert!(STEPS.lock().unwrap().replace(steps).is_none());
     let _reset = Reset;
     forward();
@@ -371,6 +388,15 @@ pub(crate) fn attended(name: &'static str) {
     });
 }
 
+/// Which attention kernel serves the current global layer over its packed cache.
+pub(crate) fn attended_packed(name: &'static str) {
+    with(|steps| {
+        if steps.check != Check::W4a8 {
+            steps.path(|path| &mut path.packed_attention, name);
+        }
+    });
+}
+
 #[cfg(feature = "cuda")]
 fn packed(
     rows: usize,
@@ -409,7 +435,7 @@ pub(super) fn end() {
         if steps.spans(steps.layer.unwrap()).is_some() {
             steps.check.observe_codes(false);
         }
-        // The NVFP4 head multiplies the BF16 norm itself, so it has no codes.
+        // Only the W4A8 head has codes. The others multiply the BF16 norm itself.
         if steps.end() && steps.check == Check::W4a8 {
             w4a8_witness(Some(activation));
         }
@@ -512,17 +538,21 @@ mod tests {
         let mut head = false;
         for layer in 0..TEXT_LAYERS {
             let selected = steps.start(layer);
-            let full = steps.check == Check::Lora { full: true };
+            let full = matches!(steps.check, Check::Lora { full: true, .. });
             assert_eq!(
                 selected,
                 LAYERS.contains(&layer) && !full || steps.case == 0
             );
             (steps.chunk, steps.weighted, steps.unscaled) = (rows, 4, 2);
-            if selected && steps.check != Check::W4a8 {
+            if selected && steps.check.w4a4() {
                 steps.packed = 3;
             }
             steps.path(|path| &mut path.products, "ordinary");
-            steps.path(|path| &mut path.attention, "dense");
+            if layer % 4 == 3 && !steps.check.w4a4() {
+                steps.path(|path| &mut path.packed_attention, "tiled");
+            } else {
+                steps.path(|path| &mut path.attention, "dense");
+            }
             for (count, key) in saved
                 .entry((steps.case, layer))
                 .or_default()
@@ -539,12 +569,11 @@ mod tests {
 
     #[test]
     fn every_layer_and_every_predictor_row_is_captured_once() {
-        for check in [
-            Check::W4a8,
-            Check::Lora { full: false },
-            Check::Lora { full: true },
-        ] {
-            capture_once(check);
+        capture_once(Check::W4a8);
+        for full in [false, true] {
+            for w4a4 in [false, true] {
+                capture_once(Check::Lora { full, w4a4 });
+            }
         }
     }
 
@@ -567,7 +596,8 @@ mod tests {
         for ((case, layer), counts) in saved {
             let (_, total, _, spans) = CASES[case];
             let rows = |spans: &[(usize, usize)]| spans.iter().map(|(a, b)| b - a).sum();
-            let several = LAYERS.contains(&layer) && check != (Check::Lora { full: true });
+            let several =
+                LAYERS.contains(&layer) && !matches!(check, Check::Lora { full: true, .. });
             let expected = match (several, case) {
                 (true, _) => [rows(spans), total],
                 (false, 0) => [rows(EVERY_LAYER), total],
@@ -579,23 +609,28 @@ mod tests {
         assert_eq!(paths.as_object().unwrap().len(), cases.len());
         let short = paths["short"].as_array().unwrap();
         assert_eq!(short.len(), 1 + 6);
-        assert_eq!(
-            short[1],
-            serde_json::json!({"first":155,"rows":1,"products":"ordinary","attention":"dense"})
-        );
+        let mut expected =
+            serde_json::json!({"first":155,"rows":1,"products":"ordinary","attention":"dense"});
+        if !check.w4a4() {
+            expected["packed_attention"] = "tiled".into();
+        }
+        assert_eq!(short[1], expected);
     }
 
     /// The recorded path holds for all 52 layers, and each saved layer shows its three W4A4 products.
     #[test]
     fn a_layer_on_another_path_or_without_its_packed_products_stops_the_capture() {
-        assert_eq!(Check::Lora { full: true }.cases().len(), 1);
-        for (second, packed, stops) in [
-            ("stored", 3, false),
-            ("dense", 3, true),
-            ("stored", 2, true),
+        for (w4a4, second, packed, stops) in [
+            (true, "stored", 3, false),
+            (true, "dense", 3, true),
+            (true, "stored", 2, true),
+            (false, "stored", 0, false),
+            (false, "stored", 3, true),
         ] {
+            let check = Check::Lora { full: true, w4a4 };
+            assert_eq!(check.cases().len(), 1);
             let outcome = std::panic::catch_unwind(|| {
-                let mut steps = Steps::new(Check::Lora { full: true }, PathBuf::new());
+                let mut steps = Steps::new(check, PathBuf::new());
                 for attention in ["stored", second] {
                     steps.start(steps.rows.iter().filter(|rows| **rows > 0).count());
                     (steps.chunk, steps.weighted, steps.unscaled) = (1, 4, 2);
@@ -604,7 +639,7 @@ mod tests {
                     steps.end();
                 }
             });
-            assert_eq!(outcome.is_err(), stops, "{second} {packed}");
+            assert_eq!(outcome.is_err(), stops, "{w4a4} {second} {packed}");
         }
     }
 }

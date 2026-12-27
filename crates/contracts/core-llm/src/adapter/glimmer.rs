@@ -307,7 +307,7 @@ impl Variant {
     }
 }
 
-/// The second adapter of the NVFP4 LoRA layer check (SW-7687): 416 targets and ranks up to 16.
+/// The second adapter of the LoRA layer checks (SW-7687): 416 targets and ranks up to 16.
 /// Only a proof build has this module, and even there only an explicit guard admits these bytes.
 #[cfg(feature = "model-inference-proof")]
 pub mod layer_check {
@@ -317,9 +317,12 @@ pub mod layer_check {
     /// What `scripts/ci/glimmer_nvfp4_lora.py` generates.
     pub const ADAPTER_DIGEST: &str =
         "sha256:e8b3aecc0ea8f9db57f7528bbe842eb041574c968c930e302f81b4b41408490f";
+    /// What `scripts/ci/glimmer_lora_layers.py` generates for an INT4 base.
+    pub const INT4_ADAPTER_DIGEST: &str =
+        "sha256:a4375ef9ad289da0e96b9c7e105254ae658e2823f0a2a64b71fa4f767a54f027";
     static ADMITTED: AtomicBool = AtomicBool::new(false);
 
-    /// Admits the generated adapter for an NVFP4 base until it is dropped.
+    /// Admits the generated adapter of each QAD base until it is dropped.
     pub struct Admission(());
 
     pub fn admit() -> Admission {
@@ -337,7 +340,12 @@ pub mod layer_check {
     }
 
     pub(super) fn admits(variant: Variant, digest: &str) -> bool {
-        variant == Variant::Nvfp4 && digest == ADAPTER_DIGEST && ADMITTED.load(Ordering::SeqCst)
+        let generated = match variant {
+            Variant::Nvfp4 => ADAPTER_DIGEST,
+            Variant::Int4 => INT4_ADAPTER_DIGEST,
+            _ => return false,
+        };
+        digest == generated && ADMITTED.load(Ordering::SeqCst)
     }
 }
 

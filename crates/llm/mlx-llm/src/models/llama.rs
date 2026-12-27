@@ -5233,6 +5233,19 @@ fn project(
     x: &Array,
     by_row: bool,
 ) -> Result<Array> {
+    let y = product_of(mode, upcast, p, x, by_row)?;
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    glimmer_components::steps::projected(x, &y);
+    Ok(y)
+}
+
+fn product_of(
+    mode: Option<glimmer::source::Mode>,
+    upcast: bool,
+    p: &Projection,
+    x: &Array,
+    by_row: bool,
+) -> Result<Array> {
     let by_row = by_row || row_narrowing(mode, 0, x.shape()) == MaskNarrowing::CausalByRow;
     #[cfg(test)]
     if glimmer_row_choice::note(by_row) {

@@ -577,7 +577,8 @@ range, its accumulator control fails and the run stays red.
 - Rounding defects of a projection that change fewer values than the permitted count.
 - The decoded Q4 KV tensors, which are checked only through attention.
 - The adapted W4A8 modes. Their LoRA residual enters between a projection and its
-  captured output, and their proof uses another controller. They share the
+  captured output, and their proof uses another controller. For `w4a8-q4kv` on MLX,
+  [lora_layers_v1.md](lora_layers_v1.md) checks them layer by layer. They share the
   quantizer, RoPE, Q4 KV and attention code that this check covers, and the adapter
   reference checks the adapter products on their own inputs.
 
@@ -747,7 +748,8 @@ just changed to FP32 sums, which changed the rounding. The same build passed all
 kernels of an older Mac, and `w4a16-q4kv` passed too. On 2026-12-26 the owner decided to check INT4
 W4A16 on the Mac layer by layer, as for W4A8. The miss stays published and that run stays refused.
 The decision does not cover CUDA W4A16, and not W4A16 with a LoRA adapter on either backend. Both keep
-their whole-model limits.
+their whole-model limits. A later decision covers `w4a16-q4kv` with a LoRA adapter on CUDA: see
+[lora_layers_v1.md](lora_layers_v1.md).
 
 Those two facts are what the author of this rule was told about native MLX W4A16 results. More was known in
 the project:

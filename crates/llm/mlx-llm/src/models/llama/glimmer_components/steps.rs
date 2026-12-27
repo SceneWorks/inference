@@ -1,6 +1,7 @@
 //! INT4 decoder operands for the MLX own-input step diagnostic (SW-7687). It copies
 //! selected rows of one frozen case, in the files that the Candle capture writes, and
-//! changes no operand. See `quant_native.md`.
+//! changes no operand. See `quant_native.md`. With a LoRA adapter it also saves the planes of each
+//! adapted projection, for INT4 and dense BF16. See `lora_layers_v1.md`.
 use super::KV;
 use crate::primitives::nn::contiguous;
 use core_llm::glimmer::NUM_LAYERS;
@@ -36,9 +37,32 @@ const CASES: [Case; 7] = [
 /// The projections of one layer in the order that the decoder runs them.
 const PROJECTIONS: [&str; 8] = ["q", "k", "v", "gate", "o", "mlp_gate", "up", "down"];
 
+/// The module of each projection, as an adapter names it.
+const MODULES: [&str; 8] = [
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.gate_proj",
+    "self_attn.o_proj",
+    "mlp.gate_proj",
+    "mlp.up_proj",
+    "mlp.down_proj",
+];
+/// What an adapted projection computes, in this order.
+const PLANES: [&str; 4] = ["h", "base", "residual", "adapted"];
+
+/// Which adapter the model has. It decides the saved rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lora {
+    /// Eight targets in layers 0 and 51.
+    Fixture,
+    /// All 416 targets. Only the rows of [`EVERY_LAYER`] are saved, in each layer.
+    Full,
+}
+
 /// The rows saved for this layer of this case.
-fn spans(case: usize, layer: usize) -> Option<&'static [(usize, usize)]> {
-    if LAYERS.contains(&layer) {
+fn spans(case: usize, layer: usize, lora: Option<Lora>) -> Option<&'static [(usize, usize)]> {
+    if LAYERS.contains(&layer) && lora != Some(Lora::Full) {
         Some(CASES[case].3)
     } else {
         (case == 0).then_some(EVERY_LAYER)
@@ -53,6 +77,14 @@ struct Steps {
     chunk: usize,
     weighted: usize,
     projections: usize,
+    /// The model has this adapter, and [`projected`] sees the result of each projection.
+    lora: Option<Lora>,
+    finished: usize,
+    /// The planes of the projection that runs now.
+    planes: Vec<(&'static str, Array)>,
+    adapted: usize,
+    /// The matrices are BF16, so no INT4 observer sees them.
+    dense: bool,
     /// The last weighted norm, which the next projections read.
     normed: Option<Array>,
     /// The decoder has just finished a predictor row, so its final norm and head follow.
@@ -67,6 +99,21 @@ thread_local! {
 
 /// Save the steps of this case while `forward` runs its ordinary prefill and forced rows.
 pub(crate) fn capture(case: &str, root: &Path, forward: impl FnOnce()) {
+    run(case, root, None, false, forward);
+}
+
+/// [`capture`] for a model with an adapter. Returns the number of adapted projections in its last pass.
+pub(crate) fn capture_lora(
+    case: &str,
+    root: &Path,
+    lora: Lora,
+    dense: bool,
+    forward: impl FnOnce(),
+) -> usize {
+    run(case, root, Some(lora), dense, forward)
+}
+
+fn run(case: &str, root: &Path, lora: Option<Lora>, dense: bool, forward: impl FnOnce()) -> usize {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -75,12 +122,16 @@ pub(crate) fn capture(case: &str, root: &Path, forward: impl FnOnce()) {
         }
     }
     let case = CASES.iter().position(|(name, ..)| *name == case).unwrap();
-    assert!(STEPS
-        .replace(Some(Steps::new(case, root.to_path_buf())))
-        .is_none());
+    let mut steps = Steps::new(case, root.to_path_buf());
+    (steps.lora, steps.dense) = (lora, dense);
+    assert!(STEPS.replace(Some(steps)).is_none());
     let _reset = Reset;
     forward();
-    STEPS.with_borrow(|steps| assert!(steps.as_ref().unwrap().done, "incomplete step capture"));
+    STEPS.with_borrow(|steps| {
+        let steps = steps.as_ref().unwrap();
+        assert!(steps.done, "incomplete step capture");
+        steps.adapted
+    })
 }
 
 impl Steps {
@@ -93,6 +144,11 @@ impl Steps {
             chunk: 0,
             weighted: 0,
             projections: 0,
+            lora: None,
+            finished: 0,
+            planes: Vec::new(),
+            adapted: 0,
+            dense: false,
             normed: None,
             head: false,
             done: false,
@@ -103,7 +159,15 @@ impl Steps {
     fn start(&mut self, index: usize, chunk: usize) -> bool {
         assert!(!self.head && self.layer.replace(index).is_none());
         (self.chunk, self.weighted, self.projections) = (chunk, 0, 0);
-        spans(self.case, index).is_some()
+        self.finished = 0;
+        if index == 0 {
+            self.adapted = 0;
+        }
+        self.saves(index)
+    }
+
+    fn saves(&self, layer: usize) -> bool {
+        spans(self.case, layer, self.lora).is_some()
     }
 
     /// Whether the output head is saved next.
@@ -133,7 +197,7 @@ impl Steps {
         let last = first + self.chunk;
         // Attention reads every earlier key and value.
         let history = [(0, CASES[self.case].1)];
-        let spans = match (spans(self.case, layer), key) {
+        let spans = match (spans(self.case, layer, self.lora), key) {
             (Some(_), "k_rope" | "v" | "kv_codes" | "kv_meta") => &history,
             (Some(spans), _) => spans,
             (None, _) => return Vec::new(),
@@ -152,6 +216,18 @@ impl Steps {
             let rows = tensor.reshape(&[self.chunk as i32, -1]).unwrap();
             let part = rows.try_index(start as i32..stop as i32).unwrap();
             self.append(&format!("{}.{key}", self.layer.unwrap()), &part);
+        }
+    }
+
+    /// The input or the output of a projection that no other hook saves.
+    fn result(&self, key: &str, x: &Array, y: &Array) {
+        match key {
+            // The attention hook saves the V that attention reads.
+            "v" => {}
+            // The norm hook saves the values that the next norm reads.
+            "o" => self.save("o_in", x),
+            "down" => self.save("down_in", x),
+            _ => self.save(key, y),
         }
     }
 
@@ -178,6 +254,11 @@ fn bytes(tensor: &Array) -> Vec<u8> {
             .collect(),
         Dtype::Float16 => data
             .as_slice::<f16>()
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect(),
+        Dtype::Float32 => data
+            .as_slice::<f32>()
             .iter()
             .flat_map(|v| v.to_le_bytes())
             .collect(),
@@ -215,8 +296,13 @@ pub(super) fn start(index: usize, x: &Array) {
 
 pub(super) fn end(tap: &Array) {
     with(|steps| {
-        if spans(steps.case, steps.layer.unwrap()).is_some() {
-            assert_eq!((steps.weighted, steps.projections), (4, PROJECTIONS.len()));
+        if steps.saves(steps.layer.unwrap()) {
+            let count = |runs| if runs { PROJECTIONS.len() } else { 0 };
+            assert_eq!(
+                (steps.weighted, steps.projections, steps.finished),
+                (4, count(!steps.dense), count(steps.lora.is_some()))
+            );
+            assert!(steps.planes.is_empty());
             steps.save("tap", tap);
             observe_projections(None);
         }
@@ -281,7 +367,60 @@ pub(in crate::models::llama) fn final_norm(y: &Array) {
         if let Some(steps) = slot.as_mut().filter(|steps| steps.head) {
             steps.append("head.norm", y);
             steps.normed = Some(y.clone());
+            if steps.dense {
+                // No observer sees a dense head. Its output is checked from the logits.
+                steps.end_head();
+            }
         }
+    });
+}
+
+/// One plane of an adapted projection. It belongs to the next result that [`projected`] sees.
+pub(crate) fn peft(target: &str, plane: &str, data: &Array) {
+    with(|steps| {
+        let layer = steps.layer.unwrap();
+        let Some(plane) = PLANES.into_iter().find(|name| *name == plane) else {
+            assert_eq!(plane, "input");
+            return;
+        };
+        if steps.lora.is_none() || !steps.saves(layer) {
+            return;
+        }
+        let module = MODULES[steps.finished];
+        assert_eq!(
+            target,
+            format!("model.language_model.layers.{layer}.{module}")
+        );
+        assert_eq!(plane, PLANES[steps.planes.len()]);
+        let dtype = match plane {
+            "h" | "residual" => Dtype::Float32,
+            _ => Dtype::Bfloat16,
+        };
+        assert_eq!(data.dtype(), dtype);
+        steps.planes.push((plane, data.clone()));
+    });
+}
+
+/// The result of a projection as the next step reads it, with its adapter if it has one.
+pub(in crate::models::llama) fn projected(x: &Array, y: &Array) {
+    with(|steps| {
+        if steps.lora.is_none() || !steps.saves(steps.layer.unwrap()) {
+            return;
+        }
+        let key = PROJECTIONS[steps.finished];
+        steps.finished += 1;
+        if !matches!(key, "o" | "down") {
+            reads(x, steps.normed.as_ref().unwrap());
+        }
+        let planes = std::mem::take(&mut steps.planes);
+        if !planes.is_empty() {
+            assert_eq!(planes.len(), PLANES.len());
+            steps.adapted += 1;
+        }
+        for (plane, tensor) in &planes {
+            steps.save(&format!("{key}.{plane}"), tensor);
+        }
+        steps.result(key, x, y);
     });
 }
 
@@ -328,13 +467,9 @@ fn projection(weight: &Packed, x: &Array, quantized: Option<[&Array; 2]>, y: &Ar
         for (part, tensor) in quantized {
             steps.save(&format!("{key}.{part}"), tensor);
         }
-        match key {
-            // The attention hook saves the V that attention reads.
-            "v" => {}
-            // The norm hook saves the values that the next norm reads.
-            "o" => steps.save("o_in", x),
-            "down" => steps.save("down_in", x),
-            _ => steps.save(key, y),
+        // With an adapter, `y` is only the base. [`projected`] saves the result.
+        if steps.lora.is_none() {
+            steps.result(key, x, y);
         }
     });
 }
@@ -455,12 +590,67 @@ mod tests {
         });
     }
 
-    /// 52 INT4 layers with full-size heads and random operands, 256 values wide.
-    fn small(activation: Execution, kv: Kv) -> crate::Result<CausalLm> {
+    #[test]
+    #[should_panic(expected = "self_attn.q_proj")]
+    fn a_plane_of_another_projection_is_refused() {
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            capture_lora("short", Path::new(""), Lora::Full, true, || {
+                start(0, &Array::zeros::<bf16>(&[1, 156, 1]).unwrap());
+                let h = Array::zeros::<f32>(&[1, 156, 1]).unwrap();
+                peft("model.language_model.layers.0.self_attn.k_proj", "h", &h);
+            });
+        });
+    }
+
+    #[test]
+    fn the_full_adapter_saves_the_same_rows_of_every_layer() {
+        for layer in 0..NUM_LAYERS {
+            assert_eq!(spans(0, layer, Some(Lora::Full)), Some(EVERY_LAYER));
+            assert_eq!(spans(1, layer, Some(Lora::Full)), None);
+            for case in 0..CASES.len() {
+                assert_eq!(
+                    spans(case, layer, Some(Lora::Fixture)),
+                    spans(case, layer, None)
+                );
+            }
+        }
+    }
+
+    /// Rank 2 factors, observed as the loader observes them.
+    fn adapted(p: Projection, layer: usize, module: usize) -> crate::Result<Projection> {
+        let [n, k] = match &p {
+            Projection::Dense { weight, .. } => [weight.shape()[0], weight.shape()[1]],
+            Projection::Native(NativeProjection::GlimmerInt4(p)) => [p.shape()[0], p.shape()[1]],
+            _ => panic!("unexpected stand-in"),
+        };
+        let factor = |shape: &[i32], part: usize| {
+            let key = mlx_rs::random::key((1000 * layer + 10 * module + part) as u64)?;
+            mlx_rs::random::uniform::<_, f32>(-0.05, 0.05, shape, Some(&key))
+        };
+        let mut linear = p.to_adaptable_linear()?;
+        linear.push_peft_lora_fp32(factor(&[k, 2], 1)?, factor(&[2, n], 2)?, 1.5);
+        linear.observe_peft(
+            format!("model.language_model.layers.{layer}.{}", MODULES[module]),
+            crate::provider::glimmer_draft_proof::peft_observe,
+        );
+        Ok(Projection::Adapted(Box::new(linear)))
+    }
+
+    /// 52 layers with full-size heads and random operands, 256 values wide.
+    fn small(mode: Mode, lora: bool) -> crate::Result<CausalLm> {
         const HIDDEN: i32 = 256;
-        let mode = Mode::Int4 { activation, kv };
         let mut seed = 0;
         let mut int4 = |[n, k]: [i32; 2]| {
+            let Mode::Int4 { activation, .. } = mode else {
+                seed += 1;
+                let key = mlx_rs::random::key(seed)?;
+                let x = mlx_rs::random::normal::<f32>(&[n, k], None, None, Some(&key))?;
+                let weight = x.multiply(Array::from_f32(0.05))?;
+                return Ok(Projection::Dense {
+                    weight: weight.as_dtype(Dtype::Bfloat16)?,
+                    bias: None,
+                });
+            };
             glimmer_row_choice::int4(activation, [n, k], |shape, dtype| {
                 seed += 1;
                 let key = mlx_rs::random::key(seed)?;
@@ -472,7 +662,7 @@ mod tests {
         };
         let (q, kv, mlp) = (4096, KV as i32, 512);
         let mut layers = Vec::new();
-        for window in windows() {
+        for (index, window) in windows().into_iter().enumerate() {
             let projections = [
                 int4([q, HIDDEN])?,
                 int4([kv, HIDDEN])?,
@@ -483,6 +673,15 @@ mod tests {
                 int4([mlp, HIDDEN])?,
                 int4([HIDDEN, mlp])?,
             ];
+            let projections = if lora {
+                let mut module = 0;
+                projections.map(|p| {
+                    module += 1;
+                    adapted(p, index, module - 1).unwrap()
+                })
+            } else {
+                projections
+            };
             let dims = [g::NUM_HEADS as i32, g::KV_HEADS as i32, D as i32, HIDDEN];
             layers.push(glimmer_row_choice::layer(
                 Some(mode),
@@ -511,7 +710,11 @@ mod tests {
     /// Two prompt pieces and five one-token steps of the short case, and a step after its last frozen
     /// row: taps and logits.
     fn short(model: &CausalLm) -> Vec<Vec<f32>> {
-        let mut cache = ContiguousKvCache::glimmer_int4_windows(windows());
+        let kv = model.glimmer_mode.unwrap().kv(g::Attention::Global);
+        let mut cache = match kv {
+            Kv::Int4 => ContiguousKvCache::glimmer_int4_windows(windows()),
+            _ => ContiguousKvCache::with_windows(windows()),
+        };
         let ids = |rows: std::ops::Range<i32>| {
             let ids: Vec<i32> = rows.map(|i| i % 32).collect();
             Array::from_slice(&ids, &[1, ids.len() as i32])
@@ -538,7 +741,7 @@ mod tests {
     /// The ordinary decoder reaches every step, and no output moves while they are saved. Local
     /// layers take the dense attention that BF16 KV takes everywhere, global ones the packed one.
     ///
-    /// This is the only registered test of the capture, so it also runs the four above.
+    /// This is the only registered test of the capture, so it also runs the six above.
     #[test]
     #[ignore = "model inference; explicit model-proof workflow"]
     fn the_decoder_writes_every_step_and_keeps_its_output() {
@@ -547,17 +750,39 @@ mod tests {
         rows_are_saved_in_token_order_and_across_pieces();
         assert!(std::panic::catch_unwind(a_scale_that_fp16_cannot_hold_is_refused).is_err());
         assert!(std::panic::catch_unwind(another_input_than_the_saved_norm_is_refused).is_err());
+        assert!(std::panic::catch_unwind(a_plane_of_another_projection_is_refused).is_err());
+        the_full_adapter_saves_the_same_rows_of_every_layer();
         mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
-            for (activation, kv) in [
-                (Execution::W4A8, Kv::Int4),
-                (Execution::W4A16, Kv::Int4),
-                (Execution::W4A16, Kv::Bf16),
+            let int4 = |activation, kv| Mode::Int4 { activation, kv };
+            for (mode, lora) in [
+                (int4(Execution::W4A8, Kv::Int4), None),
+                (int4(Execution::W4A16, Kv::Int4), None),
+                (int4(Execution::W4A16, Kv::Bf16), None),
+                (int4(Execution::W4A8, Kv::Int4), Some(Lora::Fixture)),
+                (int4(Execution::W4A8, Kv::Int4), Some(Lora::Full)),
+                (Mode::Bf16, Some(Lora::Fixture)),
+                (Mode::Bf16, Some(Lora::Full)),
             ] {
-                let model = small(activation, kv).unwrap();
-                let quantized = activation == Execution::W4A8;
+                let model = small(mode, lora.is_some()).unwrap();
+                let kv = mode.kv(g::Attention::Global);
+                let quantized = matches!(
+                    mode,
+                    Mode::Int4 {
+                        activation: Execution::W4A8,
+                        ..
+                    }
+                );
                 let ordinary = short(&model);
                 let root = tempfile::tempdir().unwrap();
-                capture("short", root.path(), || assert_eq!(short(&model), ordinary));
+                let forward = || assert_eq!(short(&model), ordinary);
+                match lora {
+                    None => capture("short", root.path(), forward),
+                    Some(lora) => {
+                        let dense = mode == Mode::Bf16;
+                        let adapted = capture_lora("short", root.path(), lora, dense, forward);
+                        assert_eq!(adapted, 8 * NUM_LAYERS);
+                    }
+                }
                 let size = |name: &str| {
                     let path = root.path().join(format!("short.{name}"));
                     std::fs::metadata(path).unwrap().len() as usize
@@ -587,7 +812,26 @@ mod tests {
                 ];
                 let mut files = if quantized { 3 } else { 1 };
                 for layer in 0..NUM_LAYERS {
-                    let rows = if LAYERS.contains(&layer) { 64 } else { 8 };
+                    let full = lora == Some(Lora::Full);
+                    let rows = if LAYERS.contains(&layer) && !full {
+                        64
+                    } else {
+                        8
+                    };
+                    if lora.is_some() {
+                        let outputs = [4096, KV, KV, 4096, hidden, 512, 512, hidden];
+                        for (key, width) in PROJECTIONS.into_iter().zip(outputs) {
+                            for (plane, bytes) in [
+                                ("h", 8),
+                                ("residual", 4 * width),
+                                ("base", 2 * width),
+                                ("adapted", 2 * width),
+                            ] {
+                                assert_eq!(size(&format!("{layer}.{key}.{plane}")), rows * bytes);
+                            }
+                        }
+                        files += 4 * PROJECTIONS.len();
+                    }
                     let inputs = [("o", 4096), ("down", 512)];
                     for (key, width) in widths {
                         assert_eq!(size(&format!("{layer}.{key}")), 2 * rows * width, "{key}");

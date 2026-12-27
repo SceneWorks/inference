@@ -1089,6 +1089,11 @@ pub(super) fn run(selection: &str) {
             _ => panic!("unexpected offload policy"),
         };
         spec.prefix_cache_bytes = Some(1 << 30);
+        #[cfg(feature = "model-inference-proof")]
+        if proof.plan.get("lora_layers").is_some() {
+            assert_eq!(selection, "glimmer-adapter-native");
+            return super::lora_layers::components(&proof, spec, requested);
+        }
         let window = req["policy"] == "glimmer-adapter-native-w8a16-window-gpu0-v1";
         assert_eq!(window, proof.plan.get("w8a16_adapter_window").is_some());
         if window {

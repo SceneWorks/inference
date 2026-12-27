@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use std::cell::RefCell;
 mod body;
 pub(super) mod image;
+mod lora_layers;
 mod serving;
 pub(crate) use body::{attention, context, context_layer, layer_row, peft_observe, qk, selector};
 pub(crate) use serving::q8_parity;
@@ -106,6 +107,10 @@ fn run(selection: &str) {
     ));
     if !packed::verify_kernels(proof.plan["proof"]["fqn"].as_str().unwrap(), mode) {
         return;
+    }
+    if proof.plan.get("lora_layers").is_some() {
+        assert_eq!(selection, "glimmer-adapter-native");
+        return lora_layers::run(&proof, spec, mode);
     }
     if req["policy"] == image::POLICY {
         image::tiny(&proof);

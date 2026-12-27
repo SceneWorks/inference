@@ -268,27 +268,43 @@ def drafting_step_checked(identity):
     return identity[:3] in native.STEP_CHECKED and identity[3] is not None and identity[4] is None
 
 
+def layer_component(identity):
+    """An adapter, with or without a draft model, in a mode whose limits lora_layers_v1.md replaces."""
+    from scripts.ci.glimmer_lora_layers import COMPONENTS
+    return identity[:3] in COMPONENTS and identity[4] is not None
+
+
 def layer_checked(identity):
-    """An adapter without a draft model in the one mode whose whole-model limits the layer check replaces."""
+    """An adapter proof whose whole-model limits a layer check replaces. On NVFP4 only the adapter without a draft model."""
     from scripts.ci.glimmer_native import LAYER_CHECKED
-    return identity[:3] == LAYER_CHECKED and identity[3] is None and identity[4] is not None
+    return layer_component(identity) or identity[:3] == LAYER_CHECKED and identity[3] is None and identity[4] is not None
 
 
 def layer_receipt(link, row, build, source, adapter):
-    """The accepted layer check that decides for LoRA on NVFP4 with BF16 K/V (nvfp4_lora_layers_v1.md, section 11).
+    """The accepted layer check that decides for this adapter proof (nvfp4_lora_layers_v1.md, section 11, or lora_layers_v1.md).
 
     `adapter` is the replayed receipt of the ordinary adapter run, which only records its misses. Equal logits
     show that the layer check graded the same output.
     """
-    from scripts.ci import glimmer_nvfp4_lora_native as native
+    from scripts.ci import glimmer_lora_layers_native, glimmer_nvfp4_lora_native
+    component = layer_component((row["backend"], row["build"], row["mode"], None, row["adapter_digest"]))
+    native = glimmer_lora_layers_native if component else glimmer_nvfp4_lora_native
     receipt, digest = native.fetch_verified_receipt(coordinate(link, packed=True), link["request"], source)
     require(digest == link["receipt_sha256"], "replayed layer check receipt digest differs")
-    plan = receipt["plan"]
-    require(receipt["accepted"] is True and plan["model"]["repo"] == build["repository"]
-            and plan["model"]["revision"] == build["revision"] and plan["adapter"] == row["adapter_digest"],
+    if component:
+        request, observed = receipt["request"], receipt["runtime"]["fixture"]
+        base, factors = (observed["repo"], observed["revision"]), observed["adapter_digest"]
+        require(all(request[key] == row[key] for key in ("backend", "build", "mode", "adapter_digest")),
+                "the layer check belongs to another build or mode")
+        require(all(request[key] == adapter["request"][key] for key in ("bf16_reference", "base_reference", "adapter_reference")),
+                "the layer check used other references than the adapter proof")
+    else:
+        plan = receipt["plan"]
+        base, factors = (plan["model"]["repo"], plan["model"]["revision"]), plan["adapter"]
+    require(receipt["accepted"] is True and base == (build["repository"], build["revision"]) and factors == row["adapter_digest"],
             "the layer check refused native code, or it belongs to another base or adapter")
     # The replay above has checked that the capture names exactly the outputs of the locked cases.
-    captured = receipt["captured_files"]["fixture"]
+    captured = receipt["report"]["files"]["fixture"] if component else receipt["captured_files"]["fixture"]
     for case in sorted(name.removesuffix(".logits") for name in captured if name.endswith(".logits")):
         require(captured[f"{case}.logits"] == adapter["files"].get(f"rows/target.{case}.logits.native.f32le"),
                 f"the layer check and the adapter proof have different logits, first {case}")
@@ -306,11 +322,15 @@ def combination_receipt(kind, link, row, build, draft, architecture=None, step=N
     require(app_build.requested(receipt["request"]) == architecture, MIXED_KERNELS)
     schemas = {f"glimmer-{name}-receipt-v1" for name in components}
     # Such a run records its misses against the whole-model limits. Only its layer or step check can accept the component.
+    from scripts.ci import glimmer_lora_layers_native as lora_layers
     from scripts.ci.glimmer_native import WHOLE_MODEL
-    replaced = layer_checked((backend, row["build"], row["mode"], draft, row["adapter_digest"]))
-    require(not replaced or all(receipt["request"].get(key) == "resident" for key in ("layer_residency", "offload_policy")),
-            "whole-model limits are replaced only for resident LoRA on NVFP4 with BF16 K/V")
-    recorded = WHOLE_MODEL if replaced else native.whole_model(row) if step is not None else None
+    identity = (backend, row["build"], row["mode"], draft, row["adapter_digest"])
+    replaced, component = layer_checked(identity), layer_component(identity)
+    # The check on BF16 and INT4 covers the decoder. Its runs hold the vision tower as their own guard needs.
+    require(not replaced or all(receipt["request"].get(key) == "resident" for key in
+                                ("layer_residency", *(() if component else ("offload_policy",)))),
+            "whole-model limits are replaced only for a resident adapter proof")
+    recorded = lora_layers.whole_model(row) if component else WHOLE_MODEL if replaced else native.whole_model(row) if step is not None else None
     require(receipt["schema"] in schemas and receipt["accepted"] is (recorded is None)
             and receipt.get("whole_model_limits") == recorded
             and all(receipt[k] == link[k] for k in ("source_sha", "run_id", "run_attempt"))
@@ -444,23 +464,36 @@ def _select_attention(doc, rows, steps):
 
 
 def _select_layers(doc, rows):
-    """The layer check beside the adapter proof of LoRA on NVFP4 with BF16 K/V, from the same source."""
-    from scripts.ci import glimmer_nvfp4_lora_native as native
+    """The layer check beside every adapter proof that needs one, from the same source.
+
+    One check serves the adapter proof and the combined proof of its backend, build and mode.
+    """
+    from scripts.ci import glimmer_lora_layers_native as lora_layers, glimmer_native, glimmer_nvfp4_lora_native as nvfp4
     links = doc.get("layer_proofs", [])
-    require(isinstance(links, list) and len(links) < 2, "wrong layer check inventory")
-    proofs = {identity: row["proofs"]["adapter"] for identity, row in rows.items() if layer_checked(identity)}
-    require(len(links) <= len(proofs), "a layer check receipt belongs to a mode without native evidence")
-    layers = {}
-    for identity, proof in proofs.items():
-        require(links, "missing layer check receipt for LoRA on " + identity[2])
-        link, = links
+    require(isinstance(links, list), "wrong layer check inventory")
+    checks = {}
+    for link in links:
         coordinate(link, packed=True)
-        require(link["request"].get("selection") == native.SELECTION, "this link does not select the layer check")
-        require(link["source_sha"] == proof["source_sha"], "the layer check receipt has another source than the adapter proof")
-        layers[identity] = link
+        request = link["request"]
+        if request.get("selection") == nvfp4.SELECTION:
+            scope = glimmer_native.LAYER_CHECKED
+        else:
+            require(request.get("policy") in lora_layers.ROUTES, "this link does not select the layer check")
+            scope = tuple(request.get(key) for key in ("backend", "build", "mode"))
+        require(scope not in checks, "duplicate layer check receipt")
+        checks[scope] = link
+    proofs = [(identity, row["proofs"][kind]) for identity, row in rows.items() if layer_checked(identity)
+              for kind in ("adapter", "draft") if kind in row["proofs"]]
+    require(checks.keys() <= {identity[:3] for identity, _ in proofs}, "a layer check receipt belongs to a mode without native evidence")
+    layers = {}
+    for identity, proof in proofs:
+        require(identity[:3] in checks, "missing layer check receipt for LoRA on " + identity[2])
+        layers[identity] = checks[identity[:3]]
+        require(layers[identity]["source_sha"] == proof["source_sha"], "the layer check receipt has another source than the adapter proof")
     used = [link["artifact_id"] for row in rows.values() for link in row["proofs"].values()]
     used += [link["artifact_id"] for name in ("step_proofs", "attention_proofs", "older_mac_proofs") for link in doc.get(name, [])]
-    require(not {link["artifact_id"] for link in links} & set(used), "Glimmer artifact reused outside its verified scope")
+    ids = [link["artifact_id"] for link in links]
+    require(len(set(ids)) == len(ids) and not set(ids) & set(used), "Glimmer artifact reused outside its verified scope")
     return layers
 
 
@@ -610,7 +643,7 @@ def verify_candidate(expected, path):
             "verified_rows": list(rows.values()),
             **({"verified_steps": list(steps.values())} if steps else {}),
             **({"verified_attention": list(attention.values())} if attention else {}),
-            **({"verified_layers": list(layers.values())} if layers else {}),
+            **({"verified_layers": list({link["artifact_id"]: link for link in layers.values()}.values())} if layers else {}),
             **({"verified_older_mac": list(older.values())} if older else {}),
             **({"verified_training": list(trainers.values())} if trainers else {})}
 

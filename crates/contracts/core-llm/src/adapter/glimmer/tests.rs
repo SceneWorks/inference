@@ -801,20 +801,42 @@ fn the_layer_check_adapter_resolves_to_its_registered_ranks() {
     }
 }
 
-/// The product refuses the generated adapter. A proof build admits it only under the guard, and
-/// only for an NVFP4 base.
+/// The product refuses the generated adapters. A proof build admits each only under the guard, and
+/// only for the base that it was generated for.
 #[test]
 fn the_layer_check_adapter_needs_its_guard() {
-    let digest = "sha256:e8b3aecc0ea8f9db57f7528bbe842eb041574c968c930e302f81b4b41408490f";
-    assert!(check_pairing(Variant::Nvfp4, digest).is_err());
+    let generated = [
+        (
+            Variant::Nvfp4,
+            "sha256:e8b3aecc0ea8f9db57f7528bbe842eb041574c968c930e302f81b4b41408490f",
+        ),
+        (
+            Variant::Int4,
+            "sha256:a4375ef9ad289da0e96b9c7e105254ae658e2823f0a2a64b71fa4f767a54f027",
+        ),
+    ];
+    for (variant, digest) in generated {
+        assert!(check_pairing(variant, digest).is_err());
+    }
     #[cfg(feature = "model-inference-proof")]
     {
-        assert_eq!(layer_check::ADAPTER_DIGEST, digest);
+        assert_eq!(
+            [
+                layer_check::ADAPTER_DIGEST,
+                layer_check::INT4_ADAPTER_DIGEST
+            ],
+            generated.map(|(_, digest)| digest)
+        );
         let admission = layer_check::admit();
-        assert!(check_pairing(Variant::Nvfp4, digest).is_ok());
-        assert!(check_pairing(Variant::Nvfp4, &format!("sha256:{}", "a".repeat(64))).is_err());
-        assert!(check_pairing(Variant::Int4, digest).is_err());
+        for (variant, digest) in generated {
+            assert!(check_pairing(variant, digest).is_ok());
+            assert!(check_pairing(variant, &format!("sha256:{}", "a".repeat(64))).is_err());
+        }
+        assert!(check_pairing(Variant::Int4, generated[0].1).is_err());
+        assert!(check_pairing(Variant::Nvfp4, generated[1].1).is_err());
         drop(admission);
-        assert!(check_pairing(Variant::Nvfp4, digest).is_err());
+        for (variant, digest) in generated {
+            assert!(check_pairing(variant, digest).is_err());
+        }
     }
 }

@@ -136,7 +136,9 @@ pub fn projection(p: &Projection, x: &Array) -> Result<Array> {
             };
             // The factors are stored for `x · A · B`, the kernel reads one row per output.
             a.apply_adapters_by(x, base, None, |x, a, b| {
-                dense_rows(&b.t(), &dense_rows(&a.t(), x)?)
+                let h = dense_rows(&a.t(), x)?;
+                let product = dense_rows(&b.t(), &h)?;
+                Ok([h, product])
             })
         }
         _ => Err(Error::Unsupported(

@@ -274,12 +274,12 @@ def check_rows(kind, root):
 def accepted_record(root):
     """An accepted proof as a retained record. Its receipt seals the same plan and rows.
 
-    A completed proof that still needs its step receipt keeps its v1 misses and is reported as not accepted.
+    A completed proof that still needs its step or layer receipt keeps its misses and is reported as not accepted.
     """
     receipt = quant.read_json(root / "receipt.json")
     kind = receipt["request"]["selection"]
     replaced = "whole_model_limits" in receipt
-    result = receipt["result"]["target"] if replaced and kind == "glimmer-draft-native" else receipt.get("result")
+    result = receipt["result"]["target"] if replaced and kind != "glimmer-quant-native" else receipt.get("result")
     if receipt["accepted"] is not (not replaced) or kind not in ACCEPTED:
         raise ValueError("this receipt is not an accepted native proof with raw rows")
     files = {name: sha for name, sha in receipt["files"].items() if name in ("plan.json", PACKET) or name.startswith("rows/")}

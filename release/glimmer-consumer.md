@@ -82,8 +82,8 @@ in the versioned companion before cutting the candidate.
   `glimmer-w4a16-steps-mlx-v1`, and `glimmer-w4a16-steps-mlx-applegpu_g16s-v1` for the proof in
   `older_mac_proofs`. Its [step check](../crates/llm/testdata/glimmer/quant_native.md#mlx-w4a16-step-check-on-identical-inputs)
   has its own projection bound. The artifact has the same name as for W4A8, because the same controller writes it.
-  W4A16 on CUDA, and W4A16 with an adapter on either backend, take no step receipt and keep their
-  whole-model limits.
+  W4A16 on CUDA, and W4A16 with an adapter on either backend, take no step receipt. They keep their
+  whole-model limits, except `w4a16-q4kv` with an adapter on CUDA, which the LoRA layer check below decides.
   A missing, refused, repeated or foreign step receipt fails the gate. The array is
   not inside `proofs` because the runtime admission refuses unknown links there.
   The runtime does not read `step_proofs`. Only this gate enforces it. Omit the array
@@ -109,6 +109,15 @@ in the versioned companion before cutting the candidate.
   check of the same base and adapter. It replays the check from its published report. The logits of
   all seven cases must have the same SHA-256 digest in both runs, so run both on the same card model.
   The runtime does not read this array. Omit it when no such row is present.
+* Four builds with an adapter, each with and without a drafter, need the
+  [LoRA layer check](../crates/llm/testdata/glimmer/lora_layers_v1.md) in the same way: BF16 on CUDA, BF16 on MLX, `w4a16-q4kv` on CUDA and
+  `w4a8-q4kv` on MLX. Their adapter and combined receipts say `"accepted": false` and
+  `"requires": "glimmer-lora-layers-v1"`, and list every miss of the older whole-model limits. Add one link
+  per backend and build to `layer_proofs`. It names the `glimmer-lora-layers-<source>-<run>-<attempt>` artifact of the
+  ordinary adapter workflow, `receipt_sha256` is the digest of its `diagnostic.json`, and `request` is its exact
+  request. One accepted check serves the adapter row and the combined row, and both links of the combined row.
+  The gate requires the same source, mode, adapter and reference runs, and equal digests of the logits of all
+  seven cases. An adapter proof that kept the old limits of these builds does not count.
 * Each MLX build and mode needs a second generation proof, because M1 to M4 run the same app
   without MLX's accelerator kernels. Add its link to the top-level array `older_mac_proofs`,
   with the fields of the native link. The gate requires the same `source_sha`, references and
@@ -153,7 +162,7 @@ After the dedicated native proofs succeed, the coordinator copies
 `release/glimmer-evidence.json` to a task-owned path outside the checkout.
 Set `CANDIDATE_EVIDENCE` to that file. Edit only `qualifications`,
 `older_mac_proofs`, for the W4A8 modes, and on MLX the W4A16 modes, `step_proofs` and `attention_proofs`, and for LoRA on CUDA
-`mixed-bf16kv` `layer_proofs` in the copy.
+`mixed-bf16kv` and on the four builds of the LoRA layer check `layer_proofs` in the copy.
 Keep the source checkout clean and supply an Actions read token in `GH_TOKEN`.
 
 ```sh

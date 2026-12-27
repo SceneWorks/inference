@@ -175,7 +175,7 @@ class NativeGlimmerMetadata(unittest.TestCase):
                     for kind in controller.KINDS:
                         for other in (False,True):
                             value=request(kind,backend,build,mode,kind=='draft' or other,kind=='adapter' or other)
-                            if controller.layer_checked(value):
+                            if controller.layer_checked(value) and build=='nvfp4':
                                 # The vision tower and the top token still need the v2 limits, so the plan needs them.
                                 with self.assertRaisesRegex(ValueError,'v2 limits'):
                                     controller.exact_request(kind,value,SOURCE)
@@ -476,10 +476,10 @@ class NativeGlimmerMetadata(unittest.TestCase):
                 with self.subTest(kind=kind,backend=backend,mode=mode,adapter=with_adapter):
                     self.assertIs(controller.step_checked(value),expected)
                     layers=controller.layer_checked(value)
-                    controller.exact_request(kind,value|(limits if layers else {}),SOURCE)
+                    controller.exact_request(kind,value|(limits if layers and build=='nvfp4' else {}),SOURCE)
                     receipt=self.receipt_acceptance(kind,value)
                     pending=dict(accepted=False,target_parity=False,
-                                 whole_model_limits=controller.WHOLE_MODEL if layers else dict(
+                                 whole_model_limits=controller.whole_model(value) if layers else dict(
                                      controller.quant_native.WHOLE_MODEL,requires='glimmer-w4a16-steps-v1' if 'w4a16' in mode else 'glimmer-w4a8-steps-v2'))
                     self.assertEqual({key:receipt[key] for key in pending if key in receipt},
                                      pending if expected or layers else dict(accepted=True,target_parity=True))

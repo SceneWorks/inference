@@ -28,7 +28,7 @@ from scripts.ci import glimmer_draft_reference as draft_ctrl, glimmer_draft_refe
 from scripts.ci import glimmer_app_build as app_build, glimmer_draft_reference_formats as draft_fmt
 from scripts.ci import glimmer_model_snapshot as snapshots, glimmer_mlx_image as image
 from scripts.ci import glimmer_nvfp4_draft_body as draft_body
-from scripts.ci import glimmer_w8a16_adapter as w8_adapter
+from scripts.ci import glimmer_w8a16_adapter as w8_adapter, glimmer_lora_layers_native as lora_layers
 from scripts.ci import glimmer_nvfp4_draft_same_input as draft_same
 from scripts.ci import glimmer_mlx_q8_parity as mlx_parity
 from scripts.ci import glimmer_nvfp4_draft_components as components
@@ -66,9 +66,13 @@ WHOLE_MODEL=dict(limits='v2',verdict='replaced',requires='glimmer-nvfp4-lora-lay
 
 
 def layer_checked(request):
-    """An adapter without a draft model on NVFP4 with BF16 K/V, graded without v3 limits."""
-    return (tuple(request[key] for key in ('backend','build','mode'))==LAYER_CHECKED and request['adapter_origin'] is not None
+    """An adapter without a draft model on NVFP4 with BF16 K/V, graded without v3 limits, or a proof that lora_layers_v1.md covers."""
+    return lora_layers.covers(request) or (tuple(request[key] for key in ('backend','build','mode'))==LAYER_CHECKED and request['adapter_origin'] is not None
             and request['draft_tier'] is None and request.get(pass_rules.FIELD) is None)
+
+
+def whole_model(request):
+    return lora_layers.whole_model(request) if lora_layers.covers(request) else WHOLE_MODEL
 
 
 def require_decisive(versions):
@@ -157,6 +161,8 @@ def policy_for(kind, request):
     if mlx_parity.route(kind,request) is not None:
         key='glimmer-quant-native-mlx-nax-cv-validation-q8-resident-v3'
         return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
+    if lora_layers.route(kind,request) is not None:
+        return lora_layers.placement(request)
     if w8_adapter.route(kind,request) is not None:
         key='glimmer-quant-native-gpu0-v1'
         return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
@@ -201,7 +207,7 @@ def exact_request(kind, request, source):
     quant_native.check_placement(request,policy)
     bound=variants.requested(request)
     pass_rules.requested(request)
-    if layer_checked(request) and bound is None:
+    if layer_checked(request) and bound is None and not lora_layers.covers(request):
         raise ValueError('LoRA on NVFP4 with BF16 K/V still needs its v2 limits for the vision tower and the top token')
     for field in ('bf16_reference','base_reference'):
         adapter_ctrl.validate_coordinate(request[field])
@@ -368,6 +374,10 @@ def plan(kind,request,source,*,replay=False):
     if window is not None:
         bound[w8_adapter.FIELD]=window
         common.extend(w8_adapter.SOURCES)
+    layers=lora_layers.route(kind,request)
+    if layers is not None:
+        bound[lora_layers.FIELD]=layers
+    common.extend(lora_layers.sources(request))
     if request['policy']==softmax.ADAPTER:
         common.extend(softmax.SOURCES)
     if step_checked(request):
@@ -569,7 +579,7 @@ def versioned_rows(document,path,roots,case,key,limits):
 def target_comparison(document,output,roots,*,diagnostics=None,rows=None,bindings=None,limits=None,graded=None):
     request=document['request']
     variants.require_bound(request,limits)
-    replaced=layer_checked(request)
+    replaced,covered=layer_checked(request),lora_layers.covers(request)
     results=[]
     versions={}
     for case in quant_art.cases():
@@ -582,7 +592,10 @@ def target_comparison(document,output,roots,*,diagnostics=None,rows=None,binding
             elif document['adapter'] is not None:
                 oracle=roots['adapter_reference']
                 exact=quant_art.read_json(oracle/'receipt.json')['request']
-                record[key]=adapter_art.verify_native_rows(path,oracle,exact,case,key,shape,roots['base_reference'],roots['adapted_bf16_reference'])
+                if covered:
+                    record[key]=lora_layers.recorded_rows(path,oracle,exact,case,key,shape,roots['base_reference'])
+                else:
+                    record[key]=adapter_art.verify_native_rows(path,oracle,exact,case,key,shape,roots['base_reference'],roots['adapted_bf16_reference'])
             elif request['build']=='bf16':
                 record[key]=verify_bf16_rows(path,roots['bf16_reference'],case,key,shape)
             else:
@@ -594,6 +607,8 @@ def target_comparison(document,output,roots,*,diagnostics=None,rows=None,binding
     rejected={} if limits is None else dict(limits_rejected=(require_decisive if replaced else variants.require_native)(versions))
     if replaced:
         rejected['whole_model_misses']=limit_misses(document,output,roots,limits)
+        if covered:
+            lora_layers.require_vision(rejected['whole_model_misses'])
     if document['adapter'] is not None:
         witness=adapter_art.verify_witnesses(output,document['adapter'],adapter_fmt.DATA/'peft'/document['adapter']['origin'])
         # Recompute residuals from the actual native original input and sealed
@@ -1211,6 +1226,7 @@ def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_sna
         raise ValueError('NVFP4 draft body diagnostics cannot qualify a native proof')
     if w8_adapter.FIELD in document or document.get('request',{}).get('policy')==w8_adapter.POLICY:
         raise ValueError('W8A16 PEFT diagnostic cannot qualify a native proof')
+    lora_layers.refuse(document)
     if draft_same.FIELD in document:
         raise ValueError('NVFP4 draft same-input diagnostics cannot qualify a native proof')
     if mlx_parity.FIELD in document:
@@ -1266,7 +1282,7 @@ def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_sna
         if graded is None:
             draft=compare_draft(document,output,roots,bindings,packet,draft_snapshot)
         else:
-            pass_rules.require_accepted(graded)
+            lora_layers.require_scores(document['request'],graded)
             draft=[graded['draft']['status']] if 'draft' in graded else None
     except ValueError as error:
         misses.explain(error,lambda:limit_misses(document,output,roots,limits))
@@ -1274,7 +1290,7 @@ def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_sna
     return dict(runtime=value['runtime'],generation=generation,target=target,draft=draft,**({} if graded is None else dict(pass_rules=graded)))
 
 
-def verify_loaded(document,assessment,paths,*,tiny=None):
+def verify_loaded(document,assessment,paths,*,tiny=None,generated=None):
     path_type=PureWindowsPath if document['request']['backend']=='candle-cuda' else PurePosixPath
     if set(paths)!={'model','draft','adapter'} or not all(path is None or isinstance(path,str) and path_type(path).is_absolute() for path in paths.values()) or paths['model'] is None:
         raise ValueError('native proof reader paths must be the exact absolute component locations')
@@ -1284,6 +1300,8 @@ def verify_loaded(document,assessment,paths,*,tiny=None):
         if document['request']['policy']!=image.POLICY:
             raise ValueError('unexpected tiny reader on native qualification')
         expected.add(tiny/'model.safetensors')
+    if generated is not None:
+        expected.add(path_type(generated)/'adapter_model.safetensors')
     for component,name in [('draft','model.safetensors'),('adapter','adapter_model.safetensors')]:
         if document[component] is not None:
             if not isinstance(paths[component],str):
@@ -1324,7 +1342,7 @@ def acceptance(kind,document,result,run,attempt,execution):
     # These are derived only after raw matrices, actual producer/reader observations,
     # generation controls, post-execution source identity and resource receipts pass.
     # A completed run of the layer-checked mode is not accepted alone. It names the check that decides.
-    replaced=dict(whole_model_limits=WHOLE_MODEL) if layer_checked(request) else {}
+    replaced=dict(whole_model_limits=whole_model(request)) if layer_checked(request) else {}
     value=dict(schema=f'glimmer-{kind}-receipt-v1',accepted=not replaced,**replaced,source_sha=document['source']['revision'],
                run_id=run,run_attempt=attempt,backend=request['backend'],build=request['build'],mode=request['mode'],
                adapter_digest=request['adapter_digest'],base_revision=model['revision'],base_config_sha256=model['sha256']['config.json'],
@@ -1384,7 +1402,8 @@ def execute(kind,document):
     window_only=w8_adapter.FIELD in document
     same_only=draft_same.FIELD in document or window_only
     q8_only=mlx_parity.FIELD in document
-    child=(work if image_only or body_only or same_only or q8_only else out)/'rows';child.mkdir()
+    layers_only=lora_layers.FIELD in document
+    child=(work if image_only or body_only or same_only or q8_only or layers_only else out)/'rows';child.mkdir()
     diagnostic=root/f'{prefix}-diagnostic-{run}-{attempt}'/'unaccepted.json'
     diagnostics={'same_input_scratch_retained':True} if same_only else {}
     executable_sha=build_inputs=None
@@ -1451,6 +1470,7 @@ def execute(kind,document):
                 env['GLIMMER_NATIVE_'+key.upper()]=path
         env.update(pass_rules.native_environment(request,v3))
         env.update(app_build.older_environment(app_build.requested(request)))
+        generated=lora_layers.prepare(document,work,env)
         write(work/'policy.json',policy)
         argv=[compiled['executable'],proof['fqn'],'--exact','--ignored','--nocapture','--test-threads=1']
         supervision=guarded(argv,backend,load_policy(work/'policy.json'),work,env,label='body')
@@ -1462,7 +1482,7 @@ def execute(kind,document):
         execution=native.verify_execution(proof,text)
         app_build.verify(proof,preparation,text,app_build.requested(request))
         inputs=assess_inputs(proof,text)
-        verify_loaded(document,inputs,paths,tiny=roots['bf16_reference']/'tiny' if image_only else None)
+        verify_loaded(document,inputs,paths,tiny=roots['bf16_reference']/'tiny' if image_only else None,generated=generated)
         verify_source_bytes(document,paths)
         if reference_binding(document,roots)!=bindings or plan(kind,request,source)!=document or digest(executable)!=executable_sha:
             raise ValueError('native source, compiled test or paired reference changed during execution')
@@ -1489,6 +1509,13 @@ def execute(kind,document):
                             compiled=compiled,executable_sha256=executable_sha,toolchain=toolchain,discovery=discovery,
                             discovery_argv=discovery_argv,supervision=supervision,body_argv=argv,
                             execution=execution,input_assessment=inputs)
+            shutil.rmtree(child)
+            return
+        if layers_only:
+            lora_layers.seal(out,work,child,document,run,attempt,generated=generated,bindings=bindings,plan_sha=plan_sha,paths=paths,
+                             compiled=compiled,executable_sha256=executable_sha,toolchain=toolchain,build_preparation=preparation,
+                             discovery=discovery,discovery_argv=discovery_argv,supervision=supervision,body_argv=argv,
+                             execution=execution,input_assessment=inputs)
             shutil.rmtree(child)
             return
         if window_only:
@@ -1602,6 +1629,7 @@ def verify_directory(kind,out,document,roots,run,attempt,limits=None,v3=None):
         raise ValueError('NVFP4 draft body diagnostics cannot qualify a native proof')
     if w8_adapter.FIELD in document or document.get('request',{}).get('policy')==w8_adapter.POLICY:
         raise ValueError('W8A16 PEFT diagnostic cannot qualify a native proof')
+    lora_layers.refuse(document)
     if draft_same.FIELD in document:
         raise ValueError('NVFP4 draft same-input diagnostics cannot qualify a native proof')
     if mlx_parity.FIELD in document:
@@ -1689,6 +1717,7 @@ def fetch_verified_receipt(kind,coordinate,out):
             raise ValueError('NVFP4 draft body diagnostic cannot be replayed as a qualification')
         if w8_adapter.FIELD in document or document.get('request',{}).get('policy')==w8_adapter.POLICY:
             raise ValueError('W8A16 PEFT diagnostic cannot qualify a native proof')
+        lora_layers.refuse(document)
         if draft_same.FIELD in document:
             raise ValueError('NVFP4 draft same-input diagnostic cannot be replayed as a qualification')
         if mlx_parity.FIELD in document:
