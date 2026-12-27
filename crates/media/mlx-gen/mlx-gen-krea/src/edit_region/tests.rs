@@ -1,7 +1,7 @@
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
-use mlx_gen::exec_policy::materialize;
+use mlx_gen::array::is_materialized;
 use mlx_gen::gen_core::{NagConfig, PagConfig};
 use mlx_gen::sampler::{curated_sampler_names, run_flow_sampler};
 
@@ -81,6 +81,7 @@ struct Case<'a> {
     spec: EditRegionSpec,
     cancel: CancelFlag,
     cancel_in: &'a str,
+    seed: u64,
 }
 
 impl Default for Case<'_> {
@@ -95,6 +96,7 @@ impl Default for Case<'_> {
             spec: EditRegionSpec::default(),
             cancel: CancelFlag::new(),
             cancel_in: "",
+            seed: 7,
         }
     }
 }
@@ -114,13 +116,13 @@ impl Fixture {
         }
     }
 
-    fn options(sampler: Option<&str>) -> TurboOptions {
+    fn options(case: &Case<'_>) -> TurboOptions {
         TurboOptions {
             width: WIDTH,
             height: HEIGHT,
             steps: SIGMAS.len() - 1,
-            seed: 7,
-            sampler: sampler.map(str::to_owned),
+            seed: case.seed,
+            sampler: case.sampler.map(str::to_owned),
             scheduler: None,
             transformer_window_size: None,
             memory: Default::default(),
@@ -146,6 +148,8 @@ impl Fixture {
             crate::model::turbo_pag_capability()
                 .resolve(Some(&PagConfig {
                     scale: 1.2,
+                    // The fixture has two blocks; the shipped default is block 14.
+                    layers: Some(vec![1]),
                     ..Default::default()
                 }))
                 .unwrap()
@@ -159,10 +163,20 @@ impl Fixture {
         preview: &PreviewSink,
         on_progress: &mut dyn FnMut(Progress),
     ) -> (Rendered, Seen) {
-        let plan = self.plan(case);
+        self.render_plan(case, &self.plan(case), preview, on_progress)
+    }
+
+    fn render_plan(
+        &self,
+        case: &Case<'_>,
+        plan: &EditPlan,
+        preview: &PreviewSink,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> (Rendered, Seen) {
         let sources: Vec<&Image> = case.sources.iter().collect();
-        let opts = Self::options(case.sampler);
+        let opts = Self::options(case);
         let seen = RefCell::new(Seen::default());
+        let encodings: RefCell<Vec<Array>> = RefCell::default();
         let cancel_in = |phase: &str| {
             if case.cancel_in == phase {
                 case.cancel.cancel();
@@ -171,7 +185,7 @@ impl Fixture {
         let rendered = render_region(
             RegionRender {
                 dit: &self.dit,
-                plan: &plan,
+                plan,
                 sources: &sources,
                 spec: case.spec,
                 read_step: READ_STEP,
@@ -186,16 +200,26 @@ impl Fixture {
                 encode: &|image| {
                     cancel_in("encode");
                     seen.borrow_mut().encoded.push((image.width, image.height));
-                    encode(image)
+                    // Each encode has run, so a cancel was noticed, before the next one starts.
+                    assert!(encodings.borrow().iter().all(is_materialized));
+                    let latent = encode(image)?;
+                    // As the VAE's is: a graph that has not run yet.
+                    let latent = multiply(&latent, Array::from_f32(1.0))?;
+                    assert!(!is_materialized(&latent));
+                    encodings.borrow_mut().push(latent.clone());
+                    Ok(latent)
                 },
                 decode_prediction: &|latent| {
                     cancel_in("detect");
-                    materialize(latent)?;
+                    assert!(
+                        is_materialized(latent),
+                        "the step ran before the decode began"
+                    );
                     seen.borrow_mut().prediction = Some(latent.clone());
                     Ok(case.prediction.clone())
                 },
                 decode_final: &|latent| {
-                    materialize(latent)?;
+                    mlx_gen::exec_policy::materialize(latent)?;
                     seen.borrow_mut().finished = Some(latent.clone());
                     let (height, width) =
                         (latent.shape()[2] as u32 * 8, latent.shape()[3] as u32 * 8);
@@ -217,8 +241,21 @@ impl Fixture {
 
     /// The ordinary whole-frame denoise of the same case over `sigmas`.
     fn whole_frame(&self, case: &Case<'_>, sigmas: &[f32]) -> Array {
-        let plan = self.plan(case);
-        let opts = Self::options(case.sampler);
+        let noise = crate::pipeline::init_noise(HEIGHT, WIDTH, case.seed).unwrap();
+        self.denoise(case, &self.plan(case), noise, sigmas, 0)
+    }
+
+    /// The ordinary denoise of `latent` over `sigmas`, which start at `first_step` of the edit.
+    fn denoise(
+        &self,
+        case: &Case<'_>,
+        plan: &EditPlan,
+        latent: Array,
+        sigmas: &[f32],
+        first_step: usize,
+    ) -> Array {
+        let opts = Self::options(case);
+        let mut step = first_step;
         let latent = run_flow_sampler(
             SamplerRun {
                 sampler_name: case.sampler,
@@ -228,15 +265,17 @@ impl Fixture {
                 on_progress: &mut |_| {},
             },
             TimestepConvention::Sigma,
-            crate::pipeline::init_noise(HEIGHT, WIDTH, opts.seed).unwrap(),
+            latent,
             |x, sigma| {
+                let pag = PagStep::for_step(plan.pag.as_ref(), step, SIGMAS.len() - 1);
+                step += 1;
                 Ok(KreaHeavy::edit_velocity_budgeted(
                     &self.dit,
                     x,
                     &Array::from_slice(&[sigma], &[1]),
-                    &plan,
+                    plan,
                     if case.guided { 3.0 } else { 0.0 },
-                    None,
+                    pag,
                     None,
                     opts.attention_plan(&case.cancel),
                 )?
@@ -244,7 +283,7 @@ impl Fixture {
             },
         )
         .unwrap();
-        materialize(&latent).unwrap();
+        mlx_gen::exec_policy::materialize(&latent).unwrap();
         latent
     }
 }
@@ -329,6 +368,100 @@ fn the_second_reference_keeps_its_shape_on_the_region() {
     assert_eq!(other.1, height);
     let stretch = f64::from(other.0) / f64::from(other.1) * 3.0;
     assert!((0.85..=1.0).contains(&stretch), "{other:?}");
+}
+
+/// The region steps are the ordinary denoise of the cropped latent, over the rest of the original
+/// schedule, with every guidance the edit asked for and the region's own references.
+#[test]
+fn the_region_steps_keep_the_edits_guidance() {
+    let fixture = Fixture::new();
+    let mut finished: Vec<Vec<f32>> = Vec::new();
+    for (guided, nag, pag) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, false, true),
+    ] {
+        let case = Case {
+            guided,
+            nag,
+            pag,
+            ..Case::default()
+        };
+        let (rendered, seen) = fixture.run(&case);
+        let bounds = region(rendered.unwrap().1);
+        let whole = fixture.plan(&case);
+        let noise = crate::pipeline::init_noise(HEIGHT, WIDTH, case.seed).unwrap();
+        let at_read = fixture.denoise(&case, &whole, noise, &SIGMAS[..=READ_STEP], 0);
+
+        let negative = (guided || nag).then_some(&fixture.contexts[1]);
+        let reference = encode(&crop_image(&case.sources[0], &bounds).unwrap()).unwrap();
+        let mut plan = EditPlan::for_test(
+            &fixture.dit,
+            &fixture.contexts[0],
+            negative,
+            vec![reference],
+        )
+        .unwrap();
+        plan.nag = whole.nag.clone();
+        plan.pag = whole.pag.clone();
+        let crop = crop_latent(&at_read, &bounds).unwrap();
+        let expected = fixture.denoise(&case, &plan, crop, &SIGMAS[READ_STEP..], READ_STEP);
+
+        let latent = seen.finished.unwrap().as_slice::<f32>().to_vec();
+        // Exactly equal: the guidances move this small fixture by less than 1e-4.
+        assert_eq!(
+            latent,
+            expected.as_slice::<f32>(),
+            "cfg {guided} nag {nag} pag {pag}"
+        );
+        for other in &finished {
+            assert_ne!(
+                &latent, other,
+                "cfg {guided} nag {nag} pag {pag} had no effect"
+            );
+        }
+        finished.push(latent);
+    }
+}
+
+/// A batch shares one plan. Each image finds its own region and leaves the plan as it was.
+#[test]
+fn each_image_of_a_batch_finds_its_own_region() {
+    let fixture = Fixture::new();
+    let elsewhere = RegionBox {
+        x0: 16,
+        y0: 24,
+        x1: 80,
+        y1: 96,
+    };
+    let first = Case::default();
+    let second = Case {
+        seed: first.seed + 1,
+        prediction: painted(elsewhere),
+        ..Case::default()
+    };
+    let plan = fixture.plan(&first);
+    let render = |case: &Case<'_>| {
+        let (rendered, seen) =
+            fixture.render_plan(case, &plan, &PreviewSink::default(), &mut |_| {});
+        let latent = seen.finished.unwrap().as_slice::<f32>().to_vec();
+        (region(rendered.unwrap().1), latent)
+    };
+    let batch = [render(&first), render(&second)];
+    assert_ne!(batch[0].0, batch[1].0);
+    assert!(batch[1].0.x0 <= elsewhere.x0 && batch[1].0.x1 >= elsewhere.x1);
+    assert_eq!(batch[0], render(&first));
+}
+
+#[test]
+fn edits_that_cannot_be_split_say_why() {
+    use WholeFrameReason::{DecoderChangesSize, TooFewSteps};
+    let read = |steps| EditRegionSpec::default().read_step(steps);
+    assert_eq!(splittable(false, read(8)), Ok(2));
+    assert_eq!(splittable(false, read(2)), Ok(1));
+    assert_eq!(splittable(false, read(1)), Err(TooFewSteps));
+    assert_eq!(splittable(true, read(8)), Err(DecoderChangesSize));
 }
 
 /// Falling back costs a read, not a different picture: the trajectory is the ordinary edit's.
@@ -450,12 +583,15 @@ fn cancel_stops_detection_encoding_and_the_region_steps() {
     let fixture = Fixture::new();
     for cancel_in in ["detect", "encode"] {
         let case = Case {
+            sources: vec![picture(WIDTH, HEIGHT), picture(300, 900)],
             cancel_in,
             ..Case::default()
         };
         let (rendered, seen) = fixture.run(&case);
         assert!(matches!(rendered, Err(Error::Canceled)), "{cancel_in}");
         assert!(seen.finished.is_none());
+        // Two references are due; a cancel during the first encode skips the second.
+        assert_eq!(seen.encoded.len(), usize::from(cancel_in == "encode"));
     }
     let case = Case::default();
     let cancel = case.cancel.clone();

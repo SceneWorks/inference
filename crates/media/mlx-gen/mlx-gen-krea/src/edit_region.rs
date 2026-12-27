@@ -11,6 +11,7 @@ use gen_core_family::krea_edit_region::{
     EditRegion, RegionBox,
 };
 use mlx_gen::attention::slice_axis;
+use mlx_gen::exec_policy::{materialize, materialize_all};
 use mlx_gen::gen_core::sampling::{
     canonical_solver_or_euler, step_index_for_eval, SolverRunState, TimestepConvention,
 };
@@ -79,33 +80,29 @@ impl KreaHeavy {
         let full = plan.schedule(distilled, opts);
         let sigmas = &full[..keep.min(full.len())];
         let read_step = spec.read_step(sigmas.len().saturating_sub(1));
-        let whole_frame = if decoder.is_some_and(LatentDecoder::is_pid_override) {
-            Some(WholeFrameReason::DecoderChangesSize)
-        } else if read_step.is_none() {
-            Some(WholeFrameReason::TooFewSteps)
-        } else {
-            None
-        };
-        let (None, Some(read_step)) = (whole_frame, read_step) else {
-            let image = self.render_edit_from(
-                plan,
-                guidance,
-                distilled,
-                opts,
-                decoder,
-                keep,
-                cancel,
-                preview,
-                on_progress,
-            )?;
-            let reason = whole_frame.unwrap_or(WholeFrameReason::TooFewSteps);
-            return Ok((
-                image,
-                EditRegionReport::WholeFrame {
-                    reason,
-                    frame_share: None,
-                },
-            ));
+        let changes_size = decoder.is_some_and(LatentDecoder::is_pid_override);
+        let read_step = match splittable(changes_size, read_step) {
+            Ok(read_step) => read_step,
+            Err(reason) => {
+                let image = self.render_edit_from(
+                    plan,
+                    guidance,
+                    distilled,
+                    opts,
+                    decoder,
+                    keep,
+                    cancel,
+                    preview,
+                    on_progress,
+                )?;
+                return Ok((
+                    image,
+                    EditRegionReport::WholeFrame {
+                        reason,
+                        frame_share: None,
+                    },
+                ));
+            }
         };
         let tiling = opts.decode_tiling(false)?;
         render_region(
@@ -132,6 +129,17 @@ impl KreaHeavy {
             on_progress,
         )
     }
+}
+
+/// The step to read the region after, or why this edit runs whole-frame from the start.
+fn splittable(
+    decoder_changes_size: bool,
+    read_step: Option<usize>,
+) -> std::result::Result<usize, WholeFrameReason> {
+    if decoder_changes_size {
+        return Err(WholeFrameReason::DecoderChangesSize);
+    }
+    read_step.ok_or(WholeFrameReason::TooFewSteps)
 }
 
 pub(crate) fn render_region(
@@ -205,10 +213,12 @@ pub(crate) fn render_region(
         }
     };
     // The region found in the prediction, when it is worth finishing on its own.
-    let read_region = || -> Result<Option<EditRegion>> {
+    let read_region = |latents: &Array| -> Result<Option<EditRegion>> {
         let clean = prediction.take().ok_or_else(|| {
             Error::Msg("krea edit region: the sampler made no prediction to read".into())
         })?;
+        // MLX is lazy: run the last whole-frame step here, so a cancel during it skips the decode.
+        materialize_all([&clean, latents])?;
         check_cancel()?;
         let picture = (codec.decode_prediction)(&clean)?;
         check_cancel()?;
@@ -223,6 +233,12 @@ pub(crate) fn render_region(
             covers <= spec.max_share
         }))
     };
+    let encode = |image: &Image| -> Result<Array> {
+        let latent = (codec.encode)(image)?;
+        materialize(&latent)?;
+        check_cancel()?;
+        Ok(latent)
+    };
     let mut at_boundary = |_phase: usize,
                            step: usize,
                            _ops: &mlx_gen::sampler::MlxLatentOps,
@@ -230,19 +246,14 @@ pub(crate) fn render_region(
                            latents: &Array,
                            state: &mut SolverRunState<mlx_gen::sampler::MlxLatentOps>|
      -> Result<Array> {
-        let Some(region) = read_region()? else {
+        let Some(region) = read_region(latents)? else {
             return Ok(latents.clone());
         };
         let crop = crop_image(&source, &region.bounds)?;
-        let mut references = vec![(codec.encode)(&crop)?];
+        let mut references = vec![encode(&crop)?];
         for other in others {
-            references.push((codec.encode)(&fit_reference(
-                other,
-                crop.width,
-                crop.height,
-            )?)?);
+            references.push(encode(&fit_reference(other, crop.width, crop.height)?)?);
         }
-        check_cancel()?;
         let latent = crop_latent(latents, &region.bounds)?;
         let region_plan = plan.for_region(dit, &latent, &references)?;
         active.replace(Some(ActiveRegion {
