@@ -9,6 +9,7 @@
 //!
 //! Each line of the case file is `name | source.png[, second.png] | instruction`. With the source
 //! `new:WIDTHxHEIGHT:prompt` the picture is rendered first, by the same weights' text-to-image route.
+//! A fourth field renders a batch with `edit_region` only: `| 2` renders two images.
 //! The run cancels itself through the engine when the process footprint passes the cap, or when a
 //! file named `stop` appears in the output directory.
 
@@ -59,13 +60,13 @@ fn guard_memory(cap: u64, stop: PathBuf, cancel: CancelFlag) {
 fn render(
     generator: &dyn Generator,
     request: &GenerationRequest,
-) -> (Image, f64, Vec<EditRegionReport>) {
+) -> (Vec<Image>, f64, Vec<EditRegionReport>) {
     mlx_rs::memory::reset_peak_memory();
     let started = Instant::now();
     let report = generator
         .generate_with_report(request, &mut |_| {})
         .expect("render");
-    let Some(GenerationOutput::Images(mut images)) = report.output else {
+    let Some(GenerationOutput::Images(images)) = report.output else {
         panic!("expected an image");
     };
     let seconds = started.elapsed().as_secs_f64();
@@ -73,11 +74,7 @@ fn render(
         "[check] {seconds:.1} s, MLX peak {:.1} GiB",
         mlx_rs::memory::get_peak_memory() as f64 / GIB as f64
     );
-    (
-        images.pop().expect("one image"),
-        seconds,
-        report.edit_regions,
-    )
+    (images, seconds, report.edit_regions)
 }
 
 fn main() {
@@ -92,26 +89,33 @@ fn main() {
     guard_memory(cap, out.join("stop"), cancel.clone());
 
     let base = LoadSpec::new(WeightsSource::Dir(PathBuf::from(snapshot)));
-    let cases: Vec<(String, String, String)> = std::fs::read_to_string(cases)
+    let cases: Vec<(String, String, String, Option<u32>)> = std::fs::read_to_string(cases)
         .expect("case file")
         .lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| {
             let parts: Vec<&str> = line.split('|').map(str::trim).collect();
-            let [name, source, instruction] = parts[..] else {
-                panic!("expected `name | source | instruction`: {line}");
+            let (name, source, instruction, batch) = match parts[..] {
+                [name, source, instruction] => (name, source, instruction, None),
+                [name, source, instruction, batch] => (name, source, instruction, Some(batch)),
+                _ => panic!("expected `name | source | instruction [| images]`: {line}"),
             };
-            (name.into(), source.into(), instruction.into())
+            (
+                name.into(),
+                source.into(),
+                instruction.into(),
+                batch.map(|count| count.parse().expect("images")),
+            )
         })
         .collect();
 
     // Pictures the cases ask for, rendered before the edit generator loads.
     if cases
         .iter()
-        .any(|(_, source, _)| source.starts_with("new:"))
+        .any(|(_, source, _, _)| source.starts_with("new:"))
     {
         let generator = mlx_gen_krea::load(&base).expect("load text-to-image");
-        for (name, source, _) in &cases {
+        for (name, source, _, _) in &cases {
             let path = out.join(format!("{name}-source.png"));
             let Some(rest) = source.strip_prefix("new:") else {
                 continue;
@@ -132,7 +136,7 @@ fn main() {
             };
             let (picture, seconds, _) = render(generator.as_ref(), &request);
             eprintln!("[check] {name}: source in {seconds:.1} s");
-            save_png(&picture, &path);
+            save_png(&picture[0], &path);
         }
     }
     mlx_gen::memory_probe::clear_cache();
@@ -149,7 +153,7 @@ fn main() {
     }
     .expect("load edit generator");
 
-    for (name, source, instruction) in &cases {
+    for (name, source, instruction, batch) in &cases {
         let mut images: Vec<Image> = if source.starts_with("new:") {
             let path = out.join(format!("{name}-source.png"));
             vec![read_picture(&path.to_string_lossy())]
@@ -179,13 +183,29 @@ fn main() {
             cancel: cancel.clone(),
             ..Default::default()
         };
+        if let Some(count) = batch {
+            request.count = *count;
+            request.features.edit_region = Some(EditRegionSpec::default());
+            let (images, seconds, reports) = render(generator.as_ref(), &request);
+            println!("{name}: {seconds:.1} s for {count}");
+            for (index, (image, report)) in images.iter().zip(&reports).enumerate() {
+                save_png(image, out.join(format!("{name}-region-{index}.png")));
+                println!("  image {index}: {report:?}");
+            }
+            assert_eq!(
+                (images.len(), reports.len()),
+                (*count as usize, *count as usize)
+            );
+            continue;
+        }
         let (whole, whole_seconds, _) = render(generator.as_ref(), &request);
-        save_png(&whole, out.join(format!("{name}-whole.png")));
+        let whole = &whole[0];
+        save_png(whole, out.join(format!("{name}-whole.png")));
         request.features.edit_region = Some(EditRegionSpec::default());
         let (region, region_seconds, reports) = render(generator.as_ref(), &request);
-        save_png(&region, out.join(format!("{name}-region.png")));
+        save_png(&region[0], out.join(format!("{name}-region.png")));
 
-        let changed = find_edit_region(&unit_pixels(&whole), &fitted)
+        let changed = find_edit_region(&unit_pixels(whole), &fitted)
             .expect("read the finished edit")
             .map(|found| found.bounds);
         let peak = own_phys_footprint().map_or(0.0, |(_, peak)| peak as f64 / GIB as f64);
