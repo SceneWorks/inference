@@ -838,3 +838,146 @@ fn moss_2048_peak_stays_below_the_estimate() {
         "\nMODEL_INFERENCE_BODY_COMPLETED real_weights::moss_2048_peak_stays_below_the_estimate"
     );
 }
+
+/// SW-7692: edits up to 2048x2048 must peak below their admission estimate and fit a 96 GB card,
+/// whether the references are smaller than the output or match it.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn moss_edit_peaks_stay_below_the_estimate() {
+    use gen_core::moss_image_edit::{MossImageEditRequest, EDIT_COMPONENT};
+    let sft = required("MOSS_SFT_SNAPSHOT");
+    let adapter = required("MOSS_EDIT_SNAPSHOT");
+    let kernels = candle_gen::fused_attention::FLASH_ATTN_COMPILED;
+    assert!(
+        kernels,
+        "build with flash-attn: the app ships it, and edits take minutes without"
+    );
+    let output = PathBuf::from(
+        std::env::var_os("MODEL_PROOF_OUTPUT_DIR").expect("manual executor output directory"),
+    )
+    .join("edit_peaks");
+    std::fs::create_dir_all(&output).unwrap();
+    let mut spec = LoadSpec::new(WeightsSource::Dir(sft.clone()));
+    spec.components.insert(
+        MOSS_SHARED_SNAPSHOT_COMPONENT.into(),
+        WeightsSource::Dir(sft.clone()),
+    );
+    spec.components
+        .insert(EDIT_COMPONENT.into(), WeightsSource::Dir(adapter.clone()));
+    spec.prepare_with_file_pins(
+        SNAPSHOT_FILES
+            .iter()
+            .filter(|p| **p != "LICENSE")
+            .map(|p| sft.join(p))
+            .chain(
+                ["adapter_config.json", "adapter_model.safetensors"].map(|name| adapter.join(name)),
+            )
+            .map(|p| PinnedWeightsFile::pin(p).unwrap()),
+    )
+    .unwrap();
+    let generator = MossImageGenerator::load_on_device(
+        MossImageVariant::Sft,
+        &spec,
+        Device::new_cuda(0).unwrap(),
+    )
+    .unwrap();
+    let source = GenerationRequest {
+        prompt: "a woman in a yellow raincoat on a rainy city street, waist-up photograph".into(),
+        width: 2048,
+        height: 2048,
+        steps: Some(28),
+        seed: Some(20261226),
+        ..Default::default()
+    };
+    let write = |name: &str, image: &Image| {
+        image::RgbImage::from_raw(image.width, image.height, image.pixels.clone())
+            .unwrap()
+            .save(output.join(format!("{name}.png")))
+            .unwrap();
+    };
+    let reference = images(generator.generate(&source, &mut |_| {}).unwrap()).remove(0);
+    write("source", &reference);
+    let mut peaks = serde_json::Map::new();
+    let mut over = Vec::new();
+    // The last case runs without the fused kernel, whose scores the price must also cover; its
+    // peak repeats every step, so two steps show it.
+    for (size, reference_max_edge, steps, fused) in [
+        (1024, 512, 30, true),
+        (1024, 1024, 30, true),
+        (1536, 1536, 30, true),
+        (2048, 512, 30, true),
+        (2048, 2048, 30, true),
+        (1536, 1536, 2, false),
+    ] {
+        let kernel = if fused { "" } else { "_materialized" };
+        let name = format!("edit_{size}_reference_{reference_max_edge}{kernel}");
+        let edit = MossImageEditRequest {
+            references: vec![reference.clone()],
+            reference_max_edge,
+            ..Default::default()
+        };
+        let mut request = GenerationRequest {
+            prompt:
+                "Change the yellow raincoat to deep emerald green. Keep everything else the same."
+                    .into(),
+            width: size,
+            height: size,
+            steps: Some(steps),
+            seed: Some(1234),
+            ..Default::default()
+        };
+        let estimate = candle_gen_moss_image::memory_strategy::edit_request_peak(
+            MossImageVariant::Sft,
+            &spec,
+            &request,
+            edit.as_inputs(),
+        )
+        .unwrap();
+        request.extensions.moss_image_mut().edit = Some(edit.clone());
+        let mut phases = PhasePeaks::start();
+        let started = std::time::Instant::now();
+        let materialized = (!fused).then(candle_gen::fused_attention::enter_materialized_attention);
+        let edited = images(
+            generator
+                .generate(&request, &mut |p| phases.enter(&p))
+                .unwrap(),
+        )
+        .remove(0);
+        drop(materialized);
+        let phases = phases.finish();
+        let observed = phases
+            .values()
+            .map(|p| p["reservedBytes"].as_u64().unwrap())
+            .max()
+            .unwrap_or(0)
+            + CUDA_CONTEXT_BYTES;
+        eprintln!(
+            "{name}: peak {observed} of estimated {estimate} in {:?}",
+            started.elapsed()
+        );
+        write(&name, &edited);
+        peaks.insert(
+            name.clone(),
+            serde_json::json!({ "observedBytes": observed, "estimatedBytes": estimate, "phases": phases }),
+        );
+        // Written before the comparison, so a peak over its estimate still leaves both numbers.
+        std::fs::write(
+            output.join("metrics.json"),
+            serde_json::to_vec_pretty(&peaks).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            observed > CUDA_CONTEXT_BYTES,
+            "{name}: the GPU peak was not observed"
+        );
+        if observed > estimate {
+            over.push(format!(
+                "{name}: observed {observed} bytes, admission priced {estimate}"
+            ));
+        }
+    }
+    assert!(over.is_empty(), "{over:?}");
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED real_weights::moss_edit_peaks_stay_below_the_estimate"
+    );
+}

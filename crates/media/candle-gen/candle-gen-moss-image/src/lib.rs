@@ -495,18 +495,12 @@ impl MossImageGenerator {
             .map(|_| edit::EditAssets::prepare(&self.sources.spec))
             .transpose()?;
         let on_cpu = self.device.is_cpu();
-        let peak = if edit.is_some() {
-            memory_strategy::edit_estimate(&sources, &r, req, images, staged, on_cpu)?
-        } else {
-            memory_strategy::estimate(&sources, &r, req, images, staged, on_cpu)?
+        let peak = match edit {
+            Some(edit) => {
+                memory_strategy::edit_estimate(&sources, &r, req, edit, images, staged, on_cpu)?
+            }
+            None => memory_strategy::estimate(&sources, &r, req, images, staged, on_cpu)?,
         };
-        let peak = peak
-            .checked_add(
-                edit.map(|e| edit::extra_peak(e, req))
-                    .transpose()?
-                    .unwrap_or(0),
-            )
-            .ok_or_else(|| gen_core::Error::Unsupported("MOSS edit peak overflow".into()))?;
         if let Some(context) = admission {
             let demand = self.incremental_demand(state, peak, context.budget)?;
             if context.geometry.width != req.width

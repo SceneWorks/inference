@@ -27,6 +27,9 @@ model-inference-proof = ["candle-gen/model-inference-proof", "sceneworks-gen-cor
 default = []
 test-support = ["dep:sceneworks-gen-core-testkit", "candle-gen-flux2/test-support", "candle-llm/test-support"]
 cuda = ["candle-gen/cuda", "candle-gen-flux2/cuda", "candle-llm/cuda"]
+# The app's media bundle ships FlashAttention-2 through `candle-gen/flash-attn`; a proof of this crate
+# alone must ask for it. Never forward `candle-llm/flash-attn`: it turns CUDA graphs off.
+flash-attn = ["cuda", "candle-gen/flash-attn"]
 metal = ["candle-gen/metal", "candle-gen-flux2/metal", "candle-llm/metal"]
 
 [dev-dependencies]

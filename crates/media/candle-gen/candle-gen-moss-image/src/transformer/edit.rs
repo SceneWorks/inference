@@ -30,7 +30,15 @@ fn attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
     if let Some(out) = fused_inference_attention(q, k, v)? {
         return Ok(out);
     }
-    candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_bf16_rounded(q, k, v)
+    let plan = candle_gen::attention::AttentionPlan::budgeted(eager_attention_budget());
+    AttentionOp::attend_bhsd_bf16_rounded_planned(q, k, v, plan)
+}
+/// Score elements one materialized edit attention call holds at most. Only a device without the
+/// fused kernel materializes them, at [`crate::memory_strategy::edit_attention_bytes`]' price.
+fn eager_attention_budget() -> candle_gen::attention::AttentionBudget {
+    candle_gen::attention::attention_budget_from_usize(
+        active_attn_scores_budget().min(crate::memory_strategy::ATTENTION_CHUNK_SIZE as usize),
+    )
 }
 pub(super) fn text_attention(
     q: &Tensor,
