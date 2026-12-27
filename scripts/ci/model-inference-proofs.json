@@ -67018,11 +67018,11 @@
         "bin"
       ]
     },
-    "fixture_identity": "Comfy-Org/Krea-2@952f49d49653cb42e7d6cf7cbfad74738073ec7d/diffusion_models/krea2_turbo_nvfp4.safetensors, SceneWorks/krea-2-turbo-candle@fcbf32a0956b5c7d3e4785e537177c7519be20b1/q8, conradlocke/krea2-identity-edit@89e9e7a09ee2e5c9331e952063d79b1b8a703280/krea2_identity_edit_v1_2.safetensors and tests/fixtures/iris/dog.jpg, fixed seed 1234",
+    "fixture_identity": "Comfy-Org/Krea-2@952f49d49653cb42e7d6cf7cbfad74738073ec7d/diffusion_models/krea2_turbo_nvfp4.safetensors, SceneWorks/krea-2-turbo-mlx@d009674080cc1bccf2b629d834c34bf5eccdb723/bf16, conradlocke/krea2-identity-edit@89e9e7a09ee2e5c9331e952063d79b1b8a703280/krea2_identity_edit_v1_2.safetensors and tests/fixtures/iris/dog.jpg, fixed seed 1234",
     "configuration_source": "crates/media/candle-gen/candle-gen-krea/tests/edit_region_real_weights.rs::edit_region_real_weights::an_imported_checkpoint_edit_finishes_on_its_region",
     "required_environment": [
       "KREA_IMPORTED_DIT",
-      "KREA_TURBO_DIR",
+      "KREA_BASE_SNAPSHOT",
       "KREA_EDIT_LORA"
     ],
     "hub_snapshots": [
@@ -67031,8 +67031,8 @@
         "pin": "Comfy-Org/Krea-2@952f49d49653cb42e7d6cf7cbfad74738073ec7d/diffusion_models/krea2_turbo_nvfp4.safetensors"
       },
       {
-        "environment": "KREA_TURBO_DIR",
-        "pin": "SceneWorks/krea-2-turbo-candle@fcbf32a0956b5c7d3e4785e537177c7519be20b1/q8"
+        "environment": "KREA_BASE_SNAPSHOT",
+        "pin": "SceneWorks/krea-2-turbo-mlx@d009674080cc1bccf2b629d834c34bf5eccdb723/bf16"
       },
       {
         "environment": "KREA_EDIT_LORA",

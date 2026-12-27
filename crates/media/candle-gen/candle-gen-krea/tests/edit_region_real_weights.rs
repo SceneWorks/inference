@@ -232,7 +232,7 @@ fn an_imported_checkpoint_edit_finishes_on_its_region() {
     let source = source();
     let generator = candle_gen_krea::load_from_native_dit_file(
         env_path("KREA_IMPORTED_DIT"),
-        env_path("KREA_TURBO_DIR"),
+        env_path("KREA_BASE_SNAPSHOT"),
         &[edit_lora()],
         candle_gen_krea::turbo_edit_descriptor(),
     )
