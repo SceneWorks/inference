@@ -53,35 +53,38 @@ impl RopeTables {
     }
 
     /// Build the joint table for a **Kontext-style edit** forward (epic 10871 / sc-10877): `cap_len`
-    /// text positions `(0,0,0)`, then `n_refs` reference-image grids, then the target (noise) grid — the
+    /// text positions `(0,0,0)`, then the `refs` reference-image grids, then the target (noise) grid — the
     /// sequence order `[text, refs…, target]` from the reference `ComfyUI-Krea2Edit` node (refs BEFORE
-    /// the noise, unlike Qwen-Edit). All grids share the target `h_tokens × w_tokens` shape (references
-    /// are VAE-encoded at the target resolution). The `(frame, row, col)` position tuple carries the
+    /// the noise, unlike Qwen-Edit). A reference usually shares the target's `h_tokens × w_tokens` grid;
+    /// a smaller one, given by its own `(rows, cols)`, is centred on it. The `(frame, row, col)` position tuple carries the
     /// reference index on the **t-axis** (sub-dim `axes[0]`, unused/`0` in t2i): text = `(0,0,0)`, the
     /// target = `(0, row, col)` (frame 0, identical to t2i), and reference `i` = `(i+1, row, col)`.
     ///
-    /// `n_refs == 0` reduces to `[text, target]` — **byte-identical** to [`Self::build_t2i`] (the target
+    /// No `refs` reduces to `[text, target]` — **byte-identical** to [`Self::build_t2i`] (the target
     /// grid sits at frame 0, exactly the t2i image grid).
     pub fn build_edit(
         cap_len: usize,
         h_tokens: usize,
         w_tokens: usize,
-        n_refs: usize,
+        refs: &[(usize, usize)],
         axes: [usize; 3],
         theta: f64,
         device: &Device,
     ) -> Result<Self> {
-        let img_len = h_tokens * w_tokens;
-        let mut positions = Vec::with_capacity(cap_len + (n_refs + 1) * img_len);
+        let ref_len: usize = refs.iter().map(|(h, w)| h * w).sum();
+        let mut positions = Vec::with_capacity(cap_len + ref_len + h_tokens * w_tokens);
         for _ in 0..cap_len {
             positions.push((0.0, 0.0, 0.0));
         }
         // References first (frame i+1), then the target/noise grid (frame 0).
-        for i in 0..n_refs {
+        for (i, &(rows, cols)) in refs.iter().enumerate() {
             let frame = (i + 1) as f64;
-            for r in 0..h_tokens {
-                for c in 0..w_tokens {
-                    positions.push((frame, r as f64, c as f64));
+            // Half a token is exact: RoPE positions are continuous.
+            let top = (h_tokens as f64 - rows as f64) / 2.0;
+            let left = (w_tokens as f64 - cols as f64) / 2.0;
+            for r in 0..rows {
+                for c in 0..cols {
+                    positions.push((frame, top + r as f64, left + c as f64));
                 }
             }
         }
@@ -203,14 +206,14 @@ mod tests {
         let dev = Device::Cpu;
         let (cap, ht, wt) = (5usize, 4usize, 3usize);
         let t2i = RopeTables::build_t2i(cap, ht, wt, AXES, THETA, &dev).unwrap();
-        let edit = RopeTables::build_edit(cap, ht, wt, 0, AXES, THETA, &dev).unwrap();
+        let edit = RopeTables::build_edit(cap, ht, wt, &[], AXES, THETA, &dev).unwrap();
         for (a, b) in [(t2i.cos, edit.cos), (t2i.sin, edit.sin)] {
             assert_eq!(a.dims(), b.dims());
             let av = a.flatten_all().unwrap().to_vec1::<f32>().unwrap();
             let bv = b.flatten_all().unwrap().to_vec1::<f32>().unwrap();
             assert_eq!(
                 av, bv,
-                "build_edit(n_refs=0) must equal build_t2i byte-for-byte"
+                "build_edit without references must equal build_t2i byte-for-byte"
             );
         }
     }
@@ -222,7 +225,7 @@ mod tests {
         let dev = Device::Cpu;
         let (cap, ht, wt, n_refs) = (2usize, 2usize, 2usize, 2usize);
         let img_len = ht * wt;
-        let r = RopeTables::build_edit(cap, ht, wt, n_refs, AXES, THETA, &dev).unwrap();
+        let r = RopeTables::build_edit(cap, ht, wt, &[(ht, wt); 2], AXES, THETA, &dev).unwrap();
         let (cos, _sin) = r.joint();
         let total = cap + (n_refs + 1) * img_len;
         assert_eq!(cos.dims(), &[1, total, 64]);
@@ -254,6 +257,20 @@ mod tests {
             .any(|&v| (v - 1.0).abs() > 1e-4));
         // ref0 and ref1 differ (frame 1 vs 2).
         assert_ne!(frame_block(ref0_tok), frame_block(ref1_tok));
+    }
+
+    #[test]
+    fn build_edit_centres_a_smaller_reference_on_the_target() {
+        let dev = Device::Cpu;
+        // A 1x2 reference on a 4x5 target starts at row 1.5, column 1.5.
+        let edit = RopeTables::build_edit(1, 4, 5, &[(1, 2)], AXES, THETA, &dev).unwrap();
+        assert_eq!(edit.cos.dims(), &[1, 1 + 2 + 20, 64]);
+        let expected =
+            from_positions(&[(1.0, 1.5, 1.5), (1.0, 1.5, 2.5)], AXES, THETA, &dev).unwrap();
+        for (table, want) in [(&edit.cos, &expected.cos), (&edit.sin, &expected.sin)] {
+            let rows = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            assert_eq!(rows(&table.narrow(1, 1, 2).unwrap()), rows(want));
+        }
     }
 
     #[test]

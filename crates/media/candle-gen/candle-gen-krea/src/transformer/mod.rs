@@ -182,6 +182,9 @@ fn request_attention_plan<'a>(
     .with_cancel(cancel)
 }
 
+/// `(text tokens, target rows, target columns, each reference's rows and columns)`.
+type RopeGeometry = (usize, usize, usize, Vec<(usize, usize)>);
+
 /// The Krea 2 single-stream DiT.
 pub struct Krea2Transformer {
     #[cfg(test)]
@@ -206,11 +209,11 @@ pub struct Krea2Transformer {
     final_sstable: Tensor, // [1, 2, hidden]
     phase_adapters: PhaseAdapterBindings,
     /// Per-render RoPE-table cache (sc-8992 / F-012, made multi-entry in sc-11201 / F-089). The joint
-    /// `(cos, sin)` table depends only on the fixed geometry `(cap_len, ht, wt, n_refs)` — not on the
+    /// `(cos, sin)` table depends only on the fixed geometry `(cap_len, ht, wt, reference grids)` — not on the
     /// flow time / the current latent — so it is identical across every denoise step. Keyed on that
     /// geometry; hits Arc-clone the stored handles. Bounded to a few entries so the two true-CFG legs
     /// (cond + uncond, which usually differ in `cap_len`) stay resident and don't evict each other.
-    rope_cache: RopeCache<(usize, usize, usize, usize), (Tensor, Tensor)>,
+    rope_cache: RopeCache<RopeGeometry, (Tensor, Tensor)>,
     /// The `int8_attention` engine option (SW-6131): `Some(pv)` runs the single-stream blocks'
     /// attention through the opt-in, lossy INT8 QK kernel
     /// ([`candle_gen::fused_attention::with_int8_attention_config`]) with that `P·V` mode instead
@@ -299,7 +302,7 @@ impl PreparedConditioning {
         )?;
         let layout = NagLayout::joint([
             NagSpan::positive(self.cap_len),
-            NagSpan::shared(self.refs.len() * self.img_len),
+            NagSpan::shared(self.ref_len()?),
             NagSpan::target(self.img_len),
             NagSpan::negative(negative.cap_len),
         ])?;
@@ -309,6 +312,11 @@ impl PreparedConditioning {
             layout,
         });
         Ok((self, None))
+    }
+
+    /// Reference tokens between the text and the target.
+    fn ref_len(&self) -> Result<usize> {
+        self.refs.iter().map(|tokens| tokens.dim(1)).sum()
     }
 
     fn block_guidance(&self, perturb: Option<usize>) -> block::BlockGuidance<'_> {
@@ -1036,7 +1044,7 @@ impl Krea2Transformer {
         let cap_len = caption.context.dim(1)?;
         let context = caption.context.to_device(&self.device)?;
         let ctrl_tokens = self.embed_latent(ctrl_latent)?;
-        let (rcos, rsin) = self.rope_tables(cap_len, ht, wt, 0)?;
+        let (rcos, rsin) = self.rope_tables(cap_len, ht, wt, &[])?;
         Ok(PreparedControlConditioning {
             lifecycle: self.lifecycle.clone(),
             context,
@@ -1146,7 +1154,7 @@ impl Krea2Transformer {
         let (t, tvec) = self.prepared_time_front_end(timestep)?;
 
         let combined = Tensor::cat(&[context, &img], 1)?;
-        let (rcos, rsin) = self.rope_tables(cap_len, ht, wt, 0)?;
+        let (rcos, rsin) = self.rope_tables(cap_len, ht, wt, &[])?;
         Ok((
             combined,
             MainCtx {
@@ -1473,17 +1481,18 @@ impl Krea2Transformer {
         cap_len: usize,
         ht: usize,
         wt: usize,
-        n_refs: usize,
+        refs: &[(usize, usize)],
     ) -> Result<(Tensor, Tensor)> {
-        self.rope_cache.get_or_build((cap_len, ht, wt, n_refs), || {
-            let (axes, theta) = (self.cfg.axes_dims_rope, self.cfg.rope_theta as f64);
-            let rope = if n_refs == 0 {
-                RopeTables::build_t2i(cap_len, ht, wt, axes, theta, &self.device)?
-            } else {
-                RopeTables::build_edit(cap_len, ht, wt, n_refs, axes, theta, &self.device)?
-            };
-            Ok(rope.joint())
-        })
+        self.rope_cache
+            .get_or_build((cap_len, ht, wt, refs.to_vec()), || {
+                let (axes, theta) = (self.cfg.axes_dims_rope, self.cfg.rope_theta as f64);
+                let rope = if refs.is_empty() {
+                    RopeTables::build_t2i(cap_len, ht, wt, axes, theta, &self.device)?
+                } else {
+                    RopeTables::build_edit(cap_len, ht, wt, refs, axes, theta, &self.device)?
+                };
+                Ok(rope.joint())
+            })
     }
 
     /// Patch-embed a normalized `[b, 16, H, W]` latent through the (adapter-carrying) `img_in` →
@@ -1537,6 +1546,61 @@ impl Krea2Transformer {
         self.prepare_conditioning_with_refs(context, refs, width, height, None)
     }
 
+    /// Rebuild `whole`'s conditioning for another target size and references, keeping its fused text:
+    /// an edit that finishes on a region keeps the prompt encoded from the full pictures. A reference
+    /// smaller than the target is centred on it.
+    pub(crate) fn prepare_edit_region(
+        &self,
+        whole: &PreparedConditioning,
+        refs: &[Tensor],
+        width: u32,
+        height: u32,
+    ) -> candle_gen::Result<PreparedConditioning> {
+        let (ht, wt) = self.token_grid(width, height)?;
+        let grids = refs
+            .iter()
+            .map(|reference| {
+                let (_, _, h, w) = reference.dims4()?;
+                Ok((h / self.cfg.patch_size, w / self.cfg.patch_size))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if grids.iter().any(|&(h, w)| h > ht || w > wt) {
+            return Err(candle_gen::CandleError::Msg(format!(
+                "krea: an edit reference is larger than its {width}x{height} region"
+            )));
+        }
+        let (rcos, rsin) = self.rope_tables(whole.cap_len, ht, wt, &grids)?;
+        Ok(PreparedConditioning {
+            ht,
+            wt,
+            img_len: ht * wt,
+            rcos,
+            rsin,
+            refs: refs
+                .iter()
+                .map(|reference| self.embed_image(reference))
+                .collect::<Result<_>>()?,
+            nag: None,
+            ..whole.clone()
+        })
+    }
+
+    /// `(rows, columns)` of target tokens for a `width × height` picture.
+    fn token_grid(&self, width: u32, height: u32) -> candle_gen::Result<(usize, usize)> {
+        let token = self.cfg.patch_size * 8;
+        let (width, height) = (width as usize, height as usize);
+        if width == 0
+            || height == 0
+            || !width.is_multiple_of(token)
+            || !height.is_multiple_of(token)
+        {
+            return Err(candle_gen::CandleError::Msg(format!(
+                "krea: prepared conditioning requires a {token}-aligned non-zero render geometry, got {width}x{height}"
+            )));
+        }
+        Ok((height / token, width / token))
+    }
+
     fn prepare_conditioning_with_refs(
         &self,
         context: &Tensor,
@@ -1545,18 +1609,7 @@ impl Krea2Transformer {
         height: u32,
         phase: Option<&PhaseAdapterSelection<'_>>,
     ) -> candle_gen::Result<PreparedConditioning> {
-        if width == 0
-            || height == 0
-            || !(width as usize).is_multiple_of(self.cfg.patch_size * 8)
-            || !(height as usize).is_multiple_of(self.cfg.patch_size * 8)
-        {
-            return Err(candle_gen::CandleError::Msg(format!(
-                "krea: prepared conditioning requires a {}-aligned non-zero render geometry, got {width}x{height}",
-                self.cfg.patch_size * 8
-            )));
-        }
-        let ht = height as usize / (self.cfg.patch_size * 8);
-        let wt = width as usize / (self.cfg.patch_size * 8);
+        let (ht, wt) = self.token_grid(width, height)?;
         let cap_len = context.dim(1)?;
         let context = context.to_dtype(self.dtype)?;
         let context = self.text_fusion.forward_phase(&context, phase)?;
@@ -1577,7 +1630,7 @@ impl Krea2Transformer {
             }
             ref_tokens.push(self.embed_image(reference)?);
         }
-        let (rcos, rsin) = self.rope_tables(cap_len, ht, wt, refs.len())?;
+        let (rcos, rsin) = self.rope_tables(cap_len, ht, wt, &vec![(ht, wt); refs.len()])?;
         #[cfg(test)]
         PREPARED_CONDITIONING_BUILDS.fetch_add(1, Ordering::Relaxed);
         Ok(PreparedConditioning {
@@ -2074,7 +2127,7 @@ impl Krea2Transformer {
         let _int8 = (!candle_gen::op_mode::is_composable_mode())
             .then(|| self.int8_scope())
             .flatten();
-        let target_offset = prepared.cap_len + prepared.refs.len() * prepared.img_len;
+        let target_offset = prepared.cap_len + prepared.ref_len()?;
 
         // Target image tokens change per denoise step; text/reference tokens were prepared once.
         let img = self.embed_image(latent)?;
