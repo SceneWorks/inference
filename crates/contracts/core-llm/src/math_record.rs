@@ -69,6 +69,14 @@ pub fn rope<E>(values: impl FnOnce() -> Result<[Vec<f32>; 2], E>) -> Result<(), 
     Ok(())
 }
 
+/// Run a check that is not part of the proof. An active record keeps nothing of it.
+pub fn unrecorded<T>(check: impl FnOnce() -> T) -> T {
+    let record = ACTIVE.take();
+    let value = check();
+    ACTIVE.set(record);
+    value
+}
+
 /// Stop and return the record. Panics when none is active.
 pub fn finish() -> Record {
     ACTIVE.take().expect("no active math record")
@@ -137,6 +145,12 @@ mod tests {
         note(NORM, Some("kernel"), "f32");
         note(SCORES, None, "BF16");
         rope(|| Ok::<_, ()>([vec![1.], vec![-2.]])).unwrap();
+        let checked = unrecorded(|| {
+            note(NORM, Some("kernel"), "f32");
+            rope(|| -> Result<_, ()> { panic!("read a table of an unrecorded check") }).unwrap();
+            active()
+        });
+        assert!(!checked && active());
         let record = finish();
         assert!(!active());
         assert_eq!(record.sites[&(NORM, Some("kernel"), "f32".into())], 2);

@@ -125,7 +125,11 @@ fn widen_activations(t: &mut Trainer, i: &Inputs) {
         panic!("expected a dense Glimmer head")
     };
     assert_eq!(head.weight().dtype(), weights);
-    let states = with_op_mode(OpMode::Composable, || t.stash(&[0, 1], false)).unwrap();
+    // Section 4.2 compares the tables of both halves, and only this half makes this pass.
+    let states = core_llm::math_record::unrecorded(|| {
+        with_op_mode(OpMode::Composable, || t.stash(&[0, 1], false))
+    })
+    .unwrap();
     assert_eq!(states.inputs.len(), g::NUM_LAYERS);
     for x in states.inputs.iter().chain([&states.output]) {
         assert_eq!(x.dtype(), compute);
