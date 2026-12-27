@@ -248,6 +248,9 @@ pub struct GenerationReport {
     /// `estimator`, `estimate_provenance`, `transition_arithmetic_id`, `transition_seed_derivation_id`,
     /// and evaluation accounting) when active (`SW-6940`: `FEAT-1`, `PIPE-3`, `PIPE-4`, `PERF-3`, `E3`).
     pub low_res_start: Option<crate::LowResStartExecutionReport>,
+    /// Where each image of an [`crate::FeatureParams::edit_region`] request finished, in output
+    /// order. Empty when the request did not ask for it.
+    pub edit_regions: Vec<crate::EditRegionReport>,
     /// Persisted execution receipt for user-authored chained denoise passes (`SW-7047`, `OPT-6`,
     /// `DEC-19`): resolved passes, decimal-string seeds, transitions, history resets, executed
     /// outer steps, and evaluation accounting. `None` when `chained_denoise_passes` is absent.
@@ -275,6 +278,7 @@ impl GenerationReport {
             pag: None,
             nag: None,
             low_res_start: None,
+            edit_regions: Vec::new(),
             chained_denoise: None,
             step_cache: None,
             adapter_apply_reports: Vec::new(),

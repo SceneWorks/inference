@@ -518,6 +518,7 @@ fn tier0_conformance_rejects_negative_fixtures_for_all_behavioural_declarations(
         supports_renoise_from_clean: false,
         supports_read_only_boundary_estimate: true,
         supports_multiphase_denoise: false,
+        supports_edit_region: false,
         supports_expert_switching: false,
         pag: None,
         nag: None,

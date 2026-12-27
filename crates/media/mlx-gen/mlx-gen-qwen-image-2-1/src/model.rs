@@ -1378,6 +1378,7 @@ impl QwenImage21 {
                 .map(|p| p.execution_report(actual_steps)),
             nag: resolved_nag.map(|nag| nag.execution_report(actual_steps)),
             low_res_start: None,
+            edit_regions: Vec::new(),
             chained_denoise: None,
             step_cache: None,
             adapter_apply_reports: Vec::new(),

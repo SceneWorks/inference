@@ -468,6 +468,9 @@ pub struct Capabilities {
     /// `low_res_start` on a non-supporting route with [`Error::Unsupported`] rather than letting
     /// an unmigrated provider silently ignore it and render a single-phase full-resolution trajectory.
     pub supports_low_res_start: bool,
+    /// Whether this model route honours [`FeatureParams::edit_region`]. `Default` is `false`, and
+    /// the shared floor refuses the option on a non-supporting route.
+    pub supports_edit_region: bool,
     /// Primary pass-0 conditioning requirement projected from [`crate::ConditioningSurface::pass0_requirement`].
     /// Eliminates model-id string heuristics in shared feature/request validation (`REG-4`).
     pub pass0_requirement: crate::Pass0ConditioningRequirement,
@@ -1776,6 +1779,14 @@ impl Capabilities {
                 self.allows_low_res_start_single_ref_img2img,
                 req,
             )?;
+        }
+        if let Some(spec) = &req.features.edit_region {
+            if !self.supports_edit_region {
+                return Err(Error::Unsupported(format!(
+                    "{id}: edit_region is not supported by this model route"
+                )));
+            }
+            spec.validate(id)?;
         }
         let work_modality = modality_override.unwrap_or_else(|| self.infer_work_modality(req));
         if let Some(spec) = &req.features.chained_denoise_passes {

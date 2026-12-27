@@ -45,6 +45,9 @@ pub struct FamilyModelSpec {
     pub supports_read_only_boundary_estimate: bool,
     /// Supports multi-phase denoise (`GenerationRequest::phases`).
     pub supports_multiphase_denoise: bool,
+    /// Finishes an image edit on the region it changes (`FeatureParams::edit_region`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub supports_edit_region: bool,
     /// Supports MoE expert switching across denoise phases (e.g. Wan A14B).
     pub supports_expert_switching: bool,
     /// Perturbed-Attention Guidance structural capability on this denoiser's attention blocks.
@@ -66,6 +69,7 @@ impl FamilyModelSpec {
             supports_renoise_from_clean: false,
             supports_read_only_boundary_estimate: false,
             supports_multiphase_denoise: false,
+            supports_edit_region: false,
             supports_expert_switching: false,
             pag: None,
             nag: None,
@@ -85,6 +89,12 @@ impl FamilyModelSpec {
     /// Declare multi-phase denoise (`req.phases`) support.
     pub const fn with_multiphase_denoise(mut self) -> Self {
         self.supports_multiphase_denoise = true;
+        self
+    }
+
+    /// Declare that an image edit can finish on the region it changes (`req.features.edit_region`).
+    pub const fn with_edit_region(mut self) -> Self {
+        self.supports_edit_region = true;
         self
     }
 
@@ -264,6 +274,13 @@ impl ModelBinding {
             Self::FamilyModel(spec) => spec.supports_multiphase_denoise,
             Self::FamilyDriver(spec) => spec.supports_multiphase_denoise,
             Self::NonDiffusion { .. } => false,
+        }
+    }
+
+    pub const fn supports_edit_region(&self) -> bool {
+        match self {
+            Self::FamilyModel(spec) => spec.supports_edit_region,
+            Self::FamilyDriver(_) | Self::NonDiffusion { .. } => false,
         }
     }
 

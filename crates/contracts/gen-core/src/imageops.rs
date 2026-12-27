@@ -653,6 +653,17 @@ pub fn resize_lanczos_f32(
     resize_f32(src, in_h, in_w, out_h, out_w, 3.0, &lanczos3)
 }
 
+/// PIL `Image.BICUBIC` resize of an unbounded f32 RGB HWC image. See [`resize_lanczos_f32`].
+pub fn resize_bicubic_f32(
+    src: &[f32],
+    in_h: usize,
+    in_w: usize,
+    out_h: usize,
+    out_w: usize,
+) -> crate::Result<Vec<f32>> {
+    resize_f32(src, in_h, in_w, out_h, out_w, 2.0, &cubic)
+}
+
 /// PIL `Image.BILINEAR` resize of an unbounded f32 RGB HWC image. See [`resize_lanczos_f32`].
 pub fn resize_bilinear_f32(
     src: &[f32],
@@ -993,7 +1004,20 @@ pub fn rgba_to_rgb_over_white_nchw_f32(
 
 #[cfg(test)]
 mod tests {
-    use super::checked_image_buffer_len;
+    use super::{checked_image_buffer_len, resize_bicubic_f32, resize_bicubic_u8};
+
+    #[test]
+    fn bicubic_f32_matches_the_byte_resize_and_keeps_out_of_range_values() {
+        let bytes: Vec<u8> = (0..12 * 9 * 3).map(|i| (60 + i * 37 % 120) as u8).collect();
+        let floats: Vec<f32> = bytes.iter().map(|&v| f32::from(v)).collect();
+        let expected = resize_bicubic_u8(&bytes, 9, 12, 4, 5).unwrap();
+        let actual = resize_bicubic_f32(&floats, 9, 12, 4, 5).unwrap();
+        for (a, b) in actual.iter().zip(&expected) {
+            assert!((a - b).abs() <= 1.0, "{a} vs {b}");
+        }
+        let bright = resize_bicubic_f32(&[400.0; 12], 2, 2, 1, 1).unwrap();
+        assert!(bright.iter().all(|v| (v - 400.0).abs() < 1e-3));
+    }
 
     #[test]
     fn checked_image_buffer_len_handles_valid_zero_and_overflow_dimensions() {

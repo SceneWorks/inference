@@ -88,6 +88,7 @@ pub mod ideogram_4_6;
 pub mod ideogram_scheduler;
 pub mod instantid_kps;
 pub mod krea_edit;
+pub mod krea_edit_region;
 pub mod krea_multiphase;
 pub mod krea_schedule;
 pub mod mochi;

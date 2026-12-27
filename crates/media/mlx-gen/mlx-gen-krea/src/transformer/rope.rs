@@ -56,35 +56,38 @@ impl RopeTables {
 
     /// Build the joint table for an **edit** forward (Kontext-style in-context reference tokens): the
     /// same `cap_len` text `(0,0,0)` + row-major target grid `(0, row, col)` as [`build_t2i`], but with
-    /// `n_refs` reference image grids inserted **between** the text and the target — each reference `i`
+    /// `refs` reference image grids inserted **between** the text and the target — each reference `i`
     /// (0-based) at a distinct RoPE **frame** `i + 1` on the otherwise-unused t-axis (the target/noise
     /// stays at frame 0). The token order matches the reference ComfyUI-Krea2Edit node
     /// (`torch.cat([context] + src_imgs + [tgt_img])`): `[text ; ref_0 ; … ; ref_{n-1} ; target]`, with
-    /// positions text `(0,0,0)`, ref `i` `(i+1, row, col)`, target `(0, row, col)`. References share the
-    /// target's `h_tokens × w_tokens` grid (they are VAE-encoded at the target resolution). `n_refs = 0`
-    /// is byte-identical to [`build_t2i`].
+    /// positions text `(0,0,0)`, ref `i` `(i+1, row, col)`, target `(0, row, col)`. A reference usually
+    /// shares the target's `h_tokens × w_tokens` grid; a smaller one, given by its own `(rows, cols)`,
+    /// is centred on it. No `refs` is byte-identical to [`build_t2i`].
     ///
     /// [`build_t2i`]: Self::build_t2i
     pub fn build_edit(
         cap_len: usize,
         h_tokens: usize,
         w_tokens: usize,
-        n_refs: usize,
+        refs: &[(usize, usize)],
         axes: [usize; 3],
         theta: f64,
     ) -> Self {
         let grid = h_tokens * w_tokens;
-        let mut positions = Vec::with_capacity(cap_len + (n_refs + 1) * grid);
+        let ref_tokens: usize = refs.iter().map(|(h, w)| h * w).sum();
+        let mut positions = Vec::with_capacity(cap_len + ref_tokens + grid);
         for _ in 0..cap_len {
             positions.push((0.0, 0.0, 0.0));
         }
         // References first (frames 1..=n_refs), in the fixed source order, then the target at frame 0 —
         // the exact `[text ; refs… ; target]` sequence the block stack + `finalize` consume.
-        for i in 0..n_refs {
+        for (i, &(ref_h, ref_w)) in refs.iter().enumerate() {
             let frame = (i + 1) as f64;
-            for r in 0..h_tokens {
-                for c in 0..w_tokens {
-                    positions.push((frame, r as f64, c as f64));
+            let top = h_tokens.saturating_sub(ref_h) as f64 / 2.0;
+            let left = w_tokens.saturating_sub(ref_w) as f64 / 2.0;
+            for r in 0..ref_h {
+                for c in 0..ref_w {
+                    positions.push((frame, top + r as f64, left + c as f64));
                 }
             }
         }
@@ -176,7 +179,7 @@ mod tests {
     #[test]
     fn build_edit_zero_refs_is_identical_to_t2i() {
         let a = RopeTables::build_t2i(3, 2, 2, AXES, THETA);
-        let b = RopeTables::build_edit(3, 2, 2, 0, AXES, THETA);
+        let b = RopeTables::build_edit(3, 2, 2, &[], AXES, THETA);
         assert_eq!(a.cos.shape(), b.cos.shape());
         assert_eq!(a.cos.as_slice::<f32>(), b.cos.as_slice::<f32>());
         assert_eq!(a.sin.as_slice::<f32>(), b.sin.as_slice::<f32>());
@@ -188,7 +191,7 @@ mod tests {
     #[test]
     fn build_edit_assigns_reference_a_distinct_frame() {
         let (cap, ht, wt, nref) = (1usize, 2usize, 2usize, 1usize);
-        let t = RopeTables::build_edit(cap, ht, wt, nref, AXES, THETA);
+        let t = RopeTables::build_edit(cap, ht, wt, &vec![(ht, wt); nref], AXES, THETA);
         let grid = ht * wt;
         let half: usize = AXES.iter().map(|d| d / 2).sum(); // 64
         assert_eq!(t.cos.shape().len(), 3);
@@ -213,6 +216,24 @@ mod tests {
                 (c - 1.0).abs() < 1e-6,
                 "target token must be back at frame 0"
             );
+        }
+    }
+
+    /// A reference smaller than the target sits centred on the target's grid, half tokens included.
+    #[test]
+    fn build_edit_centres_a_smaller_reference() {
+        let table = RopeTables::build_edit(0, 4, 4, &[(4, 4), (1, 2)], AXES, THETA);
+        assert_eq!(table.cos.shape()[1], 16 + 2 + 16);
+        let half: usize = AXES.iter().map(|d| d / 2).sum();
+        let cos = table.cos.as_slice::<f32>();
+        let first = &cos[16 * half..17 * half];
+        // The leading frequency of each axis is 1, so its cosine is that of the position itself.
+        let expected = [2.0f64, 1.5, 1.0];
+        for (at, position) in [0, AXES[0] / 2, (AXES[0] + AXES[1]) / 2]
+            .into_iter()
+            .zip(expected)
+        {
+            assert!((first[at] - position.cos() as f32).abs() < 1e-6);
         }
     }
 }

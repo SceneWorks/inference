@@ -50,6 +50,7 @@ pub mod block_memory_strategy;
 pub mod config;
 pub mod control;
 pub mod convert;
+mod edit_region;
 pub mod loader;
 pub mod memory;
 pub mod memory_strategy;

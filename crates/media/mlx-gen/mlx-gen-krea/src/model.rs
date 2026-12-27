@@ -537,7 +537,8 @@ pub fn route_edit() -> RouteRecord {
             .with_nag(
                 gen_core::NagCapability::new(DEFAULT_RAW_GUIDANCE, 0.0)
                     .with_workspace(gen_core_family::KREA_NAG_WORKSPACE),
-            ),
+            )
+            .with_edit_region(),
     );
     route.structure.memory_contract =
         Some(crate::block_memory_strategy::krea_base_memory_contract_spec("krea-2-edit"));
@@ -561,6 +562,15 @@ pub fn route_turbo_edit() -> RouteRecord {
     ];
     route.structure.conditioning.pass0_requirement = Pass0ConditioningRequirement::RequiresEdit;
     route.structure.conditioning.modules = vec!["krea2_kontext_edit"];
+    route.structure.denoiser = ModelBinding::family_model(
+        FamilyModelSpec::new("krea2_dit")
+            .with_pag(turbo_pag_capability())
+            .with_nag(
+                gen_core::NagCapability::new(0.0, 0.0)
+                    .with_workspace(gen_core_family::KREA_NAG_WORKSPACE),
+            )
+            .with_edit_region(),
+    );
     route.structure.memory_contract =
         Some(crate::block_memory_strategy::krea_base_memory_contract_spec("krea-2-turbo-edit"));
     route.bindings = RouteBindings::generator(turbo_edit_descriptor, |spec| {
@@ -1715,6 +1725,7 @@ impl Krea {
                 KreaSchedule::Local(trajectory) => trajectory.executed_steps() as u32,
             })
         });
+        report.edit_regions = request.edit_regions.take();
         Ok(report)
     }
 
@@ -1796,6 +1807,9 @@ impl Krea {
                 .map(RenderPlan::adapter_phases),
         );
         mlx_gen::image_execution::policy_debug("krea.pag", &pag);
+        if let Some(spec) = &req.features.edit_region {
+            mlx_gen::image_execution::policy_debug("krea.edit_region", spec);
+        }
         Ok(KreaRequest {
             req,
             transformer_window_size,
@@ -1810,6 +1824,7 @@ impl Krea {
             negative,
             pag,
             nag,
+            edit_regions: Default::default(),
         })
     }
 
@@ -2045,6 +2060,8 @@ struct KreaRequest<'r> {
     negative: String,
     nag: Option<&'r gen_core::NagConfig>,
     pag: Option<mlx_gen::gen_core::PagResolved>,
+    /// Where each image finished, when the request asked for `edit_region`.
+    edit_regions: std::cell::RefCell<Vec<gen_core::EditRegionReport>>,
 }
 
 enum KreaSchedule<'r> {
@@ -2097,6 +2114,23 @@ fn render_one(
     let req = request.req;
     let guidance = request.guidance;
     match plan {
+        KreaRenderPlan::Edit(p) if req.features.edit_region.is_some() => {
+            let (image, report) = heavy.render_edit_region_from(
+                p,
+                &request.edit_sources,
+                req.features.edit_region.unwrap_or_default(),
+                guidance,
+                request.is_turbo_edit,
+                opts,
+                decoder,
+                keep,
+                &req.cancel,
+                &req.preview,
+                on_progress,
+            )?;
+            request.edit_regions.borrow_mut().push(report);
+            Ok(image)
+        }
         KreaRenderPlan::Edit(p) => heavy.render_edit_from(
             p,
             guidance,

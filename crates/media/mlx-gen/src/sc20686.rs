@@ -106,7 +106,7 @@ impl FootprintProbe for DarwinFootprint {
 
 /// Own `(phys_footprint, lifetime peak)` via `proc_pid_rusage`, not a footprint subprocess.
 #[cfg(target_os = "macos")]
-fn own_phys_footprint() -> Option<(u64, u64)> {
+pub fn own_phys_footprint() -> Option<(u64, u64)> {
     let mut info = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
     // SAFETY: the RUSAGE_INFO_V4 flavor writes at most one `rusage_info_v4` into the zeroed buffer.
     let status = unsafe {
@@ -125,7 +125,7 @@ fn own_phys_footprint() -> Option<(u64, u64)> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn own_phys_footprint() -> Option<(u64, u64)> {
+pub fn own_phys_footprint() -> Option<(u64, u64)> {
     None
 }
 
