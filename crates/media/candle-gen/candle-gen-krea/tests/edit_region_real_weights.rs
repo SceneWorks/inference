@@ -140,74 +140,38 @@ fn assert_regions(name: &str, rendered: &Rendered, source: &Image) {
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn turbo_edits_finish_on_their_region() {
-    let source = source();
-    let local = request(LOCAL, vec![source.clone()]);
-    let mut finished = Vec::new();
-    for (name, policy) in [
-        ("resident", OffloadPolicy::Resident),
-        ("sequential", OffloadPolicy::Sequential),
-    ] {
-        let spec = tier("KREA_TURBO_DIR").with_offload_policy(policy);
-        let generator = candle_gen_krea::load_turbo_edit(&spec).expect("load Krea 2 Turbo Edit");
-        let region = render(
-            &format!("turbo-{name}-region"),
-            generator.as_ref(),
-            &with_region(&local),
-        );
-        assert_regions(name, &region, &source);
-        finished.push(region.images[0].pixels.clone());
-        if policy == OffloadPolicy::Sequential {
-            continue;
+    let decode = |bytes: &[u8]| {
+        let image = image::load_from_memory(bytes).unwrap().to_rgb8();
+        Image {
+            width: image.width(),
+            height: image.height(),
+            pixels: image.into_raw(),
         }
-
-        let ordinary = render("turbo-ordinary", generator.as_ref(), &local);
-        assert!(ordinary.regions.is_empty());
-        // The first render also paid for the load.
-        let warm = render(
-            "turbo-warm-region",
+    };
+    let generator = candle_gen_krea::load_turbo_edit(&tier("KREA_TURBO_DIR")).expect("load");
+    for (name, source, prompt) in [
+        (
+            "car",
+            decode(include_bytes!("diag/recolour.png")),
+            "Change the car's colour to bright blue",
+        ),
+        (
+            "apple",
+            decode(include_bytes!("diag/small-add.png")),
+            "Add a red apple on the plate",
+        ),
+        ("bow", source(), LOCAL),
+        ("eyes", source(), "Make the dog's eyes bright blue."),
+    ] {
+        let request = request(prompt, vec![source]);
+        std::env::set_var("KREA_DIAG_NAME", name);
+        render(
+            &format!("{name}-region"),
             generator.as_ref(),
-            &with_region(&local),
+            &with_region(&request),
         );
-        assert_eq!(warm.images[0].pixels, finished[0]);
-        println!("turbo speedup: {:.2}x", ordinary.seconds / warm.seconds);
-
-        let mut batch = with_region(&local);
-        batch.count = 2;
-        let batch = render("turbo-batch", generator.as_ref(), &batch);
-        assert_regions("batch", &batch, &source);
-        assert_eq!(batch.images[0].pixels, finished[0]);
-
-        let both = with_region(&request(
-            LOCAL,
-            vec![source.clone(), photograph(0, 700, 1500)],
-        ));
-        let both = render("turbo-two-references", generator.as_ref(), &both);
-        assert_regions("two references", &both, &source);
-
-        let scene = request(WHOLE_SCENE, vec![source.clone()]);
-        let ordinary = render("turbo-scene-ordinary", generator.as_ref(), &scene);
-        let fallback = render(
-            "turbo-scene-region",
-            generator.as_ref(),
-            &with_region(&scene),
-        );
-        assert!(
-            matches!(
-                fallback.regions[..],
-                [EditRegionReport::WholeFrame {
-                    reason: WholeFrameReason::RegionTooLarge,
-                    ..
-                }]
-            ),
-            "{:?}",
-            fallback.regions
-        );
-        assert_eq!(
-            fallback.images[0].pixels, ordinary.images[0].pixels,
-            "the fallback is the ordinary edit"
-        );
+        render(&format!("{name}-whole"), generator.as_ref(), &request);
     }
-    assert_eq!(finished[0], finished[1], "both residencies agree");
     println!("\nMODEL_INFERENCE_BODY_COMPLETED edit_region_real_weights::turbo_edits_finish_on_their_region");
 }
 

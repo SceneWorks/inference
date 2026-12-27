@@ -133,6 +133,26 @@ pub(crate) fn render_region<C>(
         let picture = (model.decode)(&clean)?;
         check_cancel(cancel)?;
         let found = find_edit_region(&unit_pixels(&picture), &source)?;
+        if let (Some(dir), Ok(name)) = (
+            std::env::var_os("MODEL_PROOF_OUTPUT_DIR"),
+            std::env::var("KREA_DIAG_NAME"),
+        ) {
+            let round = (model.decode)(&source_latent.to_dtype(DType::F32)?)?;
+            for (kind, image) in [("early", &picture), ("vae", &round)] {
+                std::fs::write(
+                    std::path::Path::new(&dir).join(format!("{name}-{kind}.rgb")),
+                    &image.pixels,
+                )
+                .unwrap();
+                let share = find_edit_region(&unit_pixels(image), &source)?.map(|r| {
+                    (
+                        r.bounds,
+                        r.bounds.frame_share(width as usize, height as usize),
+                    )
+                });
+                println!("DIAG {name} {kind}: {share:?}");
+            }
+        }
         check_cancel(cancel)?;
         Ok(found.filter(|region| {
             let covers = region.bounds.frame_share(width as usize, height as usize) as f32;
