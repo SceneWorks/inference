@@ -78,12 +78,15 @@ fn velocity(x: &Array, step: usize, scene: &Array) -> Result<Array> {
 #[derive(Default)]
 struct Seen {
     encoded: Vec<(u32, u32)>,
-    prediction: Option<Array>,
+    /// The early predictions, in the order they were read.
+    read: Vec<Array>,
     finished: Option<Array>,
 }
 
 struct Case<'a> {
     prediction: Image,
+    /// What the second read sees, when it differs from the first.
+    later_prediction: Option<Image>,
     sources: Vec<Image>,
     sampler: Option<&'a str>,
     spec: EditRegionSpec,
@@ -96,6 +99,7 @@ impl Default for Case<'_> {
     fn default() -> Self {
         Self {
             prediction: painted(EDIT),
+            later_prediction: None,
             sources: vec![picture(WIDTH, HEIGHT)],
             sampler: None,
             spec: EditRegionSpec::default(),
@@ -167,8 +171,11 @@ impl Case<'_> {
                         is_materialized(latent),
                         "the step ran before the decode began"
                     );
-                    seen.borrow_mut().prediction = Some(latent.clone());
-                    Ok(self.prediction.clone())
+                    let mut seen = seen.borrow_mut();
+                    seen.read.push(latent.clone());
+                    let later = self.later_prediction.as_ref();
+                    let later = later.filter(|_| seen.read.len() > 1);
+                    Ok(later.unwrap_or(&self.prediction).clone())
                 },
                 decode_final: &|latent| {
                     mlx_gen::exec_policy::materialize(latent)?;
@@ -476,7 +483,57 @@ fn edits_that_cannot_be_split_say_why() {
     assert_eq!(splittable(true, read(8)), Err(DecoderChangesSize));
 }
 
-/// Falling back costs a read, not a different picture: the trajectory is the ordinary edit's.
+/// A first read that sees the whole frame change is not the last word: the edit goes on whole-frame
+/// and finishes on the region a later prediction shows.
+#[test]
+fn a_region_too_large_at_first_is_read_again() {
+    let whole = RegionBox {
+        x0: 0,
+        y0: 0,
+        x1: WIDTH as usize,
+        y1: HEIGHT as usize,
+    };
+    for first in [painted(whole), picture(WIDTH, HEIGHT)] {
+        let case = Case {
+            prediction: first,
+            later_prediction: Some(painted(EDIT)),
+            ..Case::default()
+        };
+        let (rendered, seen) = case.run();
+        let EditRegionReport::Region {
+            read_after_steps, ..
+        } = rendered.unwrap().1
+        else {
+            panic!("the second read shows a region");
+        };
+        let second = READ_STEP + 1;
+        assert_eq!(read_after_steps as usize, second);
+        let ends_there = [&SIGMAS[..second], &[0.0]].concat();
+        let read = case.whole_frame(&ends_there);
+        assert_eq!(seen.read.len(), 2);
+        for (a, b) in seen.read[1]
+            .as_slice::<f32>()
+            .iter()
+            .zip(read.as_slice::<f32>())
+        {
+            assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+        }
+
+        let bounds = region(Case::default().run().0.unwrap().1);
+        let at_read = case.whole_frame(&SIGMAS[..=second]);
+        let scene = encode(&crop_image(&case.sources[0], &bounds).unwrap()).unwrap();
+        let crop = crop_latent(&at_read, &bounds).unwrap();
+        let expected = case.denoise(crop, &SIGMAS[second..], second, &|x, _, step| {
+            velocity(x, step, &scene)
+        });
+        assert_eq!(
+            seen.finished.unwrap().as_slice::<f32>(),
+            expected.as_slice::<f32>()
+        );
+    }
+}
+
+/// Falling back costs two reads, not a different picture: the trajectory is the ordinary edit's.
 #[test]
 fn without_a_usable_region_every_sampler_finishes_the_ordinary_edit() {
     for sampler in curated_sampler_names() {
@@ -494,6 +551,7 @@ fn without_a_usable_region_every_sampler_finishes_the_ordinary_edit() {
             }
         );
         assert!(seen.encoded.is_empty());
+        assert_eq!(seen.read.len(), 2);
         let expected = none.whole_frame(&SIGMAS);
         assert_eq!(
             seen.finished.unwrap().as_slice::<f32>(),
@@ -552,7 +610,7 @@ fn the_region_is_read_from_the_last_whole_frame_prediction() {
         };
         let (_, seen) = case.run();
         let expected = case.whole_frame(&[SIGMAS[0], SIGMAS[1], 0.0]);
-        let read = seen.prediction.unwrap();
+        let read = &seen.read[0];
         for (a, b) in read
             .as_slice::<f32>()
             .iter()

@@ -84,19 +84,16 @@ fn velocity(x: &Tensor, step: usize, scene: &Tensor) -> Result<Tensor> {
 #[derive(Default)]
 struct Seen {
     encoded: Vec<(u32, u32)>,
-    decoded: Vec<Tensor>,
+    /// The early predictions, in the order they were read.
+    read: Vec<Tensor>,
+    finished: Option<Tensor>,
     conditioned: Option<(u32, u32)>,
-}
-
-impl Seen {
-    /// The latent decoded after the early prediction.
-    fn finished(&self) -> Option<&Tensor> {
-        self.decoded.get(1)
-    }
 }
 
 struct Case<'a> {
     prediction: Image,
+    /// What the second read sees, when it differs from the first.
+    later_prediction: Option<Image>,
     sources: Vec<Image>,
     sampler: Option<&'a str>,
     spec: EditRegionSpec,
@@ -108,6 +105,7 @@ impl Default for Case<'_> {
     fn default() -> Self {
         Self {
             prediction: painted(EDIT),
+            later_prediction: None,
             sources: vec![picture(WIDTH, HEIGHT)],
             sampler: None,
             spec: EditRegionSpec::default(),
@@ -131,6 +129,7 @@ impl Case<'_> {
     ) -> (Rendered, Seen) {
         let whole = self.whole_scene();
         let seen = RefCell::new(Seen::default());
+        let last_step = Cell::new(0);
         let cancel_in = |phase: &str| {
             if self.cancel_in == phase {
                 self.cancel.cancel();
@@ -158,11 +157,14 @@ impl Case<'_> {
                 },
                 decode: &|latent| {
                     let mut seen = seen.borrow_mut();
-                    seen.decoded.push(latent.clone());
-                    if seen.decoded.len() == 1 {
+                    if last_step.get() + 2 < SIGMAS.len() {
                         cancel_in("detect");
-                        return Ok(self.prediction.clone());
+                        seen.read.push(latent.clone());
+                        let later = self.later_prediction.as_ref();
+                        let later = later.filter(|_| seen.read.len() > 1);
+                        return Ok(later.unwrap_or(&self.prediction).clone());
                     }
+                    seen.finished = Some(latent.clone());
                     let (_, _, rows, columns) = latent.dims4()?;
                     Ok(Image {
                         width: columns as u32 * 8,
@@ -175,7 +177,10 @@ impl Case<'_> {
                     assert_eq!(references.len(), self.sources.len());
                     Ok(references[0].clone())
                 },
-                velocity: &|x, _, step, region| velocity(x, step, region.unwrap_or(&whole)),
+                velocity: &|x, _, step, region| {
+                    last_step.set(step);
+                    velocity(x, step, region.unwrap_or(&whole))
+                },
             },
             on_progress,
         );
@@ -296,7 +301,7 @@ fn each_image_of_a_batch_finds_its_own_region() {
     };
     let render = |case: &Case<'_>| {
         let (rendered, seen) = case.run();
-        let latent = values(seen.finished().unwrap());
+        let latent = values(seen.finished.as_ref().unwrap());
         (region(rendered.unwrap().1), latent)
     };
     let batch = [render(&first), render(&second)];
@@ -335,7 +340,7 @@ fn the_region_steps_continue_the_edit_on_the_crop() {
     let scene = encode(&crop_image(&case.sources[0], &bounds).unwrap()).unwrap();
     let crop = crop_latent(&at_read, &bounds).unwrap();
     let expected = case.denoise(crop, &SIGMAS[READ_STEP..], READ_STEP, &scene);
-    assert_eq!(values(seen.finished().unwrap()), values(&expected));
+    assert_eq!(values(seen.finished.as_ref().unwrap()), values(&expected));
 }
 
 #[test]
@@ -348,7 +353,48 @@ fn edits_that_cannot_be_split_say_why() {
     assert_eq!(splittable(true, read(8)), Err(DecoderChangesSize));
 }
 
-/// Falling back costs a read, not a different picture: the trajectory is the ordinary edit's.
+/// A first read that sees the whole frame change is not the last word: the edit goes on whole-frame
+/// and finishes on the region a later prediction shows.
+#[test]
+fn a_region_too_large_at_first_is_read_again() {
+    let whole = RegionBox {
+        x0: 0,
+        y0: 0,
+        x1: WIDTH as usize,
+        y1: HEIGHT as usize,
+    };
+    for first in [painted(whole), picture(WIDTH, HEIGHT)] {
+        let case = Case {
+            prediction: first,
+            later_prediction: Some(painted(EDIT)),
+            ..Case::default()
+        };
+        let (rendered, seen) = case.run();
+        let EditRegionReport::Region {
+            read_after_steps, ..
+        } = rendered.unwrap().1
+        else {
+            panic!("the second read shows a region");
+        };
+        let second = READ_STEP + 1;
+        assert_eq!(read_after_steps as usize, second);
+        let ends_there = [&SIGMAS[..second], &[0.0]].concat();
+        let read = case.denoise(noise(), &ends_there, 0, &case.whole_scene());
+        assert_eq!(seen.read.len(), 2);
+        for (a, b) in values(&seen.read[1]).iter().zip(values(&read)) {
+            assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+        }
+
+        let bounds = region(Case::default().run().0.unwrap().1);
+        let at_read = case.denoise(noise(), &SIGMAS[..=second], 0, &case.whole_scene());
+        let scene = encode(&crop_image(&case.sources[0], &bounds).unwrap()).unwrap();
+        let crop = crop_latent(&at_read, &bounds).unwrap();
+        let expected = case.denoise(crop, &SIGMAS[second..], second, &scene);
+        assert_eq!(values(seen.finished.as_ref().unwrap()), values(&expected));
+    }
+}
+
+/// Falling back costs two reads, not a different picture: the trajectory is the ordinary edit's.
 #[test]
 fn without_a_usable_region_every_sampler_finishes_the_ordinary_edit() {
     for sampler in curated_sampler_names() {
@@ -366,9 +412,10 @@ fn without_a_usable_region_every_sampler_finishes_the_ordinary_edit() {
             }
         );
         assert!(seen.encoded.is_empty());
+        assert_eq!(seen.read.len(), 2);
         let expected = none.denoise(noise(), &SIGMAS, 0, &none.whole_scene());
         assert_eq!(
-            values(seen.finished().unwrap()),
+            values(seen.finished.as_ref().unwrap()),
             values(&expected),
             "{sampler}"
         );
@@ -399,7 +446,7 @@ fn every_sampler_finishes_a_region_and_repeats_itself() {
         };
         let (rendered, seen) = case.run();
         region(rendered.unwrap().1);
-        values(seen.finished().unwrap())
+        values(seen.finished.as_ref().unwrap())
     };
     for sampler in curated_sampler_names() {
         let latent = finish(sampler);
@@ -423,7 +470,7 @@ fn the_region_is_read_from_the_last_whole_frame_prediction() {
         let (_, seen) = case.run();
         let ends_there = [SIGMAS[0], SIGMAS[1], 0.0];
         let expected = case.denoise(noise(), &ends_there, 0, &case.whole_scene());
-        for (a, b) in values(&seen.decoded[0]).iter().zip(values(&expected)) {
+        for (a, b) in values(&seen.read[0]).iter().zip(values(&expected)) {
             assert!((a - b).abs() < 1e-4, "{sampler}: {a} vs {b}");
         }
     }
@@ -465,7 +512,7 @@ fn cancel_stops_detection_encoding_and_the_region_steps() {
             matches!(rendered, Err(CandleError::Canceled)),
             "{cancel_in}"
         );
-        assert!(seen.finished().is_none());
+        assert!(seen.finished.is_none());
         // Two references are due; a cancel during the first encode skips the second.
         assert_eq!(seen.encoded.len(), usize::from(cancel_in == "encode"));
     }
@@ -476,7 +523,7 @@ fn cancel_stops_detection_encoding_and_the_region_steps() {
         }
     });
     assert!(matches!(rendered, Err(CandleError::Canceled)));
-    assert!(!seen.encoded.is_empty() && seen.finished().is_none());
+    assert!(!seen.encoded.is_empty() && seen.finished.is_none());
 }
 
 #[test]

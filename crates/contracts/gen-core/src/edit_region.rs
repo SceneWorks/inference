@@ -54,13 +54,20 @@ impl EditRegionSpec {
             step.clamp(1, steps - 1)
         })
     }
+
+    /// When to read again if the read after `read_step` found no usable region: half as many steps
+    /// later. A distilled model's first predictions overshoot on a detailed photograph, so a small
+    /// edit can look as if it covers the frame. `None` when no step would be left.
+    pub fn second_read_step(read_step: usize, steps: usize) -> Option<usize> {
+        Some((read_step * 3).div_ceil(2)).filter(|&step| step < steps)
+    }
 }
 
 /// Why an edit that asked for [`EditRegionSpec`] finished on the whole frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WholeFrameReason {
-    /// The early prediction showed no change.
+    /// The early predictions showed no change.
     NoRegionFound,
     /// The region covers more than [`EditRegionSpec::max_share`] of the frame.
     RegionTooLarge,
@@ -115,6 +122,13 @@ mod tests {
             assert!(edge.validate("m").is_ok());
             assert_eq!(edge.read_step(8), Some(step));
         }
+    }
+
+    #[test]
+    fn a_second_read_comes_half_as_many_steps_later_and_leaves_one() {
+        let second = [(1, 2), (1, 4), (2, 8), (7, 28), (13, 52), (7, 8)]
+            .map(|(read, steps)| EditRegionSpec::second_read_step(read, steps));
+        assert_eq!(second, [None, Some(2), Some(3), Some(11), Some(20), None]);
     }
 
     #[test]
