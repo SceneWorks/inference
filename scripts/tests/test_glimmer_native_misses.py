@@ -508,6 +508,12 @@ class DraftingTarget(Tiny, unittest.TestCase):
                 return misses.regrade(None, COORDINATE, lambda: table, dict(receipt_sha256="d" * 64))
         found = regrade(drift, adapter_origin="mlx_q8")
         self.assertEqual((found["run_accepted"], found["missed"]["v1"], found["misses"]), (True, 2, drift))
+        # The projections keep these limits on the native output, whichever whole-model limits the request names.
+        for metric in ("max_relative_rmse", "max_cosine_distance"):
+            for named in ({}, {misses.variants.FIELD: {}}):
+                with self.subTest(metric, named=named), self.assertRaisesRegex(ValueError, "does not follow"):
+                    regrade([entry("projection", "bf16_fidelity." + metric)], adapter_origin="mlx_q8", **named)
+        self.assertIs(regrade(drift, adapter_origin="mlx_q8", **{misses.variants.FIELD: {}})["run_accepted"], True)
         for table, change in ((drift, {}), (drift, dict(adapter_origin=None)), (drift, dict(adapter_origin="candle_q8", backend="candle-cuda", build="candle_q8")),
                               (drift + [entry("tap49", "max_relative_rmse")], dict(adapter_origin="mlx_q8")),
                               (drift + [entry("tap49", "bf16_fidelity.max_relative_abs")], dict(adapter_origin="mlx_q8"))):

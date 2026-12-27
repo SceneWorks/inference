@@ -16,14 +16,14 @@ COMBINED = {("candle-cuda", "int4", "w4a8-q4kv"), ("mlx", "int4", "w4a8-q4kv"), 
 MODES = [(backend, build, mode) for build, backends in controller.draft_fmt.PAIRINGS.items() for backend in backends
          for mode in controller.draft_fmt.TARGET_MODES[build]]
 CASE = dict(name="long", input_ids=[1], forced_ids=[1], media=[])
-SHAPES = dict(tap49=[1, 2], logits=[1, 2])
+SHAPES = dict(tap49=[1, 2], projection=[1, 2], logits=[1, 2])
 COMPLETED = dict(actual_devices=["mlx-metal"], body_completed=1)
 
 
 class Drift(unittest.TestCase):
-    """Every tap is [10, y] against BF16 [10, 0], so y/10 is its relative RMSE."""
+    """The tap and the projection are [10, y] against BF16 [10, 0], so y/10 is their relative RMSE."""
 
-    def compare(self, native_y, shadow_y, primary_y=1.1, *, backend="mlx", versions=None, with_draft=False):
+    def compare(self, native_y, shadow_y, primary_y=1.1, *, vision=(.8, .8, .8), backend="mlx", versions=None, with_draft=False):
         build, mode = ("mlx_q8", "native-bf16kv") if backend == "mlx" else ("candle_q8", "w8a16-bf16kv")
         value = request("adapter", backend, build, mode, with_draft=with_draft)
         document = dict(request=value, draft={} if with_draft else None, adapter=dict(origin="bf16", bf16_origin_transfer="same-origin"))
@@ -33,14 +33,14 @@ class Drift(unittest.TestCase):
             for path in (oracle, bf16, base, output):
                 path.mkdir()
 
-            def save(path, y, logits):
-                for key, row in dict(tap49=[10., y], logits=logits).items():
+            def save(path, y, projection, logits):
+                for key, row in dict(tap49=[10., y], projection=[10., projection], logits=logits).items():
                     Path(str(path).replace("KEY", key)).write_bytes(struct.pack("<2f", *row))
-            save(oracle / "long.KEY.primary.f32le", primary_y, [2., 1.])
-            save(oracle / "long.KEY.shadow.f32le", shadow_y, [2., 1.001])
-            save(bf16 / "long.KEY.primary.f32le", 0., [2., 1.])
-            save(base / "long.KEY.primary.f32le", 0., [2., 1.1])
-            save(output / "target.long.KEY.native.f32le", native_y, [2., 1.])
+            save(oracle / "long.KEY.primary.f32le", primary_y, vision[2], [2., 1.])
+            save(oracle / "long.KEY.shadow.f32le", shadow_y, vision[1], [2., 1.001])
+            save(bf16 / "long.KEY.primary.f32le", 0., 0., [2., 1.])
+            save(base / "long.KEY.primary.f32le", 0., 0., [2., 1.1])
+            save(output / "target.long.KEY.native.f32le", native_y, vision[0], [2., 1.])
             (oracle / "manifest.json").write_text(json.dumps(dict(request=value)), encoding="utf-8")
             (oracle / "receipt.json").write_text(json.dumps(dict(request=value)), encoding="utf-8")
             roots = dict(adapter_reference=oracle, adapted_bf16_reference=bf16, base_reference=base)
@@ -63,6 +63,8 @@ class Drift(unittest.TestCase):
             decision = result["adapter_decisions"]["adapted_bf16_fidelity"]
             self.assertEqual({key: decision[key] for key in q8.LIMITED}, q8.LIMITED)
             self.assertEqual(q8.LIMITED["limits"], dict(max_relative_rmse=.1, max_cosine_distance=.005))
+            self.assertEqual(q8.LIMITED["limited"], dict(logits=q8.FP32, taps=q8.FP32, projections=q8.NATIVE))
+            self.assertEqual(decision["reference_over_limit"], [])
             self.assertAlmostEqual(decision["reference_drift"]["long.tap49"]["max_relative_rmse"], .08)
             self.assertAlmostEqual(decision["native_drift"]["long.tap49"]["max_relative_rmse"], .12)
             self.assertEqual([(entry["matrix"], entry["metric"], entry["limit"]) for entry in decision["native_over_limit"]],
@@ -77,6 +79,25 @@ class Drift(unittest.TestCase):
         for native_y in (1.2, .9):
             with self.assertRaisesRegex(ValueError, "FP32 output of the adapted Q8 reference drifts"):
                 self.compare(native_y, 1.01, 1.2)
+
+    def test_a_projection_keeps_the_limits_on_the_native_output(self):
+        accepted = dict(v1=dict(accepted=False), v2=dict(accepted=True))
+        for versions in (None, accepted):
+            for with_draft in (False, True):
+                # The FP32 value is published and never refuses.
+                _, result, printed = self.compare(1.2, .8, vision=(.8, 1.2, 1.), versions=versions, with_draft=with_draft)
+                decision = result["adapter_decisions"]["adapted_bf16_fidelity"]
+                self.assertAlmostEqual(decision["reference_drift"]["long.projection"]["max_relative_rmse"], .12)
+                self.assertAlmostEqual(decision["native_drift"]["long.projection"]["max_relative_rmse"], .08)
+                self.assertEqual([(entry["matrix"], entry["metric"]) for entry in decision["reference_over_limit"]],
+                                 [("long.projection", "max_relative_rmse"), ("long.projection", "max_cosine_distance")])
+                line = json.loads(printed.call_args.args[0])
+                self.assertEqual(line["reference_over_limit"], decision["reference_over_limit"])
+                self.assertAlmostEqual(line["reference"]["projections"]["max_relative_rmse"], .12)
+                self.assertAlmostEqual(line["native"]["logits_and_taps"]["max_relative_rmse"], .12)
+                self.assertEqual({entry["matrix"] for entry in decision["native_over_limit"]}, {"long.tap49"})
+                with self.assertRaisesRegex(ValueError, r"adapted Q8 fidelity.*long\.projection.*max_relative_rmse"):
+                    self.compare(.8, .8, vision=(1.2, .8, 1.), versions=versions, with_draft=with_draft)
 
     def test_a_native_output_that_fails_its_q8_reference_refuses(self):
         # v1: twice the distance of 0.3 between the two reference outputs.

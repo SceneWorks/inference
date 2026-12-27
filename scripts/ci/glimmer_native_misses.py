@@ -352,11 +352,13 @@ def regrade(root, coordinate, collect, bound):
             raise ValueError("the recorded misses do not follow from the retained rows")
     # The layer check does not see the draft model, so without v3 limits the fixed draft limits still decide.
     fixed_part = [entry for entry in table if entry["matrix"].startswith("draft.")] if layered else table
-    # The MLX Q8 rule with an adapter records the native drift from BF16 in two metrics, so these never refused the run.
-    moved = {"bf16_fidelity." + name for name in adapted_q8.MOVED} if (
-        document["request"].get("adapter_origin") is not None and adapted_q8.selected(document["request"])) else ()
-    decided = [entry for entry in table if entry["metric"] not in moved]
-    if record["accepted"] and (missed(fixed_part, "fixed") and not pass_rules_decided(document)
+    # The MLX Q8 rule with an adapter records the native drift of the logits and taps from BF16 in two metrics, so these never
+    # refused the run. A projection beyond them did, whichever whole-model limits the request names.
+    adapted = document["request"].get("adapter_origin") is not None and adapted_q8.selected(document["request"])
+    drift = {"bf16_fidelity." + name for name in adapted_q8.MOVED} if adapted else ()
+    decided = [entry for entry in table if entry["metric"] not in drift or not adapted_q8.moved(entry["matrix"])]
+    drifted = any(entry["metric"] in drift for entry in decided)
+    if record["accepted"] and (drifted or missed(fixed_part, "fixed") and not pass_rules_decided(document)
                                or not pending and variants.FIELD not in document["request"] and missed(decided, "v1")):
         # Only a proof that named v2 limits can be accepted with a v1 miss.
         raise ValueError("the accepted proof does not follow from its retained rows")
