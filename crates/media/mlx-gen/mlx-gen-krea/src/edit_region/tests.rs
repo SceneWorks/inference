@@ -653,7 +653,7 @@ fn only_the_edit_routes_accept_the_region_option() {
     for route in [edit_descriptor(), turbo_edit_descriptor()] {
         validate_request(&route, &accepted).unwrap();
         let refused = request(EditRegionSpec {
-            read_after: 0.95,
+            read_after: 1.5,
             ..Default::default()
         });
         let error = validate_request(&route, &refused).unwrap_err().to_string();

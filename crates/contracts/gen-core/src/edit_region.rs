@@ -26,19 +26,20 @@ impl Default for EditRegionSpec {
 }
 
 impl EditRegionSpec {
-    pub const READ_AFTER: std::ops::RangeInclusive<f32> = 0.05..=0.9;
-    pub const MAX_SHARE: std::ops::RangeInclusive<f32> = 0.1..=1.0;
+    /// Both settings are shares, so any share is accepted: [`Self::read_step`] keeps the read inside
+    /// the schedule, and a `max_share` of zero always finishes on the whole frame.
+    pub const SHARE: std::ops::RangeInclusive<f32> = 0.0..=1.0;
 
     pub fn validate(&self, id: &str) -> Result<()> {
-        for (name, value, range) in [
-            ("read_after", self.read_after, Self::READ_AFTER),
-            ("max_share", self.max_share, Self::MAX_SHARE),
+        for (name, value) in [
+            ("read_after", self.read_after),
+            ("max_share", self.max_share),
         ] {
-            if !range.contains(&value) {
+            if !Self::SHARE.contains(&value) {
                 return Err(Error::Msg(format!(
                     "{id}: edit_region.{name} {value} must lie in {}..={}",
-                    range.start(),
-                    range.end()
+                    Self::SHARE.start(),
+                    Self::SHARE.end()
                 )));
             }
         }
@@ -109,17 +110,22 @@ mod tests {
         };
         assert_eq!(late.read_step(2), Some(1));
         assert_eq!(late.read_step(4), Some(3));
+        for (read_after, step) in [(0.0, 1), (1.0, 7)] {
+            let edge = EditRegionSpec { read_after, ..spec };
+            assert!(edge.validate("m").is_ok());
+            assert_eq!(edge.read_step(8), Some(step));
+        }
     }
 
     #[test]
     fn out_of_range_settings_are_refused_by_name() {
         let spec = EditRegionSpec::default();
         assert!(spec.validate("m").is_ok());
-        for read_after in [0.0, 0.95, f32::NAN] {
+        for read_after in [-0.1, 1.1, f32::NAN] {
             let error = EditRegionSpec { read_after, ..spec }.validate("m");
             assert!(error.unwrap_err().to_string().contains("read_after"));
         }
-        for max_share in [0.05, 1.1, f32::NAN] {
+        for max_share in [-0.1, 1.1, f32::NAN] {
             let error = EditRegionSpec { max_share, ..spec }.validate("m");
             assert!(error.unwrap_err().to_string().contains("max_share"));
         }
