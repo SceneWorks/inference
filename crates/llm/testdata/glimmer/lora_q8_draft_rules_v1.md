@@ -65,3 +65,14 @@ The draft campaigns are valid: run 51682041501 for INT4 and run 51682044793 for 
 - MLX W4A8 with Q4 K/V, run 52027437176: misses of the v1 whole-model limits, and 269 misses of the old fixed draft limits.
 
 These runs keep their refusals. New runs decide.
+
+## Found after the decision, while checking the code: rule A as written refuses every run
+
+A replay of the archived rows of runs 52016278338 and 52029214729 showed that the FP32 output of the sealed Q8 reference itself exceeds the limits at one of the 44 matrices.
+At `image.projection` its relative RMSE is 0.1223 and its cosine distance 0.00748. All 43 others pass, and the largest of them is `long.tap49` with 0.0805 and 0.00324.
+
+- `image.projection` is the output of the vision tower. The adapter does not touch it: the Q8 and BF16 reference planes equal those without an adapter, byte for byte.
+- The FP32 output of the BF16 reference is already 0.1121 away from its BF16 output there, so most of this distance is BF16 rounding and not Q8.
+- The native output of that matrix is within the limits (0.0801 and 0.00321).
+
+The rule was not changed because of this. The code refuses until the owner decides which matrices or which BF16 plane rule A means.
