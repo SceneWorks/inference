@@ -990,7 +990,7 @@ mod tests {
                 stage_residency: Some(true),
                 decode_tile_edge: Some(192),
                 decode_overlap: Some(64),
-                attention_chunk_size: Some(16_777_216),
+                attention_chunk_size: Some(crate::memory_strategy::SCAIL2_ATTENTION_CHUNK_SIZES[0]),
                 transformer_window_size: Some(1),
                 transformer_window_component: Some(gen_core::TransformerComponent::Dit),
             };

@@ -340,7 +340,7 @@ pub(super) fn contract(
                     MemoryStrategy::BoundedAttention => (
                         MemoryStrategySupport::Implemented,
                         MemoryParameterRanges {
-                            attention_chunk_sizes: ATTENTION_CHUNK_SIZES.to_vec(),
+                            attention_chunk_sizes: backend.attention_chunk_sizes().to_vec(),
                             ..Default::default()
                         },
                     ),
