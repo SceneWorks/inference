@@ -1470,6 +1470,23 @@ pub(crate) mod tests {
     use super::*;
     use mlx_gen::{Conditioning, GenerationRequest, Image, ReplacementMode};
 
+    /// Each chunk costs a GPU evaluation, so a small budget dominates render time. 40,560 tokens is
+    /// 832x480 at 77 frames.
+    #[test]
+    fn attention_budget_keeps_video_chunks_large() {
+        for size in SCAIL2_ATTENTION_CHUNK_SIZES {
+            let rows = gen_core::attention_budget::AttentionBudget::from_score_elements(
+                u64::from(*size),
+                true,
+            )
+            .query_block(1, 40, 40_560, 40_560);
+            assert!(
+                rows >= 256,
+                "{size} leaves only {rows} query rows per chunk"
+            );
+        }
+    }
+
     /// sc-22736 (epic sc-22723, E1): the MLX witness set covers EVERY shipped tier.
     ///
     /// `SceneWorks/scail2-mlx` ships `bf16`, `q8` and `q4`, and this lane opens all three, but the
