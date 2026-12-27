@@ -320,7 +320,8 @@ def verify_finite(kind, q, folder, adapter):
     """An infinite or missing operand would make a bound meaningless."""
     for name in tables.sizes(kind, adapter):
         case, place, *step = name.split('.')
-        stem, key = (f'{case}.{place}', '.'.join(step)) if step else (case, place)
+        # The planes of a layer are read by their layer, and those of the head by their case, as `load` and `head_places` do.
+        stem, key = (f'{case}.{place}', '.'.join(step)) if step and place != 'head' else (case, '.'.join([place, *step]))
         if key != 'kv_codes' and not bool(reader(q, folder, stem)(key, 1).isfinite().all()):
             tables.fail('nonfinite capture: ' + name)
 

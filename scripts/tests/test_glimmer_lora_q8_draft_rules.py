@@ -180,7 +180,7 @@ class DraftLimitsOnly(unittest.TestCase):
               mock.patch.object(controller.lora_layers, "require_vision") as vision):
             count, result = self.witnesses(("mlx", "int4", "w4a8-q4kv"), dict(draft={}), ValueError("wrong residual"), v2=False)
         self.assertEqual((count, result["whole_model_misses"]), (0, [RECORDED]))
-        vision.assert_called_once_with([RECORDED])
+        vision.assert_called_once_with([RECORDED], 'v1')
 
     def test_draft_limits_do_not_excuse_the_adapter_comparison(self):
         every = sum(len(planes) for planes in controller.adapter_fmt.witness_shapes().values())

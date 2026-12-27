@@ -496,6 +496,24 @@ class DraftingTarget(Tiny, unittest.TestCase):
         (folder / "receipt.json").write_text(json.dumps(receipt | dict(request=receipt["request"] | dict(selection="glimmer-adapter-native"))), encoding="utf-8")
         self.assertEqual(misses.accepted_record(folder)["misses"], misses_found)
 
+    def test_only_the_recorded_drift_of_mlx_q8_with_an_adapter_is_left_out_of_the_v1_test(self):
+        def entry(matrix, metric):
+            return dict(case="long", matrix=matrix, row=None, metric=metric, value=.12, limits=dict(v1=.1), rejected_by=["v1"])
+        drift = [entry("tap49", "bf16_fidelity." + name) for name in ("max_relative_rmse", "max_cosine_distance")]
+        record = dict(accepted=True, misses=None, failure=None)
+
+        def regrade(table, backend="mlx", build="mlx_q8", **request):
+            document = dict(request=dict(backend=backend, build=build) | request)
+            with patch.object(misses, "verify_retained", return_value=(record, document, None)):
+                return misses.regrade(None, COORDINATE, lambda: table, dict(receipt_sha256="d" * 64))
+        found = regrade(drift, adapter_origin="mlx_q8")
+        self.assertEqual((found["run_accepted"], found["missed"]["v1"], found["misses"]), (True, 2, drift))
+        for table, change in ((drift, {}), (drift, dict(adapter_origin=None)), (drift, dict(adapter_origin="candle_q8", backend="candle-cuda", build="candle_q8")),
+                              (drift + [entry("tap49", "max_relative_rmse")], dict(adapter_origin="mlx_q8")),
+                              (drift + [entry("tap49", "bf16_fidelity.max_relative_abs")], dict(adapter_origin="mlx_q8"))):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "does not follow"):
+                regrade(table, **change)
+
 
 class FixedLimits(unittest.TestCase):
     def test_draft_rows_reuse_the_frozen_row_comparison(self):

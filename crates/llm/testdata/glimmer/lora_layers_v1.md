@@ -38,7 +38,7 @@ The adapter campaign of the last component (51682063651) was invalid, so it has 
 
 **What still refuses an adapter or combined run of these components:**
 
-- the limits of the vision tower output (`projection` rows), because this check does not see the tower,
+- the limits of the vision tower output (`projection` rows), because this check does not see the tower. Only the newest version in the table above refuses, v2 or v1. A miss of v1 where v2 decides is recorded, as before,
 - the top-token check: where the reference's lead over the second token is more than twice the largest permitted logit difference, native code must choose the same token,
 - greedy, sampling, cache, rollback and cancellation checks,
 - the exact adapter arithmetic check (`verify_witnesses`),
@@ -138,6 +138,8 @@ Tests, as in the locked NVFP4 check, section 4:
 For the residual, both operands lose bits, and the bound is the worst case.
 
 So on MLX prompt rows, `a-bf16`, `a-tf32`, `b-bf16`, `factors-bf16` and `packed-input` are not required. They are computed and listed. The one-token rows of the same layers must refuse them.
+Instead, the native proof looks at the factors themselves. At each checked target, the arrays that the prompt product and the one-token product pass to their matrix products must be FP32,
+and both must hold the same values. The one-token rows show with tests 2 and 3 that these are the published factors. So a product that casts its factors to BF16 for prompt rows only stops the check.
 
 **Two adapters**, each in its own load of the model:
 
@@ -203,8 +205,16 @@ A nonfinite operand or broken value stops the check.
 
 - The vision tower, the draft model, batches, padding, a decoder that is not resident, merged adapters, and ranks above 16. The runs of section 1 cover the vision tower and the draft with their own rules.
 - Defects in layers other than 0, 3, 37, 49 and 51 that appear only outside positions 153-161 of `short`.
-- One extra BF16 rounding inside the attention sum or its scores. The attention bound is the worst case of the locked W4A8 check and grows with the number of keys. The NVFP4 check has a tighter one, which its own long-context probe supports; this check does not claim those six defects.
-- Factors rounded to BF16 or 11 bits in MLX prompt rows (section 5). The product itself may do the latter there.
+- One extra BF16 rounding inside the attention sum or its scores. The attention bound is the worst case of the locked W4A8 check and grows with the number of keys. At about 17,000 keys it refuses neither BF16 partial sums nor BF16 softmax weights.
+  **So the release gate also needs an accepted run of the FP64 attention test of the same backend, from the same source as this check:**
+  `glimmer_attention_keeps_fp32_sums_on_cuda` on CUDA and `glimmer_attention_kernels` on MLX. Both run the product's attention on seeded operands of the model's shapes, up to 17,161 keys and more, with flat and with peaked weights,
+  and must refuse partial sums and softmax weights in BF16.
+  - On CUDA the test covers prompt rows, blocks of drafted rows and single rows, over BF16 K/V, the sliding window and packed Q4 K/V. It names the W4A8 mode, and BF16 and W4A16 take the same attention code.
+  - On MLX it covers the prompt and decode kernels of the BF16 and INT4 builds over both K/V formats.
+  - The gate needs the CUDA run for the NVFP4 check of `nvfp4_lora_layers_v1.md` too. That document is locked and cannot say so. NVFP4 shares the kernel of single and drafted rows with this test. Its prompt rows take another softmax function, which only the long-context probe of the NVFP4 check covers.
+  - The test has neither an adapter nor real operands. BF16 scores before the softmax are not among its refused versions.
+- Precision that is lost inside MLX's own matrix product of prompt rows, after it has received the FP32 factors (section 5). It may keep 10 fraction bits there. A kernel that kept only the 7 of BF16 could pass as well.
+  The check of the factors covers the targets and cases of section 7 only.
 - Projection rounding defects that change fewer values than the permitted count.
 - `alpha/r` at a rank 1 target. The results are identical. The full adapter covers it.
 - How cuBLAS adds packed products. Section 3 assumes errors of at most `2U` per addition.
@@ -222,3 +232,9 @@ A run that stopped before it graded any value may be repeated, with the cause re
 
 - 2026-12-27: written and first locked in commit `c5e750de8`.
 - 2026-12-27: joined with [lora_q8_draft_rules_v1.md](lora_q8_draft_rules_v1.md) and locked again. Only the text about drafting on MLX W4A8 in section 1 and this history changed. The method, bounds, rows and broken versions are the same, and so is every other locked file. No native run was graded with the first lock.
+- 2026-12-27: changed after an independent review of the code, and locked again. **No native run was graded with this rule before these changes.**
+  - Vision tower: a miss refuses only under the version of the limits that decided before. The code also refused v1 misses where v2 decides.
+  - The release gate also needs the FP64 attention run of the same backend and source, for these four components and for the NVFP4 check (section 8).
+  - An infinite activation scale of the output head is refused. The code read this FP16 value as BF16, where it looks finite.
+  - MLX: the factors that both products multiply must be FP32 and equal (section 5).
+  - No bound, count, row, case or broken version changed.

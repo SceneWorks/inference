@@ -612,13 +612,20 @@ pub enum Adapter {
     LokrStructured { factors: LokrFactors },
 }
 
-/// `x · A` and `x · A · B` for LoRA factors `A: [in, rank]` and `B: [rank, out]`.
-pub(crate) type LoraProduct = fn(&Array, &Array, &Array) -> Result<[Array; 2]>;
+/// Sees `a`, `h = x · A` and `b` of a LoRA product, each as the product multiplies it.
+pub(crate) type SeenOperand<'a> = &'a dyn Fn(&str, &Array);
 
-fn lora_product(x: &Array, a: &Array, b: &Array) -> Result<[Array; 2]> {
-    let h = matmul(x, a)?;
-    let product = matmul(&h, b)?;
-    Ok([h, product])
+/// `x · A · B` for LoRA factors `A: [in, rank]` and `B: [rank, out]`.
+pub(crate) type LoraProduct = fn(&Array, &Array, &Array, SeenOperand<'_>) -> Result<Array>;
+
+fn lora_product(x: &Array, a: &Array, b: &Array, seen: SeenOperand<'_>) -> Result<Array> {
+    let factor = |x: &Array, name: &str, factor: &Array| {
+        seen(name, factor);
+        matmul(x, factor)
+    };
+    let h = factor(x, "a", a)?;
+    seen("h", &h);
+    Ok(factor(&h, "b", b)?)
 }
 
 impl Adapter {
@@ -683,23 +690,18 @@ impl Adapter {
 
     /// Evaluate this adapter's residual under a request-scoped `override_scale` (`PIPE-14`).
     pub fn residual_with_scale(&self, x: &Array, override_scale: f32) -> Result<Array> {
-        self.residual_by(x, override_scale, lora_product, |_| {})
+        self.residual_by(x, override_scale, lora_product, &|_, _| {})
     }
 
-    /// `inner` sees `x · A` of a LoRA.
     fn residual_by(
         &self,
         x: &Array,
         override_scale: f32,
         lora: LoraProduct,
-        inner: impl FnOnce(&Array),
+        seen: SeenOperand<'_>,
     ) -> Result<Array> {
         let (r, scale) = match self {
-            Adapter::Lora { a, b, .. } => {
-                let [h, product] = lora(x, a, b)?;
-                inner(&h);
-                (product, override_scale)
-            }
+            Adapter::Lora { a, b, .. } => (lora(x, a, b, seen)?, override_scale),
             Adapter::Lokr { delta, .. } => {
                 let d = delta.as_dtype(x.dtype())?;
                 (matmul(x, d.t())?, override_scale)
@@ -1929,10 +1931,10 @@ impl AdaptableLinear {
             };
             crate::strict_training::lora_residual(adapter_x, a, b, scale)?
         } else {
-            adapter.residual_by(adapter_x, scale, lora, |_h| {
+            adapter.residual_by(adapter_x, scale, lora, &|_plane, _data| {
                 #[cfg(feature = "model-inference-proof")]
                 if let Some((key, observe)) = &self.peft_observer {
-                    observe(key, "h", _h);
+                    observe(key, _plane, _data);
                 }
             })?
         };
@@ -2718,6 +2720,44 @@ mod tests {
             [3, 0, 1, 3, 2],
         );
         assert!(selected_adapter_indices(&bindings, &[]).next().is_none());
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    #[test]
+    fn a_proof_sees_the_factors_that_both_lora_products_multiply() {
+        type Seen = Vec<(String, Array)>;
+        thread_local! {
+            static SEEN: std::cell::RefCell<Seen> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        fn observe(_: &str, plane: &str, data: &Array) {
+            SEEN.with_borrow_mut(|seen| seen.push((plane.to_owned(), data.clone())));
+        }
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let filled = |shape: &[i32], step: f32| {
+                let count = shape.iter().product::<i32>();
+                let values: Vec<f32> = (1..=count).map(|i| i as f32 * step).collect();
+                Array::from_slice(&values, shape)
+            };
+            let half = |t: Array| t.as_dtype(Dtype::Bfloat16).unwrap();
+            let (a, b) = (filled(&[8, 2], 0.1), filled(&[2, 16], 0.01));
+            let weight = half(filled(&[16, 8], 0.01));
+            let mut linear = AdaptableLinear::dense(weight, None);
+            linear.push_peft_lora_fp32(a.clone(), b.clone(), 1.5);
+            linear.observe_peft("target".into(), observe);
+            let prompt = half(filled(&[1, 3, 8], 0.1));
+            linear.forward(&prompt).unwrap();
+            let adapted = crate::Projection::Adapted(Box::new(linear));
+            let row = half(filled(&[1, 1, 8], 0.1));
+            crate::block_gemv::projection(&adapted, &row).unwrap();
+            let seen = SEEN.take();
+            let planes = ["a", "h", "b", "input", "base", "residual", "adapted"];
+            let names: Vec<_> = seen.iter().map(|(plane, _)| plane.as_str()).collect();
+            assert_eq!(names, [planes, planes].concat());
+            for (at, factor) in [(0, &a), (2, &b), (7, &a.t()), (9, &b.t())] {
+                assert_eq!(seen[at].1.dtype(), Dtype::Float32);
+                assert!(seen[at].1.array_eq(factor, false).unwrap().item::<bool>());
+            }
+        });
     }
 
     #[test]

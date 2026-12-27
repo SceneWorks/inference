@@ -447,8 +447,11 @@ def _select_steps(doc, rows, older):
     return steps
 
 
-def _select_attention(doc, rows, steps):
-    """One run of the FP64 attention test for each backend and source of the step receipts."""
+def _select_attention(doc, rows, steps, layers):
+    """One run of the FP64 attention test for each backend and source of the step receipts and the LoRA layer checks.
+
+    The attention bounds of both are too wide at long contexts to refuse BF16 partial sums or softmax weights.
+    """
     from scripts.ci import glimmer_quant_native as native
     links = doc.get("attention_proofs", [])
     require(isinstance(links, list), "wrong FP64 attention inventory")
@@ -459,12 +462,13 @@ def _select_attention(doc, rows, steps):
         scope = (link["backend"], link["source_sha"])
         require(scope not in attention, "duplicate FP64 attention receipt")
         attention[scope] = link
-    needed = {(scope[0], link["source_sha"]) for scope, link in steps.items()}
+    checks = [(scope[0], link["source_sha"], native.mlx_steps.named(link["request"])) for scope, link in steps.items()]
+    checks += [(identity[0], link["source_sha"], "the LoRA layer check") for identity, link in layers.items()]
+    needed = {(backend, source) for backend, source, _ in checks}
     for backend, source in sorted(needed - attention.keys()):
-        checks = sorted({native.mlx_steps.named(link["request"]) for scope, link in steps.items()
-                         if (scope[0], link["source_sha"]) == (backend, source)}, reverse=True)
-        raise ValueError(f"missing FP64 attention receipt for {' and '.join(checks)} on {backend} at {source}")
-    require(attention.keys() == needed, "an FP64 attention receipt has another source than the step receipts")
+        names = sorted({name for *scope, name in checks if tuple(scope) == (backend, source)}, reverse=True)
+        raise ValueError(f"missing FP64 attention receipt for {' and '.join(names)} on {backend} at {source}")
+    require(attention.keys() == needed, "an FP64 attention receipt has another source than the step receipts and layer checks")
     ids = [link["artifact_id"] for link in attention.values()]
     used = [link["artifact_id"] for row in rows.values() for link in row["proofs"].values()]
     used += [link["artifact_id"] for name in ("step_proofs", "older_mac_proofs") for link in doc.get(name, [])]
@@ -613,8 +617,8 @@ def validate(doc, builds, assistants, *, online):
     result, required = _select_rows(doc, assistants, candidate=False)
     older = _select_older(doc, result)
     steps = _select_steps(doc, result, older)
-    attention = _select_attention(doc, result, steps)
     layers = _select_layers(doc, result)
+    attention = _select_attention(doc, result, steps, layers)
     if not online:
         training.select(doc, result, complete=False)
         return dict.fromkeys(result)
@@ -643,8 +647,8 @@ def verify_candidate(expected, path):
     rows, _ = _select_rows(proposed, assistants, candidate=True)
     older = _select_older(proposed, rows)
     steps = _select_steps(proposed, rows, older)
-    attention = _select_attention(proposed, rows, steps)
     layers = _select_layers(proposed, rows)
+    attention = _select_attention(proposed, rows, steps, layers)
     trainers = training.select(proposed, rows, complete=False)
     _replay(rows, builds, assistants, steps, older, attention, layers)
     training.replay(trainers, rows, assistants)

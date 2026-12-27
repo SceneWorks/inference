@@ -41,8 +41,8 @@ impl Capture {
 }
 pub(crate) fn peft_observe(target: &str, plane: &str, data: &Array) {
     crate::models::llama::glimmer_components::steps::peft(target, plane, data);
-    if plane == "h" {
-        return; // Only the layer check reads the inner product.
+    if matches!(plane, "a" | "h" | "b") {
+        return; // Only the layer check reads the factors and the inner product.
     }
     super::image::peft(target, plane, data);
     active(|c| {

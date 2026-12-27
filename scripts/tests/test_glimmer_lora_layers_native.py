@@ -124,8 +124,8 @@ class Scope(unittest.TestCase):
 class Decisions(unittest.TestCase):
     """What the ordinary proofs of the four components still refuse."""
 
-    def comparison(self, value, miss=None, top=None, witness=None):
-        recorded = [] if miss is None else [dict(case='image', matrix=miss, row=1, metric='max_abs', value=9., limits=dict(v1=1.))]
+    def comparison(self, value, miss=None, top=None, witness=None, rejected=('v1', 'v2')):
+        recorded = [] if miss is None else [dict(case='image', matrix=miss, row=1, metric='max_abs', value=9., limits=dict(v1=1.), rejected_by=list(rejected))]
         bound = g.variants.FIELD in value
         versions = {key: dict(accepted=True, rejected_by=[]) for key in ('v1', 'v2')}
         document = dict(request=value, adapter=dict(origin=value['adapter_origin'], bf16_origin_transfer='refused'), draft=None)
@@ -154,6 +154,15 @@ class Decisions(unittest.TestCase):
                                             (dict(witness=ValueError('exact adapter arithmetic')), 'exact adapter arithmetic')):
                         with self.assertRaisesRegex(ValueError, message):
                             self.comparison(value, **change)
+                    # Only the version that decided this component before refuses the vision tower. The other one is recorded.
+                    decided = tables.COMPONENTS[scope].limits
+                    self.assertEqual(decided, 'v2' if tables.COMPONENTS[scope].v3 else 'v1')
+                    with self.assertRaisesRegex(ValueError, 'vision tower limits'):
+                        self.comparison(value, 'projection', rejected=[decided])
+                    if decided == 'v2':
+                        result, printed = self.comparison(value, 'projection', rejected=['v1'])
+                        self.assertEqual([entry['rejected_by'] for entry in result['whole_model_misses']], [['v1']])
+                        self.assertEqual(json.loads(printed.splitlines()[-1])['misses'], result['whole_model_misses'])
         # Without the rule the old refusal stays.
         with self.assertRaisesRegex(ValueError, 'v1 limits'):
             self.comparison(proof(('mlx', 'int4', 'w4a8-q4kv'), mode='w4a8-bf16kv'))

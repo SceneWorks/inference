@@ -10,6 +10,7 @@ use mlx_layers::glimmer_int4::{observe_projections, Packed};
 use mlx_rs::{ops::indexing::TryIndexOp, Array, Dtype};
 use std::{
     cell::RefCell,
+    collections::BTreeMap,
     io::Write,
     path::{Path, PathBuf},
 };
@@ -83,6 +84,8 @@ struct Steps {
     /// The planes of the projection that runs now.
     planes: Vec<(&'static str, Array)>,
     adapted: usize,
+    /// The factors of each target as the first product multiplied them, and whether the other kernel had the same.
+    factors: BTreeMap<String, (Array, bool)>,
     /// The matrices are BF16, so no INT4 observer sees them.
     dense: bool,
     /// The last weighted norm, which the next projections read.
@@ -130,6 +133,10 @@ fn run(case: &str, root: &Path, lora: Option<Lora>, dense: bool, forward: impl F
     STEPS.with_borrow(|steps| {
         let steps = steps.as_ref().unwrap();
         assert!(steps.done, "incomplete step capture");
+        assert!(
+            steps.factors.values().all(|(_, both)| *both),
+            "a target ran in one product kernel only"
+        );
         steps.adapted
     })
 }
@@ -148,11 +155,30 @@ impl Steps {
             finished: 0,
             planes: Vec::new(),
             adapted: 0,
+            factors: BTreeMap::new(),
             dense: false,
             normed: None,
             head: false,
             done: false,
         }
+    }
+
+    /// A factor as a product multiplies it. The prompt product has `[in, rank]` and `[rank, out]`, the
+    /// fixed-order one of single rows has them transposed. Both must have the same FP32 values: the tests of
+    /// a prompt row are too wide to refuse factors in BF16.
+    fn factor(&mut self, name: String, data: &Array) {
+        assert_eq!(data.dtype(), Dtype::Float32, "{name}: a rounded factor");
+        let Some((first, both)) = self.factors.get_mut(&name) else {
+            self.factors.insert(name, (data.clone(), false));
+            return;
+        };
+        let transposed = data.shape() != first.shape();
+        let data = if transposed { data.t() } else { data.clone() };
+        assert!(
+            data.array_eq(&*first, false).unwrap().item::<bool>(),
+            "{name}: the two kernels multiply different factors"
+        );
+        *both |= transposed;
     }
 
     /// Whether the steps of this layer are saved.
@@ -379,10 +405,6 @@ pub(in crate::models::llama) fn final_norm(y: &Array) {
 pub(crate) fn peft(target: &str, plane: &str, data: &Array) {
     with(|steps| {
         let layer = steps.layer.unwrap();
-        let Some(plane) = PLANES.into_iter().find(|name| *name == plane) else {
-            assert_eq!(plane, "input");
-            return;
-        };
         if steps.lora.is_none() || !steps.saves(layer) {
             return;
         }
@@ -391,6 +413,13 @@ pub(crate) fn peft(target: &str, plane: &str, data: &Array) {
             target,
             format!("model.language_model.layers.{layer}.{module}")
         );
+        if matches!(plane, "a" | "b") {
+            return steps.factor(format!("{target}.{plane}"), data);
+        }
+        let Some(plane) = PLANES.into_iter().find(|name| *name == plane) else {
+            assert_eq!(plane, "input");
+            return;
+        };
         assert_eq!(plane, PLANES[steps.planes.len()]);
         let dtype = match plane {
             "h" | "residual" => Dtype::Float32,
@@ -488,7 +517,6 @@ mod tests {
         HEAD_DIM as D,
     };
     use mlx_layers::{NativeProjection, Projection};
-    use std::collections::BTreeMap;
 
     /// Every layer sees one forward of `rows` rows. Returns whether the head follows.
     fn forward(steps: &mut Steps, rows: usize, saved: &mut BTreeMap<usize, [usize; 2]>) -> bool {
@@ -599,6 +627,45 @@ mod tests {
                 let h = Array::zeros::<f32>(&[1, 156, 1]).unwrap();
                 peft("model.language_model.layers.0.self_attn.k_proj", "h", &h);
             });
+        });
+    }
+
+    /// The factors of the prompt product, then those of the fixed-order one.
+    fn kernels(prompt: &Array, fixed: &Array) -> bool {
+        let mut steps = Steps::new(0, PathBuf::new());
+        steps.factor("a".into(), prompt);
+        steps.factor("a".into(), prompt);
+        assert!(!steps.factors["a"].1);
+        steps.factor("a".into(), &fixed.t());
+        steps.factors["a"].1
+    }
+
+    fn factor(last: f32) -> Array {
+        Array::from_slice(&[0.1f32, 0.2, last], &[3, 1])
+    }
+
+    #[test]
+    fn both_kernels_with_the_same_fp32_factor_pass() {
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            assert!(kernels(&factor(0.3), &factor(0.3)));
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "a rounded factor")]
+    fn a_bf16_factor_of_the_prompt_product_is_refused() {
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let rounded = factor(0.3).as_dtype(Dtype::Bfloat16).unwrap();
+            kernels(&rounded, &factor(0.3));
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "different factors")]
+    fn an_fp32_copy_of_a_rounded_factor_is_refused() {
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let rounded = factor(0.3).as_dtype(Dtype::Bfloat16).unwrap();
+            kernels(&rounded.as_dtype(Dtype::Float32).unwrap(), &factor(0.3));
         });
     }
 
@@ -741,7 +808,7 @@ mod tests {
     /// The ordinary decoder reaches every step, and no output moves while they are saved. Local
     /// layers take the dense attention that BF16 KV takes everywhere, global ones the packed one.
     ///
-    /// This is the only registered test of the capture, so it also runs the six above.
+    /// This is the only registered test of the capture, so it also runs the nine above.
     #[test]
     #[ignore = "model inference; explicit model-proof workflow"]
     fn the_decoder_writes_every_step_and_keeps_its_output() {
@@ -751,6 +818,9 @@ mod tests {
         assert!(std::panic::catch_unwind(a_scale_that_fp16_cannot_hold_is_refused).is_err());
         assert!(std::panic::catch_unwind(another_input_than_the_saved_norm_is_refused).is_err());
         assert!(std::panic::catch_unwind(a_plane_of_another_projection_is_refused).is_err());
+        both_kernels_with_the_same_fp32_factor_pass();
+        assert!(std::panic::catch_unwind(a_bf16_factor_of_the_prompt_product_is_refused).is_err());
+        assert!(std::panic::catch_unwind(an_fp32_copy_of_a_rounded_factor_is_refused).is_err());
         the_full_adapter_saves_the_same_rows_of_every_layer();
         mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
             let int4 = |activation, kv| Mode::Int4 { activation, kv };

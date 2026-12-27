@@ -618,7 +618,7 @@ def target_comparison(document,output,roots,*,diagnostics=None,rows=None,binding
     if replaced:
         rejected['whole_model_misses']=limit_misses(document,output,roots,limits)
         if covered:
-            lora_layers.require_vision(rejected['whole_model_misses'])
+            lora_layers.require_vision(rejected['whole_model_misses'],whole_model(request)['limits'])
     if document['adapter'] is not None:
         witness=adapter_art.verify_witnesses(output,document['adapter'],adapter_fmt.DATA/'peft'/document['adapter']['origin'])
         # Recompute residuals from the actual native original input and sealed

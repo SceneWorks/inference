@@ -64,7 +64,9 @@ def attention(backend="candle-cuda", **changes):
 
 
 def attention_of(rows):
-    return [attention(backend) for backend in sorted({link["request"]["backend"] for link in steps_of(rows)})]
+    checks = {link["request"]["backend"] for link in steps_of(rows)}
+    checks |= {link["request"].get("backend", "candle-cuda") for link in layers_of(rows)}  # The NVFP4 check runs on CUDA only.
+    return [attention(backend) for backend in sorted(checks)]
 
 
 def layer(**changes):
@@ -424,16 +426,57 @@ class GlimmerReleaseTests(unittest.TestCase):
         steps = {(entry["request"]["policy"],): entry for entry in steps_of(rows.values())}
         steps = {("mlx", *key): entry for key, entry in steps.items()}
         self.assertEqual(len(steps), 2)
-        self.assertEqual(gate._select_attention(dict(attention_proofs=[attention("mlx")]), rows, steps), {("mlx", SHA): attention("mlx")})
+        self.assertEqual(gate._select_attention(dict(attention_proofs=[attention("mlx")]), rows, steps, {}), {("mlx", SHA): attention("mlx")})
         with self.assertRaisesRegex(ValueError, "missing FP64 attention receipt for W4A8 on mlx"):
-            gate._select_attention(dict(attention_proofs=[attention()]), rows, steps)
+            gate._select_attention(dict(attention_proofs=[attention()]), rows, steps, {})
         # The same run serves W4A16 on MLX, which needs it too.
         for modes, named in ((("w4a16-bf16kv",), "W4A16"), (("w4a8-q4kv", "w4a16-q4kv"), "W4A8 and W4A16")):
             entries = {("mlx", "int4", mode, None, None): row("mlx", "int4", mode=mode) for mode in modes}
             steps = {("mlx", entry["request"]["policy"], entry["request"]["mode"]): entry for entry in steps_of(entries.values())}
-            self.assertEqual(gate._select_attention(dict(attention_proofs=[attention("mlx")]), entries, steps), {("mlx", SHA): attention("mlx")})
+            self.assertEqual(gate._select_attention(dict(attention_proofs=[attention("mlx")]), entries, steps, {}), {("mlx", SHA): attention("mlx")})
             with self.assertRaisesRegex(ValueError, f"missing FP64 attention receipt for {named} on mlx"):
-                gate._select_attention({}, entries, steps)
+                gate._select_attention({}, entries, steps, {})
+
+    def test_every_lora_layer_check_needs_the_fp64_attention_run_of_its_backend_and_source(self):
+        from scripts.ci.glimmer_lora_layers import COMPONENTS
+        other = "b" * 40
+        for scope in (*COMPONENTS, ("candle-cuda", "nvfp4", "mixed-bf16kv")):
+            backend, build, mode = scope
+            digest = self.document["adapters"][build]["digest"]
+            for draft in (None, build):
+                entry = row(backend, build, digest, draft, mode=mode)
+                rows = {(*scope, draft, digest): entry}
+                for link in entry["proofs"].values():
+                    link["source_sha"] = other
+                checks = [link | dict(source_sha=other) for link in layers_of([entry])]
+                layers = gate._select_layers(dict(layer_proofs=checks), rows)
+                self.assertEqual(len(layers), 1)
+
+                def select(links, steps):
+                    return gate._select_attention(dict(attention_proofs=links), rows, steps, layers)
+                own, foreign = attention(backend, source_sha=other), attention(backend, artifact_id=790)
+                away = attention("mlx" if backend == "candle-cuda" else "candle-cuda", source_sha=other, artifact_id=791)
+                with self.subTest(scope=scope, draft=draft):
+                    self.assertEqual(select([own], {}), {(backend, other): own})
+                    for links in ([], [foreign], [away]):
+                        with self.assertRaisesRegex(ValueError, f"missing FP64 attention receipt for the LoRA layer check on {backend} at {other}"):
+                            select(links, {})
+                    for extra in (foreign, away):
+                        with self.assertRaisesRegex(ValueError, "another source than the step receipts and layer checks"):
+                            select([own, extra], {})
+                    # Step receipts of another source do not stand in for it, and both sources are needed then.
+                    steps = {(backend, "int4", "w4a8-bf16kv", None): step("w4a8-bf16kv", backend)}
+                    with self.assertRaisesRegex(ValueError, "missing FP64 attention receipt for the LoRA layer check"):
+                        select([foreign], steps)
+                    with self.assertRaisesRegex(ValueError, "missing FP64 attention receipt for W4A8 on"):
+                        select([own], steps)
+                    self.assertEqual(len(select([own, foreign], steps)), 2)
+        # The release path has the same rule.
+        entry = row("candle-cuda", "bf16", self.document["adapters"]["bf16"]["digest"])
+        doc = self.document | dict(qualifications=[entry], layer_proofs=layers_of([entry]))
+        with self.assertRaisesRegex(ValueError, "missing FP64 attention receipt for the LoRA layer check"):
+            gate.validate(doc, self.builds, self.assistants, online=False)
+        self.assertEqual(len(gate.validate(doc | dict(attention_proofs=[attention()]), self.builds, self.assistants, online=False)), 1)
 
     def test_fp64_attention_receipt_is_replayed_for_its_exact_test(self):
         from scripts.ci import model_inference_proofs as native
@@ -519,12 +562,13 @@ class GlimmerReleaseTests(unittest.TestCase):
         def check(rows, links, refusal=None):
             with patch.object(gate, "check_revision", return_value=dict(revision=SHA)), patch.object(gate, "native_receipt"), \
                     patch.object(gate, "combination_receipt", return_value=adapter), \
+                    patch.object(gate, "attention_receipt"), \
                     patch.object(gate, "layer_receipt", side_effect=refusal) as replay, \
                     patch("scripts.ci.model_inference_proofs.repository_identity", return_value={}), TemporaryDirectory() as folder:
                 path = Path(folder) / "candidate.json"
                 for entry in rows:
                     entry["proofs"].pop("memory", None)
-                path.write_text(json.dumps(self.document | {"qualifications": rows} | (
+                path.write_text(json.dumps(self.document | {"qualifications": rows, "attention_proofs": attention_of(rows)} | (
                     {} if links is None else {"layer_proofs": links})), encoding="utf-8")
                 return gate.verify_candidate(SHA, path), replay
         target = row("candle-cuda", "nvfp4", digest, mode="mixed-bf16kv")
@@ -941,12 +985,13 @@ class GlimmerReleaseTests(unittest.TestCase):
         del target["proofs"]["memory"]
         with TemporaryDirectory() as folder, patch("scripts.ci.model_inference_proofs.repository_identity",
                 return_value={"revision":SHA}) as current, patch.object(gate, "check_revision") as check, \
-                patch.object(gate, "native_receipt") as native, patch.object(gate, "combination_receipt"), patch.object(gate, "layer_receipt"):
+                patch.object(gate, "native_receipt") as native, patch.object(gate, "combination_receipt"), patch.object(gate, "layer_receipt"), \
+                patch.object(gate, "attention_receipt"):
             path = Path(folder) / "candidate.json"
             def verify(rows, **changes):
                 path.write_text(json.dumps(dict(
                     self.document, qualifications=rows, older_mac_proofs=older_mac([target]),
-                    **dict(dict(layer_proofs=layers_of(rows)), **changes))), encoding="utf-8")
+                    **dict(dict(layer_proofs=layers_of(rows), attention_proofs=attention_of(rows)), **changes))), encoding="utf-8")
                 return gate.verify_candidate(SHA, path)
             for changes in (dict(base_manifest_sha256="0"*64), dict(schema_version=True), dict(adapters={})):
                 with self.assertRaisesRegex(ValueError, "inventory"):

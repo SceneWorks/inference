@@ -98,11 +98,14 @@ def recorded_rows(path, oracle, request, case, key, shape, base_root):
                 stable_top_ids=graded['v1']['stable_top_ids'], **({} if delta is None else dict(unadapted_delta=delta)))
 
 
-def require_vision(misses):
-    """Print every recorded miss. The vision tower output still refuses, because no decoder step covers it."""
+def require_vision(misses, limits):
+    """Print every recorded miss. The vision tower output still refuses, because no decoder step covers it.
+
+    `limits` is the version that decided this component before. A miss of another version is only recorded.
+    """
     print(json.dumps(dict(whole_model_limits='replaced', requires=tables.SCHEMA, misses=misses), allow_nan=False), flush=True)
     for entry in misses:
-        if entry['matrix'] == 'projection':
+        if entry['matrix'] == 'projection' and limits in entry['rejected_by']:
             raise ValueError(f"{entry['case']}.projection native row {entry['row']} fails the vision tower limits: {entry['metric']} {entry['value']}")
     return misses
 

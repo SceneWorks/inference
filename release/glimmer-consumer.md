@@ -98,7 +98,7 @@ in the versioned companion before cutting the candidate.
   The request for `glimmer_attention_kernels` in `model-inference-proofs.yml` must set
   `"runner":"nax-cv-validation"`. Without it the job goes to a GitHub-hosted Mac, which has too
   little memory: the job stops at the memory check before the test runs. The CUDA request takes
-  no `runner`.
+  no `runner`. Each LoRA layer check below, the one for NVFP4 included, needs this run from its own source too.
 * For CUDA `nvfp4` with `mixed-bf16kv` and an adapter, with or without a drafter, the adapter receipt alone
   is not complete. It says `"accepted": false` and names the
   [layer check](../crates/llm/testdata/glimmer/nvfp4_lora_layers_v1.md#1-what-it-replaces-and-disclosure)
@@ -167,7 +167,7 @@ After the dedicated native proofs succeed, the coordinator copies
 `release/glimmer-evidence.json` to a task-owned path outside the checkout.
 Set `CANDIDATE_EVIDENCE` to that file. Edit only `qualifications`,
 `older_mac_proofs`, for the W4A8 modes, and on MLX the W4A16 modes, `step_proofs` and `attention_proofs`, and for LoRA on CUDA
-`mixed-bf16kv` and on the four builds of the LoRA layer check `layer_proofs` in the copy.
+`mixed-bf16kv` and on the four builds of the LoRA layer check `layer_proofs` and `attention_proofs` in the copy.
 Keep the source checkout clean and supply an Actions read token in `GH_TOKEN`.
 
 ```sh

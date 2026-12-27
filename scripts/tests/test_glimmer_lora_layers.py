@@ -435,6 +435,16 @@ class Synthetic(unittest.TestCase):
             path.write_bytes(self.child.raw(self.torch.tensor([math.inf])) + data[4:])
             with self.assertRaisesRegex(ValueError, 'nonfinite capture: short.3.up.h'):
                 self.check.verify_finite(kind, self.q, folder, 'full')
+            path.write_bytes(data)
+            # The scale of the head is FP16. Its infinity is a finite BF16 value.
+            scale = folder / 'short.head.scale'
+            good, infinity = scale.read_bytes(), self.torch.tensor([math.inf], dtype=self.torch.float16)
+            self.assertTrue(self.torch.frombuffer(bytearray(self.child.raw(infinity)), dtype=self.torch.bfloat16).isfinite().all())
+            scale.write_bytes(self.child.raw(infinity) + good[2:])
+            with self.assertRaisesRegex(ValueError, 'nonfinite capture: short.head.scale'):
+                self.check.verify_finite(kind, self.q, folder, 'full')
+            scale.write_bytes(good)
+            self.check.verify_finite(kind, self.q, folder, 'full')
             path.write_bytes(data[:-4])
             with self.assertRaisesRegex(ValueError, 'wrong-sized'):
                 self.check.verify_files(kind, folder, 'full')
