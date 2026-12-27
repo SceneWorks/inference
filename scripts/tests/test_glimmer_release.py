@@ -845,7 +845,11 @@ class GlimmerReleaseTests(unittest.TestCase):
             moved = (build, adapter) == ("mlx_q8", True)
             verify(**(dict(q8_drift_limit=LIMITED) if moved else {}))
             wrong = [{}, dict(q8_drift_limit=LIMITED | dict(limits=dict(LIMITED["limits"], max_relative_rmse=.2))),
-                     dict(q8_drift_limit=LIMITED | dict(limited="native"))]
+                     dict(q8_drift_limit=LIMITED | dict(limited="native")),
+                     dict(q8_drift_limit=LIMITED | dict(limited=dict(LIMITED["limited"], projections=LIMITED["limited"]["taps"]))),
+                     # The value of the first wording, which limited the FP32 output at every matrix.
+                     dict(q8_drift_limit=dict(rule="glimmer-lora-q8-draft-rules-v1", limited="fp32-output-of-the-adapted-q8-reference",
+                                              against="adapted-bf16-reference", native="recorded", limits=LIMITED["limits"]))]
             for change in wrong if moved else [dict(q8_drift_limit=LIMITED)]:
                 with self.subTest((backend, build, adapter, draft, change)), self.assertRaisesRegex(ValueError, "wrong Q8 drift limit"):
                     verify(**change)

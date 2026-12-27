@@ -193,6 +193,6 @@ The whole-model rows and the generation checks keep their own limits.
 
 ## Q8 with an adapter on MLX
 
-The relative RMSE limit of 0.1 and the cosine distance limit of 0.005 against adapted BF16 apply to the FP32 output of the sealed
-adapted Q8 reference. The native drift is recorded and printed. All other checks of the native output stay, above all those against its Q8 reference.
-The receipt names the limited quantity in `q8_drift_limit`. See [lora_q8_draft_rules_v1.md](lora_q8_draft_rules_v1.md), section A.
+For the logits and taps, the relative RMSE limit of 0.1 and the cosine distance limit of 0.005 against adapted BF16 apply to the FP32 output of the
+sealed adapted Q8 reference, and the native drift is recorded and printed. For the image and video projections they apply to the native output, and the FP32 drift is recorded and printed.
+All other checks of the native output stay, above all those against its Q8 reference. The receipt names the limited outputs in `q8_drift_limit`. See [lora_q8_draft_rules_v1.md](lora_q8_draft_rules_v1.md), section A.
