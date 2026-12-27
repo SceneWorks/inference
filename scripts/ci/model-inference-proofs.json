@@ -66786,7 +66786,7 @@
     "device_witness": "Actual learned CUDA tensor boundaries of the completed renders.",
     "output_contract": "Local 1024x1024 eight-step Turbo edits finish on a region, resident and sequential, with one and two references and as a batch; a whole-scene edit equals the ordinary edit. Every pixel outside a region equals the source. Retain the PNGs; exact BODY and DEVICE.",
     "output_artifacts": [
-      "turbo-resident-region-0.png",
+      "turbo-region-0.png",
       "turbo-ordinary-0.png",
       "turbo-warm-region-0.png",
       "turbo-batch-0.png",
@@ -66794,7 +66794,8 @@
       "turbo-two-references-0.png",
       "turbo-scene-ordinary-0.png",
       "turbo-scene-region-0.png",
-      "turbo-sequential-region-0.png"
+      "turbo-sequential-region-0.png",
+      "turbo-sequential-two-references-0.png"
     ],
     "input_contract": {
       "fixture_kind": "external",

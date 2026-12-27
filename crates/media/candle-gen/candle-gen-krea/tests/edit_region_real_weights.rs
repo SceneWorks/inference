@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use candle_gen::gen_core::{
-    AdapterKind, AdapterSpec, Conditioning, EditRegionReport, EditRegionSpec, GenerationOutput,
-    GenerationRequest, Generator, Image, LoadSpec, OffloadPolicy, WeightsSource, WholeFrameReason,
+    AdapterKind, AdapterSpec, Conditioning, EditRegionReport, EditRegionSpec, GenerationMemory,
+    GenerationOutput, GenerationRequest, Generator, Image, LoadSpec, WeightsSource,
+    WholeFrameReason,
 };
 use candle_gen::testkit::{cuda_mempool_used_high_bytes, reset_cuda_mempool_high_water};
 
@@ -69,6 +70,7 @@ struct Rendered {
     images: Vec<Image>,
     regions: Vec<EditRegionReport>,
     seconds: f64,
+    peak: u64,
 }
 
 fn render(name: &str, generator: &dyn Generator, request: &GenerationRequest) -> Rendered {
@@ -83,9 +85,9 @@ fn render(name: &str, generator: &dyn Generator, request: &GenerationRequest) ->
     let Some(GenerationOutput::Images(images)) = report.output else {
         panic!("{name}: expected images");
     };
+    let peak = cuda_mempool_used_high_bytes(0).expect("the CUDA pool reports its peak");
     println!(
-        "{name}: {seconds:.1} s, peak {:?} bytes, {:?}",
-        cuda_mempool_used_high_bytes(0),
+        "{name}: {seconds:.1} s, peak {peak} bytes, {:?}",
         report.edit_regions
     );
     assert_eq!(images.len(), request.count as usize);
@@ -96,6 +98,7 @@ fn render(name: &str, generator: &dyn Generator, request: &GenerationRequest) ->
         images,
         regions: report.edit_regions,
         seconds,
+        peak,
     }
 }
 
@@ -142,72 +145,76 @@ fn assert_regions(name: &str, rendered: &Rendered, source: &Image) {
 fn turbo_edits_finish_on_their_region() {
     let source = source();
     let local = request(LOCAL, vec![source.clone()]);
-    let mut finished = Vec::new();
-    for (name, policy) in [
-        ("resident", OffloadPolicy::Resident),
-        ("sequential", OffloadPolicy::Sequential),
+    let pair = request(LOCAL, vec![source.clone(), photograph(0, 700, 1500)]);
+    let load = || {
+        candle_gen_krea::load_turbo_edit(&tier("KREA_TURBO_DIR")).expect("load Krea 2 Turbo Edit")
+    };
+
+    let resident = load();
+    let first = render("turbo-region", resident.as_ref(), &with_region(&local));
+    assert_regions("resident", &first, &source);
+    let ordinary = render("turbo-ordinary", resident.as_ref(), &local);
+    assert!(ordinary.regions.is_empty());
+    // The first render also paid for the load.
+    let warm = render("turbo-warm-region", resident.as_ref(), &with_region(&local));
+    assert_eq!(warm.images[0].pixels, first.images[0].pixels);
+    println!("turbo speedup: {:.2}x", ordinary.seconds / warm.seconds);
+
+    let mut batch = with_region(&local);
+    batch.count = 2;
+    let batch = render("turbo-batch", resident.as_ref(), &batch);
+    assert_regions("batch", &batch, &source);
+    assert_eq!(batch.images[0].pixels, first.images[0].pixels);
+
+    let both = render(
+        "turbo-two-references",
+        resident.as_ref(),
+        &with_region(&pair),
+    );
+    assert_regions("two references", &both, &source);
+
+    let scene = request(WHOLE_SCENE, vec![source.clone()]);
+    let whole = render("turbo-scene-ordinary", resident.as_ref(), &scene);
+    let fallback = render(
+        "turbo-scene-region",
+        resident.as_ref(),
+        &with_region(&scene),
+    );
+    assert!(
+        matches!(
+            fallback.regions[..],
+            [EditRegionReport::WholeFrame {
+                reason: WholeFrameReason::RegionTooLarge,
+                ..
+            }]
+        ),
+        "{:?}",
+        fallback.regions
+    );
+    assert_eq!(
+        fallback.images[0].pixels, whole.images[0].pixels,
+        "the fallback is the ordinary edit"
+    );
+    drop(resident);
+
+    // The request, not the load, asks for sequential residency: the text encoder leaves before the
+    // transformer loads, which the lower peak shows.
+    let sequential = load();
+    for (name, request, expected) in [
+        ("turbo-sequential-region", &local, &first),
+        ("turbo-sequential-two-references", &pair, &both),
     ] {
-        let spec = tier("KREA_TURBO_DIR").with_offload_policy(policy);
-        let generator = candle_gen_krea::load_turbo_edit(&spec).expect("load Krea 2 Turbo Edit");
-        let region = render(
-            &format!("turbo-{name}-region"),
-            generator.as_ref(),
-            &with_region(&local),
-        );
-        assert_regions(name, &region, &source);
-        finished.push(region.images[0].pixels.clone());
-        if policy == OffloadPolicy::Sequential {
-            continue;
-        }
-
-        let ordinary = render("turbo-ordinary", generator.as_ref(), &local);
-        assert!(ordinary.regions.is_empty());
-        // The first render also paid for the load.
-        let warm = render(
-            "turbo-warm-region",
-            generator.as_ref(),
-            &with_region(&local),
-        );
-        assert_eq!(warm.images[0].pixels, finished[0]);
-        println!("turbo speedup: {:.2}x", ordinary.seconds / warm.seconds);
-
-        let mut batch = with_region(&local);
-        batch.count = 2;
-        let batch = render("turbo-batch", generator.as_ref(), &batch);
-        assert_regions("batch", &batch, &source);
-        assert_eq!(batch.images[0].pixels, finished[0]);
-
-        let both = with_region(&request(
-            LOCAL,
-            vec![source.clone(), photograph(0, 700, 1500)],
-        ));
-        let both = render("turbo-two-references", generator.as_ref(), &both);
-        assert_regions("two references", &both, &source);
-
-        let scene = request(WHOLE_SCENE, vec![source.clone()]);
-        let ordinary = render("turbo-scene-ordinary", generator.as_ref(), &scene);
-        let fallback = render(
-            "turbo-scene-region",
-            generator.as_ref(),
-            &with_region(&scene),
-        );
-        assert!(
-            matches!(
-                fallback.regions[..],
-                [EditRegionReport::WholeFrame {
-                    reason: WholeFrameReason::RegionTooLarge,
-                    ..
-                }]
-            ),
-            "{:?}",
-            fallback.regions
-        );
-        assert_eq!(
-            fallback.images[0].pixels, ordinary.images[0].pixels,
-            "the fallback is the ordinary edit"
-        );
+        let mut staged = with_region(request);
+        staged.memory = Some(GenerationMemory {
+            stage_residency: true,
+            ..Default::default()
+        });
+        let staged = render(name, sequential.as_ref(), &staged);
+        assert_regions(name, &staged, &source);
+        assert_eq!(staged.regions, expected.regions, "{name}");
+        assert_eq!(staged.images[0].pixels, expected.images[0].pixels, "{name}");
+        assert!(staged.peak < expected.peak, "{name}: not sequential");
     }
-    assert_eq!(finished[0], finished[1], "both residencies agree");
     println!("\nMODEL_INFERENCE_BODY_COMPLETED edit_region_real_weights::turbo_edits_finish_on_their_region");
 }
 
