@@ -3,6 +3,8 @@
 Status: in force only once `lora_layers_v1.lock.json` holds the hashes of this document and its code. The controller refuses to grade without that file, or after a listed file changed.
 Until then no native result may be graded with it.
 
+The owner approved the exception in section 4 ("A kind that only the other adapter had to refuse") on 2026-12-27, after run 52125771618 and before any run was graded with it.
+
 The code is `scripts/ci/glimmer_lora_layers.py` (tables, adapter files, lock, verdict), `glimmer_lora_layers_steps.py` (arithmetic) and `glimmer_lora_layers_native.py` (controller).
 It reuses two locked checks: `nvfp4_lora_layers_v1.md` for the adapter, and `quant_native.md` ("Candle W4A8 step check on identical inputs") for every other step. `pass_rules_v3.md` does not change.
 
@@ -109,7 +111,24 @@ A projection with one extra BF16 rounding changes many values by one step, but s
 **A refusal is required where the predicted share is more than twice the permitted share.** The factor 2 covers the error of the prediction. On random operands of the real widths (CPU, `y` as large as `norm(p)`) `weight-fp32` changed 38% to 44% of the values and the prediction said 41% to 47%;
 `partial-bf16` changed 65% to 83% (predicted 78% to 100%), `activation-int8` 90% to 98% (predicted 100%). The permitted share was 3% to 7% on MLX and 6% to 19% on CUDA. Correct products changed at most 0.1%, and a chain that truncates every sum toward zero 1.6%.
 
-Every kind of broken version needs **at least one place where it is required**, for each adapter, projection and row group. If one has none, the check fails. So the exemption cannot hide a kind. The report lists every exempt place.
+Every kind of broken version needs **at least one place where it is required**, for each adapter, projection and row group. If one has none, the check fails, with the one exception below. So the exemption cannot hide a kind. The report lists every exempt place.
+
+**A kind that only the other adapter had to refuse.** A broken version of the table above that has no required place for one adapter, projection and row group also counts as covered if both hold:
+
+1. this broken version was in fact refused at every place of that adapter, projection and row group, and
+2. the other adapter has a required place for the same broken version, projection and row group.
+
+Otherwise the check still fails. The output head counts as a projection here. A required place must still refuse, and the factor 2, the bounds, the counts and the predictions do not change.
+The verdict (`covered`) and the job summary list each kind that is covered this way. The factor roundings of section 6 (`a-bf16`, `a-tf32`) have no such exception: only the full adapter has them.
+
+**Disclosure.** This exception was written after run 52125771618 (W4A16 with Q4 K/V, CUDA, source `601ac9555`) had failed, and because of it. It is not a blind prediction. No bound was refused there, and no other failure was reported.
+
+- The full adapter has one prompt place of the output head: case `short`, row 0-1. `scale-bf16` and `weight-fp32` had no required place there. The predicted share of both was 0.0538. More than 0.0566 was needed, twice the permitted 0.0283 (5,718 of 202,048 values).
+- Both were refused there anyway: `scale-bf16` changed 20,773 values and `weight-fp32` 11,703. The native build differed in 1 of the 202,048 values.
+- The fixture adapter has seven such places. Two of them, in the cases `long` and `window`, required both refusals, and all seven refused both.
+- Condition 1 uses the result of the broken version, which the rule above does not. It does not use the native output of the graded step. Like the predictions, it uses the captured native operands.
+- **Reach.** The exception was written for two kinds at one place of the output head. It applies to all four components, to every rounding kind that both adapters have, to every projection and the output head, and in both directions between the adapters.
+  "Every place" in condition 1 can be a single place, as it was there.
 
 ## 5. The adapter
 
@@ -216,13 +235,14 @@ A nonfinite operand or broken value stops the check.
 - Precision that is lost inside MLX's own matrix product of prompt rows, after it has received the FP32 factors (section 5). It may keep 10 fraction bits there. A kernel that kept only the 7 of BF16 could pass as well.
   The check of the factors covers the targets and cases of section 7 only.
 - Projection rounding defects that change fewer values than the permitted count.
+- Whether the prediction of section 4 would have required the refusal of a kind that is covered by the exception there. Its refusal was then observed with that adapter, and predicted only with the other.
 - `alpha/r` at a rank 1 target. The results are identical. The full adapter covers it.
 - How cuBLAS adds packed products. Section 3 assumes errors of at most `2U` per addition.
 - How Apple's `matmul2d` adds 16 BF16 products on an M5. Section 3 assumes FP32 sums there, as the approved W4A16 check on MLX does.
 
 ## 9. Result, and what happens after a refusal
 
-A component passes only if every step passes with both adapters, every broken version is refused as sections 4 to 6 say, and the captured and the plain run agree. A completed run publishes its report whether it passes or not.
+A component passes only if every step passes with both adapters, every broken version is refused as sections 4 to 6 say, and the captured and the plain run agree. The result names each kind that passes only by the exception of section 4. A completed run publishes its report whether it passes or not.
 
 After a refusal the result stands and is published. Running the same source again does not change it. It closes in one of two ways: a defect in the native code is found, explained by the refused step, fixed and reviewed; or a new version of this document is reviewed and locked.
 If the only failure is a broken version that was accepted, native code is not shown to be wrong, but the component does not pass either.
@@ -238,3 +258,5 @@ A run that stopped before it graded any value may be repeated, with the cause re
   - An infinite activation scale of the output head is refused. The code read this FP16 value as BF16, where it looks finite.
   - MLX: the factors that both products multiply must be FP32 and equal (section 5).
   - No bound, count, row, case or broken version changed.
+- 2026-12-27: added the exception of section 4 for a kind that only the other adapter had to refuse, and locked again. The owner approved it on this day, after run 52125771618 and before any run was graded with it. No bound, count, prediction, row, case or broken version changed.
+  **Every component needs a new run under the new lock.** Run 52125771618 keeps its refusal under the version it ran with. Run 52123308664 (BF16, CUDA) was accepted under the old lock, so it is not evidence for this version either.

@@ -49,7 +49,7 @@ class Tables(unittest.TestCase):
         if place:
             row = report[adapter][place] = json.loads(json.dumps(report[adapter][place]))
             change(row)
-        return tables.verdict(kind, report)
+        return tables.verdict(kind, report)[:2]
 
     def test_scope(self):
         self.assertEqual(sorted(tables.COMPONENTS), [
@@ -127,14 +127,76 @@ class Tables(unittest.TestCase):
         self.assertEqual((found, len(exempt)), ([], 1))
         self.assertTrue(exempt[0].endswith(', accepted'))
         self.assertEqual(tables.exemptions(exempt), {'full': {'weight-fp32': [0, 1]}})
-        # Exempt everywhere: the kind itself was then never tested.
+        # Exempt and accepted everywhere: the kind itself was then never tested.
         report = json.loads(json.dumps(self.reports['candle-cuda W4A16']))
         for name, row in report['full'].items():
             if not name.endswith(' pack') and 'up' in row['rounding']:
                 row['rounding']['up']['predicted']['weight-fp32'] = 0
-        found, _ = tables.verdict(CUDA, report)
+                row['rounding']['up']['controls']['weight-fp32'] = 0
+        found, _, _ = tables.verdict(CUDA, report)
         self.assertEqual({line.split(': ')[0] for line in found}, {nvfp4.UNMET.split(': ')[0]})
         self.assertEqual(len(found), 2)  # Prompt rows and one-token rows.
+
+    def without(self, *cells, control='scale-bf16', key='head', group=tables.ROWS[0]):
+        """A report whose operands require `control` nowhere, except as `cells` say: {(adapter, place): (share, count)}."""
+        cells, report = dict(cells), json.loads(json.dumps(self.reports['candle-cuda W4A16']))
+        prompts = {name: nvfp4.prompt(case) for name, case in steps.frozen().items()}
+        for adapter, places in report.items():
+            for place, row in places.items():
+                if key in row['rounding'] and tables.row_group(place, prompts) == group:
+                    share, count = cells.pop((adapter, place), (0, None))
+                    row['rounding'][key]['predicted'][control] = share
+                    if count is not None:
+                        row['rounding'][key]['controls'][control] = count
+        self.assertEqual(cells, {})
+        return tables.verdict(CUDA, report)
+
+    def test_a_kind_that_only_the_other_adapter_requires_is_covered_if_it_was_refused_everywhere(self):
+        full, fixture, permitted = ('full', 'short head 0-1'), ('fixture', 'long head 0-1'), tables.VOCABULARY//20
+        missing = [f'{nvfp4.UNMET}{adapter} scale-bf16 head prompt rows' for adapter in ('fixture', 'full')]
+        required, exempt = (.4, None), (0, None)
+        found, _, covered = self.without((fixture, required))
+        self.assertEqual((found, covered), ([], ['full scale-bf16 head prompt rows: refused at all 1 places, required only with the other adapter']))
+        # The other way round, with seven places.
+        found, _, covered = self.without((full, required))
+        self.assertEqual((found, covered), ([], ['fixture scale-bf16 head prompt rows: refused at all 7 places, required only with the other adapter']))
+        # One exempt place accepted the broken version.
+        self.assertEqual(self.without((fixture, required), (full, (0, permitted)))[::2], ([missing[1]], []))
+        for place in ('short head 0-1', 'video head 0-1'):
+            self.assertEqual(self.without((full, required), (('fixture', place), (0, permitted)))[::2], ([missing[0]], []))
+        # The other adapter does not require it either.
+        self.assertEqual(self.without((full, exempt))[::2], (missing, []))
+        # A required place that accepts fails, although it is no reason to refuse the kind of the other adapter.
+        found, _, _ = self.without((fixture, (.4, permitted)))
+        self.assertEqual(len(found), 1)
+        self.assertTrue(found[0].startswith('accepted fixture long head 0-1 rounding head scale-bf16'))
+        # Both adapters require it: nothing to cover.
+        self.assertEqual(self.without((full, required), (fixture, required))[::2], ([], []))
+
+    def test_only_the_same_defect_projection_and_row_group_covers_a_kind(self):
+        required = {('fixture', 'weight-fp32', 'head', tables.ROWS[0]): True, ('fixture', 'scale-bf16', 'up', tables.ROWS[0]): True,
+                    ('fixture', 'scale-bf16', 'head', tables.ROWS[1]): True}
+        kind = ('full', 'scale-bf16', 'head', tables.ROWS[0])
+        self.assertFalse(tables.elsewhere(kind, required | {kind: False}))
+        other = ('full', 'weight-fp32', 'up', tables.ROWS[0])
+        self.assertFalse(tables.elsewhere(other, required | {other: False}))
+        self.assertTrue(tables.elsewhere(kind, required | {kind: False, ('fixture', *kind[1:]): True}))
+        self.assertFalse(tables.elsewhere(kind, required | {kind: True, ('fixture', *kind[1:]): True}))
+        # Only the fixture has the extra adapter, and only the full adapter the rounded factors.
+        report = json.loads(json.dumps(self.reports['candle-cuda W4A16']))
+        for row in report['fixture'].values():
+            if 'extra-adapter' in row['rounding'].get('down', dict(predicted={}))['predicted']:
+                row['rounding']['down']['predicted']['extra-adapter'] = 0
+        for row in report['full'].values():
+            for name in row['moved']:
+                if name.startswith('a-bf16.'):
+                    row['moved'][name][0], row['moved'][name][2] = 0, .5
+        found, _, covered = tables.verdict(CUDA, report)
+        self.assertEqual((found, covered), ([nvfp4.UNMET + name for name in (
+            'fixture extra-adapter down one-token rows', 'fixture extra-adapter down prompt rows',
+            'full a-bf16 one-token rows', 'full a-bf16 prompt rows')], []))
+        # The factor roundings name no projection, so a required place elsewhere would not count.
+        self.assertFalse(tables.elsewhere(('full', 'a-bf16', tables.ROWS[0]), {('full', 'a-bf16', tables.ROWS[0]): False, ('fixture', 'a-bf16', tables.ROWS[0]): True}))
 
     def test_mlx_prompt_rows_hide_only_the_named_factor_roundings(self):
         prompt, token = 'short 30 153-156', 'short 30 156-161'
@@ -336,8 +398,9 @@ class Synthetic(unittest.TestCase):
                     result = native.grade(self.q, self.child.bf16, self.check, document, None, dict.fromkeys(tables.ADAPTERS), captures)
                 for adapter in tables.ADAPTERS:
                     self.assertEqual(set(result['files'][adapter]), set(tables.sizes(kind, adapter)))
-                found, exempt = tables.verdict(kind, json.loads(json.dumps(result['places'], allow_nan=False)))
+                found, exempt, covered = tables.verdict(kind, json.loads(json.dumps(result['places'], allow_nan=False)))
                 self.assertEqual(found, [], '\n'.join(found[:20]))
+                self.assertEqual(covered, [])
                 print(name, 'exempt', len(exempt), tables.exemptions(exempt), file=sys.stderr)
 
     def test_the_child_reads_adapter_factors_and_bf16_shards(self):

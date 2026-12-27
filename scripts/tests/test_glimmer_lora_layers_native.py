@@ -382,6 +382,16 @@ class Check(unittest.TestCase):
             self.assertEqual((verdict['accepted'], len(verdict['failures'])), (False, 1))
             self.assertIn(place + ' o.residual', verdict['failures'][0])
 
+    def test_the_verdict_and_the_summary_list_a_kind_that_only_the_other_adapter_requires(self):
+        document = next(value for value in self.documents.values() if value['request']['mode'] == 'w4a16-q4kv')
+        kind, report = tables.component(document['request']), self.report(document)
+        self.assertNotIn('exception of section 4', check.summary(document, check.judge(kind, report, report['plan_sha256'], kind.backend)))
+        report['places']['full']['short head 0-1']['rounding']['head']['predicted']['scale-bf16'] = 0
+        verdict = check.judge(kind, report, report['plan_sha256'], kind.backend)
+        line = 'full scale-bf16 head prompt rows: refused at all 1 places, required only with the other adapter'
+        self.assertEqual((verdict['accepted'], verdict['covered']), (True, [line]))
+        self.assertIn(f'Covered only by the exception of section 4:\n\n- {line}\n', check.summary(document, verdict))
+
     def argv(self, document):
         if document['request']['backend'] == 'mlx':
             root, separator, python = '/t', '/', '/t/venv/bin/python'
@@ -442,7 +452,7 @@ class Check(unittest.TestCase):
             with self.subTest(scope=scope), self.guards() as loaded:
                 self.assertTrue(check.validate(document, good, 7, 1)['accepted'])
                 self.assertEqual(loaded.call_args.kwargs, dict(generated=good['grading']['argv'][6]))
-                for change in (dict(accepted=False), dict(accepted=1), dict(failures=['x']), dict(exempt=['x']), dict(run_id=8), dict(source={}), dict(extra=1),
+                for change in (dict(accepted=False), dict(accepted=1), dict(failures=['x']), dict(covered=['x']), dict(exempt=['x']), dict(run_id=8), dict(source={}), dict(extra=1),
                                dict(plan_sha256='0'), dict(executable_sha256='x'), dict(discovery_argv=[]), dict(body_argv=[]), dict(compiled=dict(executable='/x', features=[])),
                                dict(toolchain=dict(declaration_sha256='0')), dict(execution=dict(good['execution'], body_completed=0)),
                                dict(execution=dict(good['execution'], actual_devices=['cpu']))):
