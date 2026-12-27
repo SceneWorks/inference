@@ -8,6 +8,7 @@
 use std::cell::{Cell, RefCell};
 
 use candle_gen::candle_core::{DType, Tensor};
+use candle_gen::gen_core::imageops::resize_bicubic_u8;
 use candle_gen::gen_core::sampling::{
     canonical_solver_or_euler, step_index_for_eval, ModelSampling, SolverRunState,
     TimestepConvention,
@@ -100,7 +101,7 @@ pub(crate) fn render_region<C>(
     let (scene, others) = sources
         .split_first()
         .ok_or_else(|| CandleError::Msg("krea edit region: a source image is required".into()))?;
-    let source = fit_source(scene, width, height)?;
+    let source = fit_source(scene, width, height, resize_bicubic_u8)?;
     let solver = canonical_solver_or_euler(sampler);
 
     let prediction: RefCell<Option<Tensor>> = RefCell::new(None);
@@ -157,7 +158,12 @@ pub(crate) fn render_region<C>(
         let crop = crop_image(&source, &region.bounds)?;
         let mut references = vec![encode(&crop)?];
         for other in others {
-            references.push(encode(&fit_reference(other, crop.width, crop.height)?)?);
+            references.push(encode(&fit_reference(
+                other,
+                crop.width,
+                crop.height,
+                resize_bicubic_u8,
+            )?)?);
         }
         let latent = crop_latent(latents, &region.bounds)?;
         let conditioning = (model.condition)((crop.width, crop.height), &references)?;

@@ -16,6 +16,13 @@ const EDIT: RegionBox = RegionBox {
     x1: 232,
     y1: 220,
 };
+/// The square a second image of a batch changes.
+const ELSEWHERE: RegionBox = RegionBox {
+    x0: 16,
+    y0: 24,
+    x1: 80,
+    y1: 96,
+};
 
 fn picture(width: u32, height: u32) -> Image {
     let pixels = (0..height)
@@ -29,7 +36,10 @@ fn picture(width: u32, height: u32) -> Image {
 }
 
 fn painted(bounds: RegionBox) -> Image {
-    let mut image = picture(WIDTH, HEIGHT);
+    painted_over(picture(WIDTH, HEIGHT), bounds)
+}
+
+fn painted_over(mut image: Image, bounds: RegionBox) -> Image {
     for y in bounds.y0..bounds.y1 {
         for x in bounds.x0..bounds.x1 {
             let at = (y * WIDTH as usize + x) * 3;
@@ -111,7 +121,7 @@ type Rendered = Result<(Image, EditRegionReport)>;
 
 impl Case<'_> {
     fn whole_scene(&self) -> Tensor {
-        encode(&fit_source(&self.sources[0], WIDTH, HEIGHT).unwrap()).unwrap()
+        encode(&fit_source(&self.sources[0], WIDTH, HEIGHT, resize_bicubic_u8).unwrap()).unwrap()
     }
 
     fn render(
@@ -240,6 +250,59 @@ fn a_local_edit_finishes_on_its_region_and_leaves_the_rest_of_the_source() {
     let size = (bounds.width() as u32, bounds.height() as u32);
     assert_eq!(seen.encoded, [size]);
     assert_eq!(seen.conditioned, Some(size));
+}
+
+/// A source of another size is kept exactly as the whole-frame edit encodes it.
+#[test]
+fn the_kept_pixels_are_the_ones_the_model_saw() {
+    let mut source = picture(700, 520);
+    for (at, value) in source.pixels.iter_mut().enumerate() {
+        *value = value.wrapping_add((at * 37 % 61) as u8);
+    }
+    let encoded = crate::pipeline::image_to_pixels(&source, WIDTH, HEIGHT, &Device::Cpu).unwrap();
+    let seen = values(&encoded.squeeze(0).unwrap().permute((1, 2, 0)).unwrap());
+    let seen: Vec<u8> = seen
+        .iter()
+        .map(|v| ((v + 1.0) * 127.5).round() as u8)
+        .collect();
+    let case = Case {
+        prediction: painted_over(
+            Image {
+                width: WIDTH,
+                height: HEIGHT,
+                pixels: seen.clone(),
+            },
+            EDIT,
+        ),
+        sources: vec![source],
+        ..Case::default()
+    };
+    let (image, report) = case.run().0.unwrap();
+    let bounds = region(report);
+    for (at, (got, want)) in image.pixels.iter().zip(&seen).enumerate() {
+        let (x, y) = (at / 3 % WIDTH as usize, at / 3 / WIDTH as usize);
+        let inside = (bounds.x0..bounds.x1).contains(&x) && (bounds.y0..bounds.y1).contains(&y);
+        assert!(inside || got == want, "({x}, {y}): {got} vs {want}");
+    }
+}
+
+/// Each image of a batch finds its own region, and one leaves nothing behind for the next.
+#[test]
+fn each_image_of_a_batch_finds_its_own_region() {
+    let first = Case::default();
+    let second = Case {
+        prediction: painted(ELSEWHERE),
+        ..Case::default()
+    };
+    let render = |case: &Case<'_>| {
+        let (rendered, seen) = case.run();
+        let latent = values(seen.finished().unwrap());
+        (region(rendered.unwrap().1), latent)
+    };
+    let batch = [render(&first), render(&second)];
+    assert_ne!(batch[0].0, batch[1].0);
+    assert!(batch[1].0.x0 <= ELSEWHERE.x0 && batch[1].0.x1 >= ELSEWHERE.x1);
+    assert_eq!(batch[0], render(&first));
 }
 
 #[test]

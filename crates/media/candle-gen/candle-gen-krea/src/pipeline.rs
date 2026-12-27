@@ -3382,7 +3382,12 @@ fn encode_vision(
 /// One RGB8 [`Image`] (HWC, `[0, 255]`) resized to `(target_w, target_h)` → the VAE input tensor
 /// `[1, 3, H, W]` in `[-1, 1]` (f32, on `device`). BICUBIC resample (gen-core's PIL-exact
 /// [`resize_bicubic_u8`], the same used by the vision preprocess), then `(x/255)·2 − 1`.
-fn image_to_pixels(im: &Image, target_w: u32, target_h: u32, device: &Device) -> Result<Tensor> {
+pub(crate) fn image_to_pixels(
+    im: &Image,
+    target_w: u32,
+    target_h: u32,
+    device: &Device,
+) -> Result<Tensor> {
     let (w, h) = (target_w as usize, target_h as usize);
     if im.pixels.len()
         != candle_gen::gen_core::imageops::checked_image_buffer_len(

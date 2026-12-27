@@ -112,7 +112,7 @@ type Velocity<'a, C> = &'a dyn Fn(&Array, f32, usize, Option<&C>) -> Result<Arra
 
 impl Case<'_> {
     fn whole_scene(&self) -> Array {
-        encode(&fit_source(&self.sources[0], WIDTH, HEIGHT).unwrap()).unwrap()
+        encode(&fit_source(&self.sources[0], WIDTH, HEIGHT, resize_lanczos_u8).unwrap()).unwrap()
     }
 
     fn noise(&self) -> Array {

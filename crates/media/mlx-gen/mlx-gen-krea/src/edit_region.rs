@@ -12,6 +12,7 @@ use gen_core_family::krea_edit_region::{
 };
 use mlx_gen::attention::slice_axis;
 use mlx_gen::exec_policy::{materialize, materialize_all};
+use mlx_gen::gen_core::imageops::resize_lanczos_u8;
 use mlx_gen::gen_core::sampling::{
     canonical_solver_or_euler, step_index_for_eval, SolverRunState, TimestepConvention,
 };
@@ -191,7 +192,7 @@ pub(crate) fn render_region<C>(
     let (scene, others) = sources
         .split_first()
         .ok_or_else(|| Error::Msg("krea edit region: a source image is required".into()))?;
-    let source = fit_source(scene, width, height)?;
+    let source = fit_source(scene, width, height, resize_lanczos_u8)?;
     let solver = canonical_solver_or_euler(sampler);
     let previews = KreaPreview::new(preview, sigmas);
 
@@ -259,7 +260,12 @@ pub(crate) fn render_region<C>(
         let crop = crop_image(&source, &region.bounds)?;
         let mut references = vec![encode(&crop)?];
         for other in others {
-            references.push(encode(&fit_reference(other, crop.width, crop.height)?)?);
+            references.push(encode(&fit_reference(
+                other,
+                crop.width,
+                crop.height,
+                resize_lanczos_u8,
+            )?)?);
         }
         let latent = crop_latent(latents, &region.bounds)?;
         let conditioning = (model.condition)(&latent, &references)?;

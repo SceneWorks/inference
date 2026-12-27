@@ -2,7 +2,7 @@
 //! adds to the paste-back.
 
 use super::*;
-use gen_core::imageops::resize_bicubic_u8;
+use gen_core::imageops::{resize_bicubic_u8, resize_lanczos_u8};
 
 /// Smooth, deterministic colour variation with no flat areas and no hard edges.
 fn scene(width: usize, height: usize, seed: u32) -> Image {
@@ -244,7 +244,7 @@ fn a_reference_is_fitted_without_stretching() {
         pixels: vec![90; (width * height * 3) as usize],
     };
     let fitted = |from: (u32, u32), to: (u32, u32)| {
-        let out = fit_reference(&image(from.0, from.1), to.0, to.1).unwrap();
+        let out = fit_reference(&image(from.0, from.1), to.0, to.1, resize_lanczos_u8).unwrap();
         assert_eq!(out.pixels.len(), (out.width * out.height * 3) as usize);
         (out.width, out.height)
     };
@@ -254,5 +254,5 @@ fn a_reference_is_fitted_without_stretching() {
     // Nearly the region's shape: cropped a little to fill it.
     assert_eq!(fitted((1000, 520), (512, 256)), (512, 256));
     assert_eq!(fitted((40, 1000), (256, 256)), (16, 256));
-    assert!(fit_reference(&image(0, 10), 256, 256).is_err());
+    assert!(fit_reference(&image(0, 10), 256, 256, resize_lanczos_u8).is_err());
 }
