@@ -3,7 +3,7 @@
     ".github/requirements/glimmer-mlx-steps-macos-arm64-py312.txt": "c6ccc498300608bd39e3c059823ada4239e5cc1c96fbba96c0fb698864619f48",
     ".github/requirements/real-weights-sensenova-loop-reference-windows-x64-py312.txt": "e33e3adf41b923659ca856eca9146009ea3961c1699bdb5559a1d17cafef11c6",
     "crates/llm/testdata/glimmer/geometry.json": "206d260e0f032d3e3f58543c712a87673c6225c6a3ac900efcebf44355d20c07",
-    "crates/llm/testdata/glimmer/lora_layers_v1.md": "526fa6ce695eff96d892bba4e522e1593fbb01944583828139a7919fd0b66f1b",
+    "crates/llm/testdata/glimmer/lora_layers_v1.md": "a5b9c681b9859ff5da4b3d80436a3b9a77ebe9e1f238cf1783aaddfa93ee2a49",
     "crates/llm/testdata/glimmer/peft/bf16/adapter_config.json": "4f1804c5d3e9dff4742f4a996a53ff740e4d52ede08bdd716e5e45a19bfb357b",
     "crates/llm/testdata/glimmer/peft/bf16/adapter_model.safetensors": "46128ac1725f11313fca3294189117cbb047ebb4e770960e0d748269ded555fb",
     "crates/llm/testdata/glimmer/peft/int4/adapter_config.json": "a7e231da1b25bc11015cf69b4d056fa665460ecc8419818403543fb477662885",

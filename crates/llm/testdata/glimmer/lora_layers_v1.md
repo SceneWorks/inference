@@ -3,7 +3,7 @@
 Status: in force only once `lora_layers_v1.lock.json` holds the hashes of this document and its code. The controller refuses to grade without that file, or after a listed file changed.
 Until then no native result may be graded with it.
 
-**Proposal, not approved by the owner:** the exception in section 4 ("A kind that only the other adapter had to refuse"). This version may not be merged or used for a native result before the owner approves it.
+The owner approved the exception in section 4 ("A kind that only the other adapter had to refuse") on 2026-12-27, after run 52125771618 and before any run was graded with it.
 
 The code is `scripts/ci/glimmer_lora_layers.py` (tables, adapter files, lock, verdict), `glimmer_lora_layers_steps.py` (arithmetic) and `glimmer_lora_layers_native.py` (controller).
 It reuses two locked checks: `nvfp4_lora_layers_v1.md` for the adapter, and `quant_native.md` ("Candle W4A8 step check on identical inputs") for every other step. `pass_rules_v3.md` does not change.
@@ -126,7 +126,9 @@ The verdict (`covered`) and the job summary list each kind that is covered this 
 - The full adapter has one prompt place of the output head: case `short`, row 0-1. `scale-bf16` and `weight-fp32` had no required place there. The predicted share of both was 0.0538. More than 0.0566 was needed, twice the permitted 0.0283 (5,718 of 202,048 values).
 - Both were refused there anyway: `scale-bf16` changed 20,773 values and `weight-fp32` 11,703. The native build differed in 1 of the 202,048 values.
 - The fixture adapter has seven such places. Two of them, in the cases `long` and `window`, required both refusals, and all seven refused both.
-- Condition 1 uses the result of the broken version, which the rule above does not. It uses no native result.
+- Condition 1 uses the result of the broken version, which the rule above does not. It does not use the native output of the graded step. Like the predictions, it uses the captured native operands.
+- **Reach.** The exception was written for two kinds at one place of the output head. It applies to all four components, to every rounding kind that both adapters have, to every projection and the output head, and in both directions between the adapters.
+  "Every place" in condition 1 can be a single place, as it was there.
 
 ## 5. The adapter
 
@@ -256,4 +258,5 @@ A run that stopped before it graded any value may be repeated, with the cause re
   - An infinite activation scale of the output head is refused. The code read this FP16 value as BF16, where it looks finite.
   - MLX: the factors that both products multiply must be FP32 and equal (section 5).
   - No bound, count, row, case or broken version changed.
-- 2026-12-27: proposed after run 52125771618, **not approved by the owner**: the exception of section 4 for a kind that only the other adapter had to refuse. No bound, count, prediction, row, case or broken version changed. Run 52125771618 keeps its refusal under the version it ran with.
+- 2026-12-27: added the exception of section 4 for a kind that only the other adapter had to refuse, and locked again. The owner approved it on this day, after run 52125771618 and before any run was graded with it. No bound, count, prediction, row, case or broken version changed.
+  **Every component needs a new run under the new lock.** Run 52125771618 keeps its refusal under the version it ran with. Run 52123308664 (BF16, CUDA) was accepted under the old lock, so it is not evidence for this version either.
