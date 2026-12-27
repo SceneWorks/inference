@@ -181,23 +181,21 @@ impl Attn {
         let s = x_mod.shape()[1];
         let xw = cast(x_mod, dt)?;
         // qk-RMSNorm over the full dim (before the head split), then RoPE in f32, cast back to dt.
-        let q = rms_norm(&self.q.forward(&xw)?, &self.norm_q, self.eps)?;
-        let k = rms_norm(&self.k.forward(&xw)?, &self.norm_k, self.eps)?;
-        let q = cast(
-            &rope_apply(&f32c(&q.reshape(&[b, s, n, d])?)?, cos, sin)?,
-            dt,
-        )?
-        .transpose_axes(&[0, 2, 1, 3])?;
-        let k = cast(
-            &rope_apply(&f32c(&k.reshape(&[b, s, n, d])?)?, cos, sin)?,
-            dt,
-        )?
-        .transpose_axes(&[0, 2, 1, 3])?;
+        // No `q`/`k` shadowing and no `xw` past here: a bounded budget evaluates inside the attention
+        // call, and full-sequence inputs still bound would stay resident through it.
+        let heads = |proj: &AdaptableLinear, norm: &Array| -> Result<Array> {
+            let y = rms_norm(&proj.forward(&xw)?, norm, self.eps)?;
+            let y = rope_apply(&f32c(&y.reshape(&[b, s, n, d])?)?, cos, sin)?;
+            Ok(cast(&y, dt)?.transpose_axes(&[0, 2, 1, 3])?)
+        };
+        let q = heads(&self.q, &self.norm_q)?;
+        let k = heads(&self.k, &self.norm_k)?;
         let v = self
             .v
             .forward(&xw)?
             .reshape(&[b, s, n, d])?
             .transpose_axes(&[0, 2, 1, 3])?;
+        drop(xw);
         let out = AttentionOp::attend_bhsd(
             &q,
             &k,

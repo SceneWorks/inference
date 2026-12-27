@@ -1588,13 +1588,13 @@ fn selection(prepared: &PreparedWanI2vMemory, strategy: MemoryStrategy) -> Memor
             MemoryStrategy::BoundedAttention => MemoryStrategyParameters {
                 decode_tile_edge: Some(192),
                 decode_overlap: Some(64),
-                attention_chunk_size: Some(ATTENTION_CHUNK_SIZES[0]),
+                attention_chunk_size: Some(prepared.backend.attention_chunk_sizes()[0]),
                 ..Default::default()
             },
             MemoryStrategy::BoundedTransformerResidency => MemoryStrategyParameters {
                 decode_tile_edge: Some(192),
                 decode_overlap: Some(64),
-                attention_chunk_size: Some(ATTENTION_CHUNK_SIZES[0]),
+                attention_chunk_size: Some(prepared.backend.attention_chunk_sizes()[0]),
                 transformer_window_size: Some(TRANSFORMER_WINDOW_SIZES[0]),
                 transformer_window_component: Some(TRANSFORMER_WINDOW_COMPONENTS[0]),
                 ..Default::default()
@@ -2656,5 +2656,26 @@ fn adapted_deferred_load_advertises_bounded_transformer_residency_missing() {
                 route.provider_id()
             );
         }
+    }
+}
+
+/// MLX pays a GPU synchronization per attention chunk and saves nothing by shrinking them, so its
+/// budget must leave a 1280x720x77 A14B request (72,000 tokens, 40 heads) in large chunks.
+#[test]
+fn mlx_attention_budget_keeps_video_chunks_large() {
+    assert_eq!(
+        WanI2vBackend::Candle.attention_chunk_sizes(),
+        ATTENTION_CHUNK_SIZES
+    );
+    for size in WanI2vBackend::Mlx.attention_chunk_sizes() {
+        let rows = gen_core::attention_budget::AttentionBudget::from_score_elements(
+            u64::from(*size),
+            true,
+        )
+        .query_block(1, 40, 72_000, 72_000);
+        assert!(
+            rows >= 256,
+            "{size} leaves only {rows} query rows per chunk"
+        );
     }
 }

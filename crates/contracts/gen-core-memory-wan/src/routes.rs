@@ -146,6 +146,14 @@ impl WanI2vBackend {
         }
     }
 
+    /// Rung 3 score-element budgets this backend accepts.
+    pub(super) fn attention_chunk_sizes(self) -> &'static [u32] {
+        match self {
+            Self::Mlx => MLX_ATTENTION_CHUNK_SIZES,
+            Self::Candle => ATTENTION_CHUNK_SIZES,
+        }
+    }
+
     pub(super) fn realization(self, streamable: bool) -> MemoryBackendRealization {
         match self {
             Self::Mlx => MemoryBackendRealization::MlxMetal {

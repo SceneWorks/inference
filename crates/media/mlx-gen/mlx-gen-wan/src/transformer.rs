@@ -451,16 +451,18 @@ impl SelfAttention {
         let sq = x_q.shape()[1];
         let skv = x_kv.shape()[1];
 
-        let q = rms_norm(&self.q.forward(&xq)?, &self.norm_q, self.eps)?;
-        let k = rms_norm(&self.k.forward(&xkv)?, &self.norm_k, self.eps)?;
+        // A bounded budget evaluates inside the attention call, so any full-sequence input still bound
+        // here would stay resident through it. Keep none: no `q`/`k` shadowing, and drop the casts.
         let q = bf16(&crate::rope::rope_apply(
-            &f32(&q.reshape(&[b, sq, n, d])?)?,
+            &f32(&rms_norm(&self.q.forward(&xq)?, &self.norm_q, self.eps)?
+                .reshape(&[b, sq, n, d])?)?,
             cos_q,
             sin_q,
         )?)?
         .transpose_axes(&[0, 2, 1, 3])?;
         let k = bf16(&crate::rope::rope_apply(
-            &f32(&k.reshape(&[b, skv, n, d])?)?,
+            &f32(&rms_norm(&self.k.forward(&xkv)?, &self.norm_k, self.eps)?
+                .reshape(&[b, skv, n, d])?)?,
             cos_kv,
             sin_kv,
         )?)?
@@ -470,6 +472,7 @@ impl SelfAttention {
             .forward(&xkv)?
             .reshape(&[b, skv, n, d])?
             .transpose_axes(&[0, 2, 1, 3])?;
+        drop((xq, xkv));
 
         let out = sdpa_maybe_checkpoint(&q, &k, &v, self.scale, self.ckpt_sdpa, self.attn_budget)?;
         let out = out

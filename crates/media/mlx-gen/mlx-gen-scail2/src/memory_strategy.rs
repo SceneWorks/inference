@@ -977,7 +977,9 @@ fn static_preset_architecture_facts() -> RouteStaticArchitectureFacts {
 
 const SCAIL2_DECODE_TILE_EDGES: &[u32] = &[384, 320, 256, 192];
 const SCAIL2_DECODE_OVERLAPS: &[u32] = &[64];
-const SCAIL2_ATTENTION_CHUNK_SIZES: &[u32] = &[67_108_864, 16_777_216];
+/// Same trunk and token counts as Wan 14B; see `gen_core_memory_wan::MLX_ATTENTION_CHUNK_SIZES` for
+/// the measurement behind the value.
+pub(crate) const SCAIL2_ATTENTION_CHUNK_SIZES: &[u32] = &[1 << 30];
 const SCAIL2_TRANSFORMER_WINDOW_SIZES: &[u32] = &[1, 2, 4, 8];
 const SCAIL2_TRANSFORMER_WINDOW_COMPONENTS: &[gen_core::TransformerComponent] =
     &[gen_core::TransformerComponent::Dit];
@@ -1911,7 +1913,7 @@ pub(crate) mod tests {
                 stage_residency: Some(true),
                 decode_tile_edge: Some(192),
                 decode_overlap: Some(64),
-                attention_chunk_size: Some(16_777_216),
+                attention_chunk_size: Some(SCAIL2_ATTENTION_CHUNK_SIZES[0]),
                 transformer_window_size: Some(1),
                 transformer_window_component: Some(gen_core::TransformerComponent::Dit),
             };
