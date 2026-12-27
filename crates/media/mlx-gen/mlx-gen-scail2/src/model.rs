@@ -642,7 +642,8 @@ pub struct Scail2Inputs<'a> {
     pub context: &'a Array,
     /// Diffusion timestep.
     pub t: f32,
-    /// `true` = cross-identity replacement (ref H-shift 120), `false` = animation (H-shift 0).
+    /// `true` = cross-identity replacement (ref H-shift 120, video/pose T-shift 0), `false` =
+    /// animation (ref H-shift 0, video/pose T-shift 1).
     pub replace_flag: bool,
     /// NAG on the text cross-attention (SW-7522); `None` is the ordinary forward.
     pub nag: Option<Scail2Nag<'a>>,
@@ -916,12 +917,6 @@ impl Scail2Dit {
         let rope_w = (ww / ps.2 as i32) as usize;
         let ref_length = rope_h * rope_w;
         let seq_length = rope_t * rope_h * rope_w;
-        let h_shift = if inp.replace_flag {
-            cfg.replace_h_shift
-        } else {
-            0
-        };
-        let base_video_shift = 1usize;
 
         // --- patch-embed stems (ref+video share patch_embedding; mask/pose added) ---
         let refvid = concatenate_axis(&[&ref20, &x20], 1)?; // [20, 1+T, H, W]
@@ -942,8 +937,6 @@ impl Scail2Dit {
 
         // --- assemble packed tokens + per-chunk RoPE: [additional_ref | ref | video | pose] ---
         let mut tok_list: Vec<Array> = Vec::new();
-        let mut cos_list: Vec<Array> = Vec::new();
-        let mut sin_list: Vec<Array> = Vec::new();
         let mut addref_count = 0usize;
 
         if let Some(ar) = inp.additional_ref_latent {
@@ -961,47 +954,24 @@ impl Scail2Dit {
                 &self.patch_embedding_mask.forward(&arm_tok.as_dtype(cdt)?)?,
             )?;
             addref_count = ar_n as usize;
-            let (c, s) = self
-                .rope
-                .chunk((addref_count, rope_h, rope_w), (0, h_shift, 0), false)?;
             tok_list.push(ar_emb);
-            cos_list.push(c);
-            sin_list.push(s);
         }
 
-        // ref+video tokens (one block); RoPE splits ref (1 frame) and video (rope_t frames).
+        // ref+video tokens (one block).
         tok_list.push(refvid_emb);
-        let (rc, rs) = self
-            .rope
-            .chunk((1, rope_h, rope_w), (addref_count, h_shift, 0), false)?;
-        let (vc, vs) = self.rope.chunk(
-            (rope_t, rope_h, rope_w),
-            (base_video_shift + addref_count, 0, 0),
-            false,
-        )?;
-        cos_list.push(rc);
-        cos_list.push(vc);
-        sin_list.push(rs);
-        sin_list.push(vs);
-
-        // pose tokens (W-shifted, freq avg-pool downsampled).
+        // pose tokens.
         tok_list.push(pose_emb);
-        let (pc, psn) = self.rope.chunk(
-            (rope_t, rope_h, rope_w),
-            (base_video_shift + addref_count, 0, cfg.pose_w_shift),
-            true,
-        )?;
-        cos_list.push(pc);
-        sin_list.push(psn);
 
         let tok_refs: Vec<&Array> = tok_list.iter().collect();
-        let cos_refs: Vec<&Array> = cos_list.iter().collect();
-        let sin_refs: Vec<&Array> = sin_list.iter().collect();
         let tokens = concatenate_axis(&tok_refs, 0)?; // [L_total, dim]
         let l_total = tokens.shape()[0];
         let tokens = tokens.reshape(&[1, l_total, dim])?;
-        let cos = concatenate_axis(&cos_refs, 0)?; // [L_total, 1, half_d]
-        let sin = concatenate_axis(&sin_refs, 0)?;
+        let (cos, sin) = self.rope.packed(
+            cfg,
+            (rope_t, rope_h, rope_w),
+            addref_count,
+            inp.replace_flag,
+        )?; // [L_total, 1, half_d]
 
         // --- time / text / image conditioning ---
         let (e, e0) = self.time_embed(inp.t)?;
