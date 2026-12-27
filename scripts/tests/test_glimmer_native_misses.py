@@ -473,6 +473,13 @@ class DraftingTarget(Tiny, unittest.TestCase):
             regrade([])
         with self.assertRaisesRegex(ValueError, "does not follow"):  # A draft miss is not a whole-model miss.
             regrade(misses_found + fixed)
+        # A proof that waits for the layer check lists its fixed misses as well. The adapter producer keeps them in the same place.
+        layered = dict(receipt, whole_model_limits=dict(verdict="replaced"), result=dict(target=dict(whole_model_misses=misses_found + fixed)),
+                       request=dict(self.document["request"], selection="glimmer-adapter-native", adapter_origin="nvfp4"))
+        with patch.dict(self.document, request=layered["request"]):
+            self.assertIs(regrade(misses_found + fixed, **layered)["run_accepted"], False)
+            with self.assertRaisesRegex(ValueError, "do not follow"):
+                regrade(misses_found, **layered)
         with patch.object(misses, "pass_rules_decided", return_value=True):
             regrade(misses_found + fixed)
         with self.assertRaisesRegex(ValueError, "not an accepted"):

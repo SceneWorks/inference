@@ -9,6 +9,7 @@ A native request opts in with `pass_rules`. Without that field nothing here runs
 
 An earlier refusal of the same build stands: see glimmer_pass_rules_outcomes.py. When the campaign of one component
 failed its validation, that component is not graded and the run is never accepted. The other one still gets its verdict.
+In the modes of DRAFT_ONLY the v3 limits cover the draft model alone, and glimmer_native.py judges the adapter as without one.
 
 Section numbers refer to crates/llm/testdata/glimmer/pass_rules_v3.md.
 """
@@ -63,10 +64,18 @@ class Recorded(ValueError):
 # --- The request ---------------------------------------------------------------------------------------------------
 
 
+# Rule B of lora_q8_draft_rules_v1.md: with an adapter and a draft model in these modes, v3 grades the draft part only.
+# The adapter campaigns of these builds failed their own validation.
+DRAFT_ONLY = {("candle-cuda", "int4", "w4a8-q4kv"), ("mlx", "int4", "w4a8-q4kv"), ("candle-cuda", "nvfp4", "mixed-bf16kv")}
+
+
 def components(request):
     """The results of one native request that v3 covers. Whole-model rows keep their own limits."""
     if request["selection"] == TRAINING:
         return ("training",)
+    if (tuple(request[key] for key in ("backend", "build", "mode")) in DRAFT_ONLY and request["draft_tier"] is not None
+            and request["adapter_origin"] is not None):
+        return ("draft",)
     return tuple(name for name, field in (("draft", "draft_tier"), ("adapter", "adapter_origin")) if request[field] is not None)
 
 

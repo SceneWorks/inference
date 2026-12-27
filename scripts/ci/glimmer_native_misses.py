@@ -279,7 +279,7 @@ def accepted_record(root):
     receipt = quant.read_json(root / "receipt.json")
     kind = receipt["request"]["selection"]
     replaced = "whole_model_limits" in receipt
-    result = receipt["result"]["target"] if replaced and kind == "glimmer-draft-native" else receipt.get("result")
+    result = receipt["result"]["target"] if replaced and kind in ("glimmer-draft-native", "glimmer-adapter-native") else receipt.get("result")
     if receipt["accepted"] is not (not replaced) or kind not in ACCEPTED:
         raise ValueError("this receipt is not an accepted native proof with raw rows")
     files = {name: sha for name, sha in receipt["files"].items() if name in ("plan.json", PACKET) or name.startswith("rows/")}
@@ -342,12 +342,14 @@ def regrade(root, coordinate, collect, bound):
     record, document, _ = verify_retained(root, coordinate)
     table = collect()
     pending = record["accepted"] and record["misses"] is not None
+    # A pending proof with an adapter waits for the layer check, which replaces the witness comparison too. It lists every miss.
+    layered = pending and document["request"].get("adapter_origin") is not None
     if pending or not record["accepted"] and not record.get("recorded_only"):
         # A completed proof lists its whole-model misses. The draft limits decided it like any other.
-        found = [entry for entry in table if "fixed" not in entry["limits"]] if pending else table
+        found = [entry for entry in table if "fixed" not in entry["limits"]] if pending and not layered else table
         if not quant.equivalent(rejections(record["misses"]), rejections(found)):
             raise ValueError("the recorded misses do not follow from the retained rows")
-    if record["accepted"] and (missed(table, "fixed") and not pass_rules_decided(document)
+    if record["accepted"] and (missed(table, "fixed") and not layered and not pass_rules_decided(document)
                                or not pending and variants.FIELD not in document["request"] and missed(table, "v1")):
         # Only a proof that named v2 limits can be accepted with a v1 miss.
         raise ValueError("the accepted proof does not follow from its retained rows")

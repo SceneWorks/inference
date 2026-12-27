@@ -269,9 +269,9 @@ def drafting_step_checked(identity):
 
 
 def layer_checked(identity):
-    """An adapter without a draft model in the one mode whose whole-model limits the layer check replaces."""
+    """An adapter, with or without a draft model, in the one mode whose whole-model limits the layer check replaces."""
     from scripts.ci.glimmer_native import LAYER_CHECKED
-    return identity[:3] == LAYER_CHECKED and identity[3] is None and identity[4] is not None
+    return identity[:3] == LAYER_CHECKED and identity[4] is not None
 
 
 def layer_receipt(link, row, build, source, adapter):
@@ -310,6 +310,12 @@ def combination_receipt(kind, link, row, build, draft, architecture=None, step=N
     replaced = layer_checked((backend, row["build"], row["mode"], draft, row["adapter_digest"]))
     require(not replaced or all(receipt["request"].get(key) == "resident" for key in ("layer_residency", "offload_policy")),
             "whole-model limits are replaced only for resident LoRA on NVFP4 with BF16 K/V")
+    require(not replaced or draft is None or set(((receipt["request"].get("pass_rules") or {}).get("limits") or {})) == {"draft"},
+            "LoRA with drafting on NVFP4 with BF16 K/V needs the v3 draft limits beside its layer check")
+    # The receipt names what the Q8 drift limits applied to. Only MLX Q8 with an adapter may record its native drift.
+    from scripts.ci import glimmer_adapted_q8 as adapted_q8
+    moved = adapted_q8.LIMITED if row["adapter_digest"] and (backend, row["build"]) == ("mlx", "mlx_q8") else None
+    require(oracle.equivalent(receipt.get("q8_drift_limit"), moved), "wrong Q8 drift limit for this build and adapter")
     recorded = WHOLE_MODEL if replaced else native.whole_model(row) if step is not None else None
     require(receipt["schema"] in schemas and receipt["accepted"] is (recorded is None)
             and receipt.get("whole_model_limits") == recorded
@@ -444,19 +450,24 @@ def _select_attention(doc, rows, steps):
 
 
 def _select_layers(doc, rows):
-    """The layer check beside the adapter proof of LoRA on NVFP4 with BF16 K/V, from the same source."""
+    """The layer check beside the adapter proofs of LoRA on NVFP4 with BF16 K/V, from the same source.
+
+    One check serves the row without a draft model and the row with one.
+    """
     from scripts.ci import glimmer_nvfp4_lora_native as native
     links = doc.get("layer_proofs", [])
     require(isinstance(links, list) and len(links) < 2, "wrong layer check inventory")
-    proofs = {identity: row["proofs"]["adapter"] for identity, row in rows.items() if layer_checked(identity)}
+    proofs = {identity: [row["proofs"][kind] for kind in ("adapter", "draft") if kind in row["proofs"]]
+              for identity, row in rows.items() if layer_checked(identity)}
     require(len(links) <= len(proofs), "a layer check receipt belongs to a mode without native evidence")
     layers = {}
-    for identity, proof in proofs.items():
+    for identity, selected in proofs.items():
         require(links, "missing layer check receipt for LoRA on " + identity[2])
         link, = links
         coordinate(link, packed=True)
         require(link["request"].get("selection") == native.SELECTION, "this link does not select the layer check")
-        require(link["source_sha"] == proof["source_sha"], "the layer check receipt has another source than the adapter proof")
+        require(all(link["source_sha"] == proof["source_sha"] for proof in selected),
+                "the layer check receipt has another source than the adapter proof")
         layers[identity] = link
     used = [link["artifact_id"] for row in rows.values() for link in row["proofs"].values()]
     used += [link["artifact_id"] for name in ("step_proofs", "attention_proofs", "older_mac_proofs") for link in doc.get(name, [])]

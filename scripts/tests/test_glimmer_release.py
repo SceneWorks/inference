@@ -254,7 +254,7 @@ class GlimmerReleaseTests(unittest.TestCase):
                                                   "older_mac_proofs": older_mac(entries), "step_proofs": steps_of(entries),
                                                   "attention_proofs": attention_of(entries),
                                                   "layer_proofs": [layer()] if any(
-                                                      (entry["mode"], entry["draft"]) == ("mixed-bf16kv", None) and entry["adapter_digest"]
+                                                      entry["mode"] == "mixed-bf16kv" and entry["adapter_digest"]
                                                       for entry in entries) else []},
                                  self.builds, self.assistants, online=True)
         with patch.object(training, "replay") as replay, patch.object(gate, "check_revision") as check, \
@@ -290,9 +290,9 @@ class GlimmerReleaseTests(unittest.TestCase):
                               for call in paired.call_args_list if call.kwargs.get("step")],
                              [("int4", mode, "int4", None) for mode in ("w4a8-bf16kv", "w4a8-q4kv") for _ in gate.DEVICES]
                              + [("int4", mode, "int4", None) for mode in ("w4a16-bf16kv", "w4a16-q4kv")])
-            layers.assert_called_once()
-            self.assertEqual({key: layers.call_args.args[1][key] for key in ("build", "mode", "draft")},
-                             dict(build="nvfp4", mode="mixed-bf16kv", draft=None))
+            # The run without a draft model once, and both proofs of the run with one.
+            self.assertCountEqual([tuple(call.args[1][key] for key in ("build", "mode", "draft")) for call in layers.call_args_list],
+                                  [("nvfp4", "mixed-bf16kv", draft) for draft in (None, "nvfp4", "nvfp4")])
             paired.side_effect = lambda *args, step=None: dict(
                 request=dict(policy="x", base_reference=len(args)), result=dict(target=dict(whole_model_misses=[])), files=dict.fromkeys(
                     ["rows/target." + name for name in names], "3" * 64))
@@ -528,9 +528,23 @@ class GlimmerReleaseTests(unittest.TestCase):
             with self.subTest(name), self.assertRaisesRegex(ValueError, "reused"):
                 gate._select_layers({"layer_proofs": [layer()], name: [attention(artifact_id=layer()["artifact_id"])]},
                                     {("candle-cuda", "nvfp4", "mixed-bf16kv", None, digest): target})
-        # The mode without an adapter, with a draft model, and the other NVFP4 mode keep their limits.
-        for entry in (row("candle-cuda", "nvfp4", mode="mixed-bf16kv"), row("candle-cuda", "nvfp4", digest, "nvfp4", mode="mixed-bf16kv"),
-                      row("candle-cuda", "nvfp4", digest, mode="mixed-nvfp4kv")):
+        # With a draft model the same check counts, for both proofs of the row and beside the row without one.
+        drafted = row("candle-cuda", "nvfp4", digest, "nvfp4", mode="mixed-bf16kv")
+        for offset, link in enumerate(drafted["proofs"].values()):
+            link["artifact_id"] = 60 + offset
+        drafted["proofs"]["native"] = deepcopy(target["proofs"]["native"])
+        result, replay = check([deepcopy(target), deepcopy(drafted)], [layer()])
+        self.assertEqual((result["verified_layers"], replay.call_count), ([layer()] * 2, 3))
+        with self.assertRaisesRegex(ValueError, "missing layer check"):
+            check([deepcopy(drafted)], None)
+        for kind in ("adapter", "draft"):
+            moved = deepcopy(drafted)
+            moved["proofs"][kind]["source_sha"] = "b" * 40
+            with self.subTest(kind), self.assertRaisesRegex(ValueError, "another source"):
+                check([moved], [layer()])
+        # The mode without an adapter and the other NVFP4 mode keep their limits.
+        for entry in (row("candle-cuda", "nvfp4", mode="mixed-bf16kv"), row("candle-cuda", "nvfp4", None, "nvfp4", mode="mixed-bf16kv"),
+                      row("candle-cuda", "nvfp4", digest, mode="mixed-nvfp4kv"), row("candle-cuda", "nvfp4", digest, "nvfp4", mode="mixed-nvfp4kv")):
             result, replay = check([deepcopy(entry)], None)
             replay.assert_not_called()
             self.assertNotIn("verified_layers", result)
@@ -589,6 +603,59 @@ class GlimmerReleaseTests(unittest.TestCase):
         for change in (replaced, dict(accepted=None, target_parity=True), dict(accepted=True, target_parity=True, whole_model_limits=WHOLE_MODEL)):
             with self.subTest(change), self.assertRaises(ValueError):
                 verify("mixed-nvfp4kv", **change)
+
+    def test_lora_with_drafting_on_nvfp4_needs_the_layer_check_and_the_v3_draft_limits(self):
+        from scripts.ci.glimmer_native import WHOLE_MODEL
+        base, draft, digest = self.builds["nvfp4"], self.assistants["nvfp4"], self.document["adapters"]["nvfp4"]["digest"]
+
+        def verify(limits=dict(draft=LINK), mode="mixed-bf16kv", **change):
+            request = dict(layer_residency="resident", offload_policy="resident", policy="normal")
+            if limits is not None:
+                request["pass_rules"] = dict(input="first", limits=limits)
+            receipt = dict(source_sha=SHA, run_id=31, run_attempt=2, backend="candle-cuda", build="nvfp4", mode=mode, adapter_digest=digest,
+                           base_revision=base["revision"], draft_revision=draft["revision"],
+                           base_config_sha256=release.files_by_name(base["files"])["config.json"]["sha256"],
+                           schema="glimmer-adapter-receipt-v1", device="candle-cuda", cache_isolation=True, body_completed=True,
+                           exact_base_reference=True, peft_parity=True, bf16_transfer="refused", draft_parity=True, rollback=True,
+                           accepted=False, target_parity=False, whole_model_limits=WHOLE_MODEL, request=request) | change
+            with patch.object(gate, "combination_replay", return_value=receipt):
+                gate.combination_receipt("adapter", LINK, row("candle-cuda", "nvfp4", digest, "nvfp4", mode=mode), base, draft)
+        verify()
+        for limits in (None, {}, dict(adapter=LINK), dict(draft=LINK, adapter=LINK)):
+            with self.subTest(limits), self.assertRaisesRegex(ValueError, "v3 draft limits"):
+                verify(limits)
+        missing = "missing native Glimmer adapter acceptance"
+        for change, message in ((dict(whole_model_limits=None), missing), (dict(whole_model_limits=WHOLE_MODEL | {"requires": "another-check"}), missing),
+                                (dict(accepted=True), missing), (dict(target_parity=True), missing),
+                                (dict(accepted=True, target_parity=True, whole_model_limits=None), missing), (dict(mode="mixed-nvfp4kv"), missing),
+                                (dict(draft_parity=False), "missing draft parity"), (dict(rollback=False), "missing draft parity")):
+            with self.subTest(change), self.assertRaisesRegex(ValueError, message):
+                verify(**change)
+
+    def test_only_mlx_q8_with_an_adapter_may_record_its_native_drift(self):
+        from scripts.ci.glimmer_adapted_q8 import LIMITED
+        for backend, build, adapter, draft in (("mlx", "mlx_q8", True, None), ("mlx", "mlx_q8", True, "bf16"), ("mlx", "mlx_q8", False, "bf16"),
+                                               ("candle-cuda", "candle_q8", True, None), ("mlx", "bf16", True, None)):
+            digest = self.document["adapters"]["bf16"]["digest"] if adapter else None
+            target, base = row(backend, build, digest, draft), self.builds[build]
+            kind = "adapter" if adapter else "draft"
+
+            def verify(**change):
+                receipt = dict(source_sha=SHA, run_id=31, run_attempt=2, backend=backend, build=build, mode=target["mode"], adapter_digest=digest,
+                               base_revision=base["revision"], draft_revision=draft and self.assistants[draft]["revision"],
+                               base_config_sha256=release.files_by_name(base["files"])["config.json"]["sha256"],
+                               schema=f"glimmer-{kind}-receipt-v1", device=gate.DEVICES[backend], cache_isolation=True, body_completed=True,
+                               accepted=True, target_parity=True, exact_base_reference=True, peft_parity=True, bf16_transfer="qualified",
+                               transfer_parity=True, draft_parity=True, rollback=True, request=dict(policy="normal")) | change
+                with patch.object(gate, "combination_replay", return_value=receipt):
+                    gate.combination_receipt(kind, LINK, target, base, draft and self.assistants[draft])
+            moved = (build, adapter) == ("mlx_q8", True)
+            verify(**(dict(q8_drift_limit=LIMITED) if moved else {}))
+            wrong = [{}, dict(q8_drift_limit=LIMITED | dict(limits=dict(LIMITED["limits"], max_relative_rmse=.2))),
+                     dict(q8_drift_limit=LIMITED | dict(limited="native"))]
+            for change in wrong if moved else [dict(q8_drift_limit=LIMITED)]:
+                with self.subTest((backend, build, adapter, draft, change)), self.assertRaisesRegex(ValueError, "wrong Q8 drift limit"):
+                    verify(**change)
 
     def test_step_receipt_is_fetched_from_its_exact_run_plan_and_references(self):
         from scripts.ci import glimmer_quant_native as native
@@ -972,6 +1039,7 @@ class GlimmerReleaseTests(unittest.TestCase):
                 verify(proof | bad)
 
     def test_paired_proof_requires_both_results_from_either_producer(self):
+        from scripts.ci.glimmer_adapted_q8 import LIMITED
         base, draft = self.builds["mlx_q8"], self.assistants["bf16"]
         target = row("mlx", "mlx_q8", self.document["adapters"]["bf16"]["digest"], "bf16")
         proof = dict(source_sha=SHA, run_id=31, run_attempt=2, backend="mlx", build="mlx_q8", mode=target["mode"],
@@ -980,7 +1048,7 @@ class GlimmerReleaseTests(unittest.TestCase):
                      base_config_sha256=release.files_by_name(base["files"])["config.json"]["sha256"],
                      target_parity=True, cache_isolation=True, body_completed=True, rollback=True, draft_parity=True,
                      exact_base_reference=True, peft_parity=True, bf16_transfer="qualified", transfer_parity=True,
-                     request=dict(policy="normal"))
+                     q8_drift_limit=LIMITED, request=dict(policy="normal"))
         def verify(kind, receipt):
             with patch.object(gate, "combination_replay", return_value=receipt):
                 gate.combination_receipt(kind, LINK, target, base, draft)
@@ -1001,7 +1069,7 @@ class GlimmerReleaseTests(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, "cannot replace each other"):
                 gate.combination_receipt("adapter", LINK, target, base, draft, architecture)
         target = row("mlx", "mlx_q8", draft="bf16")
-        standalone = dict(proof, adapter_digest=None, schema="glimmer-draft-receipt-v1")
+        standalone = dict(proof, adapter_digest=None, q8_drift_limit=None, schema="glimmer-draft-receipt-v1")
         verify("draft", standalone)
         with self.assertRaises(ValueError):
             verify("draft", standalone | {"schema": "glimmer-adapter-receipt-v1"})

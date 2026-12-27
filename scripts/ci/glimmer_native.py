@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from scripts.ci import glimmer_adapter_reference as adapter_ctrl, glimmer_adapter_reference_artifact as adapter_art
-from scripts.ci import glimmer_adapter_reference_formats as adapter_fmt
+from scripts.ci import glimmer_adapter_reference_formats as adapter_fmt, glimmer_adapted_q8 as adapted_q8
 from scripts.ci import glimmer_draft_reference as draft_ctrl, glimmer_draft_reference_artifact as draft_art
 from scripts.ci import glimmer_app_build as app_build, glimmer_draft_reference_formats as draft_fmt
 from scripts.ci import glimmer_model_snapshot as snapshots, glimmer_mlx_image as image
@@ -66,9 +66,10 @@ WHOLE_MODEL=dict(limits='v2',verdict='replaced',requires='glimmer-nvfp4-lora-lay
 
 
 def layer_checked(request):
-    """An adapter without a draft model on NVFP4 with BF16 K/V, graded without v3 limits."""
-    return (tuple(request[key] for key in ('backend','build','mode'))==LAYER_CHECKED and request['adapter_origin'] is not None
-            and request['draft_tier'] is None and request.get(pass_rules.FIELD) is None)
+    """An adapter on NVFP4 with BF16 K/V: alone without v3 limits, or beside a draft model that v3 grades (lora_q8_draft_rules_v1.md)."""
+    if tuple(request[key] for key in ('backend','build','mode'))!=LAYER_CHECKED or request['adapter_origin'] is None:
+        return False
+    return request.get(pass_rules.FIELD) is None if request['draft_tier'] is None else pass_rules.mode(request)=='grade'
 
 
 def require_decisive(versions):
@@ -372,6 +373,8 @@ def plan(kind,request,source,*,replay=False):
         common.extend(softmax.SOURCES)
     if step_checked(request):
         common.extend(misses.SOURCES)
+    if adapted_q8.selected(request):
+        common.extend(adapted_q8.SOURCES)
     route=None if set(bound)==qualified and request['policy'] not in (image.POLICY,softmax.ADAPTER) else request['policy']
     variants.requested(request,route)
     pass_rules.requested(request,route)
@@ -582,7 +585,11 @@ def target_comparison(document,output,roots,*,diagnostics=None,rows=None,binding
             elif document['adapter'] is not None:
                 oracle=roots['adapter_reference']
                 exact=quant_art.read_json(oracle/'receipt.json')['request']
-                record[key]=adapter_art.verify_native_rows(path,oracle,exact,case,key,shape,roots['base_reference'],roots['adapted_bf16_reference'])
+                moved=adapted_q8.selected(request)
+                adapted=roots['adapted_bf16_reference']
+                record[key]=adapter_art.verify_native_rows(path,oracle,exact,case,key,shape,roots['base_reference'],None if moved else adapted)
+                if moved:
+                    record[key]['adapted_bf16_fidelity']=adapted_q8.drift(path,oracle,adapted,case,key,shape)
             elif request['build']=='bf16':
                 record[key]=verify_bf16_rows(path,roots['bf16_reference'],case,key,shape)
             else:
@@ -599,9 +606,9 @@ def target_comparison(document,output,roots,*,diagnostics=None,rows=None,binding
         # Recompute residuals from the actual native original input and sealed
         # factor bytes, then compare all four observed planes with the separate
         # real short-case adapter oracle. This rules out an arbitrary probe input.
-        # Sealed v3 limits replace this comparison. Their grade already reports its verdict.
+        # Sealed v3 adapter limits replace this comparison. Their grade already reports its verdict. Draft limits do not.
         # The layer check replaces it too: `whole_model_misses` lists these planes.
-        for name,planes in adapter_fmt.witness_shapes().items() if graded is None and not replaced else ():
+        for name,planes in adapter_fmt.witness_shapes().items() if 'adapter' not in (graded or {}) and not replaced else ():
             errors={}
             for plane,shape in planes.items():
                 filename=adapter_art.witness_file(name,plane)
@@ -619,7 +626,8 @@ def target_comparison(document,output,roots,*,diagnostics=None,rows=None,binding
                             error.add_note('Adapter witness diagnostic unavailable: '+type(diagnostic_error).__name__)
                     raise
             witness[name]['independent_plane_errors']=errors
-        decision=adapter_art.decisions(request,results)
+        decision=(adapted_q8.decisions(request,results,roots['adapter_reference'],roots['adapted_bf16_reference'])
+                  if adapted_q8.selected(request) else adapter_art.decisions(request,results))
         transfer=document['adapter']['bf16_origin_transfer']
         return dict(cases=results,adapter_witnesses=witness,adapter_decisions=decision,
                     bf16_transfer='refused' if transfer.startswith('refused') else 'qualified',
@@ -1338,6 +1346,8 @@ def acceptance(kind,document,result,run,attempt,execution):
     if adapter is not None:
         value.update(exact_base_reference=True,peft_parity=True,bf16_transfer=result['target']['bf16_transfer'],
                      transfer_parity=result['target']['transfer_parity'])
+    if adapted_q8.selected(request):
+        value.update(q8_drift_limit=adapted_q8.LIMITED)
     return value
 
 

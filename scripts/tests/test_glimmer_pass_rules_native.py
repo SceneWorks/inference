@@ -47,7 +47,7 @@ class Requests(unittest.TestCase):
             native.require_bound(value, None)
 
     def test_only_sealed_limits_let_v3_decide(self):
-        value = native_request("draft", "candle-cuda", "int4", "w4a8-q4kv")
+        value = native_request("draft", "candle-cuda", "int4", "w4a16-q4kv")
         self.assertEqual(native.components(value), ("draft", "adapter"))
         self.assertEqual(native.mode(dict(value, pass_rules=field())), "record")
         both = field(draft=COORD, adapter=COORD)
