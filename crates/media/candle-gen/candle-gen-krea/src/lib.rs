@@ -43,6 +43,8 @@ pub mod adapters;
 pub mod config;
 pub mod convert;
 mod edit_region;
+#[doc(hidden)]
+pub use edit_region::DIAG;
 pub mod loader;
 /// Multi-phase Krea denoise primitive (epic 13879, sc-13887 — the candle mirror of mlx-gen-krea's
 /// sc-13884). Pure host-side decomposition of an ordered phase list over ONE shared sigma schedule.

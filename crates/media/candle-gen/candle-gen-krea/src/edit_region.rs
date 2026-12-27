@@ -23,6 +23,9 @@ use gen_core_family::krea_edit_region::{
     EditRegion, RegionBox,
 };
 
+/// Throwaway: the pictures the last region reads compared.
+pub static DIAG: std::sync::Mutex<Vec<(&'static str, Image)>> = std::sync::Mutex::new(Vec::new());
+
 /// Pixels per latent cell.
 const LATENT_SCALE: usize = 8;
 
@@ -133,25 +136,16 @@ pub(crate) fn render_region<C>(
         let picture = (model.decode)(&clean)?;
         check_cancel(cancel)?;
         let found = find_edit_region(&unit_pixels(&picture), &source)?;
-        if let (Some(dir), Ok(name)) = (
-            std::env::var_os("MODEL_PROOF_OUTPUT_DIR"),
-            std::env::var("KREA_DIAG_NAME"),
-        ) {
-            let round = (model.decode)(&source_latent.to_dtype(DType::F32)?)?;
-            for (kind, image) in [("early", &picture), ("vae", &round)] {
-                std::fs::write(
-                    std::path::Path::new(&dir).join(format!("{name}-{kind}.rgb")),
-                    &image.pixels,
+        let round = (model.decode)(&source_latent.to_dtype(DType::F32)?)?;
+        for (kind, image) in [("early", picture), ("vae", round)] {
+            let share = find_edit_region(&unit_pixels(&image), &source)?.map(|r| {
+                (
+                    r.bounds,
+                    r.bounds.frame_share(width as usize, height as usize),
                 )
-                .unwrap();
-                let share = find_edit_region(&unit_pixels(image), &source)?.map(|r| {
-                    (
-                        r.bounds,
-                        r.bounds.frame_share(width as usize, height as usize),
-                    )
-                });
-                println!("DIAG {name} {kind}: {share:?}");
-            }
+            });
+            println!("DIAG {kind}: {share:?}");
+            DIAG.lock().unwrap().push((kind, image));
         }
         check_cancel(cancel)?;
         Ok(found.filter(|region| {

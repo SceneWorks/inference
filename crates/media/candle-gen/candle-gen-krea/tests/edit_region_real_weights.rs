@@ -164,12 +164,15 @@ fn turbo_edits_finish_on_their_region() {
         ("eyes", source(), "Make the dog's eyes bright blue."),
     ] {
         let request = request(prompt, vec![source]);
-        std::env::set_var("KREA_DIAG_NAME", name);
         render(
             &format!("{name}-region"),
             generator.as_ref(),
             &with_region(&request),
         );
+        for (kind, image) in candle_gen_krea::DIAG.lock().unwrap().drain(..) {
+            let path = env_path("MODEL_PROOF_OUTPUT_DIR").join(format!("{name}-{kind}.rgb"));
+            std::fs::write(path, &image.pixels).unwrap();
+        }
         render(&format!("{name}-whole"), generator.as_ref(), &request);
     }
     println!("\nMODEL_INFERENCE_BODY_COMPLETED edit_region_real_weights::turbo_edits_finish_on_their_region");
