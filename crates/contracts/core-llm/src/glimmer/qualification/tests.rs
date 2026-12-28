@@ -50,7 +50,8 @@ fn training_requires_all_three_exact_backend_receipts() {
         row("mlx", Variant::Bf16, "native-bf16kv", false, false),
     ]);
     let proof = |id| {
-        json!({"source_sha":"4".repeat(40),"run_id":id,"run_attempt":1,
+        // Each proof may come from another commit.
+        json!({"source_sha":format!("{id:040}"),"run_id":id,"run_attempt":1,
         "artifact_id":id,"artifact_sha256":"5".repeat(64),"receipt_sha256":"6".repeat(64)})
     };
     doc["training_qualifications"] = json!([{
@@ -72,7 +73,7 @@ fn training_requires_all_three_exact_backend_receipts() {
         ("/training_qualifications/0/proofs/grpo", Value::Null),
         (
             "/training_qualifications/0/proofs/grpo/source_sha",
-            json!("8".repeat(40)),
+            json!("main"),
         ),
         (
             "/training_qualifications/0/proofs/supervised/artifact_id",

@@ -1,8 +1,7 @@
 //! Runtime admission for the release inventory. The binary trusts only the
-//! checked-in file. The release process authenticates the linked runs and
-//! replays their receipts before publication. A candidate can run the exact
-//! verified combination to collect its memory anchors, so only that link may
-//! be absent here. The final online release gate still requires all anchors.
+//! checked-in file. Each linked run graded its own proof and was checked once,
+//! before its link was recorded. The links may name different commits. Only
+//! the memory link is optional. A combination without a row is refused.
 
 use super::{
     draft::DraftTier,
@@ -291,8 +290,8 @@ fn parse(raw: &str) -> Option<Vec<Key>> {
         }
     }
     let rows: Vec<Row> = serde_json::from_value(doc.get_mut("qualifications")?.take()).ok()?;
-    // The release checker replays a native proof per arithmetic mode,
-    // memory per loaded weight set, and components per exact combination.
+    // A native proof counts per arithmetic mode, memory per loaded weight
+    // set, and components per exact combination.
     // Reusing a paired receipt for both components is valid only on that row.
     #[derive(PartialEq)]
     enum Scope {
@@ -376,11 +375,9 @@ fn parse_training(raw: &str) -> Option<Vec<DecodeBackend>> {
         {
             return None;
         }
-        let numerical = row.proofs.get("numerical")?;
         for mode in ["numerical", "supervised", "grpo"] {
             let proof = row.proofs.get(mode)?;
             if !coordinate(proof, true, false)
-                || proof["source_sha"] != numerical["source_sha"]
                 || !artifact_ids.insert(proof["artifact_id"].as_i64()?)
             {
                 return None;
@@ -395,7 +392,7 @@ static TRAINING_QUALIFIED: LazyLock<Option<Vec<DecodeBackend>>> =
     LazyLock::new(|| parse_training(EVIDENCE));
 
 /// Admit a native supervised or GRPO Glimmer job only for an exact backend
-/// whose official BF16 training qualification was authenticated at release.
+/// whose official BF16 training qualification is recorded.
 /// Proof builds use their dedicated internal test entry points.
 pub fn require_training(backend: DecodeBackend) -> Result<()> {
     if TRAINING_QUALIFIED

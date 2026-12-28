@@ -14,7 +14,6 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from scripts.ci import glimmer_native as controller, glimmer_native_misses as misses, glimmer_native_training as trainer
 from scripts.ci import glimmer_pass_rules as rules, glimmer_pass_rules_native as native, glimmer_second_inputs as inputs
-from scripts.release import glimmer_training as release
 from scripts.tests.test_glimmer_native import COORD, SOURCE, request as native_request
 from scripts.tests.test_glimmer_pass_rules import frozen, info, measured
 
@@ -380,36 +379,6 @@ class SecondDraftInput(unittest.TestCase):
                      pass_rules=field("second", draft=COORD))
         bound = dict(draft=dict(root=Path("/limits"), head="bf16", request=dict(kind="draft", input="second")))
         self.assertEqual(native.native_environment(value, bound), dict(GLIMMER_NATIVE_PASS_RULES="/limits/raw/v0/bf16"))
-
-
-class Release(unittest.TestCase):
-    def test_a_v3_training_receipt_must_follow_its_limits(self):
-        value = training_request(pass_rules=field(training=COORD))
-        limits = {name: 5. for name in rules.CEILINGS["training"]}
-        bound = dict(training=dict(coordinate=COORD, receipt_sha256="r", frozen=dict(limits=limits)))
-        comparison = dict(refused=False, reasons=[], exceeded=[], limits=limits, scores={name: dict(value=1.) for name in limits})
-        row = dict(kind="training", input="first", refused=False, status="accepted", comparison=comparison, fp32=dict(refused=False),
-                   others={str(i): None for i in range(native.TRAINING_CHECKS)}, old_rule=dict(refused=False, reason=None, units=[]),
-                   limits_coordinate=COORD, limits_receipt_sha256="r")
-        hashes = {name: "a" * 64 for name in ("fp32_native_sha256", "fp32_child_sha256", "fp32_supervision_sha256", "fp32_inputs_sha256")}
-
-        def verify(row=row, request=value, bound=bound):
-            return release.verify_pass_rules(dict(hashes, pass_rules=dict(training=row)), request, bound)
-
-        self.assertEqual(verify()["comparison"], rules.SCHEMA)
-        for change in (dict(refused=True), dict(input="second"), dict(fp32=dict(refused=True)), dict(old_rule=None), dict(others={}),
-                       dict(others=dict(row["others"], x="bad")), dict(limits_receipt_sha256="s"), dict(status="refused, then confirmed"),
-                       dict(comparison=dict(comparison, limits=dict(limits, rows=6.))),
-                       dict(comparison=dict(comparison, scores=dict(comparison["scores"], rows=dict(value=5.1))))):
-            with self.assertRaises(ValueError, msg=str(change)):
-                verify(dict(row, **change))
-        closed = dict(training=dict(bound["training"], confirmed=[dict(runs=[1])]))
-        verify(dict(row, status=native.CONFIRMED), bound=closed)
-        with self.assertRaises(ValueError):
-            verify(bound=closed)
-        for request, limits in ((value, None), (training_request(pass_rules=field()), bound)):
-            with self.assertRaises(ValueError):
-                verify(request=request, bound=limits)
 
 
 if __name__ == "__main__":

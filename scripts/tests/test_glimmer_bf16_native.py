@@ -58,6 +58,7 @@ class Route(unittest.TestCase):
                 patch.object(art, "matrices", return_value=MATRICES), patch.object(producer, "verify_execution"),
                 patch.object(bf16, "verify_directory", side_effect=verify), patch.object(bf16, "inventory", side_effect=self.names),
                 patch.object(bf16, "api", side_effect=self.api), patch.object(art, "download", side_effect=self.download),
+                patch.object(ctrl.base, "archive_bytes", side_effect=lambda aid: self.store[f"artifacts/{aid}/zip"]),
                 patch.object(native, "repository_identity", return_value=SOURCE),
                 patch.object(native, "load_registry", return_value=REGISTRY),  # The real registry, read once.
                 patch.object(native, "verified_toolchain", return_value={}), patch.object(native, "prepare_build", return_value=PREPARED),
@@ -241,7 +242,12 @@ class Route(unittest.TestCase):
     def release(self, out, backend="mlx", architecture=None, **changes):
         coordinate = self.publish(3, 13, f"{ctrl.SELECTION}-{SHA}-3-1", out)
         link = dict(coordinate, receipt_sha256=ctrl.digest(out / "receipt.json")) | changes
-        gate.native_receipt(link, dict(build="bf16", backend=backend), self.pin, SOURCE, architecture)
+        gate.native_receipt(link, (backend, "bf16", gate.ORIGINAL), self.pin, architecture)
+
+    def replay(self, out):
+        coordinate = self.publish(3, 13, f"{ctrl.SELECTION}-{SHA}-3-1", out)
+        with tempfile.TemporaryDirectory() as folder:
+            ctrl.fetch(coordinate, Path(folder).resolve(), SOURCE, "mlx")
 
     def test_the_kernels_of_an_older_mac_are_a_separate_kind_of_proof(self):
         self.decoder, older = "resident_decoder", "applegpu_g16s"
@@ -286,7 +292,7 @@ class Route(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "backend"):
                     self.release(out, "mlx" if backend == "candle-cuda" else "candle-cuda")
 
-    def test_the_release_replay_refuses_changed_evidence(self):
+    def test_the_replay_refuses_changed_evidence(self):
         out = self.execute()
         original = {path: path.read_bytes() for path in out.rglob("*") if path.is_file()}
 
@@ -319,12 +325,13 @@ class Route(unittest.TestCase):
             with self.subTest(index):
                 tamper()
                 with self.assertRaises((ValueError, OSError)):
-                    self.release(out)
+                    self.replay(out)
                 for path, raw in original.items():
                     path.write_bytes(raw)
                 (out / "extra").unlink(missing_ok=True)
         with self.assertRaisesRegex(ValueError, "digest"):
             self.release(out, receipt_sha256="0" * 64)
+        self.replay(out)
         self.release(out)
 
     def test_every_miss_is_reported_and_the_rows_can_be_regraded(self):

@@ -162,7 +162,7 @@ older whole-model limits still list every miss but no longer refuse. The receipt
 names `glimmer-lora-layers-v1`, which checks every decoder layer with the adapter: [lora_layers_v1.md](lora_layers_v1.md).
 
 This check, and the one for LoRA on CUDA NVFP4 with BF16 K/V ([nvfp4_lora_layers_v1.md](nvfp4_lora_layers_v1.md)), also need an accepted FP64 attention run of
-the same backend and source in the release evidence: `glimmer_attention_keeps_fp32_sums_on_cuda` or `glimmer_attention_kernels`. Section 8 of `lora_layers_v1.md` says what it covers.
+the same backend, from any source, in the release evidence: `glimmer_attention_keeps_fp32_sums_on_cuda` or `glimmer_attention_kernels`. Section 8 of `lora_layers_v1.md` says what it covers.
 
 ## The v3 pass rules
 
