@@ -163,10 +163,18 @@ class ReleaseTrainingTests(unittest.TestCase):
             with patch.object(gate.actions, "api", side_effect=pages):
                 training.check_caller(LINK, plan)
         verify(job)
+        # A dispatch with `glimmer_mac` asks for one Mac. The plan does not record that.
+        verify(job | dict(labels=[*plan["runner"], "nax", "cv-validation"]))
         for change in (dict(runner_id=0), dict(run_attempt=1), dict(head_sha="d"*40), dict(steps=steps[:1]),
-                       dict(labels=["self-hosted"]), dict(conclusion="failure")):
+                       dict(labels=["self-hosted"]), dict(labels=[*plan["runner"], "cv-validation"]),
+                       dict(labels=[*plan["runner"], "nax", "cv-validation", "signing"]), dict(conclusion="failure")):
             with self.assertRaises(ValueError):
                 verify(job | change)
+        plan = dict(request=dict(backend="candle-cuda"), runner=["self-hosted", "windows"])
+        steps[0]["name"] = "Execute exact Candle CUDA proof with independent oracle"
+        verify(job | dict(labels=plan["runner"]))
+        with self.assertRaises(ValueError):
+            verify(job | dict(labels=[*plan["runner"], "nax", "cv-validation"]))
 
     def test_training_rejects_any_extra_archive_member(self):
         body = io.BytesIO()

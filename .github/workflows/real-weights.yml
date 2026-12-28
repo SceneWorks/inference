@@ -242,6 +242,14 @@ on:
         type: string
         required: false
         default: "{}"
+      # The Glimmer proof workflows read this from the event: their controllers fix the caller jobs
+      # below to the one `request` line. `scripts/ci/glimmer_mac.py` checks it and adds the labels.
+      glimmer_mac:
+        description: "MLX Glimmer proofs only. cv-validation: run only on the Mac with the nax and cv-validation labels. any: the labels of the plan."
+        type: choice
+        required: false
+        options: [any, cv-validation]
+        default: any
 
 permissions:
   contents: read
