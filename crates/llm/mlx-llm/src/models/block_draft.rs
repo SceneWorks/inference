@@ -832,7 +832,7 @@ impl BlockDraft {
     }
 
     /// The draft's own request, which holds three copies of the context's K/V, plus the block's rows
-    /// in the copy that a block joins them to, plus [`Self::glimmer_block_bytes`].
+    /// in the copy that a block joins them to, plus `Self::glimmer_block_bytes`.
     pub fn glimmer_request_bytes(
         plan: &core_llm::glimmer::draft::DraftPlan,
         max_new_tokens: u32,
