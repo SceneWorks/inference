@@ -119,7 +119,11 @@ def turn(device, first):
 class GlimmerReleaseTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.document, cls.builds, cls.assistants, cls.seals = release.inventory(ROOT)
+        document, cls.builds, cls.assistants, cls.seals = release.inventory(ROOT)
+        # Every test adds its own rows. The committed ones must not decide a result here.
+        cls.document = {name: value for name, value in document.items() if not name.endswith("_proofs")} | {
+            "qualifications": [], "training_qualifications": []}
+        cls.empty = (cls.document, cls.builds, cls.assistants, cls.seals)
         cls.adapter = cls.document["adapters"]["int4"]["digest"]
 
     def test_inventory_covers_every_origin_drafter_and_sidecar(self):
@@ -170,7 +174,8 @@ class GlimmerReleaseTests(unittest.TestCase):
                 root = Path(folder)
                 dependency = dict(name=bundle, rename="runtime", uses_default_features=False, features=[])
                 cargo = {"packages": [{"name": "glimmer-release-consumer", "dependencies": [dependency]}]}
-                with patch.object(controller, "command", side_effect=[SHA.encode(), json.dumps(cargo).encode()]):
+                with patch.object(controller, "command", side_effect=[SHA.encode(), json.dumps(cargo).encode()]), \
+                     patch.object(release, "inventory", return_value=self.empty):
                     controller.prepare(SimpleNamespace(output=root, runtime_source=ROOT, tag=None, family="glimmer",
                                                        backend=backend, proof_mode="final", preflight=True))
                 plan = json.loads((root / "plan.json").read_bytes())
@@ -186,8 +191,7 @@ class GlimmerReleaseTests(unittest.TestCase):
                 self.assertEqual((root / "consumer/src/main.rs").read_bytes(), self.seals[release.PROBE])
                 with patch.dict("os.environ", GLIMMER_PLAN_SHA256="0" * 64), self.assertRaisesRegex(ValueError, "plan changed"):
                     controller.run(SimpleNamespace(output=root, family="glimmer"))
-                empty = (self.document | {"qualifications": []}, self.builds, self.assistants, self.seals)
-                with patch.object(release, "inventory", return_value=empty), self.assertRaisesRegex(ValueError, "unqualified"):
+                with patch.object(release, "inventory", return_value=self.empty), self.assertRaisesRegex(ValueError, "unqualified"):
                     release.prepare(ROOT, backend, online=True)
 
     def test_manual_only_workflow_passes_sealed_plan_and_family(self):
@@ -1400,7 +1404,8 @@ class GlimmerReleaseTests(unittest.TestCase):
 
     def test_strict_multimodal_continuation_and_observed_accelerator(self):
         for backend in ("mlx", "candle"):
-            builds, _ = release.prepare(ROOT, backend, online=False)
+            with patch.object(release, "inventory", return_value=self.empty):
+                builds, _ = release.prepare(ROOT, backend, online=False)
             hw = dict(guard={"exit": 0}, windows_process_memory=dict(dedicated_peak_bytes=121),
                       device=dict(uuid="GPU-1"))
             device = (dict(backend="mlx", device="metal", active_bytes=1, peak_bytes=4) if backend == "mlx" else
