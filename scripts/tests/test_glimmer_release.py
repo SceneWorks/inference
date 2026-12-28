@@ -611,11 +611,11 @@ class GlimmerReleaseTests(unittest.TestCase):
             github.verify(self.document)
 
     def test_prepublication_gate_on_candidate_and_final_only_when_selected(self):
-        with patch.object(cut_release, "_git", return_value=SHA):
+        with patch.object(cut_release, "_git", return_value=SHA + "\n"):
             for plan in (cut_release.plan_release(TAG, glimmer=True),
                          cut_release.plan_promote(TAG+"-rc.1", TAG, SHA, glimmer=True)):
                 self.assertIn("glimmer_qualification.py", str(plan[0]))
-                self.assertIn(SHA, str(plan[0]))
+                self.assertEqual(plan[0].argv[-1], SHA)
             self.assertNotIn("glimmer_qualification.py", str(cut_release.plan_release(TAG)))
         with patch("scripts.ci.model_inference_proofs.repository_identity", return_value={"revision": SHA}), \
              patch.object(gate, "inventory", return_value=(self.document | {"qualifications":[]},
