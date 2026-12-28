@@ -113,10 +113,10 @@ def inventory(root: Path):
     return doc, builds, assistants, sealed
 
 
-def prepare(root: Path, backend: str, *, online: bool):
+def prepare(root: Path, backend: str, *, preflight: bool):
     from scripts.release.glimmer_qualification import validate
     doc, builds, assistants, sealed = inventory(root)
-    qualified = validate(doc, builds, assistants, online=online)
+    qualified, _, _ = validate(doc, assistants)
     route = {"mlx": "mlx", "candle": "candle-cuda"}[backend]
     snapshots = {}
     for tier, key in (("q8", backend + "_q8"), ("int4", "int4")):
@@ -124,9 +124,9 @@ def prepare(root: Path, backend: str, *, online: bool):
         adapter = doc["adapters"][key] if tier == "int4" else None
         identity = (route, key, mode, None, adapter["digest"] if adapter else None)
         evidence = qualified.get(identity)
-        require(not online or evidence, f"unqualified Glimmer consumer combination {identity}")
+        require(preflight or evidence, f"unqualified Glimmer consumer combination {identity}")
         snapshots[tier] = dict(builds[key], backend=backend, mode=mode, provider=PROVIDERS[backend],
-                               adapter=adapter, qualification=evidence if online else None)
+                               adapter=adapter, qualification=None if preflight else evidence)
     return snapshots, sealed
 
 

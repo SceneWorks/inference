@@ -12,8 +12,8 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from scripts.tests import test_glimmer_app_build as app
-from scripts.ci import glimmer_source_closure as closure
+from scripts.ci import glimmer_native, glimmer_quant_native as quant_native, glimmer_source_closure as closure
+from scripts.ci.glimmer_lora_layers import COMPONENTS
 from scripts.release import cut_release, glimmer_training as training
 from scripts.release import glimmer_qualification as gate, glimmer_release as release
 from scripts.release import qwen4_runtime_consumer as controller
@@ -43,66 +43,153 @@ def row(backend, key, adapter=None, draft=None, mode=None):
                 capabilities=gate.CAPABILITIES + kinds, proofs=proofs)
 
 
-def step(mode, backend="candle-cuda", older=False):
-    """The step receipt link that belongs to row(backend, "int4", mode=mode), or to its proof with older kernels."""
-    check, version = ("w4a16", "v1") if mode.startswith("w4a16") else ("w4a8", "v2")
-    policy = "gpu0-v1" if backend == "candle-cuda" else f"mlx-applegpu_g16s-{version}" if older else f"mlx-{version}"
-    return dict(LINK, artifact_id=300 + len(mode) + 20*(backend == "mlx") + 20*older, run_id=91, request=dict(
-        backend=backend, build="int4", mode=mode, policy=f"glimmer-{check}-steps-{policy}"))
+class Published:
+    """GitHub with a complete record. Every result comes from its own commit, and none of them is in this repository."""
+    LIMITS = {key: value for key, value in LINK.items() if key != "receipt_sha256"}
 
+    def __init__(self, document, builds, assistants):
+        self.builds, self.assistants = builds, assistants
+        self.runs, self.items, self.archives, self.receipts, self.requests = {}, {}, {}, {}, []
+        self.document = document | dict(qualifications=[], training_qualifications=[], step_proofs=[], layer_proofs=[],
+                                        attention_proofs=[], older_mac_proofs=[])
+        self.rows = {}
+        native, memory = {}, {}
+        for identity in gate.required_identities(document):
+            backend, build, mode, draft, adapter = identity
+            entry = row(backend, build, adapter, draft, mode)
+            if identity[:3] not in native:
+                native[identity[:3]] = self.native(*identity[:3])
+            weights = (backend, build, draft, adapter)
+            if weights not in memory:
+                memory[weights] = self.memory(*weights)
+            entry["proofs"] = dict(native=native[identity[:3]], memory=memory[weights]) | {
+                kind: self.component(kind, identity) for kind in ("adapter", "draft") if kind in entry["proofs"]}
+            self.rows[identity] = entry
+            self.document["qualifications"].append(entry)
+        for scope in native:
+            if scope[0] == "mlx":
+                self.document["older_mac_proofs"].append(self.native(*scope, older="applegpu_g16s"))
+        self.document["older_mac_proofs"].append(self.component(
+            "adapter", ("mlx", "mlx_q8", gate.ORIGINAL, None, document["adapters"]["bf16"]["digest"]), older=True))
+        self.document["step_proofs"] = [self.step(*scope, older) for scope in quant_native.STEP_CHECKED
+                                        for older in ((False, True) if scope[0] == "mlx" else (False,))]
+        self.document["layer_proofs"] = [self.layer(*scope, document["adapters"][scope[1]]["digest"])
+                                         for scope in (*COMPONENTS, glimmer_native.LAYER_CHECKED)]
+        self.document["attention_proofs"] = [self.model_proof(backend, gate.ATTENTION[backend], backend=backend) for backend in gate.BACKENDS]
+        for backend in gate.BACKENDS:
+            entry = trainer(backend)
+            entry["proofs"] = {mode: self.publish(
+                "glimmer-native-training-{}", dict(schema="glimmer-native-training-receipt-v2", accepted=True, reference_receipt_sha256="c"*64,
+                                                      request=dict(backend=backend, mode=mode))) for mode in training.MODES}
+            self.document["training_qualifications"].append(entry)
 
-def steps_of(rows):
-    """Every step receipt link that belongs to these rows."""
-    modes = sorted({(entry["backend"], entry["mode"]) for entry in rows
-                    if entry["mode"].startswith("w4a8") or (entry["backend"] == "mlx" and entry["mode"].startswith("w4a16"))})
-    return [step(mode, backend, older) for backend, mode in modes for older in ((False, True) if backend == "mlx" else (False,))]
+    def publish(self, name, receipt, *, path=gate.REAL, member="receipt.json", run=True, **extra):
+        aid = len(self.items) + 1
+        run_id, source = 1000 + aid, f"{aid:040x}"
+        self.runs[run_id] = dict(id=run_id, run_attempt=2, head_sha=source, event="workflow_dispatch", path=path, status="completed",
+                                 conclusion="success", head_repository=dict(full_name="SceneWorks/inference"))
+        self.items[aid] = dict(id=aid, name=f"{name.format(source)}-{run_id}-2", expired=False, workflow_run=dict(id=run_id, head_sha=source))
+        link = dict(run_id=run_id, run_attempt=2, source_sha=source, artifact_id=aid) | extra
+        self.receipts[aid] = (member, receipt | dict(source=dict(revision=source, tree="c"*40)) | (dict(run_id=run_id, run_attempt=2) if run else {}))
+        self.seal(link)
+        return link
 
+    def seal(self, link, **changes):
+        """Publish the receipt again with other contents, and record its new digests."""
+        aid = link["artifact_id"]
+        member, receipt = self.receipts[aid]
+        self.receipts[aid] = (member, receipt | changes)
+        raw, data = json.dumps(receipt | changes).encode(), io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            archive.writestr(member, raw)
+        self.archives[aid] = data.getvalue()
+        link.update(receipt_sha256=controller.sha256(raw), artifact_sha256=controller.sha256(data.getvalue()))
+        self.items[aid]["digest"] = "sha256:" + link["artifact_sha256"]
 
-def attention(backend="candle-cuda", **changes):
-    """The FP64 attention run beside the step receipts of this backend."""
-    return dict(LINK, artifact_id=700 + (backend == "mlx"), run_id=92, backend=backend) | changes
+    def model_proof(self, backend, selection, /, **extra):
+        return self.publish(f"model-proof-{{}}-{backend}", dict(accepted=True, request_selection=selection), path=gate.actions.WORKFLOW,
+                            run=False, **extra)
 
+    def native(self, backend, build, mode, older=None):
+        if build == "bf16":
+            if backend == "candle-cuda":
+                return self.model_proof(backend, gate.actions.PROOFS[backend])
+            return self.publish("glimmer-bf16-native-{}", dict(schema="glimmer-bf16-native-receipt-v1", accepted=True,
+                                request=dict(backend=backend, **(dict(metal_architecture=older) if older else {}))))
+        policy = f'glimmer-quant-native-mlx-nax-{older}-{"q8" if build == "mlx_q8" else "packed"}-resident-v1' if older else "normal"
+        request = dict(backend=backend, build=build, mode=mode, policy=policy, layer_residency="resident", offload_policy="resident",
+                       quant_reference=dict(run_id=1), bf16_reference=dict(run_id=2))
+        model = dict(repo=self.builds[build]["repository"], revision=self.builds[build]["revision"])
+        return self.publish("glimmer-quant-native-{}", dict(quant_native.acceptance(request), request=request, model=model), request=request)
 
-def attention_of(rows):
-    checks = {link["request"]["backend"] for link in steps_of(rows)}
-    checks |= {link["request"].get("backend", "candle-cuda") for link in layers_of(rows)}  # The NVFP4 check runs on CUDA only.
-    return [attention(backend) for backend in sorted(checks)]
+    def component(self, kind, identity, older=False):
+        """The receipt that the producer writes for this row."""
+        backend, build, mode, draft, adapter = identity
+        limits, component = {}, COMPONENTS.get(identity[:3]) if adapter else None
+        if component and component.v3:
+            limits = dict(adapter=self.LIMITS)
+        if draft and (component or adapter and identity[:3] == glimmer_native.LAYER_CHECKED):
+            limits["draft"] = self.LIMITS
+        request = dict(selection=f"glimmer-{kind}-native", backend=backend, build=build, mode=mode, adapter_origin=adapter and "origin", adapter_digest=adapter, draft_tier=draft,
+                       layer_residency="resident", offload_policy="resident",
+                       policy=gate.app_build.OLDER_ADAPTER_POLICY if older else "normal",
+                       **(dict(pass_rules=dict(input="first", limits=limits)) if limits else {}),
+                       **(dict(limits_reference=self.LIMITS) if component and component.v3 else {}))
+        document = dict(request=request, source=dict(revision=SHA), adapter=adapter, draft=self.assistants[draft] if draft else None,
+                        model=dict(revision=self.builds[build]["revision"], sha256={"config.json": "e"*64}))
+        receipt = glimmer_native.acceptance(kind, document, dict(draft={}, generation=dict(rollback={}), target=dict(bf16_transfer=None, transfer_parity=None)),
+                                            1, 1, dict(actual_devices=["device"], body_completed=1))
+        return self.publish(f"glimmer-{kind}-{{}}", receipt | dict(request=request), **(dict(proof="adapter") if older else {}))
 
+    def memory(self, backend, build, draft, adapter):
+        link = self.publish(f"glimmer-memory-{backend}-{build}-{{}}", dict(
+            schema="glimmer-native-memory-two-anchor-v1", evidence="measured", backend=backend, build=build, base=dict(revision=self.builds[build]["revision"]),
+            adapter=dict(digest=adapter) if adapter else None, draft=dict(revision=self.assistants[draft]["revision"]) if draft else None),
+            member="glimmer-memory-receipt.json", run=False)
+        self.seal(link, source_sha=link["source_sha"], endpoints={name: dict(run_id=str(link["run_id"]), run_attempt="2") for name in ("resident", "optimized")})
+        return link
 
-def layer(**changes):
-    """The layer check link that belongs to row("candle-cuda", "nvfp4", adapter, mode="mixed-bf16kv")."""
-    return dict(LINK, artifact_id=751, run_id=851, request=dict(selection="glimmer-nvfp4-lora-native"), **changes)
+    def step(self, backend, build, mode, older=False):
+        check, version = ("w4a16", "v1") if mode.startswith("w4a16") else ("w4a8", "v2")
+        policy = "gpu0-v1" if backend == "candle-cuda" else f"mlx-applegpu_g16s-{version}" if older else f"mlx-{version}"
+        request = dict(backend=backend, build=build, mode=mode, policy=f"glimmer-{check}-steps-{policy}",
+                       quant_reference=dict(run_id=1), bf16_reference=dict(run_id=2))
+        return self.publish("glimmer-mlx-w4a8-steps-{}" if backend == "mlx" else "glimmer-w4a8-components-{}", dict(
+            schema=quant_native.diagnostic_schema(request), accepted=False, request=request, comparison=dict(accepted=True)),
+            member="diagnostic.json", request=request)
 
+    def layer(self, backend, build, mode, adapter):
+        if build == "nvfp4":
+            request = dict(selection="glimmer-nvfp4-lora-native")
+            link = self.publish("glimmer-nvfp4-lora-native-{}", dict(schema="glimmer-nvfp4-lora-native-receipt-v1", accepted=True), request=request)
+            member, receipt = self.receipts[link["artifact_id"]]
+            self.receipts[link["artifact_id"]] = (member, receipt | dict(plan=dict(source=receipt.pop("source"), request=request)))
+            self.seal(link)
+            return link
+        policy = "glimmer-adapter-native-lora-layers-" + ("gpu0-v1" if backend == "candle-cuda" else "mlx-nax-v1")
+        request = dict(selection="glimmer-adapter-native", policy=policy, backend=backend, build=build, mode=mode, adapter_digest=adapter)
+        return self.publish("glimmer-lora-layers-{}", dict(schema="glimmer-lora-layers-v1", accepted=True, request=request),
+                            member="diagnostic.json", request=request)
 
-def layer_of(backend, build, mode, adapter=None):
-    """The link of the layer check that serves the adapter and combined rows of one BF16 or INT4 component."""
-    policy = "glimmer-adapter-native-lora-layers-" + ("gpu0-v1" if backend == "candle-cuda" else "mlx-nax-v1")
-    offset = [("candle-cuda", "bf16"), ("mlx", "bf16"), ("candle-cuda", "int4"), ("mlx", "int4")].index((backend, build))
-    return dict(LINK, artifact_id=760 + offset, run_id=860 + offset, request=dict(
-        selection="glimmer-adapter-native", policy=policy, backend=backend, build=build, mode=mode, adapter_digest=adapter))
+    def api(self, suffix):
+        self.requests.append(suffix)
+        kind, number, *_ = suffix.split("/")
+        return (self.runs if kind == "runs" else self.items)[int(number)]
 
-
-def layers_of(rows):
-    """Every layer check link that belongs to these rows."""
-    from scripts.ci.glimmer_lora_layers import COMPONENTS
-    adapted = [entry for entry in rows if entry["adapter_digest"]]
-    links = [layer()] if any(entry["mode"] == "mixed-bf16kv" for entry in adapted) else []
-    return links + [layer_of(*scope, digest) for scope, digest in sorted({
-        ((entry["backend"], entry["build"], entry["mode"]), entry["adapter_digest"]) for entry in adapted}) if scope in COMPONENTS]
-
-
-def older_mac(rows):
-    """The links with the kernels of an older Mac that belong to these rows, one for each MLX build and mode."""
-    links = {}
-    for i, entry in enumerate(entry for entry in rows if entry["backend"] == "mlx"):
-        native = entry["proofs"]["native"]
-        name = "q8" if entry["build"] == "mlx_q8" else "packed"
-        request = dict(native.get("request", {}), policy=f"glimmer-quant-native-mlx-nax-applegpu_g16s-{name}-resident-v1")
-        links.setdefault((entry["build"], entry["mode"]), dict(LINK, artifact_id=500 + i, run_id=600 + i) | (
-            {} if entry["build"] == "bf16" else {"request": request}))
-    if any(entry["build"] == "mlx_q8" and entry["adapter_digest"] and not entry["draft"] for entry in rows):
-        links["adapter"] = dict(LINK, artifact_id=490, run_id=590, proof="adapter")
-    return list(links.values())
+    def verify(self, committed, proposed=None):
+        """The check before `proposed` is committed. Returns its report and the artifacts that it downloaded."""
+        fetched = []
+        def download(aid):
+            fetched.append(aid)
+            return self.archives[aid]
+        with TemporaryDirectory() as folder, patch.object(gate.actions, "api", self.api), patch.object(glimmer_native, "archive_bytes", download), \
+                patch("scripts.ci.model_inference_proofs.repository_identity", return_value=dict(revision=SHA)), \
+                patch.object(gate, "inventory", return_value=(committed, self.builds, self.assistants, {})):
+            path = Path(folder) / "candidate.json"
+            path.write_text(json.dumps(self.document if proposed is None else proposed), encoding="utf-8")
+            result = gate.verify_candidate(SHA, path)
+            assert result["candidate_sha256"] == release.file_sha(path)
+        return result, fetched
 
 
 def turn(device, first):
@@ -192,7 +279,7 @@ class GlimmerReleaseTests(unittest.TestCase):
                 with patch.dict("os.environ", GLIMMER_PLAN_SHA256="0" * 64), self.assertRaisesRegex(ValueError, "plan changed"):
                     controller.run(SimpleNamespace(output=root, family="glimmer"))
                 with patch.object(release, "inventory", return_value=self.empty), self.assertRaisesRegex(ValueError, "unqualified"):
-                    release.prepare(ROOT, backend, online=True)
+                    release.prepare(ROOT, backend, preflight=False)
 
     def test_manual_only_workflow_passes_sealed_plan_and_family(self):
         import yaml
@@ -227,802 +314,190 @@ class GlimmerReleaseTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     release.verify_graph(changed, "mlx", SHA)
 
-    def test_unqualified_unsupported_and_stale_combinations(self):
-        expected = row("mlx", "int4", self.adapter, "int4")
+    def published(self):
+        return Published(self.document, self.builds, self.assistants)
+
+    def test_results_of_different_commits_are_checked_once_and_then_read_offline(self):
+        github = self.published()
+        result, fetched = github.verify(self.document)
+        self.assertEqual(sorted(fetched), sorted(github.items))
+        self.assertEqual((sorted(result["verified_artifacts"]), result["already_recorded_artifacts"]), (sorted(fetched), 0))
+        self.assertEqual((len(result["recorded"]), result["not_recorded"], result["training_not_recorded"]), (56, [], []))
+        # A recorded result is never fetched again, even if GitHub has deleted it.
+        github.items[1]["expired"] = True
+        github.requests.clear()
+        committed = deepcopy(github.document)
+        result, fetched = github.verify(committed)
+        self.assertEqual((result["verified_artifacts"], result["already_recorded_artifacts"], fetched, github.requests), ([], len(github.items), [], []))
+        # Only a new or moved link is checked.
+        entry = github.rows["mlx", "int4", "w4a16-bf16kv", None, self.adapter]
+        entry["proofs"]["adapter"] = github.component("adapter", ("mlx", "int4", "w4a16-bf16kv", None, self.adapter))
+        result, fetched = github.verify(committed)
+        self.assertEqual(result["verified_artifacts"], [entry["proofs"]["adapter"]["artifact_id"]])
+        self.assertEqual(fetched, result["verified_artifacts"])
+        for value in (committed, self.document | dict(qualifications=[github.rows["mlx", "bf16", gate.ORIGINAL, None, None]])):
+            with patch("socket.socket", side_effect=AssertionError("network")), patch.object(gate.actions, "api", side_effect=AssertionError("network")), \
+                    patch.object(glimmer_native, "archive_bytes", side_effect=AssertionError("network")), \
+                    patch("scripts.ci.model_inference_proofs.repository_identity", return_value=dict(revision=SHA)), \
+                    patch.object(gate, "inventory", return_value=(value, self.builds, self.assistants, {})):
+                result = gate.verify_release(SHA)
+            self.assertEqual((len(result["recorded"]), len(result["not_recorded"])), (len(value["qualifications"]), 56 - len(value["qualifications"])))
+        # Missing combinations are reported and never fatal.
+        self.assertEqual(result["recorded"], ["mlx bf16 native-bf16kv"])
+        self.assertIn("candle-cuda nvfp4 mixed-bf16kv draft adapter", result["not_recorded"])
+        self.assertEqual((result["training_recorded"], result["training_not_recorded"]), ([], ["mlx", "candle-cuda"]))
+
+    def test_the_candidate_check_refuses_a_failed_run_wrong_bytes_and_a_foreign_receipt(self):
+        github = self.published()
+        claims = {}
+        for kind, scope, link in gate.validate(github.document, self.assistants)[2].values():
+            shape = (kind, scope[1] in ("bf16", "nvfp4") and scope[:2], len(scope))
+            claims.setdefault(shape, (kind, scope, link))
+            if kind == "component":
+                claims[kind, gate.replaced_limits(scope) is None] = (kind, scope, link)
+        self.assertEqual({kind for kind, _, _ in claims.values()}, {"native", "component", "memory", "older", "step", "layer", "attention", "training"})
+        for kind, scope, link in claims.values():
+            aid = link["artifact_id"]
+
+            def verify():
+                with patch.object(gate.actions, "api", github.api), patch.object(glimmer_native, "archive_bytes", github.archives.__getitem__):
+                    gate.verify_link(kind, scope, link, self.builds, self.assistants)
+            verify()
+            run, item = github.runs[link["run_id"]], github.items[aid]
+            for target, change in ((run, dict(conclusion="failure")), (run, dict(event="push")), (run, dict(head_sha="b"*40)), (run, dict(run_attempt=1)),
+                                   (run, dict(path=".github/workflows/ci.yml")), (run, dict(head_repository=dict(full_name="fork/inference"))),
+                                   (item, dict(expired=True)), (item, dict(name="other")), (item, dict(digest="sha256:" + "0"*64))):
+                with self.subTest(kind=kind, scope=scope, change=change), patch.dict(target, change), \
+                        self.assertRaisesRegex(ValueError, "not the exact successful"):
+                    verify()
+            with patch.dict(github.archives, {aid: b"other"}), self.assertRaisesRegex(ValueError, "ZIP digest"):
+                verify()
+            with patch.dict(link, receipt_sha256="0"*64), self.assertRaisesRegex(ValueError, "receipt digest"):
+                verify()
+            receipt = github.receipts[aid][1]
+            changes = [dict(accepted=not receipt["accepted"]), dict(accepted=int(receipt["accepted"]))] if "accepted" in receipt else [dict(evidence="estimated")]
+            if "run_id" in receipt:
+                changes += [dict(run_id=1), dict(run_attempt=1)]
+            if kind == "layer" and scope[1] == "nvfp4":
+                changes += [dict(plan=receipt["plan"] | dict(source=dict(revision="b"*40))), dict(plan=receipt["plan"] | dict(request={}))]
+            else:
+                changes += [dict(source_sha="b"*40)] if kind == "memory" else [dict(source=dict(revision="b"*40))]
+            if kind == "component" or kind == "older" and len(scope) == 5:
+                changes += [dict(backend="other"), dict(build="other"), dict(mode="other"), dict(adapter_digest="other"), dict(draft_revision="other"),
+                            dict(base_revision="other"), dict(whole_model_limits=dict(requires="other"))]
+            elif kind == "memory":
+                changes += [dict(backend="other"), dict(build="other"), dict(adapter=dict(digest="other")), dict(draft=dict(revision="other")),
+                            dict(base=dict(revision="other")), dict(endpoints={})]
+            elif "request_selection" in receipt:
+                changes += [dict(request_selection="other")]
+            elif kind != "layer":
+                changes += [dict(request=receipt["request"] | {key: "other"}) for key in ("backend", "build", "mode") if key in receipt["request"]]
+            if kind == "step":
+                changes += [dict(comparison=dict(accepted=False))]
+            if kind == "training":
+                changes += [dict(reference_receipt_sha256="d"*64)]
+            if "model" in receipt:
+                changes += [dict(model=dict(receipt["model"], revision="other"))]
+            if kind == "component" and gate.replaced_limits(scope):
+                changes += [dict(request=receipt["request"] | dict(layer_residency="sequential"))]
+            for change in changes:
+                github.seal(link, **change)
+                with self.subTest(kind=kind, scope=scope, change=change), self.assertRaises(ValueError):
+                    verify()
+                github.receipts[aid] = (github.receipts[aid][0], receipt)
+            github.seal(link)
+            verify()
+
+    def test_kernels_of_an_older_mac_and_of_the_run_itself_cannot_replace_each_other(self):
+        github = self.published()
+        bf16, q8 = ("mlx", "bf16", gate.ORIGINAL), ("mlx", "mlx_q8", gate.ORIGINAL)
+        own, older = github.rows[*bf16, None, None]["proofs"]["native"], github.document["older_mac_proofs"]
+        adapted = (*q8, None, self.document["adapters"]["bf16"]["digest"])
+        with patch.object(gate.actions, "api", github.api), patch.object(glimmer_native, "archive_bytes", github.archives.__getitem__):
+            for claim in (("older", bf16, own), ("native", bf16, older[0]), ("component", adapted, older[-1]),
+                          ("older", adapted, github.rows[adapted]["proofs"]["adapter"])):
+                with self.subTest(claim), self.assertRaisesRegex(ValueError, "cannot replace each other"):
+                    gate.verify_link(*claim, self.builds, self.assistants)
+        for link in github.document["older_mac_proofs"]:
+            if link.get("request", {}).get("build") == "mlx_q8":
+                link["request"]["policy"] = "normal"
+        with self.assertRaisesRegex(ValueError, "cannot replace each other"):
+            gate.validate(github.document, self.assistants)
+
+    def test_the_record_must_name_every_deciding_check_and_nothing_foreign(self):
+        github = self.published()
+        def check(changes, message, base=None):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                gate.validate((base or github.document) | changes, self.assistants)
+        for name, required in (("step_proofs", "missing W4A(8|16) step receipt"), ("layer_proofs", "missing layer check receipt"),
+                               ("attention_proofs", "missing FP64 attention receipt for ")):
+            links = github.document[name]
+            for index in range(len(links)):
+                check({name: links[:index] + links[index+1:]}, required)
+            check({name: [*links, links[0]]}, "duplicate")
+            check({name: {}}, "inventory")
+            check({name: [{key: value for key, value in links[0].items() if key != "receipt_sha256"}]}, "receipt seal")
+        # A deciding check alone proves nothing. The kernels of an older Mac are optional.
+        plain = dict(qualifications=[github.rows["mlx", "bf16", gate.ORIGINAL, None, None]], training_qualifications=[])
+        check(plain, "without native evidence")
+        check(plain | dict(older_mac_proofs=[]), "without native evidence")
+        check(plain | dict(older_mac_proofs=[], step_proofs=[]), "without native evidence")
+        gate.validate(github.document | plain | dict(older_mac_proofs=[], step_proofs=[], layer_proofs=[]), self.assistants)
+        gate.validate(github.document | dict(older_mac_proofs=[], step_proofs=[
+            link for link in github.document["step_proofs"] if "applegpu" not in link["request"]["policy"]]), self.assistants)
+        check(dict(older_mac_proofs=[*github.document["older_mac_proofs"], github.document["older_mac_proofs"][0]]), "duplicate")
+        # One artifact proves one thing.
+        reused = deepcopy(github.document["attention_proofs"])
+        reused[0]["artifact_id"] = github.document["layer_proofs"][0]["artifact_id"]
+        check(dict(attention_proofs=reused), "reused")
+        trainers = deepcopy(github.document["training_qualifications"])
+        trainers[0]["proofs"]["grpo"]["artifact_id"] = trainers[0]["proofs"]["numerical"]["artifact_id"]
+        check(dict(training_qualifications=trainers), "reused")
+        for field, value, message in (("policy", "normal", "does not select"), ("quant_reference", dict(run_id=9), "other references")):
+            steps = deepcopy(github.document["step_proofs"])
+            steps[0]["request"][field] = value
+            check(dict(step_proofs=steps), message)
+        staged = deepcopy(github.document)
+        next(entry for entry in staged["qualifications"] if entry["mode"] == "w4a8-q4kv")["proofs"]["native"]["request"]["layer_residency"] = "sequential"
+        check({}, "must be resident", staged)
+
+    def test_unsupported_and_malformed_rows(self):
+        github = self.published()
+        expected = github.rows["mlx", "int4", "w4a16-bf16kv", "int4", self.adapter]
         def check(rows):
-            return gate.validate({**self.document, "qualifications": rows, "older_mac_proofs": older_mac([expected]), "step_proofs": steps_of([expected]),
-                                  "attention_proofs": attention_of([expected]), "layer_proofs": layers_of([expected])},
-                                 self.builds, self.assistants, online=False)
-        self.assertEqual(list(check([expected]).values()), [None])
-        for change in (dict(backend="cpu"), dict(build="candle_q8"), dict(mode="unknown"),
+            return gate._select_rows(self.document | dict(qualifications=rows), self.assistants)[0]
+        self.assertEqual(list(check([expected]).values()), [expected])
+        without_memory = expected | dict(proofs={kind: link for kind, link in expected["proofs"].items() if kind != "memory"})
+        self.assertEqual(len(check([without_memory])), 1)
+        for change in (dict(backend="cpu"), dict(build="candle_q8"), dict(mode="unknown"), dict(mode="w4a8-q4kv"),
                        dict(draft="bf16"), dict(adapter_digest=self.document["adapters"]["bf16"]["digest"]),
                        dict(capabilities=gate.CAPABILITIES), dict(unreviewed=True)):
             with self.subTest(change=change), self.assertRaises(ValueError):
-                check([{**expected, **change}])
+                check([expected | change])
         for kind in expected["proofs"]:
             wrong = deepcopy(expected)
-            del wrong["proofs"][kind]
+            wrong["proofs"][kind]["source_sha"] = "main"
             with self.assertRaises(ValueError):
                 check([wrong])
-            wrong["proofs"][kind] = dict(LINK, source_sha="main")
-            with self.assertRaises(ValueError):
-                check([wrong])
-        with self.assertRaises(ValueError):
-            check([expected, expected])
-        with self.assertRaises(ValueError):
-            check([row("mlx", "nvfp4")])
-
-    def test_online_requires_all_modes_and_combinations_before_network(self):
-        identities = set(gate.required_identities(self.document))
-        rows = [row(b, key, a, d, m) for b, key, m, d, a in sorted(identities, key=str)]
-        ids = {}
-        for entry in rows:
-            for kind, link in entry["proofs"].items():
-                scope = [kind, entry["backend"], entry["build"]]
-                if kind != "memory":
-                    scope.append(entry["mode"])
-                if kind != "native":
-                    scope.extend([entry["draft"], entry["adapter_digest"]])
-                link["artifact_id"] = ids.setdefault(tuple(scope), len(ids) + 1)
-        self.assertEqual(len(rows), 56)
-        consumers = [r for r in rows if r["draft"] is None and (
-            (r["build"].endswith("_q8") and not r["adapter_digest"]) or
-            (r["build"] == "int4" and r["mode"] == "w4a8-q4kv" and r["adapter_digest"]))]
-        self.assertEqual(len(consumers), 4)
-        from scripts.ci import glimmer_quant_native as native
-        names = native.components.step_check().row_names()
-        trainers = [trainer(backend) for backend in gate.DEVICES]
-        def verify(entries, evidence=trainers):
-            return gate.validate(self.document | {"qualifications": entries, "training_qualifications": evidence,
-                                                  "older_mac_proofs": older_mac(entries), "step_proofs": steps_of(entries),
-                                                  "attention_proofs": attention_of(entries),
-                                                  "layer_proofs": layers_of(entries)},
-                                 self.builds, self.assistants, online=True)
-        with patch.object(training, "replay") as replay, patch.object(gate, "check_revision") as check, \
-                patch.object(gate, "native_receipt") as native, patch.object(gate, "step_receipt") as steps, \
-                patch.object(gate, "attention_receipt") as fp64, patch.object(gate, "layer_receipt") as layers, \
-                patch.object(gate, "memory_receipt") as memory, patch.object(gate, "combination_receipt") as paired:
-            for subset in [consumers] + [rows[:i] + rows[i+1:] for i in range(len(rows))]:
-                with self.assertRaisesRegex(ValueError, "unqualified"):
-                    verify(subset)
-            paired.return_value = dict(request={}, result=dict(target=dict(whole_model_misses=[])), files={"rows/target." + name: "3" * 64 for name in names})
-            for subset in ([], trainers[:1], trainers[1:]):
-                with self.assertRaisesRegex(ValueError, "unqualified"):
-                    verify(rows, subset)
-            check.assert_not_called()
-            self.assertEqual(set(verify(rows)), identities)
-            self.assertEqual(replay.call_args.args[0].keys(), gate.DEVICES.keys())
-            check.assert_called_once_with(SHA)
-            self.assertEqual((native.call_count, memory.call_count, paired.call_count), (20, 28, 57))
-            forced = [call.args for call in native.call_args_list if len(call.args) == 5]
-            self.assertEqual([args[4] for args in forced], ["applegpu_g16s"] * 6)
-            self.assertEqual({(args[1]["backend"], args[1]["build"], args[1]["mode"]) for args in forced},
-                             {identity[:3] for identity in identities if identity[0] == "mlx"})
-            forced = [call.args for call in paired.call_args_list if len(call.args) == 6]
-            self.assertEqual([(args[0], args[2]["build"], args[2]["draft"], args[4], args[5]) for args in forced],
-                             [("adapter", "mlx_q8", None, None, "applegpu_g16s")])
-            self.assertEqual(forced[0][1], dict(LINK, artifact_id=490, run_id=590))
-            self.assertCountEqual([call.args for call in fp64.call_args_list], [
-                (attention(backend), backend, check.return_value) for backend in gate.DEVICES])
-            # Beside each generation proof, with either kernels, and each drafting proof without an adapter.
-            self.assertCountEqual([call.args[0] for call in steps.call_args_list], [
-                link for link in steps_of(rows) for _ in range(1 if "applegpu" in link["request"]["policy"] else 2)])
-            self.assertCountEqual([(call.args[2]["build"], call.args[2]["mode"], call.args[2]["draft"], call.args[2]["adapter_digest"])
-                              for call in paired.call_args_list if call.kwargs.get("step")],
-                             [("int4", mode, "int4", None) for mode in ("w4a8-bf16kv", "w4a8-q4kv") for _ in gate.DEVICES]
-                             + [("int4", mode, "int4", None) for mode in ("w4a16-bf16kv", "w4a16-q4kv")])
-            # One replay for each adapter proof and for both links of each combined row.
-            components = [("candle-cuda", "bf16", gate.ORIGINAL), ("mlx", "bf16", gate.ORIGINAL),
-                          ("candle-cuda", "int4", "w4a16-q4kv"), ("mlx", "int4", "w4a8-q4kv"), ("candle-cuda", "nvfp4", "mixed-bf16kv")]
-            self.assertCountEqual([(*(call.args[1][key] for key in ("backend", "build", "mode")), call.args[1]["draft"] is not None)
-                                   for call in layers.call_args_list],
-                                  [*((*scope, paired) for scope in components
-                                                                                     for paired in (False, True, True))])
-            paired.side_effect = lambda *args, step=None: dict(
-                request=dict(policy="x", base_reference=len(args)), result=dict(target=dict(whole_model_misses=[])), files=dict.fromkeys(
-                    ["rows/target." + name for name in names], "3" * 64))
-            with self.assertRaisesRegex(ValueError, "other references or limits than the adapter"):
-                verify(rows)
-            paired.side_effect = None
-            memory.side_effect = ValueError("wrong anchors")
-            with self.assertRaisesRegex(ValueError, "wrong anchors"):
-                verify(rows)
-
-    def offline(self, target, links):
-        doc = self.document | {"qualifications": [target], "attention_proofs": [attention()]} | (
-            {} if links is None else {"step_proofs": links})
-        return gate.validate(doc, self.builds, self.assistants, online=False)
-
-    def test_candle_w4a8_counts_only_beside_its_own_step_receipt(self):
-        def check(rows, links, refusal=None, fp64=None):
-            with patch.object(gate, "check_revision", return_value=dict(revision=SHA)), \
-                    patch.object(gate, "native_receipt", return_value=({"a": "1"}, ["miss"])), patch.object(gate, "memory_receipt"), patch.object(gate, "combination_receipt"), \
-                    patch.object(gate, "attention_receipt"), \
-                    patch.object(gate, "step_receipt", side_effect=refusal) as replay:
-                doc = self.document | {"qualifications": rows, "older_mac_proofs": older_mac(rows),
-                                       "attention_proofs": [attention()] if links else []} | (
-                    {} if links is None else {"step_proofs": links})
-                with TemporaryDirectory() as folder, patch("scripts.ci.model_inference_proofs.repository_identity", return_value={}):
-                    path = Path(folder) / "candidate.json"
-                    path.write_text(json.dumps(doc), encoding="utf-8")
-                    result = gate.verify_candidate(SHA, path)
-                return result, replay
-        for mode, other in (("w4a8-q4kv", "w4a8-bf16kv"), ("w4a8-bf16kv", "w4a8-q4kv")):
-            target = row("candle-cuda", "int4", mode=mode)
-            result, replay = check([target], [step(mode)])
-            replay.assert_called_once_with(step(mode), self.builds["int4"], dict(revision=SHA), {"a": "1"}, ["miss"])
-            self.assertEqual(result["verified_steps"], [step(mode)])
-            refs = deepcopy(step(mode))
-            refs["request"]["quant_reference"] = dict(run_id=5)
-            whole = deepcopy(step(mode))
-            whole["request"]["policy"] = "glimmer-quant-native-gpu0-v1"
-            foreign = deepcopy(step(mode))
-            foreign["request"]["backend"] = "mlx"
-            for links, message in ((None, f"missing W4A8 step receipt for {mode}"), ([], "missing W4A8 step receipt"),
-                                   ({}, "step inventory"), ([step(other)], "mode without native evidence"),
-                                   ([step(mode), step(other)], "mode without native evidence"),
-                                   ([step(mode), step(mode)], "duplicate"), ([refs], "other references"),
-                                   ([step(mode) | {"source_sha": "b" * 40}], "another source"),
-                                   ([step(mode) | {"artifact_id": 41}], "reused"),
-                                   ([whole], "does not select"), ([foreign], "does not select"),
-                                   ([{k: v for k, v in step(mode).items() if k != "receipt_sha256"}], "receipt seal")):
-                with self.subTest(mode=mode, message=message), self.assertRaisesRegex(ValueError, message):
-                    check([target], links)
-                with self.assertRaisesRegex(ValueError, message):
-                    self.offline(target, links)
-            for field in ("layer_residency", "offload_policy"):
-                for value in ("sequential", None):
-                    staged = deepcopy(target)
-                    staged["proofs"]["native"]["request"][field] = value
-                    with self.subTest(mode=mode, field=field), self.assertRaisesRegex(ValueError, "must be resident"):
-                        check([staged], [step(mode)])
-            with self.assertRaisesRegex(ValueError, "step check refused"):
-                check([target], [step(mode)], ValueError("step check refused"))
-        # Every other route keeps its evidence format, and takes no step receipt.
-        for backend, key, mode in (("candle-cuda", "int4", "w4a16-bf16kv"), ("candle-cuda", "int4", "w4a16-q4kv"),
-                                   ("candle-cuda", "nvfp4", None), ("mlx", "mlx_q8", None)):
-            entry = row(backend, key, mode=mode)
-            entry["proofs"]["native"]["request"].update(layer_residency="sequential", offload_policy="sequential")
-            result, replay = check([entry], None)
-            replay.assert_not_called()
-            self.assertNotIn("verified_steps", result)
-            with self.assertRaisesRegex(ValueError, "mode without native evidence"):
-                check([row(backend, key, mode=mode)], [step("w4a8-q4kv")])
-
-    def test_w4a8_needs_one_fp64_attention_run_of_the_same_source(self):
-        targets = [row("candle-cuda", "int4", mode=mode) for mode in ("w4a8-q4kv", "w4a8-bf16kv")]
-        targets[1]["proofs"]["native"].update(artifact_id=51, run_id=61)
-        links = [step(entry["mode"]) for entry in targets]
-
-        def check(value, rows=targets, steps=links, refusal=None):
-            doc = self.document | {"qualifications": rows, "step_proofs": steps} | ({} if value is None else {"attention_proofs": value})
-            with patch.object(gate, "check_revision", side_effect=lambda sha: dict(revision=sha)), patch.object(gate, "native_receipt"), \
-                    patch.object(gate, "memory_receipt"), patch.object(gate, "step_receipt"), \
-                    patch.object(gate, "attention_receipt", side_effect=refusal) as replay, \
-                    TemporaryDirectory() as folder, patch("scripts.ci.model_inference_proofs.repository_identity", return_value={}):
-                path = Path(folder) / "candidate.json"
-                path.write_text(json.dumps(doc), encoding="utf-8")
-                return gate.verify_candidate(SHA, path), replay
-        # One run serves both modes.
-        result, replay = check([attention()])
-        self.assertEqual(result["verified_attention"], [attention()])
-        replay.assert_called_once_with(attention(), "candle-cuda", dict(revision=SHA))
-        for value, message in ((None, f"missing FP64 attention receipt for W4A8 on candle-cuda at {SHA}"), ([], "missing FP64"),
-                               ({}, "attention inventory"), ([attention(source_sha="b" * 40)], "missing FP64"),
-                               ([attention(), attention(source_sha="b" * 40)], "has another source"),
-                               ([attention(), attention()], "duplicate"), ([attention("cpu")], "unknown FP64 attention backend"),
-                               ([attention(artifact_id=41)], "reused"), ([attention(artifact_id=links[0]["artifact_id"])], "reused"),
-                               ([{k: v for k, v in attention().items() if k != "receipt_sha256"}], "receipt seal")):
-            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
-                check(value)
-        with self.assertRaisesRegex(ValueError, "the test refused"):
-            check([attention()], refusal=ValueError("the test refused"))
-        # A second source of step receipts needs its own run.
-        moved = deepcopy(targets[1])
-        moved["proofs"]["native"]["source_sha"] = "b" * 40
-        with self.assertRaisesRegex(ValueError, "at " + "b" * 40):
-            check([attention()], [targets[0], moved], [links[0], links[1] | dict(source_sha="b" * 40)])
-        # No other mode takes this evidence.
-        with self.assertRaisesRegex(ValueError, "has another source"):
-            check([attention()], [row("candle-cuda", "int4", mode="w4a16-q4kv")], [])
-        # Each backend needs its own run. One MLX run serves the steps with either kernels.
-        rows = {("mlx", "int4", "w4a8-q4kv", None, None): row("mlx", "int4", mode="w4a8-q4kv")}
-        steps = {(entry["request"]["policy"],): entry for entry in steps_of(rows.values())}
-        steps = {("mlx", *key): entry for key, entry in steps.items()}
-        self.assertEqual(len(steps), 2)
-        self.assertEqual(gate._select_attention(dict(attention_proofs=[attention("mlx")]), rows, steps, {}), {("mlx", SHA): attention("mlx")})
-        with self.assertRaisesRegex(ValueError, "missing FP64 attention receipt for W4A8 on mlx"):
-            gate._select_attention(dict(attention_proofs=[attention()]), rows, steps, {})
-        # The same run serves W4A16 on MLX, which needs it too.
-        for modes, named in ((("w4a16-bf16kv",), "W4A16"), (("w4a8-q4kv", "w4a16-q4kv"), "W4A8 and W4A16")):
-            entries = {("mlx", "int4", mode, None, None): row("mlx", "int4", mode=mode) for mode in modes}
-            steps = {("mlx", entry["request"]["policy"], entry["request"]["mode"]): entry for entry in steps_of(entries.values())}
-            self.assertEqual(gate._select_attention(dict(attention_proofs=[attention("mlx")]), entries, steps, {}), {("mlx", SHA): attention("mlx")})
-            with self.assertRaisesRegex(ValueError, f"missing FP64 attention receipt for {named} on mlx"):
-                gate._select_attention({}, entries, steps, {})
-
-    def test_every_lora_layer_check_needs_the_fp64_attention_run_of_its_backend_and_source(self):
-        from scripts.ci.glimmer_lora_layers import COMPONENTS
-        other = "b" * 40
-        for scope in (*COMPONENTS, ("candle-cuda", "nvfp4", "mixed-bf16kv")):
-            backend, build, mode = scope
-            digest = self.document["adapters"][build]["digest"]
-            for draft in (None, build):
-                entry = row(backend, build, digest, draft, mode=mode)
-                rows = {(*scope, draft, digest): entry}
-                for link in entry["proofs"].values():
-                    link["source_sha"] = other
-                checks = [link | dict(source_sha=other) for link in layers_of([entry])]
-                layers = gate._select_layers(dict(layer_proofs=checks), rows)
-                self.assertEqual(len(layers), 1)
-
-                def select(links, steps):
-                    return gate._select_attention(dict(attention_proofs=links), rows, steps, layers)
-                own, foreign = attention(backend, source_sha=other), attention(backend, artifact_id=790)
-                away = attention("mlx" if backend == "candle-cuda" else "candle-cuda", source_sha=other, artifact_id=791)
-                with self.subTest(scope=scope, draft=draft):
-                    self.assertEqual(select([own], {}), {(backend, other): own})
-                    for links in ([], [foreign], [away]):
-                        with self.assertRaisesRegex(ValueError, f"missing FP64 attention receipt for the LoRA layer check on {backend} at {other}"):
-                            select(links, {})
-                    for extra in (foreign, away):
-                        with self.assertRaisesRegex(ValueError, "another source than the step receipts and layer checks"):
-                            select([own, extra], {})
-                    # Step receipts of another source do not stand in for it, and both sources are needed then.
-                    steps = {(backend, "int4", "w4a8-bf16kv", None): step("w4a8-bf16kv", backend)}
-                    with self.assertRaisesRegex(ValueError, "missing FP64 attention receipt for the LoRA layer check"):
-                        select([foreign], steps)
-                    with self.assertRaisesRegex(ValueError, "missing FP64 attention receipt for W4A8 on"):
-                        select([own], steps)
-                    self.assertEqual(len(select([own, foreign], steps)), 2)
-        # The release path has the same rule.
-        entry = row("candle-cuda", "bf16", self.document["adapters"]["bf16"]["digest"])
-        doc = self.document | dict(qualifications=[entry], layer_proofs=layers_of([entry]))
-        with self.assertRaisesRegex(ValueError, "missing FP64 attention receipt for the LoRA layer check"):
-            gate.validate(doc, self.builds, self.assistants, online=False)
-        self.assertEqual(len(gate.validate(doc | dict(attention_proofs=[attention()]), self.builds, self.assistants, online=False)), 1)
-
-    def test_fp64_attention_receipt_is_replayed_for_its_exact_test(self):
-        from scripts.ci import model_inference_proofs as native
-        source, raw = dict(revision=SHA), {"receipt.json": b"{}", "00000/result.json": b"{}"}
-        for backend, platform in (("candle-cuda", "windows-cuda"), ("mlx", "darwin-mlx")):
-            policy = dict(backend=platform)
-            selected, = native.select(native.load_registry(), gate.ATTENTION[backend], backend)
-            self.assertEqual(native.identity(selected), gate.ATTENTION[backend])
-            for recorded, accepted, message in ((dict(resource_policy=policy), True, None),
-                                                (dict(resource_policy=dict(card=1), request_resource_policy=policy), True, None),
-                                                (dict(resource_policy=policy), False, "not accepted")):
-                receipt = dict(source=source, **recorded)
-                with patch.object(gate, "artifact", return_value=(receipt, raw)) as fetch, \
-                        patch.object(gate.app_build, "verify_case") as build, \
-                        patch.object(native, "verify_artifacts", return_value=dict(accepted_model_run=accepted)) as verify:
-                    if message:
-                        with self.assertRaisesRegex(ValueError, message):
-                            gate.attention_receipt(attention(backend), backend, source)
-                        continue
-                    gate.attention_receipt(attention(backend), backend, source)
-                    link = {name: value for name, value in attention(backend).items() if name != "backend"}
-                    fetch.assert_called_once_with(link, gate.actions.WORKFLOW, f"model-proof-{SHA}-{backend}", "receipt.json", None)
-                    self.assertEqual(verify.call_args.args[2:], (dict(selection=gate.ATTENTION[backend], policy=policy), SHA,
-                                                                 (selected,), backend))
-                    self.assertEqual(build.call_args.args[1:], (selected, receipt))
-                    with self.assertRaisesRegex(ValueError, "wrong FP64 attention source"):
-                        gate.attention_receipt(attention(backend), backend, dict(revision=SHA, tree="other"))
-
-    def test_mlx_w4a8_needs_a_step_receipt_for_its_own_kernels_and_for_those_of_an_older_mac(self):
-        self.each_mlx_kernel_needs_a_step_receipt("w4a8-q4kv", "W4A8")
-
-    def test_mlx_w4a16_needs_a_step_receipt_for_its_own_kernels_and_for_those_of_an_older_mac(self):
-        for mode in ("w4a16-bf16kv", "w4a16-q4kv"):
-            with self.subTest(mode=mode):
-                self.each_mlx_kernel_needs_a_step_receipt(mode, "W4A16")
-                # The policy of the other arithmetic, and a receipt of the other cache mode.
-                rows = {("mlx", "int4", mode, None, None): row("mlx", "int4", mode=mode)}
-                older = {("mlx", "int4", mode): older_mac(rows.values())[0]}
-                for policy in ("glimmer-w4a8-steps-mlx-v2", "glimmer-quant-native-mlx-nax-packed-resident-v1"):
-                    links = steps_of(rows.values())
-                    links[0]["request"]["policy"] = policy
-                    with self.assertRaisesRegex(ValueError, "does not select the W4A16"):
-                        gate._select_steps(dict(step_proofs=links), rows, older)
-                other = step({"w4a16-bf16kv": "w4a16-q4kv", "w4a16-q4kv": "w4a16-bf16kv"}[mode], "mlx")
-                for links in ([other], [step(mode.replace("w4a16", "w4a8"), "mlx")]):
-                    with self.assertRaisesRegex(ValueError, "mode without native evidence"):
-                        gate._select_steps(dict(step_proofs=links), rows, older)
-                with self.assertRaisesRegex(ValueError, "does not select a step check"):
-                    gate._select_steps(dict(step_proofs=[step(mode)]), {}, {})
-
-    def each_mlx_kernel_needs_a_step_receipt(self, mode, check):
-        target = row("mlx", "int4", mode=mode)
-        scope, links, older = ("mlx", "int4", mode), steps_of([target]), older_mac([target])
-
-        def replay(value):
-            doc = dict(older_mac_proofs=older, step_proofs=value)
-            rows = {(*scope, None, None): target}
-            forced = gate._select_older(doc, rows)
-            steps = gate._select_steps(doc, rows, forced)
-            with patch.object(gate, "check_revision", return_value=dict(revision=SHA)), patch.object(gate, "memory_receipt"), \
-                    patch.object(gate, "native_receipt", side_effect=lambda *args: (args[4] if len(args) == 5 else "own", ["miss"])), \
-                    patch.object(gate, "step_receipt") as check:
-                gate._replay(rows, self.builds, self.assistants, steps, forced, {}, {})
-            return [(call.args[0], *call.args[3:]) for call in check.call_args_list]
-        # Each step receipt is compared with the rows of the proof that ran the same kernels.
-        self.assertEqual(replay(links), [(links[0], "own", ["miss"]), (links[1], "applegpu_g16s", ["miss"])])
-        own, other = links
-        cuda = deepcopy(own)
-        cuda["request"]["policy"] = "glimmer-w4a8-steps-gpu0-v1"
-        swapped, stray = deepcopy(step(mode)), step("w4a8-q4kv")
-        swapped["request"]["policy"] = own["request"]["policy"]
-        for value, message in (([], f"missing {check} step receipt for {mode}$"), ([other], f"missing {check} step receipt for {mode}$"),
-                               ([own], "with the kernels of an older Mac"), ([own, own], "duplicate"), ([cuda, other], "does not select"),
-                               ([swapped, *links], "does not select"), ([*links, stray], "mode without native evidence"),
-                               ([own, other | dict(source_sha="b" * 40)], "another source"),
-                               ([own, other | dict(artifact_id=older[0]["artifact_id"])], "reused")):
-            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
-                replay(value)
-
-    def test_lora_on_nvfp4_counts_only_beside_its_own_layer_check(self):
-        digest, adapter = self.document["adapters"]["nvfp4"]["digest"], dict(request={})
-
-        def check(rows, links, refusal=None):
-            with patch.object(gate, "check_revision", return_value=dict(revision=SHA)), patch.object(gate, "native_receipt"), \
-                    patch.object(gate, "combination_receipt", return_value=adapter), \
-                    patch.object(gate, "attention_receipt"), \
-                    patch.object(gate, "layer_receipt", side_effect=refusal) as replay, \
-                    patch("scripts.ci.model_inference_proofs.repository_identity", return_value={}), TemporaryDirectory() as folder:
-                path = Path(folder) / "candidate.json"
-                for entry in rows:
-                    entry["proofs"].pop("memory", None)
-                path.write_text(json.dumps(self.document | {"qualifications": rows, "attention_proofs": attention_of(rows)} | (
-                    {} if links is None else {"layer_proofs": links})), encoding="utf-8")
-                return gate.verify_candidate(SHA, path), replay
-        target = row("candle-cuda", "nvfp4", digest, mode="mixed-bf16kv")
-        result, replay = check([deepcopy(target)], [layer()])
-        self.assertEqual(result["verified_layers"], [layer()])
-        self.assertEqual(replay.call_args.args[0], layer())
-        self.assertEqual(replay.call_args.args[2:4], (self.builds["nvfp4"], dict(revision=SHA)))
-        self.assertIs(replay.call_args.args[4], adapter)
-        other = layer()
-        other["request"] = dict(selection="glimmer-nvfp4-lora-reference")
-        for links, message in ((None, "missing layer check"), ([], "missing layer check"), ({}, "inventory"),
-                               ([layer(), layer()], "duplicate"), ([other], "does not select"),
-                               ([layer() | {"source_sha": "b" * 40}], "another source"),
-                               ([layer() | {"artifact_id": target["proofs"]["adapter"]["artifact_id"]}], "reused")):
-            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
-                check([deepcopy(target)], links)
-        with self.assertRaisesRegex(ValueError, "layer check refused"):
-            check([deepcopy(target)], [layer()], ValueError("layer check refused"))
-        for name in ("step_proofs", "attention_proofs", "older_mac_proofs"):
-            with self.subTest(name), self.assertRaisesRegex(ValueError, "reused"):
-                gate._select_layers({"layer_proofs": [layer()], name: [attention(artifact_id=layer()["artifact_id"])]},
-                                    {("candle-cuda", "nvfp4", "mixed-bf16kv", None, digest): target})
-        # With a draft model the same check counts, for both proofs of the row and beside the row without one.
-        drafted = row("candle-cuda", "nvfp4", digest, "nvfp4", mode="mixed-bf16kv")
-        for offset, link in enumerate(drafted["proofs"].values()):
-            link["artifact_id"] = 60 + offset
-        drafted["proofs"]["native"] = deepcopy(target["proofs"]["native"])
-        result, replay = check([deepcopy(target), deepcopy(drafted)], [layer()])
-        self.assertEqual((result["verified_layers"], replay.call_count), ([layer()] * 2, 3))
-        with self.assertRaisesRegex(ValueError, "missing layer check"):
-            check([deepcopy(drafted)], None)
-        for kind in ("adapter", "draft"):
-            moved = deepcopy(drafted)
-            moved["proofs"][kind]["source_sha"] = "b" * 40
-            with self.subTest(kind), self.assertRaisesRegex(ValueError, "another source"):
-                check([moved], [layer()])
-        # The mode without an adapter and the other NVFP4 mode keep their limits.
-        for entry in (row("candle-cuda", "nvfp4", mode="mixed-bf16kv"), row("candle-cuda", "nvfp4", None, "nvfp4", mode="mixed-bf16kv"),
-                      row("candle-cuda", "nvfp4", digest, mode="mixed-nvfp4kv"), row("candle-cuda", "nvfp4", digest, "nvfp4", mode="mixed-nvfp4kv")):
-            result, replay = check([deepcopy(entry)], None)
-            replay.assert_not_called()
-            self.assertNotIn("verified_layers", result)
-            with self.assertRaisesRegex(ValueError, "without native evidence"):
-                check([deepcopy(entry)], [layer()])
-
-    def test_layer_receipt_must_be_accepted_for_the_same_base_and_adapter(self):
-        from scripts.ci import glimmer_nvfp4_lora as tables, glimmer_nvfp4_lora_native as native
-        cases = list(tables.frozen("fixture"))
-        self.assertEqual(len(cases), 7)
-        logits = {case: f"{index}" * 64 for index, case in enumerate(cases)}
-        build, digest = self.builds["nvfp4"], self.document["adapters"]["nvfp4"]["digest"]
-        target, source = row("candle-cuda", "nvfp4", digest, mode="mixed-bf16kv"), dict(revision=SHA)
-
-        def verify(seal="d" * 64, ordinary=logits, **change):
-            adapter = dict(files={f"rows/target.{case}.logits.native.f32le": value for case, value in ordinary.items()})
-            receipt = dict(accepted=True, captured_files=dict(fixture={"short.0.input": "9" * 64, **{f"{case}.logits": value for case, value in logits.items()}}),
-                           plan=dict(model=dict(repo=build["repository"], revision=build["revision"]), adapter=digest)) | change
-            with patch.object(native, "fetch_verified_receipt", return_value=(receipt, seal)) as fetch:
-                gate.layer_receipt(layer(), target, build, source, adapter)
-            coordinate = {key: value for key, value in layer().items() if key not in ("request", "receipt_sha256")}
-            fetch.assert_called_once_with(coordinate, layer()["request"], source)
-        verify()
-        # Every case counts: the ordinary run must have returned the logits that the layer check graded.
-        for case in cases:
-            for ordinary in (logits | {case: "f" * 64}, {name: value for name, value in logits.items() if name != case}):
-                with self.assertRaisesRegex(ValueError, f"different logits, first {case}$"):
-                    verify(ordinary=ordinary)
-        model = dict(repo=build["repository"], revision=build["revision"])
-        for change in (dict(seal="e" * 64), dict(accepted=False), dict(accepted=1), dict(plan=dict(model=model, adapter="sha256:" + "0" * 64)),
-                       dict(plan=dict(model=model | {"revision": SHA}, adapter=digest)), dict(plan=dict(model=model | {"repo": "x"}, adapter=digest))):
-            with self.subTest(change), self.assertRaises(ValueError):
-                verify(**change)
-
-    def test_replaced_limits_are_accepted_only_for_resident_lora_on_nvfp4_with_bf16_kv(self):
-        from scripts.ci.glimmer_native import WHOLE_MODEL
-        base, digest = self.builds["nvfp4"], self.document["adapters"]["nvfp4"]["digest"]
-        placement = dict(layer_residency="resident", offload_policy="resident", policy="normal")
-
-        def verify(mode, **change):
-            receipt = dict(source_sha=SHA, run_id=31, run_attempt=2, backend="candle-cuda", build="nvfp4", mode=mode, adapter_digest=digest,
-                           base_revision=base["revision"], draft_revision=None,
-                           base_config_sha256=release.files_by_name(base["files"])["config.json"]["sha256"],
-                           schema="glimmer-adapter-receipt-v1", device="candle-cuda", cache_isolation=True, body_completed=True,
-                           exact_base_reference=True, peft_parity=True, bf16_transfer="refused", request=placement) | change
-            with patch.object(gate, "combination_replay", return_value=receipt):
-                gate.combination_receipt("adapter", LINK, row("candle-cuda", "nvfp4", digest, mode=mode), base, None)
-        replaced = dict(accepted=False, target_parity=False, whole_model_limits=WHOLE_MODEL)
-        verify("mixed-bf16kv", **replaced)
-        verify("mixed-nvfp4kv", accepted=True, target_parity=True)
-        for change in (dict(accepted=True), dict(accepted=None), dict(target_parity=True), dict(whole_model_limits=None),
-                       dict(whole_model_limits=WHOLE_MODEL | {"limits": "v1"}), dict(peft_parity=False), dict(cache_isolation=False),
-                       dict(request=placement | {"layer_residency": "sequential"}), dict(request=placement | {"offload_policy": "sequential"})):
-            with self.subTest(change), self.assertRaises(ValueError):
-                verify("mixed-bf16kv", **replaced | change)
-        for change in (replaced, dict(accepted=None, target_parity=True), dict(accepted=True, target_parity=True, whole_model_limits=WHOLE_MODEL)):
-            with self.subTest(change), self.assertRaises(ValueError):
-                verify("mixed-nvfp4kv", **change)
-
-    def test_lora_on_bf16_and_int4_counts_only_beside_the_layer_check_of_its_component(self):
-        from scripts.ci.glimmer_lora_layers import COMPONENTS
-        self.assertEqual(len(COMPONENTS), 4)
-        for (backend, build, mode) in COMPONENTS:
-            digest, draft = self.document["adapters"][build]["digest"], build
-            alone, combined = (row(backend, build, digest, tier, mode=mode) for tier in (None, draft))
-            link = layer_of(backend, build, mode, digest)
-
-            def select(rows, links, **others):
-                return gate._select_layers({"layer_proofs": links} | others, {
-                    (*(entry[key] for key in ("backend", "build", "mode", "draft", "adapter_digest")),): entry for entry in rows})
-            with self.subTest(backend=backend, build=build):
-                # One check serves both rows.
-                self.assertEqual(list(select([alone, combined], [link]).values()), [link, link])
-                stale = deepcopy(combined)
-                stale["proofs"]["draft"]["source_sha"] = "b" * 40
-                foreign, unnamed = deepcopy(link), deepcopy(link)
-                foreign["request"].update(build="int4" if build == "bf16" else "bf16")
-                unnamed["request"]["policy"] = "glimmer-adapter-native-gpu0-v1"
-                for rows, links, message in (([alone], [], "missing layer check"), ([combined], [], "missing layer check"),
-                                             ([alone], [link, link], "duplicate"), ([stale], [link], "another source"),
-                                             ([alone], [link | dict(source_sha="b" * 40)], "another source"),
-                                             ([alone], [foreign], "does not cover"), ([alone], [unnamed], "does not select"),
-                                             ([alone], [layer()], "without native evidence"),
-                                             ([alone], [link | dict(artifact_id=alone["proofs"]["adapter"]["artifact_id"])], "reused")):
-                    with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
-                        select(rows, links)
-                # The plain and the drafting row without an adapter need none, and neither does the same mode on the other backend.
-                self.assertEqual(select([row(backend, build, mode=mode), row(backend, build, draft=draft, mode=mode)], []), {})
-        for backend, mode in (("mlx", "w4a16-q4kv"), ("candle-cuda", "w4a8-q4kv"), ("mlx", "w4a8-bf16kv")):
-            self.assertFalse(gate.layer_checked((backend, "int4", mode, None, self.adapter)))
-
-    def test_no_mode_gets_in_through_the_layer_check_of_another(self):
-        """NVFP4 and the four components, each alone and with a draft model, against every link."""
-        from scripts.ci import glimmer_lora_layers_native, glimmer_nvfp4_lora_native
-        from scripts.ci.glimmer_lora_layers import COMPONENTS
-        nvfp4 = ("candle-cuda", "nvfp4", "mixed-bf16kv")
-        links = {scope: layer_of(*scope, self.document["adapters"][scope[1]]["digest"]) for scope in COMPONENTS} | {nvfp4: layer()}
-
-        def select(entry, chosen):
-            return gate._select_layers({"layer_proofs": chosen}, {tuple(entry[key] for key in ("backend", "build", "mode", "draft", "adapter_digest")): entry})
-        for scope in links:
-            digest = self.document["adapters"][scope[1]]["digest"]
-            for draft in (None, scope[1]):
-                entry = row(*scope[:2], digest, draft, mode=scope[2])
-                for other, link in links.items():
-                    with self.subTest(scope=scope, draft=draft, link=other):
-                        if other == scope:
-                            self.assertEqual(list(select(entry, [link]).values()), [link])
-                        else:
-                            with self.assertRaisesRegex(ValueError, "without native evidence"):
-                                select(entry, [link])
-                # A link of the other kind that names this row's own build and mode.
-                forged = deepcopy(layer() if scope != nvfp4 else links[next(iter(COMPONENTS))])
-                forged["request"].update(dict(zip(("backend", "build", "mode"), scope)))
-                with self.assertRaisesRegex(ValueError, "without native evidence" if scope != nvfp4 else "does not cover"):
-                    select(entry, [forged])
-                # Each row is replayed with the verifier of its own check.
-                own, wrong = glimmer_lora_layers_native, glimmer_nvfp4_lora_native
-                if scope == nvfp4:
-                    own, wrong = wrong, own
-                with (patch.object(own, "fetch_verified_receipt", side_effect=ValueError("own verifier")), patch.object(wrong, "fetch_verified_receipt") as unused,
-                      self.assertRaisesRegex(ValueError, "own verifier")):
-                    gate.layer_receipt(links[scope], entry, self.builds[scope[1]], dict(revision=SHA), None)
-                unused.assert_not_called()
-
-    def test_layer_check_of_bf16_and_int4_must_match_the_adapter_proof(self):
-        from scripts.ci import glimmer_lora_layers_native as native
-        backend, build_name, mode = "mlx", "int4", "w4a8-q4kv"
-        build, target, source = self.builds[build_name], row(backend, build_name, self.adapter, mode=mode), dict(revision=SHA)
-        references = dict(bf16_reference=dict(run_id=1), base_reference=dict(run_id=2), adapter_reference=dict(run_id=3))
-        link = layer_of(backend, build_name, mode, self.adapter)
-        logits = {case: f"{index}" * 64 for index, case in enumerate(("image", "long", "schema", "short", "tool", "video", "window"))}
-        proof = dict(request=references, files={f"rows/target.{case}.logits.native.f32le": value for case, value in logits.items()})
-        observed = dict(repo=build["repository"], revision=build["revision"], adapter_digest=self.adapter)
-
-        def verify(seal="d" * 64, ordinary=proof, request=None, runtime=None, **change):
-            receipt = dict(accepted=True, request=link["request"] | references | (request or {}), runtime=dict(fixture=observed | (runtime or {})),
-                           report=dict(files=dict(fixture={f"{case}.logits": value for case, value in logits.items()}))) | change
-            with patch.object(native, "fetch_verified_receipt", return_value=(receipt, seal)) as fetch:
-                gate.layer_receipt(link, target, build, source, ordinary)
-            fetch.assert_called_once_with({key: value for key, value in link.items() if key not in ("request", "receipt_sha256")}, link["request"], source)
-        verify()
-        for change in (dict(seal="e" * 64), dict(accepted=False), dict(accepted=1), dict(request=dict(backend="candle-cuda")), dict(request=dict(mode="w4a16-q4kv")),
-                       dict(request=dict(adapter_digest="sha256:" + "0" * 64)), dict(request=dict(adapter_reference=dict(run_id=9))),
-                       dict(runtime=dict(revision=SHA)), dict(runtime=dict(repo="x")), dict(runtime=dict(adapter_digest="sha256:" + "0" * 64))):
-            with self.subTest(change), self.assertRaises(ValueError):
-                verify(**change)
-        for case in logits:
-            files = proof["files"] | {f"rows/target.{case}.logits.native.f32le": "f" * 64}
-            with self.assertRaisesRegex(ValueError, f"different logits, first {case}$"):
-                verify(ordinary=proof | dict(files=files))
-
-    def test_replaced_limits_of_bf16_and_int4_name_their_layer_check(self):
-        from scripts.ci import glimmer_native as native
-        from scripts.ci.glimmer_lora_layers import COMPONENTS
-        for (backend, name, mode), component in COMPONENTS.items():
-            base, digest = self.builds[name], self.document["adapters"][name]["digest"]
-            for draft in (None, self.assistants[name]):
-                receipt = dict(source_sha=SHA, run_id=31, run_attempt=2, backend=backend, build=name, mode=mode, adapter_digest=digest,
-                               base_revision=base["revision"], draft_revision=draft and draft["revision"], schema="glimmer-adapter-receipt-v1",
-                               base_config_sha256=release.files_by_name(base["files"])["config.json"]["sha256"], device=gate.DEVICES[backend],
-                               cache_isolation=True, body_completed=True, exact_base_reference=True, peft_parity=True, draft_parity=True, rollback=True,
-                               bf16_transfer="refused" if name == "int4" else "qualified", transfer_parity=name != "int4",
-                               request=dict(layer_residency="resident", offload_policy="sequential", policy="normal", pass_rules=dict(input="first", limits={
-                                   part: LINK for part, valid in (("draft", draft), ("adapter", component.v3)) if valid})),
-                               accepted=False, target_parity=False,
-                               whole_model_limits=dict(limits=component.limits, verdict="replaced", requires="glimmer-lora-layers-v1"))
-
-                def verify(**change):
-                    with patch.object(gate, "combination_replay", return_value=receipt | change):
-                        gate.combination_receipt("adapter", LINK, row(backend, name, digest, draft and name, mode=mode), base, draft)
-                with self.subTest(backend=backend, build=name, draft=draft is not None):
-                    verify()
-                    named = receipt["request"]["pass_rules"]["limits"]
-                    for limits in (None, {}, dict(adapter=LINK), dict(draft=LINK), dict(draft=LINK, adapter=LINK)):
-                        if (limits or {}) != named:
-                            with self.subTest(limits=limits), self.assertRaisesRegex(ValueError, "beside a layer check needs its v3"):
-                                verify(request=receipt["request"] | dict(pass_rules=limits and dict(input="first", limits=limits)))
-                    for change in (dict(accepted=True), dict(target_parity=True), dict(whole_model_limits=None), dict(whole_model_limits=native.WHOLE_MODEL),
-                                   dict(accepted=True, target_parity=True, whole_model_limits=None), dict(peft_parity=False),
-                                   dict(request=receipt["request"] | dict(layer_residency="sequential")),
-                                   *((dict(draft_parity=False), dict(rollback=False)) if draft else ())):
-                        with self.subTest(change), self.assertRaises(ValueError):
-                            verify(**change)
-
-    def test_lora_with_drafting_on_nvfp4_needs_the_layer_check_and_the_v3_draft_limits(self):
-        from scripts.ci.glimmer_native import WHOLE_MODEL
-        base, draft, digest = self.builds["nvfp4"], self.assistants["nvfp4"], self.document["adapters"]["nvfp4"]["digest"]
-
-        def verify(limits=dict(draft=LINK), mode="mixed-bf16kv", **change):
-            request = dict(layer_residency="resident", offload_policy="resident", policy="normal")
-            if limits is not None:
-                request["pass_rules"] = dict(input="first", limits=limits)
-            receipt = dict(source_sha=SHA, run_id=31, run_attempt=2, backend="candle-cuda", build="nvfp4", mode=mode, adapter_digest=digest,
-                           base_revision=base["revision"], draft_revision=draft["revision"],
-                           base_config_sha256=release.files_by_name(base["files"])["config.json"]["sha256"],
-                           schema="glimmer-adapter-receipt-v1", device="candle-cuda", cache_isolation=True, body_completed=True,
-                           exact_base_reference=True, peft_parity=True, bf16_transfer="refused", draft_parity=True, rollback=True,
-                           accepted=False, target_parity=False, whole_model_limits=WHOLE_MODEL, request=request) | change
-            with patch.object(gate, "combination_replay", return_value=receipt):
-                gate.combination_receipt("adapter", LINK, row("candle-cuda", "nvfp4", digest, "nvfp4", mode=mode), base, draft)
-        verify()
-        for limits in (None, {}, dict(adapter=LINK), dict(draft=LINK, adapter=LINK)):
-            with self.subTest(limits), self.assertRaisesRegex(ValueError, "v3 draft limits"):
-                verify(limits)
-        missing = "missing native Glimmer adapter acceptance"
-        for change, message in ((dict(whole_model_limits=None), missing), (dict(whole_model_limits=WHOLE_MODEL | {"requires": "another-check"}), missing),
-                                (dict(accepted=True), missing), (dict(target_parity=True), missing),
-                                (dict(accepted=True, target_parity=True, whole_model_limits=None), missing), (dict(mode="mixed-nvfp4kv"), missing),
-                                (dict(draft_parity=False), "missing draft parity"), (dict(rollback=False), "missing draft parity")):
-            with self.subTest(change), self.assertRaisesRegex(ValueError, message):
-                verify(**change)
-
-    def test_only_mlx_q8_with_an_adapter_may_record_its_native_drift(self):
-        from scripts.ci import glimmer_lora_layers_native as lora_layers
-        from scripts.ci.glimmer_adapted_q8 import LIMITED
-        for backend, build, adapter, draft in (("mlx", "mlx_q8", True, None), ("mlx", "mlx_q8", True, "bf16"), ("mlx", "mlx_q8", False, "bf16"),
-                                               ("candle-cuda", "candle_q8", True, None), ("mlx", "bf16", True, None)):
-            digest = self.document["adapters"]["bf16"]["digest"] if adapter else None
-            target, base = row(backend, build, digest, draft), self.builds[build]
-            kind = "adapter" if adapter else "draft"
-            # BF16 with an adapter waits for its layer check.
-            waiting = dict(accepted=False, target_parity=False, whole_model_limits=lora_layers.whole_model(target), request=dict(
-                policy="normal", layer_residency="resident", pass_rules=dict(limits=dict(adapter=LINK)))) if build == "bf16" else {}
-
-            def verify(**change):
-                receipt = dict(source_sha=SHA, run_id=31, run_attempt=2, backend=backend, build=build, mode=target["mode"], adapter_digest=digest,
-                               base_revision=base["revision"], draft_revision=draft and self.assistants[draft]["revision"],
-                               base_config_sha256=release.files_by_name(base["files"])["config.json"]["sha256"],
-                               schema=f"glimmer-{kind}-receipt-v1", device=gate.DEVICES[backend], cache_isolation=True, body_completed=True,
-                               accepted=True, target_parity=True, exact_base_reference=True, peft_parity=True, bf16_transfer="qualified",
-                               transfer_parity=True, draft_parity=True, rollback=True, request=dict(policy="normal")) | waiting | change
-                with patch.object(gate, "combination_replay", return_value=receipt):
-                    gate.combination_receipt(kind, LINK, target, base, draft and self.assistants[draft])
-            moved = (build, adapter) == ("mlx_q8", True)
-            verify(**(dict(q8_drift_limit=LIMITED) if moved else {}))
-            wrong = [{}, dict(q8_drift_limit=LIMITED | dict(limits=dict(LIMITED["limits"], max_relative_rmse=.2))),
-                     dict(q8_drift_limit=LIMITED | dict(limited="native")),
-                     dict(q8_drift_limit=LIMITED | dict(limited=dict(LIMITED["limited"], projections=LIMITED["limited"]["taps"]))),
-                     # The value of the first wording, which limited the FP32 output at every matrix.
-                     dict(q8_drift_limit=dict(rule="glimmer-lora-q8-draft-rules-v1", limited="fp32-output-of-the-adapted-q8-reference",
-                                              against="adapted-bf16-reference", native="recorded", limits=LIMITED["limits"]))]
-            for change in wrong if moved else [dict(q8_drift_limit=LIMITED)]:
-                with self.subTest((backend, build, adapter, draft, change)), self.assertRaisesRegex(ValueError, "wrong Q8 drift limit"):
-                    verify(**change)
-
-    def test_step_receipt_is_fetched_from_its_exact_run_plan_and_references(self):
-        from scripts.ci import glimmer_quant_native as native
-        link, build, source = step("w4a8-q4kv"), self.builds["int4"], dict(revision=SHA)
-        link["request"].update(bf16_reference={}, quant_reference={})
-        plan = dict(request=link["request"], model=dict(repo=build["repository"], revision=build["revision"]))
-        raw = {"plan.json": native.canonical(plan)}
-        names = native.components.step_check().row_names()
-        rows = dict.fromkeys(names, "3" * 64)
-        receipt = {"accepted": False, "comparison": {"rows": dict(rows)}}
-        with patch.object(native, "plan_for_source", return_value=plan), \
-                patch.object(gate, "artifact", return_value=(receipt, raw)) as fetch, \
-                patch.object(gate.actions, "fetch", return_value="1" * 64), patch.object(gate.oracle, "fetch", return_value="2" * 64), \
-                patch.object(native, "verify_step_receipt") as verify:
-            gate.step_receipt(link, build, source, rows, [])
-            fetch.assert_called_once_with(link, gate.REAL, f"glimmer-w4a8-components-{SHA}", "diagnostic.json", ("plan.json",))
-            verify.assert_called_once_with(plan, receipt, 91, 2, dict(
-                quant_reference_receipt_sha256="2" * 64, bf16_reference_receipt_sha256="1" * 64))
-            # The message names the first differing matrix in case and matrix order.
-            for bad in ((names[-1],), ("window.tap37.native.f32le", names[-1]), (names[0], "window.tap37.native.f32le")):
-                receipt["comparison"]["rows"] = rows | dict.fromkeys(reversed(bad), "4" * 64)
-                with self.assertRaisesRegex(ValueError, f"different whole-model rows, first {bad[0]}$"):
-                    gate.step_receipt(link, build, source, rows, [])
-            receipt["comparison"]["rows"] = rows
-            mlx = step("w4a8-q4kv", "mlx")
-            mlx["request"].update(bf16_reference={}, quant_reference={})
-            plan["request"] = mlx["request"]
-            raw["plan.json"] = native.canonical(plan)
-            receipt["whole_model_misses"] = [dict(case="tool", row=0)]
-            gate.step_receipt(mlx, build, source, rows, [dict(case="tool", row=0)])
-            for misses in ([], [dict(case="tool", row=1)]):
-                with self.assertRaisesRegex(ValueError, "list different whole-model misses"):
-                    gate.step_receipt(mlx, build, source, rows, misses)
-            self.assertEqual(fetch.call_args.args[2], f"glimmer-mlx-w4a8-steps-{SHA}")
-            direct = step("w4a16-q4kv", "mlx")
-            direct["request"].update(bf16_reference={}, quant_reference={})
-            plan["request"], plain = direct["request"], plan["request"]
-            raw["plan.json"] = native.canonical(plan)
-            gate.step_receipt(direct, build, source, rows, [dict(case="tool", row=0)])
-            with self.assertRaisesRegex(ValueError, "the W4A16 step run and the native proof list different"):
-                gate.step_receipt(direct, build, source, rows, [])
-            with self.assertRaisesRegex(ValueError, "the W4A16 step run and the native proof have different whole-model rows"):
-                gate.step_receipt(direct, build, source, dict.fromkeys(rows, "f" * 64), [dict(case="tool", row=0)])
-            plan["request"] = plain
-            raw["plan.json"] = native.canonical(plan)
-            raw["plan.json"] += b" "
-            with self.assertRaisesRegex(ValueError, "another plan"):
-                gate.step_receipt(link, build, source, rows, [])
-            with self.assertRaisesRegex(ValueError, "step check base"):
-                gate.step_receipt(link, self.builds["nvfp4"], source, rows, [])
-
-    def test_candidate_replays_only_proposed_rows_and_any_supplied_memory(self):
-        target = row("mlx", "int4", self.adapter, "int4")
-        memory_link = target["proofs"].pop("memory")
-        target["proofs"]["adapter"] = target["proofs"]["draft"]
-        source, links = dict(revision=SHA, tree="c"*40), older_mac([target])
-        with TemporaryDirectory() as folder, patch("scripts.ci.model_inference_proofs.repository_identity",
-                return_value=source), patch.object(gate, "check_revision", return_value=source) as check, \
-                patch.object(gate, "native_receipt") as native, patch.object(gate, "memory_receipt") as memory, \
-                patch.object(gate, "combination_receipt") as paired, patch.object(gate, "step_receipt"), \
-                patch.object(gate, "attention_receipt"), patch.object(gate, "layer_receipt"):
-            path = Path(folder) / "candidate.json"
-            def verify():
-                path.write_text(json.dumps(self.document | {"qualifications": [target], "older_mac_proofs": links, "step_proofs": steps_of([target]),
-                                             "attention_proofs": attention_of([target]), "layer_proofs": layers_of([target])}), encoding="utf-8")
-                return gate.verify_candidate(SHA, path)
-            self.assertEqual(verify(), {"source": source, "candidate_sha256": release.file_sha(path),
-                                        "verified_rows": [target], "verified_steps": steps_of([target]), "verified_attention": attention_of([target]), "verified_older_mac": links,
-                                        "verified_layers": layers_of([target])})
-            check.assert_called_once_with(SHA)
-            self.assertEqual([call.args for call in native.call_args_list], [
-                (target["proofs"]["native"], target, self.builds["int4"], source),
-                (links[0], target, self.builds["int4"], source, "applegpu_g16s")])
-            self.assertEqual([args.args[0] for args in paired.call_args_list], ["adapter", "draft"])
-            memory.assert_not_called()
-            for online in (False, True):
+            if kind != "memory":
+                del wrong["proofs"][kind]
                 with self.assertRaisesRegex(ValueError, "missing qualification"):
-                    gate.validate(self.document | {"qualifications": [target], "older_mac_proofs": links, "step_proofs": steps_of([target]),
-                                             "attention_proofs": attention_of([target]), "layer_proofs": layers_of([target])},
-                                  self.builds, self.assistants, online=online)
-            target["proofs"]["memory"] = memory_link
-            verify()
-            memory.assert_called_once_with(memory_link, target, self.builds["int4"], self.assistants["int4"])
-            with self.assertRaisesRegex(ValueError, "unqualified"):
-                gate.validate(self.document | {"qualifications": [target], "older_mac_proofs": links, "step_proofs": steps_of([target]),
-                                             "attention_proofs": attention_of([target]), "layer_proofs": layers_of([target])},
-                              self.builds, self.assistants, online=True)
-            memory.side_effect = ValueError("unverified anchors")
-            with self.assertRaisesRegex(ValueError, "unverified anchors"):
-                verify()
+                    check([wrong])
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            check([expected, expected])
 
-    def test_every_mlx_build_needs_its_own_receipt_with_the_kernels_of_an_older_mac(self):
-        bf16, q8 = row("mlx", "bf16"), row("mlx", "mlx_q8")
-        cuda = row("candle-cuda", "candle_q8")
-        links = older_mac([bf16, q8])
-        def check(rows, value):
-            return gate._select_older(self.document | ({} if value is None else {"older_mac_proofs": value}),
-                                      {(entry["backend"], entry["build"], entry["mode"], None, None): entry for entry in rows})
-        self.assertEqual(list(check([bf16, q8, cuda], links).values()), links)
-        self.assertEqual(check([cuda], None), {})
-        adapted = row("mlx", "mlx_q8", self.document["adapters"]["bf16"]["digest"])
-        both = older_mac([adapted])
-        def check_adapted(value):
-            return gate._select_older(self.document | {"older_mac_proofs": value}, {
-                ("mlx", "mlx_q8", adapted["mode"], None, adapted["adapter_digest"]): adapted})
-        self.assertEqual(list(check_adapted(both).values()), both)
-        for value, message in ((both[:1], "missing older Mac receipt for mlx_q8 native-bf16kv adapter"),
-                               ([*both, both[1]], "duplicate"), ([both[0], both[1] | {"proof": "draft"}], "unknown older Mac proof"),
-                               ([both[0], both[1] | {"source_sha": "b" * 40}], "another source"),
-                               ([both[0], both[1] | {"artifact_id": both[0]["artifact_id"]}], "reused")):
-            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
-                check_adapted(value)
-        with self.assertRaisesRegex(ValueError, "without native evidence"):
-            check([bf16, q8], [*links, both[1]])
-        def changed(**fields):
-            return [links[0], deepcopy(links[1]) | fields]
-        def requested(**fields):
-            return changed(request=links[1]["request"] | fields)
-        for value, message in ((None, "missing older Mac receipt for bf16"), (links[:1], "missing older Mac receipt for mlx_q8"),
-                               (links[1:], "missing older Mac receipt for bf16"), ({}, "older Mac inventory"),
-                               ([*links, links[0]], "duplicate"), ([links[0], q8["proofs"]["native"]], "cannot replace each other"),
-                               (requested(policy="glimmer-quant-native-mlx-nax-q8-resident-v3"), "cannot replace each other"),
-                               (requested(build="int4", mode="w4a8-q4kv"), "without native evidence"),
-                               (requested(quant_reference=dict(run_id=5)), "other references"),
-                               (requested(bf16_reference=dict(run_id=5)), "other references"),
-                               (changed(source_sha="b" * 40), "another source"), (changed(artifact_id=41), "reused"),
-                               (changed(artifact_id=links[0]["artifact_id"]), "reused"),
-                               (changed(receipt_sha256=None), "receipt seal")):
-            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
-                check([bf16, q8], value)
-
-    def test_candidate_refuses_missing_or_reused_evidence_and_drift(self):
-        target = row("mlx", "bf16", self.document["adapters"]["bf16"]["digest"])
-        del target["proofs"]["memory"]
-        with TemporaryDirectory() as folder, patch("scripts.ci.model_inference_proofs.repository_identity",
-                return_value={"revision":SHA}) as current, patch.object(gate, "check_revision") as check, \
-                patch.object(gate, "native_receipt") as native, patch.object(gate, "combination_receipt"), patch.object(gate, "layer_receipt"), \
-                patch.object(gate, "attention_receipt"):
-            path = Path(folder) / "candidate.json"
-            def verify(rows, **changes):
-                path.write_text(json.dumps(dict(
-                    self.document, qualifications=rows, older_mac_proofs=older_mac([target]),
-                    **dict(dict(layer_proofs=layers_of(rows), attention_proofs=attention_of(rows)), **changes))), encoding="utf-8")
-                return gate.verify_candidate(SHA, path)
-            for changes in (dict(base_manifest_sha256="0"*64), dict(schema_version=True), dict(adapters={})):
-                with self.assertRaisesRegex(ValueError, "inventory"):
-                    verify([target], **changes)
-            for rows in ([], [target, target], [dict(target, proofs={})],
-                         [dict(target, proofs={"native": LINK})]):
-                with self.assertRaises(ValueError):
-                    verify(rows)
-            check.assert_not_called()
-            check.side_effect = ValueError("wrong producer")
-            with self.assertRaisesRegex(ValueError, "wrong producer"):
-                verify([target])
-            native.assert_not_called()
-            check.side_effect = None
-            other = dict(target, backend="candle-cuda")
-            with self.assertRaisesRegex(ValueError, "reused"):
-                verify([target, other])
-            native.side_effect = lambda *_: path.write_bytes(b"{}")
-            with self.assertRaisesRegex(ValueError, "changed during"):
-                verify([target])
-            current.side_effect = ValueError("wrong checkout")
-            with self.assertRaisesRegex(ValueError, "wrong checkout"):
-                verify([target])
+    def test_the_candidate_must_keep_the_sealed_inventory_and_stay_unchanged(self):
+        github = self.published()
+        for change in (dict(base_manifest_sha256="0"*64), dict(schema_version=True), dict(adapters={}), dict(other=1)):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "changed the sealed"):
+                github.verify(self.document, github.document | change)
+        with self.assertRaisesRegex(ValueError, "empty"):
+            github.verify(self.document, self.document)
+        write = Path.write_text
+        with patch.object(gate, "verify_link", side_effect=lambda *_: write(self.path, "{}")), \
+                patch.object(Path, "write_text", autospec=True, side_effect=lambda path, *args, **options: (setattr(self, "path", path), write(path, *args, **options))), \
+                self.assertRaisesRegex(ValueError, "changed during"):
+            github.verify(self.document)
 
     def test_prepublication_gate_on_candidate_and_final_only_when_selected(self):
         with patch.object(cut_release, "_git", return_value=SHA):
@@ -1037,7 +512,7 @@ class GlimmerReleaseTests(unittest.TestCase):
              self.assertRaisesRegex(ValueError, "unqualified"):
             gate.verify_release(SHA)
 
-    def test_release_rejects_proof_source_drift(self):
+    def test_the_staged_grpo_proof_still_refuses_source_drift(self):
         with patch.object(closure.subprocess, "run", side_effect=[None, subprocess.CalledProcessError(1, "git")]) as git:
             with self.assertRaises(subprocess.CalledProcessError):
                 gate.check_revision(SHA)
@@ -1073,301 +548,6 @@ class GlimmerReleaseTests(unittest.TestCase):
                 else:
                     with self.subTest(path=name), self.assertRaises(subprocess.CalledProcessError):
                         closure.source_identity(previous, root)
-
-    def test_bf16_raw_replay_refuses_altered_producer_evidence(self):
-        from scripts.ci import model_inference_proofs as native
-        source = dict(revision=SHA, tree="c"*40)
-        request = dict(LINK, native_sha=SHA)
-        slot = {k:self.builds["bf16"][k] for k in ("repository", "revision", "subfolder")}
-        slot["status"] = "hub_content_verified"
-        case = dict(actual_devices=["mlx-metal"], hub_snapshots={"GLIMMER_BF16_DIR":slot},
-                    source_file_sha256=release.file_sha(ROOT / release.PROBE))
-        receipt = dict(source=source, glimmer_reference=request, resource_policy={"backend":"darwin-mlx"}, cases=[case])
-        case["build_preparation"] = app.PREPARED
-        body = "\n".join(app.lines()).encode()
-        raw = {"receipt.json":json.dumps(receipt).encode(), "00000/body.stdout.log":body, "00000/body.stderr.log":b""}
-        def verify():
-            gate.native_receipt(LINK, row("mlx","bf16"), self.builds["bf16"], source)
-        def verify_raw(out, _root, _request, expected, _rows, backend):
-            self.assertEqual((backend, expected), ("mlx", SHA))
-            if (out / "00000/body.stdout.log").read_bytes() == b"altered":
-                raise ValueError("altered body")
-            return {"accepted_model_run":True}
-        with patch.object(gate, "artifact", return_value=(receipt, raw)), \
-                patch.object(gate.actions, "api", return_value=dict(path=gate.actions.WORKFLOW)), \
-                patch.object(gate.actions,"verify_ancestry"), patch.object(gate.actions,"fetch",return_value=LINK["receipt_sha256"]), \
-                patch.object(native,"load_registry",return_value=()), patch.object(native,"select",return_value=[dict(app.AppBuild.row, source=release.PROBE)]), \
-                patch.object(native,"verify_artifacts",side_effect=verify_raw) as replay:
-            verify()
-            replay.assert_called_once()
-            raw["00000/body.stdout.log"] = body.replace(b"26.2", b"15.0")
-            with self.assertRaisesRegex(ValueError, "app's build"):
-                verify()
-            raw["00000/body.stdout.log"] = body
-            slot["revision"] = "wrong"
-            with self.assertRaisesRegex(ValueError, "BF16 acceptance"):
-                verify()
-            raw["00000/body.stdout.log"] = b"altered"
-            with self.assertRaisesRegex(ValueError, "altered body"):
-                verify()
-
-    def test_the_old_bf16_workflow_cannot_supply_older_kernels(self):
-        with patch.object(gate.actions, "api", return_value=dict(path=gate.actions.WORKFLOW)), \
-                self.assertRaisesRegex(ValueError, "only the profile with v2 limits"):
-            gate.native_receipt(LINK, row("mlx", "bf16"), self.builds["bf16"], dict(revision=SHA), "applegpu_g16s")
-
-    def test_cuda_bf16_replay_preserves_explicit_configuration(self):
-        from scripts.ci import model_inference_proofs as native
-        from scripts.ci.model_proof_resources import REGISTERED_CUDA_CARDS
-        source = dict(revision=SHA, tree="c" * 40)
-        reference = dict(LINK, native_sha=SHA)
-        slot = {k: self.builds["bf16"][k] for k in ("repository", "revision", "subfolder")}
-        slot["status"] = "hub_content_verified"
-        case = dict(actual_devices=["candle-cuda"], hub_snapshots={"GLIMMER_BF16_DIR": slot},
-                    source_file_sha256=release.file_sha(ROOT / release.PROBE))
-        configuration = "source-fixed-candle-cuda"
-        receipt = dict(source=source, glimmer_reference=reference,
-                       resource_policy={"backend": "windows-cuda", "cudaDeviceUuid": next(iter(REGISTERED_CUDA_CARDS))},
-                       request_configuration=configuration, cases=[case])
-        raw = {"receipt.json": json.dumps(receipt).encode()}
-        with patch.object(gate, "artifact", return_value=(receipt, raw)), \
-                patch.object(gate.actions, "api", return_value=dict(path=gate.actions.WORKFLOW)), \
-                patch.object(gate.actions, "verify_ancestry"), \
-                patch.object(gate.actions, "fetch", return_value=LINK["receipt_sha256"]), \
-                patch.object(native, "load_registry", return_value=()), \
-                patch.object(native, "select", return_value=[{"source": release.PROBE, "backend": "candle-cuda"}]) as select, \
-                patch.object(native, "verify_artifacts", return_value={"accepted_model_run": True}) as replay:
-            gate.native_receipt(LINK, row("candle-cuda", "bf16"), self.builds["bf16"], source)
-            select.assert_called_once_with((), gate.actions.PROOFS["candle-cuda"], "candle-cuda", configuration)
-            self.assertEqual(replay.call_args.args[2]["configuration"], configuration)
-
-    def test_exact_packed_replay_uses_both_references_and_producer_verifier(self):
-        from scripts.ci import glimmer_quant_native as native
-        target = row("mlx", "mlx_q8")
-        link = target["proofs"]["native"]
-        link["request"].update(bf16_reference={}, quant_reference={})
-        build = self.builds["mlx_q8"]
-        plan = {"request":link["request"], "model":{"repo":build["repository"], "revision":build["revision"]}}
-        def fetched(_link, out, *_):
-            app.publish(out)
-            return replay.return_value
-        def verify():
-            gate.native_receipt(link, target, build, {"revision":SHA})
-        with patch.object(native, "plan_for_source", return_value=plan), patch.object(gate.actions,"fetch") as bf16, \
-                patch.object(gate.oracle, "fetch") as oracle, patch.object(native,"fetch",return_value=link["receipt_sha256"]) as replay:
-            replay.side_effect = fetched
-            verify()
-            bf16.assert_called_once()
-            oracle.assert_called_once()
-            replay.assert_called_once()
-            replay.return_value = "0"*64
-            with self.assertRaisesRegex(ValueError, "digest"):
-                verify()
-            with self.assertRaisesRegex(ValueError, "cannot replace each other"):
-                gate.native_receipt(link, target, build, {"revision":SHA}, "applegpu_g16s")
-            normal = link["request"]
-            link["request"] = plan["request"] = older_mac([target])[0]["request"]
-            with self.assertRaisesRegex(ValueError, "cannot replace each other"):
-                verify()
-            def with_older_kernels(_link, out, *_):
-                self.assertIn(link["request"]["policy"], native.POLICIES)
-                app.publish(out, body, request=link["request"])
-                return link["receipt_sha256"]
-            replay.side_effect = with_older_kernels
-            body = "\n".join(app.lines(architecture="applegpu_g16s"))
-            gate.native_receipt(link, target, build, {"revision":SHA}, "applegpu_g16s")
-            self.assertNotIn(link["request"]["policy"], native.POLICIES)
-            body = "\n".join(app.lines())  # Another path ran than the policy names.
-            with self.assertRaisesRegex(ValueError, "exactly one"):
-                gate.native_receipt(link, target, build, {"revision":SHA}, "applegpu_g16s")
-            link["request"] = plan["request"] = normal
-            replay.side_effect = ValueError("altered matrix")
-            with self.assertRaisesRegex(ValueError, "altered matrix"):
-                verify()
-            link["request"]["mode"] = "other"
-            with self.assertRaisesRegex(ValueError, "selection"):
-                verify()
-
-    def test_packed_replay_returns_the_row_digests_of_the_step_checked_modes_only(self):
-        from scripts.ci import glimmer_quant_native as native
-        names = native.components.step_check().row_names()
-        files = {"plan.json": "0"} | {"rows/" + name: str(i) for i, name in enumerate(reversed(names))} | {"rows/native.json": "0"}
-        for backend, mode, returned in (("candle-cuda", "w4a8-q4kv", True), ("candle-cuda", "w4a8-bf16kv", True),
-                                        ("mlx", "w4a8-q4kv", True), ("mlx", "w4a8-bf16kv", True),
-                                        ("mlx", "w4a16-q4kv", True), ("mlx", "w4a16-bf16kv", True),
-                                        ("candle-cuda", "w4a16-q4kv", False), ("candle-cuda", "w4a16-bf16kv", False)):
-            target, build = row(backend, "int4", mode=mode), self.builds["int4"]
-            link = target["proofs"]["native"]
-            link["request"].update(bf16_reference={}, quant_reference={})
-            plan = dict(request=link["request"], model=dict(repo=build["repository"], revision=build["revision"]))
-            def fetch(_link, out, *_):
-                app.publish(out, files=files, result=dict(whole_model_misses=["miss"]))
-                return link["receipt_sha256"]
-            with self.subTest(backend=backend, mode=mode), patch.object(native, "plan_for_source", return_value=plan), \
-                    patch.object(gate.actions, "fetch"), patch.object(gate.oracle, "fetch"), \
-                    patch.object(native, "fetch", side_effect=fetch):
-                result = gate.native_receipt(link, target, build, dict(revision=SHA))
-                self.assertEqual(result, ({name: files["rows/" + name] for name in names}, ["miss"]) if returned else None)
-                if returned:
-                    self.assertEqual(list(result[0]), names)
-
-    def test_combination_refuses_missing_raw_replay_or_swapped_receipt(self):
-        for kind in ("adapter", "draft"):
-            with patch.object(gate.importlib,"import_module", side_effect=ModuleNotFoundError), self.assertRaisesRegex(ValueError, "verifier"):
-                gate.combination_replay(kind, LINK)
-            def producer(coordinate, directory):
-                directory.mkdir()
-                (directory / "receipt.json").write_bytes(b"{}")
-                return {"accepted": True}
-            with patch.object(gate.importlib,"import_module",return_value=SimpleNamespace(fetch_verified_receipt=producer)), \
-                    self.assertRaisesRegex(ValueError, "seal"):
-                gate.combination_replay(kind, LINK | {"receipt_sha256":controller.sha256(b"{}")})
-
-    def test_adapter_needs_separate_exact_base_parity_and_explicit_transfer_decision(self):
-        target = row("mlx", "int4", self.adapter, mode="w4a8-bf16kv")
-        base = self.builds["int4"]
-        proof = dict(source_sha=SHA, run_id=31, run_attempt=2, backend="mlx", build="int4", mode="w4a8-bf16kv",
-                     adapter_digest=self.adapter, base_revision=base["revision"], draft_revision=None,
-                     base_config_sha256=release.files_by_name(base["files"])["config.json"]["sha256"],
-                     schema="glimmer-adapter-receipt-v1", accepted=True, device="mlx-metal",
-                     target_parity=True, cache_isolation=True, body_completed=True,
-                     exact_base_reference=True, peft_parity=True, bf16_transfer="refused", request=dict(policy="normal"))
-        def verify(receipt):
-            with patch.object(gate, "combination_replay", return_value=receipt):
-                gate.combination_receipt("adapter", LINK, target, base, None)
-        verify(proof)
-        for bad in (dict(exact_base_reference=False), dict(bf16_transfer="qualified", transfer_parity=True),
-                    dict(schema="glimmer-draft-receipt-v1"),
-                    dict(cache_isolation=False), dict(device="cpu"), dict(draft_revision=SHA), dict(source_sha="b"*40)):
-            with self.subTest(bad=bad), self.assertRaises(ValueError):
-                verify(proof | bad)
-
-    def test_paired_proof_requires_both_results_from_either_producer(self):
-        from scripts.ci.glimmer_adapted_q8 import LIMITED
-        base, draft = self.builds["mlx_q8"], self.assistants["bf16"]
-        target = row("mlx", "mlx_q8", self.document["adapters"]["bf16"]["digest"], "bf16")
-        proof = dict(source_sha=SHA, run_id=31, run_attempt=2, backend="mlx", build="mlx_q8", mode=target["mode"],
-                     adapter_digest=target["adapter_digest"], base_revision=base["revision"],
-                     draft_revision=draft["revision"], accepted=True, device="mlx-metal",
-                     base_config_sha256=release.files_by_name(base["files"])["config.json"]["sha256"],
-                     target_parity=True, cache_isolation=True, body_completed=True, rollback=True, draft_parity=True,
-                     exact_base_reference=True, peft_parity=True, bf16_transfer="qualified", transfer_parity=True,
-                     q8_drift_limit=LIMITED, request=dict(policy="normal"))
-        def verify(kind, receipt):
-            with patch.object(gate, "combination_replay", return_value=receipt):
-                gate.combination_receipt(kind, LINK, target, base, draft)
-        for kind in ("adapter", "draft"):
-            for producer in ("adapter", "draft"):
-                receipt = dict(proof, schema=f"glimmer-{producer}-receipt-v1")
-                verify(kind, receipt)
-                for field in ("adapter_digest", "draft_revision", "exact_base_reference", "peft_parity",
-                              "transfer_parity", "draft_parity", "rollback", "target_parity", "cache_isolation",
-                              "body_completed", "accepted", "schema"):
-                    with self.subTest(kind=kind, producer=producer, field=field), self.assertRaises(ValueError):
-                        verify(kind, receipt | {field: None})
-                with self.assertRaises(ValueError):
-                    verify(kind, receipt | {"bf16_transfer": "refused"})
-        older = "glimmer-adapter-native-mlx-nax-applegpu_g16s-q8-resident-v1"
-        for policy, architecture in ((older, None), ("normal", "applegpu_g16s")):
-            with patch.object(gate, "combination_replay", return_value=dict(proof, schema="glimmer-adapter-receipt-v1", request=dict(policy=policy))), \
-                    self.assertRaisesRegex(ValueError, "cannot replace each other"):
-                gate.combination_receipt("adapter", LINK, target, base, draft, architecture)
-        target = row("mlx", "mlx_q8", draft="bf16")
-        standalone = dict(proof, adapter_digest=None, q8_drift_limit=None, schema="glimmer-draft-receipt-v1")
-        verify("draft", standalone)
-        with self.assertRaises(ValueError):
-            verify("draft", standalone | {"schema": "glimmer-adapter-receipt-v1"})
-
-    def test_a_candle_w4a8_drafting_proof_counts_only_beside_the_step_receipt(self):
-        from scripts.ci import glimmer_quant_native as native
-        names = native.components.step_check().row_names()
-        base, draft, mode = self.builds["int4"], self.assistants["int4"], "w4a8-q4kv"
-        target, link = row("candle-cuda", "int4", draft="int4", mode=mode), step(mode)
-        link["request"].update(quant_reference=dict(run_id=1), bf16_reference=dict(run_id=2))
-        proof = dict(source_sha=SHA, run_id=31, run_attempt=2, backend="candle-cuda", build="int4", mode=mode, adapter_digest=None,
-                     base_revision=base["revision"], draft_revision=draft["revision"], schema="glimmer-draft-receipt-v1",
-                     base_config_sha256=release.files_by_name(base["files"])["config.json"]["sha256"], device=gate.DEVICES["candle-cuda"],
-                     accepted=False, target_parity=False, whole_model_limits=native.WHOLE_MODEL, cache_isolation=True, body_completed=True,
-                     rollback=True, draft_parity=True, result=dict(target=dict(whole_model_misses=["miss"])), files={"rows/target." + name: "3" * 64 for name in names},
-                     request=dict(policy="normal", base_reference=dict(run_id=1), bf16_reference=dict(run_id=2),
-                                  layer_residency="resident", offload_policy="resident"))
-
-        def verify(receipt, step=link, target=target):
-            with patch.object(gate, "combination_replay", return_value=receipt):
-                return gate.combination_receipt("draft", LINK, target, base, draft, step=step)
-        verify(proof)
-        accepted = {k: v for k, v in proof.items() if k != "whole_model_limits"} | dict(accepted=True, target_parity=True)
-        for bad in (accepted, proof | dict(accepted=True), proof | dict(target_parity=True), proof | dict(whole_model_limits=None),
-                    proof | dict(whole_model_limits=native.WHOLE_MODEL | dict(requires="glimmer-w4a8-steps-v1"))):
-            with self.assertRaisesRegex(ValueError, "missing native Glimmer draft acceptance"):
-                verify(bad)
-        for bad, message in ((dict(base_reference=dict(run_id=9)), "other references"), (dict(bf16_reference=dict(run_id=9)), "other references"),
-                             (dict(layer_residency="sequential"), "must be resident"), (dict(offload_policy="sequential"), "must be resident")):
-            with self.assertRaisesRegex(ValueError, message):
-                verify(proof | dict(request=proof["request"] | bad))
-        with self.assertRaisesRegex(ValueError, "draft parity"):
-            verify(proof | dict(draft_parity=False))
-        # Without a step link, a proof that waits for one never counts.
-        with self.assertRaisesRegex(ValueError, "missing native Glimmer draft acceptance"):
-            verify(proof, None)
-        verify(accepted, None)
-        # The MLX W4A16 drafting proof names the rule of its own mode.
-        plain = row("mlx", "int4", draft="int4", mode="w4a16-q4kv")
-        direct = proof | dict(backend="mlx", mode="w4a16-q4kv", device=gate.DEVICES["mlx"], whole_model_limits=native.whole_model(plain))
-        verify(direct, target=plain)
-        self.assertEqual(direct["whole_model_limits"]["requires"], "glimmer-w4a16-steps-v1")
-        with self.assertRaisesRegex(ValueError, "missing native Glimmer draft acceptance"):
-            verify(direct | dict(whole_model_limits=native.WHOLE_MODEL), target=plain)
-        with self.assertRaisesRegex(ValueError, "the W4A16 step receipt used other references"):
-            verify(direct | dict(request=proof["request"] | dict(base_reference=dict(run_id=9))), target=plain)
-        # The step receipt must come from the drafting proof's source and show its exact target rows.
-        rows = {("candle-cuda", "int4", mode, None, None): row("candle-cuda", "int4", mode=mode),
-                ("candle-cuda", "int4", mode, "int4", None): target}
-        for entry in rows.values():
-            entry["proofs"]["native"]["request"].update(quant_reference=dict(run_id=1), bf16_reference=dict(run_id=2))
-            del entry["proofs"]["memory"]  # Both rows of this fixture name one artifact.
-        doc = dict(step_proofs=[link])
-        steps = gate._select_steps(doc, rows, {})
-        moved = deepcopy(rows)
-        moved[("candle-cuda", "int4", mode, "int4", None)]["proofs"]["draft"]["source_sha"] = "b" * 40
-        with self.assertRaisesRegex(ValueError, "another source than the drafting proof"):
-            gate._select_steps(doc, moved, {})
-        with patch.object(gate, "check_revision", return_value=dict(revision=SHA)), patch.object(gate, "native_receipt", return_value=({}, [])), \
-                patch.object(gate, "memory_receipt"), patch.object(gate, "combination_replay", return_value=proof), \
-                patch.object(gate, "step_receipt") as replay:
-            gate._replay(rows, self.builds, self.assistants, steps, {}, {}, {})
-        self.assertEqual(replay.call_args_list[-1].args, (link, base, dict(revision=SHA), dict.fromkeys(names, "3" * 64), ["miss"]))
-        self.assertEqual(replay.call_count, 2)
-        # Every other drafting proof, and every combined one, keeps its limits.
-        others = [("mlx", "int4", "w4a16-q4kv", "int4", "sha256:x"), ("candle-cuda", "int4", "w4a16-bf16kv", "int4", None), ("mlx", "mlx_q8", gate.ORIGINAL, "bf16", None), ("mlx", "bf16", gate.ORIGINAL, "bf16", None),
-                  ("candle-cuda", "int4", "w4a16-q4kv", "int4", None), ("candle-cuda", "bf16", gate.ORIGINAL, "bf16", None),
-                  ("candle-cuda", "candle_q8", "w8a16-bf16kv", "bf16", None), ("candle-cuda", "nvfp4", "mixed-bf16kv", "nvfp4", None),
-                  ("candle-cuda", "int4", mode, "int4", "sha256:x"), ("mlx", "int4", mode, "int4", "sha256:x"), ("candle-cuda", "int4", mode, None, None)]
-        for backend in gate.DEVICES:
-            self.assertTrue(gate.drafting_step_checked((backend, "int4", mode, "int4", None)))
-        for name in ("w4a16-q4kv", "w4a16-bf16kv"):
-            self.assertTrue(gate.drafting_step_checked(("mlx", "int4", name, "int4", None)))
-        self.assertEqual([identity for identity in others if gate.drafting_step_checked(identity)], [])
-
-    def test_successful_workflow_and_exact_archive_receipt_required(self):
-        raw = b'{"accepted":true}'
-        data = io.BytesIO()
-        with zipfile.ZipFile(data, "w") as zipped:
-            zipped.writestr("receipt.json", raw)
-        digest = controller.sha256(data.getvalue())
-        link = dict(LINK, artifact_sha256=digest, receipt_sha256=controller.sha256(raw))
-        run = dict(id=31, run_attempt=2, head_sha=SHA, event="workflow_dispatch", path=gate.REAL,
-                   status="completed", conclusion="success", head_repository=dict(full_name="SceneWorks/inference"))
-        artifact = dict(id=41, name="glimmer-test-31-2", expired=False, digest="sha256:" + digest,
-                        workflow_run=dict(id=31, head_sha=SHA))
-        def check(metadata=run, item=artifact, body=data.getvalue(), coordinate=link):
-            with patch.object(gate.actions, "api", side_effect=[metadata, item, body]):
-                return gate.artifact(coordinate, gate.REAL, "glimmer-test", "receipt.json")
-        self.assertTrue(check()[0]["accepted"])
-        for changes in (dict(metadata=run | {"conclusion": "cancelled"}), dict(item=artifact | {"expired": True}),
-                        dict(body=b"tampered"), dict(coordinate=LINK | {"artifact_sha256": digest})):
-            with self.assertRaises(ValueError):
-                check(**changes)
 
     def test_tag_bundle_must_contain_exact_probe_and_peft_bytes(self):
         with TemporaryDirectory() as folder:
@@ -1405,7 +585,7 @@ class GlimmerReleaseTests(unittest.TestCase):
     def test_strict_multimodal_continuation_and_observed_accelerator(self):
         for backend in ("mlx", "candle"):
             with patch.object(release, "inventory", return_value=self.empty):
-                builds, _ = release.prepare(ROOT, backend, online=False)
+                builds, _ = release.prepare(ROOT, backend, preflight=True)
             hw = dict(guard={"exit": 0}, windows_process_memory=dict(dedicated_peak_bytes=121),
                       device=dict(uuid="GPU-1"))
             device = (dict(backend="mlx", device="metal", active_bytes=1, peak_bytes=4) if backend == "mlx" else

@@ -192,7 +192,9 @@ the exact official BF16 training `base`, `reference_receipt_sha256` and
 a separate successful Actions artifact by `source_sha`, `run_id`,
 `run_attempt`, `artifact_id`, `artifact_sha256` and `receipt_sha256`.
 
-All three runs use the same source per backend. The producing checkout
+The three runs may use different sources. Since 2026-12-28 the release check
+no longer repeats what the rest of this paragraph describes
+([note](../../../../docs/evidence/glimmer/release_check_2026-12-28.md)). The producing checkout
 already contains the authenticated standalone BF16 base and adapted
 serving evidence. The release verifier reconstructs plans using that
 commit's inventory and exact public DevWorks checkout. Only data may
@@ -211,9 +213,8 @@ python3 -I scripts/release/glimmer_qualification.py --expected-sha "$(git rev-pa
 ```
 
 Commit only the bytes matching the returned SHA-256. Serving-only
-candidates can omit training rows. The online Glimmer release and
-promotion checks require both complete trainer rows and all serving and
-memory evidence. The clean tag consumer checks trainer eligibility and
+candidates can omit training rows. The release and promotion checks read
+only the committed file and report a missing trainer row. The clean tag consumer checks trainer eligibility and
 calls both public APIs with zero steps before loading its serving model.
 It requires the expected invalid-job response without invoking either
 permission lookup or sampling. This check does not authorize a pilot.

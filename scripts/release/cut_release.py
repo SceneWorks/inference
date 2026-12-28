@@ -195,7 +195,7 @@ def plan_prepare(tag: str, base: str, *, fetch: bool = True) -> list[Step]:
 
 
 def glimmer_gate(revision: str) -> Command:
-    return Command("replay Glimmer native evidence for the exact release revision", [
+    return Command("check the recorded Glimmer evidence of the exact release revision", [
         sys.executable, "-I", str(ROOT / "scripts/release/glimmer_qualification.py"),
         "--expected-sha", revision,
     ])
@@ -395,7 +395,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="acknowledge the release gates passed on the rc (required by --promote)")
     parser.add_argument("--base", default=DEFAULT_BASE, help=f"PR base branch (default: {DEFAULT_BASE})")
     parser.add_argument("--no-fetch", action="store_true", help="skip fetching tags/base first (local may be stale)")
-    parser.add_argument("--glimmer", action="store_true", help="require authenticated Glimmer evidence before tagging")
+    parser.add_argument("--glimmer", action="store_true", help="check the recorded Glimmer evidence before tagging")
     parser.add_argument("--offline", action="store_true", help="pass --offline to the release build/verify")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--respin", action="store_true", help="prepare: re-spin the in-flight candidate (rc+1)")

@@ -267,9 +267,9 @@ def prepare(args: argparse.Namespace) -> None:
         if not args.preflight:
             from scripts.ci.model_inference_proofs import repository_identity
             repository_identity(commit)
-        snapshots, sealed = glimmer_release.prepare(runtime, args.backend, online=not args.preflight)
+        snapshots, sealed = glimmer_release.prepare(runtime, args.backend, preflight=args.preflight)
         if not args.preflight:
-            # Artifact authentication is complete. Cargo never needs the Actions credential.
+            # Neither the recorded evidence nor Cargo needs the Actions credential.
             os.environ.pop("GH_TOKEN", None)
     if not args.preflight:
         release = verify_bundle(args.output, tag, commit, candidate, args.proof_mode, repo_manifest,
