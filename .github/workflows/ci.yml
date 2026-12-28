@@ -284,6 +284,12 @@ jobs:
       # Runs scripts/check_model_inference_policy.py itself, with equivalents for its slow functions.
       - name: Enforce model-free ordinary CI and registered explicit proofs
         run: python3 -I scripts/ci/check_model_inference_policy_fast.py
+      # Two Glimmer route tests compare the manual workflow with these sealed revisions, which the
+      # shallow checkout does not contain.
+      - name: Fetch sealed Glimmer workflow revisions
+        run: >-
+          git fetch --no-tags --depth 1 origin
+          5ec3c7018edff37425a493488a786cb0cabb6e51 a4e510aa24d74e8b14cc9a9db7ab29c5624908ef
       - name: Test repository tooling
         run: |
           unset PYTHONPATH PYTHONHOME

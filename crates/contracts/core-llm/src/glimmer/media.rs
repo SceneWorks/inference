@@ -169,7 +169,7 @@ pub struct Media<'a> {
     pub tokens: Range<usize>,
 }
 impl Media<'_> {
-    /// Input order [grid_h,grid_w,temporal,channel,patch_y,patch_x].
+    /// Input order `[grid_h,grid_w,temporal,channel,patch_y,patch_x]`.
     pub fn patches(&self) -> Result<PatchRows> {
         let (h, w) = (self.grid.height, self.grid.width);
         let mut values = vec![0.; h * w * PATCH_FEATURES];
