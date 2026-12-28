@@ -208,7 +208,7 @@ def plan_release(tag: str, *, offline: bool = False, glimmer: bool = False) -> l
         build.append("--offline")
         verify.append("--offline")
     return [
-        *([glimmer_gate(_git("rev-parse", "HEAD"))] if glimmer else []),
+        *([glimmer_gate(_git("rev-parse", "HEAD").strip())] if glimmer else []),
         Command(f"build release bundle for {tag}", build),
         Command("verify release bundle", verify),
         Command(f"create annotated tag {tag}", ["git", "tag", "-a", tag, "-m", f"Runtime release {tag}"]),
