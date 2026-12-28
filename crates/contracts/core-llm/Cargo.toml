@@ -59,6 +59,9 @@ model-inference-proof = []
 # Test-only `template::with_template_clock`: lets a dependent's tests mock the date `strftime_now`
 # renders. Never enabled by a production build.
 test-clock = []
+# Test-only `glimmer::int4::Matrix::synthetic`: lets a dependent's tests build a matrix without a
+# verified plan. Never enabled by a production build.
+test-matrix = []
 
 [dev-dependencies]
 # Self-removing fixture roots for the test suites (sc-17755).

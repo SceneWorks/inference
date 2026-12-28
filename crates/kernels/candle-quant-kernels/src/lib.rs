@@ -50,6 +50,8 @@
 //!   memory and multiplied on the `sm_80+` int8 tensor cores with the W4A8 epilogue in the same
 //!   launch, bit-identical to the dequant-tile + cuBLASLt IGEMM reference, with a typed refusal.
 //!
+//! - `cuda_mempool` — the counters of the driver's memory pool, and a scope that keeps freed memory
+//!   in it across device waits (CUDA builds only).
 //! - [`sm120_gate`] — the sm_120 test gate (sc-24140): a GPU test's "no sm_120 device" skip, which
 //!   `REQUIRE_SM120=1` turns into a hard failure so an acceptance run proves the tests executed.
 //! - [`vae_norm_silu_pad`] — the fused video-VAE norm + SiLU + temporal pad (SW-6133): Wan's
@@ -73,9 +75,12 @@ pub mod act_quant;
 pub mod adaln;
 pub mod adaln_chain;
 pub mod block_draft_kernels;
+pub mod block_gemv;
 pub mod convrot;
 pub mod convrot_int8;
 pub mod cublaslt;
+#[cfg(feature = "cuda")]
+pub mod cuda_mempool;
 pub mod decode_attention;
 pub mod dit_elementwise;
 #[cfg(feature = "cuda")]
@@ -88,16 +93,21 @@ pub mod fused_path;
 pub mod gated_delta;
 pub mod gdn_prep;
 pub mod gdn_tree_kernels;
+pub mod glimmer_rms;
+pub mod glimmer_softmax;
 pub mod int8_gemm;
 pub mod media_rope;
 pub mod moe_gemv;
 pub mod nvfp4;
 pub mod nvfp4_gemv;
 pub mod nvfp4_kitchen;
+pub mod nvfp4_kv;
 pub mod nvfp4_linear;
 pub mod nvfp4_outlier;
 pub mod nvfp4_weight;
 pub mod nvrtc;
+#[cfg(any(feature = "cuda", test))]
+mod pool_retention;
 pub mod sage_attention;
 pub mod sm120_gate;
 pub mod sol_attention;
@@ -134,9 +144,10 @@ pub use cublaslt::{
 #[cfg(feature = "cuda")]
 pub use cublaslt::{CublasLt, DevNvfp4};
 pub use decode_attention::{
-    check_decode_attention, decode_attention, decode_attention_reference,
-    decode_attention_workspace_bytes, read_slot, read_slot_scaled, write_rows_at, DecodeAttnPlan,
-    DecodeAttnSpec, DECODE_ATTENTION_SRC, DECODE_ATTN_CHUNK, DECODE_ATTN_MAX_HEAD_DIM,
+    check_decode_attention, decode_attention, decode_attention_from, decode_attention_packed,
+    decode_attention_reference, decode_attention_stored, decode_attention_workspace_bytes,
+    read_slot, read_slot_scaled, write_rows_at, DecodeAttnPlan, DecodeAttnSpec, HeldColumns,
+    DECODE_ATTENTION_SRC, DECODE_ATTN_CHUNK, DECODE_ATTN_MAX_HEAD_DIM,
 };
 pub use fused_decode::{
     check_rms_norm, check_rms_norm_rope, check_swiglu, FusedError, FusedRefusal, RmsNormPlan,
@@ -217,6 +228,9 @@ pub const NVRTC_SOURCES: &[KernelSource] = &[
     GATED_DELTA_SRC,
     GDN_PREP_SRC,
     GDN_TREE_KERNELS_SRC,
+    glimmer_rms::GLIMMER_RMS_SRC,
+    glimmer_softmax::SOURCE,
+    block_gemv::SOURCE,
     MOE_GEMV_SRC,
     yue2_stable_conv::YUE2_STABLE_CONV_SRC,
     veda_int8::SOURCE,

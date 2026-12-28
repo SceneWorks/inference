@@ -278,6 +278,7 @@ impl LinearBias {
             .as_ref()
             .map(|p| match p {
                 mlx_gen::NativeProjection::ConvRot(q) => q.nbytes(),
+                mlx_gen::NativeProjection::GlimmerInt4(q) => q.nbytes(),
                 mlx_gen::NativeProjection::Fp8(q) => {
                     q.codes().nbytes() + q.scales().nbytes() + q.input_scale().nbytes()
                 }

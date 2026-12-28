@@ -117,6 +117,98 @@ __global__ void flux3_fp8_rowwise_epilogue(
     else ((unsigned short*)out)[idx] = f3_bf16_bits(scaled);
 }
 
+// ModelOpt NVFP4, vLLM db427dc2 csrc/quantization/fp4/nvfp4_utils.cuh.
+// Static Glimmer activations preserve the published mathematical FP32 operation
+// order with correctly rounded reciprocals: approximate reciprocals changed
+// E2M1 midpoint decisions even with identical E4M3 scales on Blackwell.
+// The unit-scale KV pack keeps its existing GPU approximate reciprocal.
+#if __CUDA_ARCH__ >= 890
+__device__ __forceinline__ float modelopt_rcp(float v) {
+    float out;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(out) : "f"(v));
+    return out;
+}
+
+// The FP8 byte is rounded before taking the reciprocal for E2M1.
+__device__ __forceinline__ float modelopt_local_scale(float sf, unsigned& code) {
+    unsigned short pair;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(pair) : "f"(0.f), "f"(sf));
+    code = pair & 255;
+    const unsigned exp = code >> 3, mantissa = code & 7;
+    return exp
+        ? __uint_as_float(((exp + 120u) << 23) | (mantissa << 20))
+        : (float)mantissa * 0.001953125f;
+}
+
+// vLLM db427dc2 nvfp4_utils.cuh, used by the unit-scale KV store.
+__device__ __forceinline__ float modelopt_block_factor(
+    float amax, float inverse_global, unsigned& code) {
+    const float sf = inverse_global * (amax * modelopt_rcp(6.f));
+    const float decoded = modelopt_local_scale(sf, code);
+    return decoded == 0.f ? 0.f : modelopt_rcp(decoded * modelopt_rcp(inverse_global));
+}
+
+// The sealed independent static W4A4 equation uses RNE FP32 reciprocals and
+// multiplies, including the reciprocal reconstruction of the input multiplier.
+// Keep this separate from the unit-scale KV and BFL packers.
+__device__ __forceinline__ float modelopt_static_block_factor(
+    float amax, float inverse_global, unsigned& code) {
+    const float sf = __fmul_rn(__fmul_rn(amax, __frcp_rn(6.f)), inverse_global);
+    const float decoded = modelopt_local_scale(sf, code);
+    return decoded == 0.f ? 0.f : __frcp_rn(__fmul_rn(decoded, __frcp_rn(inverse_global)));
+}
+
+// KV stores consecutive 16-channel groups with unit global scale.
+// No padding or GEMM-specific scale swizzle crosses a cache position.
+__global__ void modelopt_nvfp4_unit_pack_bf16(
+    const unsigned short* __restrict__ x, unsigned char* __restrict__ codes,
+    unsigned char* __restrict__ scales, unsigned groups)
+{
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= groups) return;
+    const unsigned short* in = x + 16 * i;
+    float amax = 0.f;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j)
+        amax = fmaxf(amax, fabsf(__uint_as_float((unsigned)in[j] << 16)));
+    unsigned code;
+    const float factor = modelopt_block_factor(amax, 1.f, code);
+    scales[i] = (unsigned char)code;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float lo = __uint_as_float((unsigned)in[2*j] << 16);
+        const float hi = __uint_as_float((unsigned)in[2*j+1] << 16);
+        codes[i*8+j] = (unsigned char)(f3_e2m1_code(lo * factor) | (f3_e2m1_code(hi * factor) << 4));
+    }
+}
+
+__global__ void modelopt_nvfp4_static_pack_f32(
+    const float* __restrict__ x, unsigned char* __restrict__ packed,
+    unsigned char* __restrict__ scales, int m, int k, int n_blocks,
+    int cols_padded, int sf_cols, float inverse_global)
+{
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (unsigned)m * n_blocks) return;
+    const int row = i / n_blocks;
+    const int block = i % n_blocks;
+    const float* in = x + row * k + 16 * block;
+    float amax = 0.f;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) amax = fmaxf(amax, fabsf(in[j]));
+    unsigned code;
+    const float factor = modelopt_static_block_factor(amax, inverse_global, code);
+    unsigned char* out = packed + row * (cols_padded / 2) + block * 8;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const unsigned lo = f3_e2m1_code(__fmul_rn(in[2*j], factor));
+        const unsigned hi = f3_e2m1_code(__fmul_rn(in[2*j+1], factor));
+        out[j] = (unsigned char)(lo | (hi << 4));
+    }
+    const int atom = (row / 128) * (sf_cols / 4) + block / 4;
+    scales[atom * 512 + (row % 32) * 16 + ((row % 128) / 32) * 4 + block % 4] = (unsigned char)code;
+}
+#endif
+
 // ---- NVFP4 static activation pack: one thread per (row, 16-block). `packed` and `scales` must be
 // pre-zeroed so K padding and the 128x4 atom padding stay 0. Scale bytes are scattered into the
 // cuBLASLt / FlashInfer row-major-atom layout (K atoms fastest).

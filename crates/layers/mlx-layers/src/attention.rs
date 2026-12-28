@@ -25,7 +25,7 @@ use mlx_rs::fast::{scaled_dot_product_attention, ScaledDotProductAttentionMask};
 use mlx_rs::ops::indexing::TryIndexOp;
 use mlx_rs::ops::{
     add, broadcast_to, concatenate_axis, divide, exp, gt, logaddexp, logical_and, matmul, max_axes,
-    maximum, multiply, sigmoid, softmax_axis, subtract, sum_axes, tanh, which,
+    maximum, multiply, pad, sigmoid, softmax_axis, subtract, sum_axes, tanh, which,
 };
 use mlx_rs::{Array, Dtype};
 
@@ -236,6 +236,64 @@ pub fn vector_verify_rows(hq: i32, hkv: i32, qd: i32, vd: i32) -> i32 {
     }
 }
 
+// Bound one FP32 score plane to 8 MiB, except for a single wider
+// query. The grouped teacher processes at most 128 queries together.
+const GROUPED_SCORE_PLANE: u64 = 8 << 20;
+/// A step widens K/V to a multiple of this many keys. MLX reuses a freed buffer only if it is at
+/// least as large, so K/V that grow with every token would leave a buffer behind for each page.
+pub const GROUPED_KEY_BLOCK: u64 = 256;
+fn grouped_query_rows(heads: u64, width: u64) -> u64 {
+    let row = heads.saturating_mul(width).saturating_mul(4);
+    (GROUPED_SCORE_PLANE / row.max(1)).clamp(1, 128)
+}
+
+/// Query tiles `[start, end)`, in the groups that are evaluated together.
+/// `by_row` makes each row its own tile, whose key slice is then exactly the
+/// one an ordinary one-token step reads.
+fn grouped_tiles(rows: i32, heads: u64, width: u64, by_row: bool) -> Vec<Vec<(i32, i32)>> {
+    let group = grouped_query_rows(heads, width) as usize;
+    (0..rows)
+        .step_by(group)
+        .map(|start| {
+            let end = start.saturating_add(group as i32).min(rows);
+            if by_row {
+                (start..end).map(|row| (row, row + 1)).collect()
+            } else {
+                vec![(start, end)]
+            }
+        })
+        .collect()
+}
+
+/// The K/V part of [`grouped_fp32_workspace`]: FP32 K/V and a contiguous copy, or a step's BF16 and
+/// FP32 K/V over whole key blocks if those are larger.
+pub fn grouped_fp32_key_bytes(width: u64, kv: u64, dim: u64) -> Option<u64> {
+    let row = kv.checked_mul(dim)?;
+    let blocks = width
+        .div_ceil(GROUPED_KEY_BLOCK)
+        .checked_mul(GROUPED_KEY_BLOCK)?;
+    let copied = width.checked_mul(row)?.checked_mul(4 * 4)?;
+    Some(copied.max(blocks.checked_mul(row)?.checked_mul(3 * 4)?))
+}
+
+/// Per sequence. Include mask, raw/scaled/masked scores, softmax and a
+/// contiguous layout copy, plus K/V and query/result casts and layouts.
+/// Round the plane budget up to a whole row for very long contexts.
+pub fn grouped_fp32_workspace(rows: u64, width: u64, heads: u64, kv: u64, dim: u64) -> Option<u64> {
+    let tile = rows.min(128);
+    let plane = width.checked_mul(heads)?.checked_mul(4)?;
+    let scores = plane.checked_mul(tile)?.min(GROUPED_SCORE_PLANE.max(plane));
+    let cache = grouped_fp32_key_bytes(width, kv, dim)?;
+    let queries = tile
+        .checked_mul(heads)?
+        .checked_mul(dim)?
+        .checked_mul(4 * 4)?;
+    scores
+        .checked_mul(6)?
+        .checked_add(cache)?
+        .checked_add(queries)
+}
+
 /// Rows per unfused tile under [`SDPA_UNFUSED_TILE_BUDGET_BYTES`], floored at [`SDPA_MAX_FUSED_QLEN`].
 pub fn unfused_tile_rows(heads: i32, k_len: i32) -> i32 {
     let per_row = (heads.max(1) as u64)
@@ -409,6 +467,31 @@ pub type FusedCallHook<'a> = &'a dyn Fn(&Array, &Array, &Array);
 
 /// Single production MLX attention operator (`BACK-2`).
 pub struct AttentionOp;
+
+/// The launches `build` of `rows` rows, `step` at a time, joined along the rows. If there are several, each
+/// has a command buffer of its own, at most one is unfinished while the next is built, and `check` can stop
+/// the pass before any of them.
+fn submit_parts(
+    rows: i32,
+    step: i32,
+    check: impl Fn() -> Result<()>,
+    build: impl Fn(std::ops::Range<i32>) -> Result<Array>,
+) -> Result<Array> {
+    let mut unfinished = crate::exec_policy::Unfinished::new(1);
+    let mut parts = Vec::new();
+    for first in (0..rows).step_by(step as usize) {
+        check()?;
+        let out = build(first..first.saturating_add(step).min(rows))?;
+        if step < rows {
+            unfinished.submit([&out], &out)?;
+        }
+        parts.push(out);
+    }
+    if parts.len() == 1 {
+        return Ok(parts.remove(0));
+    }
+    Ok(concatenate_axis(&parts.iter().collect::<Vec<_>>(), 2)?)
+}
 
 impl AttentionOp {
     /// Unified entry point dispatching [`AttnInputs`] under [`AttnPolicy`].
@@ -1552,7 +1635,29 @@ impl AttentionOp {
     /// Keeps `N = 1` per query row so Metal dispatches float-accumulating GEMV rather than NAX
     /// TF32 GEMM, and stays differentiable with zero intermediate `eval` calls.
     pub fn attend_gemv_fp32_bhsd(q: &Array, k: &Array, v: &Array, scale: f32) -> Result<Array> {
-        let out_dtype = v.dtype();
+        Self::gemv_fp32_bhsd(q, k, v, scale, false, None)
+    }
+
+    /// Same vector products, but scale the completed QK dots before softmax.
+    /// Restore the query dtype so a caller can share widened K/V across tiles.
+    pub fn attend_gemv_fp32_post_scale_bhsd(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        scale: f32,
+    ) -> Result<Array> {
+        Self::gemv_fp32_bhsd(q, k, v, scale, true, None)
+    }
+
+    fn gemv_fp32_bhsd(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        scale: f32,
+        post_scale: bool,
+        mask: Option<&Array>,
+    ) -> Result<Array> {
+        let out_dtype = if post_scale { q.dtype() } else { v.dtype() };
         let q = if q.dtype() == Dtype::Float32 {
             q.clone()
         } else {
@@ -1568,11 +1673,27 @@ impl AttentionOp {
         } else {
             v.as_dtype(Dtype::Float32)?
         };
-        let scaled = multiply(&q, Array::from_slice(&[scale], &[1]))?;
+        let scale = Array::from_slice(&[scale], &[1]);
+        let q = if post_scale { q } else { multiply(&q, &scale)? };
+        // Broadcast over queries without expanding K/V. Both matmuls keep
+        // N=1 even when the query tile contains multiple rows.
         let scores = k
             .expand_dims(2)?
-            .matmul(&scaled.expand_dims(-1)?)?
+            .matmul(&q.expand_dims(-1)?)?
             .squeeze_axes(&[-1])?;
+        let scores = if post_scale {
+            multiply(&scores, &scale)?
+        } else {
+            scores
+        };
+        let scores = match mask {
+            Some(m) if m.dtype() == Dtype::Bool => {
+                let min = Array::from_f32(f32::MIN);
+                which(m, &scores, &min)?
+            }
+            Some(m) => add(&scores, m.as_dtype(Dtype::Float32)?)?,
+            None => scores,
+        };
         let probs = softmax_axis(&scores, -1, true)?;
         let out = v
             .transpose_axes(&[0, 1, 3, 2])?
@@ -1584,6 +1705,199 @@ impl AttentionOp {
         } else {
             Ok(out.as_dtype(out_dtype)?)
         }
+    }
+
+    /// Group queries by KV head, keeping each product on the strict FP32
+    /// Metal GEMV path. Scaling follows the QK dot. The probability matrix
+    /// stays in FP32 through the V product. Never expand KV across groups.
+    /// Reuse the fused route's aligned prefix, sliding and explicit mask
+    /// slices. K/V are widened once for all rows. A prefill materializes each
+    /// tile before the next one to bound the scratch. A step's rows are only
+    /// submitted: on an M5 Max a wait took a third of a one-row attention.
+    ///
+    /// The V dot sums over the key slice in blocks of 32, softmax changes kernel
+    /// above 4096 keys, and the QK GEMV changes its threadgroup layout at 4096
+    /// keys, so a row's rounding can depend on which slice its tile shares.
+    /// `by_row` gives each query the slice of a one-token step. The rows of one
+    /// group of tiles share a submission, so the GPU can run them side by side.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_grouped_fp32(
+        queries: &Array,
+        keys: &Array,
+        values: &Array,
+        scale: f32,
+        mask: AttnMask<'_>,
+        by_row: bool,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<Array> {
+        let (h, kv) = validate_gqa_head_counts(queries, keys, values, "grouped FP32 attention")?;
+        let [batch, _, rows, dim] = *queries.shape() else {
+            unreachable!()
+        };
+        let width = keys.shape()[2];
+        if batch <= 0
+            || h <= 0
+            || rows <= 0
+            || dim <= 0
+            || width < rows
+            || keys.shape() != [batch, kv, width, dim]
+            || values.shape() != keys.shape()
+            || [queries, keys, values]
+                .iter()
+                .any(|a| a.dtype() != Dtype::Bfloat16)
+            || mask
+                .as_array()
+                .is_some_and(|m| m.ndim() < 2 || m.ndim() > 4)
+        {
+            return Err(Error::Msg("invalid grouped FP32 attention operands".into()));
+        }
+        let groups = h / kv;
+        let one_by_one = by_row || rows == 1;
+        // Each row reads a slice of the widened block, as the rows of a verified block always have.
+        let spare = match one_by_one {
+            true => (width as u64).next_multiple_of(GROUPED_KEY_BLOCK) as i32 - width,
+            false => 0,
+        };
+        let widen = |a: &Array| -> Result<Array> {
+            if spare == 0 {
+                return Ok(a.as_dtype(Dtype::Float32)?);
+            }
+            let edges = [(0, 0), (0, 0), (0, spare), (0, 0)];
+            let block = pad(a, &edges, None, None)?.as_dtype(Dtype::Float32)?;
+            Ok(block.try_index((.., .., ..width, ..))?)
+        };
+        let (keys, values) = (&widen(keys)?, &widen(values)?);
+        let attend = |(start, end): (i32, i32)| -> Result<Array> {
+            with_llm_tile(queries, keys, values, mask, start, end, |q, k, v, m| {
+                let r = end - start;
+                let n = k.shape()[2];
+                let grouped = |a: &Array, d| -> Result<Array> {
+                    Ok(a.reshape(&[batch, kv, groups, r, d])?
+                        .transpose_axes(&[0, 1, 3, 2, 4])?
+                        .reshape(&[batch, kv, r * groups, d])?)
+                };
+                let q = grouped(q, dim)?;
+                let m = match m {
+                    AttnMask::Causal if r == 1 => None,
+                    AttnMask::Causal => Some(sliding_mask_tile(n - r, r, 0, n, n, Dtype::Float32)?),
+                    _ => materialize_mask_bhsd(&q, k, m)?,
+                };
+                let mask = m
+                    .as_ref()
+                    .map(|m| grouped(&broadcast_to(m, &[batch, h, r, n])?, n))
+                    .transpose()?;
+                let y = Self::gemv_fp32_bhsd(&q, k, v, scale, true, mask.as_ref())?;
+                Ok(y.reshape(&[batch, kv, r, groups, dim])?
+                    .transpose_axes(&[0, 1, 3, 2, 4])?
+                    .reshape(&[batch, h, r, dim])?)
+            })
+        };
+        let join = |mut rows: Vec<Array>| -> Result<Array> {
+            if rows.len() == 1 {
+                return Ok(rows.pop().unwrap());
+            }
+            Ok(concatenate_axis(&rows.iter().collect::<Vec<_>>(), 2)?)
+        };
+        let tiles = grouped_tiles(rows, batch as u64 * h as u64, width as u64, by_row);
+        let step = one_by_one && tiles.len() == 1;
+        let mut pieces = Vec::new();
+        for group in tiles {
+            check()?;
+            let out = join(group.into_iter().map(attend).collect::<Result<_>>()?)?;
+            if step {
+                crate::exec_policy::async_eval([&out])?;
+            } else {
+                crate::exec_policy::materialize(&out)?;
+            }
+            pieces.push(out);
+        }
+        join(pieces)
+    }
+
+    /// Whether [`Self::attend_prompt`] takes its own kernel here. The CPU, a group, an explicit mask
+    /// and heads of another width than 128 do not.
+    pub fn has_prompt_kernel(queries: &Array, mask: AttnMask<'_>) -> bool {
+        matches!(
+            mask,
+            AttnMask::Causal | AttnMask::SlidingCausal { window: 1.. }
+        ) && crate::prompt_attention::holds(queries.shape())
+            && crate::prompt_attention::available()
+    }
+
+    /// The attention of one piece of a Glimmer prompt over BF16 K/V, cut by position. Its rounding is that of
+    /// [`Self::attend_grouped_fp32`]: FP32 sums on every Mac and one BF16 rounding, without
+    /// widened copies. A row's bits depend on its piece, so a caller that needs the bits of a
+    /// lone step takes the grouped route. It takes less memory than [`grouped_fp32_workspace`], which
+    /// still prices a piece.
+    ///
+    /// The CPU, a group, an explicit mask and heads of another width keep the grouped route.
+    pub fn attend_prompt(
+        queries: &Array,
+        keys: &Array,
+        values: &Array,
+        scale: f32,
+        mask: AttnMask<'_>,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<Array> {
+        if !Self::has_prompt_kernel(queries, mask) {
+            return Self::attend_grouped_fp32(queries, keys, values, scale, mask, false, check);
+        }
+        let window = match mask {
+            AttnMask::SlidingCausal { window } => window,
+            _ => i32::MAX,
+        };
+        let stored = crate::prompt_attention::Stored::Dense([keys, values]);
+        Self::prompt_launches(queries, stored, scale, window, check)
+    }
+
+    /// [`Self::attend_prompt`] over all tokens of a Glimmer cache's packed Q4 K/V: the codes and the table
+    /// of [`crate::glimmer_attention::attention`]. The result is that over the unpacked K/V, bit for bit.
+    pub fn attend_prompt_q4(
+        queries: &Array,
+        [codes, table]: [&Array; 2],
+        scale: f32,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<Array> {
+        let stored = crate::prompt_attention::Stored::Packed([codes, table]);
+        Self::prompt_launches(queries, stored, scale, i32::MAX, check)
+    }
+
+    fn prompt_launches(
+        queries: &Array,
+        stored: crate::prompt_attention::Stored<'_>,
+        scale: f32,
+        window: i32,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<Array> {
+        use crate::prompt_attention::Stored;
+        let [first, second] = stored.arrays();
+        let (&[_, _, rows, _], &[_, _, width, _]) = (queries.shape(), first.shape()) else {
+            return Err("invalid prompt attention shapes".into());
+        };
+        if second.shape().get(2) != Some(&width) {
+            return Err("invalid prompt attention shapes".into());
+        }
+        // The keys start with the first one that a row of the piece sees, so older keys that a cache
+        // still holds cannot move the blocks of keys.
+        let start = (width.saturating_sub(rows) + 1)
+            .saturating_sub(window)
+            .max(0);
+        // A launch of whole blocks of rows repeats the bits those rows have in one launch: their first
+        // key stays where it is, and they never see the keys left out after their last one.
+        let step = crate::prompt_attention::launch_rows(width - start);
+        submit_parts(rows, step, check, |part| {
+            let seen = |a: &Array| a.try_index((.., .., start..width - (rows - part.end), ..));
+            let seen = [seen(first)?, seen(second)?];
+            crate::prompt_attention::attention(
+                &queries.try_index((.., .., part, ..))?,
+                match stored {
+                    Stored::Dense(_) => Stored::Dense(seen.each_ref()),
+                    Stored::Packed(_) => Stored::Packed(seen.each_ref()),
+                },
+                scale,
+                window,
+            )
+        })
     }
 
     /// Kernel-aware LLM attention over `[B, H, Sq, D]` with native GQA and prefill tiling
@@ -2034,6 +2348,20 @@ fn sdpa_tile_impl(
     c1: i32,
     on_fused_call: Option<FusedCallHook<'_>>,
 ) -> Result<Array> {
+    with_llm_tile(queries, keys, values, mask, c0, c1, |q, k, v, m| {
+        sdpa_fused_impl(q, k, v, scale, m, on_fused_call)
+    })
+}
+
+fn with_llm_tile(
+    queries: &Array,
+    keys: &Array,
+    values: &Array,
+    mask: AttnMask<'_>,
+    c0: i32,
+    c1: i32,
+    attend: impl FnOnce(&Array, &Array, &Array, AttnMask<'_>) -> Result<Array>,
+) -> Result<Array> {
     let (q_len, k_len) = (queries.shape()[2], keys.shape()[2]);
     let offset = k_len - q_len;
     let whole = c0 == 0 && c1 == q_len;
@@ -2052,12 +2380,10 @@ fn sdpa_tile_impl(
         ))
     };
     match mask {
-        AttnMask::None => {
-            sdpa_fused_impl(&q_tile, keys, values, scale, AttnMask::None, on_fused_call)
-        }
+        AttnMask::None => attend(&q_tile, keys, values, AttnMask::None),
         AttnMask::Causal => {
             let (k, v) = key_range(0, offset + c1)?;
-            sdpa_fused_impl(&q_tile, &k, &v, scale, AttnMask::Causal, on_fused_call)
+            attend(&q_tile, &k, &v, AttnMask::Causal)
         }
         AttnMask::SlidingCausal { window } => {
             if window <= 0 {
@@ -2068,36 +2394,15 @@ fn sdpa_tile_impl(
             let (first, start, end) = sliding_tile_keys(offset, c0, c1, window);
             let (k, v) = key_range(start, end)?;
             let m = sliding_mask_tile(first, c1 - c0, start, end - start, window, queries.dtype())?;
-            sdpa_fused_impl(
-                &q_tile,
-                &k,
-                &v,
-                scale,
-                AttnMask::Additive(&m),
-                on_fused_call,
-            )
+            attend(&q_tile, &k, &v, AttnMask::Additive(&m))
         }
         AttnMask::Additive(a) | AttnMask::PerQueryAdditive(a) => {
             let q_axis = a.ndim() as i32 - 2;
             if !whole && a.shape()[q_axis as usize] == q_len {
                 let a_tile = a.take_axis(range_index(c0, c1), q_axis)?;
-                sdpa_fused_impl(
-                    &q_tile,
-                    keys,
-                    values,
-                    scale,
-                    AttnMask::Additive(&a_tile),
-                    on_fused_call,
-                )
+                attend(&q_tile, keys, values, AttnMask::Additive(&a_tile))
             } else {
-                sdpa_fused_impl(
-                    &q_tile,
-                    keys,
-                    values,
-                    scale,
-                    AttnMask::Additive(a),
-                    on_fused_call,
-                )
+                attend(&q_tile, keys, values, AttnMask::Additive(a))
             }
         }
     }
@@ -2186,6 +2491,89 @@ mod tests {
     use std::sync::Mutex;
 
     static CHUNK_PROBE_LOCK: Mutex<()> = Mutex::new(());
+
+    /// The CPU has no kernel for a prompt piece, and an explicit mask has none anywhere.
+    #[test]
+    fn prompt_pieces_keep_the_grouped_route_on_the_cpu() -> Result<()> {
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let noise = |shape: &[i32]| -> Result<Array> {
+                let a = mlx_rs::random::normal::<f32>(shape, None, None, None)?;
+                Ok(a.as_dtype(Dtype::Bfloat16)?)
+            };
+            let q = noise(&[1, 32, 5, 128])?;
+            let (k, v) = (noise(&[1, 2, 9, 128])?, noise(&[1, 2, 9, 128])?);
+            let zeros = Array::zeros::<half::bf16>(&[1, 1, 5, 9])?;
+            for mask in [
+                AttnMask::Causal,
+                AttnMask::SlidingCausal { window: 3 },
+                AttnMask::Additive(&zeros),
+            ] {
+                let calls = std::cell::Cell::new(0);
+                let check = || {
+                    calls.set(calls.get() + 1);
+                    Ok(())
+                };
+                let piece = AttentionOp::attend_prompt(&q, &k, &v, 0.1, mask, check)?;
+                let grouped =
+                    AttentionOp::attend_grouped_fp32(&q, &k, &v, 0.1, mask, false, || Ok(()))?;
+                assert!(piece.array_eq(&grouped, None)?.item::<bool>());
+                assert_eq!(calls.get(), 1);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn grouped_fp32_tiles_cover_live_prefix_and_bound_workspace() {
+        for keys in [1, 2048, 2361, 19_210, 131_072] {
+            let tile = grouped_query_rows(32, keys);
+            let plane = tile * keys * 32 * 4;
+            assert!((1..=128).contains(&tile));
+            assert!(plane <= GROUPED_SCORE_PLANE || tile == 1);
+            let bytes = grouped_fp32_workspace(2048, keys, 32, 2, 128).unwrap();
+            assert!(bytes >= 6 * plane + keys * 2 * 128 * 16 + tile * 32 * 128 * 16);
+            for end in [1, tile, tile + 1] {
+                let offset = keys.saturating_sub(end) as i32;
+                let (first, start, last) = sliding_tile_keys(offset, 0, end as i32, 2048);
+                assert_eq!(first, offset);
+                assert_eq!(last, offset + end as i32);
+                assert_eq!(start, (first - 2047).max(0));
+            }
+        }
+        assert!(grouped_fp32_workspace(128, u64::MAX, 32, 2, 128).is_none());
+    }
+
+    /// Absolute keys each row reads: a verified block must repeat the slices of
+    /// ordinary one-token steps, inside and beyond the local window.
+    #[test]
+    fn grouped_fp32_verified_rows_read_their_one_token_keys() {
+        let window = 2048;
+        let retained = |base: i32| base.min(window - 1);
+        for base in [1, 336, 2046, 2047, 4095, 17_161] {
+            for rows in [2, 4] {
+                let width = (retained(base) + rows) as u64;
+                let groups = grouped_tiles(rows, 32, width, true);
+                let most = grouped_query_rows(32, width) as usize;
+                assert!(groups.iter().all(|g| (1..=most).contains(&g.len())));
+                let tiles = groups.concat();
+                assert_eq!(tiles, (0..rows).map(|i| (i, i + 1)).collect::<Vec<_>>());
+                for (c0, c1) in tiles {
+                    let origin = base - retained(base);
+                    let (_, start, end) = sliding_tile_keys(retained(base), c0, c1, window);
+                    let pos = base + c0;
+                    let (_, one, last) = sliding_tile_keys(retained(pos), 0, 1, window);
+                    let first = pos - retained(pos);
+                    assert_eq!(
+                        (origin + start, origin + end),
+                        (first + one, first + last),
+                        "base={base} row={c0}"
+                    );
+                }
+                // Sharing one tile would show earlier rows later keys.
+                assert_eq!(grouped_tiles(rows, 32, width, false), [[(0, rows)]]);
+            }
+        }
+    }
 
     #[test]
     fn head_chunked_r3_policy_matches_dense_and_respects_ap3_inertness() {
@@ -3097,5 +3485,33 @@ mod pag_rows_tests {
         println!(
             "\nMODEL_INFERENCE_BODY_COMPLETED attention::pag_rows_tests::shared_pag_rows_are_bit_identical_to_the_retired_pag_prefix_split"
         );
+    }
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+
+    #[test]
+    fn a_prompt_piece_stops_between_two_launches() -> Result<()> {
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let built = std::cell::RefCell::new(Vec::new());
+            let run = |allowed: usize| {
+                built.take();
+                let check = || match built.borrow().len() < allowed {
+                    true => Ok(()),
+                    false => Err("cancelled".into()),
+                };
+                submit_parts(70, 32, check, |part| {
+                    built.borrow_mut().push([part.start, part.end]);
+                    Ok(Array::zeros::<f32>(&[1, 1, part.end - part.start, 2])?)
+                })
+            };
+            assert_eq!(run(3)?.shape(), [1, 1, 70, 2]);
+            assert_eq!(built.take(), [[0, 32], [32, 64], [64, 70]]);
+            assert!(run(1).unwrap_err().to_string().contains("cancelled"));
+            assert_eq!(built.take(), [[0, 32]]);
+            Ok(())
+        })
     }
 }

@@ -17,7 +17,7 @@ use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
 use mlx_layers::KernelLaunch;
 use mlx_rs::fast::MetalKernel;
 use mlx_rs::ops::indexing::{argmax_axis, TryIndexOp};
-use mlx_rs::ops::{concatenate_axis, multiply};
+use mlx_rs::ops::{broadcast_to, concatenate_axis, multiply};
 use mlx_rs::{Array, Dtype, Stream};
 
 use core_llm::{
@@ -27,9 +27,10 @@ use core_llm::{
 use crate::error::{Error, Result};
 use crate::models::{DFlash2Draft, DSpineDraft};
 use crate::primitives::attention::{sdpa, AttnMask};
-use crate::primitives::nn::{rms_norm, silu};
+use crate::primitives::kv_cache::{window_room, KV_BLOCK_TOKENS};
+use crate::primitives::nn::{rms_norm, rms_norm_vector, silu, silu_times_fp32};
 use crate::primitives::projection::{Projection, QuantSpec};
-use crate::primitives::rope::{apply_rope, Rope};
+use crate::primitives::rope::{apply_glimmer_rope, apply_rope, Rope};
 use crate::primitives::Weights;
 
 pub(crate) fn bf16(a: &Array) -> Result<Array> {
@@ -47,6 +48,82 @@ pub(crate) fn rows_from(a: &Array, start: i32, axis: i32) -> Result<Array> {
     Ok(a.take_axis(&idx, axis)?)
 }
 
+/// The capacity of K/V arrays that hold `rows` context and block rows, of which `block` are the
+/// block's. A step writes them into new arrays. MLX cannot reuse an array of an earlier step for a
+/// larger one, so they grow by whole blocks ([`window_room`]), up to the window if the draft has one.
+/// Only Glimmer's price holds that room: the shared one counts one copy of the exact rows.
+pub(crate) fn kv_room(cfg: &BlockDraftConfig, rows: i32, block: i32) -> i32 {
+    let window = cfg.context_rows().and_then(|k| i32::try_from(k).ok());
+    let width = window.map_or(i32::MAX, |k| k.saturating_add(block));
+    window_room(rows, width, KV_BLOCK_TOKENS)
+}
+
+/// `parts` in turn along the K/V's row axis, then zeros up to `room` rows.
+fn join_rows(mut parts: Vec<Array>, room: i32) -> Result<Array> {
+    let rows: i32 = parts.iter().map(|p| p.shape()[2]).sum();
+    if room > rows {
+        let mut shape = parts[0].shape().to_vec();
+        shape[2] = room - rows;
+        // One zero seen `shape` times: it takes no memory of its own.
+        let zero = Array::from_f32(0.0).as_dtype(parts[0].dtype())?;
+        parts.push(broadcast_to(&zero, &shape)?);
+    }
+    if parts.len() == 1 {
+        return Ok(parts.remove(0));
+    }
+    Ok(concatenate_axis(&parts.iter().collect::<Vec<_>>(), 2)?)
+}
+
+/// A layer's context keys or values joined to the block's, with [`kv_room`].
+pub(crate) fn join_block(cfg: &BlockDraftConfig, context: Array, block: Array) -> Result<Array> {
+    let t = block.shape()[2];
+    let room = kv_room(cfg, context.shape()[2] + t, t);
+    join_rows(vec![context, block], room)
+}
+
+/// The first `rows` rows of a K/V array.
+fn live_rows(a: &Array, rows: i32) -> Result<Array> {
+    if a.shape()[2] == rows {
+        return Ok(a.clone());
+    }
+    Ok(a.try_index((.., .., ..rows, ..))?)
+}
+
+/// Whether `cfg` is the official Glimmer draft's. Only that draft rotates in FP32 and rounds each
+/// norm, SiLU and kernel projection once, as its reference does (SW-7690). The norm's FP32 sum
+/// also has its reference's order, except for fewer than 16 rows of the hidden width.
+pub(crate) fn glimmer_arithmetic(cfg: &BlockDraftConfig) -> bool {
+    cfg.verifier_family == Some(core_llm::BlockDraftFamily::Glimmer)
+        && cfg.head_dim == core_llm::glimmer::HEAD_DIM
+        && cfg.rope_theta == core_llm::glimmer::ROPE_THETA as f32
+}
+
+/// A draft's RMS norm. MLX's BF16 kernel rounds twice, before and after the learned scale.
+pub(crate) fn draft_norm(cfg: &BlockDraftConfig, x: &Array, weight: &Array) -> Result<Array> {
+    if glimmer_arithmetic(cfg) {
+        return rms_norm_vector(x, Some(&f32(weight)?), cfg.rms_norm_eps);
+    }
+    rms_norm(x, weight, cfg.rms_norm_eps)
+}
+
+/// The pinned Glimmer draft reference rotates Q/K in FP32 before narrowing.
+/// Generic draft formats retain their existing BF16 tables and rotation.
+pub(crate) fn draft_rope_dtype(cfg: &BlockDraftConfig) -> Dtype {
+    if glimmer_arithmetic(cfg) {
+        Dtype::Float32
+    } else {
+        Dtype::Bfloat16
+    }
+}
+
+pub(crate) fn rotate(cfg: &BlockDraftConfig, x: &Array, cos: &Array, sin: &Array) -> Result<Array> {
+    if glimmer_arithmetic(cfg) {
+        apply_glimmer_rope(x, cos, sin)
+    } else {
+        apply_rope(x, cos, sin, false)
+    }
+}
+
 /// One load group's view of the weights ([`BlockDraftConfig::load_groups`]): a read outside the
 /// group's tensors is an error, so the draft converts exactly what the group was priced for.
 pub(crate) struct GroupReader<'a> {
@@ -55,12 +132,43 @@ pub(crate) struct GroupReader<'a> {
 }
 
 impl GroupReader<'_> {
-    pub(crate) fn require(&self, name: &str) -> Result<&Array> {
+    pub(crate) fn projection(&self, name: &str, quant: Option<QuantSpec>) -> Result<Projection> {
+        let module = name.strip_suffix(".weight").unwrap_or(name);
+        if let Some(matrix) = mlx_layers::MlxWeightSource::glimmer_int4_matrix(self.w, module) {
+            if quant.is_some() {
+                return Err(Error::Msg(
+                    "cannot requantize a Glimmer draft projection".into(),
+                ));
+            }
+            let format = matrix.format();
+            for suffix in [Some(format.codes()), Some("weight_scale"), format.shift()]
+                .into_iter()
+                .flatten()
+            {
+                self.check_group(&format!("{module}.{suffix}"))?;
+            }
+            let p = Projection::from_named(self.w, name, None, Some(Dtype::Bfloat16))?;
+            if !matches!(p, Projection::Native(_)) {
+                return Err(Error::Msg(format!(
+                    "Glimmer draft native projection {name} was not bound"
+                )));
+            }
+            return Ok(p);
+        }
+        Projection::load(bf16(self.require(name)?)?, quant)
+    }
+
+    fn check_group(&self, name: &str) -> Result<()> {
         if !self.tensors.iter().any(|t| t == name) {
             return Err(Error::Msg(format!(
                 "`{name}` is read outside its priced load group"
             )));
         }
+        Ok(())
+    }
+
+    pub(crate) fn require(&self, name: &str) -> Result<&Array> {
+        self.check_group(name)?;
         self.w.require(name)
     }
 }
@@ -84,7 +192,7 @@ pub(crate) struct DraftLayer {
 impl DraftLayer {
     /// Layer `i` from its group (`quant`: the projections' load precision, `None`: dense BF16).
     pub(crate) fn load(r: &GroupReader<'_>, i: usize, quant: Option<QuantSpec>) -> Result<Self> {
-        let proj = |s: &str| Projection::load(bf16(r.require(&format!("layers.{i}.{s}"))?)?, quant);
+        let proj = |s: &str| r.projection(&format!("layers.{i}.{s}"), quant);
         let vec = |s: &str| bf16(r.require(&format!("layers.{i}.{s}"))?);
         Ok(Self {
             q_proj: proj("self_attn.q_proj.weight")?,
@@ -130,32 +238,40 @@ impl DraftLayer {
         &self,
         cfg: &BlockDraftConfig,
         x: &Array,
-        context: Option<(&Array, &Array)>,
+        context: Option<(Array, Array)>,
         cos: &Array,
         sin: &Array,
         mask: AttnMask<'_>,
     ) -> Result<Array> {
         let t = x.shape()[1];
-        let eps = cfg.rms_norm_eps;
-        let q = rms_norm(
+        let q = draft_norm(
+            cfg,
             &heads(cfg, &self.q_proj.forward(x)?, cfg.num_attention_heads)?,
             &self.q_norm,
-            eps,
         )?;
-        let k = rms_norm(
+        let k = draft_norm(
+            cfg,
             &heads(cfg, &self.k_proj.forward(x)?, cfg.num_key_value_heads)?,
             &self.k_norm,
-            eps,
         )?;
         let v = heads(cfg, &self.v_proj.forward(x)?, cfg.num_key_value_heads)?;
-        let q = apply_rope(&q, cos, sin, false)?.transpose_axes(&[0, 2, 1, 3])?;
-        let k = apply_rope(&k, cos, sin, false)?.transpose_axes(&[0, 2, 1, 3])?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        crate::provider::glimmer_draft_proof::qk("norm", &q, &k);
+        let q = rotate(cfg, &q, cos, sin)?;
+        let k = rotate(cfg, &k, cos, sin)?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        crate::provider::glimmer_draft_proof::qk("rope", &q, &k);
+        let q = q.transpose_axes(&[0, 2, 1, 3])?;
+        let k = k.transpose_axes(&[0, 2, 1, 3])?;
         let v = v.transpose_axes(&[0, 2, 1, 3])?;
         let (k, v) = match context {
-            Some((ck, cv)) => (
-                concatenate_axis(&[ck, &k], 2)?,
-                concatenate_axis(&[cv, &v], 2)?,
-            ),
+            Some((ck, cv)) => {
+                let rows = ck.shape()[2] + t;
+                (
+                    live_rows(&join_block(cfg, ck, k)?, rows)?,
+                    live_rows(&join_block(cfg, cv, v)?, rows)?,
+                )
+            }
             None => (k, v),
         };
         let scale = (cfg.head_dim as f32).powf(-0.5);
@@ -166,11 +282,14 @@ impl DraftLayer {
     }
 
     /// The SwiGLU MLP over already-normalized rows.
-    pub(crate) fn mlp(&self, normed: &Array) -> Result<Array> {
-        self.down_proj.forward(&multiply(
-            &silu(&self.gate_proj.forward(normed)?)?,
-            &self.up_proj.forward(normed)?,
-        )?)
+    pub(crate) fn mlp(&self, cfg: &BlockDraftConfig, normed: &Array) -> Result<Array> {
+        let gate = self.gate_proj.forward(normed)?;
+        let up = self.up_proj.forward(normed)?;
+        self.down_proj.forward(&if glimmer_arithmetic(cfg) {
+            silu_times_fp32(&gate, &up)?
+        } else {
+            multiply(&silu(&gate)?, &up)?
+        })
     }
 }
 
@@ -184,8 +303,10 @@ pub(crate) fn heads(cfg: &BlockDraftConfig, x: &Array, heads: usize) -> Result<A
 /// at most [`BlockDraftConfig::context_rows`] of them (E5).
 #[derive(Clone, Debug, Default)]
 pub struct BlockDraftContext {
+    /// Per layer, arrays with room for [`kv_room`] rows. The first `rows` are real.
     pub(crate) keys: Vec<Array>,
     pub(crate) values: Vec<Array>,
+    pub(crate) rows: i32,
     /// The absolute position the next context row (and so the next block's anchor) occupies.
     pub(crate) next: i32,
 }
@@ -197,6 +318,7 @@ impl BlockDraftContext {
         Self {
             keys: Vec::new(),
             values: Vec::new(),
+            rows: 0,
             next: start,
         }
     }
@@ -208,10 +330,10 @@ impl BlockDraftContext {
 
     /// Context rows held (bounded by the window).
     pub fn rows(&self) -> i32 {
-        self.keys.first().map_or(0, |k| k.shape()[2])
+        self.rows
     }
 
-    /// Every layer's keys then values (equivalence tests compare these).
+    /// Every layer's keys then values, with their room (equivalence tests compare these).
     pub fn arrays(&self) -> impl Iterator<Item = &Array> {
         self.keys.iter().chain(&self.values)
     }
@@ -227,8 +349,11 @@ impl BlockDraftContext {
     }
 
     /// Layer `i`'s `(keys, values)`, `None` before the first row.
-    pub(crate) fn layer(&self, i: usize) -> Option<(&Array, &Array)> {
-        self.keys.get(i).zip(self.values.get(i))
+    pub(crate) fn layer(&self, i: usize) -> Result<Option<(Array, Array)>> {
+        let layer = self.keys.get(i).zip(self.values.get(i));
+        layer
+            .map(|(k, v)| Ok((live_rows(k, self.rows)?, live_rows(v, self.rows)?)))
+            .transpose()
     }
 }
 
@@ -255,6 +380,7 @@ pub struct BlockDraftIdentity {
     dtype_tag: &'static str,
     head_tag: u64,
     weight_digest: u64,
+    official: Option<core_llm::glimmer::draft::DraftIdentity>,
 }
 
 impl std::hash::Hash for BlockDraftIdentity {
@@ -278,10 +404,15 @@ impl std::hash::Hash for BlockDraftIdentity {
         self.dtype_tag.hash(state);
         self.head_tag.hash(state);
         self.weight_digest.hash(state);
+        self.official.hash(state);
     }
 }
 
 impl BlockDraftIdentity {
+    pub(crate) fn is_glimmer(&self) -> bool {
+        self.official.is_some()
+    }
+
     /// Synthetic distinct identity for non-inference prefix-cache isolation unit tests.
     #[cfg(test)]
     pub(crate) fn for_test(tag: u64) -> Self {
@@ -305,6 +436,7 @@ impl BlockDraftIdentity {
             dtype_tag: "bf16",
             head_tag: 0,
             weight_digest: tag,
+            official: None,
         }
     }
 }
@@ -414,6 +546,15 @@ pub(crate) fn compute_block_draft_identity(
         }
     }
 
+    identity_from_config(cfg, precision, digest, None)
+}
+
+pub(crate) fn identity_from_config(
+    cfg: &BlockDraftConfig,
+    precision: Option<BlockDraftPrecision>,
+    digest: u64,
+    official: Option<core_llm::glimmer::draft::DraftIdentity>,
+) -> BlockDraftIdentity {
     BlockDraftIdentity {
         format_tag: match cfg.format {
             BlockDraftFormat::DSpine => 1,
@@ -440,6 +581,7 @@ pub(crate) fn compute_block_draft_identity(
         dtype_tag: "bf16",
         head_tag: hash_head(&cfg.head),
         weight_digest: digest,
+        official,
     }
 }
 
@@ -579,47 +721,67 @@ impl ContextWriter<'_> {
         };
         let fed = taps.shape()[1];
         let skipped = n - fed;
-        let x = rms_norm(
-            &self.fc.forward(&bf16(&taps)?)?,
-            self.hidden_norm,
-            cfg.rms_norm_eps,
-        )?;
+        let fc = self.fc.forward(&bf16(&taps)?)?;
+        let x = draft_norm(cfg, &fc, self.hidden_norm)?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        crate::provider::glimmer_draft_proof::context(&fc, &x);
+
         let (cos, sin) = self
             .rope
-            .cos_sin(fed, ctx.next + skipped, Dtype::Bfloat16)?;
+            .cos_sin(fed, ctx.next + skipped, draft_rope_dtype(cfg))?;
         let kv = cfg.num_key_value_heads;
         let mut keys = Vec::with_capacity(self.layers.len());
         let mut values = Vec::with_capacity(self.layers.len());
+        // The rows of the old context that a later block can still see.
+        let kept = match cfg.context_rows() {
+            Some(keep) => ctx.rows().min(keep as i32 - fed),
+            _ => ctx.rows(),
+        };
+        let rows = kept + fed;
+        let room = kv_room(cfg, rows, 0);
         for (i, layer) in self.layers.iter().enumerate() {
-            let k = rms_norm(
+            let k = draft_norm(
+                cfg,
                 &heads(cfg, &layer.k_proj.forward(&x)?, kv)?,
                 &layer.k_norm,
-                cfg.rms_norm_eps,
             )?;
-            let k = apply_rope(&k, &cos, &sin, false)?.transpose_axes(&[0, 2, 1, 3])?;
-            let v = heads(cfg, &layer.v_proj.forward(&x)?, kv)?.transpose_axes(&[0, 2, 1, 3])?;
-            let (k, v) = match ctx.layer(i) {
-                Some((old_k, old_v)) => (
-                    concatenate_axis(&[old_k, &k], 2)?,
-                    concatenate_axis(&[old_v, &v], 2)?,
-                ),
-                _ => (k, v),
-            };
-            let (k, v) = match cfg.context_rows() {
-                Some(keep) if k.shape()[2] > keep as i32 => {
-                    let start = k.shape()[2] - keep as i32;
-                    (rows_from(&k, start, 2)?, rows_from(&v, start, 2)?)
-                }
-                _ => (k, v),
-            };
-            keys.push(k);
-            values.push(v);
+            let rotated = rotate(cfg, &k, &cos, &sin)?;
+            let v = heads(cfg, &layer.v_proj.forward(&x)?, kv)?;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            crate::provider::glimmer_draft_proof::context_layer(i, &k, &rotated, &v);
+            let k = rotated.transpose_axes(&[0, 2, 1, 3])?;
+            let v = v.transpose_axes(&[0, 2, 1, 3])?;
+            if i == 0 && glimmer_arithmetic(cfg) {
+                let block = cfg.block_size as i32;
+                let joined = kv_room(cfg, rows + block, block);
+                crate::decode::step_memory::before_draft_keys(room as u64, joined as u64)?;
+            }
+            let (mut k, mut v) = (vec![k], vec![v]);
+            if kept > 0 {
+                let old = ctx.rows() - kept..ctx.rows();
+                k.insert(0, ctx.keys[i].try_index((.., .., old.clone(), ..))?);
+                v.insert(0, ctx.values[i].try_index((.., .., old, ..))?);
+            }
+            keys.push(join_rows(k, room)?);
+            values.push(join_rows(v, room)?);
         }
         ctx.keys = keys;
         ctx.values = values;
+        ctx.rows = rows;
         ctx.next += n;
         Ok(())
     }
+}
+
+fn proposal_rows(shape: &[i32], n: usize) -> Result<(i32, i32)> {
+    let t = *shape
+        .get(1)
+        .ok_or_else(|| Error::Msg("block draft: missing sequence axis in embeddings".into()))?;
+    let n = i32::try_from(n)
+        .ok()
+        .filter(|&n| n >= 1 && n < t)
+        .ok_or_else(|| Error::Msg(format!("block draft: {n} rows scored of a {t}-row block")))?;
+    Ok((t, n))
 }
 
 /// A loaded block draft in the format its checkpoint's `architectures` names (E2, AC2).
@@ -645,6 +807,70 @@ impl BlockDraft {
         }
     }
 
+    /// Build the exact sealed BF16 or original INT4 W4A16 assistant.
+    /// The normal target provider admits/qualifies this route separately.
+    pub fn load_glimmer(
+        draft: &core_llm::glimmer::draft::VerifiedDraft,
+    ) -> std::result::Result<Self, BlockDraftRefusal> {
+        DFlash2Draft::load_glimmer(draft).map(Self::DFlash2)
+    }
+
+    pub fn glimmer_identity(&self) -> Option<&core_llm::glimmer::draft::DraftIdentity> {
+        match self {
+            Self::DFlash2(draft) => draft.official.as_ref(),
+            Self::DSpine(_) => None,
+        }
+    }
+
+    /// Original source load accounting plus the shared Metal pacing allowance.
+    pub fn glimmer_load_bytes(plan: &core_llm::glimmer::draft::DraftPlan) -> Option<u64> {
+        if plan.backend() != core_llm::DecodeBackend::Mlx {
+            return None;
+        }
+        plan.load_bytes()
+            .checked_add(crate::primitives::weights::MATERIALIZE_PACE_SLACK_BYTES)
+    }
+
+    /// The draft's own request, which holds three copies of the context's K/V, plus the block's rows
+    /// in the copy that a block joins them to, plus `Self::glimmer_block_bytes`.
+    pub fn glimmer_request_bytes(
+        plan: &core_llm::glimmer::draft::DraftPlan,
+        max_new_tokens: u32,
+    ) -> Option<u64> {
+        let (_, key) = plan.step_bytes()?;
+        plan.request_bytes(max_new_tokens)?
+            .checked_add(key.checked_mul(plan.config().block_size as u64)?)?
+            .checked_add(Self::glimmer_block_bytes(plan, max_new_tokens)?)
+    }
+
+    /// The FP32 kernel projections of one proposed block. No prefill holds them, and they are gone
+    /// before the target verifies the block. The kernels read the BF16 weight and hold only the
+    /// copies of split rows, for the whole lazily built block. With them switched off, MLX widens
+    /// the weight, and each norm evaluates the block so far (`rms_norm_vector`), so one widened
+    /// projection is live at a time.
+    pub(crate) fn glimmer_block_bytes(
+        plan: &core_llm::glimmer::draft::DraftPlan,
+        max_new_tokens: u32,
+    ) -> Option<u64> {
+        let rows = u64::from(max_new_tokens.min(plan.config().max_depth())) + 1;
+        let tensors = plan.tensors();
+        let shapes = tensors
+            .iter()
+            .filter(|(name, _)| name.ends_with(".kernel_projection.weight"))
+            .map(|(_, (_, shape))| (shape[0] as u64, shape[1] as u64));
+        if crate::switches::GDN_KERNEL.enabled() {
+            Some(
+                shapes
+                    .map(|(out, input)| rows * (2 * input + 4 * out))
+                    .sum(),
+            )
+        } else {
+            shapes
+                .map(|(out, input)| 4 * (out * input + rows * (input + out)))
+                .max()
+        }
+    }
+
     /// The parsed config.
     pub fn config(&self) -> &BlockDraftConfig {
         match self {
@@ -653,7 +879,7 @@ impl BlockDraft {
         }
     }
 
-    /// The load precision (`None`: dense BF16).
+    /// Generic conversion precision. Exact Glimmer storage is identified by `glimmer_identity`.
     pub fn precision(&self) -> Option<BlockDraftPrecision> {
         match self {
             Self::DSpine(d) => d.precision(),
@@ -685,9 +911,11 @@ impl BlockDraft {
     pub fn snapshot_context(&self, ctx: &BlockDraftContext) -> Result<BlockDraftPrefixSnapshot> {
         let mut keys = Vec::with_capacity(ctx.keys.len());
         let mut values = Vec::with_capacity(ctx.values.len());
-        for (k, v) in ctx.keys.iter().zip(&ctx.values) {
-            keys.push(crate::primitives::contiguous(k)?);
-            values.push(crate::primitives::contiguous(v)?);
+        for i in 0..ctx.keys.len() {
+            if let Some((k, v)) = ctx.layer(i)? {
+                keys.push(crate::primitives::contiguous(&k)?);
+                values.push(crate::primitives::contiguous(&v)?);
+            }
         }
         MlxExecPolicy::new().materialize_all(keys.iter().chain(&values))?;
         Ok(BlockDraftPrefixSnapshot {
@@ -730,6 +958,7 @@ impl BlockDraft {
             }
         }
         Ok(BlockDraftContext {
+            rows: keys.first().map_or(0, |k| k.shape()[2]),
             keys,
             values,
             next: snap.next,
@@ -775,13 +1004,7 @@ impl BlockDraft {
         head: &dyn Fn(&Array) -> Result<Array>,
         head_rows: &dyn Fn(&Array) -> Result<Array>,
     ) -> Result<(Array, Array)> {
-        let t = embeds.shape()[1];
-        let n = i32::try_from(n)
-            .ok()
-            .filter(|&n| n >= 1 && n < t)
-            .ok_or_else(|| {
-                Error::Msg(format!("block draft: {n} rows scored of a {t}-row block"))
-            })?;
+        let (t, n) = proposal_rows(embeds.shape(), n)?;
         match self {
             // Causal: the proposer runs only the rows it scores.
             Self::DSpine(_) if n != t - 1 => Err(Error::Msg(format!(
@@ -1009,4 +1232,21 @@ pub(crate) fn build_draft_shadow_lm_head(
         p
     };
     Ok(Some(proj))
+}
+
+#[cfg(test)]
+mod proposal_geometry_tests {
+    use super::proposal_rows;
+
+    #[test]
+    fn malformed_block_embeddings_refuse_before_proposal() {
+        for shape in [&[][..], &[16][..]] {
+            assert!(proposal_rows(shape, 1).is_err());
+        }
+        assert_eq!(proposal_rows(&[1, 16, 6656], 1).unwrap(), (16, 1));
+        assert_eq!(proposal_rows(&[1, 16, 6656], 15).unwrap(), (16, 15));
+        assert!(proposal_rows(&[1, 16, 6656], 0).is_err());
+        assert!(proposal_rows(&[1, 16, 6656], 16).is_err());
+        assert!(proposal_rows(&[1, 16, 6656], usize::MAX).is_err());
+    }
 }

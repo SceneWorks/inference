@@ -118,7 +118,7 @@ on:
         default: ""
         # `audio` still runs every audio family. The `audio-*` entries are the per-family split
         # (sc-16981) — dispatch one provider family without taking the Metal runner for the rest.
-        options: ["", eng16-chained-denoise-mlx, eng16-chained-denoise-cuda, synthetic-w4a8-mlx, synthetic-w4a8-cuda, synthetic-w4a8-both, moss-edit-cuda, moss-edit-metal, moss-cpu-fixture, moss-metal-fixture, llm-decoder-fixture, moss-cuda-unit, model-exhaustive-tests, model-inference-proofs, ios-selected-captures, ios-pricing-compile-only, ios-prequant, ios-simulator-sana, veda-s3-cuda, all, llm, llm-joycaption, starvector-terminal, qwen38-bonsai, media, decode-quality-kolors, decode-quality-sdxl, qwen-image, qwen-image-pid, qwen-image-producers, memory-evidence-v1, sana-drift-ceiling, krea-alternate-decoder, minimax-h3, scail2, audio, audio-kokoro, audio-moss-sfx, audio-acestep, audio-voice, audio-chatterbox, audio-asr, audio-moss-tts, audio-moss-tts-realtime, same-l, same-chunked, sa3-small-music, sa3-small-sfx, sa3-medium, sa3-base-identity, sa3-small-base, qwen-image-2-1, qwen-image-2-1-turbo, qwen-image-2-1-train, decode-speedups-bench, decode-speedups-bench-mlx, dflash2-distill, candle-tp2-proof, qwen4-cuda, qwen4-mlx, qwen4-reference, qwen4-tiers-candle, qwen4-tiers-mlx, gemma4-cuda, gemma4-mlx, gemma4-reference, gemma4-tiers-candle, gemma4-tiers-mlx, gemma4-verify-tiers-candle, gemma4-verify-tiers-mlx, qwen-image-2-1-lora-mlx, iris, iris-depth-train-mlx, iris-restore-mlx, iris-curricula-mlx, iris-curricula-cuda, iris-memory-mlx, iris-memory-cuda, veda-mlx, flux3-klein-mlx, flux3-klein-cuda, supra2, minimax-h3-image, minimax-h3-image-acceptance, minimax-h3-image-pe, minimax-h3-image-train, minimax-h3-image-train-cuda, minimax-h3-image-refmod, minimax-h3-image-refmod-mlx, minimax-h3-image-refmod-cuda, minimax-h3-image-refmod-cv-validation, minimax-h3-image-refmod-mlx-cv-validation, minimax-h3-image-publish, minimax-h3-image-publish-mlx, minimax-h3-image-publish-candle, minimax-h3-image-publish-candle-bf16, minimax-h3-image-publish-mlx-nax-macos, minimax-h3-image-publish-mlx-pe, minimax-h3-image-publish-mlx-nax-macos-pe, minimax-h3-refmod, minimax-h3-refmod-mlx, minimax-h3-refmod-cuda, minimax-h3-refmod-exchange, qwen38-full-tiers-describer-mlx-nax-macos, qwen38-full-tiers-describer-mlx-nax-macos-2, qwen38-full-tiers-describer-candle, qwen38-full-tiers-expander-mlx-nax-macos, qwen38-full-tiers-expander-mlx-nax-macos-2, qwen38-full-tiers-expander-candle, qwen38-full-tiers-describer-mlx-nax-macos-convert-only, qwen38-full-tiers-describer-mlx-nax-macos-2-convert-only, qwen38-full-tiers-describer-candle-convert-only, qwen38-full-tiers-expander-mlx-nax-macos-convert-only, qwen38-full-tiers-expander-mlx-nax-macos-2-convert-only, qwen38-full-tiers-expander-candle-convert-only]
+        options: ["", eng16-chained-denoise-mlx, eng16-chained-denoise-cuda, glimmer-bridge-mlx, glimmer-bridge-cuda, glimmer-q8, glimmer-quant-reference, glimmer-training-reference, glimmer-mlx-q8-retention, glimmer-quant-native, glimmer-draft-reference, glimmer-adapter-reference, glimmer-q8-diagnostic, glimmer-draft-native, glimmer-adapter-native, glimmer-reference-variants, glimmer-bf16-native, glimmer-memory-terminal, glimmer-native-training, glimmer-pass-rules, glimmer-nvfp4-lora-reference, glimmer-nvfp4-lora-native, synthetic-w4a8-mlx, synthetic-w4a8-cuda, synthetic-w4a8-both, moss-edit-cuda, moss-edit-metal, moss-cpu-fixture, moss-metal-fixture, llm-decoder-fixture, moss-cuda-unit, model-exhaustive-tests, model-inference-proofs, ios-selected-captures, ios-pricing-compile-only, ios-prequant, ios-simulator-sana, veda-s3-cuda, all, llm, llm-joycaption, starvector-terminal, qwen38-bonsai, media, decode-quality-kolors, decode-quality-sdxl, qwen-image, qwen-image-pid, qwen-image-producers, memory-evidence-v1, sana-drift-ceiling, krea-alternate-decoder, minimax-h3, scail2, audio, audio-kokoro, audio-moss-sfx, audio-acestep, audio-voice, audio-chatterbox, audio-asr, audio-moss-tts, audio-moss-tts-realtime, same-l, same-chunked, sa3-small-music, sa3-small-sfx, sa3-medium, sa3-base-identity, sa3-small-base, qwen-image-2-1, qwen-image-2-1-turbo, qwen-image-2-1-train, decode-speedups-bench, decode-speedups-bench-mlx, dflash2-distill, candle-tp2-proof, qwen4-cuda, qwen4-mlx, qwen4-reference, qwen4-tiers-candle, qwen4-tiers-mlx, gemma4-cuda, gemma4-mlx, gemma4-reference, gemma4-tiers-candle, gemma4-tiers-mlx, gemma4-verify-tiers-candle, gemma4-verify-tiers-mlx, qwen-image-2-1-lora-mlx, iris, iris-depth-train-mlx, iris-restore-mlx, iris-curricula-mlx, iris-curricula-cuda, iris-memory-mlx, iris-memory-cuda, veda-mlx, flux3-klein-mlx, flux3-klein-cuda, supra2, minimax-h3-image, minimax-h3-image-acceptance, minimax-h3-image-pe, minimax-h3-image-train, minimax-h3-image-train-cuda, minimax-h3-image-refmod, minimax-h3-image-refmod-mlx, minimax-h3-image-refmod-cuda, minimax-h3-image-refmod-cv-validation, minimax-h3-image-refmod-mlx-cv-validation, minimax-h3-image-publish, minimax-h3-image-publish-mlx, minimax-h3-image-publish-candle, minimax-h3-image-publish-candle-bf16, minimax-h3-image-publish-mlx-nax-macos, minimax-h3-image-publish-mlx-pe, minimax-h3-image-publish-mlx-nax-macos-pe, minimax-h3-refmod, minimax-h3-refmod-mlx, minimax-h3-refmod-cuda, minimax-h3-refmod-exchange, qwen38-full-tiers-describer-mlx-nax-macos, qwen38-full-tiers-describer-mlx-nax-macos-2, qwen38-full-tiers-describer-candle, qwen38-full-tiers-expander-mlx-nax-macos, qwen38-full-tiers-expander-mlx-nax-macos-2, qwen38-full-tiers-expander-candle, qwen38-full-tiers-describer-mlx-nax-macos-convert-only, qwen38-full-tiers-describer-mlx-nax-macos-2-convert-only, qwen38-full-tiers-describer-candle-convert-only, qwen38-full-tiers-expander-mlx-nax-macos-convert-only, qwen38-full-tiers-expander-mlx-nax-macos-2-convert-only, qwen38-full-tiers-expander-candle-convert-only]
       qwen38_bonsai_preflight_only:
         description: Qualify Qwen/Bonsai host capacity and CUDA operators without provisioning or loading models
         type: boolean
@@ -197,6 +197,41 @@ on:
         type: string
         required: false
         default: "1,2,3"
+      glimmer_q8_request:
+        description: 'glimmer-q8 only. JSON with source_sha, backend (mlx, candle or both), publish (true or false) and optional recipe mlx-q8-v3 for backend mlx.'
+        type: string
+        required: false
+        default: '{}'
+      glimmer_quant_reference_request:
+        description: "glimmer-quant-reference only. Exact source, build, mode, GPU0 or GPU1 policy and BF16 artifact coordinate JSON."
+        type: string
+        required: false
+        default: '{}'
+      glimmer_training_reference_request:
+        description: "glimmer-training-reference only. JSON with the exact source revision and registered physical GPU."
+        type: string
+        required: false
+        default: '{}'
+      glimmer_quant_native_request:
+        description: 'glimmer-quant-native only. Exact backend, source, build, mode, residency, fixed device policy and paired reference coordinates.'
+        type: string
+        required: false
+        default: '{}'
+      glimmer_draft_reference_request:
+        description: "glimmer-draft-reference only. Exact target/backend/mode, original assistant tier and source/policy JSON."
+        type: string
+        required: false
+        default: '{}'
+      glimmer_qualification_request:
+        description: 'Exact profile-specific Glimmer qualification request JSON.'
+        type: string
+        required: false
+        default: '{}'
+      glimmer_bridge_request:
+        description: 'Glimmer bridge only: JSON {source_sha,runtime_sha,devworks_sha,model_manifest_sha256,policy} binding the exact public DevWorks and inference commits and BF16 model.'
+        type: string
+        required: false
+        default: '{}'
       # SW-7385, SW-7383, SW-7414, SW-7416. Untrusted: reaches the jobs as an environment variable
       # and as the label of the Mac an MLX job runs on (`mac_runner`). Carries the JSON request for
       # both `qwen4-*` and `gemma4-*` profiles (GitHub caps `workflow_dispatch` at 25 inputs).
@@ -207,6 +242,14 @@ on:
         type: string
         required: false
         default: "{}"
+      # The Glimmer proof workflows read this from the event: their controllers fix the caller jobs
+      # below to the one `request` line. `scripts/ci/glimmer_mac.py` checks it and adds the labels.
+      glimmer_mac:
+        description: "MLX proofs of glimmer-quant-native, glimmer-adapter-native, glimmer-draft-native, glimmer-bf16-native, glimmer-native-training and glimmer-memory-terminal only; other profiles ignore it. cv-validation: run only on the Mac with the nax and cv-validation labels. any: the labels of the plan."
+        type: choice
+        required: false
+        options: [any, cv-validation]
+        default: any
 
 permissions:
   contents: read
@@ -221,8 +264,40 @@ permissions:
 # Every other event, profile and runner retains the shared physical-host group.
 concurrency:
   group: >-
-    ${{ github.event_name == 'workflow_dispatch' &&
-        (inputs.profile == 'model-inference-proofs' || inputs.profile == 'ios-selected-captures' || inputs.profile == 'ios-prequant' || inputs.profile == 'ios-simulator-sana' || inputs.profile == 'synthetic-w4a8-mlx' || inputs.profile == 'synthetic-w4a8-cuda' || inputs.profile == 'synthetic-w4a8-both' || inputs.profile == 'moss-edit-cuda' || inputs.profile == 'moss-edit-metal' || inputs.profile == 'moss-cpu-fixture' || inputs.profile == 'moss-metal-fixture' || inputs.profile == 'llm-decoder-fixture' || inputs.profile == 'moss-cuda-unit' || inputs.profile == 'qwen4-cuda' || inputs.profile == 'qwen4-mlx' || inputs.profile == 'qwen4-reference' || inputs.profile == 'gemma4-cuda' || inputs.profile == 'gemma4-mlx' || inputs.profile == 'gemma4-reference' || inputs.profile == 'gemma4-verify-tiers-candle' || inputs.profile == 'gemma4-verify-tiers-mlx' || inputs.profile == 'eng16-chained-denoise-mlx' || inputs.profile == 'eng16-chained-denoise-cuda' || inputs.profile == 'dflash2-distill' || inputs.profile == 'candle-tp2-proof') &&
+    ${{ github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-quant-reference' &&
+        format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||
+        github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-training-reference' &&
+        format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||
+        github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-mlx-q8-retention' &&
+        format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||
+        github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-quant-native' &&
+        format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||
+        github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-draft-reference' &&
+        format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||
+        github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-adapter-reference' &&
+        format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||
+        github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-q8-diagnostic' &&
+        format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||
+        github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-native-training' &&
+        format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||
+        github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-draft-native' &&
+        format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||
+        github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-adapter-native' &&
+        format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||
+        github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-reference-variants' &&
+        format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||
+        github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-bf16-native' &&
+        format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||
+        github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-memory-terminal' &&
+        format('inference-glimmer-memory-{0}-{1}', github.run_id, github.run_attempt) ||
+        github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-pass-rules' &&
+        format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||
+        github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-nvfp4-lora-reference' &&
+        format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||
+        github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-nvfp4-lora-native' &&
+        format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||
+        github.event_name == 'workflow_dispatch' &&
+        (inputs.profile == 'model-inference-proofs' || inputs.profile == 'ios-selected-captures' || inputs.profile == 'ios-prequant' || inputs.profile == 'ios-simulator-sana' || inputs.profile == 'synthetic-w4a8-mlx' || inputs.profile == 'synthetic-w4a8-cuda' || inputs.profile == 'synthetic-w4a8-both' || inputs.profile == 'moss-edit-cuda' || inputs.profile == 'moss-edit-metal' || inputs.profile == 'moss-cpu-fixture' || inputs.profile == 'moss-metal-fixture' || inputs.profile == 'llm-decoder-fixture' || inputs.profile == 'moss-cuda-unit' || inputs.profile == 'qwen4-cuda' || inputs.profile == 'qwen4-mlx' || inputs.profile == 'qwen4-reference' || inputs.profile == 'gemma4-cuda' || inputs.profile == 'gemma4-mlx' || inputs.profile == 'gemma4-reference' || inputs.profile == 'gemma4-verify-tiers-candle' || inputs.profile == 'gemma4-verify-tiers-mlx' || inputs.profile == 'eng16-chained-denoise-mlx' || inputs.profile == 'eng16-chained-denoise-cuda' || inputs.profile == 'dflash2-distill' || inputs.profile == 'candle-tp2-proof' || inputs.profile == 'glimmer-bridge-mlx' || inputs.profile == 'glimmer-bridge-cuda' || inputs.profile == 'glimmer-q8') &&
         format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||
         github.event_name == 'workflow_dispatch' &&
         inputs.profile == 'qwen-image-2-1-lora-mlx' &&
@@ -389,6 +464,166 @@ jobs:
     uses: ./.github/workflows/moss-model-fixtures.yml
     with:
       lanes: ${{ inputs.profile }}
+
+  # The quantized reference workflow is called at the dispatched commit. This
+  # registered manual profile works even before the reusable file reaches main.
+  glimmer-quant-reference:
+    needs: validate-selection
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-quant-reference'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/glimmer-quant-reference.yml
+    with:
+      request: ${{ inputs.glimmer_quant_reference_request }}
+
+  glimmer-training-reference:
+    needs: validate-selection
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-training-reference'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/glimmer-training-reference.yml
+    with:
+      request: ${{ inputs.glimmer_training_reference_request }}
+
+  glimmer-mlx-q8-retention:
+    needs: validate-selection
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-mlx-q8-retention'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/glimmer-mlx-q8-retention.yml
+    with:
+      request: ${{ inputs.glimmer_qualification_request }}
+
+  glimmer-quant-native:
+    needs: validate-selection
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-quant-native'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/glimmer-quant-native.yml
+    with:
+      request: ${{ inputs.glimmer_quant_native_request }}
+
+  glimmer-draft-reference:
+    needs: validate-selection
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-draft-reference'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/glimmer-draft-reference.yml
+    with:
+      request: ${{ inputs.glimmer_draft_reference_request }}
+
+  glimmer-adapter-reference:
+    needs: validate-selection
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-adapter-reference'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/glimmer-adapter-reference.yml
+    with:
+      request: ${{ inputs.glimmer_qualification_request }}
+
+  glimmer-q8-diagnostic:
+    needs: validate-selection
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-q8-diagnostic'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/glimmer-q8-diagnostic.yml
+    with:
+      request: ${{ inputs.glimmer_qualification_request }}
+
+  glimmer-memory-terminal:
+    needs: validate-selection
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-memory-terminal'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/glimmer-memory-terminal.yml
+    with:
+      request: ${{ inputs.glimmer_qualification_request }}
+
+  glimmer-native-training:
+    needs: validate-selection
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-native-training'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/glimmer-native-training.yml
+    with:
+      request: ${{ inputs.glimmer_qualification_request }}
+
+  glimmer-draft-native:
+    needs: validate-selection
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-draft-native'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/glimmer-draft-native.yml
+    with:
+      request: ${{ inputs.glimmer_qualification_request }}
+
+  glimmer-adapter-native:
+    needs: validate-selection
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-adapter-native'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/glimmer-adapter-native.yml
+    with:
+      request: ${{ inputs.glimmer_qualification_request }}
+
+  glimmer-reference-variants:
+    needs: validate-selection
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-reference-variants'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/glimmer-reference-variants.yml
+    with:
+      request: ${{ inputs.glimmer_qualification_request }}
+
+  glimmer-bf16-native:
+    needs: validate-selection
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-bf16-native'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/glimmer-bf16-native.yml
+    with:
+      request: ${{ inputs.glimmer_qualification_request }}
+
+  glimmer-pass-rules:
+    needs: validate-selection
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-pass-rules'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/glimmer-pass-rules.yml
+    with:
+      request: ${{ inputs.glimmer_qualification_request }}
+
+  glimmer-nvfp4-lora-reference:
+    needs: validate-selection
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-nvfp4-lora-reference'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/glimmer-nvfp4-lora-reference.yml
+    with:
+      request: ${{ inputs.glimmer_qualification_request }}
+
+  glimmer-nvfp4-lora-native:
+    needs: validate-selection
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-nvfp4-lora-native'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/glimmer-nvfp4-lora-native.yml
+    with:
+      request: ${{ inputs.glimmer_qualification_request }}
 
   model-exhaustive-tests:
     needs: validate-selection
@@ -6487,3 +6722,211 @@ jobs:
           path: ${{ runner.temp }}/sw7049-eng16-cuda
           if-no-files-found: error
           retention-days: 14
+
+  # SW-F411 / DW-688: dedicated public consumer proof, explicitly bound before any native work.
+  glimmer-bridge-plan:
+    needs: validate-selection
+    if: github.event_name == 'workflow_dispatch' && (inputs.profile == 'glimmer-bridge-mlx' || inputs.profile == 'glimmer-bridge-cuda')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GLIMMER_BRIDGE_PROFILE: ${{ inputs.profile }}
+      GLIMMER_BRIDGE_REQUEST: ${{ inputs.glimmer_bridge_request }}
+    outputs:
+      devworks_sha: ${{ steps.binding.outputs.devworks_sha }}
+      plan_sha256: ${{ steps.plan.outputs.plan_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require exact request and workflow source before consumer checkout
+        id: binding
+        run: python3.12 -I scripts/ci/glimmer_bridge_proof.py request
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          repository: SceneWorks/DevWorks
+          ref: ${{ steps.binding.outputs.devworks_sha }}
+          path: bridge-devworks
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind exact consumer feature ancestry, Cargo sources, BF16 manifest and guard policy
+        id: plan
+        run: python3.12 -I scripts/ci/glimmer_bridge_proof.py plan
+
+  glimmer-bridge-mlx:
+    needs: glimmer-bridge-plan
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-bridge-mlx'
+    runs-on: [self-hosted, macOS, ARM64, rw-llm]
+    timeout-minutes: 360
+    env:
+      # Full-history checkout must start fresh on a persistent listener. The
+      # consumer is nested under this exact run-attempt source root.
+      GLIMMER_BRIDGE_CWD: ${{ format('glimmer-bridge-src-{0}-{1}', github.run_id, github.run_attempt) }}
+      GLIMMER_BRIDGE_PROFILE: ${{ inputs.profile }}
+      GLIMMER_BRIDGE_REQUEST: ${{ inputs.glimmer_bridge_request }}
+      GLIMMER_BRIDGE_PLAN_SHA256: ${{ needs.glimmer-bridge-plan.outputs.plan_sha256 }}
+      RUSTUP_TOOLCHAIN: '1.98.0'
+      CARGO_BUILD_JOBS: '4'
+      MACOSX_DEPLOYMENT_TARGET: '26.2'
+    steps:
+      - name: Check out isolated inference proof source
+        id: bridge_source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          path: ${{ env.GLIMMER_BRIDGE_CWD }}
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out isolated exact DevWorks candidate
+        id: bridge_consumer
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          repository: SceneWorks/DevWorks
+          ref: ${{ needs.glimmer-bridge-plan.outputs.devworks_sha }}
+          path: ${{ format('{0}/bridge-devworks', env.GLIMMER_BRIDGE_CWD) }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact hosted plan again before compilation or model provisioning
+        working-directory: ${{ env.GLIMMER_BRIDGE_CWD }}
+        run: python3.12 -I scripts/ci/glimmer_bridge_proof.py verify
+      - name: Select DevWorks pinned native Rust toolchain
+        working-directory: ${{ env.GLIMMER_BRIDGE_CWD }}
+        shell: bash
+        run: source scripts/ci/real-weights/glimmer-bridge-mlx/toolchain.sh
+      - name: Use the dev-host build slot
+        working-directory: ${{ env.GLIMMER_BRIDGE_CWD }}
+        shell: bash
+        run: source scripts/ci/real-weights/glimmer-bridge-mlx/dev-host-slot.sh
+      - name: Capture native MLX bridge under external guards
+        working-directory: ${{ env.GLIMMER_BRIDGE_CWD }}
+        shell: bash
+        env:
+          MODEL_PROOF_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: source scripts/ci/real-weights/glimmer-bridge-mlx/capture.sh
+      - name: Upload sanitized bridge diagnostics (raw logs retained locally)
+        if: always() && steps.bridge_source.outcome == 'success' && steps.bridge_consumer.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-bridge-mlx-diagnostic-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-bridge-mlx-${{ github.run_id }}-${{ github.run_attempt }}-diagnostic
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Upload accepted native MLX bridge verification
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-bridge-mlx-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-bridge-mlx-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 14
+
+  glimmer-bridge-cuda:
+    needs: glimmer-bridge-plan
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-bridge-cuda'
+    runs-on: [self-hosted, windows, cuda, real-weights]
+    timeout-minutes: 360
+    env:
+      # Full-history checkout must start fresh on a persistent listener. The
+      # consumer is nested under this exact run-attempt source root.
+      GLIMMER_BRIDGE_CWD: ${{ format('glimmer-bridge-src-{0}-{1}', github.run_id, github.run_attempt) }}
+      GLIMMER_BRIDGE_PROFILE: ${{ inputs.profile }}
+      GLIMMER_BRIDGE_REQUEST: ${{ inputs.glimmer_bridge_request }}
+      GLIMMER_BRIDGE_PLAN_SHA256: ${{ needs.glimmer-bridge-plan.outputs.plan_sha256 }}
+      RUSTUP_TOOLCHAIN: '1.98.0'
+      CARGO_BUILD_JOBS: '4'
+      CUDA_COMPUTE_CAP: '120'
+      CUDA_PATH: 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9'
+    steps:
+      - name: Check out isolated inference proof source
+        id: bridge_source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          path: ${{ env.GLIMMER_BRIDGE_CWD }}
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out isolated exact DevWorks candidate
+        id: bridge_consumer
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          repository: SceneWorks/DevWorks
+          ref: ${{ needs.glimmer-bridge-plan.outputs.devworks_sha }}
+          path: ${{ format('{0}/bridge-devworks', env.GLIMMER_BRIDGE_CWD) }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: "0.12.3"
+          enable-cache: false
+      - name: Install reviewed CPython 3.12 on Windows
+        working-directory: ${{ env.GLIMMER_BRIDGE_CWD }}
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-llm\install-reviewed-cpython-3-12.cmd
+      - name: Verify exact hosted plan again before compilation or model provisioning
+        working-directory: ${{ env.GLIMMER_BRIDGE_CWD }}
+        shell: cmd
+        run: '"%REVIEWED_PYTHON%" -I scripts\ci\glimmer_bridge_proof.py verify'
+      - name: Select DevWorks pinned native Rust toolchain
+        working-directory: ${{ env.GLIMMER_BRIDGE_CWD }}
+        shell: powershell
+        run: . ./scripts/ci/real-weights/glimmer-bridge-cuda/toolchain.ps1
+      - name: Use the dev-host build slot
+        working-directory: ${{ env.GLIMMER_BRIDGE_CWD }}
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1 -Project devworks -Worktree (Join-Path $PWD.Path "bridge-devworks")
+      - name: Capture native CUDA bridge under external guards
+        working-directory: ${{ env.GLIMMER_BRIDGE_CWD }}
+        shell: cmd
+        env:
+          MODEL_PROOF_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: call scripts\ci\real-weights\glimmer-bridge-cuda\capture.cmd
+      - name: Upload sanitized bridge diagnostics (raw logs retained locally)
+        if: always() && steps.bridge_source.outcome == 'success' && steps.bridge_consumer.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-bridge-cuda-diagnostic-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-bridge-cuda-${{ github.run_id }}-${{ github.run_attempt }}-diagnostic
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Upload accepted native CUDA bridge verification
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-bridge-cuda-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-bridge-cuda-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 14
+
+  # SW-7611. Native CPU packing only. Keep weights off the artifact service.
+  glimmer-q8:
+    needs: validate-selection
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-q8'
+    runs-on: ${{ fromJSON(toJSON(fromJSON(inputs.glimmer_q8_request).publish) == 'true' && '["self-hosted","macOS","ARM64","rw-llm","cv-validation"]' || '["self-hosted","macOS","ARM64","rw-llm"]') }}
+    timeout-minutes: 720
+    env:
+      GLIMMER_PROFILE: ${{ inputs.profile }}
+      GLIMMER_Q8_REQUEST: ${{ inputs.glimmer_q8_request }}
+      MODEL_PROOF_HUB_ROOT: ${{ vars.MLX_GEN_MODELS_ROOT }}
+      HF_HUB_DISABLE_XET: '1'
+      CARGO_BUILD_JOBS: '4'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Select the pinned Rust toolchain
+        run: rustc -vV && cargo -V
+      - name: Use the dev-host build slot
+        shell: bash
+        run: source scripts/ci/real-weights/glimmer-q8/dev-host-slot.sh
+      - name: Pack, verify and optionally publish Glimmer Q8
+        shell: bash
+        run: source scripts/ci/real-weights/glimmer-q8/prepare.sh
+      - name: Keep the pinned inventories and producer records
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-q8-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-q8-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 90

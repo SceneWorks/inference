@@ -335,7 +335,8 @@ fn a_read_outside_its_priced_load_group_is_refused() {
                 DSpineDraft::build(&source, cfg, None, &groups[1..], &Device::Cpu, DType::F32).err()
             }
             BlockDraftFormat::DFlash2 => {
-                DFlash2Draft::build(&source, cfg, None, &groups, &Device::Cpu, DType::F32).err()
+                DFlash2Draft::build(&source, cfg, None, &groups, &Device::Cpu, DType::F32, None)
+                    .err()
             }
         }
         .unwrap()
@@ -1157,4 +1158,194 @@ pub(crate) fn tiny_draft_damped_on(
         crate::device::compute_dtype(device),
     )
     .unwrap()
+}
+
+#[test]
+fn glimmer_official_metadata_refuses_generic_conversion() {
+    use core_llm::adapter::glimmer::Variant;
+    use core_llm::glimmer::draft::{DraftPlan, DraftTier};
+    use core_llm::DecodeBackend;
+    let raw = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../contracts/core-llm/src/glimmer/draft/nvfp4.json"
+    )))
+    .unwrap();
+    let plan = DraftPlan::new(
+        Variant::Nvfp4,
+        DecodeBackend::CandleCuda,
+        DraftTier::Nvfp4,
+        &raw,
+    )
+    .unwrap();
+    assert_eq!(
+        BlockDraft::glimmer_load_bytes(&plan).unwrap(),
+        plan.load_bytes() + crate::modelopt::glimmer::WORKSPACE_BYTES as u64
+    );
+    let source = DraftSource::Map(HashMap::new());
+    assert!(matches!(
+        BlockDraft::from_source(
+            &source,
+            plan.config().clone(),
+            Some(BlockDraftPrecision::Q8),
+            &Device::Cpu,
+            DType::F32
+        ),
+        Err(BlockDraftRefusal::Precision(_))
+    ));
+}
+
+#[test]
+fn glimmer_opmath_draft_rotation_rounds_only_after_split_half() -> Result<()> {
+    let x = Tensor::ones((1, 1, 1, 2), DType::BF16, &Device::Cpu)?;
+    let (s, c) = 0.5f32.sin_cos();
+    let cos = Tensor::full(c, (1, 1, 2), &Device::Cpu)?;
+    let sin = Tensor::full(s, (1, 1, 2), &Device::Cpu)?;
+    for (family, table, expected) in [
+        (
+            Some(core_llm::BlockDraftFamily::Glimmer),
+            DType::F32,
+            0.3984375,
+        ),
+        (None, DType::BF16, 205. / 512.),
+    ] {
+        let y = DraftLayer::rotate(family, &x, &cos.to_dtype(table)?, &sin.to_dtype(table)?)?;
+        assert_eq!(y.dtype(), DType::BF16);
+        assert_eq!(
+            y.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?[0],
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn glimmer_opmath_draft_silu_rounds_once() -> Result<()> {
+    let gate = Tensor::new(&[0.75f32, -2.], &Device::Cpu)?.to_dtype(DType::BF16)?;
+    let activated = DraftLayer::activate_gate(Some(core_llm::BlockDraftFamily::Glimmer), &gate)?;
+    assert_eq!(activated.dtype(), DType::BF16);
+    // Rounding each intermediate would give [0.51171875, -0.2392578125].
+    assert_eq!(
+        activated.to_dtype(DType::F32)?.to_vec1::<f32>()?,
+        [0.5078125, -0.23828125]
+    );
+    Ok(())
+}
+
+/// SW-7679: binding an official BF16 or NVFP4 draft widens both kernel projections of every layer;
+/// the INT4 draft and every other DFlash2 draft keep the plain matmul.
+#[test]
+fn glimmer_only_bf16_and_nvfp4_drafts_widen_their_kernel_projections() {
+    use core_llm::glimmer::draft::DraftTier;
+    let mut draft = tiny_draft(BlockDraftFormat::DFlash2, None);
+    let widened = |draft: &BlockDraft| -> Vec<bool> {
+        let BlockDraft::DFlash2(d) = draft else {
+            panic!("expected the DFlash2 fixture")
+        };
+        d.layers
+            .iter()
+            .flat_map(|l| [l.attention_conv.fp32, l.mlp_conv.fp32])
+            .collect()
+    };
+    assert_eq!(widened(&draft), [false; 4], "a draft outside Glimmer");
+    for (tier, expected) in [
+        (DraftTier::Bf16, true),
+        (DraftTier::Int4, false),
+        (DraftTier::Nvfp4, true),
+    ] {
+        draft.set_glimmer_tier_for_test(tier);
+        assert_eq!(widened(&draft), [expected; 4], "{tier:?}");
+    }
+}
+
+#[test]
+fn glimmer_draft_graph_capture_refusal_keeps_eager_static_ring() {
+    // Both append and block call the same selection gate. A ring remains
+    // eligible for eager execution even when capture pools are unqualified.
+    assert!(!dflash_capture_allowed(true, true));
+    assert!(!dflash_capture_allowed(true, false));
+    assert_eq!(
+        dflash_graph_refusal(true),
+        Some("Glimmer official draft CUDA graph pools are not memory-qualified")
+    );
+    assert!(dflash_capture_allowed(false, true));
+    assert!(!dflash_capture_allowed(false, false));
+    assert_eq!(dflash_graph_refusal(false), None);
+}
+
+/// Row counts of the products a [`leading_columns`] operand was asked for.
+pub(crate) type ProductRows = std::sync::Arc<std::sync::Mutex<Vec<usize>>>;
+
+/// An operand without weights: it notes its row count and keeps its input's first columns.
+pub(crate) fn leading_columns((out, input): (usize, usize), rows: &ProductRows) -> Projection {
+    struct Leading((usize, usize), ProductRows);
+    impl candle_nn::linear::NativeLinearWeight for Leading {
+        fn forward(&self, x: &Tensor, _: Option<&Tensor>) -> candle_core::Result<Tensor> {
+            let dim = x.rank() - 1;
+            assert_eq!(x.dim(dim)?, self.0 .1);
+            self.1.lock().unwrap().push(x.dim(dim - 1)?);
+            x.narrow(dim, 0, self.0 .0)?.contiguous()
+        }
+        fn dense_weight(&self) -> candle_core::Result<Tensor> {
+            unreachable!()
+        }
+        fn format_id(&self) -> &'static str {
+            "glimmer-q8-0-w8a16"
+        }
+        fn resident_bytes(&self) -> u64 {
+            0
+        }
+        fn dims(&self) -> (usize, usize) {
+            self.0
+        }
+        fn device(&self) -> &Device {
+            &Device::Cpu
+        }
+    }
+    let op = std::sync::Arc::new(Leading((out, input), rows.clone()));
+    Projection::from_native(candle_nn::Linear::from_native(op, None)).unwrap()
+}
+
+/// The tiny DFlash2 draft with a `window`-row window, whose context side runs on
+/// [`leading_columns`]; `rows` notes the row count of each context append.
+pub(crate) fn context_recorder_draft(window: usize, rows: &ProductRows) -> BlockDraft {
+    let mut cfg = tiny_config(BlockDraftFormat::DFlash2);
+    cfg.sliding_window = Some(window);
+    recording(tiny_draft_on(cfg, None, &Device::Cpu), rows)
+}
+
+/// The same for the first five layers of the full-width Glimmer decoder, with the window and the
+/// K/V heads of its draft. Its other weights are zeros, since only the context side runs.
+#[cfg(feature = "cuda")]
+pub(crate) fn full_width_context_recorder_draft(device: &Device) -> BlockDraft {
+    let mut cfg = tiny_config(BlockDraftFormat::DFlash2);
+    cfg.sliding_window = Some(core_llm::glimmer::SLIDING_WINDOW);
+    cfg.hidden_size = core_llm::glimmer::HIDDEN_SIZE;
+    cfg.head_dim = core_llm::glimmer::HEAD_DIM;
+    cfg.num_attention_heads = 8;
+    cfg.num_key_value_heads = 8;
+    cfg.target_layer_ids = (0..5).collect();
+    let dtype = crate::device::compute_dtype(device);
+    let tensors = cfg.tensors().into_iter().map(|(name, shape)| {
+        let norm = name.ends_with("norm.weight") || name.ends_with("layernorm.weight");
+        let make = if norm { Tensor::ones } else { Tensor::zeros };
+        (name, make(shape, dtype, &Device::Cpu).unwrap())
+    });
+    let source = DraftSource::Map(tensors.collect());
+    let draft = BlockDraft::from_source(&source, cfg, None, device, dtype).unwrap();
+    recording(draft, &ProductRows::default())
+}
+
+/// `draft` with a context side that runs on [`leading_columns`].
+fn recording(mut draft: BlockDraft, rows: &ProductRows) -> BlockDraft {
+    let BlockDraft::DFlash2(d) = &mut draft else {
+        panic!("expected the DFlash2 fixture")
+    };
+    let (hidden, taps) = (d.body.cfg.hidden_size, d.body.cfg.tap_width());
+    let side = d.body.cfg.num_key_value_heads * d.body.cfg.head_dim;
+    d.body.fc = leading_columns((hidden, taps), rows);
+    for layer in &mut d.layers {
+        layer.body.k_proj = leading_columns((side, hidden), &ProductRows::default());
+        layer.body.v_proj = leading_columns((side, hidden), &ProductRows::default());
+    }
+    draft
 }

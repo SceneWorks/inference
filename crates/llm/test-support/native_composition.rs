@@ -232,6 +232,7 @@ fn native_reasoning_json_stop_and_timing_routes() {
                             if let StreamEvent::Token { text, channel, .. } = event {
                                 match channel {
                                     Channel::Content => content.push_str(&text),
+                                    Channel::Commentary => panic!("unexpected Qwen commentary"),
                                     Channel::Thinking => thinking.push_str(&text),
                                 }
                             }

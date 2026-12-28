@@ -665,6 +665,8 @@ pub fn svg_text_output(
         kv_cache: Some(crate::KvCacheReport::without_table_family(
             request.kv_compression,
         )),
+        commentary: None,
+        assistant_messages: Vec::new(),
         policy_trace: None,
     })
 }
@@ -766,6 +768,9 @@ pub mod starvector_8b {
                 tree_verify: None,
                 prefix_checkpoints: None,
                 supports_lora_adapter: false,
+                supports_developer: false,
+                supports_commentary: false,
+                always_on_reasoning: false,
                 image_soft_token_budgets: Vec::new(),
             },
         }

@@ -171,6 +171,7 @@ mod tests {
             "flux3_fp8_rowwise_quantize_f32",
             "flux3_fp8_rowwise_epilogue",
             "flux3_nvfp4_static_pack_f32",
+            "modelopt_nvfp4_static_pack_f32",
         ] {
             assert!(
                 FLUX3_QUANT_SRC
@@ -179,6 +180,91 @@ mod tests {
                 "{entry}"
             );
         }
+    }
+
+    #[test]
+    fn modelopt_static_activation_midpoints_and_scale_order() {
+        use crate::cublaslt::modelopt_static_reciprocal;
+        // Powers of two isolate rounding boundaries from the hardware
+        // rcp.approx.ftz error. vLLM db427dc2 packs even K in the low nibble.
+        let input = 2f32.powi(-32);
+        let inv = modelopt_static_reciprocal(input, 0.25).unwrap();
+        assert_eq!(inv, 2f32.powi(32));
+        let sf = |max: f32| crate::e4m3_from_f32(inv * (max * 6f32.recip()));
+        assert_eq!(sf(0.), 0);
+        assert_eq!(sf(input * 6. * 1.0625), 0x38);
+        assert_eq!(sf(input * 6. * 1.1875), 0x3a);
+        assert_eq!(sf(input * 6. / 1024.), 0);
+        assert_eq!(sf(input * 6. * 512.), 0x7e);
+        let factor = (crate::e4m3_to_f32(sf(input * 6.)) * inv.recip()).recip();
+        for (magnitude, even) in [
+            (0.25, 0),
+            (0.75, 2),
+            (1.25, 2),
+            (1.75, 4),
+            (2.5, 4),
+            (3.5, 6),
+            (5., 6),
+            (6., 7),
+        ] {
+            let x = magnitude * input * factor;
+            assert_eq!(e2m1_code(x), even);
+            assert_eq!(e2m1_code(-x), even | 8);
+        }
+        for invalid in [0., -1., f32::NAN, f32::INFINITY, f32::from_bits(1)] {
+            assert!(modelopt_static_reciprocal(invalid, 1.).is_err());
+            assert!(modelopt_static_reciprocal(1., invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn modelopt_static_non_power_of_two_midpoints() {
+        use crate::cublaslt::modelopt_static_reciprocal;
+
+        // Synthetic calibrated multiplier; both amax and test elements are
+        // exactly representable BF16. This block crosses genuine E2M1 ties
+        // even though its E4M3 scale byte does not depend on reciprocal error.
+        let input = 17f32 / 384.;
+        let inv = modelopt_static_reciprocal(input, 0.25).unwrap();
+        let amax = 102f32 / 256.;
+        let sf = (amax * 6f32.recip()) * inv;
+        let code = crate::e4m3_from_f32(sf);
+        assert_eq!(code, 0x3c); // 1.5
+        let divisor = crate::e4m3_to_f32(code) * inv.recip();
+        assert_eq!(divisor, 17f32 / 256.);
+        let factor = divisor.recip();
+        let one_ulp_lower = f32::from_bits(factor.to_bits() - 1);
+        for (value, midpoint, even, below) in [
+            (51f32 / 1024., 0.75, 2, 1),
+            (-119f32 / 1024., -1.75, 12, 11),
+        ] {
+            assert_eq!(value.to_bits() & 0xffff, 0);
+            assert_eq!(value * factor, midpoint);
+            assert_eq!(e2m1_code(value * factor), even);
+            assert_eq!(e2m1_code(value * one_ulp_lower), below);
+        }
+    }
+
+    #[test]
+    fn modelopt_static_kernel_keeps_cache_reciprocal_separate() {
+        let source = FLUX3_QUANT_SRC.src;
+        let (_, after_static_factor) = source
+            .split_once("float modelopt_static_block_factor(")
+            .unwrap();
+        let (static_factor, _) = after_static_factor.split_once("// KV stores").unwrap();
+        assert!(static_factor.contains("__frcp_rn") && static_factor.contains("__fmul_rn"));
+        assert!(!static_factor.contains("modelopt_rcp("));
+        let (_, after_unit) = source
+            .split_once("void modelopt_nvfp4_unit_pack_bf16(")
+            .unwrap();
+        let (unit_pack, static_pack) = after_unit
+            .split_once("void modelopt_nvfp4_static_pack_f32(")
+            .unwrap();
+        let (static_pack, _) = static_pack.split_once("#endif").unwrap();
+        assert!(unit_pack.contains("modelopt_block_factor(amax, 1.f, code)"));
+        assert!(static_pack.contains("modelopt_static_block_factor(amax, inverse_global, code)"));
+        assert!(static_pack.contains("f3_e2m1_code(__fmul_rn(in[2*j], factor))"));
+        assert!(static_pack.contains("f3_e2m1_code(__fmul_rn(in[2*j+1], factor))"));
     }
 
     #[test]

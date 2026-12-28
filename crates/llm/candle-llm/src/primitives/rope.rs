@@ -17,6 +17,24 @@ impl Rope {
         Self(candle_layers::rope::LlmRope::standard(head_dim, theta))
     }
 
+    pub(crate) fn glimmer(dim: usize, theta: f32, device: &Device) -> Result<Self> {
+        if dim == 0 || !dim.is_multiple_of(2) || !theta.is_finite() || theta <= 0. {
+            return Err(crate::error::Error::Config(
+                "invalid Glimmer RoPE geometry".into(),
+            ));
+        }
+        // The Glimmer reference uses a float32 CUDA power, then a reciprocal.
+        // A one-ULP host powf difference grows with absolute position. Compute
+        // these 64 (text) or 24 (vision axis) values once on the model device.
+        // Candle's tensor-exponent pow uses exp/log; scalar powf uses powf.
+        let base = Tensor::new(&[theta], device)?;
+        let powers = glimmer_exponents(dim)
+            .map(|exponent| base.powf(f64::from(exponent)))
+            .collect::<candle_core::Result<Vec<_>>>()?;
+        let inv = Tensor::cat(&powers, 0)?.recip()?.to_vec1::<f32>()?;
+        Ok(Self::scaled_neox(inv, 1.))
+    }
+
     pub fn partial(rotary_dim: i32, theta: f32, interleaved: bool) -> Self {
         Self(candle_layers::rope::LlmRope::partial(
             rotary_dim,
@@ -166,6 +184,18 @@ pub fn rms_norm_rope(
     )?)
 }
 
+// torch.arange(0, dim, 2, float32) / dim on CUDA scales by the
+// rounded reciprocal of the scalar denominator. This matters for dim 48.
+fn glimmer_exponents(dim: usize) -> impl Iterator<Item = f32> {
+    let scale = (dim as f32).recip();
+    (0..dim).step_by(2).map(move |lane| lane as f32 * scale)
+}
+
+/// Glimmer rotates the normalized rows in FP32 and narrows only the result.
+pub(crate) fn apply_glimmer_rope(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
+    Ok(apply_rope(&x.to_dtype(DType::F32)?, cos, sin, false)?.to_dtype(x.dtype())?)
+}
+
 /// Apply rotary embeddings to `[batch, seq, heads, head_dim]` (delegated to
 /// [`candle_layers::rope::apply_rope_llm`]).
 pub fn apply_rope(x: &Tensor, cos: &Tensor, sin: &Tensor, interleaved: bool) -> Result<Tensor> {
@@ -187,6 +217,36 @@ mod training_precision_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glimmer_positive_power_then_reciprocal_preserves_axis_geometry() -> Result<()> {
+        for (dim, theta) in [(128, 500000f32), (48, 10000f32)] {
+            let rope = Rope::glimmer(dim, theta, &Device::Cpu)?;
+            assert_eq!(rope.dim(), dim);
+            assert!(!rope.interleaved());
+            for (i, value) in rope.inv_freq().iter().enumerate() {
+                let e = (2 * i) as f32 * (dim as f32).recip();
+                assert_eq!(*value, theta.powf(e).recip());
+            }
+        }
+        let e = glimmer_exponents(48).nth(5).unwrap();
+        assert_eq!(e.to_bits(), 0x3e55_5556);
+        assert_ne!(e, 10f32 / 48.);
+        Ok(())
+    }
+
+    #[test]
+    fn glimmer_rotation_distinguishes_adjacent_powers() {
+        // A synthetic split-half pair [1, 1]. Moving the rounded power by
+        // one ULP can change the final BF16 bin without changing the pair.
+        let bf = |v| half::bf16::from_f32(v).to_f32();
+        let rotate = |power: f32| {
+            let angle = 293f32 * power.recip();
+            bf(angle.cos() - angle.sin())
+        };
+        assert_eq!(rotate(4.), 0.29296875);
+        assert_eq!(rotate(f32::from_bits(4f32.to_bits() + 1)), 149. / 512.);
+    }
 
     #[test]
     fn standard_inv_freq_matches_formula() {

@@ -369,6 +369,44 @@ fn an_eager_block_draft_route_prices_its_tapped_rows() {
     );
 }
 
+/// SW-7679: a request beside an official BF16 or NVFP4 Glimmer draft holds one widened kernel
+/// projection (its FP32 weight, input and product); beside INT4 or any other draft it holds none.
+#[test]
+fn a_request_prices_the_one_widened_glimmer_kernel_projection() {
+    use core_llm::glimmer::draft::DraftTier;
+    let dir = draft_dir(&dflash2_config_json(), true);
+    let mut provider = hybrid_provider(tiny_target());
+    provider.attach_draft(&spec(&dir, None), &Device::Cpu, None);
+    let route = DecodeRoute::Engine {
+        proposer: ProposerKind::BlockDraft,
+        drafts: 3,
+    };
+    let price = |p: &LlamaProvider, new| {
+        (
+            p.draft_bytes(route, 12, new).unwrap(),
+            p.request_bytes(route, 12, new, 0).unwrap(),
+        )
+    };
+    // The tiny projection is 16 x 64, over a block of at most 6 rows.
+    for (new, rows) in [(1u32, 2u64), (16, 6)] {
+        let _graphs = crate::decode::cuda_graphs_scope(Some(false));
+        let plain = price(&provider, new);
+        for (tier, extra) in [
+            (DraftTier::Bf16, 4 * (16 * 64 + rows * (16 + 64))),
+            (DraftTier::Nvfp4, 4 * (16 * 64 + rows * (16 + 64))),
+            (DraftTier::Int4, 0),
+        ] {
+            let block = provider.block_draft.as_mut().unwrap();
+            block.model.set_glimmer_tier_for_test(tier);
+            assert_eq!(
+                price(&provider, new),
+                (plain.0 + extra, plain.1 + extra),
+                "{tier:?} {new}"
+            );
+        }
+    }
+}
+
 /// The draft's request and a block-draft tree are priced at the target's real compute dtype: an
 /// f32 target (Candle's CPU) holds exactly twice a bf16 target's tapped rows — the eager verify
 /// and prompt-window taps beside the target ([`block_draft_request_bytes`]) and every tree row's

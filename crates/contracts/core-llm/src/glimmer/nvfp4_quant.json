@@ -1,0 +1,77 @@
+{
+  "quant_method": "modelopt",
+  "quant_algo": "MIXED_PRECISION",
+  "kv_cache_quant_algo": null,
+  "exclude_modules": [
+    "model.vision_tower.patch_embedder.patch_embedding",
+    "model.vision_adapter.fc1",
+    "model.vision_adapter.fc2",
+    "model.vision_projection"
+  ],
+  "quantized_layers": {
+    "model.language_model.layers.{}.mlp.gate_proj": {
+      "quant_algo": "NVFP4",
+      "group_size": 16
+    },
+    "model.language_model.layers.{}.mlp.up_proj": {
+      "quant_algo": "NVFP4",
+      "group_size": 16
+    },
+    "model.language_model.layers.{}.mlp.down_proj": {
+      "quant_algo": "NVFP4",
+      "group_size": 16
+    },
+    "model.vision_tower.layers.{}.attn.q_proj": {
+      "quant_algo": "MXFP8",
+      "group_size": 32
+    },
+    "model.vision_tower.layers.{}.attn.k_proj": {
+      "quant_algo": "MXFP8",
+      "group_size": 32
+    },
+    "model.vision_tower.layers.{}.attn.v_proj": {
+      "quant_algo": "MXFP8",
+      "group_size": 32
+    },
+    "model.vision_tower.layers.{}.attn.proj": {
+      "quant_algo": "MXFP8",
+      "group_size": 32
+    },
+    "model.vision_tower.layers.{}.mlp.fc1": {
+      "quant_algo": "W4A16_NVFP4",
+      "group_size": 16
+    },
+    "model.vision_tower.layers.{}.mlp.fc2": {
+      "quant_algo": "MXFP8",
+      "group_size": 32
+    },
+    "model.language_model.embed_tokens": {
+      "quant_algo": "W4A16_NVFP4",
+      "group_size": 16
+    },
+    "lm_head": {
+      "quant_algo": "W4A16_NVFP4",
+      "group_size": 16
+    },
+    "model.language_model.layers.{}.self_attn.o_proj": {
+      "quant_algo": "W4A16_NVFP4",
+      "group_size": 16
+    },
+    "model.language_model.layers.{}.self_attn.q_proj": {
+      "quant_algo": "W4A16_NVFP4",
+      "group_size": 16
+    },
+    "model.language_model.layers.{}.self_attn.k_proj": {
+      "quant_algo": "W4A16_NVFP4",
+      "group_size": 16
+    },
+    "model.language_model.layers.{}.self_attn.v_proj": {
+      "quant_algo": "W4A16_NVFP4",
+      "group_size": 16
+    },
+    "model.language_model.layers.{}.self_attn.gate_proj": {
+      "quant_algo": "W4A16_NVFP4",
+      "group_size": 16
+    }
+  }
+}

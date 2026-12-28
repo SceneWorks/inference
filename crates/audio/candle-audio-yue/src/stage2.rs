@@ -146,17 +146,8 @@ fn effective_cuda_graph_budget(
     }
     let override_bytes = operational_memory_override().ok().flatten();
     #[cfg(feature = "cuda")]
-    let live_free: Option<u64> = if device.is_cuda() {
-        device.as_cuda_device().ok().and_then(|d| {
-            let stream = d.cuda_stream();
-            let context = stream.context();
-            context.bind_to_thread().ok()?;
-            let (free, _total) = context.mem_get_info().ok()?;
-            Some(free as u64)
-        })
-    } else {
-        None
-    };
+    let live_free =
+        candle_audio::candle_layers::cuda_mempool::device_memory(device).map(|m| m.usable);
     #[cfg(not(feature = "cuda"))]
     let live_free: Option<u64> = {
         let _ = device;

@@ -18,6 +18,7 @@
 //!   `admit_qwen_training_before_load`) enforcing bf16-base-only training and refusing insufficient
 //!   memory BEFORE any weights are loaded.
 
+pub mod glimmer;
 pub mod grpo;
 pub mod supervised;
 
@@ -91,7 +92,7 @@ pub enum QwenTrainingError {
     Contract(#[from] TrainingContractError),
 
     #[error(
-        "insufficient memory for Qwen training before weight load: required {required_bytes} bytes \
+        "insufficient memory for MLX training before weight load: required {required_bytes} bytes \
          (base={base_weights_bytes}, lora={lora_params_bytes}, grads={lora_grads_bytes}, \
          optimizer={optimizer_state_bytes}, activations={activation_working_set_bytes}, \
          reserve={runtime_reserve_bytes}) exceeds effective budget {effective_budget_bytes} bytes"
@@ -123,6 +124,21 @@ pub enum QwenTrainingError {
 
     #[error("mlx training backend error: {0}")]
     Backend(#[from] Error),
+}
+
+/// Convert typed, locally requested cancellation into a stopped step.
+/// Concurrent source/validation errors must still reach the caller.
+fn completed_work<T>(
+    result: Result<T, QwenTrainingError>,
+    cancel: &core_llm::training::TrainingCancelFlag,
+) -> Result<Option<T>, QwenTrainingError> {
+    match result {
+        Err(
+            QwenTrainingError::Contract(TrainingContractError::Cancelled { .. })
+            | QwenTrainingError::Backend(Error::Canceled),
+        ) if cancel.is_cancelled() => Ok(None),
+        other => other.map(Some),
+    }
 }
 
 impl From<mlx_rs::error::Exception> for QwenTrainingError {
@@ -172,9 +188,9 @@ pub struct QwenTrainingMemoryBreakdown {
 
 /// One resolved `(layer, QwenLoraProjection)` LoRA target with exact PEFT 0.22 keys and shapes.
 #[derive(Clone, Debug, PartialEq)]
-pub struct QwenLoraTargetEntry {
+pub struct QwenLoraTargetEntry<P = QwenLoraProjection> {
     pub layer: usize,
-    pub projection: QwenLoraProjection,
+    pub projection: P,
     pub rank: u32,
     pub alpha: f64,
     pub scale: f32,
@@ -187,7 +203,7 @@ pub struct QwenLoraTargetEntry {
     pub lora_b_key: Rc<str>,
 }
 
-impl QwenLoraTargetEntry {
+impl<P> QwenLoraTargetEntry<P> {
     /// Expected `lora_A` shape (`[packed_rank, in_features]`).
     pub fn lora_a_shape(&self) -> [i32; 2] {
         [self.packed_rank as i32, self.in_features as i32]
@@ -213,12 +229,12 @@ impl QwenLoraTargetEntry {
 /// Resolved, validated LoRA target plan binding `NativeTrainingJobSpec` / `LoraTrainingSpec` to a
 /// concrete Qwen4 or Qwen3.8 geometry.
 #[derive(Clone, Debug)]
-pub struct QwenLoraTargetPlan {
+pub struct QwenLoraTargetPlan<P = QwenLoraProjection, G = QwenAdapterGeometry> {
     pub family: TrainingBaseFamily,
-    pub geometry: QwenAdapterGeometry,
+    pub geometry: G,
     pub init_seed: u64,
     pub use_rslora: bool,
-    entries: Vec<QwenLoraTargetEntry>,
+    entries: Vec<QwenLoraTargetEntry<P>>,
     per_layer: Vec<Vec<usize>>,
     key_index: HashMap<Rc<str>, (usize, bool)>,
 }
@@ -241,6 +257,11 @@ impl QwenLoraTargetPlan {
     ) -> Result<Self, QwenTrainingError> {
         lora.validate(family)?;
         match family {
+            TrainingBaseFamily::Glimmer => {
+                return Err(QwenTrainingError::Unsupported {
+                    reason: "Glimmer cannot use the Qwen trainer".into(),
+                })
+            }
             TrainingBaseFamily::Qwen4Moe => {
                 if geometry.num_experts == 0 || geometry.model_type != "qwen4_moe_text" {
                     return Err(QwenTrainingError::Unsupported {
@@ -266,6 +287,24 @@ impl QwenLoraTargetPlan {
         }
 
         let resolved = lora.resolve_target_specs_for_geometry(family, geometry)?;
+        Self::from_targets(
+            family,
+            lora,
+            geometry.clone(),
+            geometry.num_hidden_layers,
+            resolved,
+        )
+    }
+}
+
+impl<P: Copy, G> QwenLoraTargetPlan<P, G> {
+    fn from_targets(
+        family: TrainingBaseFamily,
+        lora: &LoraTrainingSpec,
+        geometry: G,
+        layers: usize,
+        resolved: Vec<core_llm::training::ResolvedTrainingTarget<P>>,
+    ) -> Result<Self, QwenTrainingError> {
         if resolved.is_empty() {
             return Err(QwenTrainingError::Unsupported {
                 reason: "resolved LoRA target set is empty for this model geometry".to_string(),
@@ -273,7 +312,7 @@ impl QwenLoraTargetPlan {
         }
 
         let mut entries = Vec::with_capacity(resolved.len());
-        let mut per_layer = vec![Vec::new(); geometry.num_hidden_layers];
+        let mut per_layer = vec![Vec::new(); layers];
         let mut key_index = HashMap::with_capacity(resolved.len() * 2);
 
         for target in resolved {
@@ -301,7 +340,7 @@ impl QwenLoraTargetPlan {
 
         Ok(Self {
             family,
-            geometry: geometry.clone(),
+            geometry,
             init_seed: lora.init_seed,
             use_rslora: lora.use_rslora,
             entries,
@@ -311,7 +350,7 @@ impl QwenLoraTargetPlan {
     }
 
     /// All resolved target entries in canonical `(layer, projection)` order.
-    pub fn entries(&self) -> &[QwenLoraTargetEntry] {
+    pub fn entries(&self) -> &[QwenLoraTargetEntry<P>] {
         &self.entries
     }
 
@@ -454,7 +493,7 @@ impl QwenLoraTargetPlan {
         &self,
         params: &QwenLoraParams,
         export_dtype: SafetensorsDType,
-    ) -> Result<Vec<PeftTensorPayload>, QwenTrainingError> {
+    ) -> Result<Vec<PeftTensorPayload<P>>, QwenTrainingError> {
         self.validate_params(params)?;
         let mut payloads = Vec::with_capacity(self.entries.len());
         for entry in &self.entries {
@@ -971,6 +1010,12 @@ pub fn admit_qwen_training_before_load(
         seq_len,
         available_memory_bytes,
     )?;
+    admit(breakdown)
+}
+
+fn admit(
+    breakdown: QwenTrainingMemoryBreakdown,
+) -> Result<QwenTrainingMemoryBreakdown, QwenTrainingError> {
     if breakdown.total_required_bytes > breakdown.effective_budget_bytes {
         return Err(QwenTrainingError::InsufficientMemory {
             required_bytes: breakdown.total_required_bytes,
@@ -1251,32 +1296,8 @@ impl<'a> QwenTrainingSession<'a> {
         max_elems_per_end: usize,
     ) -> Result<String, QwenTrainingError> {
         let arrays = self.collect_frozen_base_arrays()?;
-        let cap = i32::try_from(max_elems_per_end.max(1)).unwrap_or(i32::MAX);
         let mut hasher = Sha256::new();
-        hasher.update((arrays.len() as u64).to_le_bytes());
-        for arr in &arrays {
-            hasher.update((arr.ndim() as u64).to_le_bytes());
-            for &dim in arr.shape() {
-                hasher.update((dim as i64).to_le_bytes());
-            }
-            hasher.update([dtype_tag(arr.dtype())]);
-            let flat = arr.flatten(None, None)?;
-            let total = flat.shape()[0];
-            hasher.update((total as i64).to_le_bytes());
-            if total > cap.saturating_mul(2) {
-                let head = contiguous(&flat.try_index(..cap)?)?;
-                let tail = contiguous(&flat.try_index((total - cap)..total)?)?;
-                MlxExecPolicy::new()
-                    .materialize_all([&head, &tail])
-                    .map_err(Error::from)?;
-                hash_array_raw_bytes(&head, &mut hasher)?;
-                hash_array_raw_bytes(&tail, &mut hasher)?;
-            } else {
-                let c = contiguous(&flat)?;
-                MlxExecPolicy::new().materialize(&c).map_err(Error::from)?;
-                hash_array_raw_bytes(&c, &mut hasher)?;
-            }
-        }
+        hash_sampled_arrays(&arrays, max_elems_per_end, &mut hasher)?;
         Ok(format!("sha256:{:x}", hasher.finalize()))
     }
 
@@ -1379,16 +1400,6 @@ impl<'a> QwenTrainingSession<'a> {
             overlay.insert(entry, a, b)?;
         }
         Ok(overlay)
-    }
-
-    fn tail_masked_ce_loss(
-        &self,
-        h_last: &Array,
-        validated: &ValidatedBatch,
-    ) -> Result<Array, QwenTrainingError> {
-        let normed = self.model.output_norm(h_last)?;
-        let logits = self.model.language_head()?.forward(&normed)?;
-        masked_cross_entropy_loss(&logits, &validated.target_ids_arr, &validated.loss_mask_arr)
     }
 
     /// Whole-graph `keyed_value_and_grad` across all layers (uncheckpointed).
@@ -1497,79 +1508,33 @@ impl<'a> QwenTrainingSession<'a> {
     fn backward_layers_checkpointed(
         &self,
         layers: &[DecoderLayer],
-        mut saved: Vec<Array>,
+        saved: Vec<Array>,
         cos: &Array,
         sin: &Array,
         lookup_rows: &[(usize, Array)],
         params: &QwenLoraParams,
-        mut cotangent: Array,
+        cotangent: Array,
     ) -> Result<QwenLoraParams, QwenTrainingError> {
-        let mut out_grads: QwenLoraParams = HashMap::with_capacity(params.len());
-        for layer_idx in (0..layers.len()).rev() {
-            let h_in = saved.pop().expect("saved contains h_l");
-            let entry_indices = self.plan.layer_entry_indices(layer_idx);
-            let mut primals = Vec::with_capacity(1 + entry_indices.len() * 2);
-            primals.push(h_in);
-            for &entry_idx in entry_indices {
-                let entry = &self.plan.entries[entry_idx];
-                primals.push(params[&entry.lora_a_key].clone());
-                primals.push(params[&entry.lora_b_key].clone());
-            }
-
-            let layer = &layers[layer_idx];
-            let (_, grads) = fallible_vjp(
-                |xs: &[Array]| -> MlxResult<Vec<Array>> {
-                    let mut overlay = LayerLoraOverlay::default();
-                    for (slot, &entry_idx) in entry_indices.iter().enumerate() {
-                        let entry = &self.plan.entries[entry_idx];
-                        let a = &xs[1 + slot * 2];
-                        let b = &xs[1 + slot * 2 + 1];
-                        overlay.insert(entry, a, b).map_err(mlx_err)?;
-                    }
-                    let out = self
-                        .run_one_layer(layer_idx, layer, &xs[0], cos, sin, lookup_rows, &overlay)
-                        .map_err(mlx_err)?;
-                    Ok(vec![out])
-                },
-                &primals,
-                std::slice::from_ref(&cotangent),
-            )?;
-
-            let mut grad_iter = grads.into_iter();
-            let next_cotangent = grad_iter.next().ok_or_else(|| {
-                QwenTrainingError::Backend(Error::Msg(format!(
-                    "qwen training: layer {layer_idx} vjp returned no input cotangent"
-                )))
-            })?;
-            let mut layer_grads = Vec::with_capacity(entry_indices.len() * 2);
-            for &entry_idx in entry_indices {
-                let entry = &self.plan.entries[entry_idx];
-                let ga = grad_iter.next().ok_or_else(|| {
-                    QwenTrainingError::Backend(Error::Msg(format!(
-                        "qwen training: missing grad for `{}`",
-                        entry.lora_a_key
-                    )))
-                })?;
-                let gb = grad_iter.next().ok_or_else(|| {
-                    QwenTrainingError::Backend(Error::Msg(format!(
-                        "qwen training: missing grad for `{}`",
-                        entry.lora_b_key
-                    )))
-                })?;
-                layer_grads.push((Rc::clone(&entry.lora_a_key), ga));
-                layer_grads.push((Rc::clone(&entry.lora_b_key), gb));
-            }
-            let mut to_eval: Vec<&Array> = layer_grads.iter().map(|(_, g)| g).collect();
-            if layer_idx > 0 {
-                to_eval.push(&next_cotangent);
-            }
-            MlxExecPolicy::new()
-                .materialize_all(to_eval)
-                .map_err(Error::from)?;
-            cotangent = next_cotangent;
-            out_grads.extend(layer_grads);
-        }
-        Ok(out_grads)
+        backward_recomputed(
+            &self.plan,
+            saved,
+            params,
+            cotangent,
+            |i| Ok(&layers[i]),
+            |layer_idx, layer, entry_indices, xs| {
+                let mut overlay = LayerLoraOverlay::default();
+                for (slot, &entry_idx) in entry_indices.iter().enumerate() {
+                    let entry = &self.plan.entries[entry_idx];
+                    let a = &xs[1 + slot * 2];
+                    let b = &xs[1 + slot * 2 + 1];
+                    overlay.insert(entry, a, b).map_err(mlx_err)?;
+                }
+                let out = self
+                    .run_one_layer(layer_idx, layer, &xs[0], cos, sin, lookup_rows, &overlay)
+                    .map_err(mlx_err)?;
+                Ok(out)
+            },
+        )
     }
 
     fn prepare_single_sequence_inputs(
@@ -1622,77 +1587,230 @@ impl<'a> QwenTrainingSession<'a> {
             lookup_rows,
         })
     }
+}
 
-    /// Compute frozen-base reference log-probabilities under `sampling_support` for the `G`
-    /// generated token positions `[prompt_len - 1 .. prompt_len - 1 + G]` with zero LoRA overlay
-    /// and O(1 chunk) vocab memory.
-    pub(crate) fn grpo_turn_ref_logprobs(
+/// Re-open or borrow one frozen layer outside the transform. Only the
+/// boundary activation and this layer's trainable factors are VJP primals.
+fn backward_recomputed<P: Copy, G, L>(
+    plan: &QwenLoraTargetPlan<P, G>,
+    mut saved: Vec<Array>,
+    params: &QwenLoraParams,
+    mut cotangent: Array,
+    prepare: impl Fn(usize) -> Result<L, QwenTrainingError>,
+    forward: impl Fn(usize, &L, &[usize], &[Array]) -> MlxResult<Array>,
+) -> Result<QwenLoraParams, QwenTrainingError> {
+    let mut out_grads: QwenLoraParams = HashMap::with_capacity(params.len());
+    for layer_idx in (0..plan.per_layer.len()).rev() {
+        let h_in = saved.pop().expect("saved contains h_l");
+        let entry_indices = plan.layer_entry_indices(layer_idx);
+        let mut primals = Vec::with_capacity(1 + entry_indices.len() * 2);
+        primals.push(h_in);
+        for &entry_idx in entry_indices {
+            let entry = &plan.entries[entry_idx];
+            primals.push(params[&entry.lora_a_key].clone());
+            primals.push(params[&entry.lora_b_key].clone());
+        }
+
+        let layer = prepare(layer_idx)?;
+        let (_, grads) = fallible_vjp(
+            |xs: &[Array]| -> MlxResult<Vec<Array>> {
+                let out = forward(layer_idx, &layer, entry_indices, xs)?;
+                Ok(vec![out])
+            },
+            &primals,
+            std::slice::from_ref(&cotangent),
+        )?;
+
+        let mut grad_iter = grads.into_iter();
+        let next_cotangent = grad_iter.next().ok_or_else(|| {
+            QwenTrainingError::Backend(Error::Msg(format!(
+                "MLX training: layer {layer_idx} vjp returned no input cotangent"
+            )))
+        })?;
+        let mut layer_grads = Vec::with_capacity(entry_indices.len() * 2);
+        for &entry_idx in entry_indices {
+            let entry = &plan.entries[entry_idx];
+            let ga = grad_iter.next().ok_or_else(|| {
+                QwenTrainingError::Backend(Error::Msg(format!(
+                    "MLX training: missing grad for `{}`",
+                    entry.lora_a_key
+                )))
+            })?;
+            let gb = grad_iter.next().ok_or_else(|| {
+                QwenTrainingError::Backend(Error::Msg(format!(
+                    "MLX training: missing grad for `{}`",
+                    entry.lora_b_key
+                )))
+            })?;
+            layer_grads.push((Rc::clone(&entry.lora_a_key), ga));
+            layer_grads.push((Rc::clone(&entry.lora_b_key), gb));
+        }
+        let mut to_eval: Vec<&Array> = layer_grads.iter().map(|(_, g)| g).collect();
+        if layer_idx > 0 {
+            to_eval.push(&next_cotangent);
+        }
+        MlxExecPolicy::new()
+            .materialize_all(to_eval)
+            .map_err(Error::from)?;
+        cotangent = next_cotangent;
+        out_grads.extend(layer_grads);
+    }
+    Ok(out_grads)
+}
+
+/// Saved activations are per-layer boundaries only. The language head
+/// and the interior of each layer are recomputed during reverse mode.
+struct Tape {
+    saved: Vec<Array>,
+    cos: Array,
+    sin: Array,
+    lookup_rows: Vec<(usize, Array)>,
+}
+
+/// One optimizer/checkpoint and sampled-support implementation for native
+/// MLX language decoders. Each decoder owns its frozen graph and PEFT schema.
+trait NativeSession {
+    type Target: Copy;
+    type Geometry;
+    fn targets(&self) -> &QwenLoraTargetPlan<Self::Target, Self::Geometry>;
+    fn digest(&self) -> Result<String, QwenTrainingError>;
+    fn logits(&self, h: &Array) -> MlxLlmResult<Array>;
+    fn vocab_size(&self) -> i32;
+    fn tail_chunk_tokens(&self) -> usize;
+    fn check_cancel(&self) -> Result<(), QwenTrainingError> {
+        Ok(())
+    }
+    fn stash(
         &self,
-        input_ids: &[i32],
-        prompt_len: usize,
-        sampled_ids: &[i32],
-        sampling_support: &SamplingSupport,
-    ) -> Result<Vec<f32>, QwenTrainingError> {
-        validate_grpo_sampling_support(sampling_support, 0)?;
-        let temperature = grpo_logprob_temperature(sampling_support) as f32;
-        let Qwen35Stack::Resident(layers) = &self.model.stack else {
-            unreachable!("validated in constructor");
-        };
-        let g = sampled_ids.len();
-        if prompt_len == 0 || g == 0 || prompt_len - 1 + g != input_ids.len() {
-            return Err(QwenTrainingError::InvalidBatch {
-                reason: format!(
-                    "invalid GRPO turn slice: prompt_len={prompt_len}, sampled={g}, input_len={}",
-                    input_ids.len()
-                ),
-            });
-        }
-        let vocab = self.model.cfg.vocab_size;
-        for (idx, &tok) in sampled_ids.iter().enumerate() {
-            if tok < 0 || tok >= vocab {
-                return Err(QwenTrainingError::InvalidBatch {
-                    reason: format!(
-                        "sampled_ids[{idx}] = {tok} out of range for vocab_size {vocab}"
-                    ),
-                });
-            }
-        }
-        with_op_mode(OpMode::Composable, || {
-            let PreparedInputs {
-                h0,
-                cos,
-                sin,
-                lookup_rows,
-            } = self.prepare_single_sequence_inputs(input_ids)?;
+        ids: &[i32],
+        params: Option<&QwenLoraParams>,
+    ) -> Result<Tape, QwenTrainingError>;
+    fn backward(
+        &self,
+        tape: Tape,
+        params: &QwenLoraParams,
+        cotangent: Array,
+    ) -> Result<QwenLoraParams, QwenTrainingError>;
+    fn microbatch(
+        &self,
+        batch: &QwenTrainingBatch,
+        params: &QwenLoraParams,
+    ) -> Result<QwenStepOutput, QwenTrainingError>;
+    fn resume_params(&self, dir: &Path, digest: &str) -> Result<QwenLoraParams, QwenTrainingError>;
+    fn write_adapter(
+        &self,
+        dir: &Path,
+        config: &core_llm::training::PeftExportConfig,
+        payloads: &[PeftTensorPayload<Self::Target>],
+    ) -> Result<core_llm::training::PeftExportReceipt, QwenTrainingError>;
 
-            let empty_overlay = LayerLoraOverlay::default();
-            let mut h = h0;
-            for (layer_idx, layer) in layers.iter().enumerate() {
-                h = self.run_one_layer(
-                    layer_idx,
-                    layer,
-                    &h,
-                    &cos,
-                    &sin,
-                    &lookup_rows,
-                    &empty_overlay,
-                )?;
-                MlxExecPolicy::new().materialize(&h).map_err(Error::from)?;
-            }
+    fn tail_masked_ce_loss(
+        &self,
+        h_last: &Array,
+        validated: &ValidatedBatch,
+    ) -> Result<Array, QwenTrainingError> {
+        let logits = self.logits(h_last)?;
+        masked_cross_entropy_loss(&logits, &validated.target_ids_arr, &validated.loss_mask_arr)
+    }
 
-            let tail_start = (prompt_len - 1) as i32;
-            let chunk_size = self.options.tail_chunk_tokens.max(1);
-            let inv_temp = Array::from_f32(1.0f32 / temperature);
-            let mut out = Vec::with_capacity(g);
-            let mut offset = 0usize;
-            while offset < g {
-                let len = chunk_size.min(g - offset);
-                let s0 = tail_start + offset as i32;
-                let s1 = s0 + len as i32;
-                let h_chunk = h.try_index((.., s0..s1, ..))?;
-                let normed = self.model.output_norm(&h_chunk)?;
-                let logits = self.model.language_head()?.forward(&normed)?;
-                let chunk_ids = &sampled_ids[offset..offset + len];
+    /// Position-wise tail `output_norm -> lm_head -> masked_cross_entropy` forward + VJP, chunked
+    /// along the sequence axis so peak logits memory stays O(`tail_chunk_tokens * vocab_size`).
+    fn tail_loss_and_vjp(
+        &self,
+        h_last: &Array,
+        validated: &ValidatedBatch,
+    ) -> Result<(f32, Array), QwenTrainingError> {
+        self.check_cancel()?;
+        let s = validated.seq_len;
+        let chunk = self.tail_chunk_tokens() as i32;
+        if chunk <= 0 || s <= chunk {
+            let (values, grads) = fallible_vjp(
+                |xs: &[Array]| -> MlxResult<Vec<Array>> {
+                    let loss = self
+                        .tail_masked_ce_loss(&xs[0], validated)
+                        .map_err(mlx_err)?;
+                    Ok(vec![loss])
+                },
+                std::slice::from_ref(h_last),
+                &[Array::from_f32(1.0)],
+            )?;
+            let loss_arr = &values[0];
+            let cotangent = grads.into_iter().next().ok_or_else(|| {
+                QwenTrainingError::Backend(Error::Msg("tail vjp returned no cotangent".into()))
+            })?;
+            MlxExecPolicy::new()
+                .materialize_all([loss_arr, &cotangent])
+                .map_err(Error::from)?;
+            return Ok((loss_arr.item::<f32>(), cotangent));
+        }
+
+        let inv_total = 1.0f32 / validated.mask_weight_sum;
+        let mut total_loss = 0.0f64;
+        let mut grad_chunks = Vec::new();
+        let mut start = 0;
+        while start < s {
+            self.check_cancel()?;
+            let end = (start + chunk).min(s);
+            let h_chunk = h_last.try_index((.., start..end, ..))?;
+            let t_chunk = validated.target_ids_arr.try_index((.., start..end))?;
+            let m_chunk = validated.loss_mask_arr.try_index((.., start..end))?;
+            let (values, grads) = fallible_vjp(
+                |xs: &[Array]| -> MlxResult<Vec<Array>> {
+                    let logits = self.logits(&xs[0]).map_err(mlx_err)?;
+                    let weighted_nll =
+                        masked_cross_entropy_sum(&logits, &t_chunk, &m_chunk).map_err(mlx_err)?;
+                    let scaled = multiply(&weighted_nll, Array::from_f32(inv_total))?;
+                    Ok(vec![scaled])
+                },
+                &[h_chunk],
+                &[Array::from_f32(1.0)],
+            )?;
+            let chunk_loss = &values[0];
+            let chunk_grad = grads.into_iter().next().ok_or_else(|| {
+                QwenTrainingError::Backend(Error::Msg(
+                    "chunked tail vjp returned no cotangent".into(),
+                ))
+            })?;
+            MlxExecPolicy::new()
+                .materialize_all([chunk_loss, &chunk_grad])
+                .map_err(Error::from)?;
+            total_loss += f64::from(chunk_loss.item::<f32>());
+            grad_chunks.push(chunk_grad);
+            start = end;
+        }
+        let refs: Vec<&Array> = grad_chunks.iter().collect();
+        let cotangent = concatenate_axis(&refs, 1)?;
+        MlxExecPolicy::new()
+            .materialize(&cotangent)
+            .map_err(Error::from)?;
+        Ok((total_loss as f32, cotangent))
+    }
+
+    /// Evaluate each distinct frozen support against one shared teacher-forced history.
+    fn grpo_history_ref_logprobs(
+        &self,
+        turns: &mut [MlxGrpoTurnInput<'_>],
+    ) -> Result<(), QwenTrainingError> {
+        let mut tape = self.stash(turns[0].input_ids, None)?;
+        let h = tape.saved.pop().expect("saved contains h_L");
+        let g = turns[0].sampled_ids.len();
+        let tail_start = (turns[0].prompt_len - 1) as i32;
+        let chunk_size = self.tail_chunk_tokens().max(1);
+        for offset in (0..g).step_by(chunk_size) {
+            self.check_cancel()?;
+            let len = chunk_size.min(g - offset);
+            let s0 = tail_start + offset as i32;
+            let h_chunk = h.try_index((.., s0..s0 + len as i32, ..))?;
+            let logits = self.logits(&h_chunk)?;
+            for turn in turns.iter_mut() {
+                self.check_cancel()?;
+                let out = turn
+                    .ref_logprobs
+                    .get_or_insert_with(|| Vec::with_capacity(g));
+                let sampling_support = turn.sampling_support;
+                let temperature = grpo_logprob_temperature(sampling_support) as f32;
+                let inv_temp = Array::from_f32(1.0f32 / temperature);
+                let chunk_ids = &turn.sampled_ids[offset..offset + len];
                 let tok_arr = Array::from_slice(chunk_ids, &[1, len as i32]);
                 let filtered = if grpo_support_requires_filtering(sampling_support) {
                     let sampled_u32: Vec<u32> = chunk_ids.iter().map(|&id| id as u32).collect();
@@ -1712,186 +1830,181 @@ impl<'a> QwenTrainingSession<'a> {
                     .materialize(&picked_c)
                     .map_err(Error::from)?;
                 out.extend_from_slice(picked_c.as_slice::<f32>());
-                offset += len;
             }
-            Ok(out)
-        })
+        }
+        Ok(())
     }
 
-    /// Differentiable checkpointed GRPO loss + gradient for one rollout turn, evaluating `lm_head`
-    /// ONLY over the `G` generated token positions `[prompt_len - 1 .. prompt_len - 1 + G]` in
-    /// bounded `tail_chunk_tokens` chunks.
-    pub(crate) fn grpo_turn_value_and_grad(
+    /// A singleton uses the original direct hidden-state VJP. For several actions
+    /// on exactly the same inputs, differentiate one at a time at FP32 logits.
+    fn grpo_action_vjp(
         &self,
         turn: &MlxGrpoTurnInput<'_>,
-        params: &QwenLoraParams,
-    ) -> Result<MlxGrpoTurnOutput, QwenTrainingError> {
-        self.plan.validate_params(params)?;
-        let Qwen35Stack::Resident(layers) = &self.model.stack else {
-            unreachable!("validated in constructor");
+        offset: usize,
+        len: usize,
+        h_chunk: &Array,
+        shared_logits: Option<&Array>,
+        output: &mut MlxGrpoTurnOutput,
+    ) -> Result<Array, QwenTrainingError> {
+        let tok_chunk =
+            Array::from_slice(&turn.sampled_ids[offset..offset + len], &[1, len as i32]);
+        let old_chunk = Array::from_slice(
+            &turn.behavior_logprobs[offset..offset + len],
+            &[1, len as i32],
+        );
+        let mask_chunk = Array::from_slice(
+            &turn.sampled_action_mask[offset..offset + len],
+            &[1, len as i32],
+        );
+        let ref_chunk = turn
+            .ref_logprobs
+            .as_deref()
+            .map(|r| Array::from_slice(&r[offset..offset + len], &[1, len as i32]));
+        let filtered_support = if grpo_support_requires_filtering(turn.sampling_support) {
+            let logits_det = match shared_logits {
+                Some(x) => x.clone(),
+                None => self.logits(h_chunk)?,
+            };
+            let sampled_u32: Vec<u32> = turn.sampled_ids[offset..offset + len]
+                .iter()
+                .map(|&id| id as u32)
+                .collect();
+            MlxGrpoFilteredSupport::from_logits_and_support(
+                &logits_det,
+                &sampled_u32,
+                turn.sampling_support,
+            )?
+        } else {
+            None
         };
-        let g = turn.sampled_ids.len();
-        if turn.prompt_len == 0
-            || g == 0
-            || turn.prompt_len - 1 + g != turn.input_ids.len()
-            || turn.behavior_logprobs.len() != g
-            || turn.sampled_action_mask.len() != g
-        {
-            return Err(QwenTrainingError::InvalidBatch {
-                reason: format!(
-                    "invalid GRPO turn dimensions: prompt_len={}, sampled={}, input_len={}, old_lp={}, mask={}",
-                    turn.prompt_len,
-                    g,
-                    turn.input_ids.len(),
-                    turn.behavior_logprobs.len(),
-                    turn.sampled_action_mask.len()
-                ),
-            });
-        }
-        if let Some(refs) = turn.ref_logprobs {
-            if refs.len() != g {
-                return Err(QwenTrainingError::InvalidBatch {
-                    reason: format!("ref_logprobs len {} != sampled len {g}", refs.len()),
-                });
-            }
-        } else if turn.kl_beta > 0.0 {
-            return Err(QwenTrainingError::InvalidBatch {
-                reason: "ref_logprobs required when kl_beta > 0".to_string(),
-            });
-        }
-        let vocab = self.model.cfg.vocab_size;
-        for (idx, &tok) in turn.sampled_ids.iter().enumerate() {
-            if tok < 0 || tok >= vocab {
-                return Err(QwenTrainingError::InvalidBatch {
-                    reason: format!(
-                        "sampled_ids[{idx}] = {tok} out of range for vocab_size {vocab}"
-                    ),
-                });
-            }
-        }
 
+        let (values, grads) = fallible_vjp(
+            |xs: &[Array]| -> MlxResult<Vec<Array>> {
+                let logits = if shared_logits.is_some() {
+                    xs[0].clone()
+                } else {
+                    self.logits(&xs[0]).map_err(mlx_err)?
+                };
+                let breakdown = mlx_grpo_surrogate_and_kl_loss_tensors(
+                    &logits,
+                    &tok_chunk,
+                    &old_chunk,
+                    ref_chunk.as_ref(),
+                    &mask_chunk,
+                    turn.sampling_support,
+                    filtered_support.as_ref(),
+                    turn.advantage,
+                    turn.clip_eps_low,
+                    turn.clip_eps_high,
+                    turn.kl_beta as f32,
+                    turn.group_token_denom,
+                )
+                .map_err(mlx_err)?;
+                Ok(vec![
+                    breakdown.total_loss,
+                    breakdown.policy_loss_sum,
+                    breakdown.kl_sum,
+                    breakdown.clipped_count,
+                ])
+            },
+            std::slice::from_ref(shared_logits.unwrap_or(h_chunk)),
+            &[
+                Array::from_f32(1.0),
+                Array::from_f32(0.0),
+                Array::from_f32(0.0),
+                Array::from_f32(0.0),
+            ],
+        )?;
+
+        let chunk_loss = &values[0];
+        let chunk_pol = &values[1];
+        let chunk_kl = &values[2];
+        let chunk_clip = &values[3];
+        let chunk_grad = grads.into_iter().next().ok_or_else(|| {
+            QwenTrainingError::Backend(Error::Msg(
+                "GRPO chunked tail vjp returned no cotangent".into(),
+            ))
+        })?;
+        MlxExecPolicy::new()
+            .materialize_all([chunk_loss, chunk_pol, chunk_kl, chunk_clip, &chunk_grad])
+            .map_err(Error::from)?;
+        output.total_loss_contrib += f64::from(chunk_loss.item::<f32>());
+        output.policy_loss_sum += f64::from(chunk_pol.item::<f32>());
+        output.kl_sum += f64::from(chunk_kl.item::<f32>());
+        output.clipped_tokens += chunk_clip.item::<f32>().round().max(0.0) as usize;
+        Ok(chunk_grad)
+    }
+
+    fn grpo_history_value_and_grad(
+        &self,
+        turns: &mut [MlxGrpoTurnInput<'_>],
+        params: &QwenLoraParams,
+    ) -> Result<(Vec<MlxGrpoTurnOutput>, QwenLoraParams), QwenTrainingError> {
+        self.targets().validate_params(params)?;
+        validate_history(turns, self.vocab_size())?;
+        for turn in turns.iter_mut() {
+            turn.ref_logprobs = None;
+        }
         with_op_mode(OpMode::Composable, || {
-            let PreparedInputs {
-                h0,
-                cos,
-                sin,
-                lookup_rows,
-            } = self.prepare_single_sequence_inputs(turn.input_ids)?;
-
-            // 1. Stash forward: retain only layer boundary tensors.
-            let mut saved =
-                self.forward_layers_stashed(layers, h0, &cos, &sin, &lookup_rows, params)?;
-            let h_last = saved.pop().expect("saved contains h_L");
-
-            // 2. Chunked GRPO tail loss + cotangent strictly over `[prompt_len - 1 .. prompt_len - 1 + G]`.
-            let tail_start = (turn.prompt_len - 1) as i32;
-            let chunk_size = self.options.tail_chunk_tokens.max(1);
-            let mut grad_chunks: Vec<Array> = Vec::new();
+            if turns[0].kl_beta > 0. {
+                self.grpo_history_ref_logprobs(turns)?;
+            }
+            let mut tape = self.stash(turns[0].input_ids, Some(params))?;
+            let h_last = tape.saved.pop().expect("saved contains h_L");
+            let tail_start = (turns[0].prompt_len - 1) as i32;
+            let g = turns[0].sampled_ids.len();
+            let chunk_size = self.tail_chunk_tokens().max(1);
+            let mut grad_chunks = Vec::new();
             if tail_start > 0 {
                 let mut prefix_shape = h_last.shape().to_vec();
                 prefix_shape[1] = tail_start;
-                let zero_prefix = zeros_dtype(&prefix_shape, h_last.dtype())?;
-                grad_chunks.push(zero_prefix);
+                grad_chunks.push(zeros_dtype(&prefix_shape, h_last.dtype())?);
             }
-
-            let mut total_loss_contrib = 0.0f64;
-            let mut policy_loss_sum = 0.0f64;
-            let mut kl_sum = 0.0f64;
-            let mut clipped_tokens = 0usize;
-
-            let mut offset = 0usize;
-            while offset < g {
+            let mut outputs = vec![MlxGrpoTurnOutput::default(); turns.len()];
+            for offset in (0..g).step_by(chunk_size) {
+                self.check_cancel()?;
                 let len = chunk_size.min(g - offset);
                 let s0 = tail_start + offset as i32;
-                let s1 = s0 + len as i32;
-                let h_chunk = h_last.try_index((.., s0..s1, ..))?;
-                let tok_chunk =
-                    Array::from_slice(&turn.sampled_ids[offset..offset + len], &[1, len as i32]);
-                let old_chunk = Array::from_slice(
-                    &turn.behavior_logprobs[offset..offset + len],
-                    &[1, len as i32],
-                );
-                let mask_chunk = Array::from_slice(
-                    &turn.sampled_action_mask[offset..offset + len],
-                    &[1, len as i32],
-                );
-                let ref_chunk = turn
-                    .ref_logprobs
-                    .map(|r| Array::from_slice(&r[offset..offset + len], &[1, len as i32]));
-                let filtered_support = if grpo_support_requires_filtering(turn.sampling_support) {
-                    let normed_det = self.model.output_norm(&h_chunk)?;
-                    let logits_det = self.model.language_head()?.forward(&normed_det)?;
-                    let sampled_u32: Vec<u32> = turn.sampled_ids[offset..offset + len]
-                        .iter()
-                        .map(|&id| id as u32)
-                        .collect();
-                    MlxGrpoFilteredSupport::from_logits_and_support(
-                        &logits_det,
-                        &sampled_u32,
-                        turn.sampling_support,
-                    )?
-                } else {
-                    None
-                };
+                let h = h_last.try_index((.., s0..s0 + len as i32, ..))?;
+                if turns.len() == 1 {
+                    grad_chunks.push(self.grpo_action_vjp(
+                        &turns[0],
+                        offset,
+                        len,
+                        &h,
+                        None,
+                        &mut outputs[0],
+                    )?);
+                    continue;
+                }
 
-                let (values, grads) = fallible_vjp(
+                // Bound peak vocabulary memory to one chunk regardless of group size.
+                // Materialize every partial sum before constructing the next action.
+                let logits = self.logits(&h)?.as_dtype(Dtype::Float32)?;
+                let policy = MlxExecPolicy::new();
+                let mut dy = zeros_dtype(logits.shape(), Dtype::Float32)?;
+                for (turn, output) in turns.iter().zip(&mut outputs) {
+                    self.check_cancel()?;
+                    let grad =
+                        self.grpo_action_vjp(turn, offset, len, &h, Some(&logits), output)?;
+                    dy = add(&dy, &grad)?;
+                    policy.materialize(&dy).map_err(Error::from)?;
+                }
+                // Cross the BF16 projection and decoder boundary exactly once.
+                let (_, mut gradients) = fallible_vjp(
                     |xs: &[Array]| -> MlxResult<Vec<Array>> {
-                        let normed = self.model.output_norm(&xs[0]).map_err(mlx_err)?;
-                        let logits = self
-                            .model
-                            .language_head()
-                            .map_err(mlx_err)?
-                            .forward(&normed)
-                            .map_err(mlx_err)?;
-                        let breakdown = mlx_grpo_surrogate_and_kl_loss_tensors(
-                            &logits,
-                            &tok_chunk,
-                            &old_chunk,
-                            ref_chunk.as_ref(),
-                            &mask_chunk,
-                            turn.sampling_support,
-                            filtered_support.as_ref(),
-                            turn.advantage,
-                            turn.clip_eps_low,
-                            turn.clip_eps_high,
-                            turn.kl_beta,
-                            turn.group_token_denom,
-                        )
-                        .map_err(mlx_err)?;
-                        Ok(vec![
-                            breakdown.total_loss,
-                            breakdown.policy_loss_sum,
-                            breakdown.kl_sum,
-                            breakdown.clipped_count,
-                        ])
+                        Ok(vec![self.logits(&xs[0]).map_err(mlx_err)?])
                     },
-                    &[h_chunk],
-                    &[
-                        Array::from_f32(1.0),
-                        Array::from_f32(0.0),
-                        Array::from_f32(0.0),
-                        Array::from_f32(0.0),
-                    ],
+                    &[h],
+                    &[dy],
                 )?;
-
-                let chunk_loss = &values[0];
-                let chunk_pol = &values[1];
-                let chunk_kl = &values[2];
-                let chunk_clip = &values[3];
-                let chunk_grad = grads.into_iter().next().ok_or_else(|| {
+                let grad = gradients.pop().ok_or_else(|| {
                     QwenTrainingError::Backend(Error::Msg(
-                        "GRPO chunked tail vjp returned no cotangent".into(),
+                        "GRPO shared head returned no cotangent".into(),
                     ))
                 })?;
-                MlxExecPolicy::new()
-                    .materialize_all([chunk_loss, chunk_pol, chunk_kl, chunk_clip, &chunk_grad])
-                    .map_err(Error::from)?;
-                total_loss_contrib += f64::from(chunk_loss.item::<f32>());
-                policy_loss_sum += f64::from(chunk_pol.item::<f32>());
-                kl_sum += f64::from(chunk_kl.item::<f32>());
-                clipped_tokens += chunk_clip.item::<f32>().round().max(0.0) as usize;
-                grad_chunks.push(chunk_grad);
-                offset += len;
+                policy.materialize(&grad).map_err(Error::from)?;
+                grad_chunks.push(grad);
             }
             drop(h_last);
 
@@ -1906,24 +2019,106 @@ impl<'a> QwenTrainingSession<'a> {
                 .map_err(Error::from)?;
 
             // 3. Reverse per-layer checkpointed VJP.
-            let grads = self.backward_layers_checkpointed(
-                layers,
-                saved,
-                &cos,
-                &sin,
-                &lookup_rows,
-                params,
-                cotangent,
-            )?;
+            let grads = self.backward(tape, params, cotangent)?;
 
-            Ok(MlxGrpoTurnOutput {
-                total_loss_contrib,
-                policy_loss_sum,
-                kl_sum,
-                clipped_tokens,
-                grads,
-            })
+            Ok((outputs, grads))
         })
+    }
+}
+
+impl NativeSession for QwenTrainingSession<'_> {
+    type Target = QwenLoraProjection;
+    type Geometry = QwenAdapterGeometry;
+    fn targets(&self) -> &QwenLoraTargetPlan {
+        self.plan()
+    }
+    fn digest(&self) -> Result<String, QwenTrainingError> {
+        supervised::compute_frozen_base_digest(self, self.model)
+    }
+    fn logits(&self, h: &Array) -> MlxLlmResult<Array> {
+        self.model
+            .language_head()?
+            .forward(&self.model.output_norm(h)?)
+    }
+    fn vocab_size(&self) -> i32 {
+        self.model.cfg.vocab_size
+    }
+    fn tail_chunk_tokens(&self) -> usize {
+        self.options.tail_chunk_tokens
+    }
+    fn stash(
+        &self,
+        ids: &[i32],
+        params: Option<&QwenLoraParams>,
+    ) -> Result<Tape, QwenTrainingError> {
+        let Qwen35Stack::Resident(layers) = &self.model.stack else {
+            unreachable!("validated in constructor")
+        };
+        let PreparedInputs {
+            h0,
+            cos,
+            sin,
+            lookup_rows,
+        } = self.prepare_single_sequence_inputs(ids)?;
+        let saved = if let Some(params) = params {
+            self.forward_layers_stashed(layers, h0, &cos, &sin, &lookup_rows, params)?
+        } else {
+            let mut h = h0;
+            let overlay = LayerLoraOverlay::default();
+            for (i, layer) in layers.iter().enumerate() {
+                h = self.run_one_layer(i, layer, &h, &cos, &sin, &lookup_rows, &overlay)?;
+                MlxExecPolicy::new().materialize(&h).map_err(Error::from)?;
+            }
+            vec![h]
+        };
+        Ok(Tape {
+            saved,
+            cos,
+            sin,
+            lookup_rows,
+        })
+    }
+    fn backward(
+        &self,
+        tape: Tape,
+        params: &QwenLoraParams,
+        cotangent: Array,
+    ) -> Result<QwenLoraParams, QwenTrainingError> {
+        let Qwen35Stack::Resident(layers) = &self.model.stack else {
+            unreachable!("validated in constructor")
+        };
+        self.backward_layers_checkpointed(
+            layers,
+            tape.saved,
+            &tape.cos,
+            &tape.sin,
+            &tape.lookup_rows,
+            params,
+            cotangent,
+        )
+    }
+    fn microbatch(
+        &self,
+        batch: &QwenTrainingBatch,
+        params: &QwenLoraParams,
+    ) -> Result<QwenStepOutput, QwenTrainingError> {
+        self.value_and_grad(batch, params)
+    }
+    fn resume_params(&self, dir: &Path, _: &str) -> Result<QwenLoraParams, QwenTrainingError> {
+        supervised::load_lora_params_from_peft_dir(self.plan(), dir)
+    }
+    fn write_adapter(
+        &self,
+        dir: &Path,
+        config: &core_llm::training::PeftExportConfig,
+        payloads: &[PeftTensorPayload],
+    ) -> Result<core_llm::training::PeftExportReceipt, QwenTrainingError> {
+        Ok(core_llm::training::write_peft_adapter(
+            dir,
+            config,
+            &self.plan().geometry,
+            payloads,
+        )?)
     }
 }
 
@@ -1933,14 +2128,64 @@ pub(crate) struct MlxGrpoTurnInput<'a> {
     pub prompt_len: usize,
     pub sampled_ids: &'a [i32],
     pub behavior_logprobs: &'a [f32],
-    pub ref_logprobs: Option<&'a [f32]>,
+    pub ref_logprobs: Option<Vec<f32>>,
     pub sampled_action_mask: &'a [f32],
     pub sampling_support: &'a SamplingSupport,
     pub advantage: f32,
     pub clip_eps_low: f32,
     pub clip_eps_high: f32,
-    pub kl_beta: f32,
+    pub kl_beta: f64,
     pub group_token_denom: f32,
+}
+
+fn validate_history(turns: &[MlxGrpoTurnInput<'_>], vocab: i32) -> Result<(), QwenTrainingError> {
+    let first = turns
+        .first()
+        .ok_or_else(|| QwenTrainingError::InvalidBatch {
+            reason: "empty GRPO history".into(),
+        })?;
+    for turn in turns {
+        let g = turn.sampled_ids.len();
+        if turn.prompt_len == 0
+            || g == 0
+            || (turn.prompt_len - 1).checked_add(g) != Some(turn.input_ids.len())
+            || turn.behavior_logprobs.len() != g
+            || turn.sampled_action_mask.len() != g
+        {
+            return Err(QwenTrainingError::InvalidBatch {
+                reason: format!(
+                    "invalid GRPO turn dimensions: prompt_len={}, sampled={}, input_len={}, old_lp={}, mask={}",
+                    turn.prompt_len,
+                    g,
+                    turn.input_ids.len(),
+                    turn.behavior_logprobs.len(),
+                    turn.sampled_action_mask.len()
+                ),
+            });
+        }
+        if turn.input_ids != first.input_ids
+            || turn.prompt_len != first.prompt_len
+            || turn.input_ids[turn.prompt_len..] != turn.sampled_ids[..g - 1]
+            || turn.kl_beta != first.kl_beta
+            || turn.group_token_denom != first.group_token_denom
+        {
+            return Err(QwenTrainingError::InvalidBatch {
+                reason: "inconsistent GRPO history or group objective".into(),
+            });
+        }
+        validate_grpo_sampling_support(turn.sampling_support, 0)?;
+
+        for (idx, &tok) in turn.sampled_ids.iter().enumerate() {
+            if tok < 0 || tok >= vocab {
+                return Err(QwenTrainingError::InvalidBatch {
+                    reason: format!(
+                        "sampled_ids[{idx}] = {tok} out of range for vocab_size {vocab}"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Precomputed MLX gather tensors for `TopKTopPFiltered` GRPO log-probabilities so
@@ -2039,12 +2284,12 @@ fn mlx_processed_selected_logprobs(
 }
 
 /// Outputs for one differentiable GRPO rollout turn on MLX.
+#[derive(Clone, Default)]
 pub(crate) struct MlxGrpoTurnOutput {
     pub total_loss_contrib: f64,
     pub policy_loss_sum: f64,
     pub kl_sum: f64,
     pub clipped_tokens: usize,
-    pub grads: QwenLoraParams,
 }
 
 /// Differentiable tensor breakdown of one GRPO chunk's clipped surrogate + Schulman k3 KL loss.
@@ -2053,6 +2298,9 @@ pub struct MlxGrpoLossTensors {
     pub policy_loss_sum: Array,
     pub kl_sum: Array,
     pub clipped_count: Array,
+    /// Exact graph intermediates for the independent, manual arithmetic comparison.
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    probe: (Array, Array, Array),
 }
 
 /// Differentiable MLX GRPO clipped surrogate + optional Schulman k3 KL loss over `[B, G, V]`
@@ -2175,87 +2423,9 @@ pub fn mlx_grpo_surrogate_and_kl_loss_tensors(
         policy_loss_sum,
         kl_sum,
         clipped_count,
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        probe: (cur_lp, ratio, clipped_ratio_det),
     })
-}
-
-/// Position-wise tail `output_norm -> lm_head -> masked_cross_entropy` helper for `QwenTrainingSession`.
-impl<'a> QwenTrainingSession<'a> {
-    /// Position-wise tail `output_norm -> lm_head -> masked_cross_entropy` forward + VJP, chunked
-    /// along the sequence axis so peak logits memory stays O(`tail_chunk_tokens * vocab_size`).
-    fn tail_loss_and_vjp(
-        &self,
-        h_last: &Array,
-        validated: &ValidatedBatch,
-    ) -> Result<(f32, Array), QwenTrainingError> {
-        let s = validated.seq_len;
-        let chunk = self.options.tail_chunk_tokens as i32;
-        if chunk <= 0 || s <= chunk {
-            let (values, grads) = fallible_vjp(
-                |xs: &[Array]| -> MlxResult<Vec<Array>> {
-                    let loss = self
-                        .tail_masked_ce_loss(&xs[0], validated)
-                        .map_err(mlx_err)?;
-                    Ok(vec![loss])
-                },
-                std::slice::from_ref(h_last),
-                &[Array::from_f32(1.0)],
-            )?;
-            let loss_arr = &values[0];
-            let cotangent = grads.into_iter().next().ok_or_else(|| {
-                QwenTrainingError::Backend(Error::Msg("tail vjp returned no cotangent".into()))
-            })?;
-            MlxExecPolicy::new()
-                .materialize_all([loss_arr, &cotangent])
-                .map_err(Error::from)?;
-            return Ok((loss_arr.item::<f32>(), cotangent));
-        }
-
-        let inv_total = 1.0f32 / validated.mask_weight_sum;
-        let mut total_loss = 0.0f64;
-        let mut grad_chunks = Vec::new();
-        let mut start = 0;
-        while start < s {
-            let end = (start + chunk).min(s);
-            let h_chunk = h_last.try_index((.., start..end, ..))?;
-            let t_chunk = validated.target_ids_arr.try_index((.., start..end))?;
-            let m_chunk = validated.loss_mask_arr.try_index((.., start..end))?;
-            let (values, grads) = fallible_vjp(
-                |xs: &[Array]| -> MlxResult<Vec<Array>> {
-                    let normed = self.model.output_norm(&xs[0]).map_err(mlx_err)?;
-                    let logits = self
-                        .model
-                        .language_head()
-                        .map_err(mlx_err)?
-                        .forward(&normed)
-                        .map_err(mlx_err)?;
-                    let weighted_nll =
-                        masked_cross_entropy_sum(&logits, &t_chunk, &m_chunk).map_err(mlx_err)?;
-                    let scaled = multiply(&weighted_nll, Array::from_f32(inv_total))?;
-                    Ok(vec![scaled])
-                },
-                &[h_chunk],
-                &[Array::from_f32(1.0)],
-            )?;
-            let chunk_loss = &values[0];
-            let chunk_grad = grads.into_iter().next().ok_or_else(|| {
-                QwenTrainingError::Backend(Error::Msg(
-                    "chunked tail vjp returned no cotangent".into(),
-                ))
-            })?;
-            MlxExecPolicy::new()
-                .materialize_all([chunk_loss, &chunk_grad])
-                .map_err(Error::from)?;
-            total_loss += f64::from(chunk_loss.item::<f32>());
-            grad_chunks.push(chunk_grad);
-            start = end;
-        }
-        let refs: Vec<&Array> = grad_chunks.iter().collect();
-        let cotangent = concatenate_axis(&refs, 1)?;
-        MlxExecPolicy::new()
-            .materialize(&cotangent)
-            .map_err(Error::from)?;
-        Ok((total_loss as f32, cotangent))
-    }
 }
 
 /// Compute global L2 norm across all gradients in `grads` (evaluated in f64 on host after
@@ -3051,6 +3221,39 @@ fn dtype_tag(dtype: Dtype) -> u8 {
         Dtype::Bfloat16 => 13,
         Dtype::Complex64 => 14,
     }
+}
+
+fn hash_sampled_arrays(
+    arrays: &[Array],
+    max_elems_per_end: usize,
+    hasher: &mut Sha256,
+) -> Result<(), QwenTrainingError> {
+    let cap = i32::try_from(max_elems_per_end.max(1)).unwrap_or(i32::MAX);
+    hasher.update((arrays.len() as u64).to_le_bytes());
+    for arr in arrays {
+        hasher.update((arr.ndim() as u64).to_le_bytes());
+        for &dim in arr.shape() {
+            hasher.update((dim as i64).to_le_bytes());
+        }
+        hasher.update([dtype_tag(arr.dtype())]);
+        let flat = arr.flatten(None, None)?;
+        let total = flat.shape()[0];
+        hasher.update((total as i64).to_le_bytes());
+        if total > cap.saturating_mul(2) {
+            let head = contiguous(&flat.try_index(..cap)?)?;
+            let tail = contiguous(&flat.try_index((total - cap)..total)?)?;
+            MlxExecPolicy::new()
+                .materialize_all([&head, &tail])
+                .map_err(Error::from)?;
+            hash_array_raw_bytes(&head, hasher)?;
+            hash_array_raw_bytes(&tail, hasher)?;
+        } else {
+            let c = contiguous(&flat)?;
+            MlxExecPolicy::new().materialize(&c).map_err(Error::from)?;
+            hash_array_raw_bytes(&c, hasher)?;
+        }
+    }
+    Ok(())
 }
 
 fn hash_array_raw_bytes(arr: &Array, hasher: &mut Sha256) -> Result<(), QwenTrainingError> {

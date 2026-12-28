@@ -110,6 +110,9 @@ pub(super) fn provider_descriptor_on(backend: core_llm::DecodeBackend) -> TextLl
                 supports_hybrid_boundaries: true,
             }),
             supports_lora_adapter: true,
+            supports_developer: false,
+            supports_commentary: false,
+            always_on_reasoning: false,
             image_soft_token_budgets: Vec::new(),
         },
     }
@@ -132,6 +135,13 @@ pub(super) fn descriptor_for(cfg: &ModelConfig, device: &Device) -> TextLlmDescr
     let mut d = provider_descriptor_on(crate::device::decode_backend(device));
     d.family = cfg.architecture.family().to_string();
     d.capabilities.max_context_tokens = cfg.max_position_embeddings.max(0) as usize;
+    if cfg.architecture == Architecture::Glimmer {
+        d.capabilities = TextLlmCapabilities {
+            prefix_checkpoints: d.capabilities.prefix_checkpoints,
+            speculative: d.capabilities.speculative,
+            ..core_llm::glimmer::capabilities()
+        };
+    }
     d.capabilities.supports_lora_adapter = false;
     sync_gemma4_vision_budgets(&mut d, cfg);
     d
@@ -252,6 +262,16 @@ pub(super) fn load_registered(spec: &LoadSpec) -> CoreResult<Box<dyn TextLlm>> {
     Ok(Box::new(LlamaProvider::load(spec)?))
 }
 
+/// The structural probes may inspect metadata but never hash weight shards.
+fn can_load_glimmer(spec: &LoadSpec, raw: &Value) -> bool {
+    cfg!(feature = "cuda")
+        && glimmer::preflight(spec, raw, None).is_ok_and(|(package, _, _)| {
+            spec.adapter.as_ref().is_none_or(|adapter| {
+                core_llm::adapter::glimmer::probe_adapter(adapter, package.variant()).is_ok()
+            })
+        })
+}
+
 /// Weightless per-snapshot vision probe (core-llm `weightless_vision`): does this provider serve the
 /// snapshot at `spec.source` *with* vision? True for a Qwen3.6 (`qwen3_5`) / Qwen3-VL (`qwen3_vl`)
 /// HF checkpoint carrying a `vision_config` (the ViT tower loads alongside the decoder), and for a
@@ -269,6 +289,9 @@ pub fn can_load_vision(spec: &LoadSpec) -> bool {
     let Some(v) = probe_config(spec) else {
         return false;
     };
+    if core_llm::glimmer::Config::recognizes(&v) {
+        return can_load_glimmer(spec, &v);
+    }
     if v.get("model_type").and_then(Value::as_str) == Some("prism_hadamard_qwen35") {
         return spec.projector_source.is_none()
             && v.get("vision_config").is_some()
@@ -381,6 +404,9 @@ pub fn can_load(spec: &LoadSpec) -> bool {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
         return false;
     };
+    if core_llm::glimmer::Config::recognizes(&v) {
+        return can_load_glimmer(spec, &v);
+    }
     if v.get("model_type").and_then(Value::as_str) == Some("prism_hadamard_qwen35") {
         return spec.projector_source.is_none();
     }

@@ -108,6 +108,14 @@ pub trait DecodeCache {
         Ok(())
     }
 
+    /// Expose the concrete Glimmer cache only during the dedicated parity diagnostic.
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    fn glimmer_parity_cache(&mut self) -> Result<&mut crate::primitives::StepKvCache> {
+        Err(crate::error::Error::Unsupported(
+            "Glimmer parity diagnostic requires the actual step KV cache".into(),
+        ))
+    }
+
     /// The cache's logical memory accounting.
     fn memory(&self) -> CacheMemory;
 

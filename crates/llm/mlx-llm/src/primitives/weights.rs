@@ -40,6 +40,9 @@ struct PeftBindings {
 pub struct Weights {
     tensors: HashMap<String, Array>,
     native_bindings: Cell<u64>,
+    pub(crate) glimmer_lora: Option<Box<super::glimmer_lora::Factors>>,
+    glimmer_int4: Option<core_llm::glimmer::int4::Plan>,
+    pub(crate) glimmer_plan: Option<std::sync::Arc<core_llm::glimmer::source::Plan>>,
     source_reads: mlx_layers::source::SourceReads,
     peft: Option<Box<PeftBindings>>,
     /// Keys read through [`Weights::require`] / [`Weights::get`] since the last
@@ -135,6 +138,9 @@ impl Weights {
         Self {
             tensors,
             native_bindings: Cell::new(0),
+            glimmer_int4: None,
+            glimmer_plan: None,
+            glimmer_lora: None,
             source_reads: Default::default(),
             peft: None,
             accessed: RefCell::new(HashSet::new()),
@@ -151,6 +157,73 @@ impl Weights {
             source_reads,
             ..Self::from_map(tensors)
         }
+    }
+
+    /// Bind only the validated publisher matrices. Use the original,
+    /// uncast publisher tensors. Reads name the individual operands.
+    pub fn with_glimmer_int4(mut self, plan: core_llm::glimmer::int4::Plan) -> Self {
+        self.glimmer_int4 = Some(plan);
+        self
+    }
+
+    /// Read the exact contracted A and B pair. Routed Qwen expert banks pack
+    /// one rank per expert on the shared inner axis.
+    pub(crate) fn peft_pair<P>(
+        &self,
+        item: &core_llm::adapter::ResolvedLoraProjection<P>,
+        suffix: &str,
+        experts: i32,
+    ) -> Result<(&Array, &Array)> {
+        use mlx_rs::Dtype;
+        let rank = i32::try_from(item.rank)
+            .map_err(|_| Error::Config("LoRA rank overflows i32".into()))?;
+        let in_features = i32::try_from(item.in_features)
+            .map_err(|_| Error::Config("LoRA in_features overflows i32".into()))?;
+        let out_features = i32::try_from(item.out_features)
+            .map_err(|_| Error::Config("LoRA out_features overflows i32".into()))?;
+        let expected_dtype = match item.dtype {
+            core_llm::adapter::SafetensorsDType::F32 => Dtype::Float32,
+            core_llm::adapter::SafetensorsDType::BF16 => Dtype::Bfloat16,
+            core_llm::adapter::SafetensorsDType::F16 => Dtype::Float16,
+        };
+        let lora_a = self.require(&item.lora_a_key)?;
+        let lora_b = self.require(&item.lora_b_key)?;
+        if lora_a.dtype() != expected_dtype || lora_b.dtype() != expected_dtype {
+            return Err(Error::Config(format!(
+                "adapter tensor dtype mismatch on layer {} `{}`: expected {:?}, got A={:?} B={:?}",
+                item.layer,
+                suffix,
+                expected_dtype,
+                lora_a.dtype(),
+                lora_b.dtype()
+            )));
+        }
+        let packed_rank = rank
+            .checked_mul(experts)
+            .ok_or_else(|| Error::Config("packed LoRA rank overflow".into()))?;
+        if lora_a.shape() != [packed_rank, in_features]
+            || lora_b.shape() != [out_features, packed_rank]
+        {
+            return Err(Error::Config(format!(
+                "adapter tensor shapes disagree with contract on layer {} `{}`: A={:?} B={:?}",
+                item.layer,
+                suffix,
+                lora_a.shape(),
+                lora_b.shape()
+            )));
+        }
+        Ok((lora_a, lora_b))
+    }
+
+    fn check_adapter_source(&self) -> Result<()> {
+        if let Some(factors) = &self.glimmer_lora {
+            factors.ensure_unchanged()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_peft_bindings(&self) -> bool {
+        self.peft.is_some()
     }
 
     /// Scope PEFT residuals to the models built from this private weight view.
@@ -300,7 +373,18 @@ impl Weights {
         shards: &[std::path::PathBuf],
         selected: impl Fn(&str) -> bool,
     ) -> Result<Self> {
+        Self::from_selected_with_plan(shards, selected, None)
+    }
+
+    pub(crate) fn from_selected_with_plan(
+        shards: &[std::path::PathBuf],
+        selected: impl Fn(&str) -> bool,
+        glimmer: Option<&std::sync::Arc<core_llm::glimmer::source::Plan>>,
+    ) -> Result<Self> {
         core_llm::check_load_canceled().map_err(|_| Error::Canceled)?;
+        if let Some(plan) = glimmer {
+            super::glimmer_lora::check_shards(plan.base().seals(), shards)?;
+        }
         crate::load_progress::register_files(shards);
         let mut tensors = HashMap::new();
         let mut declarations = Vec::new();
@@ -327,6 +411,15 @@ impl Weights {
             crate::model_input_proof::InputRole::ModelWeights,
             shards,
         );
+        // The sealed plan owns all native planes, including signed I8
+        // vision matrices which are not generic ConvRot coefficients.
+        if let Some(plan) = glimmer {
+            super::glimmer_lora::check_shards(plan.base().seals(), shards)?;
+            return Ok(Self {
+                glimmer_plan: Some(plan.clone()),
+                ..Self::from_map(tensors)
+            });
+        }
         let source_reads = mlx_layers::source::prepare_sources_for_consumers(
             &mut tensors,
             shards,
@@ -406,6 +499,7 @@ impl Weights {
     /// This is also the [`mlx_rs::transforms::eval`] that makes the subsequent drop a real release:
     /// MLX is lazy, so an unevaluated graph over a dropped tensor keeps the buffer alive anyway.
     pub fn materialize_accessed(&self) -> Result<()> {
+        self.check_adapter_source()?;
         let accessed = self.accessed.borrow();
         {
             use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
@@ -417,7 +511,7 @@ impl Weights {
                 self.source_reads.materialized(key, array)?;
             }
         }
-        Ok(())
+        self.check_adapter_source()
     }
 
     /// Materialize the tensors read since the last [`Weights::remove_accessed`] in bounded batches
@@ -441,6 +535,7 @@ impl Weights {
         cancel: Option<&CancelFlag>,
     ) -> Result<()> {
         check_cancel(cancel)?;
+        self.check_adapter_source()?;
         let accessed = self.accessed.borrow();
         let mut keys: Vec<&str> = accessed.iter().map(String::as_str).collect();
         keys.sort_unstable();
@@ -467,6 +562,7 @@ impl Weights {
                 self.source_reads.materialized(key, array)?;
             }
         }
+        self.check_adapter_source()?;
         check_cancel(cancel)
     }
 
@@ -523,7 +619,10 @@ impl Weights {
     /// [`Materialized::leftover`]. Sources that were already resident when this was called (an
     /// in-memory map) are verified and kept. Released keys stay [`contained`](Weights::contains).
     pub fn materialize_groups(&mut self, groups: &[Vec<Array>]) -> Result<Materialized> {
-        self.materialize_groups_paced(groups, &mut footprint::current)
+        self.check_adapter_source()?;
+        let report = self.materialize_groups_paced(groups, &mut footprint::current)?;
+        self.check_adapter_source()?;
+        Ok(report)
     }
 
     /// [`Weights::materialize_groups`] with the footprint reader injectable — the seam the pacing
@@ -721,6 +820,16 @@ pub(crate) fn check_cancel(cancel: Option<&CancelFlag>) -> Result<()> {
 }
 
 impl mlx_layers::MlxWeightSource for Weights {
+    fn glimmer_int4_matrix(&self, base: &str) -> Option<core_llm::glimmer::int4::Matrix> {
+        if let Some(plan) = &self.glimmer_plan {
+            return match plan.weights() {
+                core_llm::glimmer::source::Weights::Int4(p) => p.matrix(base),
+                _ => None,
+            };
+        }
+        self.glimmer_int4.as_ref()?.matrix(base)
+    }
+
     fn peft_lora(&self, key: &str) -> Option<(&Array, &Array, f32)> {
         let peft = self.peft.as_ref()?;
         let (a, b, scale) = peft.named.get(key)?;
@@ -742,6 +851,56 @@ impl mlx_layers::MlxWeightSource for Weights {
     }
     fn convrot_rotation(&self, group: usize, build: impl FnOnce() -> Array) -> Array {
         self.source_reads.rotation(group, build)
+    }
+}
+
+/// Bind only a matrix named in the exact plan. Streamed views use the
+/// same access tracker and full plan as their resident counterparts.
+pub(crate) fn glimmer_projection(
+    plan: &core_llm::glimmer::source::Plan,
+    w: &(impl mlx_layers::MlxWeightSource + ?Sized),
+    key: &str,
+) -> Result<mlx_layers::Projection> {
+    use core_llm::glimmer::source::Weights as Format;
+    use mlx_layers::{glimmer_q8, NativeProjection, Projection};
+    let base = key.strip_suffix(".weight").unwrap_or(key);
+    let invalid = || Error::Config(format!("missing native Glimmer projection {key}"));
+    match plan.weights() {
+        Format::Q8(p) => {
+            if p.base().variant() != core_llm::adapter::glimmer::Variant::MlxQ8 {
+                return Err(invalid());
+            }
+            if let Some(target) = core_llm::glimmer::q8::mlx_retained_projection(base) {
+                let (n, k) = target.shape();
+                let weight = w.require(&format!("{base}.weight"))?;
+                if p.matrix(base).is_some()
+                    || weight.dtype() != mlx_rs::Dtype::Bfloat16
+                    || weight.shape() != [n as i32, k as i32]
+                    || ["scales", "biases", "bias"]
+                        .iter()
+                        .any(|suffix| w.peek(&format!("{base}.{suffix}")).is_some())
+                {
+                    return Err(invalid());
+                }
+                return Ok(Projection::Dense {
+                    weight: weight.clone(),
+                    bias: None,
+                });
+            }
+            let matrix = p.matrix(base).ok_or_else(invalid)?;
+            match glimmer_q8::load(matrix, w)? {
+                glimmer_q8::Weight::Projection(proj) => Ok(proj),
+                _ => Err(invalid()),
+            }
+        }
+        Format::Int4(p) => {
+            let matrix = p.matrix(base).ok_or_else(invalid)?;
+            match Projection::native(w, key, matrix.biased())? {
+                Some(proj @ Projection::Native(NativeProjection::GlimmerInt4(_))) => Ok(proj),
+                _ => Err(invalid()),
+            }
+        }
+        _ => Err(invalid()),
     }
 }
 

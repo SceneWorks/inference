@@ -48,6 +48,7 @@ use candle_core::{DType, Device, Tensor};
 #[cfg(test)]
 use candle_layers::attention::gemm_rhs_readable;
 use candle_layers::attention::AttentionOp;
+use core_llm::glimmer::source::Mode as GlimmerMode;
 
 use crate::error::Result;
 
@@ -173,6 +174,17 @@ fn sdpa_eager(
     )
 }
 
+fn causal_mask_observer() -> Option<&'static dyn Fn(usize)> {
+    #[cfg(test)]
+    {
+        Some(&note_causal_mask_build)
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
+}
+
 fn sdpa_eager_with_query_chunk_size(
     queries: &Tensor,
     keys: &Tensor,
@@ -182,10 +194,7 @@ fn sdpa_eager_with_query_chunk_size(
     mask: AttnMask<'_>,
     query_chunk_size: usize,
 ) -> Result<Tensor> {
-    #[cfg(test)]
-    let on_mask: Option<&dyn Fn(usize)> = Some(&note_causal_mask_build);
-    #[cfg(not(test))]
-    let on_mask: Option<&dyn Fn(usize)> = None;
+    let on_mask = causal_mask_observer();
     Ok(AttentionOp::attend_llm_eager(
         queries,
         keys,
@@ -213,6 +222,80 @@ pub fn sdpa_gqa_causal(
     sdpa_gqa(queries, keys, values, scale, AttnMask::Causal)
 }
 
+// The normalization of `sdpa_gqa_f32`. Direct division missed the frozen NVFP4 and
+// W8A16 text fidelity limits, so those builds multiply by Candle's FP32 reciprocal
+// here: NVFP4 in prefill, decode and verification, regardless of global KV format,
+// and W8A16 in prefill. W8A16 and BF16 decode and verify through the decode-attention
+// kernel instead, which divides the summed values by the summed weights once.
+fn glimmer_text_direct_softmax(mode: GlimmerMode) -> bool {
+    !matches!(mode, GlimmerMode::Nvfp4 { .. } | GlimmerMode::CandleQ8W8A16)
+}
+
+/// The Glimmer decoder computes both attention products in FP32, rounding once
+/// when returning the attended values. The resident cache stays BF16.
+pub(crate) fn sdpa_gqa_f32(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f32,
+    mask: AttnMask<'_>,
+    mode: GlimmerMode,
+) -> Result<Tensor> {
+    let m;
+    let mask = match mask {
+        AttnMask::Additive(t) => {
+            m = t.to_dtype(DType::F32)?;
+            AttnMask::Additive(&m)
+        }
+        AttnMask::AdditiveSliding { additive, window } => {
+            m = additive.to_dtype(DType::F32)?;
+            AttnMask::AdditiveSliding {
+                additive: &m,
+                window,
+            }
+        }
+        other => other,
+    };
+    let stock = || glimmer_gqa_f32_unrounded(q, k, v, scale, mask, mode);
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    if crate::glimmer_parity::components::active() {
+        let attended =
+            crate::glimmer_parity::components::attend(q, k, v, scale, mask, mode, stock)?;
+        return Ok(attended.to_dtype(q.dtype())?);
+    }
+    Ok(stock()?.to_dtype(q.dtype())?)
+}
+
+// The shared FP32 Glimmer attention path also gives the guarded singleton
+// control the exact normalization used by normal attention.
+pub(crate) fn glimmer_gqa_f32_unrounded(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f32,
+    mask: AttnMask<'_>,
+    mode: GlimmerMode,
+) -> Result<Tensor> {
+    let (q, k, v) = (
+        q.to_dtype(DType::F32)?,
+        k.to_dtype(DType::F32)?,
+        v.to_dtype(DType::F32)?,
+    );
+    if !glimmer_text_direct_softmax(mode) {
+        return sdpa_gqa(&q, &k, &v, scale, mask);
+    }
+    Ok(AttentionOp::attend_llm_gqa_with_softmax(
+        &q,
+        &k,
+        &v,
+        scale,
+        mask,
+        Some(&crate::primitives::kv_cache::note_kv_materialize),
+        causal_mask_observer(),
+        AttentionOp::glimmer_softmax,
+    )?)
+}
+
 /// Zero-copy grouped-query attention under an explicit `mask` (`sc-19373`, `sc-24132`).
 pub fn sdpa_gqa(
     queries: &Tensor,
@@ -221,10 +304,7 @@ pub fn sdpa_gqa(
     scale: f32,
     mask: AttnMask<'_>,
 ) -> Result<Tensor> {
-    #[cfg(test)]
-    let on_mask: Option<&dyn Fn(usize)> = Some(&note_causal_mask_build);
-    #[cfg(not(test))]
-    let on_mask: Option<&dyn Fn(usize)> = None;
+    let on_mask = causal_mask_observer();
     Ok(AttentionOp::attend_llm_gqa(
         queries,
         keys,
@@ -270,7 +350,24 @@ pub(crate) fn try_flash_attn_varlen(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::Error;
+
+    #[test]
+    fn glimmer_text_normalization_uses_sealed_build_not_cache_mode() {
+        use core_llm::glimmer::{int4::Execution, source::Kv};
+        assert!(glimmer_text_direct_softmax(GlimmerMode::Bf16));
+        assert!(!glimmer_text_direct_softmax(GlimmerMode::CandleQ8W8A16));
+        for kv in [Kv::Bf16, Kv::Nvfp4] {
+            assert!(!glimmer_text_direct_softmax(GlimmerMode::Nvfp4 { kv }));
+        }
+        for activation in [Execution::W4A8, Execution::W4A16] {
+            for kv in [Kv::Bf16, Kv::Int4] {
+                assert!(glimmer_text_direct_softmax(GlimmerMode::Int4 {
+                    activation,
+                    kv
+                }));
+            }
+        }
+    }
 
     fn arange4(b: usize, h: usize, s: usize, d: usize) -> Tensor {
         let n = (b * h * s * d) as f32;
@@ -375,7 +472,7 @@ mod tests {
     /// sc-19373: the folded grouped-query path under an explicit additive mask — head-broadcast
     /// (`[b, 1, q, k]`, including a narrowed view of a wider preallocated mask) and per-head
     /// (`[b, H, q, k]`) — agrees with `repeat_kv` + eager `sdpa` under the same mask, over narrowed
-    /// K/V views, without materializing K/V; `None` is bidirectional; sliding masks are refused.
+    /// K/V views, without materializing K/V; `None` is bidirectional; sliding masks agree with expanded attention.
     #[test]
     fn gqa_additive_matches_repeat_kv_sdpa_without_materializing() {
         use crate::primitives::kv_cache::kv_materialize_count;
@@ -463,11 +560,39 @@ mod tests {
             bits(&sdpa_gqa(&q, &k, &v, 0.5, AttnMask::Causal).unwrap()),
             bits(&sdpa_gqa_causal(&q, &k, &v, 0.5).unwrap())
         );
-        // Sliding masks and a mis-shaped mask head axis are refused.
-        assert!(matches!(
-            sdpa_gqa(&q, &k, &v, 0.5, AttnMask::SlidingCausal { window: 4 }),
-            Err(Error::Unsupported(_))
-        ));
+        // Sliding masks use the same bottom-right alignment as expanded attention.
+        let sliding = AttnMask::SlidingCausal { window: 4 };
+        let folded = sdpa_gqa(&q, &k, &v, 0.5, sliding).unwrap();
+        let expanded = sdpa(
+            &q,
+            &repeat_kv(&k, h / hkv).unwrap(),
+            &repeat_kv(&v, h / hkv).unwrap(),
+            0.5,
+            None,
+            sliding,
+        )
+        .unwrap();
+        assert!(max_abs_diff(&folded, &expanded) <= 1e-6);
+        // Local batch masks are views of the retained key suffix. Preserve
+        // the left-pad exclusion on top of the local lower bound.
+        let padded = build(1, 5, 11);
+        let tail = padded.narrow(3, 2, 9).unwrap();
+        let band = AttnMask::AdditiveSliding {
+            additive: &tail,
+            window: 4,
+        };
+        let folded = sdpa_gqa_f32(&q, &k, &v, 0.5, band, GlimmerMode::Bf16).unwrap();
+        let expanded = sdpa_eager(
+            &q,
+            &repeat_kv(&k, groups).unwrap(),
+            &repeat_kv(&v, groups).unwrap(),
+            0.5,
+            None,
+            band,
+        )
+        .unwrap();
+        assert!(max_abs_diff(&folded, &expanded) <= 1e-6);
+        assert_eq!(candle_layers::attention::gqa_tile_rows(1, 32, 1 << 20), 1);
         let bad = build(1, 5, 9).repeat((1, 2, 1, 1)).unwrap();
         assert!(sdpa_gqa(&q, &k, &v, 0.5, AttnMask::Additive(&bad)).is_err());
     }

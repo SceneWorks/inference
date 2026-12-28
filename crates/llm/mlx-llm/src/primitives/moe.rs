@@ -32,7 +32,7 @@ use crate::primitives::activation::{gelu_tanh, ActivationRole};
 use crate::primitives::decode_kernels;
 #[cfg(test)]
 use crate::primitives::nn::linear;
-use crate::primitives::nn::{rms_norm_unscaled, sigmoid_fp32, silu, silu_fp32};
+use crate::primitives::nn::{rms_norm_unscaled, sigmoid_fp32, silu, silu_times_fp32};
 use crate::primitives::projection::{infer_mlx_affine_geometry, Projection, QuantGrid, QuantSpec};
 use crate::primitives::quant::{in_compute_dtype, quantize_on_stored_grid};
 
@@ -692,10 +692,7 @@ fn silu_times(gate: &Array, up: &Array, qwen4: bool) -> Result<Array> {
     if !qwen4 {
         return Ok(multiply(&silu(gate)?, up)?);
     }
-    match decode_kernels::silu_times(gate, Some(up))? {
-        Some(out) => Ok(out),
-        None => Ok(multiply(&silu_fp32(gate)?, up)?),
-    }
+    silu_times_fp32(gate, up)
 }
 
 /// `x` through `projection`, as [`SparseMoe::for_qwen4`] says.

@@ -404,6 +404,7 @@ fn frozen_qwen38_provider_executes_ar_mtp_tools_and_stops() {
         .generate(&mtp_request, &mut |event| {
             if let StreamEvent::Token { text, channel, .. } = event {
                 match channel {
+                    Channel::Commentary => panic!("unexpected commentary channel"),
                     Channel::Thinking => thinking.push_str(&text),
                     Channel::Content => content.push_str(&text),
                 }

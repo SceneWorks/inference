@@ -1,0 +1,15 @@
+{
+  "manifest": "sha256:b52fb84432ec3a98a2d1f707af056f7a17e5f3e7ab612aaecb8dd57d794ab9b2",
+  "approved": [
+    "sha256:abfa32d09ad9e28d46f611d839d2a13db0f4845fc737c6e8d4fb7e25dc255d2e",
+    "sha256:a5d0c85edd9ce39bc8b7ed67f90b9a111e46e809ad880fabed5fe2d715118dd7"
+  ],
+  "permissions": {
+    "training_authorized": true,
+    "derived_data_authorized": true,
+    "destination": "local_native_training",
+    "external_use_approved": false,
+    "permission_digest": "sha256:cc11c6c4b28d7889adb2a1d3835a62d0742b223ca2ba58036f9b484e7e9c0534",
+    "denied_or_quarantined": false
+  }
+}

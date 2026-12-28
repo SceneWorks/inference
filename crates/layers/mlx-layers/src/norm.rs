@@ -38,14 +38,27 @@ pub fn rms_norm(x: &Array, weight: &Array, eps: f32) -> Result<Array> {
 /// Implemented via [`rms_norm`] against an all-ones weight so it shares the identical fused
 /// reduction kernel and accumulation order as scaled RMSNorm.
 pub fn rms_norm_unscaled(x: &Array, eps: f32) -> Result<Array> {
+    record();
     let width = *x.shape().last().unwrap_or(&1);
     let ones = ones_dtype(&[width], x.dtype())?;
     rms_norm(x, &ones, eps)
 }
 
+/// The fused Metal kernel accumulates every input dtype in `float`. A native
+/// training proof checks that on synthetic rows before it trusts this record.
+fn record() {
+    #[cfg(feature = "model-inference-proof")]
+    core_llm::math_record::note(
+        core_llm::math_record::NORM,
+        Some("mlx::fast::rms_norm"),
+        Dtype::Float32,
+    );
+}
+
 /// RMSNorm computed in `f32` (casting both `x` and `weight` to `f32`) and cast back to `x`'s
 /// original dtype (`NormDtype::F32RoundTrip`).
 pub fn rms_norm_f32(x: &Array, weight: &Array, eps: f32) -> Result<Array> {
+    record();
     let orig = x.dtype();
     let out = rms_norm(
         &x.as_dtype(Dtype::Float32)?,

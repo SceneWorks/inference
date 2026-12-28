@@ -75,7 +75,7 @@ use mlx_rs::Array;
 
 use crate::config::ModelConfig;
 use crate::error::{Error, Result};
-use crate::models::llama::{LayerPlan, MaskNarrowing, RopeTables, SharedKv};
+use crate::models::llama::{LayerPlan, LlamaLayer, MaskNarrowing, RopeTables, SharedKv};
 use crate::primitives::projection::QuantSpec;
 use crate::primitives::{AttnMask, KvCache, Weights};
 
@@ -132,6 +132,7 @@ pub(crate) fn layer_index_of(key: &str) -> Option<usize> {
         || key.starts_with("vision_model.")
         || key.starts_with("visual.")
         || key.starts_with("model.visual.")
+        || key.starts_with("model.vision_tower.")
         || key.starts_with("model.image_encoder.")
         || key.starts_with("model.vision_embedder.")
         || key.starts_with("model.audio_embedder.")
@@ -203,6 +204,7 @@ struct IndexedShardPlan {
 /// or `model.safetensors.index.json` JSON parsing on every layer of every token.
 #[derive(Clone, Debug)]
 pub(crate) struct ShardPlan {
+    pub(crate) glimmer: Option<std::sync::Arc<core_llm::glimmer::source::Plan>>,
     all_shards: Vec<PathBuf>,
     indexed: Option<IndexedShardPlan>,
 }
@@ -253,9 +255,11 @@ impl ShardPlan {
     /// Open only the shard(s) and non-table keys needed for a single physical decoder `layer_idx`.
     pub(crate) fn open_for_layer(&self, layer_idx: usize) -> Result<Weights> {
         let shards = self.shards_for_layer(layer_idx)?;
-        Weights::from_selected_shards(shards, |k| {
-            layer_index_of(k) == Some(layer_idx) && !core_llm::qwen4::is_table_tensor(k)
-        })
+        Weights::from_selected_with_plan(
+            shards,
+            |k| layer_index_of(k) == Some(layer_idx) && !core_llm::qwen4::is_table_tensor(k),
+            self.glimmer.as_ref(),
+        )
     }
 
     /// Open only the shard(s) and non-table keys needed for decoder layers `0..max_layers`.
@@ -264,10 +268,14 @@ impl ShardPlan {
             return Ok(Weights::default());
         }
         let shards = self.shards_for_layers(max_layers)?;
-        Weights::from_selected_shards(&shards, |k| {
-            layer_index_of(k).is_some_and(|idx| idx < max_layers)
-                && !core_llm::qwen4::is_table_tensor(k)
-        })
+        Weights::from_selected_with_plan(
+            &shards,
+            |k| {
+                layer_index_of(k).is_some_and(|idx| idx < max_layers)
+                    && !core_llm::qwen4::is_table_tensor(k)
+            },
+            self.glimmer.as_ref(),
+        )
     }
 
     /// Header-only probe: whether any decoder layer in `0..max_layers` carries native quantized
@@ -370,6 +378,7 @@ impl StreamedWeightsSource {
     pub(crate) fn resolve_shard_plan(&self) -> Result<ShardPlan> {
         match self {
             Self::File(p) => Ok(ShardPlan {
+                glimmer: None,
                 all_shards: vec![p.clone()],
                 indexed: None,
             }),
@@ -450,6 +459,7 @@ impl StreamedWeightsSource {
             None
         };
         Ok(ShardPlan {
+            glimmer: None,
             all_shards: allowed_shards.to_vec(),
             indexed,
         })
@@ -690,10 +700,14 @@ impl<'a> PassView<'a> {
                     // lazy map is live at a time.
                     self.active = None;
                     let max_layers = self.max_layers;
-                    let view = Weights::from_selected_shards(shards, |k| {
-                        layer_index_of(k).is_some_and(|idx| idx < max_layers)
-                            && !core_llm::qwen4::is_table_tensor(k)
-                    })?;
+                    let view = Weights::from_selected_with_plan(
+                        shards,
+                        |k| {
+                            layer_index_of(k).is_some_and(|idx| idx < max_layers)
+                                && !core_llm::qwen4::is_table_tensor(k)
+                        },
+                        self.plan.glimmer.as_ref(),
+                    )?;
                     #[cfg(test)]
                     {
                         self.shard_opens += 1;
@@ -836,6 +850,16 @@ impl SequentialStack {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn layer_plan(&self) -> &LayerPlan {
+        &self.plan
+    }
+
+    #[cfg(test)]
+    pub(crate) fn layer_plan_mut(&mut self) -> &mut LayerPlan {
+        &mut self.plan
+    }
+
     pub(crate) fn max_layers(&self) -> usize {
         self.max_layers
     }
@@ -859,7 +883,10 @@ impl SequentialStack {
 
     /// Open a fresh [`PassView`] for `layers_executed` layers (capped at `max_layers`).
     pub(crate) fn open_pass(&self, layers_executed: usize) -> Result<PassView<'_>> {
-        PassView::open(&self.shard_plan, layers_executed.min(self.max_layers))
+        self.plan.check_adapter_source()?;
+        let pass = PassView::open(&self.shard_plan, layers_executed.min(self.max_layers))?;
+        self.plan.check_adapter_source()?;
+        Ok(pass)
     }
 
     /// Materialize layer `i` through `pass`, run it over `h`, drop the layer, and drain its tensors.
@@ -877,15 +904,41 @@ impl SequentialStack {
         shared: &mut SharedKv,
         flush_window: bool,
     ) -> Result<Array> {
+        self.plan.check_adapter_shards(&self.shard_plan, i)?;
         pass.run_layer(
             i,
             &self.observation,
             flush_window,
             |view| self.plan.load(view, cfg, self.quant, i),
             |layer| {
+                // PassView has now materialized and verified this physical layer.
+                self.plan.check_adapter_shards(&self.shard_plan, i)?;
                 let out = layer.forward(h, ropes, mask, narrowing, cache, i, shared)?;
                 let carry = vec![out.clone()];
                 Ok((out, carry))
+            },
+        )
+    }
+
+    /// Materialize layer `i` through `pass` once for `run`, which evaluates all that it keeps, then
+    /// drop the layer and drain its tensors.
+    pub(crate) fn run_tiles_in_pass(
+        &self,
+        pass: &mut PassView<'_>,
+        cfg: &ModelConfig,
+        i: usize,
+        flush_window: bool,
+        run: impl FnOnce(&LlamaLayer) -> Result<()>,
+    ) -> Result<()> {
+        self.plan.check_adapter_shards(&self.shard_plan, i)?;
+        pass.run_layer(
+            i,
+            &self.observation,
+            flush_window,
+            |view| self.plan.load(view, cfg, self.quant, i),
+            |layer| {
+                self.plan.check_adapter_shards(&self.shard_plan, i)?;
+                Ok((run(layer)?, Vec::new()))
             },
         )
     }
@@ -902,12 +955,15 @@ impl SequentialStack {
         caches: &mut [&mut dyn KvCache],
         flush_window: bool,
     ) -> Result<Array> {
+        self.plan.check_adapter_shards(&self.shard_plan, i)?;
         pass.run_layer(
             i,
             &self.observation,
             flush_window,
             |view| self.plan.load(view, cfg, self.quant, i),
             |layer| {
+                // PassView has now materialized and verified this physical layer.
+                self.plan.check_adapter_shards(&self.shard_plan, i)?;
                 let out = layer.forward_per_seq(h, ropes, caches, i)?;
                 let carry = vec![out.clone()];
                 Ok((out, carry))
@@ -918,8 +974,11 @@ impl SequentialStack {
     /// Open a fresh lazy view of the source covering only layers `0..layers_executed` (capped at
     /// `max_layers`). Called once per stack pass.
     pub(crate) fn open_for(&self, layers_executed: usize) -> Result<Weights> {
+        self.plan.check_adapter_source()?;
         let limit = layers_executed.min(self.max_layers);
-        self.shard_plan.open_for_layers(limit)
+        let view = self.shard_plan.open_for_layers(limit)?;
+        self.plan.check_adapter_source()?;
+        Ok(view)
     }
 
     /// Materialize layer `i` out of `view`, run it over `h`, drop the layer, and drain the view of
@@ -940,11 +999,13 @@ impl SequentialStack {
         flush_window: bool,
     ) -> Result<Array> {
         let out = {
+            self.plan.check_adapter_shards(&self.shard_plan, i)?;
             let layer = self.plan.load(view, cfg, self.quant, i)?;
             // Hazard 3 (sc-22414): the layer's buffers are freshly loaded on every pass, and the
             // GPU's view of a fresh buffer can lag the CPU's. Force them resident and hold until
             // the GPU reads the same bytes before the forward consumes them.
             view.verify_accessed_gpu_view()?;
+            self.plan.check_adapter_shards(&self.shard_plan, i)?;
             self.observation.record_layer();
             let out = layer.forward(h, ropes, mask, narrowing, cache, i, shared)?;
             if flush_window {
@@ -999,6 +1060,10 @@ mod tests {
             Some(7)
         );
         assert_eq!(layer_index_of("mtp.layers.0.self_attn.q_proj.weight"), None);
+        assert_eq!(
+            layer_index_of("model.vision_tower.layers.0.attn.q_proj.weight"),
+            None
+        );
         assert_eq!(
             layer_index_of("vision_tower.vision_model.encoder.layers.0.self_attn.q_proj.weight"),
             None

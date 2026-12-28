@@ -357,6 +357,28 @@ pub fn ensure_disjoint_artifact_dirs(
     Ok(())
 }
 
+/// Preflight both output directories before publishing a PEFT/checkpoint pair.
+/// Reject existing paths, including dangling symlinks, without touching them.
+/// Each atomic writer still checks its own destination during publication.
+pub fn ensure_new_checkpoint_dirs(
+    peft_dir: &Path,
+    resume_dir: &Path,
+) -> Result<(), TrainingContractError> {
+    ensure_disjoint_artifact_dirs(peft_dir, resume_dir)?;
+    for path in [peft_dir, resume_dir] {
+        let reason = match fs::symlink_metadata(path) {
+            Ok(_) => "refusing to overwrite an existing checkpoint destination".into(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => error.to_string(),
+        };
+        return Err(TrainingContractError::Io {
+            path: path.display().to_string(),
+            reason,
+        });
+    }
+    Ok(())
+}
+
 /// Atomically write a committed resume bundle (`CheckpointStatus::Committed`) strictly separate
 /// from `peft_receipt.peft_dir`.
 pub fn write_committed_resume(
@@ -414,6 +436,7 @@ fn write_resume_bundle(
 
     let peft_config_sha256 =
         normalize_sha256_hex("peft_receipt.config_sha256", &peft_receipt.config_sha256)?;
+    super::peft_export::check_training_config(job_spec, &peft_config_sha256)?;
     let peft_weights_sha256 =
         normalize_sha256_hex("peft_receipt.weights_sha256", &peft_receipt.weights_sha256)?;
     let expected_adapter_digest =
@@ -821,6 +844,7 @@ pub fn read_and_validate_resume_with_pins(
     }
 
     // 5. PEFT adapter digest self-consistency + optional external pin.
+    super::peft_export::check_training_config(expected_job_spec, &state.peft_config_sha256)?;
     let recomputed_adapter_digest =
         canonical_adapter_digest(&state.peft_config_sha256, &state.peft_weights_sha256).map_err(
             |e| TrainingContractError::CorruptCheckpoint {

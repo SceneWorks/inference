@@ -580,7 +580,7 @@ where
     })
 }
 
-fn build_turn_inputs(turn: &core_llm::training::RolloutTurn) -> (Vec<u32>, Vec<f32>) {
+pub(crate) fn build_turn_inputs(turn: &core_llm::training::RolloutTurn) -> (Vec<u32>, Vec<f32>) {
     let prompt_len = turn.prompt_token_ids.len();
     let g = turn.sampled_token_ids.len();
     let mut input_ids = Vec::with_capacity(prompt_len + g - 1);
@@ -2048,6 +2048,7 @@ mod tests {
         // Enforce job.base.proof_base when BaseDtypePolicy::AllowF32ProofBase is passed.
         let mut non_proof_job = job1.clone();
         non_proof_job.base = match family {
+            TrainingBaseFamily::Glimmer => panic!("Qwen fixture helper received Glimmer"),
             TrainingBaseFamily::Qwen4Moe => TrainingBaseSpec::official_qwen4(),
             TrainingBaseFamily::Qwen38Dense => TrainingBaseSpec::official_qwen38(),
         };

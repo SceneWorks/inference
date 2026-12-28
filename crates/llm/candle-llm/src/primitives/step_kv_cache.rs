@@ -21,19 +21,30 @@
 //!
 //! [`CausalLm`]: crate::models::CausalLm
 
+mod glimmer_packed;
+#[cfg(test)]
+pub(crate) use glimmer_packed::tests::fixture as glimmer_int4_fixture;
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) use glimmer_packed::tests::nvfp4_config as glimmer_nvfp4_config;
+pub use glimmer_packed::GlimmerPackedKv;
+pub(crate) use glimmer_packed::PROMPT_KV_TILE;
+
 use candle_core::{DType, Device, Tensor};
 
 use crate::error::{Error, Result};
 use crate::primitives::decode_cache::{tensor_bytes, CacheMemory, DecodeCache};
 use crate::primitives::device_positions::DevicePositions;
 use crate::primitives::kv_cache::{
-    ContiguousKvCache, IndexedKv, KvCache, KvCacheKind, StaticKvCache,
+    ContiguousKvCache, IndexedKv, KvCache, KvCacheKind, Retention, StaticKvCache, StoredKv,
 };
 use crate::primitives::paged_kv_cache::PagedKvCache;
 
 /// One layer's cached key/value geometry.
 #[derive(Clone, Debug)]
 pub struct LayerKvShape {
+    /// Causal window (including this token) and largest provisional block.
+    /// None keeps the entire history.
+    pub retention: Option<(usize, usize)>,
     /// Cached K/V heads (the un-expanded GQA count; the full head count for MLA).
     pub kv_heads: usize,
     /// Key head width.
@@ -42,6 +53,13 @@ pub struct LayerKvShape {
     pub value_dim: usize,
     /// The device the layer (and so its cache) lives on — per layer for a pipeline-sharded model.
     pub device: Device,
+}
+
+impl LayerKvShape {
+    fn rows(&self, capacity: usize) -> usize {
+        self.retention
+            .map_or(capacity, |r| Retention::new(r).capacity().min(capacity))
+    }
 }
 
 /// A decoder's per-layer KV geometry: what a preallocation allocates and what admission prices.
@@ -76,7 +94,7 @@ impl KvLayout {
                 l.kv_heads,
                 l.key_dim,
                 l.value_dim,
-                capacity,
+                l.rows(capacity),
                 self.dtype,
             ))
         })
@@ -114,6 +132,7 @@ enum Backing {
 /// The shared step-seam cache (see the module docs).
 pub struct StepKvCache {
     backing: Backing,
+    glimmer_packed: Option<glimmer_packed::Format>,
     rope_delta: i32,
     bytes_per_position: usize,
     /// The device-staged step positions of a static backing built
@@ -141,7 +160,8 @@ impl StepKvCache {
     /// An empty cache on the growing ([`ContiguousKvCache`]) backing.
     pub fn growing(layout: &KvLayout) -> Self {
         Self {
-            backing: Backing::Growing(ContiguousKvCache::new(layout.layers.len())),
+            glimmer_packed: None,
+            backing: Backing::Growing(ContiguousKvCache::with_layout(layout)),
             rope_delta: 0,
             bytes_per_position: layout.bytes_per_position(),
             positions: None,
@@ -158,6 +178,15 @@ impl StepKvCache {
     /// [`Self::preallocated`] for `batch` uniform sequences sharing one preallocated static cache
     /// (`batch >= 1`, `capacity >= 1`).
     pub fn preallocated_batched(layout: &KvLayout, batch: usize, capacity: usize) -> Result<Self> {
+        Self::allocate(layout, batch, capacity, None)
+    }
+
+    fn allocate(
+        layout: &KvLayout,
+        batch: usize,
+        capacity: usize,
+        glimmer_packed: Option<core_llm::glimmer::Config>,
+    ) -> Result<Self> {
         if batch == 0 || capacity == 0 {
             return Err(Error::Msg(
                 "a static KV cache needs positive batch size and capacity".into(),
@@ -169,26 +198,66 @@ impl StepKvCache {
             .map(|l| {
                 l.as_ref()
                     .map(|l| {
-                        StaticKvCache::with_value_dim(
+                        let (keys, values) = match (glimmer_packed, l.retention) {
+                            (Some(cfg), None) => glimmer_packed::storage(cfg.tier())?,
+                            _ => ((l.key_dim, layout.dtype), (l.value_dim, layout.dtype)),
+                        };
+                        StaticKvCache::with_storage(
                             1,
                             batch,
                             l.kv_heads,
-                            l.key_dim,
-                            l.value_dim,
-                            capacity,
-                            layout.dtype,
+                            keys,
+                            values,
+                            l.rows(capacity),
                             &l.device,
                         )
+                        .map(|cache| cache.retained(capacity, l.retention.map(Retention::new)))
                     })
                     .transpose()
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
+            glimmer_packed: glimmer_packed.map(|cfg| glimmer_packed::Format::new(cfg, layout)),
             backing: Backing::Static(layers),
             rope_delta: 0,
             bytes_per_position: layout.bytes_per_position().saturating_mul(batch),
             positions: None,
         })
+    }
+
+    /// An empty cache of one sequence that writes batch row `row` of this static cache in
+    /// place, `pad` positions in. It is the cache of a request decoding alone: its positions
+    /// count from the first token, and it returns no padding.
+    pub(crate) fn lane(&self, row: usize, pad: usize) -> Result<Self> {
+        let (Backing::Static(layers), None) = (&self.backing, &self.positions) else {
+            return Err(Error::Msg(
+                "a sequence's own view needs a static cache with host positions".into(),
+            ));
+        };
+        let delta = i32::try_from(pad).map_err(|_| Error::Msg("KV padding overflow".into()))?;
+        Ok(Self {
+            backing: Backing::Static(
+                layers
+                    .iter()
+                    .map(|l| l.as_ref().map(|l| l.lane(row, pad)).transpose())
+                    .collect::<Result<_>>()?,
+            ),
+            glimmer_packed: self.glimmer_packed.clone(),
+            rope_delta: -delta,
+            bytes_per_position: self.bytes_per_position,
+            positions: None,
+        })
+    }
+
+    /// Take over the `end` positions that every [`Self::lane`] has written.
+    pub(crate) fn lanes_written(&mut self, end: usize) -> Result<()> {
+        let Backing::Static(layers) = &mut self.backing else {
+            return Err(Error::Msg("only a static cache has lanes".into()));
+        };
+        layers
+            .iter_mut()
+            .flatten()
+            .try_for_each(|l| l.lanes_written(end))
     }
 
     /// This static cache staging its step positions on the device (sc-24441): the decoder writes
@@ -198,6 +267,11 @@ impl StepKvCache {
     /// caching layer's device (the decoder refuses the path for a pipeline-sharded stack). A
     /// growing or paged backing is [`Error::Msg`].
     pub fn with_device_positions(mut self) -> Result<Self> {
+        if self.block().is_some() {
+            return Err(Error::Unsupported(
+                "windowed KV needs absolute host positions".into(),
+            ));
+        }
         let Backing::Static(layers) = &self.backing else {
             return Err(Error::Msg(
                 "StepKvCache: device positions need the static (preallocated) backing".into(),
@@ -222,6 +296,7 @@ impl StepKvCache {
     /// An existing paged cache behind the seam (see the module docs for why it is kept).
     pub fn paged(cache: PagedKvCache, layout: &KvLayout) -> Self {
         Self {
+            glimmer_packed: None,
             backing: Backing::Paged(cache),
             rope_delta: 0,
             bytes_per_position: layout.bytes_per_position(),
@@ -274,6 +349,8 @@ impl StepKvCache {
     /// layer that caches nothing (or has not been written). What the cross-turn prefix cache
     /// snapshots (sc-24437); a paged backing is [`Error::Unsupported`] (its blocks are shared
     /// through the pool's own copy-on-write, not snapshotted).
+    /// For packed Glimmer global slots this returns raw (codes, metadata)
+    /// so prefix snapshots preserve the exact representation.
     pub fn layer_kv(&self, layer: usize) -> Result<Option<(Tensor, Tensor)>> {
         match &self.backing {
             Backing::Static(layers) => layers
@@ -286,6 +363,93 @@ impl StepKvCache {
                 "StepKvCache: a paged backing is not snapshotted by the prefix cache".into(),
             )),
         }
+    }
+
+    /// Room for a prefix snapshot at `end`, for each layer, before any of them has reached it. A
+    /// growing cache allocates in every layer anyway, so its layers get none.
+    pub(crate) fn snapshot_room(&self, end: usize) -> Result<Vec<Option<(Tensor, Tensor)>>> {
+        match &self.backing {
+            Backing::Static(layers) => layers
+                .iter()
+                .map(|l| l.as_ref().map(|l| l.room(0, end)).transpose())
+                .collect(),
+            _ => Ok(vec![None; KvCache::num_layers(self)]),
+        }
+    }
+
+    /// Fill `layer`'s part of a [`Self::snapshot_room`] once that layer has written exactly the
+    /// positions that the room is for.
+    pub(crate) fn fill_snapshot_room(
+        &self,
+        layer: usize,
+        room: &mut Option<(Tensor, Tensor)>,
+    ) -> Result<()> {
+        let Backing::Static(layers) = &self.backing else {
+            *room = self.snapshot_layer(layer, usize::MAX)?;
+            return Ok(());
+        };
+        match (&layers[layer], room) {
+            (Some(l), Some(room)) => l.copy_into(0, room),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn block(&self) -> Option<usize> {
+        match &self.backing {
+            Backing::Static(layers) => layers.iter().flatten().filter_map(|l| l.block()).min(),
+            Backing::Growing(cache) => cache.block(),
+            Backing::Paged(_) => None,
+        }
+    }
+
+    fn append_storage(
+        &mut self,
+        layer: usize,
+        keys: &Tensor,
+        values: &Tensor,
+    ) -> Result<(Tensor, Tensor)> {
+        match &mut self.backing {
+            Backing::Growing(c) => c.update(layer, keys, values),
+            Backing::Paged(c) => c.update(layer, keys, values),
+            Backing::Static(layers) => Self::static_slot(layers, layer)?.update(0, keys, values),
+        }
+    }
+
+    fn append_stored(&mut self, layer: usize, keys: &Tensor, values: &Tensor) -> Result<StoredKv> {
+        match &mut self.backing {
+            Backing::Growing(c) => c.update_stored(layer, keys, values),
+            Backing::Paged(c) => c.update_stored(layer, keys, values),
+            Backing::Static(layers) => {
+                Self::static_slot(layers, layer)?.update_stored(0, keys, values)
+            }
+        }
+    }
+
+    fn static_slot(
+        layers: &mut [Option<StaticKvCache>],
+        layer: usize,
+    ) -> Result<&mut StaticKvCache> {
+        layers
+            .get_mut(layer)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| {
+                Error::Msg(format!(
+                    "StepKvCache: layer {layer} has no static KV slot (it caches nothing)"
+                ))
+            })
+    }
+
+    /// A packed cache takes the plain writes of its local layers alone.
+    fn check_plain_write(&self, layer: usize, keys: &Tensor, values: &Tensor) -> Result<()> {
+        if self.glimmer_packed.is_some() {
+            if self.glimmer_global(layer)? {
+                return Err(Error::Msg(
+                    "use append_glimmer_global for packed global KV".into(),
+                ));
+            }
+            self.check_glimmer_write(layer, None, keys, values)?;
+        }
+        Ok(())
     }
 
     fn first_static(layers: &[Option<StaticKvCache>]) -> Option<&StaticKvCache> {
@@ -329,20 +493,39 @@ pub(crate) fn gather_tree_branch(
 }
 
 impl KvCache for StepKvCache {
-    fn update(&mut self, layer: usize, keys: &Tensor, values: &Tensor) -> Result<(Tensor, Tensor)> {
-        match &mut self.backing {
-            Backing::Growing(c) => c.update(layer, keys, values),
-            Backing::Paged(c) => c.update(layer, keys, values),
-            Backing::Static(layers) => layers
-                .get_mut(layer)
-                .and_then(Option::as_mut)
-                .ok_or_else(|| {
-                    Error::Msg(format!(
-                        "StepKvCache: layer {layer} has no static KV slot (it caches nothing)"
-                    ))
-                })?
-                .update(0, keys, values),
+    fn restore_layer(
+        &mut self,
+        layer: usize,
+        first: usize,
+        keys: &Tensor,
+        values: &Tensor,
+    ) -> Result<()> {
+        if self.glimmer_packed.is_some() {
+            self.check_glimmer_write(layer, Some(first), keys, values)?;
+        } else if Self::packed_glimmer_slot(keys, values) {
+            return Err(Error::Msg(
+                "cannot restore packed Glimmer KV to a dense cache".into(),
+            ));
         }
+        match &mut self.backing {
+            Backing::Static(layers) => {
+                let l = layers[layer]
+                    .as_mut()
+                    .ok_or_else(|| Error::Msg("missing KV slot".into()))?;
+                l.restore_layer(0, first, keys, values)
+            }
+            Backing::Growing(c) => c.restore_layer(layer, first, keys, values),
+            Backing::Paged(_) => Err(Error::Unsupported("paged KV restore".into())),
+        }
+    }
+    fn update(&mut self, layer: usize, keys: &Tensor, values: &Tensor) -> Result<(Tensor, Tensor)> {
+        self.check_plain_write(layer, keys, values)?;
+        self.append_storage(layer, keys, values)
+    }
+
+    fn update_stored(&mut self, layer: usize, keys: &Tensor, values: &Tensor) -> Result<StoredKv> {
+        self.check_plain_write(layer, keys, values)?;
+        self.append_stored(layer, keys, values)
     }
 
     fn offset(&self) -> i32 {
@@ -370,7 +553,12 @@ impl KvCache for StepKvCache {
     }
 
     fn retain_sequences(&mut self, keep: &[i32]) -> Result<()> {
+        let bounded = self.positions.is_none() && self.block().is_some();
         match &mut self.backing {
+            Backing::Static(layers) if bounded => layers
+                .iter_mut()
+                .flatten()
+                .try_for_each(|l| l.compact_rows(keep)),
             Backing::Growing(c) => c.retain_sequences(keep),
             Backing::Paged(c) => c.retain_sequences(keep),
             Backing::Static(_) => Err(Error::Unsupported(
@@ -384,6 +572,9 @@ impl KvCache for StepKvCache {
             Backing::Growing(c) => c.truncate(len),
             Backing::Paged(c) => c.truncate(len),
             Backing::Static(layers) => {
+                for l in layers.iter().flatten() {
+                    l.check_rollback(len.max(0) as usize)?;
+                }
                 for l in layers.iter_mut().flatten() {
                     l.truncate(len)?;
                 }
@@ -417,14 +608,7 @@ impl KvCache for StepKvCache {
             return Ok(None);
         };
         let start = positions.start()?;
-        let slot = layers
-            .get_mut(layer)
-            .and_then(Option::as_mut)
-            .ok_or_else(|| {
-                Error::Msg(format!(
-                    "StepKvCache: layer {layer} has no static KV slot (it caches nothing)"
-                ))
-            })?;
+        let slot = Self::static_slot(layers, layer)?;
         let (keys, values) = slot.update_at(0, keys, values, &start)?;
         Ok(Some(IndexedKv {
             keys,
@@ -435,6 +619,15 @@ impl KvCache for StepKvCache {
 }
 
 impl DecodeCache for StepKvCache {
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    fn glimmer_parity_cache(&mut self) -> Result<&mut StepKvCache> {
+        Ok(self)
+    }
+
+    fn can_take_back(&self, n: usize) -> bool {
+        self.block().is_none_or(|block| n <= block)
+    }
+
     fn len(&self) -> i32 {
         KvCache::offset(self)
     }
@@ -536,6 +729,9 @@ impl DecodeCache for StepKvCache {
     /// The static and growing backings keep any branch (gather, then rewrite in place / append);
     /// a paged backing's blocks may be shared with other sequences and are not rewritten.
     fn tree_unsupported(&self) -> Option<&'static str> {
+        if self.block().is_some() {
+            return Some("retained KV needs a linear branch");
+        }
         match self.backing {
             Backing::Paged(_) => Some("a paged KV cache cannot keep an arbitrary tree branch"),
             Backing::Static(_) | Backing::Growing(_) => None,
@@ -613,6 +809,7 @@ const _: fn() = || {
     assert_send::<ContiguousKvCache>();
     assert_send::<Vec<Option<StaticKvCache>>>();
     assert_send::<Option<DevicePositions>>();
+    assert_send::<Option<glimmer_packed::Format>>();
     assert_send::<SendStaticStepKvCache>();
 };
 
@@ -703,6 +900,7 @@ mod tests {
     fn layout() -> KvLayout {
         let shape = |kv_heads, key_dim, value_dim| {
             Some(LayerKvShape {
+                retention: None,
                 kv_heads,
                 key_dim,
                 value_dim,
@@ -714,6 +912,285 @@ mod tests {
         KvLayout {
             layers: vec![shape(2, 4, 4), shape(1, 8, 8), shape(3, 6, 4), None],
             dtype: DType::F32,
+        }
+    }
+
+    #[test]
+    fn a_lane_fills_its_own_row_of_the_wave_as_a_cache_of_its_own() {
+        let mut layout = layout();
+        layout.layers.truncate(2);
+        layout.layers[0].as_mut().unwrap().retention = Some((5, 3));
+        let shapes = [(2, 4), (1, 8)];
+        let first_head = |t: &Tensor| {
+            let t = t.narrow(1, 0, 1).unwrap().narrow(3, 0, 1).unwrap();
+            t.flatten_all().unwrap().to_vec1::<f32>().unwrap()
+        };
+        let mut wave = StepKvCache::preallocated_batched(&layout, 2, 12).unwrap();
+        // Twelve tokens, then eight behind four columns of padding.
+        for (row, tokens) in [(0, 12), (1, 8)] {
+            let mut lane = wave.lane(row, 12 - tokens).unwrap();
+            let mut own = StepKvCache::preallocated(&layout, tokens).unwrap();
+            for token in 0..tokens {
+                for (layer, (heads, width)) in shapes.into_iter().enumerate() {
+                    let value = (100 * (row + 1) + token) as f64;
+                    let t = Tensor::ones((1, heads, 1, width), DType::F32, &Device::Cpu).unwrap();
+                    let t = (t * value).unwrap();
+                    let (k, v) = lane.update(layer, &t, &t).unwrap();
+                    let (own_k, own_v) = own.update(layer, &t, &t).unwrap();
+                    assert_eq!(first_head(&k), first_head(&own_k));
+                    assert_eq!(first_head(&v), first_head(&own_v));
+                }
+                // The next token's position ignores the padding.
+                assert_eq!(lane.offset() + lane.rope_delta(), token as i32 + 1);
+            }
+        }
+        wave.lanes_written(12).unwrap();
+        assert_eq!((wave.offset(), wave.batch_size()), (12, 2));
+        // The local layer keeps its last seven columns.
+        for (layer, first) in [(0, 5), (1, 0)] {
+            let (k, v) = wave.layer_kv(layer).unwrap().unwrap();
+            let want = (0..2).flat_map(|row| {
+                (first..12).map(move |c| match (row, c) {
+                    (1, 0..4) => 0.,
+                    (1, _) => (200 + c - 4) as f32,
+                    _ => (100 + c) as f32,
+                })
+            });
+            let want = want.collect::<Vec<_>>();
+            assert_eq!((first_head(&k), first_head(&v)), (want.clone(), want));
+        }
+        assert!(matches!(
+            wave.lanes_written(13),
+            Err(Error::KvCapacityExceeded { .. })
+        ));
+        assert!(StepKvCache::growing(&layout).lane(0, 0).is_err());
+    }
+
+    /// A step reads the buffers that the cache writes, without a copy, also after the ring wraps
+    /// and after a rejected draft. A prefix snapshot shares nothing with them.
+    #[test]
+    fn a_stored_step_reads_the_live_ring() {
+        use crate::decode::PrefixSnapshot;
+        let mut layout = layout();
+        layout.layers.truncate(2);
+        layout.layers[0].as_mut().unwrap().retention = Some((5, 3));
+        let mut cache = StepKvCache::preallocated(&layout, 29).unwrap();
+        let mut copied = StepKvCache::preallocated(&layout, 29).unwrap();
+        let address = [0, 1].map(|layer| cache.storage_addresses(layer).unwrap().unwrap());
+        let mut value = 0.;
+        let mut write = |cache: &mut StepKvCache, copied: &mut StepKvCache, rows: usize| {
+            value += 100.;
+            for (layer, heads, d) in [(0, 2, 4), (1, 1, 8)] {
+                let t = Tensor::arange(0f32, (heads * rows * d) as f32, &Device::Cpu).unwrap();
+                let t = ((t + value).unwrap().reshape((1, heads, rows, d))).unwrap();
+                let v = (&t * -1.).unwrap();
+                let before = crate::primitives::kv_materialize_count();
+                let stored = cache.update_stored(layer, &t, &v).unwrap();
+                assert_eq!(crate::primitives::kv_materialize_count(), before);
+                let live = [&stored.keys, &stored.values]
+                    .map(|t| crate::primitives::storage_address(t).unwrap());
+                assert_eq!((live[0], live[1]), address[layer]);
+                let (k, v) = copied.update(layer, &t, &v).unwrap();
+                let size = stored.keys.dim(2).unwrap();
+                assert_eq!(stored.held.len, k.dim(2).unwrap());
+                for column in 0..stored.held.len {
+                    let row = (stored.held.at + column) % size;
+                    for (ring, copy) in [(&stored.keys, &k), (&stored.values, &v)] {
+                        let ring = ring.narrow(2, row, 1).unwrap();
+                        assert_eq!(host(&ring), host(&copy.narrow(2, column, 1).unwrap()));
+                    }
+                }
+            }
+        };
+        for _ in 0..3 {
+            write(&mut cache, &mut copied, 3);
+        }
+        let held = |entry: &crate::decode::PrefixEntry| {
+            let crate::decode::PrefixEntry::Kv { layers, .. } = entry else {
+                panic!("expected K and V")
+            };
+            let pairs = layers.iter().flatten().flat_map(|(k, v)| [k, v]);
+            pairs.map(host).collect::<Vec<_>>()
+        };
+        let snapshot = cache.snapshot(9).unwrap();
+        let kept = held(&snapshot);
+        for rejected in [2, 1, 3, 2] {
+            write(&mut cache, &mut copied, 3);
+            let end = cache.offset() - rejected;
+            for cache in [&mut cache, &mut copied] {
+                KvCache::truncate(cache, end).unwrap();
+            }
+        }
+        write(&mut cache, &mut copied, 1);
+        assert_eq!(held(&snapshot), kept);
+    }
+
+    #[test]
+    fn glimmer_batch_compaction_after_wrap_preserves_absolute_offset_and_rows() {
+        let mut layout = layout();
+        layout.layers.truncate(2);
+        layout.layers[0].as_mut().unwrap().retention = Some((5, 3));
+        let mut cache = StepKvCache::preallocated_batched(&layout, 3, 29).unwrap();
+        for start in (0..12).step_by(3) {
+            for (layer, heads, d) in [(0, 2, 4), (1, 1, 8)] {
+                let vals = (0..3)
+                    .flat_map(|b| (start..start + 3).map(move |i| (100 * b + i) as f32))
+                    .collect::<Vec<_>>();
+                let t = Tensor::from_vec(vals, (3, 1, 3, 1), &Device::Cpu)
+                    .unwrap()
+                    .broadcast_as((3, heads, 3, d))
+                    .unwrap()
+                    .contiguous()
+                    .unwrap();
+                cache.update(layer, &t, &t).unwrap();
+            }
+        }
+        cache.retain_sequences(&[2, 0]).unwrap();
+        assert_eq!(cache.offset(), 12);
+        assert_eq!(cache.batch_size(), 2);
+        for layer in 0..2 {
+            let (k, v) = cache.layer_kv(layer).unwrap().unwrap();
+            let first = if layer == 0 { 5 } else { 0 };
+            for t in [k, v] {
+                let got = t
+                    .narrow(1, 0, 1)
+                    .unwrap()
+                    .narrow(3, 0, 1)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                assert_eq!(
+                    got,
+                    [2, 0]
+                        .into_iter()
+                        .flat_map(|b| (first..12).map(move |i| (100 * b + i) as f32))
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+        let t = Tensor::zeros((1, 2, 3, 4), DType::F32, &Device::Cpu).unwrap();
+        assert!(StepKvCache::preallocated(&layout, 29)
+            .unwrap()
+            .restore_layer(0, 9, &t, &t)
+            .is_err());
+    }
+
+    #[test]
+    fn glimmer_retention_wrap_rollback_and_exact_prefix() {
+        use crate::decode::PrefixSnapshot;
+        let mut layout = layout();
+        layout.layers.truncate(2);
+        layout.layers[0].as_mut().unwrap().retention = Some((5, 3));
+        let bytes = (7 + 29) * 8 * 2 * 4;
+        assert_eq!(layout.static_bytes(29), bytes);
+        let write = |cache: &mut StepKvCache, start: usize, n: usize| {
+            for (layer, h, d) in [(0, 2, 4), (1, 1, 8)] {
+                let t = Tensor::arange(start as u32, (start + n) as u32, &Device::Cpu)
+                    .unwrap()
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .reshape((1, 1, n, 1))
+                    .unwrap()
+                    .broadcast_as((1, h, n, d))
+                    .unwrap()
+                    .contiguous()
+                    .unwrap();
+                let (k, v) = cache.update(layer, &t, &t).unwrap();
+                for t in [k, v] {
+                    let got = t
+                        .narrow(1, 0, 1)
+                        .unwrap()
+                        .narrow(3, 0, 1)
+                        .unwrap()
+                        .flatten_all()
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap();
+                    let end = start + n;
+                    let first = if layer == 0 { end.saturating_sub(7) } else { 0 };
+                    assert_eq!(got, (first..end).map(|i| i as f32).collect::<Vec<_>>());
+                }
+            }
+        };
+        for growing in [false, true] {
+            let new_cache = || {
+                if growing {
+                    StepKvCache::growing(&layout)
+                } else {
+                    StepKvCache::preallocated(&layout, 29).unwrap()
+                }
+            };
+            let mut cache = new_cache();
+            if !growing {
+                assert_eq!(cache.memory().live_bytes, bytes);
+                assert_eq!(cache.kv_capacity(), Some(29));
+            }
+            assert!(cache.graph_support().is_err());
+            assert!(cache.tree_unsupported().is_some());
+            assert!(cache.can_take_back(3));
+            assert!(!cache.can_take_back(4));
+            for start in (0..21).step_by(3) {
+                write(&mut cache, start, 3);
+            }
+            assert!(cache.rollback_to(17).is_err());
+            assert_eq!(DecodeCache::len(&cache), 21);
+            cache.rollback_to(18).unwrap();
+            write(&mut cache, 18, 3);
+            let snap = cache.snapshot(21).unwrap();
+            assert!(cache.snapshot(20).is_err());
+            assert!(new_cache().restore(&snap, 20).is_err());
+            write(&mut cache, 21, 3);
+            let mut restored = new_cache();
+            restored.restore(&snap, 21).unwrap();
+            assert_eq!(DecodeCache::len(&restored), 21);
+            write(&mut restored, 21, 3);
+            restored.rollback_to(0).unwrap();
+            write(&mut restored, 0, 1);
+        }
+    }
+
+    /// Room for a snapshot that is made before the rows are written takes the bits of a copy that
+    /// is made after them, before and after the ring of a local layer wraps.
+    #[test]
+    fn a_snapshot_room_fills_with_the_rows_of_its_end() {
+        let mut layout = layout();
+        layout.layers.truncate(2);
+        layout.layers[0].as_mut().unwrap().retention = Some((5, 3));
+        let write = |cache: &mut StepKvCache, start: usize| {
+            for (layer, h, d) in [(0, 2, 4), (1, 1, 8)] {
+                let [k, v] = [0, 500].map(|kind| step(h, 3, d, (start * 100 + kind) as f32));
+                cache.update(layer, &k, &v).unwrap();
+            }
+        };
+        for (growing, from, end) in [
+            (false, 0, 6),
+            (false, 0, 21),
+            (false, 12, 18),
+            (true, 0, 21),
+        ] {
+            let mut cache = if growing {
+                StepKvCache::growing(&layout)
+            } else {
+                StepKvCache::preallocated(&layout, 29).unwrap()
+            };
+            (0..from).step_by(3).for_each(|at| write(&mut cache, at));
+            let mut room = cache.snapshot_room(end).unwrap();
+            assert_eq!(room.iter().all(Option::is_some), !growing);
+            (from..end).step_by(3).for_each(|at| write(&mut cache, at));
+            for (layer, room) in room.iter_mut().enumerate() {
+                cache.fill_snapshot_room(layer, room).unwrap();
+                let (k, v) = cache.snapshot_layer(layer, end).unwrap().unwrap();
+                let room = room.as_ref().unwrap();
+                assert_eq!((k.dims(), v.dims()), (room.0.dims(), room.1.dims()));
+                assert_eq!((host(&k), host(&v)), (host(&room.0), host(&room.1)));
+            }
+            write(&mut cache, end);
+            if !growing {
+                let late = cache.fill_snapshot_room(1, &mut room[1]);
+                assert!(late.is_err(), "the layer has run past the end");
+            }
         }
     }
 
@@ -830,6 +1307,7 @@ mod tests {
     fn widest_layer_is_one_layers_geometry() {
         let shape = |kv_heads, dim| {
             Some(LayerKvShape {
+                retention: None,
                 kv_heads,
                 key_dim: dim,
                 value_dim: dim,
@@ -1007,6 +1485,7 @@ mod tests {
         let uniform = KvLayout {
             layers: vec![
                 Some(LayerKvShape {
+                    retention: None,
                     kv_heads: 2,
                     key_dim: 4,
                     value_dim: 4,
@@ -1050,6 +1529,7 @@ mod tests {
         let uniform = KvLayout {
             layers: vec![
                 Some(LayerKvShape {
+                    retention: None,
                     kv_heads: 2,
                     key_dim: 4,
                     value_dim: 4,

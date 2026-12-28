@@ -109,6 +109,12 @@ impl ChatTemplate for Gemma4ChatTemplate {
                 Role::Assistant => "model",
                 Role::System => "system",
                 Role::User => "user",
+                Role::Developer | Role::Commentary => {
+                    return Err(crate::Error::Unsupported(format!(
+                        "Gemma4 role {:?}",
+                        message.role
+                    )))
+                }
                 Role::Tool => unreachable!(),
             };
             let continue_same_model_turn =

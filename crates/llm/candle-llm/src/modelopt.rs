@@ -15,6 +15,10 @@
 //! carries a relative rounding error of at most 2⁻⁹ — far below the NVFP4 quantization step it was
 //! decoded from.
 
+/// Pinned mixed-precision Glimmer package. Keep it outside uniform NVFP4
+/// loading and conversion, which would lose the per-layer activation policy.
+pub mod glimmer;
+
 use std::collections::HashMap;
 use std::path::Path;
 

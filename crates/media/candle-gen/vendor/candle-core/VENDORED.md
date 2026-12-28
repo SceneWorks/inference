@@ -1,5 +1,23 @@
 # Vendored `candle-core` — CUDA-graph parameter cache (sc-24441)
 
+SW-7689 adds `MmapedSafetensors::tensors_in_file_order` to `src/safetensors.rs`. `tensors()`
+lists a hash map, so a loader that follows it allocates in another order on every load.
+
+SW-7668 adds opt-in `CudaDevice::install_matmul_workspace`. The Glimmer
+W8A16 load installs 32 MiB after admission and before creating model tensors.
+A private same-stream handle serializes GEMM dispatch across device clones.
+The exported cuBLAS handle stays separate. Storage is retained if either
+draining the stream or resetting the private handle fails. Glimmer uses
+eager execution. The separate H3 proof-pool path retains its own workspace.
+
+SW-7629 adds an opt-in Q8_1 requirement to CUDA Q8_0 tensors. The provider
+queries the linked MMVQ and MMQ kernel attributes in the selected context before
+import. The per-storage flag survives row slicing and refuses alternate
+activation math if dispatch fails or the shared DMMV preference changes.
+On these tensors MMQ computes Q8_1 codes by division and rounds the scale
+to binary16 before placing it in the existing D4 slot, matching MMVQ.
+Ordinary QTensor dispatch retains its previous policy.
+
 SW-7442 (`OPT-15`, 2026-12-06): `src/cuda_backend/device.rs` and `src/cuda_backend/mod.rs` add
 the scoped thread-local `CudaDevice::with_async_h2d_staging` / `CudaH2dStagingSink` seam used by
 `candle-layers::pinned_prefetch::PinnedBlockPrefetcher` and `CandleBlockStack` for E11 droppable
@@ -365,6 +383,13 @@ outstanding until synchronization, and live backing cannot be released.
 5. Move every pin (`Cargo.toml`, `scripts/check-workspace.py` `PINNED_WORKSPACE_DEPENDENCIES` and
    `VENDORED_PACKAGES`), re-vendor `candle-kernels` and `candle-metal-kernels` (their own
    `VENDORED.md`), regenerate the lock, and run the CUDA lane (`gh workflow run ci.yml -f lanes=windows-cuda`).
+
+## Quantized bytes stay alive while they are copied
+
+Upstream `as_t_slice` in `src/quantized/mod.rs` takes its `Cow` by value and returns a view of it,
+so `QStorage::from_data` and `GgmlDType::from_data` read freed memory when the bytes are owned.
+`QTensor::data` returns owned bytes for a CUDA or Metal tensor, so moving one to another device
+did that. Here the function borrows the bytes. Keep this on a re-vendor unless upstream has it.
 
 ## Shared host checkpoint buffers
 

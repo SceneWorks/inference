@@ -23,6 +23,8 @@ pub mod cuda_arch;
 pub mod eight_bit_linear;
 pub mod exec_policy;
 pub mod fused;
+pub mod glimmer_int4;
+pub mod glimmer_q8;
 pub mod gpu;
 pub mod llm_projection;
 pub mod mlp;
@@ -45,6 +47,8 @@ pub mod w4a8_int8;
 pub mod weight_plan;
 
 pub use adapt::{AdaptLinear, Adapter, Base, Linear, LokrFactors, ScaleContext};
+#[cfg(feature = "cuda")]
+pub use candle_quant_kernels::cuda_mempool;
 pub use candle_quant_kernels::{cublaslt, nvfp4, nvfp4_linear, nvfp4_outlier};
 pub use convrot::{convrot_fht_f32, convrot_rotate};
 #[cfg(feature = "cuda")]

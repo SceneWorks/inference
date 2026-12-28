@@ -125,6 +125,7 @@ pub(super) fn nvfp4_family_refusal(config: &Value) -> Option<String> {
         );
     }
     match Architecture::from_config(config) {
+        Ok(Architecture::Glimmer) => Some("Glimmer requires a publisher-matched tier".into()),
         // Every architecture the provider dispatches decodes through `Qwen35Model` or `CausalLm`,
         // and both load NVFP4 projections.
         Ok(

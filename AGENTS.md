@@ -78,6 +78,11 @@ fixtures and tooling live in `release/` and `scripts/release/`.
   `git push --no-verify`.
 - `python3 -m unittest discover -s scripts/tests -v` runs repository tooling
   tests.
+- `SCENEWORKS_TEST_MLX_CPU=1 cargo test --locked -p mlx-layers -p mlx-llm --lib`
+  keeps these unit tests off the GPU of a Mac in use. Without the variable they
+  run on Metal, as in CI, where the variable is refused. With it, some tests of
+  Metal kernels say so and stop, others still fail, and tests that select a GPU
+  stream themselves still use it; `tests/` is not covered.
 - `cargo test --locked -p core-llm -p core-llm-testkit` runs a focused contract
   suite. Use `-p <crate>` for the smallest relevant package set.
 - `cargo fmt -p sceneworks-gen-core -p sceneworks-gen-core-testkit --check` and

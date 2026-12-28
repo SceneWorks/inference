@@ -70,6 +70,10 @@ pub struct TextLlmCapabilities {
     pub max_new_tokens: u32,
     /// Whether a system turn is honored.
     pub supports_system_prompt: bool,
+    /// Can distinguish developer instructions from system messages in history.
+    pub supports_developer: bool,
+    /// Accepts assistant commentary in history and streams it on its own channel.
+    pub supports_commentary: bool,
     /// Whether image (vision) content is accepted.
     pub supports_vision: bool,
     /// Whether video content (sampled frames + per-frame timestamps) is accepted. Independent of
@@ -86,10 +90,11 @@ pub struct TextLlmCapabilities {
     pub supports_audio: bool,
     /// Whether the model has a controllable reasoning ("thinking") mode — i.e. it honors the
     /// [`thinking`](crate::TextLlmRequest::thinking) request control (its chat template gates an
-    /// `enable_thinking` kwarg). `false` ⇒ the model never reasons, and an explicit
-    /// [`ThinkingMode::Enabled`](crate::request::ThinkingMode::Enabled) request is rejected.
+    /// `enable_thinking` kwarg). Always-on models can reason without a toggle.
     pub supports_thinking: bool,
-    /// Whether the model supports Qwen's `reasoning_effort` chat-template kwarg. This is separate
+    /// Reasoning is mandatory, independent of support for an enable/disable switch.
+    pub always_on_reasoning: bool,
+    /// Whether the model supports the `reasoning_effort` chat-template kwarg. This is separate
     /// from [`supports_thinking`](Self::supports_thinking): a generic thinking template can honor
     /// `enable_thinking` without recognizing Qwen's effort levels.
     pub supports_reasoning_effort: bool,
@@ -210,13 +215,29 @@ impl TextLlmCapabilities {
             && req
                 .messages
                 .iter()
-                .any(|m| m.role == crate::message::Role::System)
+                .any(|m| matches!(m.role, crate::Role::System | crate::Role::Developer))
         {
             return Err(Error::Unsupported(format!(
                 "[{id}] provider does not support a system prompt"
             )));
         }
 
+        if !self.supports_developer
+            && req
+                .messages
+                .iter()
+                .any(|m| m.role == crate::Role::Developer)
+        {
+            return Err(Error::Unsupported(format!("[{id}] developer role")));
+        }
+        if !self.supports_commentary
+            && req
+                .messages
+                .iter()
+                .any(|m| m.role == crate::Role::Commentary)
+        {
+            return Err(Error::Unsupported(format!("[{id}] assistant commentary")));
+        }
         if !self.supports_vision && req.has_image() {
             return Err(Error::Unsupported(format!(
                 "[{id}] provider does not support image (vision) input"
@@ -235,10 +256,13 @@ impl TextLlmCapabilities {
             )));
         }
 
-        // Reject only an explicit *enable*: a model with no reasoning mode cannot satisfy it. A
-        // no-think (Disabled) request is trivially satisfied (the model never thinks) and Auto
-        // defers to the template, so both are accepted regardless of support.
-        if !self.supports_thinking && req.thinking == crate::request::ThinkingMode::Enabled {
+        if self.always_on_reasoning && req.thinking == crate::ThinkingMode::Disabled {
+            return reject("this model requires reasoning".into());
+        }
+        if !self.supports_thinking
+            && !self.always_on_reasoning
+            && req.thinking == crate::ThinkingMode::Enabled
+        {
             return Err(Error::Unsupported(format!(
                 "[{id}] provider does not support a thinking (reasoning) mode"
             )));

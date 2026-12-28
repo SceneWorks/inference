@@ -644,23 +644,30 @@ impl TensorHeader {
 /// [`core_llm::checkpoint_payload_bytes`] and [`core_llm::checkpoint_staging_bytes`] of a
 /// safetensors snapshot without its vision-encoder tensors (`model.visual.*` / `vision_tower.*`),
 /// which stay on disk until an image/video request needs them under sequential residency.
-pub(super) fn checkpoint_bytes_without_vision(dir: &Path) -> CoreResult<(u64, u64)> {
+pub(super) fn checkpoint_bytes_without_vision(dir: &Path, glimmer: bool) -> CoreResult<(u64, u64)> {
     let mut bytes = (0u64, 0u64);
     for shard in snapshot_shards(dir)? {
-        let read = file_bytes_without(&shard, is_any_vision_tensor)
-            .map_err(|e| CoreError::Load(format!("checkpoint admission: {e}")))?;
+        let read = file_bytes_without(&shard, |name| {
+            is_any_vision_tensor(name)
+                || (glimmer && crate::models::glimmer_vision::is_vision(name))
+        })
+        .map_err(|e| CoreError::Load(format!("checkpoint admission: {e}")))?;
         bytes = (bytes.0.saturating_add(read), bytes.1.max(read));
     }
     Ok(bytes)
 }
 
 /// Fail-closed pre-allocation guard for `LoadSpec::layer_residency == Sequential` (`SW-7428` /
-/// `OPT-1`): refuses LoRA adapters and single-file GGUF checkpoints before reading any tensor data.
+/// `OPT-1`): refuses unsupported LoRA combinations and GGUF before reading any tensor data.
 pub(super) fn validate_sequential_layer_residency(spec: &LoadSpec) -> CoreResult<()> {
     if !spec.layer_residency.is_sequential() {
         return Ok(());
     }
-    if spec.adapter.is_some() {
+    if spec.adapter.is_some()
+        && !read_json(spec.source_path(), "config.json")
+            .as_ref()
+            .is_some_and(core_llm::glimmer::Config::recognizes)
+    {
         return Err(CoreError::Unsupported(
             "LoRA adapter (`LoadSpec::adapter`) is not supported with sequential layer residency \
              (`LoadSpec::layer_residency == Sequential`)"
@@ -861,6 +868,16 @@ pub(super) fn sequential_window_bytes_for_shards(
     skip_mtp: bool,
     window: usize,
 ) -> CoreResult<(u64, u64)> {
+    window_bytes_filtered(shards, skip_vision, skip_mtp, window, is_any_vision_tensor)
+}
+
+pub(super) fn window_bytes_filtered(
+    shards: &[std::path::PathBuf],
+    skip_vision: bool,
+    skip_mtp: bool,
+    window: usize,
+    is_vision: fn(&str) -> bool,
+) -> CoreResult<(u64, u64)> {
     let mut trunk_bytes = 0u64;
     let mut layer_bytes: std::collections::BTreeMap<usize, u64> = std::collections::BTreeMap::new();
     let mut max_shard_read = 0u64;
@@ -874,7 +891,7 @@ pub(super) fn sequential_window_bytes_for_shards(
             if name == "__metadata__" || core_llm::qwen4::is_table_tensor(name) {
                 continue;
             }
-            if (skip_vision && is_any_vision_tensor(name)) || (skip_mtp && is_mtp_tensor(name)) {
+            if (skip_vision && is_vision(name)) || (skip_mtp && is_mtp_tensor(name)) {
                 continue;
             }
             let Some([start, end]) = entry
@@ -962,6 +979,14 @@ pub(crate) fn snapshot_tensor_headers(dir: &Path) -> CoreResult<SnapshotTensors>
 pub(crate) fn snapshot_tensor_headers_for_shards(
     shards: &[std::path::PathBuf],
 ) -> CoreResult<SnapshotTensors> {
+    tensor_headers(shards, false)
+}
+
+pub(super) fn snapshot_tensor_headers_strict(dir: &Path) -> CoreResult<SnapshotTensors> {
+    tensor_headers(&snapshot_shards(dir)?, true)
+}
+
+fn tensor_headers(shards: &[std::path::PathBuf], strict: bool) -> CoreResult<SnapshotTensors> {
     let mut tensors = SnapshotTensors::new();
     for shard in shards {
         let malformed = || {
@@ -971,7 +996,7 @@ pub(crate) fn snapshot_tensor_headers_for_shards(
             ))
         };
         for (name, entry) in safetensors_header(shard).ok_or_else(malformed)? {
-            if name == "__metadata__" || core_llm::qwen4::is_table_tensor(&name) {
+            if name == "__metadata__" || (!strict && core_llm::qwen4::is_table_tensor(&name)) {
                 continue;
             }
             let dtype = entry.get("dtype").and_then(Value::as_str);
@@ -986,6 +1011,9 @@ pub(crate) fn snapshot_tensor_headers_for_shards(
             let (Some(dtype), Some(shape)) = (dtype, shape) else {
                 return Err(malformed());
             };
+            if strict && tensors.contains_key(&name) {
+                return Err(CoreError::Load(format!("duplicate tensor {name}")));
+            }
             tensors.insert(
                 name,
                 TensorHeader {
@@ -998,7 +1026,7 @@ pub(crate) fn snapshot_tensor_headers_for_shards(
     Ok(tensors)
 }
 
-fn snapshot_shards(dir: &Path) -> CoreResult<Vec<std::path::PathBuf>> {
+pub(super) fn snapshot_shards(dir: &Path) -> CoreResult<Vec<std::path::PathBuf>> {
     let io_error =
         |error: std::io::Error| CoreError::Load(format!("checkpoint admission: {error}"));
     let mut shards: Vec<_> = if dir.is_file() {
@@ -2080,118 +2108,11 @@ pub(super) fn host_load_budget(cuda: bool, budget: Option<u64>) -> Option<u64> {
     (!cuda).then_some(budget).flatten()
 }
 
-/// Combine CUDA driver-free bytes with idle bytes retained by cudarc's asynchronous allocator.
-///
-/// `cuMemGetInfo` excludes memory reserved by the current CUDA memory pool, even when part of that
-/// reservation is unused and immediately reusable by this process. Admission must include that
-/// idle reservation without counting live pool allocations a second time. Invalid or internally
-/// inconsistent snapshots fail closed.
-#[cfg(any(feature = "cuda", test))]
-pub(super) fn cuda_usable_memory_bytes(
-    driver_free: u64,
-    device_total: u64,
-    pool_usage: Option<(u64, u64)>,
-) -> Option<u64> {
-    if driver_free > device_total {
-        return None;
-    }
-    let Some((reserved, used)) = pool_usage else {
-        return Some(driver_free);
-    };
-    if used > reserved || reserved > device_total {
-        return None;
-    }
-    let free_plus_reserved = driver_free.checked_add(reserved)?;
-    if free_plus_reserved > device_total {
-        return None;
-    }
-    free_plus_reserved.checked_sub(used)
-}
-
-#[cfg(feature = "cuda")]
-pub(super) fn cuda_pool_usage(
-    context: &candle_core::cuda_backend::cudarc::driver::CudaContext,
-) -> Option<(u64, u64)> {
-    use candle_core::cuda_backend::cudarc::driver::{result, sys};
-
-    context.bind_to_thread().ok()?;
-    // SAFETY: the live context is bound to this thread, `cu_device` remains owned by it,
-    // `get_mem_pool` returns that device's live current pool, and both output pointers have the u64
-    // type required by these two CUDA attributes.
-    unsafe {
-        let pool = result::device::get_mem_pool(context.cu_device()).ok()?;
-        let mut reserved = 0_u64;
-        result::mem_pool::get_attribute(
-            pool,
-            sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT,
-            (&mut reserved as *mut u64).cast(),
-        )
-        .ok()?;
-        let mut used = 0_u64;
-        result::mem_pool::get_attribute(
-            pool,
-            sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_CURRENT,
-            (&mut used as *mut u64).cast(),
-        )
-        .ok()?;
-        Some((reserved, used))
-    }
-}
-
 pub(super) fn request_available_memory(device: &Device) -> CoreResult<u64> {
     let capacity = if device.is_cuda() {
         #[cfg(feature = "cuda")]
         {
-            // Candle frees asynchronous allocations on this device's stream. Complete those frees
-            // before sampling the pool so admission observes the reusable post-load/request state.
-            sync_device(device).map_err(|e| to_core(e.into()))?;
-            device.as_cuda_device().ok().and_then(|d| {
-                let stream = d.cuda_stream();
-                let context = stream.context();
-                // Graph allocations use a separate allocator from the ordinary async pool.
-                // Recover idle graph reservations after the synchronization above, including
-                // captures abandoned on an earlier error/demotion path. Crediting the ordinary
-                // pool alone can otherwise refuse a fresh chat while its VRAM is reclaimable.
-                use candle_core::cuda_backend::cudarc::driver::sys;
-                context.bind_to_thread().ok()?;
-                let mut graph_reserved = 0_u64;
-                // SAFETY: the live context is bound, the device belongs to it and the out
-                // pointer is a u64 as required by the graph-memory attribute.
-                let graph_status = unsafe {
-                    sys::cuDeviceGetGraphMemAttribute(
-                        context.cu_device(),
-                        sys::CUgraphMem_attribute::CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT,
-                        (&mut graph_reserved as *mut u64).cast(),
-                    )
-                };
-                // SAFETY: all work on this stream was synchronized above; CUDA releases only
-                // unused graph memory, preserving allocations used by any other live launch.
-                let trim_status = unsafe { sys::cuDeviceGraphMemTrim(context.cu_device()) };
-                if trim_status != sys::CUresult::CUDA_SUCCESS {
-                    tracing::warn!(
-                        ?trim_status,
-                        "Could not reclaim unused CUDA graph memory before admission"
-                    );
-                }
-                let (free, total) = context.mem_get_info().ok()?;
-                let pool_usage = if context.has_async_alloc() {
-                    Some(cuda_pool_usage(context)?)
-                } else {
-                    None
-                };
-                let usable = cuda_usable_memory_bytes(free as u64, total as u64, pool_usage);
-                tracing::debug!(
-                    event = "llm_cuda_memory_admission",
-                    driver_free_bytes = free,
-                    device_total_bytes = total,
-                    async_pool_reserved_bytes = pool_usage.map(|(reserved, _)| reserved),
-                    async_pool_used_bytes = pool_usage.map(|(_, used)| used),
-                    graph_reserved_before_trim_bytes =
-                        (graph_status == sys::CUresult::CUDA_SUCCESS).then_some(graph_reserved),
-                    usable_bytes = usable,
-                );
-                usable
-            })
+            settled_memory(device)?.map(|memory| memory.usable)
         }
         #[cfg(not(feature = "cuda"))]
         {
@@ -2201,6 +2122,167 @@ pub(super) fn request_available_memory(device: &Device) -> CoreResult<u64> {
         core_llm::available_host_memory_bytes()
     };
     core_llm::effective_memory_budget(capacity, load_memory_budget()?)
+}
+
+/// Wait for a CUDA device, hand back unused graph memory and read what there is. `None` when the
+/// driver does not say.
+#[cfg(feature = "cuda")]
+fn settled_memory(
+    device: &Device,
+) -> CoreResult<Option<candle_quant_kernels::cuda_mempool::DeviceMemory>> {
+    // Candle frees asynchronous allocations on this device's stream. Complete those frees
+    // before sampling the pool so admission observes the reusable post-load/request state.
+    sync_device(device).map_err(|e| to_core(e.into()))?;
+    Ok(device.as_cuda_device().ok().and_then(|d| {
+        let stream = d.cuda_stream();
+        let context = stream.context();
+        // Graph allocations use a separate allocator from the ordinary async pool.
+        // Recover idle graph reservations after the synchronization above, including
+        // captures abandoned on an earlier error/demotion path. Crediting the ordinary
+        // pool alone can otherwise refuse a fresh chat while its VRAM is reclaimable.
+        use candle_core::cuda_backend::cudarc::driver::sys;
+        context.bind_to_thread().ok()?;
+        let mut graph_reserved = 0_u64;
+        // SAFETY: the live context is bound, the device belongs to it and the out
+        // pointer is a u64 as required by the graph-memory attribute.
+        let graph_status = unsafe {
+            sys::cuDeviceGetGraphMemAttribute(
+                context.cu_device(),
+                sys::CUgraphMem_attribute::CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT,
+                (&mut graph_reserved as *mut u64).cast(),
+            )
+        };
+        // SAFETY: all work on this stream was synchronized above; CUDA releases only
+        // unused graph memory, preserving allocations used by any other live launch.
+        let trim_status = unsafe { sys::cuDeviceGraphMemTrim(context.cu_device()) };
+        if trim_status != sys::CUresult::CUDA_SUCCESS {
+            tracing::warn!(
+                ?trim_status,
+                "Could not reclaim unused CUDA graph memory before admission"
+            );
+        }
+        let memory = candle_quant_kernels::cuda_mempool::device_memory(device)?;
+        tracing::debug!(
+            event = "llm_cuda_memory_admission",
+            driver_free_bytes = memory.driver_free,
+            device_total_bytes = memory.total,
+            async_pool_reserved_bytes = memory.pool.map(|(reserved, _)| reserved),
+            async_pool_used_bytes = memory.pool.map(|(_, used)| used),
+            graph_reserved_before_trim_bytes =
+                (graph_status == sys::CUresult::CUDA_SUCCESS).then_some(graph_reserved),
+            usable_bytes = memory.usable,
+        );
+        Some(memory)
+    }))
+}
+
+/// The memory that a Glimmer request may count on, and what evictions can make of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct DriverMemory {
+    /// What the driver has, after the pool has handed back the idle memory that it can. What stays idle
+    /// lies in blocks that live tensors hold, and a request may not find it large enough.
+    pub available: u64,
+    /// The most that `available` can become if every stored prefix goes.
+    pub most: u64,
+    /// Whether `available` can rise by all that is stored.
+    pub rises: bool,
+}
+
+#[cfg(any(test, feature = "cuda"))]
+impl DriverMemory {
+    /// From what the driver has and what is `usable` with the idle memory, for `stored` bytes of
+    /// prefixes. The pool hands nothing back while another request runs, so then it is not
+    /// `released`, and evictions add nothing that the driver could give.
+    ///
+    /// An operational `budget` caps what a request may count on. Evicted prefixes do not raise it:
+    /// otherwise whether a request fits the budget would depend on what earlier ones left behind.
+    pub(super) fn new(
+        driver_free: u64,
+        usable: u64,
+        released: bool,
+        stored: u64,
+        budget: Option<u64>,
+    ) -> CoreResult<Self> {
+        let capped = |bytes| core_llm::effective_memory_budget(Some(bytes), budget);
+        // The blocks of the prefixes hold no more than the prefixes and all idle memory.
+        let most = if released && stored > 0 {
+            usable.max(driver_free).saturating_add(stored)
+        } else {
+            driver_free
+        };
+        let (available, most) = (capped(driver_free)?, capped(most)?);
+        Ok(Self {
+            available,
+            most,
+            rises: most >= available.saturating_add(stored),
+        })
+    }
+}
+
+/// Read [`DriverMemory`] for a decoder on `devices`: the least of them, as in
+/// [`request_available_memory_for_devices`].
+#[cfg(feature = "cuda")]
+pub(super) fn driver_memory(devices: &[Device], stored: u64) -> CoreResult<DriverMemory> {
+    let mut least: Option<DriverMemory> = None;
+    for device in devices {
+        let released = candle_quant_kernels::cuda_mempool::release_unkept(device);
+        let memory = settled_memory(device)?.ok_or_else(|| {
+            CoreError::InvalidRequest("request admission could not read the CUDA memory".into())
+        })?;
+        #[cfg(test)]
+        let memory = on_small_card(memory);
+        let budget = load_memory_budget()?;
+        let (free, usable) = (memory.driver_free, memory.usable);
+        let read = DriverMemory::new(free, usable, released, stored, budget)?;
+        #[cfg(test)]
+        crate::glimmer_witness::update(|c| c.readings.push((read.available, memory)));
+        least = Some(least.map_or(read, |least| DriverMemory {
+            available: least.available.min(read.available),
+            most: least.most.min(read.most),
+            rises: least.rises && read.rises,
+        }));
+    }
+    least.ok_or_else(|| CoreError::Load("no devices available for memory admission".into()))
+}
+#[cfg(not(feature = "cuda"))]
+pub(super) fn driver_memory(_: &[Device], _: u64) -> CoreResult<DriverMemory> {
+    Err(CoreError::Load("no CUDA support in this build".into()))
+}
+
+#[cfg(all(test, feature = "cuda"))]
+thread_local! {
+    static SMALL_CARD: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` as if its device had `bytes` in all and only the pool of this process on it, for the
+/// readings of [`driver_memory`] on this thread. What other processes take does not change them.
+#[cfg(all(test, feature = "cuda"))]
+pub(super) fn with_small_card<R>(bytes: u64, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SMALL_CARD.set(self.0);
+        }
+    }
+    let _restore = Restore(SMALL_CARD.replace(Some(bytes)));
+    f()
+}
+
+#[cfg(all(test, feature = "cuda"))]
+fn on_small_card(
+    memory: candle_quant_kernels::cuda_mempool::DeviceMemory,
+) -> candle_quant_kernels::cuda_mempool::DeviceMemory {
+    let Some(total) = SMALL_CARD.get() else {
+        return memory;
+    };
+    let (reserved, used) = memory.pool.unwrap();
+    let driver_free = total.saturating_sub(reserved);
+    candle_quant_kernels::cuda_mempool::DeviceMemory {
+        driver_free,
+        total,
+        usable: driver_free + (reserved - used),
+        ..memory
+    }
 }
 
 /// Available memory across all devices backing a decoder (`min(avail_0, avail_1)` under TP=2 so
@@ -2214,16 +2296,28 @@ pub(super) fn request_available_memory_for_devices(devices: &[Device]) -> CoreRe
     min_avail.ok_or_else(|| CoreError::Load("no devices available for memory admission".into()))
 }
 
-/// Validates the adapter and its base before allocating model tensors. Qwen4 accepts
+/// Keep each adapter bound to its authenticated base before allocation. Qwen4 accepts
 /// dense weights and Candle's prepared GGML tiers. Dense Qwen3.5/3.8 keeps its original
 /// architecture and weight-format restrictions. Shared validation authenticates the
 /// PEFT configuration, projection headers and checkpoint identity.
-pub(super) fn validated_adapter_for_load(
-    spec: &LoadSpec,
-) -> CoreResult<Option<core_llm::ValidatedLlmAdapter>> {
+#[derive(Debug)]
+pub(super) enum ValidatedAdapter {
+    Qwen(Box<core_llm::ValidatedLlmAdapter>),
+    Glimmer(Box<core_llm::adapter::glimmer::Adapter>),
+}
+
+pub(super) fn validated_adapter_for_load(spec: &LoadSpec) -> CoreResult<Option<ValidatedAdapter>> {
     let Some(_) = spec.adapter.as_ref() else {
         return Ok(None);
     };
+    if let Some(raw) =
+        read_json(spec.source_path(), "config.json").filter(core_llm::glimmer::Config::recognizes)
+    {
+        let package = GlimmerPackage::parse(&raw)?;
+        package.select(core_llm::DecodeBackend::CandleCuda, None)?;
+        return core_llm::adapter::glimmer::validate_adapter_load(spec, package.variant())
+            .map(|a| a.map(|a| ValidatedAdapter::Glimmer(Box::new(a))));
+    }
     core_llm::adapter::reject_quantized_adapter_load(spec.quantize)?;
     let source = spec.source_path();
     if crate::gguf::is_gguf_file_path(source) {
@@ -2247,7 +2341,8 @@ pub(super) fn validated_adapter_for_load(
                         ));
                     }
                 }
-                return core_llm::adapter::validate_qwen_adapter_load(spec);
+                return core_llm::adapter::validate_qwen_adapter_load(spec)
+                    .map(|a| a.map(Box::new).map(ValidatedAdapter::Qwen));
             }
             let root_model_type = cfg.get("model_type").and_then(Value::as_str).map(str::trim);
             let text_model_type = cfg
@@ -2311,14 +2406,24 @@ pub(super) fn validated_adapter_for_load(
         }
     }
     core_llm::adapter::validate_qwen_adapter_load(spec)
+        .map(|a| a.map(Box::new).map(ValidatedAdapter::Qwen))
 }
 
 /// Host staging/resident bytes and device `(source_bytes, resident_copy_bytes)` needed by a
 /// validated PEFT LoRA adapter during load.
 pub(super) fn adapter_load_memory_bytes(
-    validated: &core_llm::ValidatedLlmAdapter,
+    validated: &ValidatedAdapter,
     cuda: bool,
 ) -> CoreResult<(u64, u64, u64)> {
+    let validated = match validated {
+        ValidatedAdapter::Glimmer(a) if cuda => return CausalLm::glimmer_lora_load_bytes(a),
+        ValidatedAdapter::Glimmer(_) => {
+            return Err(CoreError::Unsupported(
+                "Glimmer adapters require CUDA".into(),
+            ))
+        }
+        ValidatedAdapter::Qwen(a) => a,
+    };
     let overflow = || CoreError::Load("adapter memory estimate overflow".into());
     let adapter_source = validated.identity.adapter_weight_bytes;
     let adapter_file_len = std::fs::metadata(&validated.weights_path)

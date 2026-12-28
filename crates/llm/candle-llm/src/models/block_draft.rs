@@ -28,8 +28,11 @@
 //! over the packed head in place; see [`crate::primitives::head_rows`]). The verifier commits only
 //! the target's tokens, so the draft's rounding moves acceptance, never the output.
 
+#[cfg(test)]
+use crate::glimmer_witness as witness;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use candle_core::quantized::QTensor;
 use candle_core::{DType, Device, Tensor, D};
@@ -48,9 +51,9 @@ use crate::error::{Error, Result};
 use crate::primitives::attention::{sdpa_gqa, AttnMask, MASK_NEG};
 use crate::primitives::device_positions::{DeviceRope, MAX_DEVICE_STEP_TOKENS};
 use crate::primitives::head_rows::HeadRows;
-use crate::primitives::nn::{rms_norm, silu};
+use crate::primitives::nn::{rms_norm, silu, silu_round_once};
 use crate::primitives::projection::{Projection, QuantSpec};
-use crate::primitives::rope::{apply_rope, Rope};
+use crate::primitives::rope::{apply_glimmer_rope, apply_rope, Rope};
 
 /// `torch.finfo(torch.float32).tiny`, the clamp floor of DSpine's bridge read RMS.
 const F32_TINY: f64 = 1.175_494_4e-38;
@@ -93,32 +96,81 @@ pub enum DraftSource {
     Map(HashMap<String, Tensor>),
 }
 
+/// Both draft routes share the registered mmap reader. Glimmer supplies only
+/// the verified publisher file and handles its exact native layout explicitly.
+#[derive(Clone, Copy)]
+enum DraftInput<'a> {
+    Directory(&'a Path),
+    Glimmer(&'a core_llm::glimmer::draft::VerifiedDraft),
+    GlimmerBase(&'a core_llm::SourceSeal),
+}
+
 impl DraftSource {
     /// Map every `*.safetensors` shard in `dir`.
     pub fn open(dir: &Path) -> Result<Self> {
-        Self::open_on_device(dir, &Device::Cpu)
+        Self::open_on_device(DraftInput::Directory(dir), &Device::Cpu)
     }
 
-    fn open_on_device(dir: &Path, device: &Device) -> Result<Self> {
-        let mut shards: Vec<_> = std::fs::read_dir(dir)?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
-            .collect();
-        if shards.is_empty() {
-            return Err(Error::Msg(format!(
-                "no .safetensors files in {}",
-                dir.display()
-            )));
-        }
-        shards.sort();
+    /// The target shares the draft's audited reader. Map each selected
+    /// shard separately to preserve physical ownership and duplicates.
+    pub(crate) fn open_glimmer_shard(
+        seal: &core_llm::SourceSeal,
+    ) -> Result<candle_core::safetensors::MmapedSafetensors> {
+        let Self::Disk(mapped) = Self::open_on_device(DraftInput::GlimmerBase(seal), &Device::Cpu)?
+        else {
+            return Err(Error::Msg("expected original Glimmer shard".into()));
+        };
+        Ok(mapped)
+    }
+
+    fn open_on_device(input: DraftInput<'_>, device: &Device) -> Result<Self> {
+        let shards = match input {
+            DraftInput::Directory(dir) => {
+                let mut shards: Vec<_> = std::fs::read_dir(dir)?
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
+                    .collect();
+                if shards.is_empty() {
+                    return Err(Error::Msg(format!(
+                        "no .safetensors files in {}",
+                        dir.display()
+                    )));
+                }
+                shards.sort();
+                shards
+            }
+            DraftInput::GlimmerBase(seal) => {
+                seal.ensure_unchanged()
+                    .map_err(|e| Error::Msg(e.to_string()))?;
+                vec![seal.loader_path().to_owned()]
+            }
+            DraftInput::Glimmer(verified) => {
+                verified
+                    .ensure_unchanged()
+                    .map_err(|err| Error::Msg(err.to_string()))?;
+                vec![verified.weights().to_owned()]
+            }
+        };
         // SAFETY: the shards are read-only checkpoint files the load does not modify while mapped.
+        // The Glimmer variant also retains its verified source seal through every native read.
         let mapped = unsafe { candle_core::safetensors::MmapedSafetensors::multi(&shards)? };
         #[cfg(feature = "model-inference-proof")]
         crate::model_input_proof::record_reader_paths(
-            "candle-llm::models::block_draft::BlockDraft::load",
+            match input {
+                DraftInput::Directory(_) => "candle-llm::models::block_draft::BlockDraft::load",
+                DraftInput::GlimmerBase(_) => {
+                    "candle-llm::models::block_draft::DraftSource::open_glimmer_shard"
+                }
+                DraftInput::Glimmer(_) => {
+                    "candle-llm::models::block_draft::BlockDraft::load_glimmer"
+                }
+            },
             crate::model_input_proof::InputRole::ModelWeights,
             &shards,
         );
+        if !matches!(input, DraftInput::Directory(_)) {
+            return Ok(Self::Disk(mapped));
+        }
         Ok(
             match candle_checkpoint::ProjectionSource::from_mapped(mapped, &shards, device)? {
                 Ok(source) => Self::Checkpoint(source),
@@ -178,6 +230,69 @@ impl DraftSource {
     }
 }
 
+/// Exact original publisher projection bindings for a source-sealed assistant.
+/// Only the packed weights use these readers; retained BF16 arrays still use
+/// the ordinary group-local dense loader.
+enum GlimmerPacked {
+    Int4(core_llm::glimmer::int4::Plan),
+    #[cfg(feature = "cuda")]
+    Nvfp4(
+        core_llm::modelopt::glimmer::Plan,
+        crate::modelopt::glimmer::Loader,
+    ),
+}
+
+pub(crate) fn glimmer_raw_range(
+    mapped: &candle_core::safetensors::MmapedSafetensors,
+    name: &str,
+    range: std::ops::Range<usize>,
+) -> candle_core::Result<Vec<u8>> {
+    core_llm::check_load_canceled().map_err(candle_core::Error::wrap)?;
+    let view = mapped.get(name)?;
+    let data = view
+        .data()
+        .get(range)
+        .ok_or_else(|| candle_core::Error::Msg(format!("Glimmer operand range outside {name}")))?;
+    Ok(candle_core::safetensors::read_source_bytes(data, |bytes| {
+        bytes.to_vec()
+    }))
+}
+
+impl GlimmerPacked {
+    fn contains(&self, module: &str) -> bool {
+        match self {
+            Self::Int4(plan) => plan.matrix(module).is_some(),
+            #[cfg(feature = "cuda")]
+            Self::Nvfp4(plan, _) => plan.matrix(module).is_some(),
+        }
+    }
+
+    fn projection(&self, reader: &GroupReader<'_>, module: &str) -> Result<Projection> {
+        let DraftSource::Disk(mapped) = reader.source else {
+            return Err(Error::Msg(
+                "Glimmer draft requires the original sealed safetensors mapping".into(),
+            ));
+        };
+        let read = |name: &str, range| {
+            reader
+                .check_group(name)
+                .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+            glimmer_raw_range(mapped, name, range)
+        };
+        let op: Arc<dyn candle_nn::linear::NativeLinearWeight> = match self {
+            Self::Int4(plan) => Arc::new(candle_layers::glimmer_int4::Packed::load(
+                plan,
+                module,
+                reader.device,
+                read,
+            )?),
+            #[cfg(feature = "cuda")]
+            Self::Nvfp4(plan, loader) => Arc::new(loader.load(plan, module, read)?),
+        };
+        Projection::from_native(candle_nn::Linear::from_native(op, None))
+    }
+}
+
 /// One load group's view of the source ([`BlockDraftConfig::load_groups`]): a read outside the
 /// group's tensors is an error, so the draft converts exactly what the group was priced for. Each
 /// read is converted at once; its host source is dropped with the read.
@@ -186,6 +301,7 @@ pub(crate) struct GroupReader<'a> {
     pub(crate) tensors: &'a [String],
     pub(crate) device: &'a Device,
     pub(crate) dtype: DType,
+    glimmer: Option<&'a GlimmerPacked>,
 }
 
 impl<'a> GroupReader<'a> {
@@ -200,6 +316,7 @@ impl<'a> GroupReader<'a> {
             tensors: &group.tensors,
             device,
             dtype,
+            glimmer: None,
         }
     }
 
@@ -221,6 +338,18 @@ impl<'a> GroupReader<'a> {
     /// Coefficients such as a norm, codebook or convolution kernel in the requested compute dtype.
     pub(crate) fn dense(&self, name: &str) -> Result<Tensor> {
         self.check_group(name)?;
+        if self.glimmer.is_some() {
+            let DraftSource::Disk(mapped) = self.source else {
+                return Err(Error::Msg(
+                    "Glimmer requires its sealed draft mapping".into(),
+                ));
+            };
+            if format!("{:?}", mapped.get(name)?.dtype()) != "BF16" {
+                return Err(Error::Msg(format!(
+                    "packed Glimmer draft tensor {name} cannot be read as dense"
+                )));
+            }
+        }
         if let DraftSource::Checkpoint(s) = self.source {
             if s.reader().planned(name).is_some() {
                 return Ok(s.on_device(self.device)?.reader().read_dense(
@@ -240,6 +369,17 @@ impl<'a> GroupReader<'a> {
     /// The `[out, in]` matrix `name` as a projection: quantized on the host and placed on the
     /// device as GGML blocks under `quant`, else dense in the compute dtype.
     pub(crate) fn proj(&self, name: &str, quant: Option<QuantSpec>) -> Result<Projection> {
+        if let Some(glimmer) = self.glimmer {
+            let module = name.strip_suffix(".weight").unwrap_or(name);
+            if glimmer.contains(module) {
+                if quant.is_some() {
+                    return Err(Error::Msg(
+                        "cannot requantize a Glimmer draft projection".into(),
+                    ));
+                }
+                return glimmer.projection(self, module);
+            }
+        }
         if let DraftSource::Checkpoint(source) = self.source {
             if source.reader().planned(name).is_some() {
                 self.check_group(name)?;
@@ -281,6 +421,19 @@ pub(crate) struct DraftLayer {
 }
 
 impl DraftLayer {
+    fn rotate(
+        family: Option<core_llm::BlockDraftFamily>,
+        x: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<Tensor> {
+        if family == Some(core_llm::BlockDraftFamily::Glimmer) {
+            apply_glimmer_rope(x, cos, sin)
+        } else {
+            apply_rope(x, cos, sin, false)
+        }
+    }
+
     /// Layer `i` from its group.
     pub(crate) fn load(r: &GroupReader<'_>, i: usize, quant: Option<QuantSpec>) -> Result<Self> {
         let proj = |s: &str| r.proj(&format!("layers.{i}.{s}"), quant);
@@ -314,15 +467,29 @@ impl DraftLayer {
     ) -> Result<(Tensor, Tensor)> {
         let (kv, hd, s) = (cfg.num_key_value_heads, cfg.head_dim, x.dim(1)?);
         let eps = f64::from(cfg.rms_norm_eps);
-        let k = rms_norm(
-            &self.k_proj.forward(x)?.reshape((1, s, kv, hd))?,
-            &self.k_norm,
-            eps,
-        )?;
-        let k = apply_rope(&k, cos, sin, false)?
-            .transpose(1, 2)?
-            .contiguous()?;
+        let projected = self.k_proj.forward(x)?.reshape((1, s, kv, hd))?;
+        #[cfg(test)]
+        witness::draft_operand("k_proj", &projected);
+        let k = rms_norm(&projected, &self.k_norm, eps)?;
+        drop(projected);
+        #[cfg(test)]
+        {
+            witness::record("k_norm", &k);
+            witness::draft_operand("k_norm", &k);
+        }
+        let k = Self::rotate(cfg.verifier_family, &k, cos, sin)?;
+        #[cfg(test)]
+        {
+            witness::record("k_rope", &k);
+            witness::draft_operand("k_rope", &k);
+        }
+        let k = k.transpose(1, 2)?.contiguous()?;
         let v = self.v_proj.forward(x)?.reshape((1, s, kv, hd))?;
+        #[cfg(test)]
+        {
+            witness::record("v", &v);
+            witness::draft_operand("v_proj", &v);
+        }
         Ok((k, v.transpose(1, 2)?.contiguous()?))
     }
 
@@ -340,7 +507,7 @@ impl DraftLayer {
         let (nq, hd, t) = (cfg.num_attention_heads, cfg.head_dim, x.dim(1)?);
         let q = self.q_proj.forward(x)?.reshape((1, t, nq, hd))?;
         let q = rms_norm(&q, &self.q_norm, f64::from(cfg.rms_norm_eps))?;
-        let q = apply_rope(&q, cos, sin, false)?
+        let q = Self::rotate(cfg.verifier_family, &q, cos, sin)?
             .transpose(1, 2)?
             .contiguous()?;
         let (k, v) = self.key_values(cfg, x, cos, sin)?;
@@ -372,25 +539,72 @@ impl DraftLayer {
         let (cos, sin) = rope;
         let (nq, hd, t) = (cfg.num_attention_heads, cfg.head_dim, x.dim(1)?);
         let q = self.q_proj.forward(x)?.reshape((1, t, nq, hd))?;
+        #[cfg(test)]
+        witness::draft_operand("q_proj", &q);
         let q = rms_norm(&q, &self.q_norm, f64::from(cfg.rms_norm_eps))?;
-        let q = apply_rope(&q, cos, sin, false)?
-            .transpose(1, 2)?
-            .contiguous()?;
+        #[cfg(test)]
+        {
+            witness::record("q_norm", &q);
+            witness::draft_operand("q_norm", &q);
+        }
+        let q = Self::rotate(cfg.verifier_family, &q, cos, sin)?;
+        #[cfg(test)]
+        {
+            witness::record("q_rope", &q);
+            witness::draft_operand("q_rope", &q);
+        }
+        let q = q.transpose(1, 2)?.contiguous()?;
         let (k, v) = self.key_values(cfg, x, cos, sin)?;
         let spec = DFlashAttnSpec {
             scale: (hd as f32).powf(-0.5),
             window: cfg.sliding_window,
             causal,
         };
+        #[cfg(test)]
+        if witness::draft_same_input_active() {
+            assert_eq!(state.to_vec1::<u32>()?[0], 11);
+            for (key, tensor) in [("context_k", ctx_k), ("context_v", ctx_v)] {
+                let valid = tensor.narrow(2, 0, 11)?.transpose(1, 2)?.contiguous()?;
+                witness::draft_operand(key, &valid);
+            }
+        }
         let attn = dflash_block_attention(&q, ctx_k, ctx_v, &k, &v, state, spec)?
             .transpose(1, 2)?
             .reshape((1, t, nq * hd))?;
-        self.o_proj.forward(&attn)
+        #[cfg(test)]
+        witness::draft_operand("attention", &attn);
+        let output = self.o_proj.forward(&attn)?;
+        #[cfg(test)]
+        witness::draft_operand("o_proj", &output);
+        Ok(output)
+    }
+
+    fn activate_gate(family: Option<core_llm::BlockDraftFamily>, gate: &Tensor) -> Result<Tensor> {
+        if family == Some(core_llm::BlockDraftFamily::Glimmer) {
+            silu_round_once(gate)
+        } else {
+            silu(gate)
+        }
     }
 
     /// The SwiGLU MLP over already-normalized rows.
-    pub(crate) fn mlp(&self, normed: &Tensor) -> Result<Tensor> {
-        let gate = silu(&self.gate_proj.forward(normed)?)?;
+    pub(crate) fn mlp(&self, cfg: &BlockDraftConfig, normed: &Tensor) -> Result<Tensor> {
+        #[cfg(test)]
+        if witness::draft_same_input_active() {
+            let raw_gate = self.gate_proj.forward(normed)?;
+            witness::draft_operand("gate_proj", &raw_gate);
+            let gate = Self::activate_gate(cfg.verifier_family, &raw_gate)?;
+            drop(raw_gate);
+            witness::draft_operand("gate_activated", &gate);
+            let up = self.up_proj.forward(normed)?;
+            witness::draft_operand("up_proj", &up);
+            let product = (gate * up)?;
+            witness::draft_operand("gate_up", &product);
+            let output = self.down_proj.forward(&product)?;
+            witness::draft_operand("down_proj", &output);
+            return Ok(output);
+        }
+        let gate = Self::activate_gate(cfg.verifier_family, &self.gate_proj.forward(normed)?)?;
         self.down_proj
             .forward(&(gate * self.up_proj.forward(normed)?)?)
     }
@@ -580,6 +794,26 @@ impl BlockDraftContext {
         self.next
     }
 
+    /// Whether the state read at `read_at` holds rows of a tile that ends at `end`.
+    pub(crate) fn retains(end: usize, keep: Option<usize>, read_at: usize) -> bool {
+        keep.is_none_or(|keep| end + keep > read_at)
+    }
+
+    /// Advance past the next `n` rows without computing them when the state
+    /// read at position `read_at` retains none of them. At most `keep` rows
+    /// before `read_at` are retained; later appends then replace every slot.
+    pub(crate) fn skip_unread(&mut self, n: usize, keep: Option<usize>, read_at: usize) -> bool {
+        if Self::retains(self.next as usize + n, keep, read_at) {
+            return false;
+        }
+        if let Some(ring) = self.ring.as_mut() {
+            ring.appended += n;
+            ring.invalidate_snapshot();
+        }
+        self.next += n as i32;
+        true
+    }
+
     /// Context rows held (bounded by the window).
     pub fn rows(&self) -> usize {
         if let Some(ring) = &self.ring {
@@ -654,6 +888,12 @@ impl BlockDraftContext {
         Ok(())
     }
 
+    /// Rows ever appended to the ring, which place the next row's slot.
+    #[cfg(test)]
+    pub(crate) fn ring_cursor_for_test(&self) -> Option<usize> {
+        self.ring.as_ref().map(|ring| ring.appended)
+    }
+
     fn layer(&self, i: usize) -> Option<(&Tensor, &Tensor)> {
         self.keys.get(i).zip(self.values.get(i))
     }
@@ -682,6 +922,7 @@ pub struct BlockDraftIdentity {
     dtype_tag: &'static str,
     head_tag: u64,
     weight_digest: u64,
+    official: Option<core_llm::glimmer::draft::DraftIdentity>,
 }
 
 impl std::hash::Hash for BlockDraftIdentity {
@@ -705,10 +946,30 @@ impl std::hash::Hash for BlockDraftIdentity {
         self.dtype_tag.hash(state);
         self.head_tag.hash(state);
         self.weight_digest.hash(state);
+        self.official.hash(state);
     }
 }
 
 impl BlockDraftIdentity {
+    pub(crate) fn requires_exact_prefix(&self) -> bool {
+        self.official.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn glimmer_for_test(tag: u8) -> Self {
+        let mut id = Self::for_test(1);
+        id.official = Some(core_llm::glimmer::draft::DraftIdentity {
+            tier: core_llm::glimmer::draft::DraftTier::Bf16,
+            target: core_llm::adapter::glimmer::Variant::Bf16,
+            backend: core_llm::DecodeBackend::CandleCuda,
+            target_repository: String::new(),
+            target_revision: String::new(),
+            target_config_sha256: String::new(),
+            weight_sha256: [tag; 32],
+        });
+        id
+    }
+
     /// Synthetic distinct identity for non-inference prefix-cache isolation unit tests.
     #[cfg(test)]
     pub(crate) fn for_test(tag: u64) -> Self {
@@ -732,6 +993,7 @@ impl BlockDraftIdentity {
             dtype_tag: "f32",
             head_tag: 0,
             weight_digest: tag,
+            official: None,
         }
     }
 }
@@ -851,6 +1113,14 @@ fn compute_block_draft_identity(
         mix_tensor_sample(&mut digest, t);
     }
 
+    identity_from_body(body, digest, None)
+}
+
+fn identity_from_body(
+    body: &DraftBody,
+    digest: u64,
+    official: Option<core_llm::glimmer::draft::DraftIdentity>,
+) -> BlockDraftIdentity {
     let cfg = &body.cfg;
     BlockDraftIdentity {
         format_tag: match cfg.format {
@@ -878,6 +1148,7 @@ fn compute_block_draft_identity(
         dtype_tag: dtype_tag(body.dtype),
         head_tag: hash_head(&cfg.head),
         weight_digest: digest,
+        official,
     }
 }
 
@@ -993,7 +1264,11 @@ impl DraftBody {
         cfg: BlockDraftConfig,
         precision: Option<BlockDraftPrecision>,
     ) -> Result<Self> {
-        let rope = Rope::standard(cfg.head_dim as i32, cfg.rope_theta);
+        let rope = if cfg.verifier_family == Some(core_llm::BlockDraftFamily::Glimmer) {
+            Rope::glimmer(cfg.head_dim, cfg.rope_theta, r.device)?
+        } else {
+            Rope::standard(cfg.head_dim as i32, cfg.rope_theta)
+        };
         let device_rope = DeviceRope::new(&rope, r.device)?;
         Ok(Self {
             fc: r.proj("fc.weight", quant_spec(precision))?,
@@ -1012,9 +1287,18 @@ impl DraftBody {
         f64::from(self.cfg.rms_norm_eps)
     }
 
+    fn rope_dtype(&self) -> DType {
+        if self.cfg.verifier_family == Some(core_llm::BlockDraftFamily::Glimmer) {
+            DType::F32
+        } else {
+            self.dtype
+        }
+    }
+
     /// `(cos, sin)` for `n` positions from `start`.
     pub(crate) fn cos_sin(&self, n: usize, start: i32) -> Result<(Tensor, Tensor)> {
-        self.rope.cos_sin(n as i32, start, self.dtype, &self.device)
+        self.rope
+            .cos_sin(n as i32, start, self.rope_dtype(), &self.device)
     }
 
     /// One device-staged ring append pass (`taps` already in `self.dtype`, `n <= cap`), using
@@ -1027,8 +1311,16 @@ impl DraftBody {
         cos: &Tensor,
         sin: &Tensor,
     ) -> Result<()> {
-        let x = rms_norm(&self.fc.forward(taps)?, &self.hidden_norm, self.eps())?;
+        let fc = self.fc.forward(taps)?;
+        #[cfg(test)]
+        witness::record("context_fc", &fc);
+        let x = rms_norm(&fc, &self.hidden_norm, self.eps())?;
+        drop(fc);
+        #[cfg(test)]
+        witness::record("context_norm", &x);
         for (i, layer) in layers.iter().enumerate() {
+            #[cfg(test)]
+            witness::layer(i, true);
             let (k, v) = layer.key_values(&self.cfg, &x, cos, sin)?;
             write_ring_rows_at(&ring.keys[i], &k, &ring.state, 2)?;
             write_ring_rows_at(&ring.values[i], &v, &ring.state, 2)?;
@@ -1062,7 +1354,7 @@ impl DraftBody {
         let (cos, sin) = if kept <= MAX_DEVICE_STEP_TOKENS {
             ring.stage_rope(ctx.next, kept, &self.device)?;
             let pos = ring.rope_positions(kept)?;
-            self.device_rope.cos_sin(&pos, self.dtype)?
+            self.device_rope.cos_sin(&pos, self.rope_dtype())?
         } else {
             self.cos_sin(kept, ctx.next)?
         };
@@ -1388,6 +1680,7 @@ impl DSpineDraft {
             tensors: &checks.tensors,
             device: &Device::Cpu,
             dtype: DType::F32,
+            glimmer: None,
         };
         let (markers, out) = checks.tensors.split_at(checks.tensors.len() - 1);
         for marker in markers {
@@ -1497,7 +1790,7 @@ impl DSpineDraft {
             let attn = layer.attend(&body.cfg, &x_in, ctx.layer(i), (&cos, &sin), mask)?;
             let h = (&residual + attn)?;
             let normed = rms_norm(&h, &layer.post_attention_layernorm, body.eps())?;
-            let out = (&h + layer.mlp(&normed)?)?;
+            let out = (&h + layer.mlp(&body.cfg, &normed)?)?;
             let next_norm = match self.layers.get(i + 1) {
                 Some(next) => &next.input_layernorm,
                 None => &body.norm,
@@ -1643,6 +1936,8 @@ impl DSpineDraft {
 struct DynamicConv {
     base_kernel: Tensor,
     kernel_projection: Projection,
+    /// Accumulate `kernel_projection` in FP32 and round once (`fp32_kernels`).
+    fp32: bool,
 }
 
 /// The reference's `_grouped_dynamic_convolve`: `hidden` `[1, T, H]` viewed as `G` groups of
@@ -1686,16 +1981,25 @@ impl DynamicConv {
         Ok(Self {
             base_kernel: r.dense(&format!("{prefix}.base_kernel"))?,
             kernel_projection: r.proj(&format!("{prefix}.kernel_projection.weight"), quant)?,
+            fp32: false,
         })
     }
 
     /// `prepare`: the first-stage convolution of `hidden` and the second stage's taps.
     fn prepare(&self, hidden: &Tensor, taps: usize, group_size: usize) -> Result<(Tensor, Tensor)> {
         let (_, t, h) = hidden.dims3()?;
-        let dynamic =
+        let projected = if self.fp32 {
+            #[cfg(test)]
+            witness::update(|c| c.widened_kernels += 1);
             self.kernel_projection
-                .forward(hidden)?
-                .reshape((1, t, 2, taps, h / group_size))?;
+                .forward_upcast(&f32(hidden)?)?
+                .to_dtype(hidden.dtype())?
+        } else {
+            self.kernel_projection.forward(hidden)?
+        };
+        let dynamic = projected.reshape((1, t, 2, taps, h / group_size))?;
+        #[cfg(test)]
+        witness::draft_operand("dynamic", &dynamic);
         if taps == 2 && matches!(hidden.dtype(), DType::F32 | DType::BF16) {
             let base = self.base_kernel.get(0)?;
             let out = convolve2(hidden, &base, &dynamic, group_size, 0)?;
@@ -1743,9 +2047,45 @@ pub struct DFlash2Draft {
     output_multiplier: f32,
     softcap: Option<f32>,
     identity: std::sync::OnceLock<BlockDraftIdentity>,
+    official: Option<core_llm::glimmer::draft::DraftIdentity>,
+}
+
+/// Whether an official draft's two `kernel_projection`s per layer accumulate in FP32 and round
+/// once. cuBLAS serves this BF16 shape with one long truncating chain, whose error the layers
+/// amplify (SW-7679). The matmul widens the retained BF16 weight for one call at a time: keeping
+/// ten FP32 copies would hold five times the bytes for the life of the load.
+fn fp32_kernels(tier: core_llm::glimmer::draft::DraftTier) -> bool {
+    use core_llm::glimmer::draft::DraftTier;
+    match tier {
+        DraftTier::Bf16 | DraftTier::Nvfp4 => true,
+        DraftTier::Int4 => false,
+    }
+}
+
+/// Captures retain independent pools for multiple append and block shapes.
+/// The official assistant's source-bound estimate currently accounts only
+/// for eager request workspace. Expose that refusal until SW-7600 qualifies
+/// and prices those additional pools.
+fn dflash_graph_refusal(official_glimmer: bool) -> Option<&'static str> {
+    official_glimmer.then_some("Glimmer official draft CUDA graph pools are not memory-qualified")
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn dflash_capture_allowed(official_glimmer: bool, has_ring: bool) -> bool {
+    has_ring && dflash_graph_refusal(official_glimmer).is_none()
 }
 
 impl DFlash2Draft {
+    /// Bind the sealed official draft this was built from and its tier's kernel arithmetic.
+    fn set_official(&mut self, identity: core_llm::glimmer::draft::DraftIdentity) {
+        let fp32 = fp32_kernels(identity.tier);
+        for layer in &mut self.layers {
+            layer.attention_conv.fp32 = fp32;
+            layer.mlp_conv.fp32 = fp32;
+        }
+        self.official = Some(identity);
+    }
+
     fn build(
         source: &DraftSource,
         cfg: BlockDraftConfig,
@@ -1753,6 +2093,7 @@ impl DFlash2Draft {
         groups: &[BlockDraftLoadGroup],
         device: &Device,
         dtype: DType,
+        glimmer: Option<&GlimmerPacked>,
     ) -> Result<Self> {
         let BlockDraftHead::DFlash2 {
             conv_kernel_size,
@@ -1767,7 +2108,10 @@ impl DFlash2Draft {
             return Err(Error::Msg("not a DFlash2 config".into()));
         };
         let quant = quant_spec(precision);
-        let reader = |g| GroupReader::of(source, g, device, dtype);
+        let reader = |g| GroupReader {
+            glimmer,
+            ..GroupReader::of(source, g, device, dtype)
+        };
         let (head, layer_groups) = groups
             .split_last()
             .ok_or_else(|| Error::Msg("a DFlash2 load has a head group".into()))?;
@@ -1810,6 +2154,7 @@ impl DFlash2Draft {
             output_multiplier,
             softcap: final_logit_softcapping,
             identity: std::sync::OnceLock::new(),
+            official: None,
         })
     }
 
@@ -1830,8 +2175,18 @@ impl DFlash2Draft {
             x = (x * f64::from(self.embedding_scale))?;
         }
         for (i, layer) in self.layers.iter().enumerate() {
+            #[cfg(test)]
+            {
+                witness::layer(i, false);
+                witness::draft_phase("attn");
+                witness::draft_operand("input", &x);
+            }
             let normed = rms_norm(&x, &layer.body.input_layernorm, eps)?;
+            #[cfg(test)]
+            witness::draft_operand("norm", &normed);
             let (h, second) = layer.attention_conv.prepare(&normed, taps, groups)?;
+            #[cfg(test)]
+            witness::record("attn_pre", &h);
             let attn = layer.body.attend_dflash_ring(
                 &body.cfg,
                 &h,
@@ -1841,11 +2196,28 @@ impl DFlash2Draft {
                 (cos, sin),
                 self.causal,
             )?;
-            x = (&x + layer.attention_conv.finish(&attn, &second, groups)?)?;
+            let update = layer.attention_conv.finish(&attn, &second, groups)?;
+            #[cfg(test)]
+            witness::record("attn_post", &update);
+            x = (&x + update)?;
+            #[cfg(test)]
+            {
+                witness::draft_phase("mlp");
+                witness::draft_operand("input", &x);
+            }
             let normed = rms_norm(&x, &layer.body.post_attention_layernorm, eps)?;
+            #[cfg(test)]
+            witness::draft_operand("norm", &normed);
             let (h, second) = layer.mlp_conv.prepare(&normed, taps, groups)?;
-            let mlp = layer.body.mlp(&h)?;
-            x = (&x + layer.mlp_conv.finish(&mlp, &second, groups)?)?;
+            #[cfg(test)]
+            witness::record("mlp_pre", &h);
+            let mlp = layer.body.mlp(&body.cfg, &h)?;
+            let update = layer.mlp_conv.finish(&mlp, &second, groups)?;
+            #[cfg(test)]
+            witness::record("mlp_post", &update);
+            x = (&x + update)?;
+            #[cfg(test)]
+            witness::record("residual", &x);
         }
         Ok(rms_norm(&rows_from(&x, 1, 1)?, &body.norm, eps)?.squeeze(0)?)
     }
@@ -1858,7 +2230,7 @@ impl DFlash2Draft {
             let (cos, sin) = if t <= MAX_DEVICE_STEP_TOKENS {
                 ring.stage_rope(ctx.next, t, &body.device)?;
                 let pos = ring.rope_positions(t)?;
-                body.device_rope.cos_sin(&pos, body.dtype)?
+                body.device_rope.cos_sin(&pos, body.rope_dtype())?
             } else {
                 body.cos_sin(t, ctx.next)?
             };
@@ -1882,7 +2254,7 @@ impl DFlash2Draft {
             x = (&x + layer.attention_conv.finish(&attn, &second, groups)?)?;
             let normed = rms_norm(&x, &layer.body.post_attention_layernorm, eps)?;
             let (h, second) = layer.mlp_conv.prepare(&normed, taps, groups)?;
-            let mlp = layer.body.mlp(&h)?;
+            let mlp = layer.body.mlp(&body.cfg, &h)?;
             x = (&x + layer.mlp_conv.finish(&mlp, &second, groups)?)?;
         }
         Ok(rms_norm(&rows_from(&x, 1, 1)?, &body.norm, eps)?.squeeze(0)?)
@@ -1892,8 +2264,12 @@ impl DFlash2Draft {
     /// final-normalized draft rows (block rows `1..`) `[T - 1, hidden]`. Captures fixed-`T`
     /// steps in a CUDA graph when `ctx` carries a `StaticRing` on CUDA and CUDA graphs are on.
     fn block(&self, ctx: &BlockDraftContext, embeds: &Tensor) -> Result<Tensor> {
+        if self.official.is_some() {
+            core_llm::glimmer::draft::check_block_input(&self.body.cfg, ctx.next, embeds.dims())
+                .map_err(|err| Error::Msg(err.to_string()))?;
+        }
         #[cfg(feature = "cuda")]
-        if ctx.ring.is_some() {
+        if dflash_capture_allowed(self.official.is_some(), ctx.ring.is_some()) {
             return dflash_graphs::block_step(self, ctx, embeds);
         }
         self.block_eager(ctx, embeds)
@@ -1906,7 +2282,6 @@ impl DFlash2Draft {
         anchor_ids: &Tensor,
         head: &dyn TargetHead,
     ) -> Result<(Tensor, Tensor)> {
-        let n = rows.dim(0)?;
         let raw_logits = head.logits(rows)?;
         let (cand, unary) = if self.output_multiplier != 1.0 || self.softcap.is_some() {
             let mut logits = f32(&raw_logits)?;
@@ -1920,16 +2295,28 @@ impl DFlash2Draft {
         } else {
             top_k_ascending_device(&raw_logits, self.body.cfg.head_topk)?
         };
+        let table = self.selector_table(rows, anchor_ids, &cand, &unary)?;
+        Ok((cand, table))
+    }
+
+    fn selector_table(
+        &self,
+        rows: &Tensor,
+        anchor_ids: &Tensor,
+        cand: &Tensor,
+        unary: &Tensor,
+    ) -> Result<Tensor> {
+        let n = rows.dim(0)?;
         let k = cand.dim(1)?;
         let gather = |book: &Tensor, ids: &Tensor| -> Result<Tensor> {
             Ok(f32(&book.index_select(&ids.flatten_all()?, 0)?)?.reshape((n, k, ()))?)
         };
         let hidden = f32(&self.selector.forward(rows)?)?.unsqueeze(1)?;
-        let s_ids = senders_device(anchor_ids, &cand)?;
+        let s_ids = senders_device(anchor_ids, cand)?;
         let weighted = gather(&self.predecessor, &s_ids)?.broadcast_mul(&hidden)?;
-        let edges = weighted.matmul(&gather(&self.successor, &cand)?.transpose(1, 2)?)?;
+        let edges = weighted.matmul(&gather(&self.successor, cand)?.transpose(1, 2)?)?;
         let table = edges.broadcast_add(&unary.unsqueeze(1)?)?;
-        Ok((cand, table))
+        Ok(table)
     }
 
     /// The candidate-path selector's table for the draft `rows` `[n, hidden]`.
@@ -1964,7 +2351,7 @@ impl BlockDraft {
         device: &Device,
         dtype: DType,
     ) -> std::result::Result<Self, BlockDraftRefusal> {
-        let source = DraftSource::open_on_device(dir, device)
+        let source = DraftSource::open_on_device(DraftInput::Directory(dir), device)
             .map_err(|e| BlockDraftRefusal::Tensors(format!("read the weights: {e}")))?;
         Self::from_source(&source, cfg, Some(precision), device, dtype)
     }
@@ -1978,6 +2365,11 @@ impl BlockDraft {
         device: &Device,
         dtype: DType,
     ) -> std::result::Result<Self, BlockDraftRefusal> {
+        if cfg.verifier_family == Some(core_llm::BlockDraftFamily::Glimmer) {
+            return Err(BlockDraftRefusal::Precision(
+                "Glimmer requires the sealed original draft loader".into(),
+            ));
+        }
         let stored = source.names();
         cfg.check_tensors(|name| source.shape(name), stored.iter().map(String::as_str))?;
         let groups = cfg.load_groups();
@@ -1986,10 +2378,182 @@ impl BlockDraft {
                 DSpineDraft::load(source, cfg, precision, &groups, device, dtype).map(Self::DSpine)
             }
             BlockDraftFormat::DFlash2 => {
-                DFlash2Draft::build(source, cfg, precision, &groups, device, dtype)
+                DFlash2Draft::build(source, cfg, precision, &groups, device, dtype, None)
                     .map(Self::DFlash2)
                     .map_err(|e| BlockDraftRefusal::Tensors(e.to_string()))
             }
+        }
+    }
+
+    /// Original BF16 or official packed W4A16 assistant. The exact sealed
+    /// target/draft pairing must already have passed core metadata admission.
+    /// This constructs the resident native draft only; provider and learned
+    /// support are qualified independently.
+    pub fn load_glimmer(
+        verified: &core_llm::glimmer::draft::VerifiedDraft,
+        device: &Device,
+    ) -> std::result::Result<Self, BlockDraftRefusal> {
+        use core_llm::glimmer::draft::DraftTier;
+        let refused = |e: core_llm::Error| BlockDraftRefusal::Tensors(e.to_string());
+        let tensor_error = |e: Error| BlockDraftRefusal::Tensors(e.to_string());
+        let plan = verified.plan();
+        if plan.backend() != core_llm::DecodeBackend::CandleCuda || !device.is_cuda() {
+            return Err(BlockDraftRefusal::Precision(
+                "Glimmer Candle draft requires CUDA".into(),
+            ));
+        }
+        block_draft_kernels_available(device)
+            .map_err(|e| BlockDraftRefusal::Precision(e.to_string()))?;
+        verified.ensure_unchanged().map_err(refused)?;
+        core_llm::check_load_canceled().map_err(refused)?;
+        let source = DraftSource::open_on_device(DraftInput::Glimmer(verified), device)
+            .map_err(tensor_error)?;
+        let DraftSource::Disk(mapped) = &source else {
+            return Err(BlockDraftRefusal::Tensors(
+                "Glimmer requires the original mapped source".into(),
+            ));
+        };
+        let stored = mapped.tensors();
+        let expected = plan.tensors();
+        if stored.len() != expected.len()
+            || stored.iter().any(|(name, view)| {
+                expected.get(name).is_none_or(|(dtype, shape)| {
+                    *dtype != format!("{:?}", view.dtype()) || shape.as_slice() != view.shape()
+                })
+            })
+        {
+            return Err(BlockDraftRefusal::Tensors(
+                "Glimmer CUDA draft reader changed the exact original layout".into(),
+            ));
+        }
+        drop(stored);
+        let packed = match plan.tier() {
+            DraftTier::Bf16 => None,
+            DraftTier::Int4 => Some(GlimmerPacked::Int4(
+                core_llm::glimmer::int4::Plan::from_draft(verified).map_err(refused)?,
+            )),
+            DraftTier::Nvfp4 => {
+                #[cfg(not(feature = "cuda"))]
+                return Err(BlockDraftRefusal::Precision(
+                    "Glimmer NVFP4 requires native CUDA Blackwell".into(),
+                ));
+                #[cfg(feature = "cuda")]
+                {
+                    let loader = crate::modelopt::glimmer::Loader::require(device)
+                        .map_err(|e| BlockDraftRefusal::Precision(e.to_string()))?;
+                    let packed = core_llm::modelopt::glimmer::Plan::from_draft(verified, |name| {
+                        let bytes = glimmer_raw_range(mapped, name, 0..4)
+                            .map_err(|e| core_llm::Error::Load(e.to_string()))?;
+                        bytes
+                            .try_into()
+                            .map_err(|_| core_llm::Error::Load(format!("wrong scalar size {name}")))
+                    })
+                    .map_err(refused)?;
+                    Some(GlimmerPacked::Nvfp4(packed, loader))
+                }
+            }
+        };
+        let mut draft = DFlash2Draft::build(
+            &source,
+            plan.config().clone(),
+            None,
+            &plan.load_groups(),
+            device,
+            DType::BF16,
+            packed.as_ref(),
+        )
+        .map_err(tensor_error)?;
+        let mut quantized = usize::from(draft.body.fc.is_quantized());
+        for layer in &draft.layers {
+            quantized += [
+                &layer.body.q_proj,
+                &layer.body.k_proj,
+                &layer.body.v_proj,
+                &layer.body.o_proj,
+                &layer.body.gate_proj,
+                &layer.body.up_proj,
+                &layer.body.down_proj,
+            ]
+            .iter()
+            .filter(|p| p.is_quantized())
+            .count();
+            if layer.attention_conv.kernel_projection.is_quantized()
+                || layer.mlp_conv.kernel_projection.is_quantized()
+            {
+                return Err(BlockDraftRefusal::Tensors(
+                    "Glimmer draft convolution projection must remain BF16".into(),
+                ));
+            }
+        }
+        if quantized != plan.packed_matrices().len() || draft.selector.is_quantized() {
+            return Err(BlockDraftRefusal::Tensors(
+                "incomplete Glimmer draft native projections or converted selector".into(),
+            ));
+        }
+        draft.set_official(verified.identity().clone());
+        verified.ensure_unchanged().map_err(refused)?;
+        core_llm::check_load_canceled().map_err(refused)?;
+        Ok(Self::DFlash2(draft))
+    }
+
+    /// Original source load accounting plus any shared CUDA native workspace.
+    /// All official NVFP4 draft dimensions already align to scale atoms.
+    pub fn glimmer_load_bytes(plan: &core_llm::glimmer::draft::DraftPlan) -> Option<u64> {
+        use core_llm::glimmer::draft::DraftTier;
+        if plan.backend() != core_llm::DecodeBackend::CandleCuda {
+            return None;
+        }
+        let workspace = if plan.tier() == DraftTier::Nvfp4 {
+            crate::modelopt::glimmer::WORKSPACE_BYTES as u64
+        } else {
+            0
+        };
+        plan.load_bytes().checked_add(workspace)
+    }
+
+    /// What a request holds for the one kernel projection widened at a time (`fp32_kernels`): its
+    /// FP32 weight, input and product for the largest block. Zero for a draft that widens none.
+    pub(crate) fn widened_kernel_bytes(&self, max_new_tokens: u32) -> Option<u64> {
+        if !self
+            .glimmer_identity()
+            .is_some_and(|d| fp32_kernels(d.tier))
+        {
+            return Some(0);
+        }
+        let cfg = self.config();
+        let rows = u64::from(max_new_tokens.min(cfg.max_depth())) + 1;
+        cfg.tensors()
+            .iter()
+            .filter(|(name, _)| name.ends_with(".kernel_projection.weight"))
+            .map(|(_, shape)| {
+                let (out, input) = (shape[0] as u64, shape[1] as u64);
+                4 * (out * input + rows * (input + out))
+            })
+            .max()
+    }
+
+    /// Bind a synthetic official identity of `tier`, for routing and pricing checks.
+    #[cfg(test)]
+    pub(crate) fn set_glimmer_tier_for_test(&mut self, tier: core_llm::glimmer::draft::DraftTier) {
+        let Self::DFlash2(draft) = self else {
+            panic!("expected a DFlash2 draft")
+        };
+        let mut identity = BlockDraftIdentity::glimmer_for_test(1).official.unwrap();
+        identity.tier = tier;
+        draft.set_official(identity);
+    }
+
+    /// Named refusal for the official draft's unqualified per-shape graph
+    /// capture pools. The shared eager static-ring path remains available.
+    /// Target graph controls remain independent.
+    pub fn glimmer_graph_capture_refusal(&self) -> Option<&'static str> {
+        dflash_graph_refusal(self.glimmer_identity().is_some())
+    }
+
+    pub fn glimmer_identity(&self) -> Option<&core_llm::glimmer::draft::DraftIdentity> {
+        match self {
+            Self::DFlash2(draft) => draft.official.as_ref(),
+            Self::DSpine(_) => None,
         }
     }
 
@@ -2012,7 +2576,7 @@ impl BlockDraft {
         &self.body().cfg
     }
 
-    /// The load precision (`None`: dense).
+    /// Generic conversion precision. Exact Glimmer storage is identified by `glimmer_identity`.
     pub fn precision(&self) -> Option<BlockDraftPrecision> {
         self.body().precision
     }
@@ -2029,6 +2593,9 @@ impl BlockDraft {
                 )
             }),
             Self::DFlash2(d) => d.identity.get_or_init(|| {
+                if let Some(identity) = &d.official {
+                    return identity_from_body(&d.body, 0, Some(identity.clone()));
+                }
                 let layers: Vec<&DraftLayer> = d.layers.iter().map(|l| &l.body).collect();
                 compute_block_draft_identity(&d.body, &layers, &[&d.predecessor, &d.successor])
             }),
@@ -2107,7 +2674,7 @@ impl BlockDraft {
                 snap.keys.len()
             )));
         }
-        let mut ctx = self.new_context(snap.next);
+        let mut ctx = self.checked_context(snap.next)?;
         if let Some(ring) = ctx.ring.as_mut() {
             let rows = snap.rows();
             let copy_rows = rows.min(ring.cap);
@@ -2187,6 +2754,15 @@ impl BlockDraft {
         )
     }
 
+    /// Official Glimmer requires the CUDA static ring even when allocation fails.
+    pub(crate) fn checked_context(&self, start: i32) -> Result<BlockDraftContext> {
+        if self.glimmer_identity().is_some() {
+            let body = self.body();
+            return BlockDraftContext::new_ring(&body.cfg, &body.device, body.dtype, start);
+        }
+        Ok(self.new_context(start))
+    }
+
     /// An empty context at absolute position `start`. DFlash2 on CUDA uses a preallocated static
     /// circular ring (`StaticRing`) so attention masks and context concatenation are eliminated and
     /// `append_context` + fixed-size `block` forwards capture cleanly in CUDA graphs (SW-7353).
@@ -2209,10 +2785,14 @@ impl BlockDraft {
     /// Append target rows `taps` `[1, n, tap_width]` — positions `ctx.next..` — to the context,
     /// then drop rows no later block can see.
     pub fn append_context(&self, ctx: &mut BlockDraftContext, taps: &Tensor) -> Result<()> {
+        if self.glimmer_identity().is_some() {
+            core_llm::glimmer::draft::check_context_input(self.config(), ctx.next, taps.dims())
+                .map_err(|err| Error::Msg(err.to_string()))?;
+        }
         let layers = self.layers();
         #[cfg(feature = "cuda")]
         if let Self::DFlash2(d) = self {
-            if ctx.ring.is_some() {
+            if dflash_capture_allowed(d.official.is_some(), ctx.ring.is_some()) {
                 return dflash_graphs::append_step(d, &layers, ctx, taps);
             }
         }
@@ -2293,6 +2873,32 @@ impl BlockDraft {
             let _ = ctx;
             (0, 0, None)
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn selector_witness(
+        &self,
+        rows: &Tensor,
+        anchor: i32,
+        head: &dyn TargetHead,
+        forced: &Tensor,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor, Tensor)> {
+        let Self::DFlash2(d) = self else {
+            return Err(Error::Msg("expected DFlash2".into()));
+        };
+        let anchor = Tensor::new(&[anchor as u32], rows.device())?;
+        let logits = f32(&head.logits(rows)?)?;
+        let unary = logits.gather(forced, 1)?;
+        let forced_scores = d.selector_table(rows, &anchor, forced, &unary)?;
+        let (ids, actual) = d.table_device(rows, &anchor, head)?;
+        let senders = senders_device(&anchor, &ids)?.reshape(ids.shape())?;
+        Ok((
+            d.selector.forward(rows)?,
+            forced_scores,
+            ids,
+            senders,
+            actual,
+        ))
     }
 
     /// Test-only helper exposing projected + normalized DFlash2 context rows (`[1, n, hidden]`).
@@ -2512,7 +3118,7 @@ mod dflash_graphs {
                     let ring = ctx.ring.as_ref().expect("ring");
                     capture(&dev, || {
                         let pos = ring.rope_positions(n)?;
-                        let (cos, sin) = body.device_rope.cos_sin(&pos, body.dtype)?;
+                        let (cos, sin) = body.device_rope.cos_sin(&pos, body.rope_dtype())?;
                         body.append_ring_device_ops(layers, ring, &taps_stage, &cos, &sin)
                     })
                 };
@@ -2763,7 +3369,7 @@ mod dflash_graphs {
                 embeds_stage.slice_set(&embeds.to_dtype(body.dtype)?.contiguous()?, 0, 0)?;
                 let recorded = capture(&dev, || {
                     let pos = ring.rope_positions(t)?;
-                    let (cos, sin) = body.device_rope.cos_sin(&pos, body.dtype)?;
+                    let (cos, sin) = body.device_rope.cos_sin(&pos, body.rope_dtype())?;
                     let out = dflash.block_ring_core(ring, &embeds_stage, &cos, &sin)?;
                     out_stage.slice_set(&out.contiguous()?, 0, 0)?;
                     Ok(())

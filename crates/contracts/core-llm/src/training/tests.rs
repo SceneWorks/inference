@@ -47,6 +47,7 @@ fn sample_task() -> TaskIdentity {
 
 fn sample_policy(family: TrainingBaseFamily, policy_version: &str) -> PolicyIdentity {
     match family {
+        TrainingBaseFamily::Glimmer => panic!("Qwen fixture helper received Glimmer"),
         TrainingBaseFamily::Qwen4Moe => PolicyIdentity {
             policy_version: policy_version.to_string(),
             base_family: TrainingBaseFamily::Qwen4Moe,
@@ -185,6 +186,7 @@ fn sample_grpo_spec() -> GrpoSpec {
 
 fn sample_job_spec(family: TrainingBaseFamily) -> NativeTrainingJobSpec {
     let (base, lora) = match family {
+        TrainingBaseFamily::Glimmer => panic!("Qwen fixture helper received Glimmer"),
         TrainingBaseFamily::Qwen4Moe => (
             TrainingBaseSpec::official_qwen4(),
             LoraTrainingSpec {
@@ -1112,6 +1114,27 @@ fn write_test_peft_and_resume(
     )
     .unwrap();
     (peft_receipt, resume_receipt)
+}
+
+#[test]
+fn checkpoint_output_pair_requires_two_new_disjoint_paths() {
+    let root = tempfile::tempdir().unwrap();
+    let peft = root.path().join("peft");
+    let resume = root.path().join("resume");
+    ensure_new_checkpoint_dirs(&peft, &resume).unwrap();
+    assert!(!peft.exists() && !resume.exists());
+    assert!(ensure_new_checkpoint_dirs(&peft, &peft.join("resume")).is_err());
+    std::fs::create_dir(&resume).unwrap();
+    assert!(ensure_new_checkpoint_dirs(&peft, &resume).is_err());
+    assert!(!peft.exists());
+    std::fs::remove_dir(&resume).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.path().join("missing"), &resume).unwrap();
+        assert!(ensure_new_checkpoint_dirs(&peft, &resume).is_err());
+        assert!(resume.symlink_metadata().unwrap().is_symlink());
+        assert!(!peft.exists());
+    }
 }
 
 #[test]

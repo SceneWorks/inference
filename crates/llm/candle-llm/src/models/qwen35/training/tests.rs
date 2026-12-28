@@ -108,6 +108,7 @@ fn proof_job_spec(
         base: TrainingBaseSpec {
             family,
             repo_id: match family {
+                TrainingBaseFamily::Glimmer => panic!("Qwen fixture helper received Glimmer"),
                 TrainingBaseFamily::Qwen4Moe => "proof/qwen4-tiny".to_string(),
                 TrainingBaseFamily::Qwen38Dense => "proof/qwen38-micro".to_string(),
             },

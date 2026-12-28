@@ -11,7 +11,7 @@
 //!   preserving the ~14% Wan compile speedup), and the thread-local [`CompileGlueGuard`].
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gen_core::exec_policy::{
@@ -201,6 +201,49 @@ pub fn materialize_pending_loads<'a>(arrays: impl IntoIterator<Item = &'a Array>
 pub fn async_eval<'a>(arrays: impl IntoIterator<Item = &'a Array>) -> Result<()> {
     mlx_rs::transforms::async_eval(arrays)?;
     Ok(())
+}
+
+/// Submissions that a caller has not waited for, oldest first. [`Self::submit`] waits only while more
+/// than `most` of them are unfinished, so the device always has the next one and their arrays stay
+/// bounded.
+#[derive(Debug)]
+pub struct Unfinished {
+    most: usize,
+    submitted: VecDeque<Array>,
+}
+
+impl Unfinished {
+    pub fn new(most: usize) -> Self {
+        Self {
+            most,
+            submitted: VecDeque::with_capacity(most + 1),
+        }
+    }
+
+    /// Submit `arrays` in one evaluation. `marker` is one of them. Its buffer is held until the wait for
+    /// it, so pass a small one.
+    pub fn submit<'a>(
+        &mut self,
+        arrays: impl IntoIterator<Item = &'a Array>,
+        marker: &Array,
+    ) -> Result<()> {
+        async_eval(arrays)?;
+        self.submitted.push_back(marker.clone());
+        self.wait(self.most)
+    }
+
+    /// Wait for all of them.
+    pub fn finish(&mut self) -> Result<()> {
+        self.wait(0)
+    }
+
+    fn wait(&mut self, most: usize) -> Result<()> {
+        while self.submitted.len() > most {
+            // The evaluation of a submitted array waits for it and reports its error.
+            self.submitted.pop_front().expect("a submission").eval()?;
+        }
+        Ok(())
+    }
 }
 
 /// Synchronize a specific MLX stream, waiting for all queued work on it to retire.

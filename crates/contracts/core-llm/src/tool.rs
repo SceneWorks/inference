@@ -80,7 +80,7 @@ impl ToolSpec {
 
 /// The JSON-Schema type of one parameter as Qwen4's parser infers it: the stated type, the first
 /// non-null alternative of a union, else what `properties`, `items` or `enum` imply.
-fn schema_type(schema: &Value) -> Option<String> {
+pub(crate) fn schema_type(schema: &Value) -> Option<String> {
     match &schema["type"] {
         Value::String(ty) => return Some(ty.to_lowercase()),
         Value::Array(types) => {
@@ -128,7 +128,7 @@ fn schema_type(schema: &Value) -> Option<String> {
 
 /// `raw` as Qwen4's parser converts it: the JSON value of type `ty` (any type when `None`), or `None`
 /// when it is not one and stays text.
-fn typed_value(raw: &str, ty: Option<&str>) -> Option<Value> {
+pub(crate) fn typed_value(raw: &str, ty: Option<&str>) -> Option<Value> {
     if ty == Some("string") {
         return None;
     }

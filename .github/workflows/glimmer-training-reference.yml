@@ -1,0 +1,115 @@
+name: Independent Glimmer training reference
+
+# Dedicated manual reference generation through the registered real-weights
+# workflow. Only its explicit workflow_dispatch profile can authorize this call.
+on:
+  workflow_call:
+    inputs:
+      request:
+        description: 'Exact glimmer-training-reference JSON: source and registered CUDA policy'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+# Runner queues and the shared CUDA lease govern admission; do not replace queued proofs.
+jobs:
+  plan:
+    name: Validate training reference metadata (no model execution)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      runner: ${{ steps.plan.outputs.runner }}
+      sha256: ${{ steps.plan.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: '0.12.3'
+          enable-cache: false
+      - name: Validate source, fixtures and resource policy
+        id: plan
+        shell: bash
+        env:
+          MODEL_PROOF_REQUEST: ${{ inputs.request }}
+        run: |
+          uv python install 3.12.10 --managed-python --no-bin --no-config
+          PYTHON="$(uv python find 3.12.10 --managed-python --no-project --no-config)"
+          "$PYTHON" -c 'import sys; assert sys.version_info[:3] == (3,12,10), sys.version'
+          "$PYTHON" -I scripts/ci/glimmer_training_reference.py --plan --request-env MODEL_PROOF_REQUEST --expected-sha "$GITHUB_SHA" > "$RUNNER_TEMP/glimmer-training-plan.json"
+          "$PYTHON" -I - <<'PYTHON'
+          import hashlib, json, os
+          from pathlib import Path
+          plan = json.loads((Path(os.environ['RUNNER_TEMP']) / 'glimmer-training-plan.json').read_bytes())
+          canonical = (json.dumps(plan, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n').encode('utf-8')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              print('runner=' + json.dumps(plan['runner'], separators=(',', ':')), file=output)
+              print('sha256=' + hashlib.sha256(canonical).hexdigest(), file=output)
+          PYTHON
+
+  reference:
+    name: Training reference on registered CUDA
+    needs: plan
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ${{ fromJSON(needs.plan.outputs.runner) }}
+    timeout-minutes: 210
+    permissions:
+      contents: read
+    env:
+      GLIMMER_TRAINING_CWD: ${{ format('glimmer-training-src-{0}-{1}', github.run_id, github.run_attempt) }}
+    steps:
+      - name: Select Git Bash on Windows
+        shell: cmd
+        run: |
+          if not exist "C:\Program Files\Git\bin\bash.exe" exit /b 1
+          echo C:\Program Files\Git\bin>>"%GITHUB_PATH%"
+      - name: Create an isolated run-attempt checkout directory
+        shell: bash
+        run: mkdir -- "$GLIMMER_TRAINING_CWD"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          path: ${{ env.GLIMMER_TRAINING_CWD }}
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: '0.12.3'
+          enable-cache: false
+      - name: Install reviewed CPython 3.12 on Windows
+        shell: cmd
+        working-directory: ${{ env.GLIMMER_TRAINING_CWD }}
+        run: call scripts\ci\real-weights\candle-llm\install-reviewed-cpython-3-12.cmd
+      - name: Generate pinned training reference under the selected physical GPU lease
+        shell: cmd
+        working-directory: ${{ env.GLIMMER_TRAINING_CWD }}
+        env:
+          MODEL_PROOF_REQUEST: ${{ inputs.request }}
+          GLIMMER_TRAINING_PLAN_SHA256: ${{ needs.plan.outputs.sha256 }}
+          MODEL_PROOF_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set "VENV=%RUNNER_TEMP%\glimmer-training-venv-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
+          set "PYTHON=%VENV%\Scripts\python.exe"
+          uv venv --no-config --python "%REVIEWED_PYTHON%" "%VENV%" || exit /b 1
+          uv pip install --no-config --index https://download.pytorch.org/whl/cu130 --index-strategy unsafe-first-match --only-binary=:all: --require-hashes --python "%PYTHON%" -r .github/requirements/real-weights-sensenova-loop-reference-windows-x64-py312.txt || exit /b 1
+          "%PYTHON%" -I scripts\ci\glimmer_training_reference.py --execute --request-env MODEL_PROOF_REQUEST --expected-sha "%GITHUB_SHA%"
+      - name: Retain unaccepted reference diagnostics separately
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-training-diagnostic-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/glimmer-training-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}/unaccepted.json
+            ${{ runner.temp }}/glimmer-training-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}/unaccepted.json.sha256
+          if-no-files-found: warn
+      - name: Publish the complete sealed reference
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-training-reference-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-training-reference-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error

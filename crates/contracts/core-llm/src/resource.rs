@@ -348,6 +348,7 @@ pub fn admit_request_memory_with_geometry(
 ) -> Result<()> {
     if required_bytes > available_bytes {
         return Err(Error::RequestResourceExhausted(RequestResourceExhausted {
+            mid_request: false,
             prompt_tokens,
             max_new_tokens,
             max_context_tokens,
@@ -828,6 +829,7 @@ mod tests {
         assert_eq!(
             evidence,
             RequestResourceExhausted {
+                mid_request: false,
                 prompt_tokens: 80,
                 max_new_tokens: 16,
                 max_context_tokens: 128,

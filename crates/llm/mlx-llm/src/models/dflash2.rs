@@ -30,7 +30,7 @@
 use mlx_layers::KernelLaunch;
 use mlx_rs::fast::MetalKernel;
 use mlx_rs::ops::indexing::{take_along_axis, TryIndexOp};
-use mlx_rs::ops::{add, argpartition_axis, concatenate_axis, matmul, multiply, sort_axis, tanh};
+use mlx_rs::ops::{add, argpartition_axis, concatenate_axis, multiply, sort_axis, tanh};
 use mlx_rs::{Array, Dtype, Stream};
 use std::sync::OnceLock;
 
@@ -38,11 +38,12 @@ use core_llm::{BlockDraftConfig, BlockDraftHead, BlockDraftPrecision, BlockDraft
 
 use crate::error::{Error, Result};
 use crate::models::block_draft::{
-    bf16, compute_block_draft_identity, f32, rows_from, BlockDraftContext, BlockDraftIdentity,
-    ContextWriter, DraftLayer, GroupReader,
+    bf16, compute_block_draft_identity, draft_norm, draft_rope_dtype, f32, glimmer_arithmetic,
+    identity_from_config, rows_from, BlockDraftContext, BlockDraftIdentity, ContextWriter,
+    DraftLayer, GroupReader,
 };
 use crate::primitives::attention::AttnMask;
-use crate::primitives::nn::rms_norm;
+use crate::primitives::decode_kernels;
 use crate::primitives::projection::{Projection, QuantGrid, QuantSpec};
 use crate::primitives::rope::Rope;
 use crate::primitives::{contiguous, stream_is_gpu, Weights};
@@ -60,6 +61,8 @@ const ATTN_DTYPE: Dtype = Dtype::Bfloat16;
 struct DynamicConv {
     base_kernel: Array,
     kernel_projection: Projection,
+    /// Accumulate `kernel_projection` in FP32 and round once ([`glimmer_arithmetic`]).
+    fp32: bool,
 }
 
 /// One DFlash2 layer: the Qwen3 body and its two convolutions.
@@ -92,6 +95,7 @@ pub struct DFlash2Draft {
     output_multiplier: f32,
     softcap: Option<f32>,
     identity: OnceLock<BlockDraftIdentity>,
+    pub(crate) official: Option<core_llm::glimmer::draft::DraftIdentity>,
 }
 
 /// Rows `0..n` of `[1, T, ..]` along axis 1.
@@ -278,8 +282,14 @@ fn convolve_reference(
 }
 
 impl DynamicConv {
-    fn load(r: &GroupReader<'_>, prefix: &str, quant: Option<QuantSpec>) -> Result<Self> {
+    fn load(
+        r: &GroupReader<'_>,
+        prefix: &str,
+        quant: Option<QuantSpec>,
+        fp32: bool,
+    ) -> Result<Self> {
         Ok(Self {
+            fp32,
             base_kernel: bf16(r.require(&format!("{prefix}.base_kernel"))?)?,
             kernel_projection: Projection::load(
                 bf16(r.require(&format!("{prefix}.kernel_projection.weight"))?)?,
@@ -288,15 +298,27 @@ impl DynamicConv {
         })
     }
 
+    fn project(&self, hidden: &Array) -> Result<Array> {
+        if !self.fp32 {
+            return self.kernel_projection.forward(hidden);
+        }
+        if let Projection::Dense { weight, bias: None } = &self.kernel_projection {
+            if let Some(out) = decode_kernels::block_rows(hidden, weight)? {
+                return Ok(out);
+            }
+        }
+        let wide = self.kernel_projection.forward_upcast(&f32(hidden)?)?;
+        Ok(wide.as_dtype(hidden.dtype())?)
+    }
+
     /// `prepare`: the first-stage convolution of `hidden`, and both stages' taps
     /// `[1, T, 2, taps, G]` for [`Self::finish`].
     fn prepare(&self, hidden: &Array, taps: usize, group_size: usize) -> Result<(Array, Array)> {
         let s = hidden.shape();
         let groups = s[2] / group_size as i32;
-        let dynamic =
-            self.kernel_projection
-                .forward(hidden)?
-                .reshape(&[1, s[1], 2, taps as i32, groups])?;
+        let dynamic = self
+            .project(hidden)?
+            .reshape(&[1, s[1], 2, taps as i32, groups])?;
         if taps == 2 {
             if let Some(prepared) =
                 convolve_metal(hidden, &dynamic, &self.base_kernel, group_size, 2, 0)?
@@ -353,6 +375,11 @@ impl DFlash2Draft {
         precision: Option<BlockDraftPrecision>,
     ) -> std::result::Result<Self, BlockDraftRefusal> {
         let tensors = |e: Error| BlockDraftRefusal::Tensors(e.to_string());
+        if cfg.verifier_family == Some(core_llm::BlockDraftFamily::Glimmer) {
+            return Err(BlockDraftRefusal::Precision(
+                "Glimmer requires the sealed original draft loader".into(),
+            ));
+        }
         let stored: Vec<String> = w.keys().map(str::to_string).collect();
         cfg.check_tensors(
             |name| {
@@ -368,8 +395,81 @@ impl DFlash2Draft {
         Ok(draft)
     }
 
+    pub(crate) fn load_glimmer(
+        verified: &core_llm::glimmer::draft::VerifiedDraft,
+    ) -> std::result::Result<Self, BlockDraftRefusal> {
+        use core_llm::glimmer::draft::DraftTier;
+        let refused = |e: core_llm::Error| BlockDraftRefusal::Tensors(e.to_string());
+        let tensors = |e: Error| BlockDraftRefusal::Tensors(e.to_string());
+        let plan = verified.plan();
+        if plan.backend() != core_llm::DecodeBackend::Mlx || plan.tier() == DraftTier::Nvfp4 {
+            return Err(BlockDraftRefusal::Precision(
+                "Glimmer MLX draft requires BF16 or official INT4 W4A16".into(),
+            ));
+        }
+        verified.ensure_unchanged().map_err(refused)?;
+        core_llm::check_load_canceled().map_err(refused)?;
+        // Use the shared lazy safetensors reader, bypassing generic checkpoint
+        // reinterpretation: the source-sealed publisher header is authoritative.
+        let paths = [verified.weights().to_owned()];
+        crate::load_progress::register_files(&paths);
+        let raw = crate::load_progress::load(verified.weights())
+            .map_err(|e| BlockDraftRefusal::Tensors(e.to_string()))?;
+        #[cfg(feature = "model-inference-proof")]
+        crate::model_input_proof::record_reader_paths(
+            "mlx-llm::models::dflash2::DFlash2Draft::load_glimmer",
+            crate::model_input_proof::InputRole::ModelWeights,
+            &paths,
+        );
+        let expected = plan.tensors();
+        if raw.len() != expected.len()
+            || expected.iter().any(|(name, (dtype, shape))| {
+                let Some(array) = raw.get(name) else {
+                    return true;
+                };
+                let dtype = match *dtype {
+                    "BF16" => Dtype::Bfloat16,
+                    "F16" => Dtype::Float16,
+                    "U8" => Dtype::Uint8,
+                    _ => return true,
+                };
+                array.dtype() != dtype
+                    || array
+                        .shape()
+                        .iter()
+                        .map(|&d| d as usize)
+                        .ne(shape.iter().copied())
+            })
+        {
+            return Err(BlockDraftRefusal::Tensors(
+                "Glimmer MLX draft reader changed the exact original layout".into(),
+            ));
+        }
+        let mut w = Weights::from_map(raw);
+        if plan.tier() == DraftTier::Int4 {
+            let packed = core_llm::glimmer::int4::Plan::from_draft(verified).map_err(refused)?;
+            w = w.with_glimmer_int4(packed);
+        }
+        let mut draft =
+            Self::build(&w, plan.config().clone(), None, &plan.load_groups()).map_err(tensors)?;
+        if w.native_bindings() != plan.packed_matrices().len() as u64 || !w.unused_keys().is_empty()
+        {
+            return Err(BlockDraftRefusal::Tensors(
+                "incomplete Glimmer draft native projection or source tensor binding".into(),
+            ));
+        }
+        draft.official = Some(verified.identity().clone());
+        draft.read_in_place();
+        w.materialize_groups(&draft.param_groups())
+            .map_err(tensors)?;
+        verified.ensure_unchanged().map_err(refused)?;
+        core_llm::check_load_canceled().map_err(refused)?;
+        Ok(draft)
+    }
+
     /// The draft over `w`, built lazily from `groups` — one per layer, then the head — each
-    /// group's arrays read only from its own tensors. Nothing is evaluated.
+    /// group's arrays read only from its own tensors. Only the weight-free
+    /// Glimmer frequency table is evaluated here.
     fn build(
         w: &Weights,
         cfg: BlockDraftConfig,
@@ -403,6 +503,7 @@ impl DFlash2Draft {
             bits: p.bits() as i32,
             grid: QuantGrid::Computed,
         });
+        let fp32 = glimmer_arithmetic(&cfg);
         let layers = groups[..layer_count]
             .iter()
             .enumerate()
@@ -417,8 +518,9 @@ impl DFlash2Draft {
                         &r,
                         &format!("layers.{i}.attention_conv"),
                         quant,
+                        fp32,
                     )?,
-                    mlp_conv: DynamicConv::load(&r, &format!("layers.{i}.mlp_conv"), quant)?,
+                    mlp_conv: DynamicConv::load(&r, &format!("layers.{i}.mlp_conv"), quant, fp32)?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -428,13 +530,17 @@ impl DFlash2Draft {
         };
         let vec = |name: &str| bf16(r.require(name)?);
         Ok(Self {
-            fc: Projection::load(vec("fc.weight")?, quant)?,
+            fc: r.projection("fc.weight", quant)?,
             hidden_norm: vec("hidden_norm.weight")?,
             norm: vec("norm.weight")?,
             selector: Projection::load(vec("candidate_selector.hidden_projection.weight")?, quant)?,
             predecessor: vec("candidate_selector.predecessor_codebook")?,
             successor: vec("candidate_selector.successor_codebook")?,
-            rope: Rope::standard(cfg.head_dim as i32, cfg.rope_theta),
+            rope: if glimmer_arithmetic(&cfg) {
+                Rope::glimmer(cfg.head_dim as i32, cfg.rope_theta)?
+            } else {
+                Rope::standard(cfg.head_dim as i32, cfg.rope_theta)
+            },
             layers,
             precision,
             taps: conv_kernel_size,
@@ -445,12 +551,67 @@ impl DFlash2Draft {
             softcap: final_logit_softcapping,
             cfg,
             identity: OnceLock::new(),
+            official: None,
         })
+    }
+
+    /// Let the packed INT4 matrices of a block and of the context rows of one step be read in place. A
+    /// prompt's context has more rows and keeps its unpacked tiles.
+    fn read_in_place(&mut self) {
+        let rows = self.cfg.block_size;
+        let bodies = self.layers.iter_mut().map(|l| &mut l.body);
+        for p in bodies
+            .flat_map(|b| {
+                [
+                    &mut b.q_proj,
+                    &mut b.k_proj,
+                    &mut b.v_proj,
+                    &mut b.o_proj,
+                    &mut b.gate_proj,
+                    &mut b.up_proj,
+                    &mut b.down_proj,
+                ]
+            })
+            .chain([&mut self.fc])
+        {
+            if let Projection::Native(mlx_layers::NativeProjection::GlimmerInt4(p)) = p {
+                p.read_in_place(rows);
+            }
+        }
+    }
+
+    /// The rows that each packed INT4 matrix reads in place, in no particular order.
+    #[cfg(test)]
+    pub(crate) fn rows_in_place(&self) -> Vec<usize> {
+        let bodies = self.layers.iter().map(|l| &l.body);
+        bodies
+            .flat_map(|b| {
+                [
+                    &b.q_proj,
+                    &b.k_proj,
+                    &b.v_proj,
+                    &b.o_proj,
+                    &b.gate_proj,
+                    &b.up_proj,
+                    &b.down_proj,
+                ]
+            })
+            .chain([&self.fc])
+            .filter_map(|p| match p {
+                Projection::Native(mlx_layers::NativeProjection::GlimmerInt4(p)) => {
+                    Some(p.rows_in_place())
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// Lightweight immutable identity fingerprint for prefix-cache isolation.
     pub(crate) fn identity(&self) -> &BlockDraftIdentity {
         self.identity.get_or_init(|| {
+            if let Some(identity) = &self.official {
+                return identity_from_config(&self.cfg, None, 0, Some(identity.clone()));
+            }
             compute_block_draft_identity(
                 &self.cfg,
                 self.precision,
@@ -508,6 +669,11 @@ impl DFlash2Draft {
     /// Append target rows `taps` `[1, n, tap_width]` — positions `ctx.next..` — to the context,
     /// then drop rows no later block can see.
     pub fn append_context(&self, ctx: &mut BlockDraftContext, taps: &Array) -> Result<()> {
+        if self.official.is_some() {
+            let shape: Vec<_> = taps.shape().iter().map(|&d| d as usize).collect();
+            core_llm::glimmer::draft::check_context_input(&self.cfg, ctx.next, &shape)
+                .map_err(|err| Error::Msg(err.to_string()))?;
+        }
         ContextWriter {
             cfg: &self.cfg,
             rope: &self.rope,
@@ -553,9 +719,16 @@ impl DFlash2Draft {
     /// `[anchor, mask × (T - 1)]`) at positions `ctx.next..`: the final-normalized draft rows
     /// (block rows `1..`) `[T - 1, hidden]`. The context is read, not written.
     pub fn block(&self, ctx: &BlockDraftContext, embeds: &Array) -> Result<Array> {
+        if self.official.is_some() {
+            let shape: Vec<_> = embeds.shape().iter().map(|&d| d as usize).collect();
+            core_llm::glimmer::draft::check_block_input(&self.cfg, ctx.next, &shape)
+                .map_err(|err| Error::Msg(err.to_string()))?;
+        }
         let t = embeds.shape()[1];
-        let eps = self.cfg.rms_norm_eps;
-        let (cos, sin) = self.rope.cos_sin(t, ctx.next, ATTN_DTYPE)?;
+        crate::decode::step_memory::before_draft_rows(t as u64)?;
+        let (cos, sin) = self
+            .rope
+            .cos_sin(t, ctx.next, draft_rope_dtype(&self.cfg))?;
         let additive = self.mask(ctx, t)?;
         let mask = match &additive {
             Some(m) => AttnMask::Additive(m),
@@ -567,19 +740,32 @@ impl DFlash2Draft {
             x = bf16(&multiply(&x, Array::from_f32(self.embedding_scale))?)?;
         }
         for (i, layer) in self.layers.iter().enumerate() {
-            let normed = rms_norm(&x, &layer.body.input_layernorm, eps)?;
+            let normed = draft_norm(&self.cfg, &x, &layer.body.input_layernorm)?;
             let (h, second) = layer.attention_conv.prepare(&normed, taps, groups)?;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            crate::provider::glimmer_draft_proof::attention(i, &h);
             let attn = layer
                 .body
-                .attend(&self.cfg, &h, ctx.layer(i), &cos, &sin, mask)?;
-            x = add(&x, &layer.attention_conv.finish(&attn, &second, groups)?)?;
-            let normed = rms_norm(&x, &layer.body.post_attention_layernorm, eps)?;
+                .attend(&self.cfg, &h, ctx.layer(i)?, &cos, &sin, mask)?;
+            let attn = layer.attention_conv.finish(&attn, &second, groups)?;
+            x = add(&x, &attn)?;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            crate::provider::glimmer_draft_proof::layer_row("attn_post", &attn);
+
+            let normed = draft_norm(&self.cfg, &x, &layer.body.post_attention_layernorm)?;
             let (h, second) = layer.mlp_conv.prepare(&normed, taps, groups)?;
-            let mlp = layer.body.mlp(&h)?;
-            x = add(&x, &layer.mlp_conv.finish(&mlp, &second, groups)?)?;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            crate::provider::glimmer_draft_proof::layer_row("mlp_pre", &h);
+            let mlp = layer.body.mlp(&self.cfg, &h)?;
+            let mlp = layer.mlp_conv.finish(&mlp, &second, groups)?;
+            x = add(&x, &mlp)?;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            crate::provider::glimmer_draft_proof::layer_row("mlp_post", &mlp);
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            crate::provider::glimmer_draft_proof::layer_row("residual", &x);
         }
         let rows = rows_from(&x, 1, 1)?;
-        Ok(rms_norm(&rows, &self.norm, eps)?.reshape(&[t - 1, -1])?)
+        Ok(draft_norm(&self.cfg, &rows, &self.norm)?.reshape(&[t - 1, -1])?)
     }
 
     /// The candidate-path selector's table for the draft `rows` `[n, hidden]`: each row's top-`K`
@@ -592,7 +778,6 @@ impl DFlash2Draft {
         anchor: i32,
         head: &dyn Fn(&Array) -> Result<Array>,
     ) -> Result<(Array, Array)> {
-        let n = rows.shape()[0];
         let mut logits = f32(&head(rows)?)?;
         if self.output_multiplier != 1.0 {
             logits = multiply(&logits, Array::from_f32(self.output_multiplier))?;
@@ -609,7 +794,22 @@ impl DFlash2Draft {
             -1,
         )?
         .as_dtype(Dtype::Int32)?;
-        let unary = take_along_axis(&logits, &cand, -1)?;
+        let table = self.score_candidates(rows, anchor, &logits, &cand)?;
+        Ok((cand, table))
+    }
+
+    /// Shared scoring equation for native selection and a proof's independently
+    /// frozen candidate axes. The latter never enter generation.
+    pub(crate) fn score_candidates(
+        &self,
+        rows: &Array,
+        anchor: i32,
+        logits: &Array,
+        cand: &Array,
+    ) -> Result<Array> {
+        let n = rows.shape()[0];
+        let k = cand.shape()[1];
+        let unary = take_along_axis(logits, cand, -1)?;
         let anchor_row = mlx_rs::ops::full::<i32>(&[1, k], Array::from_int(anchor))?;
         let senders = if n > 1 {
             let prev = cand.take_axis(&Array::arange::<i32, i32>(0, n - 1, None)?, 0)?;
@@ -621,11 +821,23 @@ impl DFlash2Draft {
             Ok(f32(&book.take_axis(&ids.reshape(&[-1])?, 0)?)?.reshape(&[n, k, -1])?)
         };
         let hidden = f32(&self.selector.forward(rows)?)?.expand_dims(1)?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        crate::provider::glimmer_draft_proof::selector(&hidden);
         let weighted = multiply(&gather(&self.predecessor, &senders)?, &hidden)?;
-        let edges = matmul(&weighted, &gather(&self.successor, &cand)?.swap_axes(1, 2)?)?;
+        let edges = edge_scores(&weighted, &gather(&self.successor, cand)?)?;
         let table = add(&edges, &unary.expand_dims(1)?)?;
-        Ok((cand, table))
+        Ok(table)
     }
+}
+
+/// The products `[n, K, K]` of the FP32 sender rows `weighted` and candidate rows `successor`, both
+/// `[n, K, R]`. MLX's matrix product keeps only 10 fraction bits of its FP32 operands on an M5, so
+/// each sum is one row of a matrix-vector product, which adds in FP32 on every Mac.
+fn edge_scores(weighted: &Array, successor: &Array) -> Result<Array> {
+    Ok(mlx_layers::strict_training::matmul_fp32(
+        weighted,
+        &successor.swap_axes(1, 2)?,
+    )?)
 }
 
 #[cfg(test)]

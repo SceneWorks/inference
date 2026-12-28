@@ -6,6 +6,8 @@
 
 use std::sync::OnceLock;
 
+#[cfg(feature = "cuda")]
+use candle_core::cuda::cudarc::cublas::CudaBlas;
 use candle_core::{DType, Device};
 
 use crate::error::{Error, Result};
@@ -110,6 +112,123 @@ impl CudaStreamKind {
 /// which compares the GPU ordinal only — cannot tell apart from the model's.
 pub fn select_device() -> Result<Device> {
     select_device_on(CudaStreamKind::from_env)
+}
+
+/// The frozen Glimmer equations keep split-K reductions in FP32, including
+/// the BF16 projections retained by packed builds. Both CUDA stream choices
+/// construct a fresh cuBLAS handle. Set it once before cloning the device.
+/// Never change a borrowed device or the backend's process-wide GEMM flags.
+///
+/// Idle pool memory goes back first, so that the weights do not land between what earlier work
+/// freed.
+pub(crate) fn select_glimmer_device() -> Result<Device> {
+    let device = select_device()?;
+    #[cfg(feature = "cuda")]
+    if let Device::Cuda(cuda) = &device {
+        bind_glimmer_context(cuda)?;
+        configure_glimmer_handle(&cuda.cublas_handle())?;
+        release_idle_memory(&device);
+    }
+    Ok(device)
+}
+
+/// Hand the memory that earlier work freed back to the driver, before a model is loaded.
+#[cfg(feature = "cuda")]
+pub(crate) fn release_idle_memory(device: &Device) {
+    if !candle_quant_kernels::cuda_mempool::release_idle(device) {
+        tracing::warn!("could not hand idle CUDA memory back before loading a model");
+    }
+}
+
+/// One stream-local buffer per W8A16 model, shared across all decoder,
+/// draft and vision calls. The weight-only FP32 tiles and retained BF16
+/// projections both use Candle's matmul path.
+pub(crate) const W8A16_WORKSPACE_BYTES: usize = 32 << 20;
+
+pub(crate) fn install_w8a16_workspace(device: &mut Device) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    if let Device::Cuda(cuda) = device {
+        cuda.install_matmul_workspace(W8A16_WORKSPACE_BYTES, |blas| {
+            configure_glimmer_handle(blas).map_err(|e| candle_core::Error::Msg(e.to_string()))
+        })?;
+        return Ok(());
+    }
+    Err(Error::Unsupported(format!(
+        "Glimmer W8A16 requires a CUDA workspace, got {:?}",
+        device.location()
+    )))
+}
+
+#[cfg(feature = "cuda")]
+fn bind_glimmer_context(cuda: &candle_core::CudaDevice) -> Result<()> {
+    cuda.cuda_stream()
+        .context()
+        .bind_to_thread()
+        .map_err(|e| Error::Unsupported(format!("binding Glimmer CUDA context: {e}")))
+}
+
+#[cfg(feature = "cuda")]
+fn configure_glimmer_handle(blas: &CudaBlas) -> Result<()> {
+    use candle_core::cuda::cudarc::cublas::sys::{self, cublasMath_t::*};
+    configure_glimmer_blas(
+        || glimmer_math_mode(blas),
+        || {
+            // SAFETY: the creator bound this thread's context. No model
+            // or concurrent user has received the new handle yet.
+            unsafe {
+                sys::cublasSetMathMode(
+                    *blas.handle(),
+                    CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION,
+                )
+            }
+            .result()
+            .map_err(|e| Error::Unsupported(format!("setting Glimmer cuBLAS mode: {e}")))
+        },
+    )
+}
+
+#[cfg(feature = "cuda")]
+fn glimmer_math_mode(blas: &CudaBlas) -> Result<u32> {
+    use candle_core::cuda::cudarc::cublas::sys;
+    let mut mode = u32::MAX;
+    // SAFETY: the live handle writes one repr(u32) field. Read raw bits
+    // because combinations of flags may not be valid Rust enum variants.
+    unsafe { sys::cublasGetMathMode(*blas.handle(), (&mut mode as *mut u32).cast()) }
+        .result()
+        .map_err(|e| Error::Unsupported(format!("reading Glimmer cuBLAS mode: {e}")))?;
+    Ok(mode)
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn configure_glimmer_blas(
+    mut read: impl FnMut() -> Result<u32>,
+    set_strict: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let initial = read()?;
+    if initial != 0 {
+        return Err(Error::Unsupported(format!(
+            "new Glimmer cuBLAS handle has mode {initial}, expected default 0"
+        )));
+    }
+    set_strict()?;
+    check_glimmer_mode(read()?)
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn require_glimmer_math(device: &Device) -> Result<()> {
+    let cuda = device.as_cuda_device()?;
+    bind_glimmer_context(cuda)?;
+    check_glimmer_mode(glimmer_math_mode(&cuda.cublas_handle())?)
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn check_glimmer_mode(actual: u32) -> Result<()> {
+    if actual != 16 {
+        return Err(Error::Unsupported(format!(
+            "Glimmer requires cuBLAS mode 16, got {actual}"
+        )));
+    }
+    Ok(())
 }
 
 /// [`select_device`] for a provider that never runs the CUDA-graph runner (LLaVA, StarVector,
@@ -313,6 +432,32 @@ pub fn decode_defaults(device: &Device) -> &'static core_llm::DecodeDefaults {
 mod tests {
     use super::*;
 
+    #[test]
+    fn glimmer_requires_a_fresh_handle_and_exact_reduction_mode() {
+        let run = |before: Result<u32>, after: Result<u32>, write: Result<()>| {
+            let mut writes = 0;
+            let mut reads = [before, after].into_iter();
+            let result = configure_glimmer_blas(
+                || reads.next().unwrap(),
+                || {
+                    writes += 1;
+                    write
+                },
+            );
+            (result, writes, reads.len())
+        };
+        let failed = || Err(Error::Unsupported("get mode failed".into()));
+        assert!(matches!(run(Ok(0), Ok(16), Ok(())), (Ok(()), 1, 0)));
+        for initial in [Ok(1), Ok(16), Ok(17), failed()] {
+            assert!(matches!(run(initial, Ok(16), Ok(())), (Err(_), 0, 1)));
+        }
+        for actual in [Ok(0), Ok(1), Ok(17), failed()] {
+            assert!(matches!(run(Ok(0), actual, Ok(())), (Err(_), 1, 0)));
+        }
+        let refused = Err(Error::Unsupported("set mode failed".into()));
+        assert!(matches!(run(Ok(0), Ok(16), refused), (Err(_), 1, 1)));
+    }
+
     /// sc-24446 (E5): a device maps onto its row of the defaults table, and the process switches
     /// whose path exists only on CUDA (fused primitives, NVFP4 GEMV) take their unset state from
     /// the Candle CUDA row; the CUDA-graph switch takes the device's row (CUDA's on CUDA).
@@ -426,6 +571,34 @@ mod tests {
             None => std::env::remove_var(CUDA_STREAM_ENV),
         }
         assert_eq!(second, first, "the cached value, not a re-read");
+    }
+
+    /// Two threads of one test load a model each, so both open a device at the same time.
+    #[test]
+    fn threads_that_share_the_cuda_test_lock_do_not_wait_for_it() {
+        use crate::decode::graph::{hold_cuda_test_lock, share_cuda_test_lock, try_cuda_test_lock};
+        use std::sync::mpsc::channel;
+        hold_cuda_test_lock();
+        let (opened, all_opened) = channel();
+        let (finish, finished): (Vec<_>, Vec<_>) = (0..2).map(|_| channel::<()>()).unzip();
+        for finished in finished {
+            let opened = opened.clone();
+            std::thread::spawn(move || {
+                share_cuda_test_lock();
+                hold_cuda_test_lock();
+                opened.send(()).unwrap();
+                // Neither ends before both have it.
+                let _ = finished.recv();
+            });
+        }
+        for _ in 0..2 {
+            let opened = all_opened.recv_timeout(std::time::Duration::from_secs(60));
+            opened.expect("a thread waits for the lock of its test");
+        }
+        drop(finish);
+        // The lock itself still keeps every other thread out.
+        let other = std::thread::spawn(|| try_cuda_test_lock().is_some());
+        assert!(!other.join().unwrap());
     }
 
     /// sc-24140 feature-end review: a unit test opens a CUDA device only through `select_device`

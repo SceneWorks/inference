@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import unittest
 import yaml
+from scripts.ci import glimmer_bf16_native, glimmer_mac, glimmer_native, glimmer_native_training, glimmer_quant_native
 from scripts.ci.real_weights_workflow import inline_text as real_weights_inline_text
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -116,7 +117,7 @@ class ModelWorkflowRoutes(unittest.TestCase):
         self.assertIn('github.run_id', bridge['concurrency']['group'])
         self.assertIn('github.run_attempt', bridge['concurrency']['group'])
 
-    def test_paired_cohort_routes_are_exact_and_worker_receives_the_hosted_plan_hash(self):
+    def test_fresh_source_routes_are_exact_and_only_video_receives_the_hosted_plan_hash(self):
         workflow = document("model-inference-proofs.yml")
         plan = workflow["jobs"]["plan"]
         steps = plan["steps"]
@@ -128,23 +129,27 @@ class ModelWorkflowRoutes(unittest.TestCase):
             self.assertIn(selector, steps[0]["with"]["fetch-depth"])
         # SW-F407 retired SVD: the former "mochi-svd-tier1" selector routes nowhere.
         self.assertNotIn("mochi-svd-tier1", json.dumps(workflow))
-        for selector in (*selectors, "scail2-plural-fit", "hub-snapshots", "registered", "mochi-tier1-other",
-                         "mochi-svd-tier1"):
+        self.assertIn("fromJSON(inputs.request).glimmer_reference", steps[0]["with"]["fetch-depth"])
+        for selector in (*selectors, "scail2-plural-fit", "hub-snapshots", "glimmer-native", "glimmer-reference",
+                         "registered", "mochi-tier1-other", "mochi-svd-tier1"):
             with self.subTest(selector=selector), tempfile.TemporaryDirectory() as location:
                 root = Path(location)
                 data = {"runner": ["expected"], "asset_setup": selector}
                 if selector == "scail2-plural-fit":
                     data.update(protocol="scail2-plural-fit-v1", asset_setup="hub-snapshots")
+                if selector == "glimmer-native":
+                    data.update(glimmer_reference={"source_sha": "a" * 40}, asset_setup="hub-snapshots")
                 (root / "model-proof-plan.json").write_text(json.dumps(data), encoding="utf-8")
                 output = root / "output"
                 subprocess.run([sys.executable, "-I", "-"], input=python, text=True, check=True,
                                env=dict(os.environ, RUNNER_TEMP=location, GITHUB_OUTPUT=str(output)), encoding="utf-8")
                 row, = json.loads(output.read_text(encoding="utf-8").removeprefix("matrix="))["include"]
                 self.assertEqual(row["paired_source"], selector in selectors)
-                fresh = selector in (*selectors, "scail2-plural-fit")
-                self.assertEqual(row["fresh_source"], fresh)
+                video = selector in (*selectors, "scail2-plural-fit")
+                self.assertEqual(row["glimmer"], selector == "glimmer-native")
+                self.assertEqual(row["fresh_source"], video or selector == "glimmer-native")
                 digest = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-                self.assertEqual(row["video_plan_sha256"], digest if fresh else "")
+                self.assertEqual(row["video_plan_sha256"], digest if video else "")
         self.assertEqual(workflow["jobs"]["prove"]["env"]["VIDEO_TIER1_PLAN_SHA256"], "${{ matrix.video_plan_sha256 }}")
 
     def test_local_proof_actions_resolve_from_an_exact_checkout_on_a_clean_windows_workspace(self):
@@ -190,7 +195,7 @@ class ModelWorkflowRoutes(unittest.TestCase):
                         self.assertEqual(actions, ["./.github/actions/cleanup-runner-storage"])
 
     @unittest.skipUnless(os.name == "posix", "uses local Git and Bash; does not contact Actions")
-    def test_paired_and_scail_checkouts_survive_a_reused_promisor_repository(self):
+    def test_video_and_glimmer_checkouts_survive_a_reused_promisor_repository(self):
         job = document("model-inference-proofs.yml")["jobs"]["prove"]
         steps = job["steps"]
         create = next(s for s in steps if s.get("id") == "fresh_checkout")
@@ -201,19 +206,27 @@ class ModelWorkflowRoutes(unittest.TestCase):
         self.assertEqual(source["with"]["path"], "${{ env.MODEL_PROOF_CWD }}")
         self.assertEqual(source["with"]["ref"], "${{ github.sha }}")
         self.assertEqual(source["with"]["fetch-depth"],
-                         "${{ matrix.paired_source && '0' || (env.MODEL_PROOF_SCRIPT == 'sga_adapter_comparison.py'"
+                         "${{ (matrix.paired_source || matrix.glimmer) && '0' || (env.MODEL_PROOF_SCRIPT == 'sga_adapter_comparison.py'"
                          " || env.MODEL_PROOF_SCRIPT == 'sga_terminal_comparison.py'"
                          " || env.MODEL_PROOF_SCRIPT == 'sga_dec1_pilot_comparison.py') && '128' || '1' }}")
         self.assertIs(source["with"]["persist-credentials"], False)
         self.assertLess(steps.index(create), steps.index(source))
         self.assertEqual(cleanup["if"], "always() && steps.fresh_checkout.outcome == 'success'")
+        evidence = next(s for s in steps if s.get("id") == "evidence")
+        self.assertEqual(evidence["if"], "always() && (!matrix.fresh_source || steps.source.outcome == 'success')")
+        artifact = next(s for s in steps if "glimmer_reference_artifact.py" in s.get("run", ""))
+        self.assertEqual(artifact["if"], "matrix.glimmer")
+        self.assertEqual(artifact["working-directory"], source["with"]["path"])
+        slots = {s["shell"]: s for s in steps if s.get("name") == "Use the dev-host build slot"}
+        self.assertIn('--worktree "$PWD"', slots["bash"]["run"])
+        self.assertIn("-Worktree $PWD.Path", slots["powershell"]["run"])
         for step in steps:
             if step.get("working-directory"):
                 self.assertEqual(step["working-directory"], source["with"]["path"])
-            # All Wan-reachable script commands must resolve inside the selected source on both OSes.
+            # Script commands for fresh checkouts must resolve inside the selected source.
             if (step.get("name") in {"Install reviewed CPython 3.12 on Windows", "Select Rustup proxies on Linux and macOS",
                     "Select real pinned Rust toolchain on Windows", "Report actual host and pinned toolchain (no model execution)",
-                    "Validate owned evidence tree before any upload"} or "Run exact registered model tests" in step.get("name", "")
+                    "Validate owned evidence tree before any upload", "Use the dev-host build slot"} or "Run exact registered model tests" in step.get("name", "")
                     or "Stage and bind declared pinned Hub snapshots" in step.get("name", "")):
                 self.assertEqual(step.get("working-directory"), source["with"]["path"])
 
@@ -471,6 +484,115 @@ class ModelWorkflowRoutes(unittest.TestCase):
         ci = document('ci.yml')['jobs']['macos-nax']
         self.assertIn('inference_metal_launcher.py', ci['defaults']['run']['shell'])
         self.assertTrue(ci['defaults']['run']['shell'].endswith('/bin/bash -e {0}'))
+
+
+class GlimmerMacChoice(unittest.TestCase):
+    """`glimmer_mac` picks one Mac for one dispatch. Without it every label stays as planned."""
+    # Profile, its plan step, and the job that runs the model for MLX.
+    ROUTES = {'glimmer-quant-native': ('plan', 'native'), 'glimmer-adapter-native': ('plan', 'native'),
+              'glimmer-draft-native': ('plan', 'native'), 'glimmer-bf16-native': ('plan', 'native'),
+              'glimmer-native-training': ('plan', 'native'), 'glimmer-memory-terminal': ('metadata', 'mlx')}
+    CUDA = ['self-hosted', 'windows', 'cuda', 'real-weights']
+    MAC = ['self-hosted', 'macOS', 'ARM64']
+    # The labels of the registered Macs on 2026-12-28, without the weight sets that no proof asks for.
+    MACS = {'nax-macos': {*MAC, 'nax', 'real-weights', 'rw-llm'},
+            'nax-macos-2': {*MAC, 'nax', 'real-weights', 'rw-llm', 'cv-validation'},
+            'nax-macos-3': {*MAC, 'nax'},
+            'devworks-mac-mlx-qualification': {*MAC, 'real-weights', 'rw-llm', 'cv-validation'}}
+
+    def planned(self, profile):
+        """Every MLX label set the controller of this profile can plan."""
+        quant = glimmer_quant_native
+        hosts = [quant.runner_for(dict(backend='mlx', policy=name))
+                 for name in (*(name for name in quant.POLICIES if '-mlx-' in name), *quant.MLX_STEP_POLICIES)]
+        hosts = [list(value) for value in sorted(set(map(tuple, hosts)))]
+        self.assertEqual(len(hosts), 3)
+        nax = glimmer_bf16_native.native.NAX_ROUTES['nax']['labels']
+        return {'glimmer-bf16-native': [nax, nax + [glimmer_bf16_native.CV_LABEL]],
+                'glimmer-native-training': [glimmer_native_training.guard.RUNNERS['mlx'],
+                                            [*self.MAC, 'cv-validation', 'rw-llm', 'real-weights']],
+                'glimmer-memory-terminal': [[*self.MAC, 'rw-llm']]}.get(profile, hosts)
+
+    def dispatch(self, profile, backend, planned, choice):
+        """Run the real inline script of the plan job, then resolve `runs-on` of the model job."""
+        jobs = document(profile + '.yml')['jobs']
+        step_id, name = self.ROUTES[profile]
+        step, = [step for step in jobs['plan']['steps'] if step.get('id') == step_id]
+        # The caller cannot pass the choice: the controllers fix its `with:` to one line.
+        self.assertEqual(step['env']['GLIMMER_MAC'], '${{ github.event.inputs.glimmer_mac }}')
+        script, = re.findall(r"<<'PYTHON'\n(.*?)\nPYTHON\n", step['run'], re.S)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan = dict(runner=planned, backend=backend, build='bf16', proof={}, native_files={}, request=dict(policy='p'))
+            stem = 'glimmer-memory' if step_id == 'metadata' else profile
+            (root / f'{stem}-plan.json').write_text(json.dumps(plan), encoding='utf-8')
+            result = subprocess.run([sys.executable, '-I', '-'], input=script, encoding='utf-8', capture_output=True, cwd=ROOT,
+                                    env=os.environ | dict(RUNNER_TEMP=str(root), GITHUB_OUTPUT=str(root / 'out'), GLIMMER_MAC=choice))
+            if result.returncode:
+                raise ValueError(result.stderr)
+            outputs = dict(line.split('=', 1) for line in (root / 'out').read_text(encoding='utf-8').splitlines())
+        self.assertEqual(jobs['plan']['outputs']['runner'], '${{ steps.%s.outputs.runner }}' % step_id)
+        self.assertEqual(jobs[name]['runs-on'], '${{ fromJSON(needs.plan.outputs.runner) }}')
+        self.assertIn(jobs[name]['needs'], ('plan', ['plan']))
+        return json.loads(outputs['runner']), outputs
+
+    def test_the_input_is_optional_and_off_by_default(self):
+        inputs = document('real-weights.yml')[True]['workflow_dispatch']['inputs']
+        choice = inputs[glimmer_mac.INPUT]
+        self.assertEqual((choice['type'], choice['required'], choice['default'], choice['options']),
+                         ('choice', False, glimmer_mac.ANY, [glimmer_mac.ANY, glimmer_mac.CV_VALIDATION]))
+        self.assertLessEqual(len(inputs), 25)
+
+    def test_every_mlx_proof_keeps_its_labels_or_asks_for_the_one_mac(self):
+        for profile in self.ROUTES:
+            for planned in self.planned(profile):
+                with self.subTest(profile=profile, planned=planned):
+                    # An older dispatch has no such input, which reads as an empty value.
+                    for off in ('', 'any'):
+                        same, before = self.dispatch(profile, 'mlx', planned, off)
+                        self.assertEqual(same, planned)
+                    chosen, after = self.dispatch(profile, 'mlx', planned, 'cv-validation')
+                    self.assertEqual(chosen[:len(planned)], planned)
+                    self.assertEqual(sorted(chosen), sorted({*planned, 'nax', 'cv-validation'}))
+                    self.assertEqual([mac for mac, carried in self.MACS.items() if carried >= set(chosen)], ['nax-macos-2'])
+                    # The plan digest, which the model job checks again, does not depend on the choice.
+                    self.assertEqual(before | dict(runner=None), after | dict(runner=None))
+
+    def test_cuda_and_unknown_values_are_refused(self):
+        for profile in self.ROUTES:
+            with self.subTest(profile=profile):
+                self.assertEqual(self.dispatch(profile, 'candle-cuda', self.CUDA, 'any')[0], self.CUDA)
+                with self.assertRaisesRegex(ValueError, 'MLX proofs only'):
+                    self.dispatch(profile, 'candle-cuda', self.CUDA, 'cv-validation')
+                for value in ('nax-macos', 'CV-VALIDATION', 'cv-validation ', 'true', '["x"]'):
+                    with self.assertRaisesRegex(ValueError, 'must be any or cv-validation'):
+                        self.dispatch(profile, 'mlx', self.planned(profile)[0], value)
+        cuda = document('glimmer-memory-terminal.yml')['jobs']['cuda']
+        self.assertEqual(cuda['runs-on'], self.CUDA)
+
+    def test_the_controllers_accept_the_caller_and_an_event_with_the_choice(self):
+        text = (WORKFLOWS / 'real-weights.yml').read_text(encoding='utf-8')
+        glimmer_quant_native.caller_fragment(text)
+        glimmer_native_training.caller(text)
+        for kind in ('adapter', 'draft', 'bf16'):
+            glimmer_native.caller_fragment(kind, text)
+        source, request = 'a'*40, {'source_sha': 'a'*40}
+        with tempfile.TemporaryDirectory() as directory:
+            event = Path(directory) / 'event.json'
+            env = dict(GITHUB_ACTIONS='true', GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_REPOSITORY='SceneWorks/inference',
+                       GITHUB_REF='refs/heads/x', GITHUB_SHA=source, GITHUB_WORKFLOW_SHA=source, GITHUB_EVENT_PATH=str(event),
+                       GITHUB_WORKFLOW_REF='SceneWorks/inference/.github/workflows/real-weights.yml@refs/heads/x')
+
+            def write(profile, field):
+                event.write_text(json.dumps(dict(inputs={'profile': profile, field: json.dumps(request),
+                                                         glimmer_mac.INPUT: glimmer_mac.CV_VALIDATION})), encoding='utf-8')
+            write(glimmer_quant_native.SELECTION, glimmer_quant_native.INPUT)
+            glimmer_quant_native.require_caller(env, request, source)
+            write(glimmer_native_training.NAME, glimmer_native_training.FIELD)
+            glimmer_native_training.require_caller(env, request, source)
+            for kind in ('adapter', 'draft', 'bf16'):
+                write(glimmer_native.selection(kind), glimmer_native.INPUT)
+                glimmer_native.require_caller(kind, env, request, source)
 
 
 class RawCudaProofAggregation(unittest.TestCase):

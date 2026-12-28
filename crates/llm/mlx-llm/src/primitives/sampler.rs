@@ -1734,6 +1734,8 @@ pub fn verify_linear_device(
 
     let shaped = apply_mask_rep_pres_device(&reshaped, base_history, &extra_refs, params, masks)?;
     let p_probs = contiguous(&shape_probs_rows_device(&shaped, params)?.reshape(&[-1])?)?;
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    crate::provider::glimmer_draft_proof::target_probabilities(&p_probs, base_history);
     let point_mass_only: Vec<DeviceDraftDist<'_>> = (0..k)
         .map(|i| match draft_dists.get(i) {
             Some(d) => match d {
@@ -3311,6 +3313,46 @@ mod tests {
         };
         assert_eq!(device_draw(&row, &params, 0.25), 0);
         assert_eq!(device_draw(&row, &params, 0.75), 2);
+    }
+
+    /// SW-7690: the device keeps a token tied with the last one top-p or top-k needs. The host rule
+    /// keeps the lower id only. The logits are the largest of a sampled Glimmer row.
+    #[test]
+    fn a_tie_at_the_cut_stays_on_the_device_and_not_on_the_host() {
+        let nucleus = [
+            15.192174, 13.54144, 13.326188, 17.586636, 15.150541, 13.54144, 13.64695,
+        ];
+        let params = |top_k, top_p| SamplingParams {
+            temperature: 1.0,
+            top_k,
+            top_p,
+            ..Default::default()
+        };
+        for (row, params, device, host) in [
+            (
+                &nucleus[..],
+                params(0, 0.97),
+                vec![0, 1, 3, 4, 5, 6],
+                vec![0, 1, 3, 4, 6],
+            ),
+            (
+                &[1.0, 0.0, 0.0, -1.0][..],
+                params(2, 1.0),
+                vec![0, 1, 2],
+                vec![0, 1],
+            ),
+        ] {
+            let probs = mlx_rs::with_new_default_stream(Stream::cpu(), || {
+                let row = logits(row).reshape(&[1, -1]).unwrap();
+                shape_probs_rows_device(&row, &params).unwrap()
+            });
+            let probs = probs.as_slice::<f32>();
+            let kept: Vec<_> = (0..row.len()).filter(|&i| probs[i] > 0.0).collect();
+            assert_eq!(kept, device);
+            let mut kept: Vec<_> = nucleus_weights(row, &params).iter().map(|w| w.0).collect();
+            kept.sort_unstable();
+            assert_eq!(kept, host);
+        }
     }
 
     /// The device draw builds nothing vocab-sized on the host: every per-draw array is derived on

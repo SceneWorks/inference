@@ -401,58 +401,6 @@ fn host_load_budget(cuda: bool, budget: Option<u64>) -> Option<u64> {
     (!cuda).then_some(budget).flatten()
 }
 
-#[cfg(any(feature = "cuda", test))]
-fn cuda_usable_memory_bytes(
-    driver_free: u64,
-    device_total: u64,
-    pool_usage: Option<(u64, u64)>,
-) -> Option<u64> {
-    if driver_free > device_total {
-        return None;
-    }
-    let Some((reserved, used)) = pool_usage else {
-        return Some(driver_free);
-    };
-    if used > reserved || reserved > device_total {
-        return None;
-    }
-    let free_plus_reserved = driver_free.checked_add(reserved)?;
-    if free_plus_reserved > device_total {
-        return None;
-    }
-    free_plus_reserved.checked_sub(used)
-}
-
-#[cfg(feature = "cuda")]
-fn cuda_pool_usage(
-    context: &candle_audio::candle_core::cuda_backend::cudarc::driver::CudaContext,
-) -> Option<(u64, u64)> {
-    use candle_audio::candle_core::cuda_backend::cudarc::driver::{result, sys};
-
-    context.bind_to_thread().ok()?;
-    // SAFETY: the live context is bound to this thread, `cu_device` belongs to it, `get_mem_pool`
-    // returns its live current pool, and both output pointers have the u64 type required by these
-    // two CUDA attributes.
-    unsafe {
-        let pool = result::device::get_mem_pool(context.cu_device()).ok()?;
-        let mut reserved = 0_u64;
-        result::mem_pool::get_attribute(
-            pool,
-            sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT,
-            (&mut reserved as *mut u64).cast(),
-        )
-        .ok()?;
-        let mut used = 0_u64;
-        result::mem_pool::get_attribute(
-            pool,
-            sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_CURRENT,
-            (&mut used as *mut u64).cast(),
-        )
-        .ok()?;
-        Some((reserved, used))
-    }
-}
-
 fn available_device_memory_bytes(device: &Device, budget: Option<u64>) -> core_llm::Result<u64> {
     let capacity = if device.is_cuda() {
         #[cfg(feature = "cuda")]
@@ -460,18 +408,7 @@ fn available_device_memory_bytes(device: &Device, budget: Option<u64>) -> core_l
             device
                 .synchronize()
                 .map_err(|e| core_llm::Error::Load(format!("CUDA sync before admission: {e}")))?;
-            device.as_cuda_device().ok().and_then(|d| {
-                let stream = d.cuda_stream();
-                let context = stream.context();
-                context.bind_to_thread().ok()?;
-                let (free, total) = context.mem_get_info().ok()?;
-                let pool_usage = if context.has_async_alloc() {
-                    Some(cuda_pool_usage(context)?)
-                } else {
-                    None
-                };
-                cuda_usable_memory_bytes(free as u64, total as u64, pool_usage)
-            })
+            candle_audio::candle_layers::cuda_mempool::device_memory(device).map(|m| m.usable)
         }
         #[cfg(not(feature = "cuda"))]
         {
@@ -790,17 +727,8 @@ fn effective_cuda_graph_budget(
     }
     let override_bytes = load_memory_budget().ok().flatten();
     #[cfg(feature = "cuda")]
-    let live_free = if device.is_cuda() {
-        device.as_cuda_device().ok().and_then(|d| {
-            let stream = d.cuda_stream();
-            let context = stream.context();
-            context.bind_to_thread().ok()?;
-            let (free, _total) = context.mem_get_info().ok()?;
-            Some(free as u64)
-        })
-    } else {
-        None
-    };
+    let live_free =
+        candle_audio::candle_layers::cuda_mempool::device_memory(device).map(|m| m.usable);
     #[cfg(not(feature = "cuda"))]
     let live_free: Option<u64> = {
         let _ = device;
@@ -2253,20 +2181,6 @@ mod tests {
             Err(core_llm::Error::InvalidRequest(msg)) if msg.contains("load admission:")
         ));
         admit_stage1_residency_with_budgets(bf16_streamed, false, 16 * gib, 16 * gib).unwrap();
-        // CUDA usable-memory pool math credits idle reserved pool bytes and fails closed on
-        // inconsistent driver/pool counts.
-        assert_eq!(
-            cuda_usable_memory_bytes(4 * gib, 16 * gib, None),
-            Some(4 * gib)
-        );
-        assert_eq!(
-            cuda_usable_memory_bytes(4 * gib, 16 * gib, Some((3 * gib, gib))),
-            Some(6 * gib)
-        );
-        assert_eq!(
-            cuda_usable_memory_bytes(4 * gib, 16 * gib, Some((gib, 2 * gib))),
-            None
-        );
     }
 
     #[test]

@@ -20,8 +20,6 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import numpy as np
-
 from scripts.reference import mmaudio_reference as ref
 from scripts.reference import mmaudio_reference_environment as environment
 
@@ -35,6 +33,8 @@ def _minimum_midpoint_margin(nudge: float) -> float:
     Mirrors `synthetic_frames`' arithmetic rather than calling it, because the quantity of interest
     is the value *before* rounding — which the uint8 output has already discarded.
     """
+    import numpy as np  # Loaded here, because other modules check that planning loads no numpy.
+
     worst = float("inf")
     for count, fps, size in (
         (int(ref.DURATION * ref.CLIP_FPS), ref.CLIP_FPS, ref.CLIP_SIZE),

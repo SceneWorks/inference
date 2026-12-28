@@ -421,6 +421,80 @@ impl<'d> BlockDraftProposer<'d> {
         std::mem::take(&mut self.captured)
     }
 
+    /// Start a tiled prompt from a matching committed prefix, never from
+    /// the middle of an empty draft window.
+    pub(crate) fn begin_glimmer_prefill(
+        &mut self,
+        reused: usize,
+        snapshot: Option<&BlockDraftPrefixSnapshot>,
+    ) -> Result<()> {
+        let context = match snapshot {
+            Some(snap)
+                if snap.next_position() == reused as i32
+                    && snap.rows()
+                        == reused.min(self.draft.config().context_rows().unwrap_or(reused)) =>
+            {
+                self.draft.restore_context(snap)?
+            }
+            None if reused == 0 => self.draft.checked_context(0)?,
+            _ => {
+                return Err(Error::Msg(
+                    "Glimmer target and DFlash2 prefix positions differ".into(),
+                ))
+            }
+        };
+        self.context = Some(context);
+        self.context_complete = true;
+        Ok(())
+    }
+
+    /// [`Self::begin_glimmer_prefill`] from an empty `context`: a draft outside
+    /// the official package gets no ring on the CPU.
+    #[cfg(test)]
+    pub(crate) fn begin_with_context_for_test(&mut self, context: BlockDraftContext) {
+        self.context = Some(context);
+        self.context_complete = true;
+    }
+
+    pub(crate) fn tap_layers(&self) -> &[usize] {
+        &self.draft.config().target_layer_ids
+    }
+
+    /// Whether the context needs the rows of a prefill tile that ends at `end`. `read_at` is the
+    /// first position from there on where the context is captured or drafted from.
+    pub(crate) fn needs_glimmer_tile(&self, end: usize, read_at: usize) -> bool {
+        BlockDraftContext::retains(end, self.draft.config().context_rows(), read_at)
+    }
+
+    /// Append the prefill tile at positions `tile`. Its tapped `rows` may be missing if
+    /// [`Self::needs_glimmer_tile`] is false for the same `read_at`.
+    pub(crate) fn append_glimmer_tile(
+        &mut self,
+        tile: std::ops::Range<usize>,
+        rows: Option<&Tensor>,
+        read_at: usize,
+    ) -> Result<()> {
+        let keep = self.draft.config().context_rows();
+        let context = self.context_mut()?;
+        if context.next_position() != tile.start as i32 {
+            return Err(Error::Msg("Glimmer DFlash2 prefill gap or overlap".into()));
+        }
+        // The tile keeps its row count or is left out whole: cuBLAS rounds
+        // the retained rows by the number of rows projected with them.
+        if context.skip_unread(tile.len(), keep, read_at) {
+            return Ok(());
+        }
+        let rows = rows.ok_or_else(|| Error::Msg("missing Glimmer draft rows".into()))?;
+        self.append_from(rows, tile.start as i32)
+    }
+
+    pub(crate) fn capture_glimmer_boundary(&mut self) -> Result<()> {
+        if let Some(snapshot) = self.snapshot_current()? {
+            self.captured.push(snapshot);
+        }
+        Ok(())
+    }
+
     /// Snapshot the live draft context after generation (for `PrefixReuse::AnyPrefix` conversation
     /// storage), returning `Ok(None)` when the context is absent, empty, or incomplete (missing
     /// in-window history before its first row).
@@ -565,6 +639,8 @@ impl<'d> BlockDraftProposer<'d> {
     /// Append the target rows `rows` `[1, n, tap_width]` for RoPE positions `first..`, skipping
     /// any the context already holds.
     fn append_from(&mut self, rows: &Tensor, first: i32) -> Result<()> {
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let _phase = crate::glimmer_phases::scope(crate::glimmer_phases::Phase::DraftContext);
         let draft = self.draft;
         let first = first - self.rope_delta;
         let context = self.context_mut()?;
@@ -577,6 +653,8 @@ impl<'d> BlockDraftProposer<'d> {
     /// One draft block forward for the step `ctx`: stores each scored row's candidates and the
     /// score table, and returns the vocabulary width the rows are drawn over.
     fn run_draft(&mut self, ctx: &ProposeContext<'_>) -> Result<usize> {
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let _phase = crate::glimmer_phases::scope(crate::glimmer_phases::Phase::DraftForward);
         // The anchor's sequence position. Every step the target ran — `auto`'s plain probe
         // included — committed its row, so the context ends exactly there.
         let position = ctx.position - self.rope_delta;
@@ -584,6 +662,8 @@ impl<'d> BlockDraftProposer<'d> {
         let cfg = draft.config();
         let depth = ctx.max_drafts.min(cfg.block_size - 1);
         let len = block_len(draft.causal(), cfg.block_size, depth, ctx.budget_drafts);
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        crate::glimmer_phases::draft_block(len);
         let mut block = vec![ctx.cur];
         block.resize(len, cfg.mask_token_id as i32);
         let embeds = target.embed_host(&block)?;
@@ -610,11 +690,15 @@ impl<'d> BlockDraftProposer<'d> {
     /// the second and the third run of a DFlash2 block length in a request read one number each on
     /// CUDA: a graph of the step is recorded then, and compared with the eager step.
     fn run_draft_device(&mut self, ctx: &ProposeContext<'_>) -> Result<Tensor> {
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let _phase = crate::glimmer_phases::scope(crate::glimmer_phases::Phase::DraftForward);
         let position = ctx.position - self.rope_delta;
         let (draft, target) = (self.draft, self.target);
         let cfg = draft.config();
         let depth = ctx.max_drafts.min(cfg.block_size - 1);
         let len = block_len(draft.causal(), cfg.block_size, depth, ctx.budget_drafts);
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        crate::glimmer_phases::draft_block(len);
         let mut block = vec![ctx.cur];
         block.resize(len, cfg.mask_token_id as i32);
         let embeds = target.embed_device(&block, ctx.cur_ids, cfg.mask_token_id as u32, len)?;
@@ -730,7 +814,16 @@ impl Proposer for BlockDraftProposer<'_> {
         })?;
         // `position` is `accepted[0]`'s; the rows start at `cur`'s (on a tree step, the accepted
         // branch's rows only).
-        self.append_from(rows, position - 1)
+        #[cfg(test)]
+        if let Some(ctx) = self.context() {
+            crate::glimmer_witness::update(|c| c.draft_before = ctx.next_position());
+        }
+        self.append_from(rows, position - 1)?;
+        #[cfg(test)]
+        if let Some(ctx) = self.context() {
+            crate::glimmer_witness::update(|c| c.last_draft = (ctx.next_position(), ctx.rows()));
+        }
+        Ok(())
     }
 
     // No `catch_up`: the engine commits every step to the proposer — `auto`'s plain probe steps

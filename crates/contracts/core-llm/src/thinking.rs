@@ -237,6 +237,7 @@ mod tests {
                 count += 1;
                 match s.channel {
                     Channel::Content => content.push_str(&s.text),
+                    Channel::Commentary => panic!("unexpected commentary channel"),
                     Channel::Thinking => thinking.push_str(&s.text),
                 }
             }
@@ -245,6 +246,7 @@ mod tests {
             count += 1;
             match s.channel {
                 Channel::Content => content.push_str(&s.text),
+                Channel::Commentary => panic!("unexpected commentary channel"),
                 Channel::Thinking => thinking.push_str(&s.text),
             }
         }
@@ -384,6 +386,7 @@ mod tests {
         let mut push_all = |spans: Vec<ThinkingSpan>| {
             for span in spans {
                 match span.channel {
+                    Channel::Commentary => panic!("unexpected commentary channel"),
                     Channel::Thinking => thinking.push_str(&span.text),
                     Channel::Content => content.push_str(&span.text),
                 }

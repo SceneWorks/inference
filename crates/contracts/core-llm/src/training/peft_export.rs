@@ -1,5 +1,5 @@
 //! Tensor-free PEFT 0.22 LoRA adapter writer (`adapter_config.json` + `adapter_model.safetensors`
-//! ONLY) with atomic staging, fsync durability, and exact Qwen3.8 / Qwen4 `ParamWrapper` layout.
+//! ONLY) with atomic staging, fsync durability, and exact per-family layout.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -11,8 +11,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::adapter::{
-    canonical_adapter_digest, inspect_safetensors_header, PeftLoraConfig, QwenAdapterGeometry,
-    QwenLoraProjection, SafetensorsDType,
+    canonical_adapter_digest,
+    glimmer::{self, Variant},
+    inspect_safetensors_header,
+    peft::{Family, Geometry, Projection},
+    PeftLoraConfig, QwenAdapterGeometry, QwenLoraProjection, SafetensorsDType,
 };
 
 use super::interchange::TrainingBaseFamily;
@@ -123,9 +126,9 @@ pub fn encode_safetensors(
 
 /// Raw `(lora_A, lora_B)` byte payload for one resolved `(layer, projection)` target.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PeftTensorPayload {
+pub struct PeftTensorPayload<P = QwenLoraProjection> {
     pub layer: usize,
-    pub projection: QwenLoraProjection,
+    pub projection: P,
     pub dtype: SafetensorsDType,
     pub rank: u32,
     pub in_features: usize,
@@ -166,17 +169,7 @@ pub fn peft_expert_stem(
     projection: QwenLoraProjection,
     targets: &BTreeSet<(usize, QwenLoraProjection)>,
 ) -> &'static str {
-    match projection {
-        QwenLoraProjection::MlpExpertsDownProj => "mlp.experts",
-        QwenLoraProjection::MlpExpertsGateUpProj => {
-            if targets.contains(&(layer, QwenLoraProjection::MlpExpertsDownProj)) {
-                "mlp.experts.base_layer"
-            } else {
-                "mlp.experts"
-            }
-        }
-        other => other.peft_suffix(),
-    }
+    projection.stem(layer, targets)
 }
 
 /// Exact PEFT 0.22 `(lora_A, lora_B)` safetensors keys for `(layer, projection)`.
@@ -185,8 +178,16 @@ pub fn peft_tensor_keys(
     projection: QwenLoraProjection,
     targets: &BTreeSet<(usize, QwenLoraProjection)>,
 ) -> (String, String) {
-    let stem = peft_expert_stem(layer, projection, targets);
-    let prefix = format!("base_model.model.model.language_model.layers.{layer}.{stem}");
+    tensor_keys(layer, projection, targets)
+}
+
+pub(crate) fn tensor_keys<P: Projection>(
+    layer: usize,
+    projection: P,
+    targets: &BTreeSet<(usize, P)>,
+) -> (String, String) {
+    let stem = projection.stem(layer, targets);
+    let prefix = crate::adapter::peft::module_path(layer, stem);
     (
         format!("{prefix}.lora_A.weight"),
         format!("{prefix}.lora_B.weight"),
@@ -220,7 +221,11 @@ pub fn write_peft_adapter(
     geometry: &QwenAdapterGeometry,
     payloads: &[PeftTensorPayload],
 ) -> Result<PeftExportReceipt, TrainingContractError> {
-    let parent = validated_output_parent(peft_dir, "peft_dir")?;
+    if config.base_family == TrainingBaseFamily::Glimmer {
+        return Err(TrainingContractError::PeftExportFailed {
+            reason: "Glimmer requires write_glimmer_peft_adapter".into(),
+        });
+    }
     let base_model = require_non_empty(
         "peft_export.base_model_name_or_path",
         &config.base_model_name_or_path,
@@ -240,6 +245,106 @@ pub fn write_peft_adapter(
         });
     }
 
+    write_adapter(
+        peft_dir,
+        geometry,
+        base_model,
+        config.base_revision.as_deref(),
+        &lora,
+        payloads,
+    )
+}
+
+/// Native Glimmer training is always on the pinned BF16 checkpoint.
+pub fn write_glimmer_peft_adapter(
+    peft_dir: &Path,
+    lora: &LoraTrainingSpec,
+    payloads: &[PeftTensorPayload<glimmer::Projection>],
+) -> Result<PeftExportReceipt, TrainingContractError> {
+    lora.validate_fields(TrainingBaseFamily::Glimmer)?;
+    let tier = Variant::Bf16.origin();
+    write_adapter(
+        peft_dir,
+        &Variant::Bf16,
+        tier.repository(),
+        Some(tier.revision()),
+        &lora.normalized(),
+        payloads,
+    )
+}
+
+pub(super) fn adapter_config(
+    family: Family,
+    base_model: &str,
+    revision: Option<&str>,
+    lora: &LoraTrainingSpec,
+) -> Value {
+    let mut config_obj = Map::new();
+    if family == Family::Glimmer {
+        config_obj.insert("peft_version".into(), json!("0.22.0"));
+    }
+    config_obj.insert("peft_type".into(), json!("LORA"));
+    config_obj.insert("task_type".into(), json!("CAUSAL_LM"));
+    config_obj.insert("base_model_name_or_path".into(), json!(base_model));
+    if let Some(rev) = revision.map(str::trim).filter(|s| !s.is_empty()) {
+        config_obj.insert("revision".into(), json!(rev));
+    }
+    config_obj.insert("r".into(), json!(lora.rank));
+    config_obj.insert("lora_alpha".into(), json!(lora.alpha));
+    config_obj.insert("use_rslora".into(), json!(lora.use_rslora));
+    config_obj.insert("bias".into(), json!("none"));
+    config_obj.insert("inference_mode".into(), json!(true));
+    config_obj.insert("target_modules".into(), json!(lora.target_modules));
+    if !lora.target_parameters.is_empty() {
+        config_obj.insert("target_parameters".into(), json!(lora.target_parameters));
+    }
+    if !lora.rank_pattern.is_empty() {
+        config_obj.insert("rank_pattern".into(), json!(lora.rank_pattern));
+    }
+    if !lora.alpha_pattern.is_empty() {
+        config_obj.insert("alpha_pattern".into(), json!(lora.alpha_pattern));
+    }
+    Value::Object(config_obj)
+}
+
+fn encode_config(config_value: &Value) -> Result<Vec<u8>, TrainingContractError> {
+    serde_json::to_vec_pretty(config_value).map_err(|e| TrainingContractError::PeftExportFailed {
+        reason: format!("failed to serialize adapter_config.json: {e}"),
+    })
+}
+
+// A self-consistent adapter receipt can belong to a different job. Bind the
+// exact native PEFT config (including overrides and scaling) to the job too.
+pub(super) fn check_training_config(
+    job: &super::NativeTrainingJobSpec,
+    found: &str,
+) -> Result<(), TrainingContractError> {
+    if job.base.family == TrainingBaseFamily::Glimmer {
+        let tier = Variant::Bf16.origin();
+        let config = adapter_config(
+            Family::Glimmer,
+            tier.repository(),
+            Some(tier.revision()),
+            &job.lora.normalized(),
+        );
+        let expected = sha256_bytes_hex(&encode_config(&config)?);
+        let found = super::normalize_sha256_hex("peft_config_sha256", found)?;
+        if found != expected {
+            return Err(TrainingContractError::ConflictingAdapterDigest { expected, found });
+        }
+    }
+    Ok(())
+}
+
+fn write_adapter<G: Geometry>(
+    peft_dir: &Path,
+    geometry: &G,
+    base_model: &str,
+    revision: Option<&str>,
+    lora: &LoraTrainingSpec,
+    payloads: &[PeftTensorPayload<G::Target>],
+) -> Result<PeftExportReceipt, TrainingContractError> {
+    let parent = validated_output_parent(peft_dir, "peft_dir")?;
     if peft_dir.exists() {
         return Err(TrainingContractError::PeftExportFailed {
             reason: format!(
@@ -249,46 +354,23 @@ pub fn write_peft_adapter(
         });
     }
 
-    let mut config_obj = Map::new();
-    config_obj.insert("peft_type".into(), json!("LORA"));
-    config_obj.insert("task_type".into(), json!("CAUSAL_LM"));
-    config_obj.insert("base_model_name_or_path".into(), json!(base_model));
-    if let Some(rev) = config
-        .base_revision
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        config_obj.insert("revision".into(), json!(rev));
-    }
-    config_obj.insert("r".into(), json!(lora.rank));
-    config_obj.insert("lora_alpha".into(), json!(lora.alpha));
-    config_obj.insert("use_rslora".into(), json!(lora.use_rslora));
-    config_obj.insert("bias".into(), json!("none"));
-    config_obj.insert("inference_mode".into(), json!(true));
-    config_obj.insert("target_modules".into(), json!(lora.target_modules));
-    if is_qwen4 && !lora.target_parameters.is_empty() {
-        config_obj.insert("target_parameters".into(), json!(lora.target_parameters));
-    }
-    if !lora.rank_pattern.is_empty() {
-        config_obj.insert("rank_pattern".into(), json!(lora.rank_pattern));
-    }
-    if !lora.alpha_pattern.is_empty() {
-        config_obj.insert("alpha_pattern".into(), json!(lora.alpha_pattern));
-    }
-    let config_value = Value::Object(config_obj);
-    let peft_cfg = PeftLoraConfig::parse_for_family(&config_value, is_qwen4).map_err(|e| {
+    let config_value = adapter_config(geometry.family(), base_model, revision, lora);
+    let peft_cfg = PeftLoraConfig::parse(&config_value, Some(geometry.family())).map_err(|e| {
         TrainingContractError::PeftExportFailed {
             reason: format!("generated adapter_config.json failed PEFT validation: {e}"),
         }
     })?;
-    let declared_targets =
-        crate::adapter::qwen4::declared_targets(geometry, &peft_cfg).map_err(|e| {
-            TrainingContractError::PeftExportFailed {
-                reason: format!("failed to resolve declared PEFT targets: {e}"),
-            }
-        })?;
+    let declared_targets = geometry.declared_targets(&peft_cfg).map_err(|e| {
+        TrainingContractError::PeftExportFailed {
+            reason: format!("failed to resolve declared PEFT targets: {e}"),
+        }
+    })?;
 
+    let overrides = peft_cfg
+        .resolve_rank_and_alpha_for_targets(geometry.family().regex(), &declared_targets)
+        .map_err(|e| TrainingContractError::PeftExportFailed {
+            reason: e.to_string(),
+        })?;
     let mut seen_targets = BTreeSet::new();
     let mut entries = Vec::with_capacity(payloads.len() * 2);
 
@@ -313,12 +395,11 @@ pub fn write_peft_adapter(
             });
         }
 
-        let (expected_out, expected_in) =
-            payload.projection.projection_shape(geometry).map_err(|e| {
-                TrainingContractError::PeftExportFailed {
-                    reason: e.to_string(),
-                }
-            })?;
+        let (expected_out, expected_in) = geometry.shape(payload.projection).map_err(|e| {
+            TrainingContractError::PeftExportFailed {
+                reason: e.to_string(),
+            }
+        })?;
         if payload.in_features != expected_in || payload.out_features != expected_out {
             return Err(TrainingContractError::PeftExportFailed {
                 reason: format!(
@@ -331,21 +412,7 @@ pub fn write_peft_adapter(
             });
         }
 
-        let full_module_path = format!(
-            "base_model.model.model.language_model.layers.{}.{}",
-            payload.layer,
-            payload.projection.peft_suffix()
-        );
-        let expected_rank = peft_cfg
-            .resolve_rank_for(
-                is_qwen4,
-                payload.layer,
-                payload.projection,
-                &full_module_path,
-            )
-            .map_err(|e| TrainingContractError::PeftExportFailed {
-                reason: e.to_string(),
-            })?;
+        let expected_rank = overrides[&key].0;
         if payload.rank != expected_rank {
             return Err(TrainingContractError::PeftExportFailed {
                 reason: format!(
@@ -359,7 +426,7 @@ pub fn write_peft_adapter(
 
         let packed_rank = (payload.rank as usize)
             .checked_mul(if payload.projection.is_expert_parameter() {
-                geometry.num_experts
+                geometry.num_experts()
             } else {
                 1
             })
@@ -367,7 +434,7 @@ pub fn write_peft_adapter(
                 reason: "packed expert LoRA rank overflow".to_string(),
             })?;
         let (lora_a_key, lora_b_key) =
-            peft_tensor_keys(payload.layer, payload.projection, &declared_targets);
+            tensor_keys(payload.layer, payload.projection, &declared_targets);
 
         entries.push(SafetensorsWriteEntry {
             name: lora_a_key,
@@ -397,11 +464,7 @@ pub fn write_peft_adapter(
         });
     }
 
-    let config_bytes = serde_json::to_vec_pretty(&config_value).map_err(|e| {
-        TrainingContractError::PeftExportFailed {
-            reason: format!("failed to serialize adapter_config.json: {e}"),
-        }
-    })?;
+    let config_bytes = encode_config(&config_value)?;
     let mut metadata = BTreeMap::new();
     metadata.insert("format".to_string(), "pt".to_string());
     let weights_bytes = encode_safetensors(&entries, &metadata)?;

@@ -457,13 +457,14 @@ fn parse_chat(
         .unwrap_or_else(|| default_model.to_string());
     let want_stream = chat.stream;
 
-    let mut req = match chat.into_text_llm_request() {
-        Ok(r) => r,
-        Err(msg) => {
-            return write_json(stream, 400, &openai::error_body(&msg, "invalid_request"))
-                .map(|()| None)
-        }
-    };
+    let mut req =
+        match chat.into_provider_request(provider.descriptor().capabilities.supports_developer) {
+            Ok(r) => r,
+            Err(msg) => {
+                return write_json(stream, 400, &openai::error_body(&msg, "invalid_request"))
+                    .map(|()| None)
+            }
+        };
     // Reject anything outside the provider's declared surface before sending any 200.
     if let Err(e) = provider.validate(&req) {
         return write_json(
@@ -520,7 +521,8 @@ fn run_chat(provider: &dyn TextLlm, mut job: ChatJob) -> io::Result<()> {
                     id,
                     model,
                     created,
-                    &out.text,
+                    &out,
+                    provider.descriptor().capabilities.supports_commentary,
                     finish,
                     openai::CompletionUsage {
                         prompt_tokens: out.usage.prompt_tokens,
@@ -557,16 +559,24 @@ fn run_chat_batch(provider: &dyn TextLlm, mut jobs: Vec<ChatJob>) -> io::Result<
         }
     }
     let reqs = jobs.iter().map(|job| job.req.clone()).collect::<Vec<_>>();
+    let separate_channels = provider.descriptor().capabilities.supports_commentary;
     let results = provider.generate_batch(&reqs, &mut |i, event| {
         let job = &mut jobs[i];
         if !job.stream || disconnected[i] {
             return;
         }
-        if let StreamEvent::Token { text, .. } = event {
+        if let StreamEvent::Token { text, channel, .. } = event {
             if !text.is_empty()
                 && sse(
                     &mut job.writer,
-                    &openai::content_chunk(&job.id, &job.model, job.created, &text),
+                    &openai::content_chunk(
+                        &job.id,
+                        &job.model,
+                        job.created,
+                        separate_channels,
+                        channel,
+                        &text,
+                    ),
                 )
                 .is_err()
             {
@@ -592,7 +602,8 @@ fn run_chat_batch(provider: &dyn TextLlm, mut jobs: Vec<ChatJob>) -> io::Result<
                         &job.id,
                         &job.model,
                         job.created,
-                        &out.text,
+                        &out,
+                        provider.descriptor().capabilities.supports_commentary,
                         finish,
                         openai::CompletionUsage {
                             prompt_tokens: out.usage.prompt_tokens,
@@ -682,14 +693,26 @@ fn stream_chat(
     }
 
     let mut disconnected = false;
+    let separate_channels = provider.descriptor().capabilities.supports_commentary;
     let result = {
         let mut sink = |ev: StreamEvent| {
             if disconnected {
                 return;
             }
-            if let StreamEvent::Token { text, .. } = ev {
+            if let StreamEvent::Token { text, channel, .. } = ev {
                 if !text.is_empty()
-                    && sse(stream, &openai::content_chunk(id, model, created, &text)).is_err()
+                    && sse(
+                        stream,
+                        &openai::content_chunk(
+                            id,
+                            model,
+                            created,
+                            separate_channels,
+                            channel,
+                            &text,
+                        ),
+                    )
+                    .is_err()
                 {
                     cancel.cancel();
                     disconnected = true;

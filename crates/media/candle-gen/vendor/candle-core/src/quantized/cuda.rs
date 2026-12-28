@@ -35,6 +35,7 @@ impl PaddedCudaSlice {
 
 #[derive(Clone, Debug)]
 pub struct QCudaStorage {
+    pub(super) require_q8_1: bool,
     data: PaddedCudaSlice,
     dtype: GgmlDType,
     device: CudaDevice,
@@ -42,6 +43,38 @@ pub struct QCudaStorage {
 
 pub(crate) static FORCE_DMMV: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// Check the activation contract before importing any Q8_0 blocks.
+pub fn require_native_q8_1() -> Result<()> {
+    if FORCE_DMMV.load(std::sync::atomic::Ordering::Relaxed) {
+        crate::bail!("forced dequantization conflicts with native Q8_1 activations")
+    }
+    Ok(())
+}
+
+/// Resolve the linked kernels for the selected CUDA context without
+/// allocating model data or executing any projection.
+pub fn require_q8_0_kernels(device: &CudaDevice) -> Result<()> {
+    use candle_kernels::ffi;
+    require_native_q8_1()?;
+    device.cuda_stream().context().bind_to_thread().w()?;
+    // SAFETY: these C entry points only read CUDA function attributes
+    // of their own statically linked kernels on the bound device.
+    for (name, probe) in [
+        (
+            "MMVQ Q8_0",
+            ffi::require_mmvq_q8_0 as unsafe extern "C" fn() -> i32,
+        ),
+        ("MMQ Q8_0", ffi::require_mmq_q8_0),
+        ("MMQ Q8_1 D4", ffi::require_mmq_q8_1_d4),
+    ] {
+        let status = unsafe { probe() };
+        if status != 0 {
+            crate::bail!("CUDA {name} native kernel unavailable: status {status}")
+        }
+    }
+    Ok(())
+}
 
 pub fn set_force_dmmv(f: bool) {
     FORCE_DMMV.store(f, std::sync::atomic::Ordering::Relaxed)
@@ -561,6 +594,7 @@ impl QCudaStorage {
             ceil_div(el_count + MATRIX_ROW_PADDING, dtype.block_size()) * dtype.type_size();
         let inner = device.alloc_zeros::<u8>(padded_size_in_bytes)?;
         Ok(QCudaStorage {
+            require_q8_1: false,
             data: PaddedCudaSlice::new(inner, size_in_bytes),
             device: device.clone(),
             dtype,
@@ -739,6 +773,7 @@ impl QCudaStorage {
             )
         }
         Ok(Self {
+            require_q8_1: self.require_q8_1,
             data: PaddedCudaSlice {
                 inner: self.data.inner.clone(),
                 start: self.data.start + start,
@@ -763,6 +798,10 @@ impl QCudaStorage {
             if let Some(result) = super::fast_mmq::try_fwd(self, self_shape, storage, layout)? {
                 return Ok(result);
             }
+        }
+
+        if self.require_q8_1 {
+            crate::bail!("required native Q8_1 MMVQ/MMQ path unavailable")
         }
 
         // Fallback
@@ -896,6 +935,7 @@ pub fn load_quantized<T: super::GgmlType + Send + Sync + 'static>(
     let mut inner = device.alloc_zeros::<u8>(padded_len)?;
     device.memcpy_htod(data, &mut inner.slice_mut(..data.len()))?;
     Ok(QStorage::Cuda(QCudaStorage {
+        require_q8_1: false,
         data: PaddedCudaSlice::new(inner, data.len()),
         device: device.clone(),
         dtype,

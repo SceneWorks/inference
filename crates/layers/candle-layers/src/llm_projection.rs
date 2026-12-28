@@ -12,6 +12,7 @@ use candle_nn::{Linear, Module};
 use candle_quant_kernels::{nvfp4_shape_refusal, Nvfp4Context, Nvfp4Weight};
 use thiserror::Error;
 
+use crate::glimmer_q8::{W8A16_FORMAT, W8A8_FORMAT};
 use crate::prism::PrismPackedWeight;
 use crate::{
     AdaptLinear, Base, CandleError, DenseLinear, QLinear, QuantForward, QuantWeight, ScaleContext,
@@ -614,7 +615,10 @@ impl Q8RowEmbedding {
         let block_bytes = GgmlDType::Q8_0.type_size();
         let mut codes = Vec::with_capacity(rows * cols);
         let mut scales = Vec::with_capacity(bytes.len() / block_bytes);
-        for block in bytes.chunks_exact(block_bytes) {
+        for (i, block) in bytes.chunks_exact(block_bytes).enumerate() {
+            if i.is_multiple_of(1 << 18) {
+                core_llm::check_load_canceled().map_err(|_| Error::Canceled)?;
+            }
             scales.push(half::f16::from_le_bytes([block[0], block[1]]));
             codes.extend(block[2..].iter().map(|&b| b ^ 0x80));
         }
@@ -1125,6 +1129,15 @@ pub struct CheckpointProjection {
     dims: (usize, usize),
 }
 
+/// Which products a forward multiplies its weights with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Products {
+    /// [`Projection::forward`], whose rounding can depend on the row count.
+    Ordinary,
+    /// [`Projection::forward_fixed_order`]: every row keeps its one-row bits.
+    FixedOrder,
+}
+
 /// A linear projection weight, dense, adapted, or quantized.
 pub enum Projection {
     /// A dense `[out, in]` weight wrapped in a Candle linear.
@@ -1152,6 +1165,7 @@ pub enum ProjectionKind {
     Fp8Rowwise,
     RowScaledW8A16,
     BnbNf4,
+    GlimmerInt4,
     /// Native fp8_e5m2 projection.
     Fp8E5m2,
     /// Native mxfp8 projection.
@@ -1170,12 +1184,34 @@ pub enum ProjectionKind {
 }
 
 impl ProjectionKind {
+    fn packed_native(id: Option<&str>) -> Option<Self> {
+        Some(match id {
+            Some("fp8-e4m3-rowwise-v1") => Self::Fp8Rowwise,
+            Some("fp8-e4m3-rowwise-w8a16-v1") => Self::RowScaledW8A16,
+            Some("bitsandbytes-nf4-block64-v1") => Self::BnbNf4,
+            Some("fp8-e4m3-scalar-v1") => Self::Fp8E4m3,
+            Some("fp8-e5m2-scalar-v1") => Self::Fp8E5m2,
+            Some("mxfp8-v1") => Self::MxFp8,
+            Some(W8A8_FORMAT | W8A16_FORMAT) => Self::Ggml,
+            Some("convrot-int8-native") => Self::ConvRot,
+            Some("glimmer-nvfp4-w4a4-static" | "glimmer-nvfp4-w4a16") => Self::Nvfp4,
+            Some(
+                "glimmer-int4-w4a8"
+                | "glimmer-int4-w4a16"
+                | "glimmer-int4-vision-q4"
+                | "glimmer-int4-vision-q8",
+            ) => Self::GlimmerInt4,
+            _ => return None,
+        })
+    }
+
     /// Stable lower-case label for logs and evidence rows.
     pub fn label(&self) -> &'static str {
         match self {
             Self::Fp8E4m3 => "fp8_e4m3",
             Self::Fp8Rowwise => "fp8_e4m3_rowwise",
             Self::RowScaledW8A16 => "fp8_e4m3_rowwise_w8a16",
+            Self::GlimmerInt4 => "glimmer_int4",
             Self::BnbNf4 => "bitsandbytes_nf4",
             Self::Fp8E5m2 => "fp8_e5m2",
             Self::MxFp8 => "mxfp8",
@@ -1229,6 +1265,7 @@ pub struct ProjectionCensus {
     pub fp8_rowwise: ProjectionTally,
     pub row_scaled_w8a16: ProjectionTally,
     pub bnb_nf4: ProjectionTally,
+    pub glimmer_int4: ProjectionTally,
     /// Native fp8_e5m2 operands.
     pub fp8_e5m2: ProjectionTally,
     /// Native mxfp8 operands.
@@ -1264,6 +1301,7 @@ impl ProjectionCensus {
         self.fp8_rowwise = source.fp8_rowwise;
         self.row_scaled_w8a16 = source.row_scaled_w8a16;
         self.bnb_nf4 = source.bnb_nf4;
+        self.glimmer_int4 = source.glimmer_int4;
         self.fp8_e5m2 = source.fp8_e5m2;
         self.mxfp8 = source.mxfp8;
         self.convrot_int8 = source.convrot_int8;
@@ -1279,6 +1317,7 @@ impl ProjectionCensus {
             ProjectionKind::Fp8Rowwise,
             ProjectionKind::RowScaledW8A16,
             ProjectionKind::BnbNf4,
+            ProjectionKind::GlimmerInt4,
             ProjectionKind::Fp8E5m2,
             ProjectionKind::MxFp8,
             ProjectionKind::ConvRot,
@@ -1310,6 +1349,7 @@ impl ProjectionCensus {
             ProjectionKind::Fp8Rowwise => &mut self.fp8_rowwise,
             ProjectionKind::RowScaledW8A16 => &mut self.row_scaled_w8a16,
             ProjectionKind::BnbNf4 => &mut self.bnb_nf4,
+            ProjectionKind::GlimmerInt4 => &mut self.glimmer_int4,
             ProjectionKind::Fp8E4m3 => &mut self.fp8_e4m3,
             ProjectionKind::Fp8E5m2 => &mut self.fp8_e5m2,
             ProjectionKind::MxFp8 => &mut self.mxfp8,
@@ -1327,6 +1367,11 @@ impl ProjectionCensus {
                 _ => {}
             }
         }
+        if let Projection::Checkpoint(native, ProjectionKind::Ggml) = p {
+            let id = native.layer.native_format_id();
+            self.ggml_8bit += u64::from(matches!(id, Some(W8A8_FORMAT | W8A16_FORMAT)));
+            self.ggml_weight_only += u64::from(id == Some(W8A16_FORMAT));
+        }
         tally.count += 1;
         tally.params += p.params();
         match p.resident_bytes() {
@@ -1341,6 +1386,7 @@ impl ProjectionCensus {
             ProjectionKind::Fp8Rowwise => &self.fp8_rowwise,
             ProjectionKind::RowScaledW8A16 => &self.row_scaled_w8a16,
             ProjectionKind::BnbNf4 => &self.bnb_nf4,
+            ProjectionKind::GlimmerInt4 => &self.glimmer_int4,
             ProjectionKind::Fp8E4m3 => &self.fp8_e4m3,
             ProjectionKind::Fp8E5m2 => &self.fp8_e5m2,
             ProjectionKind::MxFp8 => &self.mxfp8,
@@ -1364,6 +1410,7 @@ impl ProjectionCensus {
             &self.fp8_rowwise,
             &self.row_scaled_w8a16,
             &self.bnb_nf4,
+            &self.glimmer_int4,
             &self.fp8_e5m2,
             &self.mxfp8,
             &self.convrot_int8,
@@ -1380,6 +1427,7 @@ impl ProjectionCensus {
         self.fp8_rowwise.add(&other.fp8_rowwise);
         self.row_scaled_w8a16.add(&other.row_scaled_w8a16);
         self.bnb_nf4.add(&other.bnb_nf4);
+        self.glimmer_int4.add(&other.glimmer_int4);
         self.fp8_e5m2.add(&other.fp8_e5m2);
         self.mxfp8.add(&other.mxfp8);
         self.convrot_int8.add(&other.convrot_int8);
@@ -1400,6 +1448,7 @@ impl ProjectionCensus {
     pub fn resident_quantization(&self) -> core_llm::ResidentQuantization {
         use core_llm::ResidentQuantization as R;
         if self.fp8_e4m3.count > 0
+            || self.glimmer_int4.count > 0
             || self.fp8_rowwise.count > 0
             || self.fp8_e5m2.count > 0
             || self.mxfp8.count > 0
@@ -1483,19 +1532,10 @@ impl Projection {
 
     fn from_checkpoint(layer: QLinear, dims: (usize, usize)) -> Result<Self> {
         let kind = match layer.native_format_id() {
-            Some("fp8-e4m3-rowwise-v1") => ProjectionKind::Fp8Rowwise,
-            Some("fp8-e4m3-rowwise-w8a16-v1") => ProjectionKind::RowScaledW8A16,
-            Some("bitsandbytes-nf4-block64-v1") => ProjectionKind::BnbNf4,
-            Some("fp8-e4m3-scalar-v1") => ProjectionKind::Fp8E4m3,
-            Some("fp8-e5m2-scalar-v1") => ProjectionKind::Fp8E5m2,
-            Some("mxfp8-v1") => ProjectionKind::MxFp8,
-            Some("convrot-int8-native") => ProjectionKind::ConvRot,
             Some(crate::adapt::PEFT_LORA_FORMAT_ID) => ProjectionKind::Dense,
-            other => {
-                return Err(Error::Unsupported(format!(
-                    "unrecognized native projection codec {other:?}"
-                )))
-            }
+            id => ProjectionKind::packed_native(id).ok_or_else(|| {
+                Error::Unsupported(format!("unrecognized native projection codec {id:?}"))
+            })?,
         };
         Ok(Self::Checkpoint(
             Box::new(CheckpointProjection { layer, dims }),
@@ -1958,6 +1998,53 @@ impl Projection {
         }
     }
 
+    /// `x @ weightᵀ` whose rows keep the bits of the same product over one row.
+    ///
+    /// [`Self::forward`] multiplies a dense weight through cuBLAS, which rounds in an order that
+    /// depends on the row count. Here a dense weight goes through
+    /// [`candle_quant_kernels::block_gemv`]. A checkpoint-native operator is called with at most
+    /// [`MAX_ROWS`](candle_quant_kernels::block_gemv::MAX_ROWS) rows, for which the Glimmer
+    /// operators keep each row's bits. Other representations are refused.
+    ///
+    /// The W4A4 operator of Glimmer NVFP4 runs in cuBLASLt, whose order nothing here fixes. It
+    /// pads every launch to 16 rows. That a row's bits then depend neither on its place nor on its
+    /// neighbours was measured (`tile_positions` all zero in probe run 51650171823), and is not
+    /// proved for another cuBLASLt version.
+    pub fn forward_fixed_order(&self, x: &Tensor) -> Result<Tensor> {
+        use candle_quant_kernels::block_gemv;
+        match self {
+            Projection::Dense(l) if l.bias().is_none() => {
+                Ok(__model_proof_output!(block_gemv::dense(l.weight(), x))?)
+            }
+            Projection::Checkpoint(p, _) => {
+                let (out, input) = p.dims;
+                let mut shape = x.dims().to_vec();
+                if shape.pop() != Some(input) || x.elem_count() == 0 {
+                    return Err(Error::Unsupported(format!(
+                        "a fixed-order product needs rows of width {input}, got {:?}",
+                        x.dims()
+                    )));
+                }
+                shape.push(out);
+                let rows = x.elem_count() / input;
+                let x = x.reshape((1, rows, input))?;
+                let blocks = (0..rows)
+                    .step_by(block_gemv::MAX_ROWS)
+                    .map(|first| {
+                        let count = block_gemv::MAX_ROWS.min(rows - first);
+                        let x = x.narrow(1, first, count)?.contiguous()?;
+                        __model_proof_output!(p.layer.forward(&x))
+                    })
+                    .collect::<candle_core::Result<Vec<_>>>()?;
+                Ok(Tensor::cat(&blocks, 1)?.reshape(shape)?)
+            }
+            other => Err(Error::Unsupported(format!(
+                "no fixed-order product for a {:?} projection",
+                other.kind()
+            ))),
+        }
+    }
+
     /// Weight-preserving upcasting forward: casts a dense weight/bias or dequantizes a `QTensor`
     /// to `x.dtype()` per matmul without doubling resident weight memory. When `x.dtype()` already
     /// matches a dense weight's dtype, runs [`Self::forward`] with zero extra copies.
@@ -2073,16 +2160,8 @@ impl Projection {
                 } else if a.is_convrot_int8() {
                     ProjectionKind::ConvRot
                 } else if let Some(q) = a.base_qlinear() {
-                    match q.native_format_id() {
-                        Some("fp8-e4m3-rowwise-v1") => ProjectionKind::Fp8Rowwise,
-                        Some("fp8-e4m3-rowwise-w8a16-v1") => ProjectionKind::RowScaledW8A16,
-                        Some("bitsandbytes-nf4-block64-v1") => ProjectionKind::BnbNf4,
-                        Some("fp8-e4m3-scalar-v1") => ProjectionKind::Fp8E4m3,
-                        Some("fp8-e5m2-scalar-v1") => ProjectionKind::Fp8E5m2,
-                        Some("mxfp8-v1") => ProjectionKind::MxFp8,
-                        Some("convrot-int8-native") => ProjectionKind::ConvRot,
-                        _ => ProjectionKind::Ggml,
-                    }
+                    ProjectionKind::packed_native(q.native_format_id())
+                        .unwrap_or(ProjectionKind::Ggml)
                 } else if a.is_fp8() {
                     ProjectionKind::Fp8E4m3
                 } else if a.is_int8() {
@@ -2210,6 +2289,18 @@ impl KvProjection {
         }
     }
 
+    /// [`Self::forward`] with [`Projection::forward_fixed_order`] products.
+    pub fn forward_fixed_order(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
+        let k = self.k.forward_fixed_order(x)?;
+        match &self.v {
+            Some(v) => {
+                let v = v.forward_fixed_order(x)?;
+                Ok((k, v))
+            }
+            None => Ok((k.clone(), k)),
+        }
+    }
+
     /// Weight-preserving upcasting form of [`Self::forward`].
     pub fn forward_upcast(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
         let k = self.k.forward_upcast(x)?;
@@ -2251,6 +2342,77 @@ impl KvProjection {
 mod tests {
     use super::*;
 
+    /// A native operator that notes the rows of each call and copies its input.
+    struct RowLog(std::sync::Arc<std::sync::Mutex<Vec<usize>>>);
+    impl candle_nn::linear::NativeLinearWeight for RowLog {
+        fn forward(&self, x: &Tensor, _: Option<&Tensor>) -> candle_core::Result<Tensor> {
+            assert!(x.is_contiguous());
+            self.0.lock().unwrap().push(x.elem_count() / 8);
+            x.copy()
+        }
+        fn dense_weight(&self) -> candle_core::Result<Tensor> {
+            unreachable!()
+        }
+        fn format_id(&self) -> &'static str {
+            W8A16_FORMAT
+        }
+        fn resident_bytes(&self) -> u64 {
+            0
+        }
+        fn dims(&self) -> (usize, usize) {
+            (8, 8)
+        }
+        fn device(&self) -> &Device {
+            &Device::Cpu
+        }
+    }
+
+    #[test]
+    fn fixed_order_products_split_native_rows_and_refuse_other_weights() -> Result<()> {
+        let calls = std::sync::Arc::default();
+        let native = Projection::from_native(Linear::from_native(
+            std::sync::Arc::new(RowLog(std::sync::Arc::clone(&calls))),
+            None,
+        ))?;
+        for (dims, expected) in [
+            ([1, 1, 8], &[1][..]),
+            ([1, 8, 8], &[8]),
+            ([1, 21, 8], &[8, 8, 5]),
+            ([3, 5, 8], &[8, 7]),
+        ] {
+            let count = dims.iter().product::<usize>();
+            let x = Tensor::arange(0f32, count as f32, &Device::Cpu)?.reshape(&dims)?;
+            let y = native.forward_fixed_order(&x)?;
+            assert_eq!(y.to_vec3::<f32>()?, x.to_vec3::<f32>()?, "{dims:?}");
+            assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), expected);
+        }
+        let x = Tensor::ones((1, 2, 8), DType::F32, &Device::Cpu)?;
+        assert!(native.forward_fixed_order(&x.narrow(2, 0, 4)?).is_err());
+
+        // A dense weight goes to the fixed-order kernel with all its rows.
+        let weight = Tensor::arange(0f32, 24., &Device::Cpu)?.reshape((3, 8))?;
+        let dense = Projection::Dense(Linear::new(weight.clone(), None));
+        let y = dense.forward_fixed_order(&x)?;
+        let expected = candle_quant_kernels::block_gemv::dense(&weight, &x)?;
+        assert_eq!(y.to_vec3::<f32>()?, expected.to_vec3::<f32>()?);
+        let pair =
+            KvProjection::separate(dense, Projection::Dense(Linear::new((&weight * 2.)?, None)));
+        let (k, v) = pair.forward_fixed_order(&x)?;
+        assert_eq!(k.to_vec3::<f32>()?, expected.to_vec3::<f32>()?);
+        assert_eq!(v.to_vec3::<f32>()?, (expected * 2.)?.to_vec3::<f32>()?);
+
+        // The kernel has no bias term and no dequantizer for other formats.
+        let bias = Tensor::ones(3, DType::F32, &Device::Cpu)?;
+        let biased = Projection::Dense(Linear::new(weight, Some(bias)));
+        assert!(biased.forward_fixed_order(&x).is_err());
+        let wide = Tensor::ones((3, 32), DType::F32, &Device::Cpu)?;
+        let packed = QuantizedLinear::quantize_onto(&wide, GgmlDType::Q8_0, None, &Device::Cpu)?;
+        let packed = Projection::Quantized(packed);
+        let x = Tensor::ones((1, 2, 32), DType::F32, &Device::Cpu)?;
+        assert!(packed.forward_fixed_order(&x).is_err());
+        Ok(())
+    }
+
     #[test]
     fn quant_spec_and_in_dim_dtype_selection_contract() {
         let q4 = QuantSpec::q4();
@@ -2269,6 +2431,48 @@ mod tests {
         assert_eq!(QuantSpec::from_bits(8), Some(q8));
         assert_eq!(QuantSpec::from_bits(6), None);
         assert_eq!(QuantSpec::from_bits_and_group_size(8, 0), None);
+    }
+
+    #[test]
+    fn glimmer_q8_native_formats_preserve_activation_identity() -> Result<()> {
+        struct Operand(&'static str);
+        impl candle_nn::linear::NativeLinearWeight for Operand {
+            fn forward(&self, _: &Tensor, _: Option<&Tensor>) -> candle_core::Result<Tensor> {
+                unreachable!()
+            }
+            fn dense_weight(&self) -> candle_core::Result<Tensor> {
+                unreachable!()
+            }
+            fn format_id(&self) -> &'static str {
+                self.0
+            }
+            fn resident_bytes(&self) -> u64 {
+                34
+            }
+            fn dims(&self) -> (usize, usize) {
+                (1, 32)
+            }
+            fn device(&self) -> &Device {
+                &Device::Cpu
+            }
+        }
+
+        let bind = |id| {
+            Projection::from_native(Linear::from_native(std::sync::Arc::new(Operand(id)), None))
+        };
+        for (id, weight_only) in [("glimmer-q8-0", 0), ("glimmer-q8-0-w8a16", 1)] {
+            let mut census = ProjectionCensus::default();
+            census.record(&bind(id)?);
+            assert_eq!(census.ggml.count, 1);
+            assert_eq!(census.ggml.resident_bytes, 34);
+            assert_eq!(census.ggml_8bit, 1);
+            assert_eq!(census.ggml_weight_only, weight_only);
+        }
+        assert!(matches!(
+            bind("glimmer-q8-0-unknown"),
+            Err(Error::Unsupported(_))
+        ));
+        Ok(())
     }
 
     #[test]

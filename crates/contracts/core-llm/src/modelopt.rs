@@ -21,6 +21,10 @@
 //! message such a runtime gives when it is pointed at the NVFP4 snapshot itself, so it is never
 //! read as dense U8 weights.
 
+/// Pinned mixed-precision Glimmer package. Keep it outside uniform NVFP4
+/// loading and conversion, which would lose the per-layer activation policy.
+pub mod glimmer;
+
 use serde_json::Value;
 
 /// Suffix of a quantized projection's per-block scale (F8_E4M3).

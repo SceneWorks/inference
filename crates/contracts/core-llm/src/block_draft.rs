@@ -323,6 +323,9 @@ pub enum BlockDraftFamily {
     /// mapped via `idx - 1`), and DFlash2 consumes raw unscaled `embed_tokens` with no
     /// `final_logit_softcapping`.
     Gemma4,
+    /// Muse Glimmer 1.5: zero-based decoder output rows, raw target token embeddings and
+    /// LM head as declared by its official DFlash2 draft contract.
+    Glimmer,
 }
 
 /// What a target offers a block draft: the geometry the draft must match.
@@ -867,6 +870,10 @@ impl BlockDraftConfig {
             out.push(BlockDraftRefusal::TargetFamily(
                 "this block draft was not trained for a Gemma 4 target".into(),
             ));
+        } else if target.family == BlockDraftFamily::Glimmer {
+            out.push(BlockDraftRefusal::TargetFamily(
+                "Glimmer requires its exact official block-draft pairing".into(),
+            ));
         }
         // The drafts for Qwen3.6-35B-A3B have the width, vocabulary, depth and mask token of one for
         // Qwen4, but they are not causal.
@@ -894,7 +901,9 @@ impl BlockDraftConfig {
         // The mask token of Qwen4's draft is the first id that its target's tokenizer does not
         // define. The target's embedding has a row for it.
         let defined = match target.family {
-            BlockDraftFamily::Qwen35 | BlockDraftFamily::Gemma4 => target.tokenizer_vocab,
+            BlockDraftFamily::Qwen35 | BlockDraftFamily::Gemma4 | BlockDraftFamily::Glimmer => {
+                target.tokenizer_vocab
+            }
             BlockDraftFamily::Qwen4 => target.vocab_size,
         };
         let mask_ok = usize::try_from(self.mask_token_id)
@@ -910,7 +919,9 @@ impl BlockDraftConfig {
         sorted.sort_unstable();
         sorted.dedup();
         let tapped = match target.family {
-            BlockDraftFamily::Qwen35 | BlockDraftFamily::Gemma4 => target.num_layers,
+            BlockDraftFamily::Qwen35 | BlockDraftFamily::Gemma4 | BlockDraftFamily::Glimmer => {
+                target.num_layers
+            }
             BlockDraftFamily::Qwen4 => target.num_layers.saturating_sub(1),
         };
         if self
@@ -1522,6 +1533,23 @@ pub fn measured_block_draft_depth(
         // default (clamped to 7); MTP 83.6 / 82.8, plain 93.7 / 94.2. Depth 6 has the best mean
         // (137.8) and the best slower case (135.1).
         (Backend::CandleCuda, BlockDraftFamily::Qwen4, Format::DFlash2, R::Dense) => Some(6),
+        // Muse Glimmer 1.5 30B Q8 on the M5 Max, run 51677003237, decode ms per token image / long:
+        // plain 90.6 / 98.5, depth 1 78.6 / 77.4, 2 67.9 / 61.3, 3 65.4 / 59.9, 4 66.7 / 61.0,
+        // 6 74.1 / 62.6, 8 83.9 / 68.3, 12 106.2 / 76.4. Depth 3 is fastest on both prompts.
+        (Backend::Mlx, BlockDraftFamily::Glimmer, Format::DFlash2, R::Bits(8) | R::Unknown) => {
+            Some(3)
+        }
+        // The same model in bf16 on the M5 Max, run 51702155593, decode ms per token image / long:
+        // plain 123.9 / 126.7, depth 4 70.8 / 67.2, 6 68.7 / 67.0, 8 72.3 / 67.8, 12 76.6 / 68.8.
+        // Depth 6 is fastest on both prompts, by 5% and 1% over the bf16 default of 8.
+        (Backend::Mlx, BlockDraftFamily::Glimmer, Format::DFlash2, R::Dense) => Some(6),
+        // INT4 W4A8 on the M5 Max, decode ms per token image / long: with BF16 K/V, run 51769126664,
+        // plain 53.2 / 54.6, depth 1 42.1 / 41.1, 2 35.1 / 32.1, 3 33.9 / 31.2, 4 32.6 / 32.2,
+        // 6 36.9 / 35.9, 8 59.7 / 51.9, 12 62.7 / 56.9; with Q4 K/V, run 51769130054, plain 54.0 / 56.2,
+        // depth 1 42.2 / 44.7, 2 33.2 / 36.7, 3 32.0 / 34.9, 4 32.2 / 35.6, 6 34.0 / 37.4, 8 58.2 / 58.9,
+        // 12 59.3 / 64.0. Depths 3 and 4 tie, at 33.0 and 33.2 on average, and 3 drafts fewer tokens.
+        // W4A16 was not timed with this draft and takes W4A8's depth.
+        (Backend::Mlx, BlockDraftFamily::Glimmer, Format::DFlash2, R::Bits(4)) => Some(3),
         _ => None,
     }
 }

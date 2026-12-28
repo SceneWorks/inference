@@ -41,6 +41,25 @@ use candle_core::{DType, Device, Result, Tensor};
 
 use crate::act_quant::{ACT_QUANT_FP8_PATH, ACT_QUANT_INT8_PATH};
 
+// The explicit Glimmer diagnostic observes the very activation packed by the
+// serving kernel. Production builds omit the hook entirely.
+#[cfg(all(feature = "cuda", feature = "model-inference-proof"))]
+pub type ModelOptStaticWitness = fn(usize, usize, usize, f32, f32, &[u8], &[u8]) -> Result<()>;
+
+#[cfg(all(feature = "cuda", feature = "model-inference-proof"))]
+thread_local! {
+    static MODELOPT_STATIC_WITNESS: std::cell::Cell<Option<ModelOptStaticWitness>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+#[cfg(all(feature = "cuda", feature = "model-inference-proof"))]
+pub fn modelopt_static_witness(witness: Option<ModelOptStaticWitness>) {
+    MODELOPT_STATIC_WITNESS.with(|slot| {
+        assert_ne!(slot.replace(witness).is_some(), witness.is_some());
+    });
+}
+
 /// Device allocation held by one shared cuBLASLt context, also used by native admission.
 pub const CUBLASLT_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -203,6 +222,16 @@ pub fn quantize_weight_int8_per_channel(w: &Tensor) -> Result<PerChannelInt8Weig
         .round()?
         .clamp(-I8_MAX, I8_MAX)?;
     Ok(PerChannelInt8Weight { q, scale })
+}
+
+/// Serving ModelOpt has a static input multiplier (amax/2688). Only
+/// the activation packer receives its reciprocal. No epsilon clamp.
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) fn modelopt_static_reciprocal(input: f32, weight: f32) -> Result<f32> {
+    if input <= 0. || weight <= 0. || !input.recip().is_normal() || !(input * weight).is_normal() {
+        candle_core::bail!("invalid ModelOpt static multiplier");
+    }
+    Ok(input.recip())
 }
 
 /// **Locked-decision-7 8-bit floor**, as a `(major, minor)` compute capability: the whole 8-bit
@@ -734,6 +763,54 @@ mod cuda_impl {
         /// scales) for repeated FP4 GEMMs — the load-time twin for a resident NVFP4 weight.
         pub fn stage_nvfp4(&self, t: &Nvfp4Tensor) -> Result<DevNvfp4> {
             DevNvfp4::stage(self, t)
+        }
+
+        /// Stage row tiles aligned to 128-row scale atoms. Each tile is
+        /// independently swizzled, so the last tile alone owns row padding.
+        pub(crate) fn stage_modelopt_tiles(
+            &self,
+            rows: usize,
+            cols: usize,
+            global_scale: f32,
+            mut tile: impl FnMut(std::ops::Range<usize>) -> Result<Nvfp4Tensor>,
+        ) -> Result<DevNvfp4> {
+            check_nvfp4_alignment(cols, rows)?;
+            let stride = cols / 2;
+            let sf_cols = (cols / 16).next_multiple_of(SF_ATOM_COLS);
+            let mut packed = unsafe { self.stream.alloc::<u8>(rows * stride) }.map_err(drv_err)?;
+            let mut scales = unsafe {
+                self.stream
+                    .alloc::<u8>(rows.next_multiple_of(SF_ATOM_ROWS) * sf_cols)
+            }
+            .map_err(drv_err)?;
+            for range in crate::nvfp4::modelopt_tiles(rows) {
+                let tile = tile(range.clone())?;
+                let ps = range.start * stride..range.end * stride;
+                let ss = range.start * sf_cols..range.end.next_multiple_of(SF_ATOM_ROWS) * sf_cols;
+                if tile.rows != range.len()
+                    || tile.cols != cols
+                    || tile.cols_padded != cols
+                    || tile.global_scale != global_scale
+                    || tile.packed.len() != ps.len()
+                    || tile.scales.len() != ss.len()
+                    || tile.sf_cols != sf_cols
+                {
+                    candle_core::bail!("inconsistent ModelOpt weight tile {range:?}");
+                }
+                self.stream
+                    .memcpy_htod(&tile.packed, &mut packed.slice_mut(ps))
+                    .map_err(drv_err)?;
+                self.stream
+                    .memcpy_htod(&tile.scales, &mut scales.slice_mut(ss))
+                    .map_err(drv_err)?;
+            }
+            Ok(DevNvfp4 {
+                packed,
+                scales,
+                rows,
+                cols_padded: cols,
+                global_scale,
+            })
         }
 
         /// **On-device NVFP4 activation quantize (sc-11044)** — the unfused **reference** quantizer.
@@ -2987,15 +3064,52 @@ mod cuda_impl {
             w: &DevNvfp4,
             input_scale: f32,
         ) -> Result<Tensor> {
+            self.static_nvfp4_linear(
+                x,
+                w,
+                input_scale,
+                input_scale.max(1e-8),
+                "flux3_nvfp4_static_pack_f32",
+            )
+        }
+
+        /// ModelOpt passes the unmodified reciprocal to the packer and
+        /// the original input multiplier to the GEMM epilogue.
+        pub(crate) fn modelopt_nvfp4_static_linear(
+            &self,
+            x: &Tensor,
+            w: &DevNvfp4,
+            input_scale: f32,
+        ) -> Result<Tensor> {
+            self.static_nvfp4_linear(
+                x,
+                w,
+                input_scale,
+                modelopt_static_reciprocal(input_scale, w.global_scale)?,
+                "modelopt_nvfp4_static_pack_f32",
+            )
+        }
+
+        fn static_nvfp4_linear(
+            &self,
+            x: &Tensor,
+            w: &DevNvfp4,
+            input_scale: f32,
+            qscale: f32,
+            kernel: &str,
+        ) -> Result<Tensor> {
             use cudarc::driver::{LaunchConfig, PushKernelArg};
             if !input_scale.is_finite() || input_scale < 0.0 {
-                candle_core::bail!("flux3 nvfp4: invalid input_scale {input_scale}");
+                candle_core::bail!("static nvfp4: invalid input_scale {input_scale}");
             }
             let (m, k) = x.dims2()?;
             if k != w.cols_padded {
-                candle_core::bail!("flux3 nvfp4: x [.., {k}] vs weight K {}", w.cols_padded);
+                candle_core::bail!("static nvfp4: x [.., {k}] vs weight K {}", w.cols_padded);
             }
             let m_pad = round_up_usize(m.max(1), super::super::nvfp4_linear::NVFP4_M_ALIGN);
+            if m_pad.checked_mul(k).is_none_or(|n| n > i32::MAX as usize) {
+                candle_core::bail!("static NVFP4 activation exceeds 32-bit indexing");
+            }
             let x_pad = if m_pad != m {
                 x.pad_with_zeros(0, 0, m_pad - m)?
             } else {
@@ -3003,7 +3117,7 @@ mod cuda_impl {
             };
             let kernels = self.flux3_kernels()?;
             let pack = kernels
-                .function("flux3_nvfp4_static_pack_f32")
+                .function(kernel)
                 .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
             let xf = Self::flux3_f32_input(&x_pad)?;
             let (x_storage, _) = xf.storage_and_layout();
@@ -3032,7 +3146,6 @@ mod cuda_impl {
                 k as i32,
                 sf_cols as i32,
             );
-            let qscale = input_scale.max(1e-8);
             let total = (m_pad * n_blocks) as u32;
             unsafe {
                 self.stream
@@ -3061,6 +3174,29 @@ mod cuda_impl {
                 cols_padded: k,
                 global_scale: input_scale,
             };
+            #[cfg(feature = "model-inference-proof")]
+            if kernel == "modelopt_nvfp4_static_pack_f32" {
+                if let Some(witness) = super::MODELOPT_STATIC_WITNESS.with(std::cell::Cell::get) {
+                    let packed = xq.packed_to_host(self)?;
+                    let scales = xq.scales_to_host(self)?;
+                    let mut row_scales = Vec::with_capacity(m * n_blocks);
+                    for r in 0..m {
+                        for block in 0..n_blocks {
+                            row_scales
+                                .push(scales[Nvfp4Tensor::scale_offset_for(r, block, sf_cols)]);
+                        }
+                    }
+                    witness(
+                        m,
+                        k,
+                        w.rows,
+                        input_scale,
+                        w.global_scale,
+                        &packed[..m * (k / 2)],
+                        &row_scales,
+                    )?;
+                }
+            }
             let y = self.matmul_nvfp4_staged(w, &xq)?;
             Ok(if m_pad != m { y.narrow(0, 0, m)? } else { y })
         }

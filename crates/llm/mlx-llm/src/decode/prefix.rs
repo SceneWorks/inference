@@ -93,6 +93,23 @@ impl PrefixEntry {
         }
     }
 
+    // Glimmer's local windows cannot regenerate past taps from the target
+    // cache. Only exact paired snapshots can seed a speculative turn.
+    fn paired_positions(&self, id: &BlockDraftIdentity) -> Option<usize> {
+        match self {
+            Self::Kv {
+                block_draft: Some(snap),
+                ..
+            } if &snap.identity == id
+                && snap.next_position() as usize == self.positions()
+                && snap.rows() == self.positions().min(core_llm::glimmer::SLIDING_WINDOW - 1) =>
+            {
+                Some(self.positions())
+            }
+            _ => None,
+        }
+    }
+
     /// Bytes the stored arrays hold.
     fn bytes(&self) -> u64 {
         match self {
@@ -194,6 +211,10 @@ fn draft_snapshot_for_kv(
 pub trait PrefixSnapshot: Clone + Sized {
     /// How a stored copy may be reused.
     const REUSE: PrefixReuse;
+    /// A bounded cache shares only exact snapshots, even for a softmax decoder.
+    fn reuse(&self) -> PrefixReuse {
+        Self::REUSE
+    }
     /// Restore a cache holding the entry's first `len` positions (`len <=` its positions).
     fn restore(entry: &PrefixEntry, len: usize) -> Result<Self>;
     /// Wrap this cache (and the MTP head's state at the same boundary) as an entry.
@@ -218,6 +239,13 @@ pub trait PrefixSnapshot: Clone + Sized {
 
 impl PrefixSnapshot for ContiguousKvCache {
     const REUSE: PrefixReuse = PrefixReuse::AnyPrefix;
+    fn reuse(&self) -> PrefixReuse {
+        if self.windowed() {
+            PrefixReuse::WholeEntry
+        } else {
+            Self::REUSE
+        }
+    }
 
     fn restore(entry: &PrefixEntry, len: usize) -> Result<Self> {
         match entry {
@@ -444,6 +472,14 @@ impl PrefixCache {
             .peek_match(prompt, |e| e.serves(mtp).then(|| e.positions()))
     }
 
+    pub(crate) fn peek_paired(
+        &self,
+        prompt: &[i32],
+        id: &BlockDraftIdentity,
+    ) -> Option<(usize, usize)> {
+        self.store.peek_match(prompt, |e| e.paired_positions(id))
+    }
+
     /// Adapter-isolated [`Self::peek_match`].
     pub fn peek_match_for_adapter<C: PrefixSnapshot>(
         &self,
@@ -603,6 +639,9 @@ impl PrefixCache {
         let lookup =
             self.store
                 .lookup_with_proposer_diagnostic_for_adapter(adapter_key, prompt, |e| {
+                    if let Some(id) = block_draft_id.filter(|id| id.is_glimmer()) {
+                        return e.paired_positions(id);
+                    }
                     e.serves(mtp).then(|| e.positions())
                 });
         let proposer_skipped_longer = lookup.proposer_skipped_longer;
@@ -732,7 +771,7 @@ impl PrefixCache {
         mtp: Option<MtpBoundary>,
         block_draft: Option<BlockDraftPrefixSnapshot>,
     ) {
-        match C::REUSE {
+        match cache.reuse() {
             PrefixReuse::AnyPrefix => {
                 let mut tokens = prompt.to_vec();
                 tokens.extend_from_slice(generated);
@@ -783,7 +822,7 @@ impl PrefixCache {
         boundary: Option<Boundary<C>>,
         mtp: Option<MtpBoundary>,
     ) -> Result<()> {
-        let cache = match C::REUSE {
+        let cache = match cache.reuse() {
             PrefixReuse::AnyPrefix => cache.committed(run.committed_cache_len.max(0) as usize)?,
             PrefixReuse::WholeEntry => cache,
         };
@@ -868,7 +907,7 @@ impl PrefixCache {
         let mut any_evicted = false;
         let mut promoted = false;
 
-        match C::REUSE {
+        match cache.reuse() {
             PrefixReuse::AnyPrefix => {
                 let cache = cache.committed(run.committed_cache_len.max(0) as usize)?;
                 let mut protected_planned: Vec<PlannedBoundary> = planned
@@ -1213,8 +1252,8 @@ impl PrefixCache {
         protected: bool,
     ) -> core_llm::PrefixInsertOutcome {
         let bytes = entry.bytes();
-        let reuse = match entry {
-            PrefixEntry::Kv { .. } => PrefixReuse::AnyPrefix,
+        let reuse = match &entry {
+            PrefixEntry::Kv { cache, .. } => cache.reuse(),
             PrefixEntry::Hybrid { .. } => PrefixReuse::WholeEntry,
         };
         self.store.insert_with_meta_for_adapter(
@@ -1417,6 +1456,37 @@ where
     T: SpeculativeTarget + ?Sized,
     T::Cache: PrefixSnapshot,
 {
+    prefill_restored_with_suffix(
+        target,
+        restore_outcome,
+        prompt,
+        planned,
+        cancel,
+        |cache, cursor, end| {
+            target.forward(
+                cache,
+                &input_ids(&prompt[cursor..end]),
+                cursor as i32,
+                LogitsScope::Last,
+                want_hidden,
+            )
+        },
+    )
+}
+
+/// A multimodal suffix can share the exact same pre-vision boundary capture as text.
+pub(crate) fn prefill_restored_with_suffix<T>(
+    target: &T,
+    restore_outcome: PrefixRestoreOutcome<T::Cache>,
+    prompt: &[i32],
+    planned: &[PlannedBoundary],
+    cancel: &CancelFlag,
+    mut segment: impl FnMut(&mut T::Cache, usize, usize) -> Result<crate::decode::engine::TargetOutput>,
+) -> Result<PrefixPrefill<T::Cache>>
+where
+    T: SpeculativeTarget + ?Sized,
+    T::Cache: PrefixSnapshot,
+{
     let restore_time = restore_outcome.restore_time;
     let proposer_skipped_longer = restore_outcome.proposer_skipped_longer;
     let (mut cache, reused, mtp, block_draft, matched_kind) = match restore_outcome.restored {
@@ -1430,7 +1500,7 @@ where
             prompt.len()
         )));
     }
-    let splits: Vec<PlannedBoundary> = if T::Cache::REUSE == PrefixReuse::WholeEntry {
+    let mut splits: Vec<PlannedBoundary> = if cache.reuse() == PrefixReuse::WholeEntry {
         planned
             .iter()
             .copied()
@@ -1442,18 +1512,36 @@ where
     if cancel.is_cancelled() {
         return Err(Error::Canceled);
     }
+    // With bounded softmax K/V an earlier prefix cannot be reconstructed after
+    // eviction. Capture it before crossing the boundary, then resume at its
+    // absolute position. Recurrent decoders keep their one-pass capture path.
+    let mut window_snapshots = Vec::new();
+    let mut cursor = reused;
+    if T::Cache::REUSE == PrefixReuse::AnyPrefix && !splits.is_empty() {
+        splits.sort_by_key(|b| b.position);
+        core_llm::report_generation_phase(core_llm::GenerationPhase::Prefilling);
+        for b in splits.drain(..) {
+            if b.position > cursor {
+                // The provider owns fusion and draft taps on *every* segment,
+                // including checkpoints crossed before the final suffix.
+                let out = segment(&mut cache, cursor, b.position)?;
+                use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+                mlx_layers::exec_policy::MlxExecPolicy::new().materialize(&out.logits)?;
+                if cancel.is_cancelled() {
+                    return Err(Error::Canceled);
+                }
+                cursor = b.position;
+            }
+            let snap = cache.at_boundary(cursor)?;
+            window_snapshots.push(Boundary::new(cursor, snap, b.kind, b.protected));
+        }
+    }
     if !splits.is_empty() {
         let positions: Vec<usize> = splits.iter().map(|b| b.position).collect();
         cache.capture_boundaries(&positions);
     }
     core_llm::report_generation_phase(core_llm::GenerationPhase::Prefilling);
-    let out = target.forward(
-        &mut cache,
-        &input_ids(&prompt[reused..]),
-        reused as i32,
-        LogitsScope::Last,
-        want_hidden,
-    )?;
+    let out = segment(&mut cache, cursor, prompt.len())?;
     if cancel.is_cancelled() {
         // Cancelled while the forward ran: no snapshot of a prefill the request abandons.
         return Err(Error::Canceled);
@@ -1469,6 +1557,7 @@ where
                 .ok()
                 .map(|snap| Boundary::new(b.position, snap, b.kind, b.protected))
         })
+        .chain(window_snapshots)
         .collect();
     let capture_time = if boundaries.is_empty() {
         Duration::ZERO
@@ -1508,6 +1597,11 @@ where
 /// mid-stream cancel, then store the request's KV for future reuse. The output is
 /// **token-for-token identical** to a cold [`generate`](crate::decode::generate) of the same
 /// prompt.
+///
+/// On MLX Q8 Muse Glimmer the prompt takes the one-row product of a decode step, as in
+/// [`generate`](crate::decode::generate). That is slower than the provider's prompt product and
+/// rounds some values differently. The provider's product needs pieces cut at fixed positions, and
+/// a prefix stored here can end inside a piece.
 ///
 /// Returns [`Error::Canceled`] if `cancel` is already set before any inference.
 pub fn generate_cached(

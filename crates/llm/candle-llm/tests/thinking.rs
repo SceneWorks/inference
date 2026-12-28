@@ -381,6 +381,7 @@ fn real_qwen3_produces_reasoning() {
         .generate(&req, &mut |ev| {
             if let StreamEvent::Token { text, channel, .. } = ev {
                 match channel {
+                    Channel::Commentary => panic!("unexpected commentary channel"),
                     Channel::Thinking => thinking.push_str(&text),
                     Channel::Content => content.push_str(&text),
                 }

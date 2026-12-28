@@ -186,6 +186,8 @@ pub fn scaled_lora(
         &up_buf
     };
     let rank = apply_factor(x_work, down_work)?;
+    #[cfg(feature = "model-inference-proof")]
+    candle_quant_kernels::block_gemv::lora_proof::keep(&rank);
     let up = up_work;
     if is_reference_math() {
         return apply_factor(&rank, up)? * scale;
@@ -202,6 +204,40 @@ pub fn scaled_lora(
     } else {
         apply_factor(&rank, up)? * scale
     }
+}
+
+/// Add transposed FP32 PEFT factors to a completed logical projection.
+/// Preserve the base kernel's rounding, scale after B and narrow the sum once.
+pub fn add_peft_lora(
+    x: &Tensor,
+    base: Tensor,
+    a_t: &Tensor,
+    b_t: &Tensor,
+    scale: f64,
+) -> candle_core::Result<Tensor> {
+    Ok(add_peft_lora_with_residual(x, &base, a_t, b_t, scale)?.0)
+}
+
+/// Return the same rounded projection together with the actual FP32 update
+/// for numerical witnesses. Ordinary callers discard the update immediately.
+pub fn add_peft_lora_with_residual(
+    x: &Tensor,
+    base: &Tensor,
+    a_t: &Tensor,
+    b_t: &Tensor,
+    scale: f64,
+) -> candle_core::Result<(Tensor, Tensor)> {
+    let residual = (scaled_lora(&x.to_dtype(DType::F32)?, a_t, b_t, 1.0)? * scale)?;
+    #[cfg(feature = "model-inference-proof")]
+    {
+        use core_llm::math_record::{note, LORA_PRODUCT, LORA_RESIDUAL};
+        // `scaled_lora` computes `A.x` in exactly this dtype.
+        let product = effective_lora_dtype(DType::F32, a_t.dtype(), b_t.dtype());
+        note(LORA_PRODUCT, None, product);
+        note(LORA_RESIDUAL, None, residual.dtype());
+    }
+    let adapted = (base.to_dtype(DType::F32)? + &residual)?.to_dtype(base.dtype())?;
+    Ok((adapted, residual))
 }
 
 /// A dense projection with a frozen FP32 PEFT LoRA. PEFT adds the FP32 residual to the rounded
@@ -252,8 +288,7 @@ impl candle_nn::linear::NativeLinearWeight for PeftLoraLinear {
             bias.map(|bias| bias.to_dtype(dtype)).transpose()?,
         )
         .forward(x)?;
-        let residual = scaled_lora(&x.to_dtype(DType::F32)?, &self.a_t, &self.b_t, 1.0)?;
-        (base.to_dtype(DType::F32)? + (residual * self.scale)?)?.to_dtype(dtype)
+        add_peft_lora(x, base, &self.a_t, &self.b_t, self.scale)
     }
 
     fn dense_weight(&self) -> candle_core::Result<Tensor> {

@@ -221,7 +221,7 @@ impl BlockDraftHost for TappedQwen35<'_> {
     }
 }
 
-/// A Gemma 4 [`CausalLm`] as a block draft's target (SW-7413): its hidden rows are the
+/// A Gemma 4 or Glimmer [`CausalLm`] as a block draft's target. Its hidden rows are the
 /// pre-final-norm decoder outputs of `layers` (0-based, mapped from 1-based
 /// `aux_hidden_state_layer_ids`), concatenated, capped at the last `keep` rows (E5).
 pub struct TappedCausalLm<'m> {
@@ -248,6 +248,10 @@ impl SpeculativeTarget for TappedCausalLm<'_> {
     type Cache = ContiguousKvCache;
     type Rollback = TruncateRollback;
 
+    fn inclusive_stops(&self) -> &'static [u32] {
+        self.model.inclusive_stops()
+    }
+
     fn new_cache(&self) -> ContiguousKvCache {
         CausalLm::new_cache(self.model)
     }
@@ -258,6 +262,11 @@ impl SpeculativeTarget for TappedCausalLm<'_> {
 
     fn rollback(&self, width: usize) -> TruncateRollback {
         SpeculativeTarget::rollback(self.model, width)
+    }
+
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    fn linear_verify_per_row(&self) -> bool {
+        crate::provider::glimmer_draft_proof::q8_parity::serial()
     }
 
     fn forward(
@@ -271,14 +280,41 @@ impl SpeculativeTarget for TappedCausalLm<'_> {
         if !want_hidden {
             return SpeculativeTarget::forward(self.model, cache, ids, rope_offset, scope, false);
         }
-        let (hidden, logits) = self.model.forward_tapped(
-            ids,
-            cache,
-            rope_offset,
-            &self.layers,
-            self.keep,
-            scope == LogitsScope::All,
-        )?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let snapshot = if scope == LogitsScope::All && ids.shape() == [1, 2] {
+            crate::provider::glimmer_draft_proof::q8_parity::snapshot(cache, rope_offset)
+        } else {
+            None
+        };
+        let mut forward = || {
+            self.model.forward_tapped(
+                ids,
+                cache,
+                rope_offset,
+                &self.layers,
+                self.keep,
+                scope == LogitsScope::All,
+            )
+        };
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let (hidden, logits) = {
+            if scope == LogitsScope::All && ids.shape() == [1, 2] {
+                crate::provider::glimmer_draft_proof::q8_parity::geometry::pair(
+                    rope_offset,
+                    forward,
+                )?
+            } else {
+                forward()?
+            }
+        };
+        #[cfg(not(all(test, feature = "model-inference-proof")))]
+        let (hidden, logits) = forward()?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        if let Some(seed) = snapshot {
+            crate::provider::glimmer_draft_proof::q8_parity::compare(
+                self, seed, cache, ids, &hidden, &logits,
+            )?;
+        }
         Ok(TargetOutput {
             logits,
             hidden: Some(hidden),
@@ -726,7 +762,11 @@ impl<T: SpeculativeTarget + BlockDraftHost> Proposer<T> for BlockDraftProposer<'
         })?;
         let draft = self.draft;
         let context = self.context_mut()?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let before = context.next_position();
         draft.append_context(context, rows)?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        crate::provider::glimmer_draft_proof::draft_commit(before, context.next_position());
         // The rows of a paused stretch (SW-7386) run now, behind the plain steps, and not at the
         // next proposal, which may be several of these away.
         if rows.shape()[1] > draft.config().block_size as i32 {

@@ -1,5 +1,6 @@
 //! Qwen4 PEFT module selection, expert parameter wrappers and base provenance.
 
+use super::peft::{hub_identity, matches_name, module_regex};
 use super::*;
 use std::sync::LazyLock;
 
@@ -29,25 +30,6 @@ impl QwenLoraProjection {
         Self::MlpExpertsGateUpProj,
         Self::MlpExpertsDownProj,
     ];
-}
-
-pub(super) fn target_names(value: Option<&Value>, field: &str) -> Result<Vec<String>> {
-    match value {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(names)) => names
-            .iter()
-            .map(|value| {
-                value
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .ok_or_else(|| Error::Load(format!("invalid `{field}` name: {value}")))
-            })
-            .collect(),
-        Some(value) => Err(Error::Unsupported(format!(
-            "unsupported `{field}` value: {value}"
-        ))),
-    }
 }
 
 type Targets = BTreeSet<(usize, QwenLoraProjection)>;
@@ -99,12 +81,7 @@ pub(crate) fn declared_targets(
                 &cfg.target_modules
             };
             for name in names {
-                if paths.iter().any(|path| {
-                    path == name
-                        || path
-                            .strip_suffix(name)
-                            .is_some_and(|prefix| prefix.ends_with('.'))
-                }) {
+                if paths.iter().any(|path| matches_name(path, name)) {
                     matched.insert((is_parameter, name.as_str()));
                     out.insert((layer, proj));
                 }
@@ -141,45 +118,6 @@ pub(crate) fn declared_targets(
         }
     }
     Ok(out)
-}
-
-/// PEFT get_pattern_key matches the first configured regex against the unwrapped
-/// Transformers module/parameter name. A leading ^ inside a pattern anchors it
-/// at the model root; other patterns may start after a dotted path component.
-pub(super) fn patterns(keys: &[String]) -> Result<Vec<(&str, regex::Regex)>> {
-    keys.iter()
-        .map(|key| {
-            let regex = regex::Regex::new(&format!(r"\A(?:.*\.)?(?:{key})\z")).map_err(|e| {
-                Error::Unsupported(format!("unsupported PEFT override regex `{key}`: {e}"))
-            })?;
-            Ok((key.as_str(), regex))
-        })
-        .collect()
-}
-
-pub(super) fn pattern_override<T: Copy>(
-    rules: &[(&str, regex::Regex)],
-    values: &BTreeMap<String, T>,
-    module: &str,
-    matched: &mut BTreeSet<String>,
-) -> Option<T> {
-    let unwrapped = module.strip_prefix("base_model.model.").unwrap_or(module);
-    let mut first = None;
-    for (key, regex) in rules {
-        if regex.is_match(unwrapped) {
-            matched.insert((*key).to_owned());
-            if first.is_none() {
-                first = values.get(*key).copied();
-            }
-        }
-    }
-    first
-}
-
-fn module_regex(pattern: &str) -> Result<regex::Regex> {
-    regex::Regex::new(&format!(r"\A(?:{pattern})\z")).map_err(|e| {
-        Error::Unsupported(format!("unsupported target_modules regex `{pattern}`: {e}"))
-    })
 }
 
 /// A regex may select an allowed decoder projection AND an unsupported model module.
@@ -282,25 +220,6 @@ impl Build {
                 .is_some_and(|leaf| leaf == name)
         })
     }
-}
-
-/// Read the repository and immutable revision carried by a Hub cache snapshot path.
-fn hub_identity(folder: &Path) -> Option<(String, &str)> {
-    folder.ancestors().find_map(|revision_dir| {
-        let snapshots = revision_dir.parent()?;
-        if snapshots.file_name()? != "snapshots" {
-            return None;
-        }
-        let model_key = snapshots
-            .parent()?
-            .file_name()?
-            .to_str()?
-            .strip_prefix("models--")?;
-        Some((
-            model_key.replace("--", "/"),
-            revision_dir.file_name()?.to_str()?,
-        ))
-    })
 }
 
 pub(super) fn verify_base(

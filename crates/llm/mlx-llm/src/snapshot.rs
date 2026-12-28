@@ -517,6 +517,7 @@ pub fn write_snapshot_tier(
     quantize: Option<QuantSpec>,
     quantize_remaining: bool,
 ) -> Result<SnapshotReport> {
+    crate::config::reject_generic_glimmer(&config)?;
     let tensors: Vec<(String, Array)> = tensors.into_iter().collect();
     if quantize_remaining {
         if quantize.is_none() {
@@ -968,6 +969,7 @@ ArtifactInput,
     .map_err(|e| Error::Config(format!("read {}: {e}", config_path.display())))?;
     let mut config: Value = serde_json::from_str(&config_text)
         .map_err(|e| Error::Config(format!("parse {}: {e}", config_path.display())))?;
+    crate::config::reject_generic_glimmer(&config)?;
     // A ModelOpt NVFP4 source stores packed U8 projections plus scale companions; re-quantizing
     // those bytes as ordinary weights writes a snapshot that cannot load. Refuse before any write.
     if quantize.is_some() && core_llm::modelopt::modelopt_nvfp4(&config) != Ok(None) {

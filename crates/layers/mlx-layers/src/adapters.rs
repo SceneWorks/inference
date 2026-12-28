@@ -612,6 +612,22 @@ pub enum Adapter {
     LokrStructured { factors: LokrFactors },
 }
 
+/// Sees `a`, `h = x · A` and `b` of a LoRA product, each as the product multiplies it.
+pub(crate) type SeenOperand<'a> = &'a dyn Fn(&str, &Array);
+
+/// `x · A · B` for LoRA factors `A: [in, rank]` and `B: [rank, out]`.
+pub(crate) type LoraProduct = fn(&Array, &Array, &Array, SeenOperand<'_>) -> Result<Array>;
+
+fn lora_product(x: &Array, a: &Array, b: &Array, seen: SeenOperand<'_>) -> Result<Array> {
+    let factor = |x: &Array, name: &str, factor: &Array| {
+        seen(name, factor);
+        matmul(x, factor)
+    };
+    let h = factor(x, "a", a)?;
+    seen("h", &h);
+    Ok(factor(&h, "b", b)?)
+}
+
 impl Adapter {
     /// Evaluate only this residual's adapter-owned payload arrays.
     ///
@@ -674,8 +690,18 @@ impl Adapter {
 
     /// Evaluate this adapter's residual under a request-scoped `override_scale` (`PIPE-14`).
     pub fn residual_with_scale(&self, x: &Array, override_scale: f32) -> Result<Array> {
+        self.residual_by(x, override_scale, lora_product, &|_, _| {})
+    }
+
+    fn residual_by(
+        &self,
+        x: &Array,
+        override_scale: f32,
+        lora: LoraProduct,
+        seen: SeenOperand<'_>,
+    ) -> Result<Array> {
         let (r, scale) = match self {
-            Adapter::Lora { a, b, .. } => (matmul(&matmul(x, a)?, b)?, override_scale),
+            Adapter::Lora { a, b, .. } => (lora(x, a, b, seen)?, override_scale),
             Adapter::Lokr { delta, .. } => {
                 let d = delta.as_dtype(x.dtype())?;
                 (matmul(x, d.t())?, override_scale)
@@ -766,6 +792,7 @@ pub enum LinearBase {
     /// Descriptor-driven symmetric INT8, distinct from affine Q4/Q8.
     ConvRot(crate::convrot_int8::ConvRotLinear),
     Fp8(crate::fp8::Fp8Linear),
+    GlimmerInt4(Box<crate::glimmer_int4::Packed>),
     /// Descriptor-driven packed W4A8 (asym_w4a8_int8), distinct from both ConvRot INT8 and affine
     /// Q4/Q8: two int4 codes per stored byte, a codebook and per-group F8 scales (sc-26685).
     W4A8(crate::w4a8_int8::W4A8Linear),
@@ -809,6 +836,7 @@ impl LinearBase {
                     q.bits,
                 )?
             }
+            LinearBase::GlimmerInt4(q) => q.forward(x)?,
             LinearBase::Fp8(q) => q.forward(x)?,
             LinearBase::ConvRot(q) => q.forward(x)?,
             LinearBase::W4A8(q) => q.forward(x)?,
@@ -824,6 +852,7 @@ enum PeftPrecision {
     Base,
     FactorInput,
     FactorSum,
+    GlimmerTrainingFactorSum,
 }
 
 /// Frozen inference residuals, optional phase bindings, and ordered dense folds (`WGT-3`) for a
@@ -875,6 +904,9 @@ struct AdapterExtras {
     ordered_folds: Vec<OrderedFoldOp>,
 }
 
+#[cfg(feature = "model-inference-proof")]
+type PeftObserver = (String, fn(&str, &str, &Array));
+
 /// A linear base plus a stack of adapters, applied as `base(x) + Σ adapter.residual(x)`.
 /// Quantized-safe: the base weight is never mutated.
 #[derive(Clone)]
@@ -891,6 +923,8 @@ pub struct AdaptableLinear {
     /// `install_training_lokr`) and every family's gradient-checkpoint recompute go through this
     /// method, so the train/recompute consistency invariant is preserved by construction.
     training_residual: bool,
+    #[cfg(feature = "model-inference-proof")]
+    peft_observer: Option<PeftObserver>,
     /// Each PEFT path selects its input and accumulation dtype explicitly.
     peft_precision: PeftPrecision,
 }
@@ -921,6 +955,8 @@ impl AdaptableLinear {
             extras: None,
             active_pass: std::cell::Cell::new(0),
             training_residual: false,
+            #[cfg(feature = "model-inference-proof")]
+            peft_observer: None,
             peft_precision: PeftPrecision::Base,
         }
     }
@@ -959,6 +995,7 @@ impl AdaptableLinear {
     pub fn from_native(p: crate::NativeProjection) -> Self {
         match p {
             crate::NativeProjection::ConvRot(p) => Self::from_convrot(p),
+            crate::NativeProjection::GlimmerInt4(p) => Self::from_base(LinearBase::GlimmerInt4(p)),
             crate::NativeProjection::Fp8(p) => Self::from_base(LinearBase::Fp8(p)),
         }
     }
@@ -1044,6 +1081,19 @@ impl AdaptableLinear {
     pub fn push_peft_lora_fp32(&mut self, a: Array, b: Array, scale: f32) {
         self.peft_precision = PeftPrecision::FactorSum;
         self.push(Adapter::Lora { a, b, scale });
+    }
+
+    /// Training has FP32 master factors and requires exact FP32 products in
+    /// both directions. Ordinary PEFT serving retains its native projection.
+    pub fn push_glimmer_training_lora_fp32(&mut self, a: Array, b: Array, scale: f32) {
+        self.peft_precision = PeftPrecision::GlimmerTrainingFactorSum;
+        self.push(Adapter::Lora { a, b, scale });
+    }
+
+    /// Observe the actual factor sum operands and its final cast in a dedicated proof.
+    #[cfg(feature = "model-inference-proof")]
+    pub fn observe_peft(&mut self, key: String, observe: fn(&str, &str, &Array)) {
+        self.peft_observer = Some((key, observe));
     }
 
     /// Stack an adapter with an explicit per-pass scale schedule (`SW-6956`, `PIPE-14`).
@@ -1256,6 +1306,7 @@ impl AdaptableLinear {
                     .chain(quantized.inner.bias.value.iter()),
                 )?;
             }
+            LinearBase::GlimmerInt4(q) => q.materialize()?,
             LinearBase::Fp8(q) => q.materialize()?,
             LinearBase::ConvRot(q) => q.materialize()?,
             LinearBase::W4A8(q) => q.materialize()?,
@@ -1302,6 +1353,7 @@ impl AdaptableLinear {
             }
             LinearBase::Quantized(_)
             | LinearBase::Fp8(_)
+            | LinearBase::GlimmerInt4(_)
             | LinearBase::ConvRot(_)
             | LinearBase::W4A8(_) => Err(Error::Msg(
                 "cannot execute dense ordered adapter fold (DoRA/BoRA) on a quantized/packed \
@@ -1318,7 +1370,7 @@ impl AdaptableLinear {
                 l.weight = Param::new(merged);
                 Ok(())
             }
-            LinearBase::Fp8(_) | LinearBase::ConvRot(_) => {
+            LinearBase::Fp8(_) | LinearBase::GlimmerInt4(_) | LinearBase::ConvRot(_) => {
                 Self::validate_native_delta(&self.base_shape(), delta)?;
                 self.push(Adapter::Lokr {
                     delta: delta.clone(),
@@ -1357,6 +1409,7 @@ impl AdaptableLinear {
         let bias = match &mut self.base {
             LinearBase::Dense(l) => &mut l.bias,
             LinearBase::Quantized(q) => &mut q.inner.bias,
+            LinearBase::GlimmerInt4(_) => return Err("Glimmer INT4 bias cannot be folded".into()),
             LinearBase::Fp8(q) => {
                 let b = q.bias().ok_or("FP8 base has no bias")?;
                 q.set_bias(add(b, &delta.as_dtype(b.dtype())?)?)?;
@@ -1401,6 +1454,7 @@ impl AdaptableLinear {
         match &self.base {
             LinearBase::Dense(l) => l.bias.value.as_ref(),
             LinearBase::Quantized(q) => q.inner.bias.value.as_ref(),
+            LinearBase::GlimmerInt4(q) => q.bias(),
             LinearBase::Fp8(q) => q.bias(),
             LinearBase::ConvRot(q) => q.bias(),
             LinearBase::W4A8(q) => q.bias.as_ref(),
@@ -1438,7 +1492,10 @@ impl AdaptableLinear {
                     }
                 }
             }
-            LinearBase::ConvRot(_) | LinearBase::Fp8(_) | LinearBase::W4A8(_) => {}
+            LinearBase::ConvRot(_)
+            | LinearBase::Fp8(_)
+            | LinearBase::GlimmerInt4(_)
+            | LinearBase::W4A8(_) => {}
         }
         Ok(())
     }
@@ -1450,6 +1507,7 @@ impl AdaptableLinear {
             LinearBase::Dense(l) => Some(l.weight.value.dtype()),
             LinearBase::Quantized(_)
             | LinearBase::Fp8(_)
+            | LinearBase::GlimmerInt4(_)
             | LinearBase::ConvRot(_)
             | LinearBase::W4A8(_) => None,
         }
@@ -1461,7 +1519,10 @@ impl AdaptableLinear {
         match &self.base {
             LinearBase::Dense(l) => Some(l.weight.value.dtype()),
             LinearBase::Quantized(q) => Some(q.scales.value.dtype()),
-            LinearBase::Fp8(_) | LinearBase::ConvRot(_) | LinearBase::W4A8(_) => None,
+            LinearBase::Fp8(_)
+            | LinearBase::GlimmerInt4(_)
+            | LinearBase::ConvRot(_)
+            | LinearBase::W4A8(_) => None,
         }
     }
 
@@ -1493,7 +1554,10 @@ impl AdaptableLinear {
                     }
                 }
             }
-            LinearBase::Fp8(_) | LinearBase::ConvRot(_) | LinearBase::W4A8(_) => {}
+            LinearBase::Fp8(_)
+            | LinearBase::GlimmerInt4(_)
+            | LinearBase::ConvRot(_)
+            | LinearBase::W4A8(_) => {}
         }
         Ok(())
     }
@@ -1514,6 +1578,7 @@ impl AdaptableLinear {
             self.base,
             LinearBase::Quantized(_)
                 | LinearBase::Fp8(_)
+                | LinearBase::GlimmerInt4(_)
                 | LinearBase::ConvRot(_)
                 | LinearBase::W4A8(_)
         )
@@ -1526,6 +1591,7 @@ impl AdaptableLinear {
             LinearBase::Dense(l) => Some((&l.weight.value, l.bias.value.as_ref())),
             LinearBase::Quantized(_)
             | LinearBase::Fp8(_)
+            | LinearBase::GlimmerInt4(_)
             | LinearBase::ConvRot(_)
             | LinearBase::W4A8(_) => None,
         }
@@ -1548,6 +1614,7 @@ impl AdaptableLinear {
             )),
             LinearBase::Dense(_)
             | LinearBase::Fp8(_)
+            | LinearBase::GlimmerInt4(_)
             | LinearBase::ConvRot(_)
             | LinearBase::W4A8(_) => None,
         }
@@ -1563,6 +1630,7 @@ impl AdaptableLinear {
                 .into_iter()
                 .chain(q.inner.bias.value.iter())
                 .collect(),
+            LinearBase::GlimmerInt4(p) => p.base_arrays(),
             LinearBase::Fp8(p) => [p.codes(), p.scales(), p.input_scale()]
                 .into_iter()
                 .chain(p.bias())
@@ -1588,6 +1656,7 @@ impl AdaptableLinear {
                 let s = q.scales.value.shape();
                 vec![s[0], s[1] * q.group_size]
             }
+            LinearBase::GlimmerInt4(q) => q.shape().to_vec(),
             LinearBase::Fp8(q) => q.shape().to_vec(),
             LinearBase::ConvRot(q) => vec![
                 q.descriptor().out_features as i32,
@@ -1605,7 +1674,10 @@ impl AdaptableLinear {
     /// forward-time residuals over the (now quantized) base, so they are unaffected — this is
     /// why the base is never fused: fusing would force re-quantization on every adapter swap.
     pub fn quantize(&mut self, bits: i32, group_size: Option<i32>) -> Result<()> {
-        if matches!(self.base, LinearBase::ConvRot(_) | LinearBase::Fp8(_)) {
+        if matches!(
+            self.base,
+            LinearBase::ConvRot(_) | LinearBase::Fp8(_) | LinearBase::GlimmerInt4(_)
+        ) {
             return Err(
                 "native checkpoint projection refuses reinterpretation or re-quantization as affine Q4/Q8".into(),
             );
@@ -1740,8 +1812,19 @@ impl AdaptableLinear {
     pub(crate) fn apply_adapters_with_scales(
         &self,
         x: &Array,
+        out: Array,
+        scales: Option<&ScaleContext<'_>>,
+    ) -> Result<Array> {
+        self.apply_adapters_by(x, out, scales, lora_product)
+    }
+
+    /// [`Self::apply_adapters_with_scales`] with another kernel for the two products of a LoRA.
+    pub(crate) fn apply_adapters_by(
+        &self,
+        x: &Array,
         mut out: Array,
         scales: Option<&ScaleContext<'_>>,
+        lora: LoraProduct,
     ) -> Result<Array> {
         let base_dtype = out.dtype();
         let pass = scales.map_or_else(|| self.active_pass.get(), |ctx| ctx.pass);
@@ -1786,10 +1869,29 @@ impl AdaptableLinear {
                 None => adapter.default_scale(),
             };
             let eff_scale = scales.map_or(base_scale, |ctx| ctx.scale_for(idx, base_scale));
-            out = self.accumulate_residual(x, out, adapter, eff_scale)?;
+            out = self.accumulate_residual(x, out, adapter, eff_scale, lora)?;
         }
-        if self.peft_precision == PeftPrecision::FactorSum {
-            return Ok(out.as_dtype(base_dtype)?);
+        self.finish_adapters(out, base_dtype)
+    }
+
+    /// Replay an installed residual on an observed base without changing the
+    /// installed precision or exposing the factors to the proof.
+    #[cfg(feature = "model-inference-proof")]
+    pub fn proof_residual(&self, x: &Array, base: Array) -> Result<Array> {
+        self.apply_adapters_with_scales(x, base, None)
+    }
+
+    fn finish_adapters(&self, out: Array, base_dtype: Dtype) -> Result<Array> {
+        if matches!(
+            self.peft_precision,
+            PeftPrecision::FactorSum | PeftPrecision::GlimmerTrainingFactorSum
+        ) {
+            let result = out.as_dtype(base_dtype)?;
+            #[cfg(feature = "model-inference-proof")]
+            if let Some((key, observe)) = &self.peft_observer {
+                observe(key, "adapted", &result);
+            }
+            return Ok(result);
         }
         Ok(out)
     }
@@ -1800,6 +1902,7 @@ impl AdaptableLinear {
         out: Array,
         adapter: &Adapter,
         scale: f32,
+        lora: LoraProduct,
     ) -> Result<Array> {
         if self.training_residual {
             return Ok(add(&out, &adapter.residual_with_scale(x, scale)?)?);
@@ -1809,21 +1912,47 @@ impl AdaptableLinear {
         }
         let casted;
         let adapter_x = match (self.peft_precision, adapter) {
-            (PeftPrecision::FactorInput | PeftPrecision::FactorSum, Adapter::Lora { a, .. })
-                if x.dtype() != a.dtype() =>
-            {
+            (
+                PeftPrecision::FactorInput
+                | PeftPrecision::FactorSum
+                | PeftPrecision::GlimmerTrainingFactorSum,
+                Adapter::Lora { a, .. },
+            ) if x.dtype() != a.dtype() => {
                 casted = x.as_dtype(a.dtype())?;
                 &casted
             }
             _ => x,
         };
-        let residual = adapter.residual_with_scale(adapter_x, scale)?;
-        let residual =
-            if self.peft_precision == PeftPrecision::FactorSum || residual.dtype() == out.dtype() {
-                residual
-            } else {
-                residual.as_dtype(out.dtype())?
+        let residual = if self.peft_precision == PeftPrecision::GlimmerTrainingFactorSum {
+            let Adapter::Lora { a, b, .. } = adapter else {
+                return Err(Error::Msg(
+                    "Glimmer training requires original FP32 LoRA factors".into(),
+                ));
             };
+            crate::strict_training::lora_residual(adapter_x, a, b, scale)?
+        } else {
+            adapter.residual_by(adapter_x, scale, lora, &|_plane, _data| {
+                #[cfg(feature = "model-inference-proof")]
+                if let Some((key, observe)) = &self.peft_observer {
+                    observe(key, _plane, _data);
+                }
+            })?
+        };
+        let residual = if matches!(
+            self.peft_precision,
+            PeftPrecision::FactorSum | PeftPrecision::GlimmerTrainingFactorSum
+        ) || residual.dtype() == out.dtype()
+        {
+            residual
+        } else {
+            residual.as_dtype(out.dtype())?
+        };
+        #[cfg(feature = "model-inference-proof")]
+        if let Some((key, observe)) = &self.peft_observer {
+            observe(key, "input", x);
+            observe(key, "base", &out);
+            observe(key, "residual", &residual);
+        }
         Ok(add(&out, &residual)?)
     }
 
@@ -1843,12 +1972,10 @@ impl AdaptableLinear {
         let base_dtype = out.dtype();
         for index in selected_adapter_indices(self.phase_bindings(), selection) {
             let adapter = &self.adapters[index];
-            out = self.accumulate_residual(x, out, adapter, adapter.default_scale())?;
+            let scale = adapter.default_scale();
+            out = self.accumulate_residual(x, out, adapter, scale, lora_product)?;
         }
-        if self.peft_precision == PeftPrecision::FactorSum {
-            return Ok(out.as_dtype(base_dtype)?);
-        }
-        Ok(out)
+        self.finish_adapters(out, base_dtype)
     }
 
     pub fn forward(&self, x: &Array) -> Result<Array> {
@@ -1911,6 +2038,7 @@ impl AdaptableLinear {
             }
             LinearBase::Quantized(_)
             | LinearBase::Fp8(_)
+            | LinearBase::GlimmerInt4(_)
             | LinearBase::ConvRot(_)
             | LinearBase::W4A8(_) => self.base.forward(x)?,
         };
@@ -2592,6 +2720,44 @@ mod tests {
             [3, 0, 1, 3, 2],
         );
         assert!(selected_adapter_indices(&bindings, &[]).next().is_none());
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    #[test]
+    fn a_proof_sees_the_factors_that_both_lora_products_multiply() {
+        type Seen = Vec<(String, Array)>;
+        thread_local! {
+            static SEEN: std::cell::RefCell<Seen> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        fn observe(_: &str, plane: &str, data: &Array) {
+            SEEN.with_borrow_mut(|seen| seen.push((plane.to_owned(), data.clone())));
+        }
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let filled = |shape: &[i32], step: f32| {
+                let count = shape.iter().product::<i32>();
+                let values: Vec<f32> = (1..=count).map(|i| i as f32 * step).collect();
+                Array::from_slice(&values, shape)
+            };
+            let half = |t: Array| t.as_dtype(Dtype::Bfloat16).unwrap();
+            let (a, b) = (filled(&[8, 2], 0.1), filled(&[2, 16], 0.01));
+            let weight = half(filled(&[16, 8], 0.01));
+            let mut linear = AdaptableLinear::dense(weight, None);
+            linear.push_peft_lora_fp32(a.clone(), b.clone(), 1.5);
+            linear.observe_peft("target".into(), observe);
+            let prompt = half(filled(&[1, 3, 8], 0.1));
+            linear.forward(&prompt).unwrap();
+            let adapted = crate::Projection::Adapted(Box::new(linear));
+            let row = half(filled(&[1, 1, 8], 0.1));
+            crate::block_gemv::projection(&adapted, &row).unwrap();
+            let seen = SEEN.take();
+            let planes = ["a", "h", "b", "input", "base", "residual", "adapted"];
+            let names: Vec<_> = seen.iter().map(|(plane, _)| plane.as_str()).collect();
+            assert_eq!(names, [planes, planes].concat());
+            for (at, factor) in [(0, &a), (2, &b), (7, &a.t()), (9, &b.t())] {
+                assert_eq!(seen[at].1.dtype(), Dtype::Float32);
+                assert!(seen[at].1.array_eq(factor, false).unwrap().item::<bool>());
+            }
+        });
     }
 
     #[test]

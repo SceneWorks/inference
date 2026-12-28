@@ -1,0 +1,8 @@
+{
+  "peft_output_dir": "adapter",
+  "resume_output_dir": "resume",
+  "resume_from": null,
+  "checkpoint_every_steps": 1,
+  "export_dtype": "F32",
+  "initial_policy_version": "glimmer-fixture-v1"
+}

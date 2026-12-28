@@ -1705,6 +1705,7 @@ fn tiny_31b_assistant_auto_fallback_without_draft_and_oom_withdrawal_policy() {
 
     // Request OOM triggers clean `withdraws_auto_draft_model` + second resolution without DraftModel.
     let oom_err = CoreError::RequestResourceExhausted(core_llm::RequestResourceExhausted {
+        mid_request: false,
         prompt_tokens: 64,
         max_new_tokens: 32,
         max_context_tokens: 4096,

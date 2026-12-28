@@ -47,6 +47,12 @@ pub mod decode;
 pub mod device;
 pub mod error;
 pub mod gguf;
+#[cfg(all(test, feature = "model-inference-proof"))]
+mod glimmer_parity;
+#[cfg(all(test, feature = "model-inference-proof"))]
+mod glimmer_phases;
+#[cfg(test)]
+mod glimmer_witness;
 pub mod image;
 pub mod llava;
 pub mod modelopt;
@@ -88,6 +94,7 @@ pub use decode::{
 pub use device::{compute_dtype, decode_backend, decode_defaults, select_device};
 pub use error::{Error, Result};
 pub use llava::{LlavaConfig, LlavaModel, LlavaProvider};
+pub use models::llama::glimmer_training;
 pub use models::{
     qwen_training, CausalLm, DeepStackFeatures, Qwen25VisionConfig, Qwen25VisionModel,
     Qwen35VisionConfig, Qwen35VisionModel, Qwen35VisionOutput, Qwen35VisionWeights, TapOutput,

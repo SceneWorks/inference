@@ -291,6 +291,7 @@ pub fn check_streaming(p: &dyn TextLlm, profile: &TextLlmProfile) -> Result<(), 
     let mut indices = Vec::new();
     let mut streamed = String::new();
     let mut streamed_thinking = String::new();
+    let mut streamed_commentary = String::new();
     let mut done: Option<(FinishReason, u32)> = None;
     let out = p
         .generate(&req, &mut |ev| match ev {
@@ -303,6 +304,7 @@ pub fn check_streaming(p: &dyn TextLlm, profile: &TextLlmProfile) -> Result<(), 
             } => {
                 indices.push(index);
                 match channel {
+                    Channel::Commentary => streamed_commentary.push_str(&text),
                     Channel::Thinking => streamed_thinking.push_str(&text),
                     Channel::Content => streamed.push_str(&text),
                 }
@@ -355,6 +357,11 @@ pub fn check_streaming(p: &dyn TextLlm, profile: &TextLlmProfile) -> Result<(), 
     if streamed != out.text {
         return Err(format!(
             "check_streaming[{id}]: streamed Content-channel deltas do not reconstruct output.text"
+        ));
+    }
+    if streamed_commentary != out.commentary.as_deref().unwrap_or_default() {
+        return Err(format!(
+            "check_streaming[{id}]: commentary deltas differ from output.commentary"
         ));
     }
     if streamed_thinking != out.thinking.clone().unwrap_or_default() {
@@ -539,7 +546,8 @@ pub fn check_video(p: &dyn TextLlm, profile: &TextLlmProfile) -> Result<(), Stri
 /// `output.thinking`, and produces **no** reasoning for a no-think (Disabled) request.
 pub fn check_thinking(p: &dyn TextLlm, profile: &TextLlmProfile) -> Result<(), String> {
     let id = p.descriptor().id.clone();
-    let supports = p.descriptor().capabilities.supports_thinking;
+    let always_on = p.descriptor().capabilities.always_on_reasoning;
+    let supports = p.descriptor().capabilities.supports_thinking || always_on;
     let with_mode = |mode: ThinkingMode| {
         let mut r = profile.greedy_request();
         r.thinking = mode;
@@ -572,12 +580,20 @@ pub fn check_thinking(p: &dyn TextLlm, profile: &TextLlmProfile) -> Result<(), S
         return Ok(());
     }
 
-    // Thinking-capable: every mode validates.
+    // Every supported mode validates.
     for mode in [
         ThinkingMode::Auto,
         ThinkingMode::Enabled,
         ThinkingMode::Disabled,
     ] {
+        if mode == ThinkingMode::Disabled && always_on {
+            if p.validate(&with_mode(mode)).is_ok() {
+                return Err(format!(
+                    "check_thinking[{id}]: mandatory reasoning can be disabled"
+                ));
+            }
+            continue;
+        }
         p.validate(&with_mode(mode)).map_err(|e| {
             format!("check_thinking[{id}]: thinking provider rejected {mode:?}: {e}")
         })?;
@@ -587,10 +603,12 @@ pub fn check_thinking(p: &dyn TextLlm, profile: &TextLlmProfile) -> Result<(), S
     // the model decides whether to reason; this asserts consistency, not that it reasons.
     let mut content = String::new();
     let mut thinking = String::new();
+    let mut commentary = String::new();
     let out = p
         .generate(&with_mode(ThinkingMode::Auto), &mut |ev| {
             if let StreamEvent::Token { text, channel, .. } = ev {
                 match channel {
+                    Channel::Commentary => commentary.push_str(&text),
                     Channel::Thinking => thinking.push_str(&text),
                     Channel::Content => content.push_str(&text),
                 }
@@ -608,6 +626,14 @@ pub fn check_thinking(p: &dyn TextLlm, profile: &TextLlmProfile) -> Result<(), S
         ));
     }
 
+    if commentary != out.commentary.as_deref().unwrap_or_default() {
+        return Err(format!(
+            "check_thinking[{id}]: commentary deltas differ from output.commentary"
+        ));
+    }
+    if always_on {
+        return Ok(());
+    }
     // No-think: a Disabled request must produce no reasoning at all.
     let mut saw_thinking = false;
     let nout = p

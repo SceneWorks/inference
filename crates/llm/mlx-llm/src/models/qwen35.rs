@@ -445,11 +445,7 @@ impl Qwen35Config {
             } else {
                 1
             };
-            let row = target
-                .in_features
-                .checked_add(target.rank as usize)?
-                .checked_add(target.out_features.checked_mul(3)?)?;
-            let bytes = u64::try_from(row.checked_mul(4)?.checked_mul(slots)?).ok()?;
+            let bytes = crate::load_memory::adapter_row_bytes(target)?.checked_mul(slots as u64)?;
             let total = layers.get_mut(target.layer)?;
             *total = total.checked_add(bytes)?;
         }
@@ -3545,23 +3541,6 @@ impl Qwen35Model {
                 .map_err(|_| Error::Config("LoRA in_features overflows i32".into()))?;
             let out_features = i32::try_from(item.out_features)
                 .map_err(|_| Error::Config("LoRA out_features overflows i32".into()))?;
-            let expected_dtype = match item.dtype {
-                core_llm::adapter::SafetensorsDType::F32 => Dtype::Float32,
-                core_llm::adapter::SafetensorsDType::BF16 => Dtype::Bfloat16,
-                core_llm::adapter::SafetensorsDType::F16 => Dtype::Float16,
-            };
-            let lora_a = weights.require(&item.lora_a_key)?;
-            let lora_b = weights.require(&item.lora_b_key)?;
-            if lora_a.dtype() != expected_dtype || lora_b.dtype() != expected_dtype {
-                return Err(Error::Config(format!(
-                    "adapter tensor dtype mismatch on layer {} `{}`: expected {:?}, got A={:?} B={:?}",
-                    item.layer,
-                    item.projection.peft_suffix(),
-                    expected_dtype,
-                    lora_a.dtype(),
-                    lora_b.dtype()
-                )));
-            }
             use core_llm::adapter::QwenLoraProjection::{MlpExpertsDownProj, MlpExpertsGateUpProj};
             let routed = matches!(item.projection, MlpExpertsGateUpProj | MlpExpertsDownProj);
             let experts = if routed {
@@ -3570,20 +3549,8 @@ impl Qwen35Model {
             } else {
                 1
             };
-            let packed_rank = rank
-                .checked_mul(experts)
-                .ok_or_else(|| Error::Config("packed LoRA rank overflow".into()))?;
-            if lora_a.shape() != [packed_rank, in_features]
-                || lora_b.shape() != [out_features, packed_rank]
-            {
-                return Err(Error::Config(format!(
-                    "adapter tensor shapes disagree with contract on layer {} `{}`: A={:?} B={:?}",
-                    item.layer,
-                    item.projection.peft_suffix(),
-                    lora_a.shape(),
-                    lora_b.shape()
-                )));
-            }
+            let (lora_a, lora_b) =
+                weights.peft_pair(item, item.projection.peft_suffix(), experts)?;
             let base_shape = layers[item.layer].validate_adapter_target(item.projection)?;
             if base_shape != [out_features, in_features] {
                 return Err(Error::Config(format!(

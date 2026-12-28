@@ -1,10 +1,13 @@
-//! Native LoRA training job specification, Qwen4/Qwen3.8 serving-target validation, and
+//! Native LoRA training job specification, serving-target validation, and
 //! deterministic job identity digests (`sceneworks.llm_lora_job.v1`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::adapter::{
+    glimmer::{Projection as GlimmerProjection, Variant},
+    peft::{Geometry, Projection},
+};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 use crate::adapter::{normalize_model_id, PeftLoraConfig, QwenAdapterGeometry, QwenLoraProjection};
 
@@ -17,7 +20,7 @@ use super::{
     ROLLOUT_INTERCHANGE_SCHEMA_VERSION,
 };
 
-/// Training objective supported by native Qwen4 / Qwen3.8 LoRA jobs.
+/// Training objective supported by native LoRA jobs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrainingObjectiveKind {
@@ -65,6 +68,19 @@ impl TrainingBaseSpec {
         }
     }
 
+    /// Exact Glimmer 1.5 BF16 source, also used by the serving verifier.
+    pub fn official_glimmer() -> Self {
+        let tier = crate::glimmer::Tier::Bf16;
+        Self {
+            family: TrainingBaseFamily::Glimmer,
+            repo_id: tier.repository().into(),
+            revision: tier.revision().into(),
+            config_sha256: super::sha256_bytes_hex(include_bytes!("../glimmer/config.json")),
+            build_dtype: "bf16".into(),
+            proof_base: false,
+        }
+    }
+
     /// Validate base dtype (`bf16` only), non-empty identifiers, SHA-256 format, and official
     /// Qwen4 / Qwen3.8 pins when `proof_base == false`.
     pub fn validate(&self) -> Result<(), TrainingContractError> {
@@ -80,8 +96,11 @@ impl TrainingBaseSpec {
         let rev = require_non_empty("base.revision", &self.revision)?;
         let cfg_sha = normalize_sha256_hex("base.config_sha256", &self.config_sha256)?;
 
-        if !self.proof_base {
+        if !self.proof_base || self.family == TrainingBaseFamily::Glimmer {
             let (expected_repo, expected_rev, expected_cfg) = match self.family {
+                TrainingBaseFamily::Glimmer => {
+                    return self.check_compatible(&Self::official_glimmer())
+                }
                 TrainingBaseFamily::Qwen4Moe => (
                     QWEN4_OFFICIAL_BASE_REPO,
                     QWEN4_OFFICIAL_BASE_REVISION,
@@ -121,6 +140,28 @@ impl TrainingBaseSpec {
         Ok(())
     }
 
+    /// Confirm the actual sealed model is the requested, unquantized Glimmer base.
+    pub fn validate_against_glimmer(
+        &self,
+        base: &crate::adapter::glimmer::Base,
+    ) -> Result<(), TrainingContractError> {
+        self.check_compatible(&Self::official_glimmer())?;
+        if base.variant() != Variant::Bf16
+            || base.repository() != crate::glimmer::Tier::Bf16.repository()
+            || base.revision() != self.revision.trim()
+            || base.config_sha256()
+                != normalize_sha256_hex("base.config_sha256", &self.config_sha256)?
+        {
+            return Err(TrainingContractError::InvalidBaseSpec {
+                reason: "expected the exact Glimmer BF16 training checkpoint".into(),
+            });
+        }
+        base.ensure_unchanged()
+            .map_err(|e| TrainingContractError::InvalidBaseSpec {
+                reason: e.to_string(),
+            })
+    }
+
     /// Cross-check this base spec against a loaded `config.json` geometry and its SHA-256.
     pub fn validate_against_geometry(
         &self,
@@ -137,6 +178,11 @@ impl TrainingBaseSpec {
             });
         }
         match self.family {
+            TrainingBaseFamily::Glimmer => {
+                return Err(TrainingContractError::InvalidBaseSpec {
+                    reason: "Glimmer requires a verified BF16 base, not Qwen geometry".into(),
+                })
+            }
             TrainingBaseFamily::Qwen4Moe => {
                 if geometry.num_experts == 0 || geometry.model_type != "qwen4_moe_text" {
                     return Err(TrainingContractError::ConflictingBaseIdentity {
@@ -227,6 +273,17 @@ impl LoraTrainingSpec {
     /// Validate rank, alpha, patterns, and every declared `target_modules` / `target_parameters`
     /// entry against the serving contract for `family`.
     pub fn validate(&self, family: TrainingBaseFamily) -> Result<(), TrainingContractError> {
+        if family == TrainingBaseFamily::Glimmer {
+            self.resolve_glimmer_target_specs().map(|_| ())
+        } else {
+            self.validate_fields(family)
+        }
+    }
+
+    pub(super) fn validate_fields(
+        &self,
+        family: TrainingBaseFamily,
+    ) -> Result<(), TrainingContractError> {
         if self.rank == 0 {
             return Err(TrainingContractError::InvalidLoraSpec {
                 reason: "lora.rank must be >= 1".to_string(),
@@ -290,13 +347,14 @@ impl LoraTrainingSpec {
         }
 
         match family {
-            TrainingBaseFamily::Qwen38Dense => {
+            TrainingBaseFamily::Glimmer | TrainingBaseFamily::Qwen38Dense => {
                 if let Some(first) = self.target_parameters.first() {
                     return Err(TrainingContractError::UnsupportedLoraTarget {
                         family,
                         target: first.clone(),
-                        reason: "dense Qwen3.8 does not support fused expert target_parameters"
-                            .to_string(),
+                        reason: format!(
+                            "{family:?} does not support fused expert target_parameters"
+                        ),
                     });
                 }
             }
@@ -353,12 +411,12 @@ impl LoraTrainingSpec {
     }
 }
 
-/// One resolved `(layer, QwenLoraProjection)` training target with canonical PEFT 0.22 keys,
+/// One resolved `(layer, projection)` training target with canonical PEFT 0.22 keys,
 /// per-target `rank`/`alpha`/`scale`, and exact projection shapes.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ResolvedTrainingTarget {
+pub struct ResolvedTrainingTarget<P = QwenLoraProjection> {
     pub layer: usize,
-    pub projection: QwenLoraProjection,
+    pub projection: P,
     pub rank: u32,
     pub alpha: f64,
     pub scale: f64,
@@ -371,32 +429,18 @@ pub struct ResolvedTrainingTarget {
 }
 
 impl LoraTrainingSpec {
-    fn to_peft_config(
+    /// Resolve the pinned BF16 training map with the same PEFT 0.22 config,
+    /// matching rules, shapes and keys as serving and export.
+    pub fn resolve_glimmer_target_specs(
         &self,
-        family: TrainingBaseFamily,
-    ) -> Result<(PeftLoraConfig, Self), TrainingContractError> {
-        self.validate(family)?;
-        let normalized = self.normalized();
-        let is_qwen4 = matches!(family, TrainingBaseFamily::Qwen4Moe);
-        let peft_json = json!({
-            "peft_type": "LORA",
-            "task_type": "CAUSAL_LM",
-            "base_model_name_or_path": if is_qwen4 { QWEN4_OFFICIAL_BASE_REPO } else { QWEN38_OFFICIAL_BASE_REPO },
-            "r": normalized.rank,
-            "lora_alpha": normalized.alpha,
-            "use_rslora": normalized.use_rslora,
-            "bias": "none",
-            "target_modules": normalized.target_modules,
-            "target_parameters": if is_qwen4 { json!(normalized.target_parameters) } else { json!([]) },
-            "rank_pattern": normalized.rank_pattern,
-            "alpha_pattern": normalized.alpha_pattern,
-        });
-        let cfg = PeftLoraConfig::parse_for_family(&peft_json, is_qwen4).map_err(|e| {
-            TrainingContractError::InvalidLoraSpec {
-                reason: e.to_string(),
-            }
-        })?;
-        Ok((cfg, normalized))
+    ) -> Result<Vec<ResolvedTrainingTarget<GlimmerProjection>>, TrainingContractError> {
+        let tier = Variant::Bf16.origin();
+        self.resolve_specs(
+            TrainingBaseFamily::Glimmer,
+            &Variant::Bf16,
+            tier.repository(),
+            Some(tier.revision()),
+        )
     }
 
     /// Resolve exact `(layer, QwenLoraProjection)` pairs using the exact same serving target
@@ -419,7 +463,15 @@ impl LoraTrainingSpec {
         family: TrainingBaseFamily,
         geometry: &QwenAdapterGeometry,
     ) -> Result<Vec<ResolvedTrainingTarget>, TrainingContractError> {
-        let (cfg, normalized) = self.to_peft_config(family)?;
+        let repo = match family {
+            TrainingBaseFamily::Glimmer => {
+                return Err(TrainingContractError::InvalidLoraSpec {
+                    reason: "Glimmer requires resolve_glimmer_target_specs".into(),
+                })
+            }
+            TrainingBaseFamily::Qwen4Moe => QWEN4_OFFICIAL_BASE_REPO,
+            TrainingBaseFamily::Qwen38Dense => QWEN38_OFFICIAL_BASE_REPO,
+        };
         let is_qwen4 = matches!(family, TrainingBaseFamily::Qwen4Moe);
         if is_qwen4 && geometry.num_experts == 0 {
             return Err(TrainingContractError::InvalidLoraSpec {
@@ -434,7 +486,26 @@ impl LoraTrainingSpec {
                     .to_string(),
             });
         }
-        let declared = crate::adapter::qwen4::declared_targets(geometry, &cfg).map_err(|e| {
+        self.resolve_specs(family, geometry, repo, None)
+    }
+
+    fn resolve_specs<G: Geometry>(
+        &self,
+        family: TrainingBaseFamily,
+        geometry: &G,
+        repo: &str,
+        revision: Option<&str>,
+    ) -> Result<Vec<ResolvedTrainingTarget<G::Target>>, TrainingContractError> {
+        self.validate_fields(family)?;
+        let normalized = self.normalized();
+        let config =
+            super::peft_export::adapter_config(geometry.family(), repo, revision, &normalized);
+        let cfg = PeftLoraConfig::parse(&config, Some(geometry.family())).map_err(|e| {
+            TrainingContractError::InvalidLoraSpec {
+                reason: e.to_string(),
+            }
+        })?;
+        let declared = geometry.declared_targets(&cfg).map_err(|e| {
             TrainingContractError::UnsupportedLoraTarget {
                 family,
                 target: format!(
@@ -445,7 +516,7 @@ impl LoraTrainingSpec {
             }
         })?;
         let rank_alpha = cfg
-            .resolve_rank_and_alpha_for_targets(is_qwen4, &declared)
+            .resolve_rank_and_alpha_for_targets(geometry.family().regex(), &declared)
             .map_err(|e| TrainingContractError::InvalidLoraSpec {
                 reason: e.to_string(),
             })?;
@@ -455,13 +526,13 @@ impl LoraTrainingSpec {
             let (rank, alpha) = rank_alpha[&(layer, projection)];
             let scale = crate::adapter::lora_scale(alpha, rank, cfg.use_rslora);
             let (out_features, in_features) =
-                projection.projection_shape(geometry).map_err(|e| {
-                    TrainingContractError::InvalidLoraSpec {
+                geometry
+                    .shape(projection)
+                    .map_err(|e| TrainingContractError::InvalidLoraSpec {
                         reason: e.to_string(),
-                    }
-                })?;
+                    })?;
             let num_experts = if projection.is_expert_parameter() {
-                geometry.num_experts
+                geometry.num_experts()
             } else {
                 1
             };
@@ -471,7 +542,7 @@ impl LoraTrainingSpec {
                 }
             })?;
             let (lora_a_key, lora_b_key) =
-                super::peft_export::peft_tensor_keys(layer, projection, &declared);
+                super::peft_export::tensor_keys(layer, projection, &declared);
             out.push(ResolvedTrainingTarget {
                 layer,
                 projection,
@@ -551,6 +622,8 @@ fn validate_module_target_name(
         });
     }
     match family {
+        // Glimmer resolves the complete list against the publisher module tree.
+        TrainingBaseFamily::Glimmer => Ok(()),
         TrainingBaseFamily::Qwen38Dense => {
             if QwenLoraProjection::from_target_name(name).is_none() {
                 return Err(TrainingContractError::UnsupportedLoraTarget {
@@ -725,7 +798,7 @@ impl GrpoSpec {
     }
 }
 
-/// Complete native Qwen4 / Qwen3.8 LoRA training job specification (`sceneworks.llm_lora_job.v1`).
+/// Complete native LoRA training job specification (`sceneworks.llm_lora_job.v1`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NativeTrainingJobSpec {
     pub schema_version: String,
@@ -770,6 +843,14 @@ impl NativeTrainingJobSpec {
         self.base.validate()?;
         self.lora.validate(self.base.family)?;
         self.template.validate()?;
+        if self.base.family == TrainingBaseFamily::Glimmer {
+            self.template.glimmer_date()?;
+            if self.max_seq_len > crate::glimmer::MAX_POSITION_EMBEDDINGS {
+                return Err(TrainingContractError::InvalidJobSpec {
+                    reason: "max_seq_len exceeds Glimmer position limit".into(),
+                });
+            }
+        }
         normalize_sha256_hex("dataset_digest", &self.dataset_digest)?;
         if self.interchange_schema_version != ROLLOUT_INTERCHANGE_SCHEMA_VERSION {
             return Err(TrainingContractError::SchemaVersionMismatch {

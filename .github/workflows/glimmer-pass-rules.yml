@@ -1,0 +1,184 @@
+name: Glimmer v3 pass rule references
+
+# Dedicated manual reference campaigns of the locked v3 pass rules (SW-7687) through the registered real-weights
+# workflow. Only its explicit workflow_dispatch profile can authorize this call.
+on:
+  workflow_call:
+    inputs:
+      request:
+        description: 'Exact glimmer-pass-rules JSON: source, GPU0 or GPU1, kind, build, mode, input and the sealed reference coordinates'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+# Runner queues and the shared CUDA lease govern admission; do not replace queued proofs.
+jobs:
+  plan:
+    name: Validate campaign metadata (no model execution)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      runner: ${{ steps.plan.outputs.runner }}
+      sha256: ${{ steps.plan.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: '0.12.3'
+          enable-cache: false
+      - name: Validate source, exact reference, ancestry and resource policy
+        id: plan
+        shell: bash
+        env:
+          MODEL_PROOF_REQUEST: ${{ inputs.request }}
+        run: |
+          uv python install 3.12.10 --managed-python --no-bin --no-config
+          PYTHON="$(uv python find 3.12.10 --managed-python --no-project --no-config)"
+          "$PYTHON" -c 'import sys; assert sys.version_info[:3] == (3,12,10), sys.version'
+          "$PYTHON" -I scripts/ci/glimmer_pass_rules_reference.py --plan --request-env MODEL_PROOF_REQUEST --expected-sha "$GITHUB_SHA" > "$RUNNER_TEMP/glimmer-pass-rules-plan.json"
+          "$PYTHON" -I - <<'PYTHON'
+          import hashlib, json, os
+          from pathlib import Path
+          plan = json.loads((Path(os.environ['RUNNER_TEMP']) / 'glimmer-pass-rules-plan.json').read_bytes())
+          canonical = (json.dumps(plan, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n').encode('utf-8')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              print('runner=' + json.dumps(plan['runner'], separators=(',', ':')), file=output)
+              print('sha256=' + hashlib.sha256(canonical).hexdigest(), file=output)
+          PYTHON
+
+  reference:
+    name: Reference campaign on the selected registered CUDA card
+    needs: plan
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ${{ fromJSON(needs.plan.outputs.runner) }}
+    timeout-minutes: 330
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GLIMMER_PASS_RULES_CWD: ${{ format('glimmer-pass-rules-src-{0}-{1}', github.run_id, github.run_attempt) }}
+    steps:
+      - name: Select Git Bash on Windows
+        shell: cmd
+        run: |
+          if not exist "C:\Program Files\Git\bin\bash.exe" exit /b 1
+          echo C:\Program Files\Git\bin>>"%GITHUB_PATH%"
+      - name: Create an isolated run-attempt checkout directory
+        shell: bash
+        run: mkdir -- "$GLIMMER_PASS_RULES_CWD"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          path: ${{ env.GLIMMER_PASS_RULES_CWD }}
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: '0.12.3'
+          enable-cache: false
+      - name: Install reviewed CPython 3.12 on Windows
+        shell: cmd
+        working-directory: ${{ env.GLIMMER_PASS_RULES_CWD }}
+        run: call scripts\ci\real-weights\candle-llm\install-reviewed-cpython-3-12.cmd
+      - name: Rerun the sealed reference, its variants and controls under the selected physical CUDA lease
+        id: campaign
+        shell: cmd
+        working-directory: ${{ env.GLIMMER_PASS_RULES_CWD }}
+        env:
+          MODEL_PROOF_REQUEST: ${{ inputs.request }}
+          GLIMMER_PASS_RULES_PLAN_SHA256: ${{ needs.plan.outputs.sha256 }}
+          MODEL_PROOF_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set "VENV=%RUNNER_TEMP%\glimmer-pass-rules-venv-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
+          set "PYTHON=%VENV%\Scripts\python.exe"
+          uv venv --no-config --python "%REVIEWED_PYTHON%" "%VENV%" || exit /b 1
+          uv pip install --no-config --index https://download.pytorch.org/whl/cu130 --index-strategy unsafe-first-match --only-binary=:all: --require-hashes --python "%PYTHON%" -r .github/requirements/real-weights-sensenova-loop-reference-windows-x64-py312.txt || exit /b 1
+          "%PYTHON%" -I scripts\ci\glimmer_pass_rules_reference.py --execute --request-env MODEL_PROOF_REQUEST --expected-sha "%GITHUB_SHA%"
+      - name: Retain an incomplete campaign separately
+        if: failure() && steps.campaign.outputs.complete != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-pass-rules-diagnostic-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-pass-rules-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+      # A campaign that fails its validation fails this job and still publishes every number. The raw rows stay on the
+      # runner until both uploads are verified. An `upload_only` request sends the finished files again and computes
+      # nothing, and a `report_only` request repeats everything after the child.
+      - name: Publish the sealed limits, every score and the S and V0 rows
+        id: main1
+        if: (success() || failure()) && steps.campaign.outputs.complete == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-pass-rules-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-pass-rules-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+      - name: Publish the sealed limits, every score and the S and V0 rows (try 2)
+        id: main2
+        if: (success() || failure()) && steps.campaign.outputs.complete == 'true' && steps.main1.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-pass-rules-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-pass-rules-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          overwrite: true
+      - name: Publish the sealed limits, every score and the S and V0 rows (try 3)
+        id: main3
+        if: (success() || failure()) && steps.campaign.outputs.complete == 'true' && steps.main2.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-pass-rules-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-pass-rules-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          overwrite: true
+      - name: Publish the raw rows of the controls and the first eight seeds of each set
+        id: rows1
+        if: (success() || failure()) && steps.campaign.outputs.complete == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-pass-rules-rows-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-pass-rules-rows-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+      - name: Publish the raw rows of the controls and the first eight seeds of each set (try 2)
+        id: rows2
+        if: (success() || failure()) && steps.campaign.outputs.complete == 'true' && steps.rows1.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-pass-rules-rows-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-pass-rules-rows-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          overwrite: true
+      - name: Publish the raw rows of the controls and the first eight seeds of each set (try 3)
+        id: rows3
+        if: (success() || failure()) && steps.campaign.outputs.complete == 'true' && steps.rows2.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-pass-rules-rows-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-pass-rules-rows-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          overwrite: true
+      - name: Remove the raw rows from the runner after both uploads are verified
+        if: (success() || failure()) && steps.campaign.outputs.complete == 'true'
+        shell: cmd
+        working-directory: ${{ env.GLIMMER_PASS_RULES_CWD }}
+        env:
+          MODEL_PROOF_REQUEST: ${{ inputs.request }}
+          MODEL_PROOF_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          GH_TOKEN: ${{ github.token }}
+          MAIN_ID: ${{ steps.main1.outputs.artifact-id || steps.main2.outputs.artifact-id || steps.main3.outputs.artifact-id }}
+          MAIN_SHA256: ${{ steps.main1.outputs.artifact-digest || steps.main2.outputs.artifact-digest || steps.main3.outputs.artifact-digest }}
+          ROWS_ID: ${{ steps.rows1.outputs.artifact-id || steps.rows2.outputs.artifact-id || steps.rows3.outputs.artifact-id }}
+          ROWS_SHA256: ${{ steps.rows1.outputs.artifact-digest || steps.rows2.outputs.artifact-digest || steps.rows3.outputs.artifact-digest }}
+        run: >-
+          "%RUNNER_TEMP%\glimmer-pass-rules-venv-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%\Scripts\python.exe" -I
+          scripts\ci\glimmer_pass_rules_reference.py --release-rows --request-env MODEL_PROOF_REQUEST --expected-sha "%GITHUB_SHA%"

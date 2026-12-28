@@ -22,8 +22,8 @@ use super::interchange::{DatasetSplitKind, SupervisedDatasetBundle, ValidatedSup
 use super::job::{NativeTrainingJobSpec, TrainingObjectiveKind};
 use super::peft_export::{encode_safetensors, PeftExportReceipt, SafetensorsWriteEntry};
 use super::{
-    normalize_sha256_hex, normalize_sha256_ref, sha256_file_hex, TrainingContractError,
-    NATIVE_RESUME_STATE_SCHEMA_VERSION,
+    normalize_sha256_hex, normalize_sha256_ref, sha256_file_hex, TrainingBaseFamily,
+    TrainingContractError, TrustedRolloutPermissionAuthority, NATIVE_RESUME_STATE_SCHEMA_VERSION,
 };
 
 /// Canonical RNG stream identifier recorded in `resume_state.json`.
@@ -50,6 +50,12 @@ impl TrainingCancelFlag {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Share this job's cancellation signal with the ordinary model loader.
+    /// Install it for the duration of loading via [`crate::install_load_cancel`].
+    pub fn as_load_cancel(&self) -> crate::CancelFlag {
+        crate::CancelFlag::from_arc(Arc::clone(&self.cancelled))
     }
 
     /// Signal cooperative cancellation to any running job holding a clone of this flag.
@@ -801,9 +807,26 @@ impl SupervisedJobPlan {
         job: &NativeTrainingJobSpec,
         dataset: &SupervisedDatasetBundle,
     ) -> Result<Self, TrainingContractError> {
-        let sequences = validate_supervised_dataset_for_job(job, dataset)?;
+        Self::build_inner(job, dataset, None)
+    }
+
+    /// Require an independently authorized manifest and exact canonical bundle.
+    /// Glimmer callers must use this entry point, including after resume.
+    pub fn build_authorized(
+        job: &NativeTrainingJobSpec,
+        dataset: &SupervisedDatasetBundle,
+        authority: &TrustedRolloutPermissionAuthority,
+    ) -> Result<Self, TrainingContractError> {
+        Self::build_inner(job, dataset, Some(authority))
+    }
+
+    fn build_inner(
+        job: &NativeTrainingJobSpec,
+        dataset: &SupervisedDatasetBundle,
+        authority: Option<&TrustedRolloutPermissionAuthority>,
+    ) -> Result<Self, TrainingContractError> {
+        let (sequences, validated_dataset) = admit_supervised_dataset(job, dataset, authority)?;
         let job_identity_digest = job.identity_digest()?;
-        let validated_dataset = dataset.validate(Some(&job.template))?;
         let max_observed_seq_len = sequences
             .iter()
             .map(|s| s.token_ids.len())
@@ -818,6 +841,7 @@ impl SupervisedJobPlan {
     }
 }
 
+/// For Glimmer use [`SupervisedJobPlan::build_authorized`] with a trusted authority.
 /// Validate a [`SupervisedDatasetBundle`] against a [`NativeTrainingJobSpec`], returning every
 /// admitted sequence ready for causal next-token masked cross-entropy training.
 ///
@@ -833,6 +857,14 @@ pub fn validate_supervised_dataset_for_job(
     job: &NativeTrainingJobSpec,
     dataset: &SupervisedDatasetBundle,
 ) -> Result<Vec<ValidatedSupervisedSequence>, TrainingContractError> {
+    Ok(admit_supervised_dataset(job, dataset, None)?.0)
+}
+
+fn admit_supervised_dataset(
+    job: &NativeTrainingJobSpec,
+    dataset: &SupervisedDatasetBundle,
+    authority: Option<&TrustedRolloutPermissionAuthority>,
+) -> Result<(Vec<ValidatedSupervisedSequence>, ValidatedSupervisedBundle), TrainingContractError> {
     job.validate()?;
     if job.objective != TrainingObjectiveKind::SupervisedLora {
         return Err(TrainingContractError::InvalidJobSpec {
@@ -863,9 +895,29 @@ pub fn validate_supervised_dataset_for_job(
         });
     }
 
+    if let Some(authority) = authority {
+        authority.verify(
+            &validated.dataset_manifest_digest,
+            &validated.dataset_digest,
+            &dataset.permissions,
+        )?;
+    } else if job.base.family == TrainingBaseFamily::Glimmer {
+        return Err(TrainingContractError::PermissionDenied {
+            reason: "Glimmer requires a trusted local training record via SupervisedJobPlan::build_authorized".into(),
+        });
+    }
+
     let mut sequences = Vec::with_capacity(dataset.examples.len());
     for ex in &dataset.examples {
         let supervised_tokens = ex.validate()?;
+        if job.base.family == TrainingBaseFamily::Glimmer {
+            if let Some(reason) = super::interchange::glimmer_input_error(&ex.token_ids) {
+                return Err(TrainingContractError::InvalidSupervisedExample {
+                    example_id: ex.example_id.clone(),
+                    reason: reason.into(),
+                });
+            }
+        }
         if ex.token_ids.len() > job.max_seq_len {
             return Err(TrainingContractError::InvalidSupervisedExample {
                 example_id: ex.example_id.clone(),
@@ -883,7 +935,7 @@ pub fn validate_supervised_dataset_for_job(
             supervised_tokens,
         });
     }
-    Ok(sequences)
+    Ok((sequences, validated))
 }
 
 /// Terminal status of a supervised LoRA training job.
@@ -1352,6 +1404,20 @@ mod tests {
         );
         let core_err: crate::Error = err.into();
         assert!(matches!(core_err, crate::Error::Canceled));
+    }
+
+    #[test]
+    fn training_and_loading_share_the_same_cancel_signal() {
+        let flag = TrainingCancelFlag::new();
+        let loader = flag.as_load_cancel();
+        assert!(Arc::ptr_eq(loader.as_arc(), &flag.cancelled));
+        let _guard = crate::install_load_cancel(Some(loader));
+        crate::check_load_canceled().unwrap();
+        flag.cancel();
+        assert!(matches!(
+            crate::check_load_canceled(),
+            Err(crate::Error::Canceled)
+        ));
     }
 
     #[test]

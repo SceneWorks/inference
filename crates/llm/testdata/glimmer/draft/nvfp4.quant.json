@@ -1,0 +1,18 @@
+{
+  "producer": {
+    "name": "modelopt",
+    "version": "0.39.0"
+  },
+  "quantization": {
+    "quant_algo": "W4A16_NVFP4",
+    "group_size": 16,
+    "kv_cache_quant_algo": null,
+    "exclude_modules": [
+      "candidate_selector*",
+      "*attention_conv*",
+      "*mlp_conv*",
+      "*embed_tokens*",
+      "*lm_head*"
+    ]
+  }
+}

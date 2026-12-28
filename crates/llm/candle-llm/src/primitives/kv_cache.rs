@@ -35,6 +35,7 @@
 //!
 //! [`repeat_kv`]: crate::primitives::attention::repeat_kv
 
+use candle_layers::attention::HeldColumns;
 use std::cell::Cell;
 
 use candle_core::{CpuStorage, DType, Device, Storage, Tensor};
@@ -93,6 +94,22 @@ pub fn kv_materialize_count() -> u64 {
 /// [`KvCache::offset`] reports how many positions are already cached (the RoPE offset for the next
 /// step).
 pub trait KvCache {
+    /// Restore a chronological snapshot into an empty slot. Only a local layer
+    /// may start after position zero.
+    fn restore_layer(
+        &mut self,
+        layer: usize,
+        first: usize,
+        keys: &Tensor,
+        values: &Tensor,
+    ) -> Result<()> {
+        if first != 0 {
+            return Err(Error::Msg("incomplete global KV prefix".into()));
+        }
+        self.update(layer, keys, values)?;
+        Ok(())
+    }
+
     /// Append `keys`/`values` for `layer` (each `[batch, n_kv_heads, step, head_dim]`) and return
     /// the full cached `(keys, values)` to attend over, same layout with the sequence axis grown.
     ///
@@ -153,6 +170,33 @@ pub trait KvCache {
         let _ = (layer, keys, values);
         Ok(None)
     }
+
+    /// [`Self::update`] that returns the layer where the cache keeps it, so an attention that can
+    /// read a ring copies nothing. Read it before the next write, as the views of
+    /// [`Self::update`].
+    fn update_stored(&mut self, layer: usize, keys: &Tensor, values: &Tensor) -> Result<StoredKv> {
+        let (keys, values) = self.update(layer, keys, values)?;
+        StoredKv::whole(&keys, &values)
+    }
+}
+
+/// A layer's contiguous buffers `[batch, n_kv_heads, rows, dim]` and the positions they hold.
+#[derive(Clone, Debug)]
+pub struct StoredKv {
+    pub keys: Tensor,
+    pub values: Tensor,
+    pub held: HeldColumns,
+}
+
+impl StoredKv {
+    /// Keys and values that hold one position in every row.
+    pub fn whole(keys: &Tensor, values: &Tensor) -> Result<Self> {
+        Ok(Self {
+            keys: keys.contiguous()?,
+            values: values.contiguous()?,
+            held: HeldColumns::all(keys)?,
+        })
+    }
 }
 
 /// What [`KvCache::update_indexed`] returns: a layer's whole `[batch, n_kv_heads, capacity, dim]`
@@ -168,24 +212,118 @@ pub struct IndexedKv {
     pub start: Tensor,
 }
 
+fn restore_rows(
+    cache: &mut dyn KvCache,
+    layer: usize,
+    keys: &Tensor,
+    values: &Tensor,
+    block: Option<usize>,
+) -> Result<()> {
+    let n = keys.dim(SEQ_AXIS)?;
+    let block = block.unwrap_or(n).max(1);
+    for start in (0..n).step_by(block) {
+        let len = block.min(n - start);
+        cache.update(
+            layer,
+            &keys.narrow(SEQ_AXIS, start, len)?,
+            &values.narrow(SEQ_AXIS, start, len)?,
+        )?;
+    }
+    Ok(())
+}
+
+/// Absolute interval [first, end) in a local layer. After a rollback, rows
+/// already overwritten stay lost. The next query must still have W-1 predecessors.
+#[derive(Clone, Debug)]
+pub(crate) struct Retention {
+    first: usize,
+    window: usize,
+    block: usize,
+}
+
+impl Retention {
+    pub(crate) fn new((window, block): (usize, usize)) -> Self {
+        Self {
+            first: 0,
+            window,
+            block,
+        }
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.window.saturating_sub(1).saturating_add(self.block)
+    }
+
+    fn check(&self, rows: usize) -> Result<()> {
+        if self.window == 0 || rows > self.block {
+            return Err(Error::KvCapacityExceeded {
+                requested: rows,
+                capacity: self.block,
+            });
+        }
+        Ok(())
+    }
+
+    fn check_rollback(&self, end: usize) -> Result<()> {
+        if end != 0 && self.first > end.saturating_sub(self.window - 1) {
+            return Err(Error::Msg(format!(
+                "KV rollback to {end} would omit window predecessors"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Growing-concat KV cache: one `Option<(K, V)>` slot per layer, concatenated along the sequence
 /// axis each step. Correctness-first; a paged cache is the throughput replacement behind the trait.
 #[derive(Debug)]
 pub struct ContiguousKvCache {
     layers: Vec<Option<(Tensor, Tensor)>>,
+    retention: Vec<Option<Retention>>,
 }
 
 impl ContiguousKvCache {
     /// A fresh cache with `num_layers` empty slots.
     pub fn new(num_layers: usize) -> Self {
         Self {
+            retention: vec![None; num_layers],
             layers: (0..num_layers).map(|_| None).collect(),
         }
+    }
+
+    pub(crate) fn with_layout(layout: &crate::primitives::KvLayout) -> Self {
+        let mut cache = Self::new(layout.layers.len());
+        cache.retention = layout
+            .layers
+            .iter()
+            .map(|l| l.as_ref().and_then(|l| l.retention).map(Retention::new))
+            .collect();
+        cache
+    }
+
+    pub(crate) fn block(&self) -> Option<usize> {
+        self.retention.iter().flatten().map(|r| r.block).min()
+    }
+
+    pub(crate) fn seed_offset(&mut self, layer: usize, first: usize) -> Result<()> {
+        if let Some(r) = self.retention[layer].as_mut() {
+            r.first = first;
+        } else if first != 0 {
+            return Err(Error::Msg("incomplete global KV prefix".into()));
+        }
+        Ok(())
     }
 
     /// Borrow the currently-cached `(keys, values)` for `layer`, if any.
     pub fn peek(&self, layer: usize) -> Option<&(Tensor, Tensor)> {
         self.layers.get(layer).and_then(|s| s.as_ref())
+    }
+
+    /// The absolute append position, including evicted local rows.
+    pub(super) fn layer_offset(&self, layer: usize) -> usize {
+        self.peek(layer).map_or(0, |(k, _)| {
+            k.dims()[SEQ_AXIS] + self.retention[layer].as_ref().map_or(0, |r| r.first)
+        })
     }
 
     /// Construct a cache pre-populated with per-layer `(keys, values)` — the seam the prefix cache
@@ -195,6 +333,7 @@ impl ContiguousKvCache {
     /// keys. Layout/length consistency across layers is the caller's responsibility.
     pub fn seeded(layers: Vec<(Tensor, Tensor)>) -> Self {
         Self {
+            retention: vec![None; layers.len()],
             layers: layers.into_iter().map(Some).collect(),
         }
     }
@@ -205,32 +344,69 @@ impl ContiguousKvCache {
     ///
     /// [`seeded`]: ContiguousKvCache::seeded
     pub fn export(&self) -> Option<Vec<(Tensor, Tensor)>> {
+        if self.retention.iter().flatten().any(|r| r.first > 0) {
+            return None;
+        }
         self.layers.iter().cloned().collect()
     }
 }
 
 impl KvCache for ContiguousKvCache {
+    fn restore_layer(
+        &mut self,
+        layer: usize,
+        first: usize,
+        keys: &Tensor,
+        values: &Tensor,
+    ) -> Result<()> {
+        let block = self.retention[layer].as_ref().map(|r| r.block);
+        if first > 0
+            && self.retention[layer].as_ref().is_some_and(|r| {
+                keys.dims().get(SEQ_AXIS).copied().unwrap_or_default() < r.window.saturating_sub(1)
+            })
+        {
+            return Err(Error::Msg("incomplete local KV prefix".into()));
+        }
+        self.seed_offset(layer, first)?;
+        restore_rows(self, layer, keys, values, block)
+    }
+
     fn update(&mut self, layer: usize, keys: &Tensor, values: &Tensor) -> Result<(Tensor, Tensor)> {
-        let merged = match self.layers[layer].take() {
+        if let Some(r) = &self.retention[layer] {
+            r.check(keys.dim(SEQ_AXIS)?)?;
+        }
+        let mut merged = match self.layers[layer].as_ref() {
             Some((pk, pv)) => {
                 note_kv_materialize();
                 (
-                    Tensor::cat(&[&pk, keys], SEQ_AXIS)?,
-                    Tensor::cat(&[&pv, values], SEQ_AXIS)?,
+                    Tensor::cat(&[pk, keys], SEQ_AXIS)?,
+                    Tensor::cat(&[pv, values], SEQ_AXIS)?,
                 )
             }
             None => (keys.clone(), values.clone()),
         };
+        if let Some(r) = self.retention[layer].as_mut() {
+            let discard = merged.0.dim(SEQ_AXIS)?.saturating_sub(r.capacity());
+            if discard > 0 {
+                merged = (
+                    merged
+                        .0
+                        .narrow(SEQ_AXIS, discard, r.capacity())?
+                        .force_contiguous()?,
+                    merged
+                        .1
+                        .narrow(SEQ_AXIS, discard, r.capacity())?
+                        .force_contiguous()?,
+                );
+                r.first += discard;
+            }
+        }
         self.layers[layer] = Some((merged.0.clone(), merged.1.clone()));
         Ok(merged)
     }
 
     fn offset(&self) -> i32 {
-        self.layers
-            .first()
-            .and_then(|s| s.as_ref())
-            .map(|(k, _)| k.dims()[SEQ_AXIS] as i32)
-            .unwrap_or(0)
+        self.layer_offset(0) as i32
     }
 
     fn batch_size(&self) -> i32 {
@@ -264,7 +440,15 @@ impl KvCache for ContiguousKvCache {
             return Err(Error::Msg(format!("truncate: negative len {len}")));
         }
         let len = len as usize;
-        for slot in &mut self.layers {
+        for r in self.retention.iter().flatten() {
+            r.check_rollback(len)?;
+        }
+        if len == 0 {
+            self.reset();
+            return Ok(());
+        }
+        for (slot, retention) in self.layers.iter_mut().zip(&self.retention) {
+            let len = len - retention.as_ref().map_or(0, |r| r.first);
             if let Some((k, v)) = slot.take() {
                 if len == 0 {
                     *slot = None; // drop everything
@@ -279,6 +463,9 @@ impl KvCache for ContiguousKvCache {
     }
 
     fn reset(&mut self) {
+        for r in self.retention.iter_mut().flatten() {
+            r.first = 0;
+        }
         for slot in &mut self.layers {
             *slot = None;
         }
@@ -316,6 +503,44 @@ pub struct StaticKvCache {
     /// Positions written so far, per layer (all layers advance in lockstep on the decode path).
     len: Vec<usize>,
     capacity: usize,
+    /// Rows of left padding before the first position, which no view returns
+    /// ([`Self::lane`]).
+    pad: usize,
+    retention: Option<Retention>,
+}
+
+/// Lets a test act between the keys and the values of a write into a [`StaticKvCache`], where a
+/// failure leaves half a row behind.
+#[cfg(test)]
+pub(crate) mod interrupt {
+    use super::Result;
+    use std::cell::RefCell;
+
+    type Act = Box<dyn FnMut() -> Result<()>>;
+
+    thread_local! {
+        static ACT: RefCell<Option<Act>> = const { RefCell::new(None) };
+    }
+
+    /// Call `act` in every write of `run`, which fails if `act` does.
+    pub(crate) fn writes<T>(
+        act: impl FnMut() -> Result<()> + 'static,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                ACT.take();
+            }
+        }
+        let _reset = Reset;
+        assert!(ACT.replace(Some(Box::new(act))).is_none());
+        run()
+    }
+
+    pub(super) fn reach() -> Result<()> {
+        ACT.with_borrow_mut(|act| act.as_mut().map_or(Ok(()), |act| act()))
+    }
 }
 
 impl StaticKvCache {
@@ -352,6 +577,28 @@ impl StaticKvCache {
         dtype: DType,
         device: &Device,
     ) -> Result<Self> {
+        Self::with_storage(
+            num_layers,
+            batch,
+            n_kv_heads,
+            (key_dim, dtype),
+            (value_dim, dtype),
+            capacity,
+            device,
+        )
+    }
+
+    /// Some caches pack both K and V in one code buffer and keep their
+    /// quantization parameters in the other. Both follow the same cursor.
+    pub(super) fn with_storage(
+        num_layers: usize,
+        batch: usize,
+        n_kv_heads: usize,
+        (key_dim, key_dtype): (usize, DType),
+        (value_dim, value_dtype): (usize, DType),
+        capacity: usize,
+        device: &Device,
+    ) -> Result<Self> {
         if capacity == 0 || batch == 0 || n_kv_heads == 0 || key_dim == 0 || value_dim == 0 {
             return Err(Error::Msg(format!(
                 "StaticKvCache: every dimension must be positive (batch {batch}, kv heads \
@@ -363,12 +610,12 @@ impl StaticKvCache {
         for _ in 0..num_layers {
             k.push(Tensor::zeros(
                 (batch, n_kv_heads, capacity, key_dim),
-                dtype,
+                key_dtype,
                 device,
             )?);
             v.push(Tensor::zeros(
                 (batch, n_kv_heads, capacity, value_dim),
-                dtype,
+                value_dtype,
                 device,
             )?);
         }
@@ -376,7 +623,9 @@ impl StaticKvCache {
             k,
             v,
             len: vec![0; num_layers],
+            retention: None,
             capacity,
+            pad: 0,
         })
     }
 
@@ -413,6 +662,86 @@ impl StaticKvCache {
             .saturating_mul(num_layers)
     }
 
+    /// A StepKvCache owns a distinct static backing for each layer. The
+    /// logical capacity is the request bound even for a smaller physical ring.
+    pub(crate) fn retained(mut self, capacity: usize, retention: Option<Retention>) -> Self {
+        self.capacity = capacity;
+        self.retention = retention;
+        self
+    }
+
+    pub(crate) fn block(&self) -> Option<usize> {
+        self.retention.as_ref().map(|r| r.block)
+    }
+
+    pub(crate) fn check_rollback(&self, end: usize) -> Result<()> {
+        if let Some(r) = &self.retention {
+            r.check_rollback(end)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn seed_offset(&mut self, first: usize) -> Result<()> {
+        if let Some(r) = self.retention.as_mut() {
+            r.first = first;
+            self.len[0] = first;
+        } else if first != 0 {
+            return Err(Error::Msg("incomplete global KV prefix".into()));
+        }
+        Ok(())
+    }
+
+    /// Compact a host-positioned bounded batch. The caller excludes device
+    /// positions/graphs, which require stable storage addresses.
+    pub(super) fn compact_rows(&mut self, keep: &[i32]) -> Result<()> {
+        let rows = keep
+            .iter()
+            .map(|&i| u32::try_from(i).map_err(|_| Error::Msg("negative KV row".into())))
+            .collect::<Result<Vec<_>>>()?;
+        for buf in self.k.iter_mut().chain(&mut self.v) {
+            if rows.iter().any(|&row| row as usize >= buf.dims()[0]) {
+                return Err(Error::Msg("KV row outside batch".into()));
+            }
+            let index = Tensor::from_slice(&rows, rows.len(), buf.device())?;
+            *buf = buf.index_select(&index, 0)?;
+        }
+        Ok(())
+    }
+
+    /// An empty cache of one sequence that writes this cache's batch row `row` in place, from
+    /// position `pad` on.
+    pub(super) fn lane(&self, row: usize, pad: usize) -> Result<Self> {
+        let view = |buffers: &[Tensor]| -> Result<Vec<Tensor>> {
+            buffers.iter().map(|t| Ok(t.narrow(0, row, 1)?)).collect()
+        };
+        Ok(Self {
+            k: view(&self.k)?,
+            v: view(&self.v)?,
+            len: vec![pad; self.len.len()],
+            capacity: self.capacity,
+            pad,
+            retention: self
+                .retention
+                .clone()
+                .map(|r| Retention { first: pad, ..r }),
+        })
+    }
+
+    /// Account for `end` positions that [`Self::lane`] views have written.
+    pub(super) fn lanes_written(&mut self, end: usize) -> Result<()> {
+        if end > self.capacity {
+            return Err(Error::KvCapacityExceeded {
+                requested: end,
+                capacity: self.capacity,
+            });
+        }
+        if let Some(r) = self.retention.as_mut() {
+            r.first = end.saturating_sub(self.k[0].dim(SEQ_AXIS)?);
+        }
+        self.len.fill(end);
+        Ok(())
+    }
+
     /// Positions the buffers can hold.
     pub fn capacity(&self) -> usize {
         self.capacity
@@ -426,15 +755,71 @@ impl StaticKvCache {
             .fold(0usize, |acc, t| acc.saturating_add(tensor_bytes(t)))
     }
 
+    /// The buffer rows that hold `layer`'s positions, past the left padding.
+    fn held(&self, layer: usize) -> Result<HeldColumns> {
+        let first = self.retention.as_ref().map_or(self.pad, |r| r.first);
+        Ok(HeldColumns {
+            at: first % self.k[layer].dim(SEQ_AXIS)?,
+            len: self.len[layer] - first,
+        })
+    }
+
     /// The written prefix of `layer`'s buffers as `(keys, values)` views `[batch, n_kv_heads,
     /// offset, head_dim]` — a [`Tensor::narrow`], no copy. An unwritten layer yields zero-length
     /// views.
     pub fn views(&self, layer: usize) -> Result<(Tensor, Tensor)> {
-        let n = self.len[layer];
-        Ok((
-            self.k[layer].narrow(SEQ_AXIS, 0, n)?,
-            self.v[layer].narrow(SEQ_AXIS, 0, n)?,
-        ))
+        let HeldColumns { at: start, len: n } = self.held(layer)?;
+        let read = |buf: &Tensor| -> Result<Tensor> {
+            let left = n.min(buf.dim(SEQ_AXIS)? - start);
+            let head = buf.narrow(SEQ_AXIS, start, left)?;
+            if left == n {
+                return Ok(head);
+            }
+            note_kv_materialize();
+            Ok(Tensor::cat(
+                &[&head, &buf.narrow(SEQ_AXIS, 0, n - left)?],
+                SEQ_AXIS,
+            )?)
+        };
+        Ok((read(&self.k[layer])?, read(&self.v[layer])?))
+    }
+
+    /// Room for a copy of the rows that `layer` holds once its first `end` positions are written.
+    pub(super) fn room(&self, layer: usize, end: usize) -> Result<(Tensor, Tensor)> {
+        let capacity = self.k[layer].dim(SEQ_AXIS)?;
+        let first = self
+            .retention
+            .as_ref()
+            .map_or(self.pad, |r| r.first.max(end.saturating_sub(capacity)));
+        let room = |buf: &Tensor| {
+            let mut dims = buf.dims().to_vec();
+            dims[SEQ_AXIS] = end - first;
+            Tensor::zeros(dims, buf.dtype(), buf.device())
+        };
+        Ok((room(&self.k[layer])?, room(&self.v[layer])?))
+    }
+
+    /// Copy the rows that `layer` holds now into its [`Self::room`], oldest first.
+    pub(super) fn copy_into(&self, layer: usize, room: &(Tensor, Tensor)) -> Result<()> {
+        let HeldColumns { at: start, len: n } = self.held(layer)?;
+        for (buf, room) in [(&self.k[layer], &room.0), (&self.v[layer], &room.1)] {
+            if room.dim(SEQ_AXIS)? != n {
+                return Err(Error::Msg(format!(
+                    "a KV snapshot of {} rows has {n} to copy",
+                    room.dim(SEQ_AXIS)?
+                )));
+            }
+            let left = n.min(buf.dim(SEQ_AXIS)? - start);
+            // The rows of one head are contiguous.
+            for head in 0..buf.dim(1)? {
+                let (buf, room) = (buf.narrow(1, head, 1)?, room.narrow(1, head, 1)?);
+                room.slice_set(&buf.narrow(SEQ_AXIS, start, left)?, SEQ_AXIS, 0)?;
+                if left < n {
+                    room.slice_set(&buf.narrow(SEQ_AXIS, 0, n - left)?, SEQ_AXIS, left)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The storage addresses of `layer`'s `(keys, values)` buffers (see [`storage_address`]) —
@@ -465,6 +850,10 @@ impl StaticKvCache {
                 values.dims()
             )));
         }
+        if let Some(r) = &self.retention {
+            r.check(s)?;
+        }
+        let cap = self.capacity;
         let end = self.len[layer] + s;
         if end > cap {
             return Err(Error::KvCapacityExceeded {
@@ -473,6 +862,41 @@ impl StaticKvCache {
             });
         }
         Ok(end)
+    }
+
+    fn write(&mut self, layer: usize, keys: &Tensor, values: &Tensor) -> Result<()> {
+        let offset = self.len[layer];
+        let end = self.check_step(layer, keys, values)?;
+        // `slice_set` wants contiguous operands; the decoders hand over contiguous head-major
+        // projections, so these are no-op clones on the decode path.
+        let cap = self.k[layer].dim(SEQ_AXIS)?;
+        let start = offset % cap;
+        let rows = end - offset;
+        let left = rows.min(cap - start);
+        let write = |buf: &Tensor, src: &Tensor| -> Result<()> {
+            buf.slice_set(
+                &src.narrow(SEQ_AXIS, 0, left)?.contiguous()?,
+                SEQ_AXIS,
+                start,
+            )?;
+            if rows > left {
+                buf.slice_set(
+                    &src.narrow(SEQ_AXIS, left, rows - left)?.contiguous()?,
+                    SEQ_AXIS,
+                    0,
+                )?;
+            }
+            Ok(())
+        };
+        write(&self.k[layer], keys)?;
+        #[cfg(test)]
+        interrupt::reach()?;
+        write(&self.v[layer], values)?;
+        if let Some(r) = self.retention.as_mut() {
+            r.first = r.first.max(end.saturating_sub(cap));
+        }
+        self.len[layer] = end;
+        Ok(())
     }
 
     /// The device-positions write (sc-24441): write the step's keys/values at the row `start`
@@ -543,23 +967,48 @@ impl StaticKvCache {
             k: copy(&self.k)?,
             v: copy(&self.v)?,
             len: self.len.clone(),
+            retention: self.retention.clone(),
             capacity: self.capacity,
+            pad: self.pad,
         })
     }
 }
 
 impl KvCache for StaticKvCache {
+    fn restore_layer(
+        &mut self,
+        layer: usize,
+        first: usize,
+        keys: &Tensor,
+        values: &Tensor,
+    ) -> Result<()> {
+        let block = self.retention.as_ref().map(|r| r.block);
+        if first > 0
+            && self.retention.as_ref().is_some_and(|r| {
+                keys.dims().get(SEQ_AXIS).copied().unwrap_or_default() < r.window.saturating_sub(1)
+            })
+        {
+            return Err(Error::Msg("incomplete local KV prefix".into()));
+        }
+        self.seed_offset(first)?;
+        restore_rows(self, layer, keys, values, block)
+    }
+
     /// In-place write at the layer's offset; returns the bounded views. Fails **before** writing
     /// when the step would end past the capacity ([`Error::KvCapacityExceeded`]).
     fn update(&mut self, layer: usize, keys: &Tensor, values: &Tensor) -> Result<(Tensor, Tensor)> {
-        let offset = self.len[layer];
-        let end = self.check_step(layer, keys, values)?;
-        // `slice_set` wants contiguous operands; the decoders hand over contiguous head-major
-        // projections, so these are no-op clones on the decode path.
-        self.k[layer].slice_set(&keys.contiguous()?, SEQ_AXIS, offset)?;
-        self.v[layer].slice_set(&values.contiguous()?, SEQ_AXIS, offset)?;
-        self.len[layer] = end;
+        self.write(layer, keys, values)?;
         self.views(layer)
+    }
+
+    /// The same write; returns the whole buffers.
+    fn update_stored(&mut self, layer: usize, keys: &Tensor, values: &Tensor) -> Result<StoredKv> {
+        self.write(layer, keys, values)?;
+        Ok(StoredKv {
+            keys: self.k[layer].clone(),
+            values: self.v[layer].clone(),
+            held: self.held(layer)?,
+        })
     }
 
     fn offset(&self) -> i32 {
@@ -589,6 +1038,11 @@ impl KvCache for StaticKvCache {
     fn truncate(&mut self, len: i32) -> Result<()> {
         let len = usize::try_from(len)
             .map_err(|_| Error::Msg(format!("StaticKvCache: negative truncate length {len}")))?;
+        self.check_rollback(len)?;
+        if len == 0 {
+            self.reset();
+            return Ok(());
+        }
         for l in &mut self.len {
             if len < *l {
                 *l = len;
@@ -598,6 +1052,9 @@ impl KvCache for StaticKvCache {
     }
 
     fn reset(&mut self) {
+        if let Some(r) = self.retention.as_mut() {
+            r.first = 0;
+        }
         for l in &mut self.len {
             *l = 0;
         }

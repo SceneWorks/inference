@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use candle_core::{DType, Device, Tensor, D};
 use candle_nn::ops::softmax_last_dim;
 
-pub use candle_quant_kernels::decode_attention::DecodeAttnSpec;
+pub use candle_quant_kernels::decode_attention::{DecodeAttnSpec, HeldColumns};
 pub use candle_quant_kernels::sage_attention::{KCentering, PvPrecision};
 pub use candle_quant_kernels::sol_attention::{SolConfig, SolSelection, SOL_HEAD_DIM};
 pub use gen_core::attention::{
@@ -55,6 +55,85 @@ pub const MASK_NEG: f32 = -1e30;
 /// Maximum query rows in one portable eager LLM attention tile (bounded further when `B * H * Sk`
 /// requires shrinking to stay within signed 32-bit element indexing).
 pub const EAGER_ATTN_QUERY_CHUNK_SIZE: usize = 256;
+
+/// Explicit one-tile arithmetic comparison for the guarded Glimmer Q4 proof.
+/// The normal packed global attention always uses the online contraction.
+#[cfg(feature = "model-inference-proof")]
+pub mod glimmer_q4_proof {
+    use super::{Cell, Tensor};
+
+    pub struct Tile<'a> {
+        pub query: &'a Tensor,
+        pub key: &'a Tensor,
+        pub value: &'a Tensor,
+        pub scores: &'a Tensor,
+        pub weights: &'a Tensor,
+        pub mass: &'a Tensor,
+        pub stock: &'a Tensor,
+        pub candidate: &'a Tensor,
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Control {
+        pub normalize: bool,
+        pub observe: fn() -> bool,
+        pub witness: fn(Tile<'_>),
+    }
+
+    thread_local! {
+        static CONTROL: Cell<Option<Control>> = const { Cell::new(None) };
+    }
+
+    pub fn run(normalize: bool, observe: fn() -> bool, witness: fn(Tile<'_>), f: impl FnOnce()) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                CONTROL.set(None);
+            }
+        }
+        assert!(CONTROL.get().is_none());
+        CONTROL.set(Some(Control {
+            normalize,
+            observe,
+            witness,
+        }));
+        let _reset = Reset;
+        f();
+    }
+
+    /// Whether the proof expects its tiles from every packed attention call.
+    pub fn active() -> bool {
+        CONTROL.get().is_some()
+    }
+
+    pub(super) fn control() -> Option<Control> {
+        CONTROL.get()
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn proof_control_is_scoped() {
+        let interrupted = std::panic::catch_unwind(|| {
+            run(
+                true,
+                || false,
+                |_| {},
+                || {
+                    assert!(control().unwrap().normalize);
+                    panic!("proof interruption");
+                },
+            );
+        });
+        assert!(interrupted.is_err());
+        assert!(control().is_none());
+    }
+}
+
+/// Bound the folded GQA score, mask and weight lifetime for both admission and execution.
+pub fn gqa_tile_rows(batch: usize, heads: usize, keys: usize) -> usize {
+    let row = batch.saturating_mul(heads).saturating_mul(keys).max(1);
+    ((32 << 20) / row).clamp(1, EAGER_ATTN_QUERY_CHUNK_SIZE)
+}
 
 /// Max elements in a single attention scores tensor before query rows are chunked (sc-9116).
 pub const ATTN_SCORES_BUDGET: usize = VIDEO_ATTENTION_SCORE_ELEMENTS as usize;
@@ -363,15 +442,64 @@ pub fn causal_mask_chunk(
             "causal attention needs k_len >= q_len, got {k_len} keys and {total_query_len} queries"
         ))
     })?;
+    Ok(causal_mask_tile(offset + query_start, 0, query_len, k_len, device)?.to_dtype(dtype)?)
+}
+
+/// The FP32 mask `[1, 1, queries, keys]` of [`causal_mask_tile`], and with a `window` that of
+/// [`sliding_causal_mask_chunk`], built by the device. A prompt over a long cache would otherwise
+/// fill and upload millions of values on the host for every layer.
+fn causal_band(
+    (first_query, queries): (usize, usize),
+    (first_key, keys): (usize, usize),
+    window: Option<usize>,
+    device: &Device,
+) -> candle_core::Result<Tensor> {
+    let shape = (1, 1, queries, keys);
+    let positions = |first: usize, count: usize| {
+        let at = |v: usize| u32::try_from(v).map_err(candle_core::Error::wrap);
+        Tensor::arange(at(first)?, at(first + count)?, device)
+    };
+    let query = positions(first_query, queries)?
+        .reshape((1, 1, queries, 1))?
+        .broadcast_as(shape)?;
+    let visible = |first: usize| {
+        positions(first, keys)?
+            .reshape((1, 1, 1, keys))?
+            .broadcast_as(shape)
+    };
+    let mut blocked = visible(first_key)?.gt(&query)?;
+    if let Some(window) = window {
+        // A key `window` or more positions behind its query is out of sight. No key is both.
+        blocked = (blocked + visible(first_key.saturating_add(window))?.le(&query)?)?;
+    }
+    let value = |v: f32| Tensor::new(v, device)?.broadcast_as(shape);
+    blocked.where_cond(&value(MASK_NEG)?, &value(0.)?)
+}
+
+fn causal_mask_tile(
+    first_query: usize,
+    first_key: usize,
+    query_len: usize,
+    k_len: usize,
+    device: &Device,
+) -> Result<Tensor> {
+    if device.is_cuda() {
+        return Ok(causal_band(
+            (first_query, query_len),
+            (first_key, k_len),
+            None,
+            device,
+        )?);
+    }
     let mut data = vec![0f32; query_len * k_len];
     for r in 0..query_len {
         for j in 0..k_len {
-            if j > offset + query_start + r {
+            if first_key + j > first_query + r {
                 data[r * k_len + j] = MASK_NEG;
             }
         }
     }
-    Ok(Tensor::from_vec(data, (1, 1, query_len, k_len), device)?.to_dtype(dtype)?)
+    Ok(Tensor::from_vec(data, (1, 1, query_len, k_len), device)?)
 }
 
 /// Build an additive sliding-window causal mask `[1, 1, q_len, k_len]`.
@@ -430,12 +558,17 @@ pub fn sliding_causal_mask_chunk(
             "sliding_causal_mask: window must be positive, got {window}"
         )));
     }
-    let window = window as i64;
     let offset = k_len.checked_sub(total_query_len).ok_or_else(|| {
         CandleError::Msg(format!(
             "sliding causal attention needs k_len >= q_len, got {k_len} keys and {total_query_len} queries"
         ))
-    })? as i64;
+    })?;
+    if device.is_cuda() {
+        let queries = (offset + query_start, query_len);
+        let mask = causal_band(queries, (0, k_len), Some(window as usize), device)?;
+        return Ok(mask.to_dtype(dtype)?);
+    }
+    let (offset, window) = (offset as i64, window as i64);
     let mut data = vec![0f32; query_len * k_len];
     for r in 0..query_len {
         let pos = offset + query_start as i64 + r as i64;
@@ -2123,6 +2256,46 @@ fn composable_softmax(scores: &Tensor) -> candle_core::Result<Tensor> {
     }
 }
 
+/// Scoped to the dedicated native Glimmer softmax diagnostic. The ordinary
+/// weights always run first, on exactly the same masked scores.
+#[cfg(feature = "model-inference-proof")]
+pub mod gqa_diagnostic {
+    use super::Tensor;
+    use std::cell::Cell;
+
+    type Probe = fn(&Tensor, &Tensor) -> Tensor;
+    thread_local! {
+        static PROBE: Cell<Option<Probe>> = const { Cell::new(None) };
+    }
+
+    pub fn run(probe: Probe, forward: impl FnOnce()) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                PROBE.set(None);
+            }
+        }
+        assert!(PROBE.get().is_none());
+        PROBE.set(Some(probe));
+        let _reset = Reset;
+        forward();
+    }
+
+    /// Whether a probe expects the weights of every attention call.
+    pub fn active() -> bool {
+        PROBE.get().is_some()
+    }
+
+    pub(super) fn observe(scores: &Tensor, probabilities: Tensor, composable: bool) -> Tensor {
+        if let Some(probe) = PROBE.get() {
+            assert!(!composable);
+            probe(scores, &probabilities)
+        } else {
+            probabilities
+        }
+    }
+}
+
 #[inline]
 fn select_softmax(scores: &Tensor, composable: bool) -> candle_core::Result<Tensor> {
     if composable {
@@ -3517,6 +3690,41 @@ impl AttentionOp {
         on_kv_materialize: Option<&dyn Fn()>,
         on_causal_mask_build: Option<&dyn Fn(usize)>,
     ) -> Result<Tensor> {
+        Self::attend_llm_gqa_with_softmax(
+            queries,
+            keys,
+            values,
+            scale,
+            mask,
+            on_kv_materialize,
+            on_causal_mask_build,
+            softmax_last_dim,
+        )
+    }
+
+    /// FP32 Glimmer decoder scores. The training tile owns an explicit
+    /// attention adjoint and calls this same forward on detached operands.
+    pub fn glimmer_softmax(scores: &Tensor) -> candle_core::Result<Tensor> {
+        if scores.device().is_cuda() {
+            candle_quant_kernels::glimmer_softmax::probabilities(scores)
+        } else {
+            softmax_last_dim(scores)
+        }
+    }
+
+    /// Fold and tile as usual while selecting the untracked normalization.
+    /// A tracked graph still requires a differentiable softmax.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_llm_gqa_with_softmax(
+        queries: &Tensor,
+        keys: &Tensor,
+        values: &Tensor,
+        scale: f32,
+        mask: AttnMask<'_>,
+        on_kv_materialize: Option<&dyn Fn()>,
+        on_causal_mask_build: Option<&dyn Fn(usize)>,
+        softmax: impl Fn(&Tensor) -> candle_core::Result<Tensor>,
+    ) -> Result<Tensor> {
         let composable = crate::op_mode::any_composable(&[queries, keys, values]);
         let (b, h, q_len, d) = queries.dims4()?;
         let (bk, hkv, k_len, dk) = keys.dims4()?;
@@ -3529,20 +3737,20 @@ impl AttentionOp {
             )));
         }
         match mask {
-            AttnMask::Causal if k_len < q_len => {
+            AttnMask::Causal | AttnMask::SlidingCausal { .. } if k_len < q_len => {
                 return Err(CandleError::Msg(format!(
                     "causal attention needs k_len >= q_len, got {k_len} keys and {q_len} queries"
                 )));
             }
-            AttnMask::SlidingCausal { .. } | AttnMask::AdditiveSliding { .. } => {
-                return Err(CandleError::Unsupported(
-                    "sdpa_gqa: sliding-window masks attend on the expanded path".into(),
-                ));
-            }
+
             _ => {}
         }
         let groups = h / hkv;
         let chunk = i32_safe_query_chunk_rows(b, h, k_len, EAGER_ATTN_QUERY_CHUNK_SIZE)?;
+        // Keep one score tile within 32M elements whenever a single row fits.
+        // A million keys and 32 query heads still need just one row, even
+        // though a 256-row prefill would exceed the device index range.
+        let chunk = chunk.min(gqa_tile_rows(b, h, k_len));
         let keys_t = gemm_rhs_or_contiguous(keys, true, on_kv_materialize)?.transpose(2, 3)?;
         let values = gemm_rhs_or_contiguous(values, false, on_kv_materialize)?;
         let mut chunks = Vec::with_capacity(q_len.div_ceil(chunk));
@@ -3575,8 +3783,29 @@ impl AttentionOp {
                     q_len,
                     (h, hkv, groups),
                 )?),
-                AttnMask::SlidingCausal { .. } | AttnMask::AdditiveSliding { .. } => {
-                    unreachable!("sliding masks are refused before any tile is built")
+                AttnMask::SlidingCausal { window } | AttnMask::AdditiveSliding { window, .. } => {
+                    let band = sliding_causal_mask_chunk(
+                        query_start,
+                        query_len,
+                        q_len,
+                        k_len,
+                        window,
+                        scores.dtype(),
+                        scores.device(),
+                    )?
+                    .unsqueeze(2)?;
+                    Some(if let AttnMask::AdditiveSliding { additive, .. } = mask {
+                        gqa_additive_tile(
+                            additive,
+                            query_start,
+                            query_len,
+                            q_len,
+                            (h, hkv, groups),
+                        )?
+                        .broadcast_add(&band)?
+                    } else {
+                        band
+                    })
                 }
             };
             let scores = match tile {
@@ -3586,7 +3815,13 @@ impl AttentionOp {
                     .broadcast_add(&tile)?
                     .reshape((b, hkv, groups * query_len, k_len))?,
             };
-            let weights = select_softmax(&scores, composable)?;
+            let weights = if composable {
+                composable_softmax(&scores)?
+            } else {
+                softmax(&scores)?
+            };
+            #[cfg(feature = "model-inference-proof")]
+            let weights = gqa_diagnostic::observe(&scores, weights, composable);
             chunks.push(weights.matmul(&values)?.reshape((b, h, query_len, d))?);
         }
         if chunks.len() == 1 {
@@ -3594,6 +3829,180 @@ impl AttentionOp {
         } else {
             Ok(Tensor::cat(&chunks.iter().collect::<Vec<_>>(), 2)?)
         }
+    }
+
+    /// Causal folded GQA over independently decoded key tiles. Both the
+    /// running softmax normalizer and the value accumulator stay FP32 until
+    /// the final division. Explicit masks already include padded causality.
+    /// At most `rows` query rows share one product, and each tile of `width`
+    /// keys is decoded once for all of them.
+    pub fn attend_llm_gqa_tiled(
+        queries: &Tensor,
+        kv_heads: usize,
+        keys: usize,
+        scale: f32,
+        mask: AttnMask<'_>,
+        (rows, width): (usize, usize),
+        mut decode: impl FnMut(std::ops::Range<usize>) -> Result<(Tensor, Tensor)>,
+    ) -> Result<Tensor> {
+        let (b, h, q, d) = queries.dims4()?;
+        #[cfg(feature = "model-inference-proof")]
+        let control = glimmer_q4_proof::control();
+        #[cfg(feature = "model-inference-proof")]
+        let normalize = control.is_some_and(|c| c.normalize);
+        #[cfg(not(feature = "model-inference-proof"))]
+        let normalize = false;
+        #[cfg(feature = "model-inference-proof")]
+        if control.is_some()
+            && (b != 1 || d != 128 || kv_heads != 2 || h != 32 || width < keys || keys > 161)
+        {
+            return Err(CandleError::Msg(
+                "Q4 short proof requires a single legal decoded tile".into(),
+            ));
+        }
+        if b == 0
+            || h == 0
+            || kv_heads == 0
+            || h % kv_heads != 0
+            || q == 0
+            || keys < q
+            || rows == 0
+            || width == 0
+        {
+            return Err(CandleError::Msg("invalid tiled causal GQA geometry".into()));
+        }
+        let additive = match mask {
+            AttnMask::Causal => None,
+            AttnMask::None if q == 1 => None,
+            AttnMask::Additive(m) if m.dim(3)? == keys => Some(m),
+            _ => {
+                return Err(CandleError::Msg(
+                    "tiled global GQA requires a causal or padded causal mask".into(),
+                ))
+            }
+        };
+        let groups = h / kv_heads;
+        let chunk = rows.min(gqa_tile_rows(b, h, width));
+        let mut parts = Vec::with_capacity(q.div_ceil(chunk));
+        for start in (0..q).step_by(chunk) {
+            let n = chunk.min(q - start);
+            let query = queries
+                .narrow(2, start, n)?
+                .contiguous()?
+                .to_dtype(DType::F32)?
+                .reshape((b, kv_heads, groups * n, d))?;
+            // Additive masks can select non-contiguous padded positions.
+            let end = if additive.is_some() {
+                keys
+            } else {
+                keys - q + start + n
+            };
+            parts.push((start, n, end, query, None::<(Tensor, Tensor, Tensor)>));
+        }
+        // The last part reads every key.
+        for left in (0..keys).step_by(width) {
+            let tile_keys = width.min(keys - left);
+            let (tile_k, tile_v) = decode(left..left + tile_keys)?;
+            if tile_k.dims() != [b, kv_heads, tile_keys, d] || tile_k.dims() != tile_v.dims() {
+                return Err(CandleError::Msg("invalid decoded GQA tile".into()));
+            }
+            // FP32 K and V over the first `count` keys. Only the parts that
+            // end inside this tile read fewer keys than it holds.
+            let mut operands: Option<(usize, Tensor, Tensor)> = None;
+            for (start, n, end, query, running) in &mut parts {
+                let (start, n) = (*start, *n);
+                if *end <= left {
+                    continue;
+                }
+                let count = tile_keys.min(*end - left);
+                let first = keys - q + start;
+                let (_, kt, value) = match operands.take().filter(|held| held.0 == count) {
+                    Some(held) => held,
+                    None => {
+                        let f32 =
+                            |t: &Tensor| t.narrow(2, 0, count)?.contiguous()?.to_dtype(DType::F32);
+                        (count, f32(&tile_k)?.transpose(2, 3)?, f32(&tile_v)?)
+                    }
+                };
+                let mut scores = (query.matmul(&kt)? * scale as f64)?;
+                // Narrow *before* casting or broadcasting a caller's mask.
+                let tile = if let Some(mask) = additive {
+                    Some(
+                        gqa_additive_tile(
+                            &mask.narrow(3, left, count)?,
+                            start,
+                            n,
+                            q,
+                            (h, kv_heads, groups),
+                        )?
+                        .to_dtype(DType::F32)?,
+                    )
+                } else if left + count > first + 1 {
+                    Some(causal_mask_tile(first, left, n, count, queries.device())?.unsqueeze(2)?)
+                } else {
+                    None
+                };
+                if let Some(tile) = tile {
+                    scores = scores
+                        .reshape((b, kv_heads, groups, n, count))?
+                        .broadcast_add(&tile)?
+                        .reshape((b, kv_heads, groups * n, count))?;
+                }
+                // A tile can be entirely masked (e.g. leading left pads).
+                // Avoid -inf - -inf; its mass is zero once a valid key arrives.
+                let mut peak = scores.max_keepdim(3)?.maximum(MASK_NEG)?;
+                if let Some((previous, _, _)) = &running {
+                    peak = peak.maximum(previous)?;
+                }
+                let weights = scores.broadcast_sub(&peak)?.exp()?;
+                let mut mass = weights.sum_keepdim(3)?;
+                let mut sum = if normalize {
+                    weights.broadcast_div(&mass)?.matmul(&value)?
+                } else {
+                    weights.matmul(&value)?
+                };
+                #[cfg(feature = "model-inference-proof")]
+                if let Some(control) = control.filter(|c| !c.normalize && (c.observe)()) {
+                    // Actual stock score, mask, mass and V; compare on the
+                    // same input, with no change to the returned stock output.
+                    let stock = sum.broadcast_div(&mass)?;
+                    let candidate = weights.broadcast_div(&mass)?.matmul(&value)?;
+                    (control.witness)(glimmer_q4_proof::Tile {
+                        query,
+                        key: &tile_k.narrow(2, 0, count)?,
+                        value: &tile_v.narrow(2, 0, count)?,
+                        scores: &scores,
+                        weights: &weights,
+                        mass: &mass,
+                        stock: &stock,
+                        candidate: &candidate,
+                    });
+                }
+                if let Some((previous, denom, values)) = running.take() {
+                    let adjust = (&previous - &peak)?.exp()?;
+                    mass = (mass + (denom * &adjust)?)?;
+                    sum = (sum + values.broadcast_mul(&adjust)?)?;
+                }
+                *running = Some((peak, mass, sum));
+                operands = Some((count, kt, value));
+            }
+        }
+        let mut output = Vec::with_capacity(parts.len());
+        for (_, n, _, _, running) in parts {
+            let (_, denom, values) =
+                running.ok_or_else(|| CandleError::Msg("empty tiled GQA".into()))?;
+            let normalized = if normalize {
+                values
+            } else {
+                values.broadcast_div(&denom)?
+            };
+            output.push(
+                normalized
+                    .reshape((b, h, n, d))?
+                    .to_dtype(queries.dtype())?,
+            );
+        }
+        Ok(Tensor::cat(&output, 2)?)
     }
 
     /// Try FlashAttention-2 for LLM `[B, H, Sq, D]` operands (`head_dim <= 512`, multiple of 8,
@@ -3717,6 +4126,51 @@ impl AttentionOp {
         spec: DecodeAttnSpec,
     ) -> candle_core::Result<Tensor> {
         candle_quant_kernels::decode_attention(q, k, v, start, spec)
+    }
+
+    /// [`Self::attend_decode_cuda`] over K/V whose first row holds column `first`, such as the
+    /// retained keys of a sliding-window cache. `start` is the column of the first query, and
+    /// `pads` the left padding of each sequence of a batch. A query's bits depend only on its own
+    /// visible keys, not on `first`, its padding, or the other queries and sequences of the step.
+    pub fn attend_decode_from(
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        start: &Tensor,
+        first: usize,
+        pads: Option<&Tensor>,
+        spec: DecodeAttnSpec,
+    ) -> candle_core::Result<Tensor> {
+        candle_quant_kernels::decode_attention_from(q, k, v, start, first, pads, spec)
+    }
+
+    /// [`Self::attend_decode_from`] over the `held` columns of the cache's own BF16 buffers, a ring
+    /// included, without a copy. `first` is the column of the first held row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_decode_stored(
+        q: &Tensor,
+        (k, v): (&Tensor, &Tensor),
+        held: HeldColumns,
+        start: &Tensor,
+        first: usize,
+        pads: Option<&Tensor>,
+        spec: DecodeAttnSpec,
+    ) -> candle_core::Result<Tensor> {
+        candle_quant_kernels::decode_attention_stored(q, k, v, held, start, first, pads, spec)
+    }
+
+    /// [`Self::attend_decode_stored`] over the `held` rows of a four-bit cache, `(codes, metadata)`,
+    /// the first of which is column 0. A query gets the bits of the same step over the decoded
+    /// BF16 rows.
+    pub fn attend_decode_packed(
+        q: &Tensor,
+        (codes, metadata): (&Tensor, &Tensor),
+        held: HeldColumns,
+        start: &Tensor,
+        pads: Option<&Tensor>,
+        spec: DecodeAttnSpec,
+    ) -> candle_core::Result<Tensor> {
+        candle_quant_kernels::decode_attention_packed(q, codes, metadata, held, start, pads, spec)
     }
 }
 
@@ -4033,6 +4487,63 @@ where
 mod gqa_fallback_tests {
     use super::*;
     use candle_core::Device;
+
+    #[test]
+    fn causal_tile_uses_absolute_query_and_key_origins() -> Result<()> {
+        // Crossing the key-tile boundary after a prefixed prefill. This
+        // checks mask construction only, without running attention.
+        let mask = causal_mask_tile(255, 256, 3, 3, &Device::Cpu)?;
+        assert_eq!(
+            mask.flatten_all()?.to_vec1::<f32>()?,
+            [MASK_NEG, MASK_NEG, MASK_NEG, 0., MASK_NEG, MASK_NEG, 0., 0., MASK_NEG]
+        );
+        Ok(())
+    }
+
+    /// The mask that the device builds has the bits of the host's, on every side of the diagonal
+    /// and of the window's edge.
+    #[test]
+    fn device_masks_repeat_the_host_masks() -> Result<()> {
+        let dev = &Device::Cpu;
+        let bits = |t: &Tensor| -> Result<Vec<u32>> {
+            assert_eq!((t.dims4()?.0, t.dims4()?.1, t.dtype()), (1, 1, DType::F32));
+            let values = t.flatten_all()?.to_vec1::<f32>()?;
+            Ok(values.into_iter().map(f32::to_bits).collect())
+        };
+        for (query, key, queries, keys) in
+            [(255, 256, 3, 3), (4, 0, 3, 7), (0, 0, 5, 5), (9, 2, 2, 4)]
+        {
+            assert_eq!(
+                bits(&causal_band((query, queries), (key, keys), None, dev)?)?,
+                bits(&causal_mask_tile(query, key, queries, keys, dev)?)?,
+                "{queries} queries from {query}, {keys} keys from {key}"
+            );
+        }
+        for (start, queries, total, keys) in [(0, 4, 4, 9), (2, 3, 6, 11), (0, 5, 5, 5)] {
+            for window in [1, 3, 8, 20] {
+                let first = keys - total + start;
+                assert_eq!(
+                    bits(&causal_band(
+                        (first, queries),
+                        (0, keys),
+                        Some(window),
+                        dev
+                    )?)?,
+                    bits(&sliding_causal_mask_chunk(
+                        start,
+                        queries,
+                        total,
+                        keys,
+                        window as i32,
+                        DType::F32,
+                        dev
+                    )?)?,
+                    "{queries} of {total} queries, {keys} keys, window {window}"
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn attend_dense_cpu_fallback_handles_grouped_kv_heads() {

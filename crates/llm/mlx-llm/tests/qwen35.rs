@@ -37,6 +37,7 @@ fn run(p: &dyn TextLlm, r: &TextLlmRequest) -> (TextLlmOutput, String, String) {
         .generate(r, &mut |ev| {
             if let StreamEvent::Token { text, channel, .. } = ev {
                 match channel {
+                    Channel::Commentary => panic!("unexpected commentary channel"),
                     Channel::Thinking => think.push_str(&text),
                     Channel::Content => content.push_str(&text),
                 }

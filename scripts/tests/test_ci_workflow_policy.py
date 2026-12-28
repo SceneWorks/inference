@@ -348,7 +348,12 @@ def qwen21_primary_concurrency_errors(workflow: dict) -> list[str]:
                     "gemma4-cuda", "gemma4-mlx", "gemma4-reference",
                     "gemma4-verify-tiers-candle", "gemma4-verify-tiers-mlx",
                     "eng16-chained-denoise-mlx", "eng16-chained-denoise-cuda",
-                    "dflash2-distill", "candle-tp2-proof"}
+                    "dflash2-distill", "candle-tp2-proof", "glimmer-bridge-mlx", "glimmer-bridge-cuda", "glimmer-q8",
+                    "glimmer-quant-reference", "glimmer-training-reference", "glimmer-mlx-q8-retention", "glimmer-quant-native",
+                    "glimmer-draft-reference", "glimmer-native-training",
+                    "glimmer-adapter-reference", "glimmer-q8-diagnostic", "glimmer-draft-native", "glimmer-adapter-native",
+                    "glimmer-reference-variants", "glimmer-bf16-native", "glimmer-pass-rules",
+                    "glimmer-nvfp4-lora-reference", "glimmer-nvfp4-lora-native"}
                 expected = "inference-real-weights-qwen21-primary-mac" if primary else "inference-real-weights-physical-host"
                 # SW-7202: the full-tier conversions serialize per backend, outside the shared group.
                 if event == "workflow_dispatch" and profile in QWEN38_FULL_TIERS_PROFILES:
@@ -367,6 +372,8 @@ def qwen21_primary_concurrency_errors(workflow: dict) -> list[str]:
                 for run_id, sha, phase in variants:
                     if proof_dispatch:
                         expected = f"inference-model-proof-{run_id}-1"
+                    if event == "workflow_dispatch" and profile == "glimmer-memory-terminal":
+                        expected = f"inference-glimmer-memory-{run_id}-1"
                     values = {"github.event_name": event, "inputs.profile": profile,
                               "inputs.qwen_image_2_1_lora_runner": runner,
                               "inputs.qwen_image_2_1_lora_phase": phase,
@@ -928,7 +935,7 @@ def real_weight_pip_policy_errors(workflow: str) -> list[str]:
         # 58 since SW-7414 added the dispatch-only `mlx-gemma4-tiers` job.
         # 56 since SW-7542 retired the two Krea Realtime lanes (`mlx-krea-realtime`, `-s18-sweep`);
         # 52 since SW-7547 retired the four Chroma lanes (auxiliary, publish, decode-quality, memory ladder).
-        MACOS_HUB_LOCK: 52,
+        MACOS_HUB_LOCK: 54,  # SW-F411 explicit DevWorks Glimmer MLX capture and Q8 preparation
         # 21 since SW-7089 added the dispatch-only `candle-minimax-h3-image` job;
         # 22 since SW-7099 added the dispatch-only `candle-minimax-h3-image-pe` job;
         # 20 since sc-24214 added the dispatch-only `candle-supra2` job;
@@ -956,7 +963,7 @@ def real_weight_pip_policy_errors(workflow: str) -> list[str]:
         # 35 since SW-7383 added the dispatch-only `candle-qwen4-tiers` job.
         # 36 since SW-7049 added the dispatch-only `eng16-chained-denoise-cuda` job.
         # 37 since SW-7414 added the dispatch-only `candle-gemma4-tiers` job.
-        WINDOWS_HUB_LOCK: 37,
+        WINDOWS_HUB_LOCK: 38,  # SW-F411 explicit DevWorks Glimmer CUDA capture
         # +1 since SW-6062 added the dispatch-only `candle-minimax-h3-refmod` job.
         LINUX_REFMOD_EXCHANGE_LOCK: 1,
         # `candle-scail2-shared` is the only lane on the py314 Windows lock.
@@ -1210,6 +1217,13 @@ def manifest_environment_wiring_errors(models: list[dict], workflows: str) -> li
 
 
 class CiWorkflowPolicyTests(unittest.TestCase):
+    def test_glimmer_manual_workflows_read_runner_context_only_at_step_scope(self) -> None:
+        for path in sorted(REAL_WEIGHTS_WORKFLOW.parent.glob('glimmer-*.yml')):
+            workflow = yaml.safe_load(path.read_text(encoding='utf-8'))
+            for name, job in workflow['jobs'].items():
+                with self.subTest(workflow=path.name, job=name):
+                    self.assertFalse(any('runner.' in str(value) for value in job.get('env', {}).values()))
+
     def test_simulator_sana_is_manual_reusable_route_with_exact_binding(self) -> None:
         workflow = yaml.safe_load(REAL_WEIGHTS_WORKFLOW.read_text(encoding="utf-8"))
         dispatch = workflow.get("on", workflow.get(True))["workflow_dispatch"]["inputs"]
@@ -1749,8 +1763,8 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         # 57 / 36 after SW-7049 added the dispatch-only ENG-16 chained-denoise proof pair.
         # 58 / 37 after SW-7414 added the dispatch-only Gemma 4 tier pair.
         # 56 / 37 after SW-7542 retired the two macOS Krea Realtime lanes.
-        self.assertEqual(workflow.count(MACOS_HUB_LOCK), 52)
-        self.assertEqual(workflow.count(WINDOWS_HUB_LOCK), 37)
+        self.assertEqual(workflow.count(MACOS_HUB_LOCK), 54)
+        self.assertEqual(workflow.count(WINDOWS_HUB_LOCK), 38)
         self.assertEqual(workflow.count(LINUX_REFMOD_EXCHANGE_LOCK), 1)
         self.assertEqual(workflow.count(WINDOWS_SCAIL_HUB_LOCK), 1)
         self.assertEqual(workflow.count(MACOS_H3_IMAGE_REFERENCE_LOCK), 1)

@@ -1052,6 +1052,7 @@ fn replies_split_as_the_reference_parser_splits_them() {
             let structural = tokenizer.is_structural(ids[end - 1]);
             for span in thinking.push_token(delta, structural) {
                 match span.channel {
+                    Channel::Commentary => panic!("unexpected Qwen4 commentary"),
                     Channel::Thinking => reasoning.push_str(&span.text),
                     Channel::Content => {
                         content.extend(calls.push_token(&span.text, structural));

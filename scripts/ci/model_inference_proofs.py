@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT))
 from scripts.ci.model_proof_parent_helpers import validate_parent_helpers
 from scripts.ci.model_proof_resources import validate_child_visibility
 from scripts.ci.model_proof_inputs import assess_inputs, receipt_claims, validate_contract
+from scripts.ci import glimmer_reference_artifact as glimmer
 from scripts.ci import model_proof_multi_cuda as multi_cuda
 from scripts.ci import (
     h3_protection_evidence, h3_windows_evidence, krea_recovery, krea_paired, ltx_carry_evidence,
@@ -676,6 +677,7 @@ def select(rows: tuple[dict, ...], selection: str, backend: str, configuration: 
     # These cases require their exact asset setup or a paired source oracle.
     candidates = tuple(row for row in candidates if selection == identity(row) or (
         identity(row) not in SENSENOVA_PROOFS.values()
+        and identity(row) not in glimmer.PROOFS.values()
         and identity(row) not in H3_CONTINUITY_PROOFS.values()
         and identity(row) not in H3_PROTECTION_PROOFS.values()
         and identity(row) not in H3_WINDOWS_PROOFS.values()
@@ -711,7 +713,7 @@ def request(raw: str, backend: str) -> dict:
     if (not isinstance(value, dict) or not {'selection', 'policy'} <= set(value)
             or not set(value) <= {'selection', 'policy', 'runner', 'configuration', 'training_comparison', 'download_missing',
                                   'hub_snapshots', 'sensenova_reference_policy', 'sensenova_publish',
-                                  'sensenova_source_sha'} | multi_cuda.FIELDS):
+                                  'sensenova_source_sha', 'glimmer_reference'} | multi_cuda.FIELDS):
         raise ValueError('request requires selection and explicit resource policy; only declared runner/configuration/comparison/resource options may be optional')
     if 'configuration' in value and (not isinstance(value['configuration'], str) or not NAME.fullmatch(value['configuration'])):
         raise ValueError('configuration must select one fixed declared name')
@@ -752,6 +754,7 @@ def request(raw: str, backend: str) -> dict:
                                                     video_long_chain_evidence.H3_BINDINGS['mlx']):
         if value.get('runner') != 'nax-cv-validation' or value.get('download_missing') is not True:
             raise ValueError('H3 continuity requires the provisioned nax-cv-validation route and download_missing=true')
+    glimmer.validate_request(value, backend)
     ltx_carry_evidence.check_route(value, backend)
     ltx_windows_evidence.check_route(value, backend)
     video_long_chain_evidence.check_route(value, backend)
@@ -1455,6 +1458,8 @@ def run(rows: tuple[dict, ...], backend: str, value: dict, expected: str, output
         'policy_sha256': policy.sha256, 'selected': len(rows), 'selected_bindings': [identity(row) for row in rows],
         'request_selection': value['selection'], 'completed': 0,
         'accepted': False, 'cases': []}
+    if 'glimmer_reference' in value:
+        receipt['glimmer_reference'] = glimmer.native_binding(value, expected)
     receipt.update(receipt_claims([], False))
     card = {'selection': None, 'pending': card_free, 'env': None}
     if card_free:
@@ -1993,6 +1998,8 @@ def verify_artifacts(output: Path, temporary: Path, value: dict, expected: str,
     receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
     if receipt.get('source', {}).get('revision') != expected:
         raise ValueError('evidence belongs to another source revision')
+    if 'glimmer_reference' in value and receipt.get('glimmer_reference') != glimmer.native_binding(value, expected):
+        raise ValueError('Glimmer reference receipt changed after execution')
     approved_bindings = [identity(row) for row in approved_rows]
     approved_uuids = ()
     if multi_cuda.FIELDS.intersection(value) or any(all(row.get(key) == item for key, item in multi_cuda.CASE.items()) for row in approved_rows):
@@ -2174,6 +2181,10 @@ def main() -> int:
                 raise ValueError('explicit fixed backend is required')
             raw = args.request if args.request_env is None else os.environ.get(args.request_env, '')
             value = request(raw, args.backend)
+        if 'glimmer_reference' in value:
+            if args.binding_env is not None:
+                raise ValueError('dispatch Glimmer directly through model-inference-proofs.yml')
+            glimmer.verify_ancestry(value['glimmer_reference']['source_sha'], args.expected_sha)
         if 'sensenova_source_sha' in value and value['sensenova_source_sha'] != args.expected_sha:
             raise ValueError('dispatched inference SHA differs from the requested SenseNova source')
         rows = select(load_registry(args.registry), value['selection'], args.backend,
@@ -2263,6 +2274,9 @@ def main() -> int:
                 asset_setup = 'qwen4-lora-fixture'
             plan = {'runner': runner, 'asset_setup': asset_setup, 'backend': args.backend, 'request': value, 'selected': len(rows),
                     'bindings': [identity(row) for row in rows]}
+            if 'glimmer_reference' in value:
+                glimmer.check_slots(rows, hub_snapshots)
+                plan['glimmer_reference'] = value['glimmer_reference']
             if hub_snapshots:
                 plan['hub_snapshots'] = hub_snapshots
             configured = {identity(row): row['selected_configuration'] for row in rows if 'selected_configuration' in row}

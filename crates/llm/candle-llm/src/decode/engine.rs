@@ -1297,6 +1297,26 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             constraint.as_deref_mut(),
         )?,
     };
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    if crate::glimmer_parity::active() {
+        assert!(plain_greedy && sampler.is_none() && constraint.is_none());
+        crate::glimmer_parity::initial(cache, &logits, first, &history)?;
+    }
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    crate::glimmer_phases::first_token();
+    #[cfg(test)]
+    crate::glimmer_witness::decisions(
+        &logits,
+        &[first],
+        &history,
+        cache.len() - 1,
+        &config.sampling,
+        if kind == ProposerKind::BlockDraft {
+            "initial_target"
+        } else {
+            "ordinary"
+        },
+    );
     drop(timed);
     record_phase_step(
         &mut stats.phase_timings,
@@ -1361,6 +1381,8 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             && kind != ProposerKind::PromptLookup;
         let use_primary =
             !demoted && !probing && step_plan.proposer == kind && kind != ProposerKind::None;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        crate::glimmer_phases::step_start();
         let step_started = clock.as_ref().map(|c| c.now());
         let step_syncs = host_sync_count();
         let step_graphs = graph_tally();
@@ -1728,6 +1750,8 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                     StepTokens::Device(&on_device)
                 }
             };
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            let parity_trial = crate::glimmer_parity::before(model, cache, tokens, &history)?;
             let ver_clock = clock.as_ref().map(|c| c.now());
             let timed = event("step", 1 + num_drafts);
             let verified = model.verify_tokens(
@@ -1757,10 +1781,21 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                 break;
             };
 
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            crate::glimmer_parity::verified(
+                model,
+                cache,
+                &out.logits,
+                parity_trial,
+                step_want_hidden,
+            )?;
+
             // 3. Decide, on host, from one transfer. A caller sampler only ever runs without drafts:
             //    its one row is the caller's draw.
             let sync_clock = clock.as_ref().map(|c| c.now());
             let timed = event("wait for the step and choose", 1 + num_drafts);
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            let phase = crate::glimmer_phases::scope(crate::glimmer_phases::Phase::Readback);
             let (draft_ids, committed, accepted) = match sampler.as_deref_mut() {
                 Some(sampler) => {
                     let n = out.logits.dim(1)?;
@@ -1787,11 +1822,26 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                     constraint.as_deref_mut(),
                 )?,
             };
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            drop(phase);
             drop(timed);
             sync_ns = elapsed_ns(sync_clock);
             if let (Some(c), Some(checkpoint)) = (constraint.as_mut(), constraint_checkpoint) {
                 c.rewind(checkpoint);
             }
+            #[cfg(test)]
+            crate::glimmer_witness::decisions(
+                &out.logits,
+                &committed,
+                &history,
+                base,
+                &config.sampling,
+                if kind == ProposerKind::BlockDraft {
+                    "actual_verify"
+                } else {
+                    "ordinary"
+                },
+            );
             // Drafts past a stop token were never a proposal (the decision dropped them); the cache
             // still holds all `num_drafts + 1` verify positions, so `accepted < num_drafts` below
             // rolls it back to the kept prefix.
@@ -1893,10 +1943,43 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                     kept_hidden.as_ref(),
                     position + 1,
                 )?;
+                #[cfg(test)]
+                if kind == ProposerKind::BlockDraft {
+                    crate::glimmer_witness::update(|c| {
+                        let first = c.cached_ids.len();
+                        c.cached_ids.push(cur);
+                        c.cached_ids.extend_from_slice(&draft_ids[..accepted]);
+                        assert_eq!(base, c.draft_before);
+                        assert_eq!(cache.len(), c.last_draft.0);
+                        assert_eq!(
+                            c.last_draft.1,
+                            (cache.len() as usize).min(core_llm::glimmer::SLIDING_WINDOW - 1)
+                        );
+                        assert_eq!(cache.len() as usize, c.prompt.len() + c.cached_ids.len());
+                        if accepted < draft_ids.len() {
+                            c.rejected_step = Some(serde_json::json!({
+                                "target_before":base,"draft_before":c.draft_before,
+                                "target_after":cache.len(),"draft_after":c.last_draft.0,
+                                "proposed":draft_ids.len(),"accepted":accepted,
+                                "committed_ids":&c.cached_ids[first..]
+                            }));
+                        }
+                    });
+                }
                 commit_extra_ns = commit_extra_ns.saturating_add(elapsed_ns(commit_clock));
             }
             previous_hidden = last_row(kept_hidden.as_ref())?;
         }
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        crate::glimmer_parity::committed(
+            cache,
+            &draft_ids,
+            &committed,
+            accepted,
+            kind == ProposerKind::BlockDraft,
+        )?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        crate::glimmer_phases::step_end(1 + num_drafts, accepted);
         record_phase_step(
             &mut stats.phase_timings,
             verify_ns,

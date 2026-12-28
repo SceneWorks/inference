@@ -12,6 +12,7 @@ pub mod dspine;
 pub mod gemma4_assistant;
 pub mod gemma4_mm;
 pub mod gemma4_vision;
+pub(crate) mod glimmer_vision;
 pub mod gpt_bigcode;
 pub mod llama;
 pub mod qwen25_vision;

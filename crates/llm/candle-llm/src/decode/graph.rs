@@ -309,23 +309,33 @@ pub fn cuda_graphs_policy_guard(enabled: Option<bool>) -> CudaGraphsPolicyGuard 
 /// same process, so every unit test that opens a CUDA device — through
 /// [`select_device`](crate::device::select_device) or `crate::device::new_cuda_for_test`, which
 /// both call this — is serialized with every test that captures (those hold the guard). The lock
-/// is re-entrant on its thread, so a guard taken before or after still works; a test must not
-/// open a CUDA device from a thread it spawns while it holds the lock. Idempotent per thread.
-#[cfg(all(test, feature = "cuda"))]
+/// is re-entrant on its thread, so a guard taken before or after still works; a thread that a test
+/// spawns waits forever if it opens a CUDA device while the test holds the lock, unless it calls
+/// [`share_cuda_test_lock`] first. Idempotent per thread.
+#[cfg(test)]
 pub(crate) fn hold_cuda_test_lock() {
-    use crate::primitives::switch::SwitchLock;
-    use std::cell::RefCell;
-    thread_local! {
-        static HELD: RefCell<Option<SwitchLock>> = const { RefCell::new(None) };
-    }
-    HELD.with(|held| {
-        held.borrow_mut().get_or_insert_with(|| SWITCH.hold());
+    CUDA_TEST_LOCK.with_borrow_mut(|held| {
+        held.get_or_insert_with(|| Some(SWITCH.hold()));
     });
+}
+
+/// Unit-test seam: let the calling thread open CUDA devices under the lock that the test which
+/// spawned it holds. That test must hold it until this thread is done with its devices.
+#[cfg(test)]
+pub(crate) fn share_cuda_test_lock() {
+    CUDA_TEST_LOCK.with_borrow_mut(|held| assert!(held.replace(None).is_none()));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// This thread's hold of the CUDA test lock, or `Some(None)` under the hold of another thread.
+    static CUDA_TEST_LOCK: std::cell::RefCell<Option<Option<crate::primitives::switch::SwitchLock>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Unit-test probe: the CUDA test lock ([`hold_cuda_test_lock`]) if no other thread holds it,
 /// without waiting.
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(test)]
 pub(crate) fn try_cuda_test_lock() -> Option<crate::primitives::switch::SwitchLock> {
     SWITCH.try_hold()
 }

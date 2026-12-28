@@ -54,6 +54,7 @@ fn precompute_coeffs(
     in_size: usize,
     out_size: usize,
     support_radius: f64,
+    kernel: fn(f64) -> f64,
 ) -> Vec<(usize, Vec<f64>)> {
     let scale = in_size as f64 / out_size as f64;
     let filterscale = scale.max(1.0);
@@ -66,7 +67,7 @@ fn precompute_coeffs(
         let mut weights = Vec::with_capacity(xmax - xmin);
         let mut total = 0.0;
         for x in xmin..xmax {
-            let w = cubic((x as f64 - center + 0.5) / filterscale);
+            let w = kernel((x as f64 - center + 0.5) / filterscale);
             weights.push(w);
             total += w;
         }
@@ -129,6 +130,42 @@ pub fn resize_bicubic_u8(
     out_h: usize,
     out_w: usize,
 ) -> Result<Vec<f32>> {
+    resize_pil_u8(src, in_h, in_w, out_h, out_w, 2., cubic)
+}
+
+/// PIL's radius-three Lanczos kernel on the same fixed-point RGB path.
+pub fn resize_lanczos_u8(
+    src: &[u8],
+    in_h: usize,
+    in_w: usize,
+    out_h: usize,
+    out_w: usize,
+) -> Result<Vec<f32>> {
+    fn sinc(x: f64) -> f64 {
+        if x == 0. {
+            return 1.;
+        }
+        let angle = x * std::f64::consts::PI;
+        angle.sin() / angle
+    }
+    resize_pil_u8(src, in_h, in_w, out_h, out_w, 3., |x| {
+        if (-3.0..3.0).contains(&x) {
+            sinc(x) * sinc(x / 3.)
+        } else {
+            0.
+        }
+    })
+}
+
+fn resize_pil_u8(
+    src: &[u8],
+    in_h: usize,
+    in_w: usize,
+    out_h: usize,
+    out_w: usize,
+    radius: f64,
+    kernel: fn(f64) -> f64,
+) -> Result<Vec<f32>> {
     const C: usize = 3;
     if in_h == 0 || in_w == 0 || out_h == 0 || out_w == 0 {
         return Err(PreprocessError(format!(
@@ -145,7 +182,7 @@ pub fn resize_bicubic_u8(
     let bias = 1i64 << (PRECISION_BITS - 1);
 
     // Horizontal pass: (in_h, in_w) -> (in_h, out_w).
-    let hcoeffs = quantize_coeffs(&precompute_coeffs(in_w, out_w, 2.0));
+    let hcoeffs = quantize_coeffs(&precompute_coeffs(in_w, out_w, radius, kernel));
     let mut horiz = vec![0f32; in_h * out_w * C];
     for y in 0..in_h {
         for (xx, (xmin, w)) in hcoeffs.iter().enumerate() {
@@ -160,7 +197,7 @@ pub fn resize_bicubic_u8(
     }
 
     // Vertical pass: (in_h, out_w) -> (out_h, out_w).
-    let vcoeffs = quantize_coeffs(&precompute_coeffs(in_h, out_h, 2.0));
+    let vcoeffs = quantize_coeffs(&precompute_coeffs(in_h, out_h, radius, kernel));
     let mut out = vec![0f32; out_h * out_w * C];
     for (yy, (ymin, w)) in vcoeffs.iter().enumerate() {
         for x in 0..out_w {

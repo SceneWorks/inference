@@ -20,6 +20,7 @@ use super::{
 pub enum TrainingBaseFamily {
     Qwen4Moe,
     Qwen38Dense,
+    Glimmer,
 }
 
 /// Dataset split provenance. `SealedFinal` is strictly refused for any training ingestion.
@@ -109,6 +110,35 @@ pub struct TemplateIdentity {
 }
 
 impl TemplateIdentity {
+    /// Bind the upstream template and tokenizer, the effective MiniJinja source
+    /// after transformations, and the conversation date used for all prefixes.
+    pub fn official_glimmer(date: &str) -> Result<Self, TrainingContractError> {
+        use crate::glimmer::{Chat, TEMPLATE_SHA256, TOKENIZER_SHA256};
+        static NATIVE_SHA: std::sync::LazyLock<String> =
+            std::sync::LazyLock::new(|| super::sha256_bytes_hex(Chat::native_source().as_bytes()));
+        Chat::validate_date(date).map_err(|e| TrainingContractError::InvalidField {
+            field: "glimmer.current_date".into(),
+            reason: e.to_string(),
+        })?;
+        Ok(Self {
+            tokenizer_sha256: TOKENIZER_SHA256.into(),
+            chat_template_sha256: TEMPLATE_SHA256.into(),
+            renderer_id: "core_llm::glimmer::Chat.v1".into(),
+            renderer_revision: format!("sha256:{}@{date}", *NATIVE_SHA),
+        })
+    }
+
+    /// Verify the renderer identity before returning the pinned date for replay.
+    pub fn glimmer_date(&self) -> Result<&str, TrainingContractError> {
+        let date = self
+            .renderer_revision
+            .rsplit_once('@')
+            .map(|(_, d)| d)
+            .unwrap_or_default();
+        self.check_compatible(&Self::official_glimmer(date)?)?;
+        Ok(date)
+    }
+
     /// Validate that all hashes and renderer identifiers are well-formed.
     pub fn validate(&self) -> Result<(), TrainingContractError> {
         normalize_sha256_hex("template.tokenizer_sha256", &self.tokenizer_sha256)?;
@@ -210,6 +240,18 @@ impl PolicyIdentity {
             normalize_sha256_ref("policy.adapter_digest", adapter)?;
         }
         self.template.validate()?;
+        if self.base_family == TrainingBaseFamily::Glimmer {
+            super::TrainingBaseSpec {
+                family: self.base_family,
+                repo_id: self.base_model_repo.clone(),
+                revision: self.base_model_revision.clone(),
+                config_sha256: self.base_config_sha256.clone(),
+                build_dtype: "bf16".into(),
+                proof_base: false,
+            }
+            .validate()?;
+            self.template.glimmer_date()?;
+        }
         Ok(())
     }
 
@@ -522,6 +564,19 @@ impl ToolReceiptRef {
     }
 }
 
+// v1 transports token IDs only. A repeated media ID represents a grid of
+// frame embeddings, which a text-only training sequence cannot reconstruct.
+pub(super) fn glimmer_input_error(ids: &[u32]) -> Option<&'static str> {
+    use crate::glimmer::{IMAGE_TOKEN_ID, VIDEO_TOKEN_ID, VOCAB_SIZE};
+    ids.iter().find_map(|&id| match id {
+        IMAGE_TOKEN_ID | VIDEO_TOKEN_ID => {
+            Some("unbound Glimmer media placeholder in text-only v1 training input")
+        }
+        id if id as usize >= VOCAB_SIZE => Some("token outside the Glimmer vocabulary"),
+        _ => None,
+    })
+}
+
 /// One model generation turn inside a multi-turn rollout episode.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RolloutTurn {
@@ -540,6 +595,31 @@ pub struct RolloutTurn {
 }
 
 impl RolloutTurn {
+    pub(crate) fn validate_for_policy(
+        &self,
+        policy: &PolicyIdentity,
+    ) -> Result<usize, TrainingContractError> {
+        let active = self.validate(&policy.policy_version)?;
+        if policy.base_family == TrainingBaseFamily::Glimmer {
+            let invalid = |reason: &str| TrainingContractError::InvalidRolloutTurn {
+                turn_index: self.turn_index,
+                reason: reason.into(),
+            };
+            if let Some(reason) = glimmer_input_error(&self.prompt_token_ids) {
+                return Err(invalid(reason));
+            }
+            if self.action_mask.len() > crate::glimmer::MAX_POSITION_EMBEDDINGS
+                || self
+                    .sampled_token_ids
+                    .iter()
+                    .any(|&id| id as usize >= crate::glimmer::VOCAB_SIZE)
+            {
+                return Err(invalid("Glimmer position or vocabulary limit exceeded"));
+            }
+        }
+        Ok(active)
+    }
+
     /// Validate exact token, logprob, mask, support, and policy-version invariants.
     /// Returns the number of trainable (`action_mask == 1`) tokens in this turn.
     pub fn validate(&self, expected_policy_version: &str) -> Result<usize, TrainingContractError> {
@@ -739,7 +819,7 @@ impl RolloutEpisode {
                 }
             }
             prev_turn = Some(turn.turn_index);
-            let turn_trainable = turn.validate(&self.policy.policy_version)?;
+            let turn_trainable = turn.validate_for_policy(&self.policy)?;
             total_trainable = total_trainable.saturating_add(turn_trainable);
         }
         Ok(total_trainable)

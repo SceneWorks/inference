@@ -229,6 +229,90 @@ pub struct Nvfp4Weight {
     _uninhabited: std::convert::Infallible,
 }
 
+/// One Blackwell context for mixed static NVFP4, W4A16 and MXFP8.
+/// Probe the actual activation, matmul-tile and gather entry points
+/// before staging any payload. cuBLASLt still selects a hardware GEMM
+/// per shape at runtime and failure is propagated, never downgraded.
+#[cfg(feature = "cuda")]
+pub struct MixedModelOptContext(std::sync::Arc<crate::CublasLt>);
+
+#[cfg(feature = "cuda")]
+impl MixedModelOptContext {
+    pub fn require(device: &Device) -> Result<Self> {
+        let Device::Cuda(dev) = device else {
+            candle_core::bail!("ModelOpt NVFP4 needs CUDA Blackwell");
+        };
+        let cap = crate::device_compute_cap(dev).map_err(candle_core::Error::Msg)?;
+        if let Some(why) = nvfp4_refusal_for_compute_cap(cap) {
+            candle_core::bail!("{why}");
+        }
+        if !crate::cublaslt::compute_cap_meets_mxfp8_floor(cap) {
+            candle_core::bail!("MXFP8 is unavailable on sm_{}{}", cap.0, cap.1);
+        }
+        for (source, symbol) in [
+            (
+                crate::NVFP4_GEMV_SRC,
+                crate::nvfp4_gemv::NVFP4_GEMV_FUNCTION,
+            ),
+            (crate::NVFP4_GEMV_SRC, "nvfp4_embedding_bf16"),
+            (
+                crate::flux3_quant::FLUX3_QUANT_SRC,
+                "modelopt_nvfp4_static_pack_f32",
+            ),
+            (crate::cublaslt::SCALAR_FP8_SOURCE, "mxfp8_activation"),
+        ] {
+            source
+                .compiled(dev)
+                .and_then(|m| m.function(symbol))
+                .map_err(candle_core::Error::wrap)?;
+        }
+        Ok(Self(std::sync::Arc::new(crate::CublasLt::new(device)?)))
+    }
+
+    /// The handle (including its shared workspace) used by both precisions.
+    pub fn handle(&self) -> &std::sync::Arc<crate::CublasLt> {
+        &self.0
+    }
+
+    pub fn stage_nvfp4(
+        &self,
+        rows: usize,
+        cols: usize,
+        global: f32,
+        tile: impl FnMut(std::ops::Range<usize>) -> Result<crate::Nvfp4Tensor>,
+    ) -> Result<Nvfp4Weight> {
+        nvfp4_shape_refusal(rows, cols).map_err(candle_core::Error::wrap)?;
+        if !global.is_finite() || global <= 0. {
+            candle_core::bail!("invalid ModelOpt global multiplier");
+        }
+        Ok(Nvfp4Weight {
+            rows,
+            cols,
+            bias: None,
+            device: self.0.device(),
+            lt: self.0.clone(),
+            staged: self.0.stage_modelopt_tiles(rows, cols, global, tile)?,
+        })
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl Nvfp4Weight {
+    /// ModelOpt W4A4 for every token count, including a single decode row.
+    pub fn forward_modelopt_static(&self, x: &Tensor, input_scale: f32) -> Result<Tensor> {
+        if !x.device().same_device(&self.device)
+            || x.dtype() != candle_core::DType::BF16
+            || x.elem_count() == 0
+            || self.bias.is_some()
+            || self.cols != self.staged.shape_padded().1
+        {
+            candle_core::bail!("invalid static ModelOpt projection");
+        }
+        self.lt
+            .modelopt_nvfp4_static_linear(x, &self.staged, input_scale)
+    }
+}
+
 impl Nvfp4Weight {
     /// Quantize a dense `[out, in]` weight (any float dtype, on `ctx`'s device) to a resident NVFP4
     /// weight. The dense tensor is not retained; drop it to release its memory.

@@ -2,7 +2,7 @@
 //! native representation, then adds the residual before consuming the projection's output.
 use crate::candle_layers::adapt::{effective_lora_dtype, scaled_lora};
 use crate::error::{Error, Result};
-use crate::primitives::projection::WeightCensus;
+use crate::primitives::projection::{Products, WeightCensus};
 use candle_core::{DType, Tensor};
 use candle_quant_kernels::{IndexedExperts, MoeRows};
 
@@ -31,6 +31,29 @@ impl LinearFactors {
         census.record_tensor(&self.a);
         census.record_tensor(&self.b);
     }
+}
+
+/// Hand the base product, `A x`, the residual and the output of `run` to the NVFP4 LoRA layer check.
+#[cfg(all(test, feature = "model-inference-proof"))]
+fn observed_peft(
+    target: (usize, core_llm::adapter::glimmer::Projection),
+    products: Products,
+    base: &Tensor,
+    run: impl FnOnce() -> candle_core::Result<(Tensor, Tensor)>,
+) -> candle_core::Result<(Tensor, Tensor)> {
+    use crate::models::llama::glimmer_components::steps;
+    if !steps::wants_adapter() {
+        return run();
+    }
+    let (outcome, h) = candle_quant_kernels::block_gemv::lora_proof::capture(run);
+    let (result, residual) = outcome?;
+    let products = match products {
+        Products::Ordinary => "ordinary",
+        Products::FixedOrder => "fixed-order",
+    };
+    let h = h.expect("the adapter's own rank-sized product");
+    steps::adapted(target, products, [base, &h, &residual, &result]);
+    Ok((result, residual))
 }
 
 #[derive(Default)]
@@ -74,6 +97,52 @@ impl<const N: usize> LinearAdapters<N> {
     pub fn add(&self, index: usize, x: &Tensor, y: Tensor) -> Result<Tensor> {
         match self.0.as_ref().and_then(|slots| slots[index].as_ref()) {
             Some(adapter) => adapter.add(x, y),
+            None => Ok(y),
+        }
+    }
+
+    /// PEFT combines FP32 residuals with the base in FP32. Keep this distinct
+    /// from the existing Qwen path, which casts the residual before adding.
+    /// Fixed-order products give each row of a block its one-row bits.
+    pub fn add_peft(
+        &self,
+        index: usize,
+        x: &Tensor,
+        y: Tensor,
+        products: Products,
+        #[cfg(test)] target: (usize, core_llm::adapter::glimmer::Projection),
+    ) -> Result<Tensor> {
+        match self.0.as_ref().and_then(|slots| slots[index].as_ref()) {
+            Some(f) => {
+                let run = || match products {
+                    Products::Ordinary => crate::candle_layers::adapt::add_peft_lora_with_residual(
+                        x, &y, &f.a, &f.b, f.scale,
+                    ),
+                    Products::FixedOrder => candle_quant_kernels::block_gemv::peft_lora(
+                        x,
+                        &y,
+                        &f.a,
+                        &f.b,
+                        f.scale as f32,
+                    ),
+                };
+                #[cfg(all(test, feature = "model-inference-proof"))]
+                let (result, _residual) = observed_peft(target, products, &y, run)?;
+                #[cfg(not(all(test, feature = "model-inference-proof")))]
+                let (result, _residual) = run()?;
+                #[cfg(test)]
+                crate::glimmer_witness::adapter(target, x, &y, &_residual, &result);
+                #[cfg(all(test, feature = "model-inference-proof"))]
+                let result = crate::glimmer_witness::w8_adapter::observe(
+                    target,
+                    x,
+                    &y,
+                    (&f.a, &f.b, f.scale),
+                    result,
+                    &_residual,
+                );
+                Ok(result)
+            }
             None => Ok(y),
         }
     }

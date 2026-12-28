@@ -90,6 +90,11 @@ mod chat_template;
 mod constraint;
 mod descriptor;
 mod generate;
+mod glimmer;
+use crate::models::glimmer_source::Source as PackedGlimmer;
+use core_llm::glimmer::source::{Mode as GlimmerMode, Package as GlimmerPackage};
+#[cfg(all(test, feature = "model-inference-proof", feature = "cuda"))]
+pub(crate) use glimmer::training_workspace;
 #[cfg(any(feature = "test-kv-arm", feature = "model-inference-proof"))]
 mod sensenova_proof;
 mod sequence_logits;
@@ -354,6 +359,15 @@ fn priced_request_bytes_full(
     // (BF16 on CUDA). Price its exact per-layer `KvLayout` allocation in `m.kv_layout().dtype`
     // rather than charging `widest_layer()` across every layer in FP32.
     if let Decoder::Causal(m) = model {
+        if m.config().architecture == Architecture::Glimmer {
+            return glimmer::request_bytes(
+                m,
+                route,
+                admitted_prompt,
+                max_new_tokens,
+                vision_workspace,
+            );
+        }
         if m.config().is_gemma4() {
             let layout = m.kv_layout();
             return gemma4_priced_request_bytes(
@@ -672,6 +686,9 @@ impl Decoder {
             Decoder::Qwen35(m) if m.config().qwen4.is_some() => core_llm::BlockDraftFamily::Qwen4,
             Decoder::Qwen35(_) => core_llm::BlockDraftFamily::Qwen35,
             Decoder::Causal(m) if m.config().is_gemma4() => core_llm::BlockDraftFamily::Gemma4,
+            Decoder::Causal(m) if m.config().architecture == Architecture::Glimmer => {
+                core_llm::BlockDraftFamily::Glimmer
+            }
             Decoder::Causal(_) => core_llm::BlockDraftFamily::Qwen35,
         }
     }
@@ -1279,6 +1296,9 @@ fn load_provider_tokenizer(
     arch: Architecture,
     qwen4: Option<&Qwen4Moe>,
 ) -> CoreResult<Tokenizer> {
+    if arch == Architecture::Glimmer {
+        return core_llm::glimmer::load_tokenizer(dir);
+    }
     match (qwen4, arch == Architecture::Gemma4) {
         (Some(_), _) => core_llm::qwen4::load_tokenizer(dir),
         (None, true) => core_llm::gemma4::load_tokenizer(dir),
@@ -1419,6 +1439,7 @@ pub struct LlamaProvider {
     /// Gemma 4 ViT vision tower (`model.vision_tower.*` + `model.embed_vision.*`) for canonical
     /// `Architecture::Gemma4` checkpoints (31B / 26B-A4B). Separate from `Gemma4Unified` `gemma4`.
     gemma4_vision: Option<Gemma4VisionModel>,
+    glimmer_vision: Option<vision_tower::GlimmerTower>,
     /// The measured [`DecodeRecord`] of the most recent [`TextLlm::generate`] call — which decode
     /// path ran and its counters (sc-24129). The backend-neutral `TextLlmOutput` carries only the
     /// MTP subset (`MtpStats`); the full record is read back through
@@ -1494,8 +1515,10 @@ struct ResidentGemma4Assistant {
     context: usize,
 }
 
-/// A block draft resident beside its Qwen3.5/3.8 or Qwen4 target (SW-F360, SW-7197).
+/// A block draft resident beside its target. Original Glimmer assistants
+/// retain the metadata used to seal, price and restore their exact tier.
 struct ResidentBlockDraft {
+    glimmer: Option<core_llm::glimmer::draft::VerifiedDraft>,
     model: crate::models::BlockDraft,
     /// Optional draft-only quantized shadow copy of a dense BF16 target's `lm_head` (SW-7353 AC2).
     shadow_head: Option<crate::models::block_draft::DraftShadowHead>,
@@ -2016,6 +2039,34 @@ impl LlamaProvider {
         }
 
         self.validate(req)?;
+        if let Decoder::Causal(model) = &self.model {
+            if self.architecture == Architecture::Glimmer {
+                let _scope = crate::decode::cancel::cancel_scope(&req.cancel);
+                let prompt =
+                    core_llm::glimmer::Chat::for_request(req)?.encode(req, &self.tokenizer)?;
+                let ids = prompt.ids.iter().map(|&i| i as i32).collect::<Vec<_>>();
+                let logits = self.glimmer_inspection(model, &prompt, req, || {
+                    let mut cache = model.new_static_cache(ids.len()).map_err(to_core)?;
+                    let restored = PrefixRestoreOutcome {
+                        restored: None,
+                        proposer_skipped_longer: false,
+                        restore_time: Duration::ZERO,
+                    };
+                    let result = self.glimmer_prefill(
+                        model,
+                        &mut cache,
+                        restored,
+                        &ids,
+                        &prompt,
+                        &[],
+                        false,
+                        None,
+                    )?;
+                    sequence_logits::values(&result.logits)
+                })?;
+                return Ok((ids, logits));
+            }
+        }
         let (_, prompt_ids) = self.render_request(req, &req.messages)?;
         let logits = match &self.model {
             Decoder::Qwen35(target) => {
@@ -2073,6 +2124,11 @@ impl LlamaProvider {
     /// resolves to a proposer (MTP, prompt lookup) always runs the engine with it, whatever this
     /// says — multimodal requests included (sc-24446).
     pub fn set_decode_path(&mut self, path: DecodePath) -> CoreResult<()> {
+        if self.architecture == Architecture::Glimmer && path == DecodePath::Reference {
+            return Err(CoreError::Unsupported(
+                "Glimmer needs the windowed step cache".into(),
+            ));
+        }
         match path {
             DecodePath::StepModel | DecodePath::Reference => {
                 self.decode_path = path;
@@ -2110,6 +2166,9 @@ impl LlamaProvider {
     /// Whether the vision encoder is in the device's memory now; `None` for a model without one. A
     /// Qwen4 model reads its encoder for the first image and frees it when a request needs the room.
     pub fn vision_encoder_loaded(&self) -> Option<bool> {
+        if let Some(tower) = &self.glimmer_vision {
+            return Some(tower.load_bytes() == 0);
+        }
         Some(self.vision.as_ref()?.tower.load_bytes() == 0)
     }
 
@@ -2272,6 +2331,7 @@ impl LlamaProvider {
                 requested,
                 capacity,
             } => CoreError::RequestResourceExhausted(core_llm::RequestResourceExhausted {
+                mid_request: false,
                 prompt_tokens,
                 max_new_tokens,
                 max_context_tokens: self.descriptor.capabilities.max_context_tokens,
@@ -2302,6 +2362,15 @@ impl LlamaProvider {
 
     /// projections are optionally quantized on load per `spec.quantize`.
     pub fn load(spec: &LoadSpec) -> CoreResult<Self> {
+        Self::load_with_mode(spec, None)
+    }
+
+    /// Require the exact execution and KV recipe for this sealed Glimmer package.
+    pub fn load_glimmer(spec: &LoadSpec, mode: GlimmerMode) -> CoreResult<Self> {
+        Self::load_with_mode(spec, Some(mode))
+    }
+
+    fn load_with_mode(spec: &LoadSpec, requested: Option<GlimmerMode>) -> CoreResult<Self> {
         let _load_cancel = core_llm::install_load_cancel(spec.cancel.clone());
         spec.verify_source_pins()?;
         let source_path = spec.source_path();
@@ -2312,6 +2381,16 @@ impl LlamaProvider {
         if let Some(config) = config.as_ref() {
             // A Qwen4 variant this runtime does not run is refused before any weight is read.
             Qwen4Moe::from_config(config).map_err(CoreError::Unsupported)?;
+        }
+        let glimmer = config
+            .as_ref()
+            .filter(|raw| core_llm::glimmer::Config::recognizes(raw));
+        let selected = glimmer
+            .map(|raw| glimmer::preflight(spec, raw, requested))
+            .transpose()?
+            .map(|(_, mode, _)| mode);
+        if requested.is_some() && selected.is_none() {
+            return Err(CoreError::Unsupported("expected a Glimmer package".into()));
         }
         // Pre-allocation sequential layer-residency gate (SW-7428 / OPT-1): refuse unsupported
         // LoRA / GGUF combinations before selecting devices or reading weights.
@@ -2328,11 +2407,16 @@ impl LlamaProvider {
         // under this switch — and held for the whole load, then recorded so every generation on
         // this provider runs under the same switch. Sequential layer residency disables CUDA graph
         // capture (`SW-7428`).
-        let cuda_graphs = !spec.layer_residency.is_sequential()
+        let cuda_graphs = !config
+            .as_ref()
+            .is_some_and(core_llm::glimmer::Config::recognizes)
+            && !spec.layer_residency.is_sequential()
             && spec.cuda_graphs.unwrap_or_else(cuda_graphs_enabled);
         let _cuda_graphs_scope = crate::decode::cuda_graphs_scope(Some(cuda_graphs));
         let devices = if tp_size > 1 {
             crate::device::select_cuda_devices(tp_size).map_err(to_core)?
+        } else if selected.is_some() {
+            vec![crate::device::select_glimmer_device().map_err(to_core)?]
         } else {
             vec![select_device().map_err(to_core)?]
         };
@@ -2344,17 +2428,40 @@ impl LlamaProvider {
                 }
                 Ok(())
             },
-            || Self::load_on_device(spec, validated_adapter, cuda_graphs, devices),
+            || {
+                let packed = glimmer
+                    .map(|raw| {
+                        PackedGlimmer::prepare(
+                            spec,
+                            raw,
+                            selected,
+                            devices[0].is_cuda(),
+                            Some(&devices[0]),
+                        )
+                    })
+                    .transpose()?
+                    .flatten();
+                Self::load_on_device(
+                    spec,
+                    validated_adapter,
+                    cuda_graphs,
+                    devices,
+                    packed.as_ref(),
+                    selected,
+                )
+            },
         )
     }
 
     fn load_on_device(
         spec: &LoadSpec,
-        validated_adapter: Option<core_llm::ValidatedLlmAdapter>,
+        validated_adapter: Option<ValidatedAdapter>,
         cuda_graphs: bool,
-        devices: Vec<Device>,
+        mut devices: Vec<Device>,
+        packed: Option<&std::sync::Arc<PackedGlimmer>>,
+        selected: Option<GlimmerMode>,
     ) -> CoreResult<Self> {
-        let device = devices[0].clone();
+        let mut device = devices[0].clone();
         let tp2 = devices.len() == 2;
         let source_path = spec.source_path();
         // NVFP4 (sc-24135): the capability floor is settled first — before the accelerator gate,
@@ -2395,14 +2502,18 @@ impl LlamaProvider {
                     fits,
                 ));
             }
-            let estimate = Self::load_memory_estimate_for_device_with_adapter(
-                spec,
-                device.is_cuda(),
-                true,
-                Some(&device),
-                validated_adapter.as_ref(),
-                native_head,
-            )?;
+            let estimate = if let Some(source) = packed {
+                glimmer::packed_estimate(spec, &source.plan, validated_adapter.as_ref())?
+            } else {
+                Self::load_memory_estimate_for_device_with_adapter(
+                    spec,
+                    device.is_cuda(),
+                    true,
+                    Some(&device),
+                    validated_adapter.as_ref(),
+                    native_head,
+                )?
+            };
             let (host, required) = (estimate.host_required_bytes, estimate.device_required_bytes);
             let available = required
                 .map(|_| request_available_memory(&device))
@@ -2500,6 +2611,18 @@ impl LlamaProvider {
             device_admitted.zip(device_optional),
             Some(&device),
         )?;
+        let admitted_draft =
+            matches!(&draft, Some((_, Ok(_)))) || matches!(&block_draft_plan, Some((_, Ok(_))));
+        if let Some(mode) = selected {
+            // A capacity refusal can omit the optional assistant only if the
+            // resulting combination has independent release evidence.
+            core_llm::glimmer::qualification::require(
+                core_llm::DecodeBackend::CandleCuda,
+                mode,
+                admitted_draft,
+                validated_adapter.is_some(),
+            )?;
+        }
         if let Some((_, Ok(est))) = &block_draft_plan {
             host_admitted = host_admitted.saturating_add(est.host_required_bytes);
             device_admitted = device_admitted
@@ -2560,6 +2683,13 @@ impl LlamaProvider {
             Some(Quantize::Q8) => Some(ProjectionFormat::from(QuantSpec::q8())),
             Some(Quantize::Nvfp4) => nvfp4,
         };
+        // Price the workspace before allocating it. Only the load-failure
+        // fence still has the original device on the same stream. Every
+        // model tensor (including staged layers) inherits the private handle.
+        if selected == Some(GlimmerMode::CandleQ8W8A16) {
+            crate::device::install_w8a16_workspace(&mut device).map_err(to_core)?;
+            devices[0] = device.clone();
+        }
         let mut provider = if crate::gguf::is_gguf_file_path(source_path) {
             Self::load_gguf(
                 source_path,
@@ -2574,12 +2704,13 @@ impl LlamaProvider {
                 ));
             }
             let mut prov = Self::load_dir(
-                source_path,
+                spec,
                 &devices,
                 requested.as_ref(),
                 native_head,
                 spec.offload_policy,
                 spec.layer_residency,
+                packed,
             )?;
             if let Decoder::Qwen35(m) = &prov.model {
                 if prov.architecture == Architecture::Qwen35 {
@@ -2608,22 +2739,33 @@ impl LlamaProvider {
         provider.load_record.requested = spec.quantize;
         provider.load_record.cuda_graphs = Some(cuda_graphs);
         if let Some(validated) = validated_adapter {
-            let adapter_weights =
-                Weights::from_file(&validated.weights_path, &device).map_err(to_core)?;
-            let adapted_census = match &mut provider.model {
-                Decoder::Qwen35(model) => {
+            let (identity, mut census) = match (validated, &mut provider.model) {
+                (ValidatedAdapter::Qwen(validated), Decoder::Qwen35(model)) => {
+                    let weights =
+                        Weights::from_file(&validated.weights_path, &device).map_err(to_core)?;
                     model
-                        .apply_qwen_lora_adapter(&validated, &adapter_weights)
+                        .apply_qwen_lora_adapter(&validated, &weights)
                         .map_err(to_core)?;
-                    model.weight_census()
+                    (validated.identity, model.weight_census())
                 }
-                Decoder::Causal(_) => {
+                (ValidatedAdapter::Glimmer(validated), Decoder::Causal(model)) => {
+                    let tower = provider
+                        .glimmer_vision
+                        .as_mut()
+                        .ok_or_else(|| CoreError::Load("missing sealed Glimmer source".into()))?;
+                    tower.bind_adapter_base(validated.geometry.clone())?;
+                    model.apply_glimmer_lora_adapter(&validated)?;
+                    // Only this instance, with the exact sealed factors installed,
+                    // can report adapter support, including when layers are staged.
+                    provider.descriptor.capabilities.supports_lora_adapter = true;
+                    (validated.identity, model.weight_census())
+                }
+                _ => {
                     return Err(CoreError::Unsupported(
-                        "LoRA adapter requires a dense Qwen3.5/3.8 decoder".into(),
-                    ));
+                        "adapter and decoder family differ".into(),
+                    ))
                 }
             };
-            let mut census = adapted_census;
             if let Some(mtp) = &provider.mtp {
                 census.merge(&mtp.weight_census());
             }
@@ -2633,7 +2775,7 @@ impl LlamaProvider {
             // Factors add residency; the target's stored tier and the pricing/routing
             // decisions made for its base still describe every base GEMM.
             provider.load_record.census = Some(census);
-            provider.adapter_identity = Some(validated.identity);
+            provider.adapter_identity = Some(identity);
         }
         // The load's own fallbacks (a refused companion head) join what the decoder's load named
         // (a configured native MTP head the snapshot does not carry).
@@ -2663,6 +2805,9 @@ impl LlamaProvider {
                     .named_in(&mut provider.load_record.fallbacks),
                 );
             }
+            Some((draft_spec, Ok(_))) if provider.architecture == Architecture::Glimmer => {
+                provider.attach_glimmer_draft(spec, draft_spec.source_path(), false)?;
+            }
             Some((draft_spec, Ok(_))) => {
                 provider.attach_draft(&draft_spec, &device, requested.as_ref())
             }
@@ -2677,6 +2822,9 @@ impl LlamaProvider {
                     )
                     .named_in(&mut provider.load_record.fallbacks),
                 );
+            }
+            Some((block_spec, Ok(_))) if provider.architecture == Architecture::Glimmer => {
+                provider.attach_glimmer_draft(spec, block_spec.source_path(), true)?;
             }
             Some((block_spec, Ok(_))) => {
                 let path = block_spec.source_path();
@@ -2699,6 +2847,16 @@ impl LlamaProvider {
                 }
             }
         }
+        if provider.glimmer_mode() != selected
+            || (selected.is_some()
+                && (provider.block_draft.is_some() != admitted_draft
+                    || provider.adapter_identity.is_some() != spec.adapter.is_some()))
+        {
+            return Err(CoreError::Load(
+                "Glimmer components changed during load".into(),
+            ));
+        }
+        core_llm::check_load_canceled()?;
         provider.note_graph_refusal(cuda_graphs, &device);
         spec.verify_source_pins()?;
         Ok(provider)
@@ -2738,7 +2896,21 @@ impl LlamaProvider {
             return Ok(None);
         };
         let draft_spec = draft_load_spec(spec, source);
-        let admission = match Self::draft_memory_estimate(&draft_spec, cuda, load_device) {
+        let estimate = if let Some(raw) = read_json(spec.source_path(), "config.json")
+            .filter(core_llm::glimmer::Config::recognizes)
+        {
+            // A corrupt or incompatible original assistant cannot become
+            // a capacity fallback.
+            Ok(glimmer::draft_estimate(
+                spec,
+                draft_spec.source_path(),
+                &raw,
+                cuda,
+            )?)
+        } else {
+            Self::draft_memory_estimate(&draft_spec, cuda, load_device)
+        };
+        let admission = match estimate {
             Err(e) => {
                 core_llm::admit_load_memory(host.0, host.1)?;
                 if let Some((required, available)) = device {
@@ -2777,7 +2949,9 @@ impl LlamaProvider {
     ) -> CoreResult<LoadMemoryEstimate> {
         block_draft_load_estimate(spec, cuda)
             .or_else(|| gemma4_assistant_load_memory_estimate(spec, cuda, device))
-            .unwrap_or_else(|| Self::load_memory_estimate_for_device(spec, cuda, false, device))
+            .unwrap_or_else(|| {
+                Self::load_memory_estimate_for_device(spec, cuda, false, device, None)
+            })
     }
 
     /// Load the block draft `spec` names (SW-F360, SW-7197) on the target's device in its compute
@@ -2905,6 +3079,7 @@ impl LlamaProvider {
             )
             .map_err(refused)?;
             Ok(ResidentBlockDraft {
+                glimmer: None,
                 model,
                 shadow_head,
                 report: core_llm::DecodeDraft {
@@ -2914,11 +3089,29 @@ impl LlamaProvider {
                 },
             })
         })();
+        self.record_block_draft(source, dedicated_block_draft, outcome);
+    }
+
+    fn record_block_draft(
+        &mut self,
+        source: String,
+        dedicated_block_draft: bool,
+        outcome: std::result::Result<ResidentBlockDraft, String>,
+    ) {
         let report = match outcome {
             Ok(draft) => {
+                if let Some(reason) = draft.model.glimmer_graph_capture_refusal() {
+                    self.load_record.fallbacks.push(reason.to_owned());
+                }
                 let resident = self.load_record.target_quantization();
                 let base_bound = core_llm::verify_depth_bound(&self.descriptor.capabilities);
-                let verify_bound = if resident == core_llm::ResidentQuantization::Dense {
+                let verify_bound = if draft.glimmer.is_some() {
+                    draft
+                        .model
+                        .config()
+                        .max_depth()
+                        .min(crate::models::llama::GLIMMER_BLOCK as u32 - 1)
+                } else if resident == core_llm::ResidentQuantization::Dense {
                     base_bound.max(
                         u32::try_from(crate::primitives::MAX_DEVICE_STEP_TOKENS - 1)
                             .unwrap_or(base_bound),
@@ -2989,12 +3182,13 @@ impl LlamaProvider {
                     )
                 } else {
                     Self::load_dir(
-                        path,
+                        &LoadSpec::from_weights_source(core_llm::WeightsSource::from_path(path)),
                         std::slice::from_ref(device),
                         requested,
                         true,
                         core_llm::OffloadPolicy::Resident,
                         core_llm::LayerResidency::Resident,
+                        None,
                     )
                 };
                 match loaded {
@@ -3081,6 +3275,9 @@ impl LlamaProvider {
     /// default of the device this process would select (sc-24446: a CPU model in a CUDA build
     /// would otherwise price graph memory it can never capture).
     fn request_cuda_graphs(&self) -> bool {
+        if self.architecture == Architecture::Glimmer {
+            return false;
+        }
         self.load_record.cuda_graphs.unwrap_or_else(|| {
             crate::decode::graph::cuda_graphs_default_for(self.model.device().is_cuda())
         })
@@ -3201,32 +3398,38 @@ impl LlamaProvider {
             ) => {
                 let block = self.block_draft.as_ref()?;
                 let draft = &block.model;
-                let (head, act) = match &self.model {
-                    Decoder::Qwen35(target) => {
-                        // Built at the DSpine attach; a DFlash2 draft never reads it.
-                        let head = if draft.config().format == core_llm::BlockDraftFormat::DSpine {
-                            block
-                                .shadow_head
-                                .as_ref()
-                                .map(|s| s.head_rows())
-                                .or_else(|| target.head_rows().ok())
-                        } else {
-                            None
-                        };
-                        (head, target.compute_dtype().size_in_bytes() as u64)
-                    }
-                    Decoder::Causal(target) if target.config().is_gemma4() => {
-                        (None, target.compute_dtype().size_in_bytes() as u64)
-                    }
-                    Decoder::Causal(_) => return None,
+                let bytes = if let Some(verified) = &block.glimmer {
+                    verified.plan().request_bytes(max_new_tokens)?
+                } else {
+                    let (head, act) = match &self.model {
+                        Decoder::Qwen35(target) => {
+                            // Built at the DSpine attach; a DFlash2 draft never reads it.
+                            let head =
+                                if draft.config().format == core_llm::BlockDraftFormat::DSpine {
+                                    block
+                                        .shadow_head
+                                        .as_ref()
+                                        .map(|s| s.head_rows())
+                                        .or_else(|| target.head_rows().ok())
+                                } else {
+                                    None
+                                };
+                            (head, target.compute_dtype().size_in_bytes() as u64)
+                        }
+                        Decoder::Causal(target) if target.config().is_gemma4() => {
+                            (None, target.compute_dtype().size_in_bytes() as u64)
+                        }
+                        Decoder::Causal(_) => return None,
+                    };
+                    // Qwen4 joins the rows of a long prompt's pieces, which copies them.
+                    let joined = match self.model.qwen4() {
+                        Some(_) => draft.config().prompt_rows_bytes(prompt, act)?,
+                        None => 0,
+                    };
+                    block_draft_request_bytes(draft, head, act, prompt, max_new_tokens, drafts)?
+                        .checked_add(joined)?
                 };
-                // Qwen4 joins the rows of a long prompt's pieces, which copies them.
-                let joined = match self.model.qwen4() {
-                    Some(_) => draft.config().prompt_rows_bytes(prompt, act)?,
-                    None => 0,
-                };
-                block_draft_request_bytes(draft, head, act, prompt, max_new_tokens, drafts)?
-                    .checked_add(joined)
+                bytes.checked_add(draft.widened_kernel_bytes(max_new_tokens)?)
             }
             _ => Some(0),
         }
@@ -3441,8 +3644,21 @@ impl LlamaProvider {
     /// resident for the process ([`LoadMemoryEstimate::graph_param_cache_bytes`], sc-24441) —
     /// doubled for a load with an MTP head, whose hidden-row steps are captures of their own
     /// (sc-24446).
+    ///
+    /// Glimmer includes its requested draft. If capacity is insufficient,
+    /// the loader can separately decline it and report the effective recipe.
     pub fn load_memory_estimate(spec: &LoadSpec, cuda: bool) -> CoreResult<LoadMemoryEstimate> {
         Self::load_memory_estimate_as(spec, cuda, true)
+    }
+
+    /// Price the exact recipe requested by [`Self::load_glimmer`], including
+    /// its adapter and optional draft. Recipes can have distinct release evidence.
+    pub fn glimmer_load_memory_estimate(
+        spec: &LoadSpec,
+        mode: GlimmerMode,
+        cuda: bool,
+    ) -> CoreResult<LoadMemoryEstimate> {
+        Self::load_memory_estimate_for_device(spec, cuda, true, None, Some(mode))
     }
 
     /// [`load_memory_estimate`](Self::load_memory_estimate) of `spec` as a provider's target
@@ -3454,7 +3670,7 @@ impl LlamaProvider {
         cuda: bool,
         target: bool,
     ) -> CoreResult<LoadMemoryEstimate> {
-        Self::load_memory_estimate_for_device(spec, cuda, target, None)
+        Self::load_memory_estimate_for_device(spec, cuda, target, None, None)
     }
 
     fn load_memory_estimate_for_device(
@@ -3462,17 +3678,31 @@ impl LlamaProvider {
         cuda: bool,
         target: bool,
         device: Option<&Device>,
+        requested: Option<GlimmerMode>,
     ) -> CoreResult<LoadMemoryEstimate> {
         validate_sequential_layer_residency(spec)?;
+        // Qualify the requested relationship before factor validation can
+        // open the base. The estimator below binds the final source again.
+        if spec.adapter.is_some() {
+            if let Some(raw) = read_json(spec.source_path(), "config.json")
+                .filter(core_llm::glimmer::Config::recognizes)
+            {
+                glimmer::preflight(spec, &raw, requested)?;
+            } else if requested.is_some() {
+                return Err(CoreError::Unsupported("expected a Glimmer package".into()));
+            }
+        }
         let validated_adapter = validated_adapter_for_load(spec)?;
-        Self::load_memory_estimate_for_device_with_adapter(
+        let (base, draft) = Self::estimate_selected_mode(
             spec,
             cuda,
             target,
             device,
             validated_adapter.as_ref(),
             true,
-        )
+            requested,
+        )?;
+        glimmer::requested_estimate(base, draft)
     }
 
     /// Per-rank load memory estimate for `tensor_parallel=2` (`SW-7362`): reads safetensors headers
@@ -3505,7 +3735,7 @@ impl LlamaProvider {
         let payload = if qwen4.is_some() {
             qwen4_checkpoint_bytes(source, !without_head)?.0
         } else if spec.offload_policy.is_sequential() {
-            checkpoint_bytes_without_vision(source)?.0
+            checkpoint_bytes_without_vision(source, false)?.0
         } else {
             core_llm::checkpoint_payload_bytes(source)?
         };
@@ -3587,19 +3817,57 @@ impl LlamaProvider {
         cuda: bool,
         target: bool,
         device: Option<&Device>,
-        validated_adapter: Option<&core_llm::ValidatedLlmAdapter>,
+        validated_adapter: Option<&ValidatedAdapter>,
         native_head: bool,
     ) -> CoreResult<LoadMemoryEstimate> {
+        Self::estimate_selected_mode(
+            spec,
+            cuda,
+            target,
+            device,
+            validated_adapter,
+            native_head,
+            None,
+        )
+        .map(|(base, _)| base)
+    }
+
+    fn estimate_selected_mode(
+        spec: &LoadSpec,
+        cuda: bool,
+        target: bool,
+        device: Option<&Device>,
+        validated_adapter: Option<&ValidatedAdapter>,
+        native_head: bool,
+        requested_mode: Option<GlimmerMode>,
+    ) -> CoreResult<(LoadMemoryEstimate, Option<LoadMemoryEstimate>)> {
         validate_sequential_layer_residency(spec)?;
         let source = spec.source_path();
         let config = source
             .is_dir()
             .then(|| read_json(source, "config.json"))
             .flatten();
+        let glimmer = config
+            .as_ref()
+            .filter(|v| core_llm::glimmer::Config::recognizes(v));
+        if requested_mode.is_some() && glimmer.is_none() {
+            return Err(CoreError::Unsupported("expected a Glimmer package".into()));
+        }
         if validate_tensor_parallel_load(spec, config.as_ref())? == 2 {
             return Self::load_memory_estimate_tp2_inner(spec, cuda, target, native_head)
-                .map(|(est, _, _)| est);
+                .map(|(est, _, _)| (est, None));
         }
+        let draft = if let Some(v) = glimmer {
+            let (_, mode, draft) = glimmer::preflight(spec, v, requested_mode)?;
+            if let Some(source) = PackedGlimmer::prepare(spec, v, Some(mode), cuda, device)? {
+                let base = glimmer::packed_estimate(spec, &source.plan, validated_adapter)?;
+                return Ok((base, draft));
+            }
+            glimmer::validate_snapshot(v, source, cuda, spec.quantize.is_some())?;
+            draft
+        } else {
+            None
+        };
         let loop_config = config
             .as_ref()
             .filter(|v| v["model_type"] == "sensenova_loop");
@@ -3613,8 +3881,13 @@ impl LlamaProvider {
             }
             None => false,
         };
-        let defer_vision = qwen4.is_some() || spec.offload_policy.is_sequential();
+        let glimmer = config
+            .as_ref()
+            .is_some_and(core_llm::glimmer::Config::recognizes);
         let sequential_layers = spec.layer_residency.is_sequential();
+        let defer_vision = qwen4.is_some()
+            || spec.offload_policy.is_sequential()
+            || (glimmer && sequential_layers);
         let (payload, staging) = if let Some(v) = loop_config {
             core_llm::sensenova_loop::SenseNovaLoop::from_config(v).map_err(CoreError::Load)?;
             let projection = match requested {
@@ -3638,7 +3911,15 @@ impl LlamaProvider {
                 crate::sensenova_loop::indexed_sizes(source, tier).map_err(to_core)?
             }
         } else if sequential_layers {
-            if qwen4.is_some() {
+            if glimmer {
+                window_bytes_filtered(
+                    &snapshot_shards(source)?,
+                    true,
+                    false,
+                    1,
+                    crate::models::glimmer_vision::is_vision,
+                )?
+            } else if qwen4.is_some() {
                 let shards = core_llm::qwen4::weight_shards(source)?;
                 sequential_window_bytes_for_shards(&shards, defer_vision, without_head, 1)?
             } else {
@@ -3647,7 +3928,7 @@ impl LlamaProvider {
         } else if qwen4.is_some() {
             qwen4_checkpoint_bytes(source, !without_head)?
         } else if spec.offload_policy.is_sequential() && !crate::gguf::is_gguf_file_path(source) {
-            checkpoint_bytes_without_vision(source)?
+            checkpoint_bytes_without_vision(source, glimmer)?
         } else {
             (
                 core_llm::checkpoint_payload_bytes(source)?,
@@ -3713,7 +3994,9 @@ impl LlamaProvider {
             {
                 let mut tensors = snapshot_tensor_headers(source)?;
                 tensors.retain(|name, _| {
-                    !(defer_vision && is_any_vision_tensor(name)
+                    !(defer_vision
+                        && (is_any_vision_tensor(name)
+                            || (glimmer && crate::models::glimmer_vision::is_vision(name)))
                         || without_head && is_mtp_tensor(name)
                         || qwen4.is_some() && core_llm::qwen4::is_table_tensor(name))
                 });
@@ -3833,6 +4116,9 @@ impl LlamaProvider {
             .ok_or_else(overflow)?;
         let on_device = |bytes: u64| if cuda { bytes } else { 0 };
         let graphs = target
+            && !config
+                .as_ref()
+                .is_some_and(core_llm::glimmer::Config::recognizes)
             && !causal_host_embedding
             && !sequential_layers
             && spec
@@ -3853,7 +4139,7 @@ impl LlamaProvider {
                     .ok_or_else(overflow)
             })
             .transpose()?;
-        Ok(LoadMemoryEstimate {
+        let base = LoadMemoryEstimate {
             payload_bytes: payload,
             host_required_bytes: host_required,
             device_required_bytes: device_required,
@@ -3865,7 +4151,8 @@ impl LlamaProvider {
             cast_copy_bytes: on_device(working.cast),
             quantized_copy_bytes: on_device(working.copy),
             graph_param_cache_bytes: graph_param_cache,
-        })
+        };
+        Ok((base, draft))
     }
 
     /// Load from an HF snapshot directory (config.json + tokenizer.json + safetensors shards).
@@ -3879,19 +4166,74 @@ impl LlamaProvider {
     /// Without `native_head` a Qwen4 snapshot's own MTP head stays in its files: the caller found
     /// no room for it.
     fn load_dir(
-        dir: &Path,
+        spec: &LoadSpec,
         devices: &[Device],
         requested: Option<&ProjectionFormat>,
         native_head: bool,
         offload_policy: core_llm::OffloadPolicy,
         layer_residency: core_llm::LayerResidency,
+        packed: Option<&std::sync::Arc<PackedGlimmer>>,
     ) -> CoreResult<Self> {
+        let dir = spec.source_path();
         let device = devices
             .first()
             .ok_or_else(|| CoreError::Load("load_dir requires at least one device".into()))?;
         let tp2 = devices.len() == 2;
         let cfg_value = read_json(dir, "config.json")
             .ok_or_else(|| CoreError::Load(format!("read config.json in {}", dir.display())))?;
+        // A standalone draft can borrow another model's device here.
+        // Reject an incompatible handle without changing the owner's mode.
+        #[cfg(feature = "cuda")]
+        if device.is_cuda() && core_llm::glimmer::Config::recognizes(&cfg_value) {
+            crate::device::require_glimmer_math(device).map_err(to_core)?;
+            if packed.is_some_and(|p| p.plan.mode() == GlimmerMode::CandleQ8W8A16)
+                && device
+                    .as_cuda_device()
+                    .map_err(CoreError::backend)?
+                    .matmul_workspace_bytes()
+                    != crate::device::W8A16_WORKSPACE_BYTES
+            {
+                return Err(CoreError::Unsupported(
+                    "missing Glimmer W8A16 workspace".into(),
+                ));
+            }
+        }
+        let (glimmer_config, glimmer_base) = if let Some(source) = packed {
+            source.plan.base().ensure_unchanged()?;
+            crate::models::glimmer_source::qualified_mode(
+                spec,
+                GlimmerPackage::parse(&cfg_value)?,
+                Some(source.plan.mode()),
+            )?;
+            (Some(source.plan.config()), Some(source.plan.base().clone()))
+        } else {
+            let glimmer_config = core_llm::glimmer::Config::recognizes(&cfg_value)
+                .then(|| {
+                    crate::models::glimmer_source::qualified_mode(
+                        spec,
+                        GlimmerPackage::parse(&cfg_value)?,
+                        Some(GlimmerMode::Bf16),
+                    )?;
+                    glimmer::validate_snapshot(
+                        &cfg_value,
+                        dir,
+                        device.is_cuda(),
+                        requested.is_some(),
+                    )
+                })
+                .transpose()?;
+            // Only the shared manifest verifier selects Glimmer shards. Verify
+            // the seals again after all metadata and tensor reads complete.
+            let glimmer_base = glimmer_config
+                .map(|_| {
+                    core_llm::adapter::glimmer::verify_base(
+                        spec,
+                        core_llm::adapter::glimmer::Variant::Bf16,
+                    )
+                })
+                .transpose()?;
+            (glimmer_config, glimmer_base)
+        };
         let is_prism =
             cfg_value.get("model_type").and_then(Value::as_str) == Some("prism_hadamard_qwen35");
         if is_prism && requested.is_some() {
@@ -3907,9 +4249,10 @@ impl LlamaProvider {
         };
         // A ModelOpt NVFP4 snapshot (SW-7099) is executed only as published: its own format is
         // NVFP4, so the device must serve NVFP4 — settled here, before any weight is read.
-        let modelopt_format = if core_llm::modelopt::modelopt_nvfp4(&cfg_value)
-            .map_err(CoreError::Unsupported)?
-            .is_some()
+        let modelopt_format = if glimmer_config.is_none()
+            && core_llm::modelopt::modelopt_nvfp4(&cfg_value)
+                .map_err(CoreError::Unsupported)?
+                .is_some()
         {
             if arch != Architecture::Qwen35 {
                 return Err(CoreError::Unsupported(format!(
@@ -3936,7 +4279,7 @@ impl LlamaProvider {
         } else {
             None
         };
-        if requested.is_none() && modelopt_format.is_none() {
+        if packed.is_none() && requested.is_none() && modelopt_format.is_none() {
             refuse_undeclared_blocks(dir, &cfg_value)?;
         }
         let loop_model = core_llm::sensenova_loop::SenseNovaLoop::from_config(&cfg_value)
@@ -3952,10 +4295,17 @@ impl LlamaProvider {
             .map(|qwen4| qwen4_native_mtp(dir, &qwen4))
             .transpose()?;
         let is_qwen4 = qwen4_head.is_some();
-        let stage_vision = is_qwen4 || offload_policy.is_sequential();
+        let stage_vision = is_qwen4
+            || offload_policy.is_sequential()
+            || (glimmer_config.is_some() && layer_residency.is_sequential());
         let sequential_layers = layer_residency.is_sequential();
         let stream_source = if sequential_layers || tp2 {
-            Some(if loop_model.is_some() {
+            Some(if let Some(base) = &glimmer_base {
+                crate::residency::StreamedWeightsSource::validated_dir(
+                    dir,
+                    base.shards().map(Path::to_owned).collect(),
+                )
+            } else if loop_model.is_some() {
                 crate::residency::StreamedWeightsSource::validated_dir(
                     dir,
                     crate::sensenova_loop::shards(dir),
@@ -4017,16 +4367,43 @@ impl LlamaProvider {
                 .map_err(to_core)?;
                 (checkpoint.weights, Some(checkpoint.registry), None)
             }
+        } else if let Some(source) = packed {
+            use core_llm::glimmer::source::Component;
+            (
+                source
+                    .load(device, |c| match c {
+                        Component::Fixed => true,
+                        Component::Layer(_) => !sequential_layers,
+                        Component::Vision => !stage_vision,
+                    })
+                    .map_err(to_core)?,
+                None,
+                None,
+            )
         } else if let Some(source) = stream_source.as_ref() {
             let build = native_head && qwen4_head == Some(core_llm::NativeMtp::Build);
             let weights = source
                 .open_non_layer_excluding(device, |name| {
-                    (stage_vision && is_vision_tensor(name))
+                    (stage_vision
+                        && (is_vision_tensor(name)
+                            || (glimmer_config.is_some()
+                                && crate::models::glimmer_vision::is_vision(name))))
                         || (is_qwen4 && !build && is_mtp_tensor(name))
                         || (is_qwen4 && core_llm::qwen4::is_table_tensor(name))
                 })
                 .map_err(to_core)?;
             (weights, None, None)
+        } else if let Some(base) = &glimmer_base {
+            (
+                Weights::from_shards_without(
+                    base.shards().map(Path::to_owned).collect(),
+                    device,
+                    &|name| stage_vision && crate::models::glimmer_vision::is_vision(name),
+                )
+                .map_err(to_core)?,
+                None,
+                None,
+            )
         } else if loop_model.is_some() {
             (
                 Weights::from_shards_without(crate::sensenova_loop::shards(dir), device, &|name| {
@@ -4039,7 +4416,10 @@ impl LlamaProvider {
         } else {
             let build = native_head && qwen4_head == Some(core_llm::NativeMtp::Build);
             let weights = Weights::from_dir_without(dir, device, |name| {
-                (stage_vision && is_vision_tensor(name))
+                (stage_vision
+                    && (is_vision_tensor(name)
+                        || (glimmer_config.is_some()
+                            && crate::models::glimmer_vision::is_vision(name))))
                     || (is_qwen4 && !build && is_mtp_tensor(name))
             });
             (weights.map_err(to_core)?, None, None)
@@ -4185,13 +4565,21 @@ impl LlamaProvider {
             let format = requested
                 .cloned()
                 .or_else(|| cfg.quantization.map(ProjectionFormat::from));
-            let m = if let Some(source) = stream_source.clone() {
-                CausalLm::from_source_sequential(&weights, source, "", cfg, format.as_ref(), 1)
-                    .map_err(to_core)?
+            let mut m = if let Some(source) = stream_source.clone() {
+                let mut model =
+                    CausalLm::from_source_sequential(&weights, source, "", cfg, format.as_ref(), 1)
+                        .map_err(to_core)?;
+                if let Some(base) = &glimmer_base {
+                    model.bind_streamed_seals(base.seals()).map_err(to_core)?;
+                }
+                model
             } else {
                 CausalLm::from_weights_format_consuming(&mut weights, "", cfg, format.as_ref())
                     .map_err(to_core)?
             };
+            if let Some(source) = packed {
+                m.bind_glimmer(source).map_err(to_core)?;
+            }
             (Decoder::Causal(m), descriptor, None)
         };
         if mtp.is_some() {
@@ -4350,15 +4738,35 @@ impl LlamaProvider {
             }
         }
 
+        let glimmer_vision = glimmer_config
+            .zip(glimmer_base)
+            .map(|(cfg, base)| {
+                vision_tower::GlimmerTower::glimmer(
+                    dir,
+                    device,
+                    cfg,
+                    base,
+                    packed,
+                    (!stage_vision).then_some(&weights),
+                )
+            })
+            .transpose()?;
         let qwen4 = model.qwen4();
         let tokenizer = load_provider_tokenizer(dir, arch, qwen4)?;
+        if let Some(tower) = &glimmer_vision {
+            tower.ensure_unchanged()?;
+        }
         let mut vision = vision;
         if let Some(ref mut vis) = vision {
             if vis.vision_start_token_id.is_none() {
                 vis.vision_start_token_id = resolve_vision_start_token_id(None, &tokenizer);
             }
         }
-        let stop_tokens = eos_token_ids(dir);
+        let stop_tokens = if arch == Architecture::Glimmer {
+            Vec::new()
+        } else {
+            eos_token_ids(dir)
+        };
         let resolved_template = resolve_chat_template(dir, arch, qwen4);
         descriptor.capabilities.supports_thinking = resolved_template.supports_thinking;
         descriptor.capabilities.supports_reasoning_effort =
@@ -4432,6 +4840,7 @@ impl LlamaProvider {
             vision,
             gemma4,
             gemma4_vision,
+            glimmer_vision,
             load_record,
         })
     }
@@ -4569,6 +4978,7 @@ impl LlamaProvider {
                 vision,
                 gemma4: None,
                 gemma4_vision: None,
+                glimmer_vision: None,
                 load_record: LoadRecord::default(),
             });
         }
@@ -4645,6 +5055,7 @@ impl LlamaProvider {
             // and llama.cpp GGUFs carry no vision embedder / audio projector tensors.
             gemma4: None,
             gemma4_vision: None,
+            glimmer_vision: None,
             load_record: LoadRecord::of_target(census),
         })
     }
@@ -4712,7 +5123,34 @@ impl LlamaProvider {
         policy_version: Option<&str>,
         template_override: Option<&core_llm::TemplateIdentity>,
     ) -> Option<core_llm::PolicyIdentity> {
-        let base = self.observed_policy.as_ref()?;
+        self.policy_identity_for_chat(None, policy_version, template_override)
+    }
+
+    fn policy_identity_for_chat(
+        &self,
+        chat: Option<&core_llm::glimmer::Chat>,
+        policy_version: Option<&str>,
+        template_override: Option<&core_llm::TemplateIdentity>,
+    ) -> Option<core_llm::PolicyIdentity> {
+        // Glimmer includes the UTC date in the rendered prompt. Bind the
+        // exact chat used to encode this request even across UTC midnight.
+        let observed;
+        let base = if let Some(tower) = &self.glimmer_vision {
+            observed = match (chat, template_override) {
+                (Some(chat), _) => {
+                    core_llm::observe_glimmer_policy_base_for_chat(tower.base(), chat)
+                }
+                (None, Some(template)) => {
+                    let replay =
+                        core_llm::glimmer::Chat::with_date(template.glimmer_date().ok()?).ok()?;
+                    core_llm::observe_glimmer_policy_base_for_chat(tower.base(), &replay)
+                }
+                (None, None) => core_llm::observe_glimmer_policy_base(tower.base()),
+            }?;
+            &observed
+        } else {
+            self.observed_policy.as_ref()?
+        };
         base.to_policy_identity(
             policy_version,
             self.adapter_identity
@@ -4821,6 +5259,7 @@ impl LlamaProvider {
             vision: None,
             gemma4: None,
             gemma4_vision: None,
+            glimmer_vision: None,
             load_record: LoadRecord::default(),
         }
     }

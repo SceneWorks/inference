@@ -1604,6 +1604,37 @@ struct ParityCase {
     mask: PackedAttentionMask,
 }
 
+const PARITY_QUERY_HEADS: usize = 4;
+const PARITY_SPLIT_HISTORY: usize = 525;
+const PARITY_CASES: [ParityCase; 5] = [
+    ParityCase {
+        history: 77,
+        query_len: 1,
+        mask: PackedAttentionMask::None,
+    },
+    ParityCase {
+        history: 82,
+        query_len: 5,
+        mask: PackedAttentionMask::Causal,
+    },
+    ParityCase {
+        history: PARITY_SPLIT_HISTORY,
+        query_len: 1,
+        mask: PackedAttentionMask::Causal,
+    },
+    // A local window crossing a packed-group boundary during both prefill and decode.
+    ParityCase {
+        history: 33,
+        query_len: 33,
+        mask: PackedAttentionMask::SlidingWindow(4),
+    },
+    ParityCase {
+        history: 34,
+        query_len: 1,
+        mask: PackedAttentionMask::SlidingWindow(4),
+    },
+];
+
 /// Fused packed-reader parity against an independent fp32 dequantize-then-attend oracle, through
 /// the decoder's production data path: K/V quantized on the device by the append path (completed
 /// 32-token groups packed, the incomplete group in the dense residual), dispatched by the retained
@@ -1630,41 +1661,12 @@ pub fn group_affine_kernel_fp32_parity_errors_at(
             "packed kernel parity head dimension {head_dimension} is not a multiple of the quantization group"
         ));
     }
-    const SPLIT_HISTORY: usize = 525;
     // One batch row, one query position, two query heads per KV head: two threadgroup rows.
-    if crate::primitives::packed_metal::packed_kv_split_count(2, SPLIT_HISTORY, 1) < 2 {
+    if crate::primitives::packed_metal::packed_kv_split_count(2, PARITY_SPLIT_HISTORY, 1) < 2 {
         return Err("packed kernel parity split case no longer selects split-KV".into());
     }
-    let cases = [
-        ParityCase {
-            history: 77,
-            query_len: 1,
-            mask: PackedAttentionMask::None,
-        },
-        ParityCase {
-            history: 82,
-            query_len: 5,
-            mask: PackedAttentionMask::Causal,
-        },
-        ParityCase {
-            history: SPLIT_HISTORY,
-            query_len: 1,
-            mask: PackedAttentionMask::Causal,
-        },
-        // A local window crossing a packed-group boundary during both prefill and decode.
-        ParityCase {
-            history: 33,
-            query_len: 33,
-            mask: PackedAttentionMask::SlidingWindow(4),
-        },
-        ParityCase {
-            history: 34,
-            query_len: 1,
-            mask: PackedAttentionMask::SlidingWindow(4),
-        },
-    ];
     let mut errors = Vec::new();
-    for case in cases {
+    for case in PARITY_CASES {
         errors.extend(group_affine_parity_case(reader, &case, head_dimension)?);
     }
     mlx_rs::memory::clear_cache();
@@ -1676,7 +1678,7 @@ fn group_affine_parity_case(
     case: &ParityCase,
     width: usize,
 ) -> std::result::Result<Vec<f64>, String> {
-    const QUERY_HEADS: usize = 4;
+    const QUERY_HEADS: usize = PARITY_QUERY_HEADS;
     const KV_HEADS: usize = 2;
     let tokens = case.history;
     let query = (0..QUERY_HEADS * case.query_len * width)

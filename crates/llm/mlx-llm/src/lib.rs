@@ -62,6 +62,12 @@ pub mod config;
 pub mod decode;
 pub mod error;
 pub mod gguf;
+/// Backend-neutral native Glimmer training job entry points. Qualification
+/// is enforced independently for ordinary callers, including proof builds.
+pub mod glimmer_training {
+    pub use crate::models::qwen35::training::glimmer::{grpo_update, supervised_job};
+}
+
 pub mod image;
 pub mod joycaption;
 #[cfg(feature = "campaign")]
@@ -254,7 +260,13 @@ mod explicit_registry_tests {
 }
 
 #[cfg(test)]
+#[path = "../../test-support/glimmer_app_build.rs"]
+mod glimmer_app_build;
+#[cfg(test)]
 pub(crate) mod model_inference_device;
+#[cfg(test)]
+#[path = "../../../layers/mlx-layers/src/test_device.rs"]
+mod test_device;
 
 mod ios_build_identity;
 #[doc(hidden)]

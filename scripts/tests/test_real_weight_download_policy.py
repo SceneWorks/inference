@@ -61,6 +61,12 @@ def violations(workflow: str, jobs: dict) -> list[str]:
     found = []
     for name, job in jobs.items():
         body = yaml.safe_dump(job, width=10**6)
+        # The inlined Glimmer shell step runs a Python controller. Inspect its
+        # shared stager and download locations under the same policy as the job.
+        if (workflow, name) == ("real-weights.yml", "glimmer-q8"):
+            controller = "scripts/release/glimmer_q8.py"
+            if any(f"python3.12 {controller}" in step.get("run", "").splitlines() for step in job.get("steps", [])):
+                body += "\n" + (ROOT / controller).read_text(encoding="utf-8")
         if (
             READS_HUB_SNAPSHOT.search(body)
             and not SHARED_MATERIALIZER.search(body)
@@ -94,6 +100,12 @@ class RealWeightDownloadPolicyTests(unittest.TestCase):
             0, {"run": "python3.12 scripts/release/ensure_model_snapshot.py --model x --export X_SNAPSHOT"}
         )
         self.assertEqual(violations("real-weights.yml", jobs), [])
+
+    def test_glimmer_profile_must_execute_its_staging_controller(self) -> None:
+        jobs = {"glimmer-q8": {"env": {"MODEL_PROOF_HUB_ROOT": "${{ vars.MLX_GEN_MODELS_ROOT }}"},
+                               "steps": [{"run": "echo python3.12 scripts/release/glimmer_q8.py"}]}}
+        self.assertEqual(violations("real-weights.yml", jobs),
+                         ["real-weights.yml:glimmer-q8 reads a Hub snapshot without a shared materializer"])
 
     def test_downloads_outside_the_runner_hub_cache_are_rejected(self) -> None:
         cases = {

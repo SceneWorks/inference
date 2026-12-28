@@ -32,10 +32,10 @@ use mlx_rs::ops::{add, concatenate_axis, multiply, split, sum_axis};
 use mlx_rs::{Array, Dtype};
 
 use crate::error::{Error, Result};
-use crate::primitives::attention::sdpa_bidirectional_within;
+use crate::primitives::attention::BidirectionalPrecision;
 #[cfg(test)]
 use crate::primitives::attention::{sdpa, AttnMask};
-use crate::primitives::nn::{gelu, gelu_tanh, layer_norm, linear};
+use crate::primitives::nn::{gelu, gelu_fp32, gelu_tanh, layer_norm, linear, linear_addmm};
 use crate::primitives::rope::apply_rope;
 use crate::primitives::Weights;
 
@@ -166,7 +166,11 @@ impl PatchEmbed {
 
 /// Load a vision projection: MLX affine packed triple (`{base}.scales` + `.biases` + `.weight`)
 /// when present, else native or dense via [`Projection::from_named`].
-fn load_vision_projection(w: &Weights, base: &str, group_size: i32) -> Result<Projection> {
+pub(super) fn load_vision_projection(
+    w: &Weights,
+    base: &str,
+    group_size: i32,
+) -> Result<Projection> {
     let bias = w.get(&format!("{base}.bias")).cloned();
     let key = format!("{base}.weight");
     let projection = if let Some(scales) = w.get(&format!("{base}.scales")) {
@@ -219,28 +223,61 @@ fn quantize_vision_projection(proj: &mut Projection, bits: i32, group_size: i32)
 }
 
 /// One pre-norm transformer block: `h += attn(norm1(h)); h += mlp(norm2(h))`.
-struct VisionBlock {
+pub(super) struct VisionBlock {
     frozen_hf_bf16: bool,
     n1_w: Array,
     n1_b: Array,
     n2_w: Array,
     n2_b: Array,
+    /// Fused QKV for Qwen, or Q with independent K,V for Glimmer.
     qkv: Projection,
+    kv: Option<Box<[Projection; 2]>>,
+    glimmer: bool,
     proj: Projection,
     fc1: Projection,
     fc2: Projection,
 }
 
 impl VisionBlock {
+    pub(super) fn glimmer(w: &Weights, layer: usize) -> Result<Self> {
+        let stem = |key: &str| format!("model.vision_tower.layers.{layer}.{key}");
+        let proj = |key: &str| match &w.glimmer_plan {
+            Some(plan) => crate::primitives::weights::glimmer_projection(
+                plan,
+                w,
+                &format!("{}.weight", stem(key)),
+            ),
+            None => load_vision_projection(w, &stem(key), mlx_layers::glimmer_q8::GROUP_SIZE),
+        };
+        Ok(Self {
+            frozen_hf_bf16: true,
+            n1_w: w.require(&stem("norm1.weight"))?.clone(),
+            n1_b: w.require(&stem("norm1.bias"))?.clone(),
+            n2_w: w.require(&stem("norm2.weight"))?.clone(),
+            n2_b: w.require(&stem("norm2.bias"))?.clone(),
+            qkv: proj("attn.q_proj")?,
+            kv: Some(Box::new([proj("attn.k_proj")?, proj("attn.v_proj")?])),
+            glimmer: true,
+            proj: proj("attn.proj")?,
+            fc1: proj("mlp.fc1")?,
+            fc2: proj("mlp.fc2")?,
+        })
+    }
+
     fn quantize(&mut self, bits: i32, group_size: i32) -> Result<()> {
         quantize_vision_projection(&mut self.qkv, bits, group_size)?;
+        if let Some(kv) = &mut self.kv {
+            for p in kv.iter_mut() {
+                quantize_vision_projection(p, bits, group_size)?;
+            }
+        }
         quantize_vision_projection(&mut self.proj, bits, group_size)?;
         quantize_vision_projection(&mut self.fc1, bits, group_size)?;
         quantize_vision_projection(&mut self.fc2, bits, group_size)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn forward(
+    pub(super) fn forward(
         &self,
         x: &Array,
         cos: &Array,
@@ -251,7 +288,14 @@ impl VisionBlock {
         cu_seqlens: &[i32],
         attention_scores: Option<usize>,
     ) -> Result<Array> {
-        let y = layer_norm(x, Some(&self.n1_w), Some(&self.n1_b), norm_eps)?;
+        let norm = |x: &Array, w: &Array, b: &Array| {
+            if self.glimmer {
+                super::glimmer_vision::norm(x, w, b, norm_eps)
+            } else {
+                layer_norm(x, Some(w), Some(b), norm_eps)
+            }
+        };
+        let y = norm(x, &self.n1_w, &self.n1_b)?;
         let x = add(
             x,
             &self.attn(
@@ -264,8 +308,28 @@ impl VisionBlock {
                 attention_scores,
             )?,
         )?;
-        let y = layer_norm(&x, Some(&self.n2_w), Some(&self.n2_b), norm_eps)?;
+        let y = norm(&x, &self.n2_w, &self.n2_b)?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        if self.glimmer {
+            super::glimmer_vision::probe::record("residual", &x);
+            super::glimmer_vision::probe::record("norm2", &y);
+        }
         Ok(add(&x, &self.mlp(&y)?)?)
+    }
+
+    fn project(&self, projection: &Projection, x: &Array) -> Result<Array> {
+        if self.glimmer {
+            // The learned additive bias is part of the FP32 accumulation.
+            // Keep Q8 words packed and round only the biased result.
+            if let Projection::Quantized(q) = projection {
+                return Ok(q
+                    .forward_upcast(&x.as_dtype(Dtype::Float32)?)?
+                    .as_dtype(Dtype::Bfloat16)?);
+            }
+            projection.forward_with_dense(x, linear_addmm)
+        } else {
+            projection.forward(x)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -282,8 +346,23 @@ impl VisionBlock {
         let n = x.shape()[0];
         let hidden = num_heads * head_dim;
         // Fused QKV → [n, 3, heads, head_dim] → three [n, heads, head_dim].
-        let qkv = self.qkv.forward(x)?.reshape(&[n, 3, num_heads, head_dim])?;
-        let parts = split(&qkv, 3, 1)?;
+        let qkv = self.project(&self.qkv, x)?;
+        let parts = match &self.kv {
+            Some(kv) => vec![
+                qkv.clone(),
+                self.project(&kv[0], x)?,
+                self.project(&kv[1], x)?,
+            ],
+            None => split(&qkv.reshape(&[n, 3, num_heads, head_dim])?, 3, 1)?,
+        };
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        if self.glimmer {
+            use super::glimmer_vision::probe::record;
+            record("norm1", x);
+            record("q", &parts[0]);
+            record("k", &parts[1]);
+            record("v", &parts[2]);
+        }
         // RoPE expects [batch, seq, heads, head_dim]; cos/sin [1, n, head_dim] broadcast over heads.
         let q = apply_rope(
             &parts[0].reshape(&[1, n, num_heads, head_dim])?,
@@ -303,23 +382,44 @@ impl VisionBlock {
         } else {
             (q, k)
         };
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        if self.glimmer {
+            super::glimmer_vision::probe::record("q_rope", &q);
+            super::glimmer_vision::probe::record("k_rope", &k);
+        }
         let v = parts[2].reshape(&[1, n, num_heads, head_dim])?;
         // → [1, heads, n, head_dim] for SDPA.
         let q = q.transpose_axes(&[0, 2, 1, 3])?;
         let k = k.transpose_axes(&[0, 2, 1, 3])?;
         let v = v.transpose_axes(&[0, 2, 1, 3])?;
-        let scale = (head_dim as f32).powf(-0.5);
-        let out = vision_sdpa(&q, &k, &v, scale, cu_seqlens, attention_scores)?;
+        let (scale, precision) = if self.glimmer {
+            (
+                (head_dim as f64).powf(-0.5) as f32,
+                BidirectionalPrecision::F32PostScale,
+            )
+        } else {
+            ((head_dim as f32).powf(-0.5), BidirectionalPrecision::Native)
+        };
+        let out = vision_sdpa(&q, &k, &v, scale, cu_seqlens, attention_scores, precision)?;
         let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[n, hidden])?;
-        self.proj.forward(&out)
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        if self.glimmer {
+            super::glimmer_vision::probe::record("attention", &out);
+        }
+        self.project(&self.proj, &out)
     }
 
     fn mlp(&self, x: &Array) -> Result<Array> {
-        let h = gelu_tanh(
-            &self.fc1.forward(x)?,
-            crate::primitives::activation::ActivationRole::VisionEncoder,
-        )?;
-        self.fc2.forward(&h)
+        let h = self.project(&self.fc1, x)?;
+        let h = if self.glimmer {
+            gelu_fp32(&h)?
+        } else {
+            gelu_tanh(
+                &h,
+                crate::primitives::activation::ActivationRole::VisionEncoder,
+            )?
+        };
+        self.project(&self.fc2, &h)
     }
 }
 
@@ -480,6 +580,8 @@ impl Qwen35VisionModel {
                     n1_b: req(b("norm1.bias"))?,
                     n2_w: req(b("norm2.weight"))?,
                     n2_b: req(b("norm2.bias"))?,
+                    kv: None,
+                    glimmer: false,
                     qkv: load_vision_projection(w, &b("attn.qkv"), group_size)?,
                     proj: load_vision_projection(w, &b("attn.proj"), group_size)?,
                     fc1: load_vision_projection(w, &b("mlp.linear_fc1"), group_size)?,
@@ -850,9 +952,10 @@ fn vision_sdpa(
     scale: f32,
     cu: &[i32],
     attention_scores: Option<usize>,
+    precision: BidirectionalPrecision,
 ) -> Result<Array> {
     if cu.len() <= 2 {
-        return sdpa_bidirectional_within(q, k, v, scale, attention_scores);
+        return precision.attend(q, k, v, scale, attention_scores);
     }
 
     let mut outputs = Vec::with_capacity(cu.len() - 1);
@@ -861,13 +964,7 @@ fn vision_sdpa(
         let q_frame = q.try_index((.., .., start..end, ..))?;
         let k_frame = k.try_index((.., .., start..end, ..))?;
         let v_frame = v.try_index((.., .., start..end, ..))?;
-        outputs.push(sdpa_bidirectional_within(
-            &q_frame,
-            &k_frame,
-            &v_frame,
-            scale,
-            attention_scores,
-        )?);
+        outputs.push(precision.attend(&q_frame, &k_frame, &v_frame, scale, attention_scores)?);
     }
     let refs: Vec<&Array> = outputs.iter().collect();
     Ok(concatenate_axis(&refs, 2)?)
@@ -1000,7 +1097,8 @@ mod tests {
         let mask = Array::from_slice(&dense, &[1, 1, n, n]);
         let scale = (dim as f32).powf(-0.5);
 
-        let segmented = vision_sdpa(&q, &k, &v, scale, &cu, None).unwrap();
+        let segmented =
+            vision_sdpa(&q, &k, &v, scale, &cu, None, BidirectionalPrecision::Native).unwrap();
         let reference = sdpa(&q, &k, &v, scale, AttnMask::Additive(&mask)).unwrap();
         let got = segmented.as_slice::<f32>();
         let expected = reference.as_slice::<f32>();

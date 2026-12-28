@@ -986,6 +986,9 @@ impl Projection {
             )),
             LinearBase::ConvRot(p) => Ok(Self::Native(crate::NativeProjection::ConvRot(p.clone()))),
             LinearBase::Fp8(p) => Ok(Self::Native(crate::NativeProjection::Fp8(p.clone()))),
+            LinearBase::GlimmerInt4(p) => Ok(Self::Native(crate::NativeProjection::GlimmerInt4(
+                p.clone(),
+            ))),
             LinearBase::W4A8(_) => Err(Error::Unsupported(
                 "W4A8 adaptable linear has no affine/dense LLM Projection".into(),
             )),

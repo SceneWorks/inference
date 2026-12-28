@@ -27,6 +27,28 @@ def row():
 
 
 class SourceControls(unittest.TestCase):
+    def test_glimmer_mlx_resident_decoder_is_explicit_and_keeps_all_source_readers(self):
+        rows = proof.load_registry()
+        binding = proof.glimmer.PROOFS['mlx']
+        for selection in (None, 'sequential', 'resident_decoder'):
+            with self.subTest(selection=selection):
+                case, = proof.select(rows, binding, 'mlx', selection)
+                env = {'GLIMMER_BF16_DECODER': 'ambient'}
+                proof.apply_configuration(case, env)
+                resident = selection == 'resident_decoder'
+                self.assertEqual(case['selected_configuration']['name'], selection or 'sequential')
+                self.assertEqual(proof.configuration_bindings(case, env)['GLIMMER_BF16_DECODER'],
+                                 {'present': resident, 'value': 'resident' if resident else None})
+                self.assertEqual(case['expected_devices'], ['mlx-metal'])
+                coverage = {r['slot']: (r['minimum_collections'], r['minimum_items'])
+                            for r in case['input_contract']['requirements']}
+                self.assertEqual(coverage['bf16-trunk-and-split-layers'], (8, 2))
+                self.assertEqual(coverage['bf16-single-shard-layers-and-vision'], (11, 1))
+                self.assertEqual(coverage['bf16-oracle'], (1, 20))
+                self.assertEqual(coverage['tiny-oracle'], (1, 14))
+        with self.assertRaises(ValueError):
+            proof.select(rows, binding, 'mlx', 'auto')
+
     def test_exact_source_recipes_select_own_or_unset_without_forcing_optional_flash(self):
         case = row()
         for name in case['configurations']:
