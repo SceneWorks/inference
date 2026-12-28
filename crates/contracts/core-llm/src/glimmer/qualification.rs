@@ -155,15 +155,21 @@ fn packed_request(link: &Value, row: &Row) -> bool {
         }
         _ => false,
     };
-    let fields_ok = r
-        .as_object()
-        .is_some_and(|o| match o.get("materialization") {
-            None => o.len() == 11,
-            Some(value) => {
-                o.len() == 12
-                    && value == "verified-local-int4-v1"
-                    && policy == "glimmer-quant-native-mlx-nax-packed-resident-v1"
-            }
+    // The step check decides these modes, so their request names no v2 limits.
+    // Every other packed proof may name them, and v1 limits apply without them.
+    let step_checked = row.build == Variant::Int4
+        && (row.backend == "mlx" || matches!(row.mode.as_str(), "w4a8-q4kv" | "w4a8-bf16kv"));
+    let limits = r.get("limits_reference");
+    let limits_ok = limits.is_none_or(|v| !step_checked && coordinate(v, false, false));
+    let local = r.get("materialization");
+    let local_ok = local.is_none_or(|v| {
+        v == "verified-local-int4-v1" && policy == "glimmer-quant-native-mlx-nax-packed-resident-v1"
+    });
+    // Every other field is checked by name below, so the count refuses unknown ones.
+    let fields_ok = limits_ok
+        && local_ok
+        && r.as_object().is_some_and(|o| {
+            o.len() == 11 + usize::from(limits.is_some()) + usize::from(local.is_some())
         });
     fields_ok
         && r["selection"] == "glimmer-quant-native"
