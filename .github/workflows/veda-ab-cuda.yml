@@ -91,7 +91,7 @@ jobs:
           echo VEDA_AB_TURBO_SNAPSHOT=%ASSETS%\minimax-h3-turbo-loras>>"%GITHUB_ENV%"
           echo VEDA_AB_CLAY_SNAPSHOT=%ASSETS%\minimax-h3-claymation-lora>>"%GITHUB_ENV%"
       - name: Install pinned uv
-        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.12.3"
           enable-cache: false
