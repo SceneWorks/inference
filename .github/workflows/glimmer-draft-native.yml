@@ -49,18 +49,21 @@ jobs:
         shell: bash
         env:
           MODEL_PROOF_REQUEST: ${{ inputs.request }}
+          GLIMMER_MAC: ${{ github.event.inputs.glimmer_mac }}
         run: |
           uv python install 3.12.10 --managed-python --no-bin --no-config
           PYTHON="$(uv python find 3.12.10 --managed-python --no-project --no-config)"
           "$PYTHON" -c 'import sys; assert sys.version_info[:3] == (3,12,10), sys.version'
           "$PYTHON" -I scripts/ci/glimmer_draft_native.py --plan --request-env MODEL_PROOF_REQUEST --expected-sha "$GITHUB_SHA" > "$RUNNER_TEMP/glimmer-draft-native-plan.json"
           "$PYTHON" -I - <<'PYTHON'
-          import hashlib, json, os
+          import hashlib, json, os, sys
           from pathlib import Path
+          sys.path.insert(0, os.getcwd())
+          from scripts.ci.glimmer_mac import labels
           plan = json.loads((Path(os.environ['RUNNER_TEMP']) / 'glimmer-draft-native-plan.json').read_bytes())
           canonical = (json.dumps(plan, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n').encode('utf-8')
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
-              print('runner=' + json.dumps(plan['runner'], separators=(',', ':')), file=output)
+              print('runner=' + json.dumps(labels(plan['runner'], os.environ['GLIMMER_MAC']), separators=(',', ':')), file=output)
               print('sha256=' + hashlib.sha256(canonical).hexdigest(), file=output)
               print('nvfp4_parity=' + json.dumps('nvfp4_draft_parity' in plan), file=output)
               print('w8a16_parity=' + json.dumps('w8a16_draft_parity' in plan), file=output)

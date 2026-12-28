@@ -164,6 +164,128 @@ fn packed_mlx_cap_only_admits_two_resident_components() {
     }
 }
 
+/// The 14 generation proof requests dispatched at 68ff3626f, with only their JSON layout changed.
+const NATIVE_REQUESTS: &str = include_str!("native_requests.json");
+
+fn accepts(r: &Value) -> bool {
+    parse(&inventory(vec![r.clone()]).to_string()).is_some()
+}
+
+/// A plain row whose native link carries this dispatched request, as the release gate requires it.
+fn dispatched(request: &Value) -> Value {
+    let packed = request.get("build").is_some();
+    let build = request.get("build").unwrap_or(&json!("bf16")).clone();
+    let mut r = row(
+        request["backend"].as_str().unwrap(),
+        serde_json::from_value(build).unwrap(),
+        request["mode"].as_str().unwrap_or("native-bf16kv"),
+        false,
+        false,
+    );
+    let native = &mut r["proofs"]["native"];
+    native["source_sha"] = request["source_sha"].clone();
+    if packed {
+        native["request"] = request.clone();
+    }
+    r
+}
+
+#[test]
+fn every_dispatched_native_request_is_admitted() {
+    let requests: Vec<Value> = serde_json::from_str(NATIVE_REQUESTS).unwrap();
+    let mut rows: Vec<_> = requests.iter().map(dispatched).collect();
+    for (id, r) in (1..).zip(&mut rows) {
+        r["proofs"]["native"]["artifact_id"] = json!(id);
+        assert!(accepts(r), "{r}");
+    }
+    let keys = parse(&inventory(rows).to_string()).unwrap();
+    assert_eq!(keys.len(), 14);
+    for (variant, _, mode) in MODES {
+        for backend in [DecodeBackend::Mlx, DecodeBackend::CandleCuda] {
+            assert_eq!(
+                keys.iter().any(|k| k.backend == backend && k.mode == *mode),
+                variant.check_backend(backend).is_ok()
+            );
+        }
+    }
+    // A BF16 link has no request: the gate reads it from the receipt.
+    for request in requests.iter().filter(|r| r.get("build").is_none()) {
+        let mut r = dispatched(request);
+        r["proofs"]["native"]["request"] = request.clone();
+        assert!(!accepts(&r));
+    }
+}
+
+#[test]
+fn v2_limits_are_an_exact_coordinate_of_modes_without_a_step_check() {
+    let requests: Vec<Value> = serde_json::from_str(NATIVE_REQUESTS).unwrap();
+    let packed: Vec<_> = requests
+        .iter()
+        .filter(|r| r.get("build").is_some())
+        .collect();
+    let limits = packed
+        .iter()
+        .find_map(|r| r.get("limits_reference"))
+        .unwrap();
+    let mut with_limits = 0;
+    for request in &packed {
+        let link = "/proofs/native/request";
+        let r = dispatched(request);
+        let changed = |field: &str, value: Value| {
+            let mut other = r.clone();
+            other.pointer_mut(link).unwrap()[field] = value;
+            accepts(&other)
+        };
+        assert!(!changed("extra", limits.clone()));
+        assert!(!changed("prior_failure", limits.clone()));
+        let step_checked = request["build"] == "int4"
+            && (request["backend"] == "mlx"
+                || request["mode"].as_str().unwrap().starts_with("w4a8-"));
+        assert_eq!(request.get("limits_reference").is_none(), step_checked);
+        assert_eq!(changed("limits_reference", limits.clone()), !step_checked);
+        if step_checked {
+            continue;
+        }
+        with_limits += 1;
+        // Without the field, the plan and its replay use the v1 limits.
+        let mut v1 = r.clone();
+        let fields = v1.pointer_mut(link).unwrap().as_object_mut().unwrap();
+        fields.remove("limits_reference");
+        assert!(accepts(&v1));
+        // An unknown field cannot take the place of the limits.
+        let fields = v1.pointer_mut(link).unwrap().as_object_mut().unwrap();
+        fields.insert("limits".into(), limits.clone());
+        assert!(!accepts(&v1));
+        for bad in [Value::Null, json!(true), json!({}), json!([limits])] {
+            assert!(!changed("limits_reference", bad));
+        }
+        for (field, bad) in [
+            ("run_id", json!(0)),
+            ("run_attempt", json!("1")),
+            ("artifact_id", Value::Null),
+            ("artifact_sha256", json!("4".repeat(63))),
+            ("source_sha", json!("main")),
+            ("receipt_sha256", json!("4".repeat(64))),
+        ] {
+            let mut other = limits.clone();
+            other[field] = bad;
+            assert!(!changed("limits_reference", other), "{field}");
+        }
+        for field in [
+            "run_id",
+            "run_attempt",
+            "artifact_id",
+            "artifact_sha256",
+            "source_sha",
+        ] {
+            let mut other = limits.clone();
+            other.as_object_mut().unwrap().remove(field);
+            assert!(!changed("limits_reference", other), "{field}");
+        }
+    }
+    assert_eq!(with_limits, 6);
+}
+
 #[test]
 fn local_copy_requires_explicit_resident_mlx_int4_proof() {
     let accepts = |r: Value| parse(&inventory(vec![r]).to_string()).is_some();

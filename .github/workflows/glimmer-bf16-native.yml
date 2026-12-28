@@ -35,17 +35,20 @@ jobs:
         shell: bash
         env:
           GLIMMER_BF16_NATIVE_REQUEST: ${{ inputs.request }}
+          GLIMMER_MAC: ${{ github.event.inputs.glimmer_mac }}
         run: |
           uv python install 3.12.10 --managed-python --no-bin --no-config
           PYTHON="$(uv python find 3.12.10 --managed-python --no-project --no-config)"
           "$PYTHON" -I scripts/ci/glimmer_bf16_native.py --plan --request-env GLIMMER_BF16_NATIVE_REQUEST --expected-sha "$GITHUB_SHA" > "$RUNNER_TEMP/glimmer-bf16-native-plan.json"
           "$PYTHON" -I - <<'PYTHON'
-          import hashlib, json, os
+          import hashlib, json, os, sys
           from pathlib import Path
+          sys.path.insert(0, os.getcwd())
+          from scripts.ci.glimmer_mac import labels
           plan = json.loads((Path(os.environ['RUNNER_TEMP']) / 'glimmer-bf16-native-plan.json').read_bytes())
           canonical = (json.dumps(plan, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n').encode('utf-8')
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
-              print('runner=' + json.dumps(plan['runner'], separators=(',', ':')), file=output)
+              print('runner=' + json.dumps(labels(plan['runner'], os.environ['GLIMMER_MAC']), separators=(',', ':')), file=output)
               print('proof=' + json.dumps(plan['proof'], separators=(',', ':')), file=output)
               print('sha256=' + hashlib.sha256(canonical).hexdigest(), file=output)
           PYTHON

@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 from scripts.ci import glimmer_native_training as native, glimmer_pass_rules_native as pass_rules
-from scripts.ci import glimmer_training_contract as contract
+from scripts.ci import glimmer_mac, glimmer_training_contract as contract
 from scripts.release import glimmer_qualification as gate
 from scripts.release.glimmer_release import EVIDENCE, require
 
@@ -74,9 +74,11 @@ def check_caller(link, plan):
     job, = (job for job in jobs if job["name"].endswith("Native training and independent reference comparison"))
     steps = {step["name"] for step in job["steps"] if step["conclusion"] == "success"}
     name = "MLX" if plan["request"]["backend"] == "mlx" else "Candle CUDA"
+    # A dispatch may ask for one particular Mac. The receipt does not say so, but the job's labels do.
+    choices = (glimmer_mac.ANY, glimmer_mac.CV_VALIDATION) if name == "MLX" else (glimmer_mac.ANY,)
     require(job["head_sha"] == link["source_sha"] and job["run_id"] == run and job["run_attempt"] == attempt
             and job["conclusion"] == "success" and job["runner_id"] > 0
-            and sorted(job["labels"]) == sorted(plan["runner"])
+            and sorted(job["labels"]) in [sorted(glimmer_mac.labels(plan["runner"], choice)) for choice in choices]
             and {f"Execute exact {name} proof with independent oracle", "Publish verified status and digests only"} <= steps,
             "wrong native training caller, device or publish step")
 
