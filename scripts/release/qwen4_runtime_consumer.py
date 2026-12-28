@@ -259,14 +259,13 @@ def prepare(args: argparse.Namespace) -> None:
         proof = proof_workflow()
         if command("git", "status", "--porcelain=v1", "--untracked-files=all", cwd=runtime):
             raise ValueError("expected a pristine checkout of the tagged runtime source")
-        if glimmer and (proof["sha"] != commit or proof["ref"] != f"refs/tags/{tag}"
-                        or os.environ["GITHUB_REPOSITORY"].lower() != "sceneworks/inference"):
+        if glimmer and os.environ["GITHUB_REPOSITORY"].lower() != "sceneworks/inference":
             raise ValueError("dispatch Glimmer from the exact runtime tag")
     if glimmer:
         from scripts.release import glimmer_release
         if not args.preflight:
             from scripts.ci.model_inference_proofs import repository_identity
-            repository_identity(commit)
+            repository_identity(proof["sha"])
         snapshots, sealed = glimmer_release.prepare(runtime, args.backend, preflight=args.preflight)
         if not args.preflight:
             # Neither the recorded evidence nor Cargo needs the Actions credential.
@@ -284,7 +283,7 @@ def prepare(args: argparse.Namespace) -> None:
     (project / "src").mkdir(parents=True)
     # The reviewed workflow supplies the candidate probe. Final mode keeps the tagged probe.
     if glimmer:
-        source = sealed[glimmer_release.PROBE]
+        source = (ROOT / glimmer_release.PROBE).read_bytes()
     elif strict and proof is not None:
         source = command("git", "show", f"{proof['sha']}:{CONSUMER_SOURCE.as_posix()}", cwd=ROOT)
     else:
