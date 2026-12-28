@@ -337,7 +337,7 @@ fn main() -> Result<()> {
         "config_sha256":base.config_sha256(),"fallbacks":load.fallbacks,"cuda_graphs":load.cuda_graphs});
     match load.projections.as_slice() {
         // V4 retains attention, MLP down and vocabulary head. Each packed
-        // gate/up owns a CUDA pointer and eight U32 decode indices.
+        // gate/up holds only its Q8_0 blocks: 34 bytes for 32 values.
         [dense, packed]
             if actual == Mode::CandleQ8W8A16
                 && dense.kind == "dense"
@@ -347,7 +347,7 @@ fn main() -> Result<()> {
                 && packed.kind == storage
                 && packed.count == 104
                 && packed.params == 13_822_328_832
-                && packed.resident_bytes == packed.params / 32 * 34 + 40 * packed.count =>
+                && packed.resident_bytes == packed.params / 32 * 34 =>
         {
             report["projection"] = projection(packed);
             report["retained"] = projection(dense);
@@ -377,7 +377,11 @@ fn main() -> Result<()> {
         {
             report["projection"] = projection(packed);
         }
-        _ => return Err("incomplete or substituted Glimmer projection census".into()),
+        other => {
+            return Err(
+                format!("incomplete or substituted Glimmer projection census: {other:?}").into(),
+            )
+        }
     }
     let (first, call) = reply(model.as_ref(), &tokenizer, &req)?;
     if !matches!(first.tool_calls.as_slice(), [call] if call.name == "lookup" && call.arguments.len() == 1
