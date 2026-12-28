@@ -84,6 +84,864 @@
       ]
     }
   },
-  "qualifications": [],
-  "training_qualifications": []
+  "qualifications": [
+    {
+      "backend": "mlx",
+      "build": "bf16",
+      "mode": "native-bf16kv",
+      "draft": null,
+      "adapter_digest": null,
+      "capabilities": [
+        "image",
+        "video",
+        "atem",
+        "continuation",
+        "always_on_reasoning"
+      ],
+      "proofs": {
+        "native": {
+          "run_id": 52180227104,
+          "run_attempt": 1,
+          "artifact_id": 18005387159,
+          "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+          "artifact_sha256": "7640906283fc3065009dcd8d22ad7f9a2819a7d2b777bcad0169ed372d1242fb",
+          "receipt_sha256": "2246bfa9d0f93adbe906fa68e76bb39d8bd02a3a94bf3a64cf0163303703b6c0"
+        }
+      }
+    },
+    {
+      "backend": "mlx",
+      "build": "bf16",
+      "mode": "native-bf16kv",
+      "draft": null,
+      "adapter_digest": "sha256:502883fbd922181f4c334a5e6fbb4c9993eea576f7ef16d3768ba0a36479ff57",
+      "capabilities": [
+        "image",
+        "video",
+        "atem",
+        "continuation",
+        "always_on_reasoning",
+        "adapter"
+      ],
+      "proofs": {
+        "native": {
+          "run_id": 52180227104,
+          "run_attempt": 1,
+          "artifact_id": 18005387159,
+          "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+          "artifact_sha256": "7640906283fc3065009dcd8d22ad7f9a2819a7d2b777bcad0169ed372d1242fb",
+          "receipt_sha256": "2246bfa9d0f93adbe906fa68e76bb39d8bd02a3a94bf3a64cf0163303703b6c0"
+        },
+        "adapter": {
+          "run_id": 52197807472,
+          "run_attempt": 1,
+          "artifact_id": 18013185321,
+          "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+          "artifact_sha256": "5ebbd79e444addbb457338bd31bd3c2fddb33c1d8f9cc57f8a936733c83672f8",
+          "receipt_sha256": "ab41b68c8a2cfd7c61904102bf4b5e423aaba4fb1fb5d24ed4fd7a326f3285b8"
+        }
+      }
+    },
+    {
+      "backend": "mlx",
+      "build": "bf16",
+      "mode": "native-bf16kv",
+      "draft": "bf16",
+      "adapter_digest": null,
+      "capabilities": [
+        "image",
+        "video",
+        "atem",
+        "continuation",
+        "always_on_reasoning",
+        "draft"
+      ],
+      "proofs": {
+        "native": {
+          "run_id": 52180227104,
+          "run_attempt": 1,
+          "artifact_id": 18005387159,
+          "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+          "artifact_sha256": "7640906283fc3065009dcd8d22ad7f9a2819a7d2b777bcad0169ed372d1242fb",
+          "receipt_sha256": "2246bfa9d0f93adbe906fa68e76bb39d8bd02a3a94bf3a64cf0163303703b6c0"
+        },
+        "draft": {
+          "run_id": 52219163336,
+          "run_attempt": 1,
+          "artifact_id": 18020933730,
+          "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+          "artifact_sha256": "f02bf4c4c97d4b309817f81d20496f15c19eb1e5ce737df7a2d0aad32b64b243",
+          "receipt_sha256": "8bf2c3f662845d4f4d2b414b7f33ad938e50c8c87922a9eb0813920ede452cc5"
+        }
+      }
+    },
+    {
+      "backend": "mlx",
+      "build": "bf16",
+      "mode": "native-bf16kv",
+      "draft": "bf16",
+      "adapter_digest": "sha256:502883fbd922181f4c334a5e6fbb4c9993eea576f7ef16d3768ba0a36479ff57",
+      "capabilities": [
+        "image",
+        "video",
+        "atem",
+        "continuation",
+        "always_on_reasoning",
+        "adapter",
+        "draft"
+      ],
+      "proofs": {
+        "native": {
+          "run_id": 52180227104,
+          "run_attempt": 1,
+          "artifact_id": 18005387159,
+          "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+          "artifact_sha256": "7640906283fc3065009dcd8d22ad7f9a2819a7d2b777bcad0169ed372d1242fb",
+          "receipt_sha256": "2246bfa9d0f93adbe906fa68e76bb39d8bd02a3a94bf3a64cf0163303703b6c0"
+        },
+        "adapter": {
+          "run_id": 52201160299,
+          "run_attempt": 1,
+          "artifact_id": 18012234034,
+          "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+          "artifact_sha256": "4d3d7cc47c5ec2118668d0e2504704afca127cfcfd1c8a79cd314e63c93ac2fd",
+          "receipt_sha256": "aad2a3f737b01891c6edcfe616a3f213a766e5a5271c563cf56025f1b2191c47"
+        },
+        "draft": {
+          "run_id": 52201160299,
+          "run_attempt": 1,
+          "artifact_id": 18012234034,
+          "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+          "artifact_sha256": "4d3d7cc47c5ec2118668d0e2504704afca127cfcfd1c8a79cd314e63c93ac2fd",
+          "receipt_sha256": "aad2a3f737b01891c6edcfe616a3f213a766e5a5271c563cf56025f1b2191c47"
+        }
+      }
+    },
+    {
+      "backend": "mlx",
+      "build": "mlx_q8",
+      "mode": "native-bf16kv",
+      "draft": null,
+      "adapter_digest": null,
+      "capabilities": [
+        "image",
+        "video",
+        "atem",
+        "continuation",
+        "always_on_reasoning"
+      ],
+      "proofs": {
+        "native": {
+          "run_id": 52190226286,
+          "run_attempt": 1,
+          "artifact_id": 18008317657,
+          "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+          "artifact_sha256": "679aabac96a030b9c0b9a50518ac34a2dfa89d1fb39645e333010382b13a1ffd",
+          "receipt_sha256": "87895a42db27d4445272337778fecac91d74621bb7141b7c12c415fbd6fee6bb",
+          "request": {
+            "backend": "mlx",
+            "bf16_reference": {
+              "artifact_id": 17614912489,
+              "artifact_sha256": "514acfe85f7710fb7de0cff2d810ecc099db6842194e04c2994722734c5ecfe5",
+              "run_attempt": 1,
+              "run_id": 51218531251,
+              "source_sha": "b8025f7f5ead38930859bd1f0ae575ce833af110"
+            },
+            "build": "mlx_q8",
+            "download_missing": true,
+            "layer_residency": "resident",
+            "limits_reference": {
+              "artifact_id": 17728918063,
+              "artifact_sha256": "4f6c44c22737008d55c2c359f5d53a14046b4ebf0bca28aed06bd1730e591563",
+              "run_attempt": 1,
+              "run_id": 51485933371,
+              "source_sha": "97775a381c3ecc67607f689d153a33746851c605"
+            },
+            "mode": "native-bf16kv",
+            "offload_policy": "resident",
+            "policy": "glimmer-quant-native-mlx-nax-cv-validation-q8-resident-v3",
+            "quant_reference": {
+              "artifact_id": 17662297490,
+              "artifact_sha256": "b5570148f12622b38a3d0bccbc7b766604e0a4507b870b1d561fb84cd18c5ae8",
+              "run_attempt": 1,
+              "run_id": 51328014545,
+              "source_sha": "b44c730d7a52d4ab8de05535bfa2c7ad2fb15780"
+            },
+            "selection": "glimmer-quant-native",
+            "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd"
+          }
+        }
+      }
+    },
+    {
+      "backend": "mlx",
+      "build": "mlx_q8",
+      "mode": "native-bf16kv",
+      "draft": null,
+      "adapter_digest": "sha256:502883fbd922181f4c334a5e6fbb4c9993eea576f7ef16d3768ba0a36479ff57",
+      "capabilities": [
+        "image",
+        "video",
+        "atem",
+        "continuation",
+        "always_on_reasoning",
+        "adapter"
+      ],
+      "proofs": {
+        "native": {
+          "run_id": 52190226286,
+          "run_attempt": 1,
+          "artifact_id": 18008317657,
+          "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+          "artifact_sha256": "679aabac96a030b9c0b9a50518ac34a2dfa89d1fb39645e333010382b13a1ffd",
+          "receipt_sha256": "87895a42db27d4445272337778fecac91d74621bb7141b7c12c415fbd6fee6bb",
+          "request": {
+            "backend": "mlx",
+            "bf16_reference": {
+              "artifact_id": 17614912489,
+              "artifact_sha256": "514acfe85f7710fb7de0cff2d810ecc099db6842194e04c2994722734c5ecfe5",
+              "run_attempt": 1,
+              "run_id": 51218531251,
+              "source_sha": "b8025f7f5ead38930859bd1f0ae575ce833af110"
+            },
+            "build": "mlx_q8",
+            "download_missing": true,
+            "layer_residency": "resident",
+            "limits_reference": {
+              "artifact_id": 17728918063,
+              "artifact_sha256": "4f6c44c22737008d55c2c359f5d53a14046b4ebf0bca28aed06bd1730e591563",
+              "run_attempt": 1,
+              "run_id": 51485933371,
+              "source_sha": "97775a381c3ecc67607f689d153a33746851c605"
+            },
+            "mode": "native-bf16kv",
+            "offload_policy": "resident",
+            "policy": "glimmer-quant-native-mlx-nax-cv-validation-q8-resident-v3",
+            "quant_reference": {
+              "artifact_id": 17662297490,
+              "artifact_sha256": "b5570148f12622b38a3d0bccbc7b766604e0a4507b870b1d561fb84cd18c5ae8",
+              "run_attempt": 1,
+              "run_id": 51328014545,
+              "source_sha": "b44c730d7a52d4ab8de05535bfa2c7ad2fb15780"
+            },
+            "selection": "glimmer-quant-native",
+            "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd"
+          }
+        },
+        "adapter": {
+          "run_id": 52212561690,
+          "run_attempt": 1,
+          "artifact_id": 18018087942,
+          "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+          "artifact_sha256": "365c6b09f7f12acdc737d2dba6b06db43ddecbd6a5e6e78aa57a4d583696e827",
+          "receipt_sha256": "d3dcb9aa565693dd02b8bcb9894acea4058b176c717d4841354239d57bdf1bd5"
+        }
+      }
+    },
+    {
+      "backend": "mlx",
+      "build": "mlx_q8",
+      "mode": "native-bf16kv",
+      "draft": "bf16",
+      "adapter_digest": "sha256:502883fbd922181f4c334a5e6fbb4c9993eea576f7ef16d3768ba0a36479ff57",
+      "capabilities": [
+        "image",
+        "video",
+        "atem",
+        "continuation",
+        "always_on_reasoning",
+        "adapter",
+        "draft"
+      ],
+      "proofs": {
+        "native": {
+          "run_id": 52190226286,
+          "run_attempt": 1,
+          "artifact_id": 18008317657,
+          "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+          "artifact_sha256": "679aabac96a030b9c0b9a50518ac34a2dfa89d1fb39645e333010382b13a1ffd",
+          "receipt_sha256": "87895a42db27d4445272337778fecac91d74621bb7141b7c12c415fbd6fee6bb",
+          "request": {
+            "backend": "mlx",
+            "bf16_reference": {
+              "artifact_id": 17614912489,
+              "artifact_sha256": "514acfe85f7710fb7de0cff2d810ecc099db6842194e04c2994722734c5ecfe5",
+              "run_attempt": 1,
+              "run_id": 51218531251,
+              "source_sha": "b8025f7f5ead38930859bd1f0ae575ce833af110"
+            },
+            "build": "mlx_q8",
+            "download_missing": true,
+            "layer_residency": "resident",
+            "limits_reference": {
+              "artifact_id": 17728918063,
+              "artifact_sha256": "4f6c44c22737008d55c2c359f5d53a14046b4ebf0bca28aed06bd1730e591563",
+              "run_attempt": 1,
+              "run_id": 51485933371,
+              "source_sha": "97775a381c3ecc67607f689d153a33746851c605"
+            },
+            "mode": "native-bf16kv",
+            "offload_policy": "resident",
+            "policy": "glimmer-quant-native-mlx-nax-cv-validation-q8-resident-v3",
+            "quant_reference": {
+              "artifact_id": 17662297490,
+              "artifact_sha256": "b5570148f12622b38a3d0bccbc7b766604e0a4507b870b1d561fb84cd18c5ae8",
+              "run_attempt": 1,
+              "run_id": 51328014545,
+              "source_sha": "b44c730d7a52d4ab8de05535bfa2c7ad2fb15780"
+            },
+            "selection": "glimmer-quant-native",
+            "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd"
+          }
+        },
+        "adapter": {
+          "run_id": 52216190905,
+          "run_attempt": 1,
+          "artifact_id": 18018284570,
+          "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+          "artifact_sha256": "fc7b30307e794ab888f152d896fb272afbd30ca6a9d3e8edae3efb90c0b8e049",
+          "receipt_sha256": "484b6bbaf086736152839b66c6a78ac970eb498471d6002d2b715906803b0d20"
+        },
+        "draft": {
+          "run_id": 52216190905,
+          "run_attempt": 1,
+          "artifact_id": 18018284570,
+          "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+          "artifact_sha256": "fc7b30307e794ab888f152d896fb272afbd30ca6a9d3e8edae3efb90c0b8e049",
+          "receipt_sha256": "484b6bbaf086736152839b66c6a78ac970eb498471d6002d2b715906803b0d20"
+        }
+      }
+    },
+    {
+      "backend": "mlx",
+      "build": "int4",
+      "mode": "w4a8-q4kv",
+      "draft": null,
+      "adapter_digest": null,
+      "capabilities": [
+        "image",
+        "video",
+        "atem",
+        "continuation",
+        "always_on_reasoning"
+      ],
+      "proofs": {
+        "native": {
+          "run_id": 52188991979,
+          "run_attempt": 1,
+          "artifact_id": 18006944363,
+          "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+          "artifact_sha256": "17f8d95a2419dd39054e787ef096e5ce18c85fa28762f2c4d7de6c89d7cc4660",
+          "receipt_sha256": "f6f7068befb34de7028423fb2c7f5ace746ce3cb83f59ace403d1f2242545e2b",
+          "request": {
+            "backend": "mlx",
+            "bf16_reference": {
+              "artifact_id": 17614912489,
+              "artifact_sha256": "514acfe85f7710fb7de0cff2d810ecc099db6842194e04c2994722734c5ecfe5",
+              "run_attempt": 1,
+              "run_id": 51218531251,
+              "source_sha": "b8025f7f5ead38930859bd1f0ae575ce833af110"
+            },
+            "build": "int4",
+            "download_missing": true,
+            "layer_residency": "resident",
+            "mode": "w4a8-q4kv",
+            "offload_policy": "resident",
+            "policy": "glimmer-quant-native-mlx-nax-cv-validation-packed-resident-v1",
+            "quant_reference": {
+              "artifact_id": 17625582690,
+              "artifact_sha256": "4565043224e269c2c33d28cdd9cc60d3cb6b1f77774d91a88aea88d109e613fd",
+              "run_attempt": 1,
+              "run_id": 51236018337,
+              "source_sha": "a4e510aa24d74e8b14cc9a9db7ab29c5624908ef"
+            },
+            "selection": "glimmer-quant-native",
+            "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd"
+          }
+        }
+      }
+    },
+    {
+      "backend": "mlx",
+      "build": "int4",
+      "mode": "w4a8-bf16kv",
+      "draft": null,
+      "adapter_digest": null,
+      "capabilities": [
+        "image",
+        "video",
+        "atem",
+        "continuation",
+        "always_on_reasoning"
+      ],
+      "proofs": {
+        "native": {
+          "run_id": 52187390485,
+          "run_attempt": 1,
+          "artifact_id": 18007641691,
+          "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+          "artifact_sha256": "f9b3d7ac5fa66a20dac16bda5a58736cbe8a41ec40caa2317919fec58878ca86",
+          "receipt_sha256": "6c460f77b78c51067f1c0362be9498a264f409281d35aecab6d6ca18254e7cf6",
+          "request": {
+            "backend": "mlx",
+            "bf16_reference": {
+              "artifact_id": 17614912489,
+              "artifact_sha256": "514acfe85f7710fb7de0cff2d810ecc099db6842194e04c2994722734c5ecfe5",
+              "run_attempt": 1,
+              "run_id": 51218531251,
+              "source_sha": "b8025f7f5ead38930859bd1f0ae575ce833af110"
+            },
+            "build": "int4",
+            "download_missing": true,
+            "layer_residency": "resident",
+            "mode": "w4a8-bf16kv",
+            "offload_policy": "resident",
+            "policy": "glimmer-quant-native-mlx-nax-cv-validation-packed-resident-v1",
+            "quant_reference": {
+              "artifact_id": 17623731206,
+              "artifact_sha256": "e4b5263caa5bc6022b51999f8eb47acf9147ab8b3fe161c256129061ecb58d63",
+              "run_attempt": 1,
+              "run_id": 51236014013,
+              "source_sha": "a4e510aa24d74e8b14cc9a9db7ab29c5624908ef"
+            },
+            "selection": "glimmer-quant-native",
+            "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd"
+          }
+        }
+      }
+    },
+    {
+      "backend": "mlx",
+      "build": "int4",
+      "mode": "w4a16-q4kv",
+      "draft": null,
+      "adapter_digest": null,
+      "capabilities": [
+        "image",
+        "video",
+        "atem",
+        "continuation",
+        "always_on_reasoning"
+      ],
+      "proofs": {
+        "native": {
+          "run_id": 52186211359,
+          "run_attempt": 1,
+          "artifact_id": 18006263771,
+          "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+          "artifact_sha256": "9683ec4f5b456701a7a2577e56967f33efcb9c0ff03828bcf341afe8fef074f3",
+          "receipt_sha256": "d6688b8c011268799ddf630b4dcfe4281d89c9de9638fb9cbbf0ca6976be95be",
+          "request": {
+            "backend": "mlx",
+            "bf16_reference": {
+              "artifact_id": 17614912489,
+              "artifact_sha256": "514acfe85f7710fb7de0cff2d810ecc099db6842194e04c2994722734c5ecfe5",
+              "run_attempt": 1,
+              "run_id": 51218531251,
+              "source_sha": "b8025f7f5ead38930859bd1f0ae575ce833af110"
+            },
+            "build": "int4",
+            "download_missing": true,
+            "layer_residency": "resident",
+            "mode": "w4a16-q4kv",
+            "offload_policy": "resident",
+            "policy": "glimmer-quant-native-mlx-nax-cv-validation-packed-resident-v1",
+            "quant_reference": {
+              "artifact_id": 17622869549,
+              "artifact_sha256": "3a778472c8512693f91911e1902033b0d35fbdfa208706d7e66c6035ef76cba6",
+              "run_attempt": 1,
+              "run_id": 51236026673,
+              "source_sha": "a4e510aa24d74e8b14cc9a9db7ab29c5624908ef"
+            },
+            "selection": "glimmer-quant-native",
+            "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd"
+          }
+        }
+      }
+    },
+    {
+      "backend": "mlx",
+      "build": "int4",
+      "mode": "w4a16-bf16kv",
+      "draft": null,
+      "adapter_digest": null,
+      "capabilities": [
+        "image",
+        "video",
+        "atem",
+        "continuation",
+        "always_on_reasoning"
+      ],
+      "proofs": {
+        "native": {
+          "run_id": 52184428318,
+          "run_attempt": 1,
+          "artifact_id": 18005548734,
+          "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+          "artifact_sha256": "0e54eb1b59ab97a43c80098f12d7083cb7c2c275f9a7963d0a51bd08660890ad",
+          "receipt_sha256": "fd61f9e71b792219d1cb93eb701ffcce3604e151f1d8c97b652a297343c51c75",
+          "request": {
+            "backend": "mlx",
+            "bf16_reference": {
+              "artifact_id": 17614912489,
+              "artifact_sha256": "514acfe85f7710fb7de0cff2d810ecc099db6842194e04c2994722734c5ecfe5",
+              "run_attempt": 1,
+              "run_id": 51218531251,
+              "source_sha": "b8025f7f5ead38930859bd1f0ae575ce833af110"
+            },
+            "build": "int4",
+            "download_missing": true,
+            "layer_residency": "resident",
+            "mode": "w4a16-bf16kv",
+            "offload_policy": "resident",
+            "policy": "glimmer-quant-native-mlx-nax-cv-validation-packed-resident-v1",
+            "quant_reference": {
+              "artifact_id": 17624956830,
+              "artifact_sha256": "ceea8b4703dd1df44b89ed81ab0e679243eb4eb285fedbd102ad33b5f3491af0",
+              "run_attempt": 1,
+              "run_id": 51236022362,
+              "source_sha": "a4e510aa24d74e8b14cc9a9db7ab29c5624908ef"
+            },
+            "selection": "glimmer-quant-native",
+            "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd"
+          }
+        }
+      }
+    }
+  ],
+  "training_qualifications": [],
+  "step_proofs": [
+    {
+      "run_id": 52167937376,
+      "run_attempt": 1,
+      "artifact_id": 18000730117,
+      "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+      "artifact_sha256": "fc32800de3157c6af5605d557c3130bc211dd444371fe11c857146d0ad6fe0ed",
+      "receipt_sha256": "33978db4a934713a46b512e6ebac4dd2d755d0415cc6646f22887b77447a956e",
+      "request": {
+        "backend": "mlx",
+        "bf16_reference": {
+          "artifact_id": 17614912489,
+          "artifact_sha256": "514acfe85f7710fb7de0cff2d810ecc099db6842194e04c2994722734c5ecfe5",
+          "run_attempt": 1,
+          "run_id": 51218531251,
+          "source_sha": "b8025f7f5ead38930859bd1f0ae575ce833af110"
+        },
+        "build": "int4",
+        "download_missing": true,
+        "layer_residency": "resident",
+        "mode": "w4a8-q4kv",
+        "offload_policy": "resident",
+        "policy": "glimmer-w4a8-steps-mlx-v2",
+        "quant_reference": {
+          "artifact_id": 17625582690,
+          "artifact_sha256": "4565043224e269c2c33d28cdd9cc60d3cb6b1f77774d91a88aea88d109e613fd",
+          "run_attempt": 1,
+          "run_id": 51236018337,
+          "source_sha": "a4e510aa24d74e8b14cc9a9db7ab29c5624908ef"
+        },
+        "selection": "glimmer-quant-native",
+        "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd"
+      }
+    },
+    {
+      "run_id": 52177873109,
+      "run_attempt": 1,
+      "artifact_id": 18004816559,
+      "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+      "artifact_sha256": "31ca68b27ae2022e5f03eda5a11c8b5904559480fc4f1b2826133745f8ee0f0b",
+      "receipt_sha256": "a0987e738ca23ba0d3b5f19d2f913c4e158ad8f88ac27b3cd74dbd189fe82ac5",
+      "request": {
+        "backend": "mlx",
+        "bf16_reference": {
+          "artifact_id": 17614912489,
+          "artifact_sha256": "514acfe85f7710fb7de0cff2d810ecc099db6842194e04c2994722734c5ecfe5",
+          "run_attempt": 1,
+          "run_id": 51218531251,
+          "source_sha": "b8025f7f5ead38930859bd1f0ae575ce833af110"
+        },
+        "build": "int4",
+        "download_missing": true,
+        "layer_residency": "resident",
+        "mode": "w4a8-q4kv",
+        "offload_policy": "resident",
+        "policy": "glimmer-w4a8-steps-mlx-applegpu_g16s-v2",
+        "quant_reference": {
+          "artifact_id": 17625582690,
+          "artifact_sha256": "4565043224e269c2c33d28cdd9cc60d3cb6b1f77774d91a88aea88d109e613fd",
+          "run_attempt": 1,
+          "run_id": 51236018337,
+          "source_sha": "a4e510aa24d74e8b14cc9a9db7ab29c5624908ef"
+        },
+        "selection": "glimmer-quant-native",
+        "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd"
+      }
+    },
+    {
+      "run_id": 52165511442,
+      "run_attempt": 1,
+      "artifact_id": 17999302600,
+      "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+      "artifact_sha256": "0efd2792dccf8d7c8efcf512908e25ab0925b79ac6fa1b00826f33693216e717",
+      "receipt_sha256": "16f0dfcbc158a87b9cc90b120b2b75f31de17a928963fd4a327291a837034019",
+      "request": {
+        "backend": "mlx",
+        "bf16_reference": {
+          "artifact_id": 17614912489,
+          "artifact_sha256": "514acfe85f7710fb7de0cff2d810ecc099db6842194e04c2994722734c5ecfe5",
+          "run_attempt": 1,
+          "run_id": 51218531251,
+          "source_sha": "b8025f7f5ead38930859bd1f0ae575ce833af110"
+        },
+        "build": "int4",
+        "download_missing": true,
+        "layer_residency": "resident",
+        "mode": "w4a8-bf16kv",
+        "offload_policy": "resident",
+        "policy": "glimmer-w4a8-steps-mlx-v2",
+        "quant_reference": {
+          "artifact_id": 17623731206,
+          "artifact_sha256": "e4b5263caa5bc6022b51999f8eb47acf9147ab8b3fe161c256129061ecb58d63",
+          "run_attempt": 1,
+          "run_id": 51236014013,
+          "source_sha": "a4e510aa24d74e8b14cc9a9db7ab29c5624908ef"
+        },
+        "selection": "glimmer-quant-native",
+        "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd"
+      }
+    },
+    {
+      "run_id": 52175545116,
+      "run_attempt": 1,
+      "artifact_id": 18002487680,
+      "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+      "artifact_sha256": "e310d944572deb5555996bbc0f9936daa98bac494d965606352539f2b3359d44",
+      "receipt_sha256": "ba02defa8c44fbca1632c790b524cde0857f2c444aceb8d7935f478fc9923f44",
+      "request": {
+        "backend": "mlx",
+        "bf16_reference": {
+          "artifact_id": 17614912489,
+          "artifact_sha256": "514acfe85f7710fb7de0cff2d810ecc099db6842194e04c2994722734c5ecfe5",
+          "run_attempt": 1,
+          "run_id": 51218531251,
+          "source_sha": "b8025f7f5ead38930859bd1f0ae575ce833af110"
+        },
+        "build": "int4",
+        "download_missing": true,
+        "layer_residency": "resident",
+        "mode": "w4a8-bf16kv",
+        "offload_policy": "resident",
+        "policy": "glimmer-w4a8-steps-mlx-applegpu_g16s-v2",
+        "quant_reference": {
+          "artifact_id": 17623731206,
+          "artifact_sha256": "e4b5263caa5bc6022b51999f8eb47acf9147ab8b3fe161c256129061ecb58d63",
+          "run_attempt": 1,
+          "run_id": 51236014013,
+          "source_sha": "a4e510aa24d74e8b14cc9a9db7ab29c5624908ef"
+        },
+        "selection": "glimmer-quant-native",
+        "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd"
+      }
+    },
+    {
+      "run_id": 52163291335,
+      "run_attempt": 1,
+      "artifact_id": 17997199604,
+      "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+      "artifact_sha256": "c529a0503ce7fdf6a44321b7a5c0a88a9b1566b08665a20b546728503b918a45",
+      "receipt_sha256": "bbb35e3fa1fa6921fec7e880d0d9747ce6917c65c1c571617cb08081199aa1fc",
+      "request": {
+        "backend": "mlx",
+        "bf16_reference": {
+          "artifact_id": 17614912489,
+          "artifact_sha256": "514acfe85f7710fb7de0cff2d810ecc099db6842194e04c2994722734c5ecfe5",
+          "run_attempt": 1,
+          "run_id": 51218531251,
+          "source_sha": "b8025f7f5ead38930859bd1f0ae575ce833af110"
+        },
+        "build": "int4",
+        "download_missing": true,
+        "layer_residency": "resident",
+        "mode": "w4a16-q4kv",
+        "offload_policy": "resident",
+        "policy": "glimmer-w4a16-steps-mlx-v1",
+        "quant_reference": {
+          "artifact_id": 17622869549,
+          "artifact_sha256": "3a778472c8512693f91911e1902033b0d35fbdfa208706d7e66c6035ef76cba6",
+          "run_attempt": 1,
+          "run_id": 51236026673,
+          "source_sha": "a4e510aa24d74e8b14cc9a9db7ab29c5624908ef"
+        },
+        "selection": "glimmer-quant-native",
+        "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd"
+      }
+    },
+    {
+      "run_id": 52172778832,
+      "run_attempt": 1,
+      "artifact_id": 18002311192,
+      "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+      "artifact_sha256": "d04d3793bd780ff6c261ec2f7f42dd0ce4989297c761cdeeca1a6d2e83f24330",
+      "receipt_sha256": "75d2dee11aa9eba7694d5738bdff2ea3b73328d21df656cc2ee76ef0ece3298d",
+      "request": {
+        "backend": "mlx",
+        "bf16_reference": {
+          "artifact_id": 17614912489,
+          "artifact_sha256": "514acfe85f7710fb7de0cff2d810ecc099db6842194e04c2994722734c5ecfe5",
+          "run_attempt": 1,
+          "run_id": 51218531251,
+          "source_sha": "b8025f7f5ead38930859bd1f0ae575ce833af110"
+        },
+        "build": "int4",
+        "download_missing": true,
+        "layer_residency": "resident",
+        "mode": "w4a16-q4kv",
+        "offload_policy": "resident",
+        "policy": "glimmer-w4a16-steps-mlx-applegpu_g16s-v1",
+        "quant_reference": {
+          "artifact_id": 17622869549,
+          "artifact_sha256": "3a778472c8512693f91911e1902033b0d35fbdfa208706d7e66c6035ef76cba6",
+          "run_attempt": 1,
+          "run_id": 51236026673,
+          "source_sha": "a4e510aa24d74e8b14cc9a9db7ab29c5624908ef"
+        },
+        "selection": "glimmer-quant-native",
+        "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd"
+      }
+    },
+    {
+      "run_id": 52161154280,
+      "run_attempt": 1,
+      "artifact_id": 17996523520,
+      "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+      "artifact_sha256": "5c6f3915dca2666ad094650c8696056aa61c2f60b34fb34d3c58921dc28ec589",
+      "receipt_sha256": "c37fedfc0431c1d8374594f185fe10ced383c1aa0e2239660bec405c1f07fc46",
+      "request": {
+        "backend": "mlx",
+        "bf16_reference": {
+          "artifact_id": 17614912489,
+          "artifact_sha256": "514acfe85f7710fb7de0cff2d810ecc099db6842194e04c2994722734c5ecfe5",
+          "run_attempt": 1,
+          "run_id": 51218531251,
+          "source_sha": "b8025f7f5ead38930859bd1f0ae575ce833af110"
+        },
+        "build": "int4",
+        "download_missing": true,
+        "layer_residency": "resident",
+        "mode": "w4a16-bf16kv",
+        "offload_policy": "resident",
+        "policy": "glimmer-w4a16-steps-mlx-v1",
+        "quant_reference": {
+          "artifact_id": 17624956830,
+          "artifact_sha256": "ceea8b4703dd1df44b89ed81ab0e679243eb4eb285fedbd102ad33b5f3491af0",
+          "run_attempt": 1,
+          "run_id": 51236022362,
+          "source_sha": "a4e510aa24d74e8b14cc9a9db7ab29c5624908ef"
+        },
+        "selection": "glimmer-quant-native",
+        "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd"
+      }
+    },
+    {
+      "run_id": 52170434974,
+      "run_attempt": 1,
+      "artifact_id": 18001200789,
+      "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+      "artifact_sha256": "22f72e7e456c505492d281d7022eceb5959289a06dbf6d35c5ba36b5c25dbe74",
+      "receipt_sha256": "ba27aae41ee5cc1598e60c001c57b5f822927ba82f73b82815dc34be916f352e",
+      "request": {
+        "backend": "mlx",
+        "bf16_reference": {
+          "artifact_id": 17614912489,
+          "artifact_sha256": "514acfe85f7710fb7de0cff2d810ecc099db6842194e04c2994722734c5ecfe5",
+          "run_attempt": 1,
+          "run_id": 51218531251,
+          "source_sha": "b8025f7f5ead38930859bd1f0ae575ce833af110"
+        },
+        "build": "int4",
+        "download_missing": true,
+        "layer_residency": "resident",
+        "mode": "w4a16-bf16kv",
+        "offload_policy": "resident",
+        "policy": "glimmer-w4a16-steps-mlx-applegpu_g16s-v1",
+        "quant_reference": {
+          "artifact_id": 17624956830,
+          "artifact_sha256": "ceea8b4703dd1df44b89ed81ab0e679243eb4eb285fedbd102ad33b5f3491af0",
+          "run_attempt": 1,
+          "run_id": 51236022362,
+          "source_sha": "a4e510aa24d74e8b14cc9a9db7ab29c5624908ef"
+        },
+        "selection": "glimmer-quant-native",
+        "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd"
+      }
+    }
+  ],
+  "attention_proofs": [
+    {
+      "run_id": 52211589615,
+      "run_attempt": 1,
+      "artifact_id": 18017381007,
+      "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+      "artifact_sha256": "012bc0aeed958263d47d1dbb06cce09c37339a43e9904d49de255bd8543acf64",
+      "receipt_sha256": "cbda88ff2debefdcfd0ce0cb4d6c624e10c68ee55235b1609100af1e48cd72b7",
+      "backend": "mlx"
+    }
+  ],
+  "layer_proofs": [
+    {
+      "run_id": 52204421648,
+      "run_attempt": 1,
+      "artifact_id": 18015546582,
+      "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+      "artifact_sha256": "341c522d88a4d91915c163329f39521e2dfc23166b240f3e2f70598603cab367",
+      "receipt_sha256": "ed0c75039c8e73a75e32ba07e0b8265aa48127fe34eeca4f91a46832f85f7f50",
+      "request": {
+        "adapted_bf16_reference": null,
+        "adapter_digest": "sha256:502883fbd922181f4c334a5e6fbb4c9993eea576f7ef16d3768ba0a36479ff57",
+        "adapter_origin": "bf16",
+        "adapter_reference": {
+          "artifact_id": 17628636202,
+          "artifact_sha256": "a3888a3fc9ed9d3116c324e786e5b6b6bc59af034ce898153a4333a92cfa4fbe",
+          "run_attempt": 1,
+          "run_id": 51250596694,
+          "source_sha": "bdac9ad52ce2cbd41e899c333a10598292b0b593"
+        },
+        "backend": "mlx",
+        "base_reference": {
+          "artifact_id": 17614912489,
+          "artifact_sha256": "514acfe85f7710fb7de0cff2d810ecc099db6842194e04c2994722734c5ecfe5",
+          "run_attempt": 1,
+          "run_id": 51218531251,
+          "source_sha": "b8025f7f5ead38930859bd1f0ae575ce833af110"
+        },
+        "bf16_reference": {
+          "artifact_id": 17614912489,
+          "artifact_sha256": "514acfe85f7710fb7de0cff2d810ecc099db6842194e04c2994722734c5ecfe5",
+          "run_attempt": 1,
+          "run_id": 51218531251,
+          "source_sha": "b8025f7f5ead38930859bd1f0ae575ce833af110"
+        },
+        "build": "bf16",
+        "download_missing": true,
+        "draft_reference": null,
+        "draft_tier": null,
+        "layer_residency": "resident",
+        "mode": "native-bf16kv",
+        "offload_policy": "sequential",
+        "policy": "glimmer-adapter-native-lora-layers-mlx-nax-cv-validation-v1",
+        "selection": "glimmer-adapter-native",
+        "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd"
+      }
+    }
+  ],
+  "older_mac_proofs": [
+    {
+      "run_id": 52192137527,
+      "run_attempt": 1,
+      "artifact_id": 18010158599,
+      "source_sha": "68ff3626f6641b169596f1c68baeefb6b2ff77fd",
+      "artifact_sha256": "02b210f5834b7463e4b9e60e6493732b1a631004bf4ab57a3f92e045b15f6b57",
+      "receipt_sha256": "e97f575a635b44c494d7e22aec3291fe345bad6b195f50bc17d45f377773d902"
+    }
+  ]
 }
