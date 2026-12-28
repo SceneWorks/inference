@@ -14,6 +14,10 @@ dev-host environment. Use fresh output directories. The command generates the
 external manifests and checks Cargo metadata without dependencies. It does not
 open a model, build a consumer, or grant a qualification.
 
+This check needs a memory link on every committed row. While rows wait for their
+memory captures, it fails with "missing qualification or unsupported capability".
+Use the candidate check below during that time.
+
 ```sh
 for backend in mlx candle; do
   python3.12 -I scripts/release/qwen4_runtime_consumer.py prepare \
