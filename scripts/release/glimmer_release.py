@@ -21,6 +21,11 @@ CASES = "crates/llm/testdata/glimmer/training"
 ORIGINS = snapshots.ORIGINS
 BUILDS = ORIGINS | {"mlx_q8", "candle_q8"}
 PROVIDERS = {"mlx": "mlx-llama", "candle": "candle-llama"}
+ROUTES = {"mlx": "mlx", "candle": "candle-cuda"}
+# The builds and modes that the consumer proof of a tag loads. INT4 runs with its adapter. On MLX no adapter result
+# is recorded for the default INT4 mode, so main.rs selects this one explicitly.
+CONSUMERS = {"mlx": dict(q8=("mlx_q8", "native-bf16kv"), int4=("int4", "w4a8-bf16kv")),
+             "candle": dict(q8=("candle_q8", "w8a16-bf16kv"), int4=("int4", "w4a8-q4kv"))}
 
 
 def require(ok, why):
@@ -113,20 +118,28 @@ def inventory(root: Path):
     return doc, builds, assistants, sealed
 
 
+def consumer_rows(doc, rows, trainers, backend, *, preflight=False):
+    """The recorded row of each consumer case. A tag without one of them, or without the trainer, could never pass."""
+    route, found, missing = ROUTES[backend], {}, []
+    for tier, (key, mode) in CONSUMERS[backend].items():
+        found[tier] = rows.get((route, key, mode, None, doc["adapters"][key]["digest"] if tier == "int4" else None))
+        if not found[tier]:
+            missing.append(f"{key} {mode}" + (" adapter" if tier == "int4" else ""))
+    if route not in trainers:
+        missing.append("trainer")
+    require(preflight or not missing, f"unqualified Glimmer consumer on {route}, not recorded: " + ", ".join(missing))
+    return found
+
+
 def prepare(root: Path, backend: str, *, preflight: bool):
     from scripts.release.glimmer_qualification import validate
     doc, builds, assistants, sealed = inventory(root)
-    qualified, _, _ = validate(doc, assistants)
-    route = {"mlx": "mlx", "candle": "candle-cuda"}[backend]
-    snapshots = {}
-    for tier, key in (("q8", backend + "_q8"), ("int4", "int4")):
-        mode = formats.MODES[key][0]
-        adapter = doc["adapters"][key] if tier == "int4" else None
-        identity = (route, key, mode, None, adapter["digest"] if adapter else None)
-        evidence = qualified.get(identity)
-        require(preflight or evidence, f"unqualified Glimmer consumer combination {identity}")
-        snapshots[tier] = dict(builds[key], backend=backend, mode=mode, provider=PROVIDERS[backend],
-                               adapter=adapter, qualification=None if preflight else evidence)
+    qualified, trainers, _ = validate(doc, assistants)
+    evidence = consumer_rows(doc, qualified, trainers, backend, preflight=preflight)
+    snapshots = {tier: dict(builds[key], backend=backend, mode=mode, provider=PROVIDERS[backend],
+                            adapter=doc["adapters"][key] if tier == "int4" else None,
+                            qualification=None if preflight else evidence[tier])
+                 for tier, (key, mode) in CONSUMERS[backend].items()}
     return snapshots, sealed
 
 

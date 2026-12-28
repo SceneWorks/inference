@@ -130,8 +130,9 @@ fn reply(
 /// Exercise the published jobs before any device work. Zero steps must fail at
 /// contract validation, without asking for a grant, fetching a draw or loading.
 fn training_contract(engine: DecodeBackend, cases: &Path, output: &Path) -> Result<Value> {
-    use runtime::core_llm::{adapter::SafetensorsDType, training::*, Error};
-    use runtime::llm::glimmer_training;
+    // The training glob also exports a module named `runtime`.
+    use ::runtime::core_llm::{adapter::SafetensorsDType, training::*, Error};
+    use ::runtime::llm::glimmer_training;
 
     glimmer::qualification::require_training(engine)?;
     let invalid = |name: &str| -> Result<NativeTrainingJobSpec> {
@@ -217,7 +218,12 @@ fn main() -> Result<()> {
     #[cfg(target_os = "windows")]
     let (backend, engine) = ("candle", DecodeBackend::CandleCuda);
     let training = training_contract(engine, Path::new(cases), Path::new(output))?;
-    let mode = package.select(engine, None)?;
+    // On MLX the default INT4 mode has no recorded adapter result. Every other case runs its default.
+    let selected = (backend == "mlx" && build == "int4").then_some(Mode::Int4 {
+        activation: Execution::W4A8,
+        kv: Kv::Bf16,
+    });
+    let mode = package.select(engine, selected)?;
     let mut spec = LoadSpec::dense(snapshot);
     spec.prefix_cache_bytes = Some(1 << 30);
     spec.cuda_graphs = Some(false);
@@ -230,7 +236,7 @@ fn main() -> Result<()> {
         (
             Mode::Int4 {
                 activation: Execution::W4A8,
-                kv: Kv::Int4,
+                ..
             },
             "int4",
         ) => {
@@ -261,9 +267,19 @@ fn main() -> Result<()> {
     ));
     let tokenizer = glimmer::load_tokenizer(root)?;
     let catalog = runtime::catalog()?;
-    let model = catalog
-        .text()
-        .load_for_model_with(&spec, &ModelRequirements::from_request(&req))?;
+    let load = || {
+        catalog
+            .text()
+            .load_for_model_with(&spec, &ModelRequirements::from_request(&req))
+    };
+    // The catalog loads default modes only. Another one goes through the provider's own public loader.
+    #[cfg(target_os = "macos")]
+    let model: Box<dyn TextLlm> = match selected {
+        Some(mode) => Box::new(runtime::llm::LlamaProvider::load_glimmer(&spec, mode)?),
+        None => load()?,
+    };
+    #[cfg(target_os = "windows")]
+    let model = load()?;
     let d = model.descriptor();
     let c = &d.capabilities;
     if d.id != format!("{backend}-llama")
@@ -301,9 +317,13 @@ fn main() -> Result<()> {
         Mode::CandleQ8W8A16 => ("w8a16-bf16kv", "ggml"),
         Mode::Int4 {
             activation: Execution::W4A8,
-            kv: Kv::Int4,
+            kv,
         } => (
-            "w4a8-q4kv",
+            if kv == Kv::Bf16 {
+                "w4a8-bf16kv"
+            } else {
+                "w4a8-q4kv"
+            },
             if backend == "mlx" {
                 "glimmer-int4-w4a8"
             } else {
