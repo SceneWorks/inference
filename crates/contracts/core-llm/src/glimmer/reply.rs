@@ -434,8 +434,8 @@ fn for_validation(schema: &Value, value: &Value, root: bool) -> Option<Value> {
     match value {
         Value::Object(values) => {
             let properties = &schema["properties"];
-            let deny_unknown = schema["additionalProperties"].as_bool().unwrap_or(root);
-            if deny_unknown && values.keys().any(|key| properties.get(key).is_none()) {
+            let allow_unknown = schema["additionalProperties"].as_bool().unwrap_or(!root);
+            if !allow_unknown && values.keys().any(|key| properties.get(key).is_none()) {
                 return None;
             }
             let mut ordered = Map::new();

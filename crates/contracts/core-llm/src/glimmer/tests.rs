@@ -489,6 +489,40 @@ fn validate_complete_arguments_and_nullable_unions_before_releasing_calls() {
 }
 
 #[test]
+fn undeclared_arguments_follow_additional_properties() {
+    // The publisher closes the root when the flag is absent. Nested objects default to open.
+    let allowed = |root: Option<bool>, nested: Option<bool>, args: &str| {
+        let mut data = json!({"type":"object","properties":{"known":{"type":"integer"}}});
+        if let Some(flag) = nested {
+            data["additionalProperties"] = json!(flag);
+        }
+        let mut schema = json!({"type":"object","properties":{"data":data}});
+        if let Some(flag) = root {
+            schema["additionalProperties"] = json!(flag);
+        }
+        let text = format!(
+            r#" to=lookup<|message|><atem:function_calls><atem:invoke name="lookup">{args}</atem:invoke></atem:function_calls><|eot|>"#
+        );
+        match decode(&text, &[ToolSpec::new("lookup", "", schema)]) {
+            Ok((out, _)) => Some(out.tool_calls[0].arguments.clone()),
+            Err(error) => {
+                assert_eq!(error, ReplyError::MalformedCall);
+                None
+            }
+        }
+    };
+    let extra = r#"<atem:parameter name="extra">7</atem:parameter>"#;
+    let nested = r#"<atem:parameter name="data">{"known":1,"extra":7}</atem:parameter>"#;
+    assert_eq!(allowed(Some(true), None, extra).unwrap()["extra"], 7);
+    assert!(allowed(Some(false), None, extra).is_none());
+    assert!(allowed(None, None, extra).is_none());
+    for flag in [None, Some(true)] {
+        assert_eq!(allowed(None, flag, nested).unwrap()["data"]["extra"], 7);
+    }
+    assert!(allowed(None, Some(false), nested).is_none());
+}
+
+#[test]
 fn stream_stops_only_inside_the_answer_and_keeps_ordered_history() {
     use crate::StreamEvent;
     let tok = tokenizer();
