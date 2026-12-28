@@ -72,7 +72,7 @@ class Scope(unittest.TestCase):
     def test_the_controller_loads_no_locked_method_before_it_needs_one(self):
         code = ('import sys; from scripts.ci import glimmer_native; '
                 "print([name for name in sys.modules if 'nvfp4_lora' in name or name.endswith(('lora_layers', 'lora_layers_steps'))])")
-        self.assertEqual(subprocess.run([sys.executable, '-c', code], cwd=tables.ROOT, check=True, capture_output=True, text=True).stdout.strip(), '[]')
+        self.assertEqual(subprocess.run([sys.executable, '-c', code], cwd=tables.ROOT, check=True, capture_output=True, encoding='utf-8').stdout.strip(), '[]')
 
     def test_exactly_the_four_components_are_covered(self):
         found = set()

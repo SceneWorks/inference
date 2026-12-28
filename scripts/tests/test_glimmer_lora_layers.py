@@ -255,7 +255,7 @@ class Files(unittest.TestCase):
                 shutil.copyfile(ROOT / name, root / name)
             with self.assertRaisesRegex(ValueError, 'not locked'):
                 tables.require_lock(root)
-            (root / tables.LOCK).write_text(json.dumps(dict(files=tables.file_digests(root))))
+            (root / tables.LOCK).write_text(json.dumps(dict(files=tables.file_digests(root))), encoding='utf-8')
             tables.require_lock(root)
             for name in tables.LOCKED[:3]:
                 before = (root / name).read_bytes()
@@ -423,17 +423,17 @@ class Synthetic(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         native.load_slots(self.q, 'int4', 'full', folder)
             model = dict(sha256={'a.safetensors': '', 'config.json': ''})
-            (folder / 'config.json').write_text('{"x": 1}')
+            (folder / 'config.json').write_text('{"x": 1}', encoding='utf-8')
             index = folder / 'model.safetensors.index.json'
             save_file(dict(w=torch.ones(2, 2).bfloat16()), folder / 'a.safetensors')
-            index.write_text(json.dumps(dict(weight_map=dict(w='a.safetensors'))))
+            index.write_text(json.dumps(dict(weight_map=dict(w='a.safetensors'))), encoding='utf-8')
             cfg, weights = native.mapped(torch, folder, model)
             self.assertEqual((cfg, weights['w'].dtype, float(weights['w'].sum())), (dict(x=1), torch.bfloat16, 4.))
             for names in (dict(w='b.safetensors'), dict(w='a.safetensors', v='a.safetensors')):
-                index.write_text(json.dumps(dict(weight_map=names)))
+                index.write_text(json.dumps(dict(weight_map=names)), encoding='utf-8')
                 with self.assertRaises(ValueError):
                     native.mapped(torch, folder, model)
-            index.write_text(json.dumps(dict(weight_map=dict(w='a.safetensors'))))
+            index.write_text(json.dumps(dict(weight_map=dict(w='a.safetensors'))), encoding='utf-8')
             save_file(dict(w=torch.ones(2, 2)), folder / 'a.safetensors')
             with self.assertRaisesRegex(ValueError, 'unexpected BF16 tensor'):
                 native.mapped(torch, folder, model)
