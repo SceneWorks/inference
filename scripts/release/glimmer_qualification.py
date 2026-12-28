@@ -20,7 +20,7 @@ if __name__ == "__main__":
 from scripts.ci import glimmer_app_build as app_build, glimmer_reference_artifact as actions
 from scripts.ci.glimmer_source_closure import source_identity
 from scripts.release.glimmer_q8 import unique
-from scripts.release.glimmer_release import formats, inventory, require
+from scripts.release.glimmer_release import CONSUMERS, consumer_rows, formats, inventory, require
 
 REAL = ".github/workflows/real-weights.yml"
 BACKENDS = ("mlx", "candle-cuda")
@@ -484,15 +484,14 @@ def verify_candidate(expected, path):
 def verify_release(expected):
     """Read the committed record only. A combination that is not recorded is reported, and the runtime refuses it.
 
-    Both trainers are required, because the consumer proof of the published tag starts each of them.
+    The combinations and trainers that the consumer proof of the published tag loads are required.
     """
     from scripts.ci.model_inference_proofs import repository_identity
     source = repository_identity(expected)
     doc, _, assistants, _ = inventory(formats.ROOT)
     rows, trainers, _ = validate(doc, assistants)
-    require(rows, "unqualified Glimmer release: no combination is recorded")
-    missing = [backend for backend in BACKENDS if backend not in trainers]
-    require(not missing, "no recorded trainer for " + " and ".join(missing) + ". The consumer proof of the tag needs it")
+    for backend in CONSUMERS:
+        consumer_rows(doc, rows, trainers, backend)
     return {"source": source, **summary(doc, rows, trainers)}
 
 

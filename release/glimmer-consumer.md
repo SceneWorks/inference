@@ -30,10 +30,15 @@ done
 
 Add a row to `qualifications` after its proof runs succeeded. 56 combinations exist. Both backends have BF16,
 native Q8 and four INT4 modes, and CUDA also has two NVFP4 modes. Each of these 14 can run plain, with an
-adapter, with a draft model, or with both. **No combination has to be recorded for a release.** The checks list
-the ones without a row, and the runtime refuses them. The one exception is plain BF16, which the runtime always
-serves. The four rows of one mode share its generation proof. Modes that load the same weights share a memory
-capture. Other combinations of build, draft model and adapter are refused.
+adapter, with a draft model, or with both. A release needs only the four that its consumer proof loads, listed
+below. The checks print every combination without a row, and the runtime refuses it. The one exception is plain
+BF16, which the runtime always serves. The four rows of one mode share its generation proof. Modes that load the
+same weights share a memory capture. Other combinations of build, draft model and adapter are refused.
+
+**On MLX, INT4 `w4a8-q4kv` with an adapter is not recorded, with or without a draft model.** This is the default
+INT4 mode, and the text catalog always loads the default. So on a Mac the runtime refuses INT4 with a LoRA
+adapter, unless the caller selects another INT4 mode with `LlamaProvider::load_glimmer`.
+
 Use exactly these fields, enforced by `scripts/release/glimmer_qualification.py`.
 
 | Field | Meaning |
@@ -89,8 +94,10 @@ does not read these arrays. Only the release scripts do. Omit an array that no r
 
 `training_qualifications` holds at most one row per backend. It needs all three proofs, `numerical`,
 `supervised` and `grpo`, which may come from different commits, and the BF16 rows with and without the adapter.
-**A release needs the training row of both backends**, because the consumer proof of the tag starts each trainer.
-The candidate check only lists a missing one.
+
+**A release needs the rows that the consumer proof of the tag loads**, on both backends: the training row, native
+Q8 alone, and INT4 with its adapter, in `w4a8-bf16kv` on MLX and `w4a8-q4kv` on CUDA. `CONSUMERS` in
+`scripts/release/glimmer_release.py` lists them. The candidate check only reports a missing one.
 
 ## Checking new links before committing them
 
@@ -128,7 +135,7 @@ python3.12 -I scripts/release/glimmer_qualification.py --expected-sha "$(git rev
 For Glimmer delivery, add `--glimmer` to both the normal `cut_release.py
 --release` and `cut_release.py --promote` commands. This runs the same gate
 before building and tagging. Promotion must run from the exact RC revision.
-A malformed record, one without any row, or one without both training rows fails both commands. Missing
+A malformed record, or one without a row that the consumer proof loads, fails both commands. Other missing
 combinations are printed and do not. Other release families retain their
 existing path.
 
@@ -149,8 +156,10 @@ done
 
 Each backend requires its training row and two qualified configurations without a drafter.
 The first uses its native Q8 build without an adapter. The second uses
-INT4 `w4a8-q4kv` with the shipped INT4 PEFT reference. Each process loads
-through the ordinary text catalog, sends an image and a two-frame video,
+INT4 with the shipped INT4 PEFT reference, in `w4a8-q4kv` on CUDA and
+`w4a8-bf16kv` on MLX. Each process loads through the ordinary text catalog,
+except that MLX INT4 selects its mode with `LlamaProvider::load_glimmer`.
+It sends an image and a two-frame video,
 checks a typed lookup call, appends the ordered ATEM messages and the fixed
 tool result, then checks the answer. The accepted artifact records the
 Cargo resolution, tag and bundle provenance, model files, actual adapter,

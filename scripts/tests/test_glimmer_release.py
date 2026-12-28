@@ -363,9 +363,14 @@ class GlimmerReleaseTests(unittest.TestCase):
         result, fetched = github.verify(committed)
         self.assertEqual(result["verified_artifacts"], [entry["proofs"]["adapter"]["artifact_id"]])
         self.assertEqual(fetched, result["verified_artifacts"])
-        trained = [entry for identity, entry in github.rows.items() if identity[1] == "bf16" and not identity[3]]
-        layers = [link for link in committed["layer_proofs"] if link["request"].get("build") == "bf16"]
-        for value in (committed, committed | dict(qualifications=trained, layer_proofs=layers, step_proofs=[], older_mac_proofs=[])):
+        # Like the first real record: nothing with a draft model or NVFP4, and no adapter in the default INT4 mode on MLX.
+        absent = {scope for scope in COMPONENTS if scope[1:] == ("int4", "w4a8-q4kv")} | {glimmer_native.LAYER_CHECKED}
+        partial = committed | dict(
+            qualifications=[entry for identity, entry in github.rows.items() if identity[1] != "nvfp4" and not identity[3]
+                            and not (identity[4] and identity[:3] in absent)],
+            layer_proofs=[link for link in committed["layer_proofs"]
+                          if tuple(link["request"].get(key) for key in ("backend", "build", "mode")) in COMPONENTS.keys() - absent])
+        for value in (committed, partial):
             with patch("socket.socket", side_effect=AssertionError("network")), patch.object(gate.actions, "api", side_effect=AssertionError("network")), \
                     patch.object(glimmer_native, "archive_bytes", side_effect=AssertionError("network")), \
                     patch("scripts.ci.model_inference_proofs.repository_identity", return_value=dict(revision=SHA)), \
@@ -373,22 +378,36 @@ class GlimmerReleaseTests(unittest.TestCase):
                 result = gate.verify_release(SHA)
             self.assertEqual((len(result["recorded"]), len(result["not_recorded"])), (len(value["qualifications"]), 56 - len(value["qualifications"])))
         # Missing combinations are reported and never fatal.
-        self.assertEqual(result["recorded"], ["mlx bf16 native-bf16kv", "mlx bf16 native-bf16kv adapter",
-                                              "candle-cuda bf16 native-bf16kv", "candle-cuda bf16 native-bf16kv adapter"])
-        self.assertIn("candle-cuda nvfp4 mixed-bf16kv draft adapter", result["not_recorded"])
-        # A missing trainer is fatal for a release, because the consumer proof of the published tag starts both.
-        for backend, consumer in (("mlx", "mlx"), ("candle-cuda", "candle")):
-            value = committed | dict(training_qualifications=[entry for entry in committed["training_qualifications"] if entry["backend"] != backend])
-            self.assertEqual(github.verify(committed, value)[0]["training_not_recorded"], [backend])
-            with patch("scripts.ci.model_inference_proofs.repository_identity", return_value=dict(revision=SHA)), \
-                    patch.object(gate, "inventory", return_value=(value, self.builds, self.assistants, {})), \
-                    patch.object(release, "inventory", return_value=(value, self.builds, self.assistants, {})):
-                with self.assertRaisesRegex(ValueError, f"no recorded trainer for {backend}"):
-                    gate.verify_release(SHA)
-                with self.assertRaisesRegex(ValueError, f"no recorded trainer for {backend}"):
-                    release.prepare(ROOT, consumer, preflight=False)
-                release.prepare(ROOT, consumer, preflight=True)
-                release.prepare(ROOT, "candle" if consumer == "mlx" else "mlx", preflight=False)
+        self.assertEqual(len(result["recorded"]), 23)
+        self.assertTrue({"mlx int4 w4a8-q4kv adapter", "candle-cuda nvfp4 mixed-bf16kv draft adapter"} <= set(result["not_recorded"]))
+        self.refuses_a_tag_without_its_consumer(github, partial)
+
+    def refuses_a_tag_without_its_consumer(self, github, record):
+        """Any other missing combination is only reported. Without one of these the consumer proof fails after the tag exists."""
+        for consumer, route, other, cases in (("mlx", "mlx", "candle", ("mlx_q8 native-bf16kv", "int4 w4a8-bf16kv adapter")),
+                                              ("candle", "candle-cuda", "mlx", ("candle_q8 w8a16-bf16kv", "int4 w4a8-q4kv adapter"))):
+            for missing in (*cases, "trainer"):
+                value = record
+                if missing == "trainer":
+                    value = value | dict(training_qualifications=[entry for entry in value["training_qualifications"] if entry["backend"] != route])
+                    self.assertEqual(github.verify(github.document, value)[0]["training_not_recorded"], [route])
+                else:
+                    build, mode, *adapted = missing.split()
+                    gone = github.rows[route, build, mode, None, self.adapter if adapted else None]
+                    value = value | dict(qualifications=[entry for entry in value["qualifications"] if entry is not gone])
+                    if missing.startswith("mlx_q8"):
+                        value["older_mac_proofs"] = [link for link in value["older_mac_proofs"] if link.get("request", {}).get("build") != "mlx_q8"]
+                with self.subTest(route=route, missing=missing), \
+                        patch("scripts.ci.model_inference_proofs.repository_identity", return_value=dict(revision=SHA)), \
+                        patch.object(gate, "inventory", return_value=(value, self.builds, self.assistants, {})), \
+                        patch.object(release, "inventory", return_value=(value, self.builds, self.assistants, {})):
+                    for check in (lambda: gate.verify_release(SHA), lambda: release.prepare(ROOT, consumer, preflight=False)):
+                        with self.assertRaisesRegex(ValueError, f"unqualified Glimmer consumer on {route}, not recorded: {missing}$"):
+                            check()
+                    release.prepare(ROOT, consumer, preflight=True)
+                    snapshots, _ = release.prepare(ROOT, other, preflight=False)
+                    self.assertEqual(snapshots["int4"]["mode"], {"mlx": "w4a8-bf16kv", "candle": "w4a8-q4kv"}[other])
+                    self.assertTrue(snapshots["int4"]["qualification"]["proofs"]["adapter"])
 
     def test_the_candidate_check_refuses_a_failed_run_wrong_bytes_and_a_foreign_receipt(self):
         github = self.published()
@@ -709,6 +728,11 @@ class GlimmerReleaseTests(unittest.TestCase):
                 release.verify_model_receipt(model, build, hw)
                 with self.assertRaises(ValueError):
                     release.verify_model_receipt(dict(model, training=None), build, hw)
+                if adapter:
+                    # The other KV mode of INT4 W4A8 stands in for neither backend's case.
+                    self.assertEqual(build["mode"], "w4a8-bf16kv" if backend == "mlx" else "w4a8-q4kv")
+                    with self.assertRaises(ValueError):
+                        release.verify_model_receipt(model | {"mode": "w4a8-q4kv" if backend == "mlx" else "w4a8-bf16kv"}, build, hw)
                 if build["build"] == "candle_q8":
                     with self.assertRaises(ValueError):
                         release.verify_model_receipt(model | {"mode": "native-bf16kv"},
