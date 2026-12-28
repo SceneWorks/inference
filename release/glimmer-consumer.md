@@ -89,6 +89,8 @@ does not read these arrays. Only the release scripts do. Omit an array that no r
 
 `training_qualifications` holds at most one row per backend. It needs all three proofs, `numerical`,
 `supervised` and `grpo`, which may come from different commits, and the BF16 rows with and without the adapter.
+**A release needs the training row of both backends**, because the consumer proof of the tag starts each trainer.
+The candidate check only lists a missing one.
 
 ## Checking new links before committing them
 
@@ -105,8 +107,10 @@ For each link that is not already committed, the check requires:
 
 * a successful manual run of the right workflow in SceneWorks/inference at the link's `source_sha`,
 * the right artifact name and ID, not expired, with the recorded ZIP and receipt digests,
-* a receipt that names the same source, run, build, mode, adapter and draft model as far as it states them, and
-* a receipt that says accepted, or that names the step or layer check that decides instead.
+* a receipt that names the same source, run, build, mode, adapter and draft model as far as it states them,
+* a receipt that says accepted, or that names the step or layer check that decides instead, and
+* on MLX, the app's own build (optimized, for macOS 26.2) in every receipt that records its build. Memory and
+  training receipts do not record it.
 
 It does not repeat the grading, and it does not compare the receipts of two runs with each other. Everything
 outside the arrays above must stay unchanged. The check prints `verified_artifacts` (the IDs it checked now),
@@ -124,7 +128,7 @@ python3.12 -I scripts/release/glimmer_qualification.py --expected-sha "$(git rev
 For Glimmer delivery, add `--glimmer` to both the normal `cut_release.py
 --release` and `cut_release.py --promote` commands. This runs the same gate
 before building and tagging. Promotion must run from the exact RC revision.
-A malformed record, or one without any row, fails both commands. Missing
+A malformed record, one without any row, or one without both training rows fails both commands. Missing
 combinations are printed and do not. Other release families retain their
 existing path.
 
@@ -143,7 +147,7 @@ for backend in mlx candle; do
 done
 ```
 
-Each backend requires two qualified configurations without a drafter.
+Each backend requires its training row and two qualified configurations without a drafter.
 The first uses its native Q8 build without an adapter. The second uses
 INT4 `w4a8-q4kv` with the shipped INT4 PEFT reference. Each process loads
 through the ordinary text catalog, sends an image and a two-frame video,

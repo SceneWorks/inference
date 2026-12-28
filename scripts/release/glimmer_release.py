@@ -116,7 +116,7 @@ def inventory(root: Path):
 def prepare(root: Path, backend: str, *, preflight: bool):
     from scripts.release.glimmer_qualification import validate
     doc, builds, assistants, sealed = inventory(root)
-    qualified, _, _ = validate(doc, assistants)
+    qualified, trainers, _ = validate(doc, assistants)
     route = {"mlx": "mlx", "candle": "candle-cuda"}[backend]
     snapshots = {}
     for tier, key in (("q8", backend + "_q8"), ("int4", "int4")):
@@ -127,6 +127,7 @@ def prepare(root: Path, backend: str, *, preflight: bool):
         require(preflight or evidence, f"unqualified Glimmer consumer combination {identity}")
         snapshots[tier] = dict(builds[key], backend=backend, mode=mode, provider=PROVIDERS[backend],
                                adapter=adapter, qualification=None if preflight else evidence)
+    require(preflight or route in trainers, f"no recorded trainer for {route}. The consumer proof starts it")
     return snapshots, sealed
 
 

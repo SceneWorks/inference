@@ -74,8 +74,14 @@ def artifact(link, routes, receipt_name):
         require(archive.namelist().count(receipt_name) == 1 and archive.getinfo(receipt_name).file_size <= MAX_RECEIPT,
                 "missing, repeated or oversized receipt")
         content = archive.read(receipt_name)
-    require(hashlib.sha256(content).hexdigest() == link["receipt_sha256"], "receipt digest mismatch")
-    return json.loads(content, object_pairs_hook=unique)
+        require(hashlib.sha256(content).hexdigest() == link["receipt_sha256"], "receipt digest mismatch")
+        receipt = json.loads(content, object_pairs_hook=unique)
+        if "proof_receipt_sha256" in receipt:
+            # A BF16 receipt seals the receipt of its test runner, which records the build and the model.
+            content = archive.read("proof/receipt.json")
+            require(hashlib.sha256(content).hexdigest() == receipt["proof_receipt_sha256"], "runner receipt digest mismatch")
+            receipt["cases"] = json.loads(content, object_pairs_hook=unique)["cases"]
+    return receipt
 
 
 def same(one, two):
@@ -97,6 +103,12 @@ def model_proof(link, receipt, selection):
     require_named(receipt | {key: link[key] for key in ("run_id", "run_attempt")}, link, accepted=True, request_selection=selection)
 
 
+def require_app_build(backend, preparation, proof=app_build.APP):
+    """An MLX result counts only for the app's own build: optimized and for macOS 26.2."""
+    require(backend != "mlx" or proof.items() >= app_build.APP.items(), "the native proof is not registered with the app's build")
+    app_build.require_prepared(dict(backend=backend), preparation)
+
+
 def verdict(limits):
     """What a receipt says about itself. `limits` names the step or layer check that decides instead, if there is one."""
     return dict(accepted=limits is None, whole_model_limits=limits)
@@ -112,6 +124,7 @@ def native_receipt(link, scope, build, architecture=None):
         request = dict(backend=backend, build=key, mode=mode)
         require_named(receipt, link, request=link["request"], **verdict(native.whole_model(request) if native.step_checked(request) else None))
         require((receipt["model"]["repo"], receipt["model"]["revision"]) == (build["repository"], build["revision"]), "wrong packed proof base")
+        require_app_build(backend, receipt["build_preparation"], receipt["proof"])
     else:
         receipt = artifact(link, {(REAL, f"glimmer-bf16-native-{source}"), (actions.WORKFLOW, f"model-proof-{source}-{backend}")}, "receipt.json")
         if "request_selection" in receipt:
@@ -119,6 +132,10 @@ def native_receipt(link, scope, build, architecture=None):
         else:
             require_named(receipt, link, schema="glimmer-bf16-native-receipt-v1", **verdict(None))
             require(receipt["request"]["backend"] == backend, "wrong BF16 proof backend")
+        case, = receipt.get("cases", [{}])
+        base = case.get("hub_snapshots", {}).get("GLIMMER_BF16_DIR", {})
+        require(all(base.get(key) == build[key] for key in ("repository", "revision")), "wrong BF16 proof base")
+        require_app_build(backend, case.get("build_preparation"))
     require(app_build.requested(receipt.get("request", {})) == architecture, MIXED_KERNELS)
 
 
@@ -126,6 +143,7 @@ def component_receipt(link, identity, build, draft, architecture=None):
     """An adapter or draft proof. Either producer can publish a run with both, whose receipt then names both."""
     receipt = artifact(link, {(REAL, f'glimmer-{kind}-{link["source_sha"]}') for kind in ("adapter", "draft")}, "receipt.json")
     limits = replaced_limits(identity)
+    require_app_build(identity[0], receipt["build_preparation"], receipt["proof"])
     require_named(receipt, link, **dict(zip(("backend", "build", "mode"), identity)), adapter_digest=identity[4],
                   base_revision=build["revision"], draft_revision=draft and draft["revision"], **verdict(limits))
     request = receipt["request"]
@@ -143,16 +161,19 @@ def step_receipt(link):
     receipt = artifact(link, {(REAL, f'{name}-{link["source_sha"]}')}, "diagnostic.json")
     require_named(receipt, link, schema=native.diagnostic_schema(request), request=request, accepted=False)
     require(receipt["comparison"]["accepted"] is True, "the step check refused its source")
+    require_app_build(request["backend"], receipt.get("build_preparation"))
 
 
-def layer_receipt(link, scope):
+def layer_receipt(link, scope, build):
     from scripts.ci import glimmer_lora_layers_native as lora_layers, glimmer_nvfp4_lora_native as nvfp4
     if scope[1] == "nvfp4":
         receipt = artifact(link, {(REAL, f'{nvfp4.SELECTION}-{link["source_sha"]}')}, "receipt.json")
+        require(receipt["plan"]["adapter"] == build["reference_adapter_digest"], "the layer check used another adapter")
         schema, receipt = nvfp4.SCHEMA, receipt | {key: receipt["plan"][key] for key in ("source", "request")}
     else:
         receipt = artifact(link, {(REAL, f'{lora_layers.ARTIFACT}-{link["source_sha"]}')}, "diagnostic.json")
         schema = lora_layers.tables.SCHEMA
+        require_app_build(scope[0], receipt.get("build_preparation"))
     require_named(receipt, link, schema=schema, request=link["request"], accepted=True)
 
 
@@ -160,6 +181,8 @@ def attention_receipt(link, backend):
     """The FP64 attention test of this backend."""
     receipt = artifact(link, {(actions.WORKFLOW, f'model-proof-{link["source_sha"]}-{backend}')}, "receipt.json")
     model_proof(link, receipt, ATTENTION[backend])
+    case, = receipt["cases"]
+    require_app_build(backend, case.get("build_preparation"))
 
 
 def memory_receipt(link, scope, build, draft):
@@ -222,6 +245,7 @@ def _select_rows(doc, assistants, *, candidate=True):
 
     `candidate` changes nothing. The staged GRPO proof (glimmer_native_training.py) still passes it.
     """
+    from scripts.ci import glimmer_quant_native as native
     result = {}
     required = set(required_identities(doc))
     for row in doc["qualifications"]:
@@ -242,6 +266,9 @@ def _select_rows(doc, assistants, *, candidate=True):
             request = row["proofs"]["native"]["request"]
             require(all(request.get(k) == row[k] for k in ("build", "backend", "mode")), "wrong native packed proof selection")
             require(app_build.requested(request) is None, MIXED_KERNELS)
+            # The runtime refuses the whole file for one request of another form. The step and trial policies are not proofs.
+            native.exact_request(request, row["proofs"]["native"]["source_sha"])
+            require(request["policy"] in native.POLICIES, "this policy does not select a generation proof")
         result[identity] = row
     return result, required
 
@@ -317,6 +344,7 @@ def _select_layers(doc, rows):
             require(request.get("policy") in lora_layers.ROUTES, "this link does not select the layer check")
             scope = tuple(request.get(key) for key in ("backend", "build", "mode"))
             require(scope in COMPONENTS, "this layer check does not cover the build and mode that it names")
+            require(request.get("adapter_digest") == doc["adapters"][scope[1]]["digest"], "the layer check used another adapter")
         require(scope not in checks, "duplicate layer check receipt")
         checks[scope] = link
     needed = {identity[:3] for identity in rows if layer_checked(identity)}
@@ -414,7 +442,7 @@ def verify_link(kind, scope, link, builds, assistants):
     elif kind == "step":
         step_receipt(link)
     elif kind == "layer":
-        layer_receipt(link, scope)
+        layer_receipt(link, scope, builds[scope[1]])
     elif kind == "attention":
         attention_receipt(link, scope)
     else:
@@ -454,12 +482,17 @@ def verify_candidate(expected, path):
 
 
 def verify_release(expected):
-    """Read the committed record only. A combination that is not recorded is reported, and the runtime refuses it."""
+    """Read the committed record only. A combination that is not recorded is reported, and the runtime refuses it.
+
+    Both trainers are required, because the consumer proof of the published tag starts each of them.
+    """
     from scripts.ci.model_inference_proofs import repository_identity
     source = repository_identity(expected)
     doc, _, assistants, _ = inventory(formats.ROOT)
     rows, trainers, _ = validate(doc, assistants)
     require(rows, "unqualified Glimmer release: no combination is recorded")
+    missing = [backend for backend in BACKENDS if backend not in trainers]
+    require(not missing, "no recorded trainer for " + " and ".join(missing) + ". The consumer proof of the tag needs it")
     return {"source": source, **summary(doc, rows, trainers)}
 
 

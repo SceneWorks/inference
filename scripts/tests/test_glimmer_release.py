@@ -24,6 +24,17 @@ TAG = "runtime-2026.12.2"
 LINK = dict(run_id=31, run_attempt=2, source_sha=SHA, artifact_id=41, artifact_sha256="f" * 64,
             receipt_sha256="d" * 64)
 
+# The requests of the real generation proofs, which the runtime tests read too.
+REQUESTS = {(request["backend"], request.get("build", "bf16"), request.get("mode", gate.ORIGINAL)): request for request in json.loads(
+    (ROOT / "crates/contracts/core-llm/src/glimmer/qualification/native_requests.json").read_text(encoding="utf-8"))}
+
+
+def preparation(backend, **changes):
+    return dict(gate.app_build.PREPARED, metallib_path="/mlx.metallib", **changes) if backend == "mlx" else dict(prebuilt="not applicable")
+
+
+DEBUG = preparation("mlx") | dict(build_type="Debug", deployment_target="15.0")
+
 
 def trainer(backend):
     offset = 200 if backend == "mlx" else 210
@@ -37,8 +48,7 @@ def row(backend, key, adapter=None, draft=None, mode=None):
     mode = mode or release.formats.MODES.get(key, (gate.ORIGINAL,))[0]
     proofs = {k: dict(LINK, artifact_id=41+i) for i, k in enumerate(["native", "memory", *kinds])}
     if key != "bf16":
-        proofs["native"]["request"] = dict(backend=backend, build=key, mode=mode, layer_residency="resident",
-                                           offload_policy="resident")
+        proofs["native"]["request"] = dict(REQUESTS[backend, key, mode], source_sha=SHA)
     return dict(backend=backend, build=key, mode=mode, adapter_digest=adapter, draft=draft,
                 capabilities=gate.CAPABILITIES + kinds, proofs=proofs)
 
@@ -98,29 +108,45 @@ class Published:
         """Publish the receipt again with other contents, and record its new digests."""
         aid = link["artifact_id"]
         member, receipt = self.receipts[aid]
-        self.receipts[aid] = (member, receipt | changes)
-        raw, data = json.dumps(receipt | changes).encode(), io.BytesIO()
+        receipt = receipt | changes
+        self.receipts[aid] = (member, receipt)
+        data = io.BytesIO()
         with zipfile.ZipFile(data, "w") as archive:
+            if receipt.get("schema") == "glimmer-bf16-native-receipt-v1":
+                runner = json.dumps(dict(cases=receipt["cases"])).encode()
+                archive.writestr("proof/receipt.json", runner)
+                receipt = dict(proof_receipt_sha256=controller.sha256(runner)) | {key: value for key, value in receipt.items() if key != "cases"}
+            raw = json.dumps(receipt).encode()
             archive.writestr(member, raw)
         self.archives[aid] = data.getvalue()
         link.update(receipt_sha256=controller.sha256(raw), artifact_sha256=controller.sha256(data.getvalue()))
         self.items[aid]["digest"] = "sha256:" + link["artifact_sha256"]
 
+    def case(self, backend):
+        base = dict(status="hub_content_verified", subfolder="", **{key: self.builds["bf16"][key] for key in ("repository", "revision")})
+        return dict(build_preparation=preparation(backend), hub_snapshots=dict(GLIMMER_BF16_DIR=base))
+
     def model_proof(self, backend, selection, /, **extra):
-        return self.publish(f"model-proof-{{}}-{backend}", dict(accepted=True, request_selection=selection), path=gate.actions.WORKFLOW,
-                            run=False, **extra)
+        return self.publish(f"model-proof-{{}}-{backend}", dict(accepted=True, request_selection=selection, cases=[self.case(backend)]),
+                            path=gate.actions.WORKFLOW, run=False, **extra)
+
+    def request(self, *scope, **changes):
+        """The real request of this mode, for the commit of the next artifact."""
+        return dict(REQUESTS[scope], source_sha=f"{len(self.items) + 1:040x}", **changes)
 
     def native(self, backend, build, mode, older=None):
         if build == "bf16":
             if backend == "candle-cuda":
                 return self.model_proof(backend, gate.actions.PROOFS[backend])
-            return self.publish("glimmer-bf16-native-{}", dict(schema="glimmer-bf16-native-receipt-v1", accepted=True,
-                                request=dict(backend=backend, **(dict(metal_architecture=older) if older else {}))))
-        policy = f'glimmer-quant-native-mlx-nax-{older}-{"q8" if build == "mlx_q8" else "packed"}-resident-v1' if older else "normal"
-        request = dict(backend=backend, build=build, mode=mode, policy=policy, layer_residency="resident", offload_policy="resident",
-                       quant_reference=dict(run_id=1), bf16_reference=dict(run_id=2))
+            return self.publish("glimmer-bf16-native-{}", dict(schema="glimmer-bf16-native-receipt-v1", accepted=True, cases=[self.case(backend)],
+                                request=self.request(backend, build, mode, **(dict(metal_architecture=older) if older else {}))))
+        request = self.request(backend, build, mode)
+        if older:
+            request["policy"] = f'glimmer-quant-native-mlx-nax-{older}-{"q8" if build == "mlx_q8" else "packed"}-resident-v1'
         model = dict(repo=self.builds[build]["repository"], revision=self.builds[build]["revision"])
-        return self.publish("glimmer-quant-native-{}", dict(quant_native.acceptance(request), request=request, model=model), request=request)
+        proof, = [entry for entry in quant_native.registry() if entry["backend"] == backend]
+        return self.publish("glimmer-quant-native-{}", dict(quant_native.acceptance(request), request=request, model=model, proof=proof,
+                                                            build_preparation=preparation(backend)), request=request)
 
     def component(self, kind, identity, older=False):
         """The receipt that the producer writes for this row."""
@@ -139,7 +165,9 @@ class Published:
                         model=dict(revision=self.builds[build]["revision"], sha256={"config.json": "e"*64}))
         receipt = glimmer_native.acceptance(kind, document, dict(draft={}, generation=dict(rollback={}), target=dict(bf16_transfer=None, transfer_parity=None)),
                                             1, 1, dict(actual_devices=["device"], body_completed=1))
-        return self.publish(f"glimmer-{kind}-{{}}", receipt | dict(request=request), **(dict(proof="adapter") if older else {}))
+        return self.publish(f"glimmer-{kind}-{{}}", receipt | dict(
+            request=request, build_preparation=preparation(backend),
+            proof=next(entry for entry in glimmer_native.registry(kind) if entry["backend"] == backend)), **(dict(proof="adapter") if older else {}))
 
     def memory(self, backend, build, draft, adapter):
         link = self.publish(f"glimmer-memory-{backend}-{build}-{{}}", dict(
@@ -152,10 +180,10 @@ class Published:
     def step(self, backend, build, mode, older=False):
         check, version = ("w4a16", "v1") if mode.startswith("w4a16") else ("w4a8", "v2")
         policy = "gpu0-v1" if backend == "candle-cuda" else f"mlx-applegpu_g16s-{version}" if older else f"mlx-{version}"
-        request = dict(backend=backend, build=build, mode=mode, policy=f"glimmer-{check}-steps-{policy}",
-                       quant_reference=dict(run_id=1), bf16_reference=dict(run_id=2))
+        request = self.request(backend, build, mode) | dict(policy=f"glimmer-{check}-steps-{policy}")
         return self.publish("glimmer-mlx-w4a8-steps-{}" if backend == "mlx" else "glimmer-w4a8-components-{}", dict(
-            schema=quant_native.diagnostic_schema(request), accepted=False, request=request, comparison=dict(accepted=True)),
+            schema=quant_native.diagnostic_schema(request), accepted=False, request=request, comparison=dict(accepted=True),
+            **(dict(build_preparation=preparation(backend)) if backend == "mlx" else {})),
             member="diagnostic.json", request=request)
 
     def layer(self, backend, build, mode, adapter):
@@ -163,12 +191,12 @@ class Published:
             request = dict(selection="glimmer-nvfp4-lora-native")
             link = self.publish("glimmer-nvfp4-lora-native-{}", dict(schema="glimmer-nvfp4-lora-native-receipt-v1", accepted=True), request=request)
             member, receipt = self.receipts[link["artifact_id"]]
-            self.receipts[link["artifact_id"]] = (member, receipt | dict(plan=dict(source=receipt.pop("source"), request=request)))
+            self.receipts[link["artifact_id"]] = (member, receipt | dict(plan=dict(source=receipt.pop("source"), request=request, adapter=adapter)))
             self.seal(link)
             return link
         policy = "glimmer-adapter-native-lora-layers-" + ("gpu0-v1" if backend == "candle-cuda" else "mlx-nax-v1")
         request = dict(selection="glimmer-adapter-native", policy=policy, backend=backend, build=build, mode=mode, adapter_digest=adapter)
-        return self.publish("glimmer-lora-layers-{}", dict(schema="glimmer-lora-layers-v1", accepted=True, request=request),
+        return self.publish("glimmer-lora-layers-{}", dict(schema="glimmer-lora-layers-v1", accepted=True, request=request, build_preparation=preparation(backend)),
                             member="diagnostic.json", request=request)
 
     def api(self, suffix):
@@ -335,7 +363,9 @@ class GlimmerReleaseTests(unittest.TestCase):
         result, fetched = github.verify(committed)
         self.assertEqual(result["verified_artifacts"], [entry["proofs"]["adapter"]["artifact_id"]])
         self.assertEqual(fetched, result["verified_artifacts"])
-        for value in (committed, self.document | dict(qualifications=[github.rows["mlx", "bf16", gate.ORIGINAL, None, None]])):
+        trained = [entry for identity, entry in github.rows.items() if identity[1] == "bf16" and not identity[3]]
+        layers = [link for link in committed["layer_proofs"] if link["request"].get("build") == "bf16"]
+        for value in (committed, committed | dict(qualifications=trained, layer_proofs=layers, step_proofs=[], older_mac_proofs=[])):
             with patch("socket.socket", side_effect=AssertionError("network")), patch.object(gate.actions, "api", side_effect=AssertionError("network")), \
                     patch.object(glimmer_native, "archive_bytes", side_effect=AssertionError("network")), \
                     patch("scripts.ci.model_inference_proofs.repository_identity", return_value=dict(revision=SHA)), \
@@ -343,9 +373,22 @@ class GlimmerReleaseTests(unittest.TestCase):
                 result = gate.verify_release(SHA)
             self.assertEqual((len(result["recorded"]), len(result["not_recorded"])), (len(value["qualifications"]), 56 - len(value["qualifications"])))
         # Missing combinations are reported and never fatal.
-        self.assertEqual(result["recorded"], ["mlx bf16 native-bf16kv"])
+        self.assertEqual(result["recorded"], ["mlx bf16 native-bf16kv", "mlx bf16 native-bf16kv adapter",
+                                              "candle-cuda bf16 native-bf16kv", "candle-cuda bf16 native-bf16kv adapter"])
         self.assertIn("candle-cuda nvfp4 mixed-bf16kv draft adapter", result["not_recorded"])
-        self.assertEqual((result["training_recorded"], result["training_not_recorded"]), ([], ["mlx", "candle-cuda"]))
+        # A missing trainer is fatal for a release, because the consumer proof of the published tag starts both.
+        for backend, consumer in (("mlx", "mlx"), ("candle-cuda", "candle")):
+            value = committed | dict(training_qualifications=[entry for entry in committed["training_qualifications"] if entry["backend"] != backend])
+            self.assertEqual(github.verify(committed, value)[0]["training_not_recorded"], [backend])
+            with patch("scripts.ci.model_inference_proofs.repository_identity", return_value=dict(revision=SHA)), \
+                    patch.object(gate, "inventory", return_value=(value, self.builds, self.assistants, {})), \
+                    patch.object(release, "inventory", return_value=(value, self.builds, self.assistants, {})):
+                with self.assertRaisesRegex(ValueError, f"no recorded trainer for {backend}"):
+                    gate.verify_release(SHA)
+                with self.assertRaisesRegex(ValueError, f"no recorded trainer for {backend}"):
+                    release.prepare(ROOT, consumer, preflight=False)
+                release.prepare(ROOT, consumer, preflight=True)
+                release.prepare(ROOT, "candle" if consumer == "mlx" else "mlx", preflight=False)
 
     def test_the_candidate_check_refuses_a_failed_run_wrong_bytes_and_a_foreign_receipt(self):
         github = self.published()
@@ -379,7 +422,8 @@ class GlimmerReleaseTests(unittest.TestCase):
             if "run_id" in receipt:
                 changes += [dict(run_id=1), dict(run_attempt=1)]
             if kind == "layer" and scope[1] == "nvfp4":
-                changes += [dict(plan=receipt["plan"] | dict(source=dict(revision="b"*40))), dict(plan=receipt["plan"] | dict(request={}))]
+                changes += [dict(plan=receipt["plan"] | dict(source=dict(revision="b"*40))), dict(plan=receipt["plan"] | dict(request={})),
+                            dict(plan=receipt["plan"] | dict(adapter="other"))]
             else:
                 changes += [dict(source_sha="b"*40)] if kind == "memory" else [dict(source=dict(revision="b"*40))]
             if kind == "component" or kind == "older" and len(scope) == 5:
@@ -392,6 +436,12 @@ class GlimmerReleaseTests(unittest.TestCase):
                 changes += [dict(request_selection="other")]
             elif kind != "layer":
                 changes += [dict(request=receipt["request"] | {key: "other"}) for key in ("backend", "build", "mode") if key in receipt["request"]]
+            if kind == "native" and scope[1] == "bf16":
+                case, = receipt["cases"]
+                base = case["hub_snapshots"]["GLIMMER_BF16_DIR"]
+                changes += [dict(cases=[case | dict(hub_snapshots=dict(GLIMMER_BF16_DIR=base | {key: "other"}))]) for key in ("repository", "revision")]
+                if "schema" in receipt:
+                    changes += [dict(proof_receipt_sha256="0"*64)]
             if kind == "step":
                 changes += [dict(comparison=dict(accepted=False))]
             if kind == "training":
@@ -407,6 +457,30 @@ class GlimmerReleaseTests(unittest.TestCase):
                 github.receipts[aid] = (github.receipts[aid][0], receipt)
             github.seal(link)
             verify()
+
+    def test_the_candidate_check_refuses_an_mlx_proof_of_another_build(self):
+        """Earlier runs passed their limits with an unoptimized MLX for macOS 15.0, which has other kernels than the app."""
+        github, checked = self.published(), set()
+        old = dict(github.model_proof("mlx", gate.actions.PROOFS["mlx"]))
+        claims = [("native", ("mlx", "bf16", gate.ORIGINAL), old), *gate.validate(github.document, self.assistants)[2].values()]
+        for kind, scope, link in claims:
+            receipt = github.receipts[link["artifact_id"]][1]
+            if "mlx" not in (scope, scope[0]) or "cases" not in receipt and "build_preparation" not in receipt:
+                continue
+            checked.add(kind)
+            changes = [dict(cases=[dict(case, build_preparation=wrong) for case in receipt["cases"]]) if "cases" in receipt else dict(build_preparation=wrong)
+                       for wrong in (DEBUG, DEBUG | dict(build_type="Release"), None)]
+            if "proof" in receipt:
+                unregistered = {key: value for key, value in receipt["proof"].items() if key not in gate.app_build.APP}
+                changes += [dict(proof=unregistered), dict(proof=receipt["proof"] | dict(deployment_target="15.0"))]
+            with patch.object(gate.actions, "api", github.api), patch.object(glimmer_native, "archive_bytes", github.archives.__getitem__):
+                gate.verify_link(kind, scope, link, self.builds, self.assistants)
+                for change in changes:
+                    github.seal(link, **change)
+                    with self.subTest(kind=kind, scope=scope, change=change), self.assertRaisesRegex(ValueError, "the app's"):
+                        gate.verify_link(kind, scope, link, self.builds, self.assistants)
+                    github.receipts[link["artifact_id"]] = (github.receipts[link["artifact_id"]][0], receipt)
+        self.assertEqual(checked, {"native", "component", "older", "step", "layer", "attention"})
 
     def test_kernels_of_an_older_mac_and_of_the_run_itself_cannot_replace_each_other(self):
         github = self.published()
@@ -446,6 +520,11 @@ class GlimmerReleaseTests(unittest.TestCase):
         gate.validate(github.document | dict(older_mac_proofs=[], step_proofs=[
             link for link in github.document["step_proofs"] if "applegpu" not in link["request"]["policy"]]), self.assistants)
         check(dict(older_mac_proofs=[*github.document["older_mac_proofs"], github.document["older_mac_proofs"][0]]), "duplicate")
+        for index, link in enumerate(github.document["layer_proofs"]):
+            if "adapter_digest" in link["request"]:
+                layers = deepcopy(github.document["layer_proofs"])
+                layers[index]["request"]["adapter_digest"] = "sha256:" + "0"*64
+                check(dict(layer_proofs=layers), "another adapter")
         # One artifact proves one thing.
         reused = deepcopy(github.document["attention_proofs"])
         reused[0]["artifact_id"] = github.document["layer_proofs"][0]["artifact_id"]
@@ -458,7 +537,8 @@ class GlimmerReleaseTests(unittest.TestCase):
             steps[0]["request"][field] = value
             check(dict(step_proofs=steps), message)
         staged = deepcopy(github.document)
-        next(entry for entry in staged["qualifications"] if entry["mode"] == "w4a8-q4kv")["proofs"]["native"]["request"]["layer_residency"] = "sequential"
+        next(entry for entry in staged["qualifications"] if (entry["backend"], entry["mode"]) == ("candle-cuda", "w4a8-q4kv"))["proofs"]["native"][
+            "request"].update(layer_residency="sequential", offload_policy="sequential")
         check({}, "must be resident", staged)
 
     def test_unsupported_and_malformed_rows(self):
@@ -485,6 +565,18 @@ class GlimmerReleaseTests(unittest.TestCase):
                     check([wrong])
         with self.assertRaisesRegex(ValueError, "duplicate"):
             check([expected, expected])
+        # The runtime refuses the whole file for one of these requests.
+        request = expected["proofs"]["native"]["request"]
+        for change in (dict(selection="glimmer-w4a8-steps"), dict(download_missing=False), dict(source_sha="b"*40), dict(extra=1),
+                       dict(policy="glimmer-quant-native-gpu0-v1"), dict(policy="glimmer-w4a16-steps-mlx-v1"),
+                       dict(policy="glimmer-quant-native-mlx-nax-q8-resident-v3"), dict(layer_residency="sequential"),
+                       dict(layer_residency="other"), dict(offload_policy=None), dict(materialization="verified-local-int4-v1"),
+                       dict(limits_reference=request["bf16_reference"]), dict(bf16_reference=dict(run_id=1)),
+                       dict(quant_reference=request["quant_reference"] | dict(run_id=0))):
+            wrong = deepcopy(expected)
+            wrong["proofs"]["native"]["request"] |= change
+            with self.subTest(change=change), self.assertRaises((ValueError, KeyError)):
+                check([wrong])
 
     def test_the_candidate_must_keep_the_sealed_inventory_and_stay_unchanged(self):
         github = self.published()
