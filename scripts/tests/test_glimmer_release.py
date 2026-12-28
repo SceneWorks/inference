@@ -713,7 +713,7 @@ class GlimmerReleaseTests(unittest.TestCase):
                             fallbacks=[], cuda_graphs=None if backend == "mlx" else False,
                             projection=dict(kind=storage, count=417, params=2500, resident_bytes=1500))
                 if build["build"] == "candle_q8":
-                    load.update(projection=dict(kind="ggml", count=104, params=13_822_328_832, resident_bytes=14_686_228_544),
+                    load.update(projection=dict(kind="ggml", count=104, params=13_822_328_832, resident_bytes=14_686_224_384),
                                 retained=dict(kind="dense", count=313, params=12_686_229_504, resident_bytes=25_372_459_008))
                 elif build["build"] == "mlx_q8":
                     load.update(projection=dict(kind="mlx_q8", count=313, params=18_179_719_168, resident_bytes=20_452_184_064),

@@ -198,7 +198,7 @@ def verify_model_receipt(model, build, hardware):
     if build["build"] == "candle_q8":
         retained = load.get("retained")
         require(not mlx and model["mode"] == "w8a16-bf16kv"
-                and projection == dict(kind="ggml", count=104, params=13_822_328_832, resident_bytes=14_686_228_544)
+                and projection == dict(kind="ggml", count=104, params=13_822_328_832, resident_bytes=14_686_224_384)
                 and retained == dict(kind="dense", count=313, params=12_686_229_504, resident_bytes=25_372_459_008)
                 and all(positive(retained[key]) for key in ("count", "params", "resident_bytes")),
                 "wrong Candle W8A16 decoder projection census")
