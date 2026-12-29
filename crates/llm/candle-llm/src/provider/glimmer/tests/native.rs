@@ -9,6 +9,8 @@ use serde_json::json;
 mod kernel_probe;
 #[cfg(feature = "model-inference-proof")]
 mod parity;
+#[cfg(feature = "model-inference-proof")]
+mod q8_gaps;
 
 pub(super) enum Rows<'a> {
     Quant(&'a quant_native::NativeProof),

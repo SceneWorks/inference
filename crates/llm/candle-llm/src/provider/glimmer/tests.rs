@@ -951,6 +951,30 @@ fn glimmer_keeps_drafts_within_context_and_local_block() {
     );
 }
 
+/// Only `auto`'s prompt lookup is withdrawn, and only for want of memory. An explicit proposer keeps
+/// its refusal.
+#[test]
+fn glimmer_auto_goes_on_without_prompt_lookup_that_does_not_fit() {
+    use core_llm::{BlockDraftFamily as Family, Speculative};
+    let refused = core_llm::admit_request_memory_with_geometry(8, 8, 4096, 2, 1).unwrap_err();
+    let withdraws = |mode, route, error: &CoreError| {
+        withdraws_auto_prompt_lookup(Family::Glimmer, mode, route, error)
+    };
+    let (auto, lookup) = (Speculative::Auto, ProposerKind::PromptLookup);
+    assert!(withdraws(auto, lookup, &refused));
+    let asked = |proposer| Speculative::proposer(proposer, 4);
+    let explicit = asked(SpeculativeProposer::PromptLookup);
+    assert!(!withdraws(explicit, lookup, &refused));
+    let explicit = asked(SpeculativeProposer::BlockDraft);
+    assert!(!withdraws(explicit, ProposerKind::BlockDraft, &refused));
+    assert!(!withdraws(auto, ProposerKind::None, &refused));
+    let other = CoreError::InvalidRequest("context".into());
+    assert!(!withdraws(auto, lookup, &other));
+    let family = |family| withdraws_auto_prompt_lookup(family, auto, lookup, &refused);
+    assert!(family(Family::Qwen4) && family(Family::Gemma4));
+    assert!(!family(Family::Qwen35));
+}
+
 #[test]
 fn glimmer_published_layout_and_block_capacity() {
     let cfg = config();

@@ -317046,6 +317046,91 @@
     "package": "mlx-llm",
     "target": "mlx_llm",
     "target_kind": "lib",
+    "fqn": "provider::glimmer_draft_proof::serving::q8_gaps::glimmer_q8_adapter_and_draft",
+    "source": "crates/llm/mlx-llm/src/provider/glimmer_draft_proof/serving/q8_gaps.rs",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "The pinned native Q8 build of Muse Glimmer 1.5 30B with the repository BF16 PEFT fixture, then with the pinned BF16 DFlash2 draft. Four loads, one with the same factors at four times the alpha.",
+    "configuration_source": "crates/llm/mlx-llm/src/provider/glimmer_draft_proof/serving/q8_gaps.rs::provider::glimmer_draft_proof::serving::q8_gaps::glimmer_q8_adapter_and_draft",
+    "required_environment": [
+      "GLIMMER_MLX_Q8_DIR",
+      "GLIMMER_BF16_DRAFT_DIR"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "GLIMMER_MLX_Q8_DIR",
+        "pin": "SceneWorks/muse-glimmer-1.5-30b-mlx-q8-v3@9991ef9375b8b06ad3a434dae1672c5384cffa32"
+      },
+      {
+        "environment": "GLIMMER_BF16_DRAFT_DIR",
+        "pin": "meta-models/Muse-Glimmer-1.5-30B-assistant@f8417c127ef82fd30337acd210ea2a89c9f9f65c"
+      }
+    ],
+    "device_witness": "Learned logits and greedy tokens of every loaded combination on the MLX GPU",
+    "output_contract": "Exactly one successful libtest summary and one late BODY, after one GLIMMER_Q8 PASS line for every section. Two parallel tool calls and an answer from both results, every advertised reasoning effort, the base restored after the adapter, a draft without room refused by name, and drafted tool turns with the tokens of plain decoding. A prefix stored under one adapter is not reused under the other.",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/mlx-llm/src/provider/glimmer_draft_proof/serving/q8_gaps.rs::provider::glimmer_draft_proof::serving::q8_gaps::glimmer_q8_adapter_and_draft",
+      "requirements": [
+        {
+          "slot": "sealed-model-shards",
+          "role": "model-weights",
+          "readers": [
+            "mlx-llm::models::dflash2::DFlash2Draft::load_glimmer",
+            "mlx-llm::primitives::Weights::from_dir",
+            "mlx-llm::primitives::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "core-llm::tokenizer::Tokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-config",
+          "role": "artifact-input",
+          "readers": [
+            "crates/llm/mlx-llm/src/provider.rs::read_config_value::std::fs::read_to_string@232605"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "cargo_profile": "release",
+    "deployment_target": "26.2"
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
     "cargo_target_metadata": {
       "name": "mlx_llm",
       "kind": [
@@ -325821,6 +325906,91 @@
     "input_contract": {
       "fixture_kind": "external",
       "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/streamed_price.rs::provider::glimmer::tests::streamed_price::glimmer_streamed_int4_build_stays_within_its_price",
+      "requirements": [
+        {
+          "slot": "sealed-model-shards",
+          "role": "model-weights",
+          "readers": [
+            "candle-llm::models::block_draft::BlockDraft::load_glimmer",
+            "candle-llm::models::block_draft::DraftSource::open_glimmer_shard",
+            "candle-llm::primitives::Weights::from_dir",
+            "candle-llm::primitives::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "core-llm::tokenizer::Tokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-config",
+          "role": "artifact-input",
+          "readers": [
+            "crates/llm/candle-llm/src/provider.rs::read_json::std::fs::read_to_string@267613"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "provider::glimmer::tests::native::q8_gaps::glimmer_q8_adapter_and_draft",
+    "source": "crates/llm/candle-llm/src/provider/glimmer/tests/native/q8_gaps.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "The pinned native Q8 build of Muse Glimmer 1.5 30B with the repository BF16 PEFT fixture, then with the pinned BF16 DFlash2 draft. Three loads.",
+    "configuration_source": "crates/llm/candle-llm/src/provider/glimmer/tests/native/q8_gaps.rs::provider::glimmer::tests::native::q8_gaps::glimmer_q8_adapter_and_draft",
+    "required_environment": [
+      "GLIMMER_CANDLE_Q8_DIR",
+      "GLIMMER_BF16_DRAFT_DIR"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "GLIMMER_CANDLE_Q8_DIR",
+        "pin": "SceneWorks/muse-glimmer-1.5-30b-candle-q8-v4@0237c16133b18089684244e36e506f8c9d8c8c7d"
+      },
+      {
+        "environment": "GLIMMER_BF16_DRAFT_DIR",
+        "pin": "meta-models/Muse-Glimmer-1.5-30B-assistant@f8417c127ef82fd30337acd210ea2a89c9f9f65c"
+      }
+    ],
+    "device_witness": "Learned logits and greedy tokens of every loaded combination on the CUDA device",
+    "output_contract": "Exactly one successful libtest summary and one late BODY, after one GLIMMER_Q8 PASS line for every section. Two parallel tool calls and an answer from both results, every advertised reasoning effort, the base restored after the adapter, a draft without room refused by name, and drafted tool turns with the tokens of plain decoding. A request without room is refused before any event and the next one is answered.",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests/native/q8_gaps.rs::provider::glimmer::tests::native::q8_gaps::glimmer_q8_adapter_and_draft",
       "requirements": [
         {
           "slot": "sealed-model-shards",
