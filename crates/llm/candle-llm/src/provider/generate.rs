@@ -565,6 +565,22 @@ struct AutoResolveFlags {
     depth_limit: Option<u32>,
 }
 
+/// Whether a request's memory refusal `error` withdraws `auto`'s prompt lookup, so that the request
+/// runs plain and names [`core_llm::PROMPT_LOOKUP_NOT_ADMITTED`]. An explicit `prompt_lookup` keeps
+/// its refusal, and so do the families that are not listed.
+pub(super) fn withdraws_auto_prompt_lookup(
+    family: core_llm::BlockDraftFamily,
+    mode: core_llm::Speculative,
+    route: ProposerKind,
+    error: &CoreError,
+) -> bool {
+    use core_llm::BlockDraftFamily as Family;
+    matches!(family, Family::Qwen4 | Family::Gemma4 | Family::Glimmer)
+        && mode == core_llm::Speculative::Auto
+        && route == ProposerKind::PromptLookup
+        && matches!(error, CoreError::RequestResourceExhausted(_))
+}
+
 /// The request's [`core_llm::DecodeReport`]: the decode record's report under the load's graph
 /// switch, carrying the speculative resolution's and the route's fallback reasons verbatim (epic
 /// sc-24432 E2), then the engine's own (a tree request it verified linearly, SW-F328).
@@ -1514,10 +1530,12 @@ impl LlamaProvider {
                     },
                 );
             }
-            if (qwen4 || matches!(&self.model, Decoder::Causal(m) if m.config().is_gemma4()))
-                && auto_exhausted
-                && route.proposer() == ProposerKind::PromptLookup
-            {
+            if withdraws_auto_prompt_lookup(
+                self.model.block_draft_family(),
+                requested_speculative,
+                route.proposer(),
+                &error,
+            ) {
                 drop(_cuda_graphs_scope);
                 drop(_progress);
                 return self.generate_resolving(

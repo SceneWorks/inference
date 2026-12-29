@@ -158,18 +158,20 @@ fn evicts_for_room(provider: &LlamaProvider) {
     asks::check_sum(&plain(provider, &req).0);
 }
 
+/// The price at which admission refuses a request.
+fn price(provider: &LlamaProvider, mode: core_llm::Speculative) -> u64 {
+    let (refusal, _) = with_load_budget(asks::NO_ROOM, || refused(provider, mode));
+    refusal.required_bytes
+}
+
 /// One byte too little for a request with the loaded draft. An explicit one is refused. `auto`
-/// goes on with what else it may use, which is prompt lookup on this backend.
+/// goes on with what else it may use, which is prompt lookup.
 fn request_without_draft_room(provider: &LlamaProvider) {
     provider.clear_prefix_cache();
     let capabilities = &provider.descriptor.capabilities;
     let block = asks::recommended(capabilities, SpeculativeProposer::BlockDraft);
-    let price = |mode| {
-        let (refusal, _) = with_load_budget(asks::NO_ROOM, || refused(provider, mode));
-        refusal.required_bytes
-    };
-    let room = price(block) - 1;
-    assert!(price(selected(false)) <= room);
+    let room = price(provider, block) - 1;
+    assert!(price(provider, selected(false)) <= room);
     let mut req = asks::sum(core_llm::ReasoningEffort::Low);
     req.speculative = Some(core_llm::Speculative::Auto);
     let (out, seen) = with_load_budget(room, || {
@@ -178,6 +180,39 @@ fn request_without_draft_room(provider: &LlamaProvider) {
     });
     asks::check_withheld(&out);
     assert_eq!(seen.draft_forwards, 0);
+}
+
+/// One byte too little for a request with prompt lookup either, but enough for a plain one (SW-7600).
+/// Explicit proposers are refused. `auto` decodes plainly and says why.
+fn request_with_only_plain_room(provider: &LlamaProvider) {
+    provider.clear_prefix_cache();
+    let explicit = [
+        SpeculativeProposer::BlockDraft,
+        SpeculativeProposer::PromptLookup,
+    ]
+    .map(|proposer| asks::recommended(&provider.descriptor.capabilities, proposer));
+    let [block, lookup] = explicit.map(|mode| price(provider, mode));
+    let (off, room) = (price(provider, selected(false)), block.min(lookup) - 1);
+    println!("Glimmer request prices: plain {off}, prompt lookup {lookup}, draft {block}");
+    assert!(off <= room);
+    let mut req = asks::sum(core_llm::ReasoningEffort::Low);
+    let (control, (out, seen)) = with_load_budget(room, || {
+        for mode in explicit {
+            refused(provider, mode);
+        }
+        let control = plain(provider, &req).1;
+        provider.clear_prefix_cache();
+        req.speculative = Some(core_llm::Speculative::Auto);
+        let auto = capture(|| provider.generate(&req, &mut |_| {}).unwrap());
+        (control, auto)
+    });
+    asks::check_withheld(&out);
+    let report = out.decode.unwrap();
+    let reason = core_llm::PROMPT_LOOKUP_NOT_ADMITTED;
+    assert!(report.fallbacks.iter().any(|f| f == reason));
+    assert_eq!(report.proposer, core_llm::ProposerKind::None);
+    assert_eq!((report.proposed_tokens, seen.draft_forwards), (0, 0));
+    assert_eq!(seen.tokens, control.tokens);
 }
 
 fn drafted_tool_turns(provider: &LlamaProvider) {
@@ -277,6 +312,9 @@ fn run_all() {
         });
         sections.run("a request without room for the draft", || {
             request_without_draft_room(&p)
+        });
+        sections.run("a request with room for plain decoding alone", || {
+            request_with_only_plain_room(&p)
         });
         sections.release("the draft", || release(p));
     }
