@@ -2,12 +2,12 @@
 //! It takes three loads: no provider switches its adapter or its draft in place.
 use super::*;
 #[path = "../../../../../../test-support/glimmer_q8_gaps.rs"]
+// Only a CUDA build stores a prefix here.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 mod asks;
 use asks::Sections;
 
 const MODE: GlimmerMode = GlimmerMode::CandleQ8W8A16;
-/// Less than any request of this model takes.
-const NO_ROOM: u64 = 32 << 20;
 
 fn load(spec: &LoadSpec) -> LlamaProvider {
     let provider = LlamaProvider::load_glimmer(spec, MODE).unwrap();
@@ -20,6 +20,7 @@ fn load(spec: &LoadSpec) -> LlamaProvider {
 /// The next load hands the idle memory back before it measures.
 fn release(provider: LlamaProvider) {
     provider.synchronize_before_release().unwrap();
+    drop(provider);
 }
 
 fn generate(
@@ -42,17 +43,23 @@ fn plain(provider: &LlamaProvider, req: &TextLlmRequest) -> (TextLlmOutput, Capt
     generate(provider, req, selected(false))
 }
 
-/// The logits after the prompt, as bits, and the tokens of a plain answer.
-fn state(provider: &LlamaProvider) -> (Vec<u32>, Vec<i32>) {
+/// The logits after the prompt.
+fn logits(provider: &LlamaProvider) -> Vec<f32> {
     let req = asks::sum(core_llm::ReasoningEffort::Low);
     let mut row = Vec::new();
     provider
-        .sequence_logits(&req, &[], &mut |r| {
-            row = r.iter().map(|v| v.to_bits()).collect()
-        })
+        .sequence_logits(&req, &[], &mut |r| row = r.to_vec())
         .unwrap();
     assert_eq!(row.len(), g::VOCAB_SIZE);
+    assert!(row.iter().all(|v| v.is_finite()));
+    row
+}
+
+/// The logits after the prompt and the tokens of a plain answer.
+fn state(provider: &LlamaProvider) -> (Vec<f32>, Vec<i32>) {
+    let row = logits(provider);
     provider.clear_prefix_cache();
+    let req = asks::sum(core_llm::ReasoningEffort::Low);
     let (out, seen) = plain(provider, &req);
     asks::check_sum(&out);
     (row, seen.tokens)
@@ -84,27 +91,100 @@ fn refused_draft(provider: &LlamaProvider) {
     plain_reason(&report, &off, &expected.fallback.unwrap()).expect("no reason for plain decoding");
 }
 
+/// The refusal of a request, and what its admission read.
+fn refused(
+    provider: &LlamaProvider,
+    mode: core_llm::Speculative,
+) -> (core_llm::RequestResourceExhausted, Capture) {
+    let mut req = asks::sum(core_llm::ReasoningEffort::Low);
+    req.speculative = Some(mode);
+    capture(|| asks::refused(|on_event| provider.generate(&req, on_event)))
+}
+
 /// A request without room ends before any event, and the provider still serves the next one.
 fn refused_request(provider: &LlamaProvider) {
+    let (refusal, _) = with_load_budget(asks::NO_ROOM, || refused(provider, selected(false)));
+    assert!(refusal.available_bytes <= asks::NO_ROOM);
     let req = asks::sum(core_llm::ReasoningEffort::Low);
-    let result = with_load_budget(NO_ROOM, || {
-        provider.generate(&req, &mut |event| {
-            panic!("a refused request sent {event:?}")
-        })
-    });
-    let Err(CoreError::RequestResourceExhausted(refusal)) = result else {
-        panic!("expected a refusal for want of memory: {result:?}")
-    };
-    println!("Glimmer refused request: {refusal:?}");
-    assert!(!refusal.mid_request);
-    assert!(refusal.available_bytes <= NO_ROOM && refusal.required_bytes > NO_ROOM);
     asks::check_sum(&plain(provider, &req).0);
+}
+
+/// On a card that is a little too small, a request first evicts the stored prefix and measures again.
+/// Then it runs, or is refused if what came back is still too little.
+#[cfg(feature = "cuda")]
+fn evicts_for_room(provider: &LlamaProvider) {
+    let req = asks::sum(core_llm::ReasoningEffort::Low);
+    let store = || {
+        provider.clear_prefix_cache();
+        plain(provider, &asks::long());
+        assert!(provider.prefix_cache_resident_bytes() > 0);
+        provider.prefix_cache_stats().evicted
+    };
+    // The price of the request, and what the pool holds and uses after it gave back what it can. A
+    // budget gives evictions no credit, so this refusal evicts nothing.
+    let pool = || {
+        let (refusal, seen) =
+            with_load_budget(asks::NO_ROOM, || refused(provider, selected(false)));
+        let (reserved, used) = seen.readings.last().unwrap().1.pool.unwrap();
+        (refusal.required_bytes, reserved, used)
+    };
+    store();
+    let (_, with_prefix, used_with) = pool();
+    let stored = provider.prefix_cache_resident_bytes();
+    provider.clear_prefix_cache();
+    let (required, without, used) = pool();
+    println!("Glimmer pool: {with_prefix} with a prefix, {without} without, {used} used; the request takes {required}");
+    assert!(with_prefix > without && without > used);
+    // Admission credits the bytes of the prefix, not what their allocations were rounded up to.
+    let rounding = (used_with - used).saturating_sub(stored);
+    let idle = (without - used).saturating_sub(rounding);
+    assert!(idle > 1, "no idle memory stays: {rounding} of rounding");
+
+    // Too little by half of what the prefix gives back.
+    let evicted = store();
+    let card = required + without + (with_prefix - without) / 2;
+    let (out, seen) = with_small_card(card, || plain(provider, &req));
+    asks::check_sum(&out);
+    assert!(provider.prefix_cache_stats().evicted > evicted);
+    assert!(seen.readings[0].0 < required && seen.readings.last().unwrap().0 >= required);
+
+    // With the prefix gone, idle memory that the pool cannot hand back still leaves it too little.
+    // Before that, admission can only tell that evicting might be enough.
+    let evicted = store();
+    let card = required + without - idle / 2;
+    let (_, seen) = with_small_card(card, || refused(provider, selected(false)));
+    assert!(provider.prefix_cache_stats().evicted > evicted);
+    assert!(seen.readings[0].0 < seen.readings.last().unwrap().0);
+    asks::check_sum(&plain(provider, &req).0);
+}
+
+/// One byte too little for a request with the loaded draft. An explicit one is refused. `auto`
+/// goes on with what else it may use, which is prompt lookup on this backend.
+fn request_without_draft_room(provider: &LlamaProvider) {
+    provider.clear_prefix_cache();
+    let capabilities = &provider.descriptor.capabilities;
+    let block = asks::recommended(capabilities, SpeculativeProposer::BlockDraft);
+    let price = |mode| {
+        let (refusal, _) = with_load_budget(asks::NO_ROOM, || refused(provider, mode));
+        refusal.required_bytes
+    };
+    let room = price(block) - 1;
+    assert!(price(selected(false)) <= room);
+    let mut req = asks::sum(core_llm::ReasoningEffort::Low);
+    req.speculative = Some(core_llm::Speculative::Auto);
+    let (out, seen) = with_load_budget(room, || {
+        refused(provider, block);
+        capture(|| provider.generate(&req, &mut |_| {}).unwrap())
+    });
+    asks::check_withheld(&out);
+    assert_eq!(seen.draft_forwards, 0);
 }
 
 fn drafted_tool_turns(provider: &LlamaProvider) {
     let turns = |draft| {
         provider.clear_prefix_cache();
-        let ask = |req: &TextLlmRequest| {
+        let mut accepted = 0;
+        let mut ask = |req: &TextLlmRequest| {
             let (out, seen) = generate(provider, req, selected(draft));
             let report = out.decode.as_ref().unwrap();
             println!(
@@ -112,6 +192,7 @@ fn drafted_tool_turns(provider: &LlamaProvider) {
                 report.accepted_tokens, report.proposed_tokens
             );
             assert_eq!(report.proposed_tokens > 0, draft, "{report:?}");
+            accepted += report.accepted_tokens;
             assert_eq!(seen.draft_forwards > 0, draft);
             assert_eq!(report.speculative_demoted_at, None);
             (out, seen.tokens)
@@ -120,6 +201,7 @@ fn drafted_tool_turns(provider: &LlamaProvider) {
         let (called, call) = ask(&first);
         let (out, answer) = ask(&asks::with_results(&first, &called, false));
         asks::check_codes(&out, false);
+        assert_eq!(accepted > 0, draft, "{accepted} drafts kept in both turns");
         [call, answer]
     };
     assert_eq!(turns(true), turns(false));
@@ -146,7 +228,7 @@ fn run_all() {
             refused_draft(&p)
         });
         before = sections.run("base before the adapter", || state(&p));
-        release(p);
+        sections.release("the base", || release(p));
     }
     let mut under_adapter = None;
     if let Some(p) = sections.run("load the adapter", || load(&adapted)) {
@@ -156,9 +238,10 @@ fn run_all() {
             let answer = plain(&p, &asks::with_results(&first, &called, true)).0;
             asks::check_codes(&answer, true);
         });
-        let efforts = p.descriptor().capabilities.reasoning_efforts.clone();
-        sections.run("some effort is advertised", || assert!(!efforts.is_empty()));
-        for effort in efforts {
+        sections.run("every effort is advertised", || {
+            assert_eq!(p.descriptor().capabilities.reasoning_efforts, asks::EFFORTS)
+        });
+        for effort in asks::EFFORTS {
             sections.run(&format!("effort {}", effort.as_str()), || {
                 let req = asks::sum(effort);
                 let (out, seen) = plain(&p, &req);
@@ -167,18 +250,23 @@ fn run_all() {
             });
         }
         sections.run("a request without room is refused", || refused_request(&p));
+        #[cfg(feature = "cuda")]
+        sections.run(
+            "a request evicts a prefix before it runs or is refused",
+            || evicts_for_room(&p),
+        );
         under_adapter = sections.run("adapter output", || {
             let identity = p.adapter_identity.as_ref().unwrap();
             assert_eq!(identity.adapter_digest, asks::digest(&adapter));
-            state(&p)
+            logits(&p)
         });
-        release(p);
+        sections.release("the adapter", || release(p));
     }
     if let Some(p) = sections.run("load the draft", || load(&drafted)) {
         sections.run("the base is back after the adapter", || {
             assert!(p.adapter_identity.is_none());
             let (before, under_adapter) = (before.unwrap(), under_adapter.unwrap());
-            assert!(before.0 != under_adapter.0, "the adapter changed nothing");
+            asks::check_moved(&before.0, &under_adapter);
             let after = state(&p);
             assert!(before.0 == after.0, "the logits of the base changed");
             assert_eq!(before.1, after.1);
@@ -187,7 +275,10 @@ fn run_all() {
             assert!(p.block_draft.is_some(), "{:?}", p.load_report());
             drafted_tool_turns(&p)
         });
-        release(p);
+        sections.run("a request without room for the draft", || {
+            request_without_draft_room(&p)
+        });
+        sections.release("the draft", || release(p));
     }
     sections.finish();
 }

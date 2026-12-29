@@ -28,17 +28,23 @@ fn generate(provider: &LlamaProvider, req: &TextLlmRequest) -> (TextLlmOutput, E
     (out, seen)
 }
 
-/// The logits after the prompt, as bits, and the tokens of a plain answer.
-fn state(provider: &LlamaProvider) -> (Vec<u32>, Vec<i32>) {
+/// The logits after the prompt.
+fn logits(provider: &LlamaProvider) -> Vec<f32> {
     let req = asks::sum(core_llm::ReasoningEffort::Low);
     let mut row = Vec::new();
     provider
-        .sequence_logits(&req, &[], &mut |r| {
-            row = r.iter().map(|v| v.to_bits()).collect()
-        })
+        .sequence_logits(&req, &[], &mut |r| row = r.to_vec())
         .unwrap();
     assert_eq!(row.len(), g::VOCAB_SIZE);
+    assert!(row.iter().all(|v| v.is_finite()));
+    row
+}
+
+/// The logits after the prompt and the tokens of a plain answer.
+fn state(provider: &LlamaProvider) -> (Vec<f32>, Vec<i32>) {
+    let row = logits(provider);
     provider.clear_prefix_cache();
+    let req = asks::sum(core_llm::ReasoningEffort::Low);
     let (out, seen) = generate(provider, &req);
     asks::check_sum(&out);
     (row, seen.tokens)
@@ -49,23 +55,28 @@ fn hits(out: &TextLlmOutput) -> u64 {
 }
 
 /// Store the prefix of the long prompt under the adapter that is loaded, and reuse it.
-/// The first request must find nothing.
+/// The first request must find nothing, nor may one under the `foreign` key.
 fn store_and_reuse(provider: &LlamaProvider, digest: &str, foreign: &str) {
     assert_eq!(provider.adapter_identity().unwrap().adapter_digest, digest);
-    // Long enough that its prefix is stored. The length ends its answer.
-    let text = "Describe how rain forms above a warm sea. ".repeat(300);
-    let req = asks::ask(&text, core_llm::ReasoningEffort::Low, 32);
+    let req = asks::long();
     let (cold, first) = generate(provider, &req);
     assert_eq!(hits(&cold), 0, "a prefix of another adapter was reused");
     let (warm, second) = generate(provider, &req);
     assert!(hits(&warm) > 0, "the prefix was not stored");
     assert_eq!(first.tokens, second.tokens);
-    let prefix = provider.prefix.borrow();
-    let peek = |digest| {
-        prefix.peek_reused_for_adapter::<ContiguousKvCache>(Some(digest), &first.key, false)
+    // A load starts with an empty cache, so only now is there a prefix that another key could reuse.
+    // `observe` wants the key of the load, so these requests run without it.
+    let hits_under = |key: &str| {
+        let key = Some(key.to_owned());
+        provider.prefix.borrow_mut().set_active_adapter(key);
+        hits(&provider.generate(&req, &mut |_| {}).unwrap())
     };
-    assert!(peek(digest) > 0);
-    assert_eq!(peek(foreign), 0);
+    assert_eq!(
+        hits_under(foreign),
+        0,
+        "a prefix of another adapter was reused"
+    );
+    assert!(hits_under(digest) > 0, "the prefix of this adapter is gone");
 }
 
 fn draft_without_room(spec: &LoadSpec) -> LlamaProvider {
@@ -100,10 +111,48 @@ fn refused_draft(provider: &LlamaProvider) {
     plain_reason(&report, &off, &expected.fallback.unwrap()).expect("no reason for plain decoding");
 }
 
+fn refused(
+    provider: &LlamaProvider,
+    mode: Speculative,
+    room: u64,
+) -> core_llm::RequestResourceExhausted {
+    let _room = crate::provider::tests::MemoryOverride::set(room);
+    let mut req = asks::sum(core_llm::ReasoningEffort::Low);
+    req.speculative = Some(mode);
+    let refusal = asks::refused(|on_event| provider.generate(&req, on_event));
+    assert!(refusal.available_bytes <= room);
+    refusal
+}
+
+/// One byte too little for a request with the loaded draft, and for one with prompt lookup, which
+/// `auto` tries next. An explicit draft is refused, and `auto` decodes plainly.
+fn request_without_draft_room(provider: &LlamaProvider) {
+    // `observe` takes one admission per request, and these try several.
+    EVENTS.take();
+    provider.clear_prefix_cache();
+    let mode = |proposer| asks::recommended(&provider.descriptor.capabilities, proposer);
+    let block = mode(SpeculativeProposer::BlockDraft);
+    let price = |mode| refused(provider, mode, asks::NO_ROOM).required_bytes;
+    let room = price(block).min(price(mode(SpeculativeProposer::PromptLookup))) - 1;
+    assert!(price(Speculative::Off) <= room);
+    refused(provider, block, room);
+    let mut req = asks::sum(core_llm::ReasoningEffort::Low);
+    req.speculative = Some(Speculative::Auto);
+    let out = {
+        let _room = crate::provider::tests::MemoryOverride::set(room);
+        provider.generate(&req, &mut |_| {}).unwrap()
+    };
+    asks::check_withheld(&out);
+    let report = out.decode.unwrap();
+    assert_eq!(report.proposer, core_llm::ProposerKind::None);
+    assert_eq!(report.proposed_tokens, 0);
+}
+
 fn drafted_tool_turns(provider: &LlamaProvider) {
     let turns = |mode| {
         provider.clear_prefix_cache();
-        let ask = |mut req: TextLlmRequest| {
+        let mut accepted = 0;
+        let mut ask = |mut req: TextLlmRequest| {
             req.speculative = Some(mode);
             let (out, seen) = generate(provider, &req);
             let report = out.decode.as_ref().unwrap();
@@ -113,6 +162,7 @@ fn drafted_tool_turns(provider: &LlamaProvider) {
             );
             let drafted = mode != Speculative::Off;
             assert_eq!(report.proposed_tokens > 0, drafted, "{report:?}");
+            accepted += report.accepted_tokens;
             assert_eq!(seen.draft_forwards > 0, drafted);
             assert_eq!(report.speculative_demoted_at, None);
             (out, seen.tokens)
@@ -121,6 +171,12 @@ fn drafted_tool_turns(provider: &LlamaProvider) {
         let (called, call) = ask(first.clone());
         let (out, answer) = ask(asks::with_results(&first, &called, false));
         asks::check_codes(&out, false);
+        let drafted = mode != Speculative::Off;
+        assert_eq!(
+            accepted > 0,
+            drafted,
+            "{accepted} drafts kept in both turns"
+        );
         [call, answer]
     };
     assert_eq!(turns(block(provider)), turns(Speculative::Off));
@@ -141,7 +197,8 @@ fn run_all() {
         spec
     };
     let one = asks::adapter();
-    // A BF16 origin takes any valid PEFT adapter. This one scales the same factors by four.
+    // A BF16 origin takes any valid PEFT adapter. This one scales the same
+    // factors by four, except those of `mlp.gate_proj`, which has an alpha of its own.
     let other = tempfile::tempdir().unwrap();
     let read = |name| std::fs::read(one.join(name)).unwrap();
     let mut config: Value = serde_json::from_slice(&read("adapter_config.json")).unwrap();
@@ -163,7 +220,7 @@ fn run_all() {
             refused_draft(&p)
         });
         before = sections.run("base before the adapter", || state(&p));
-        release(p);
+        sections.release("the base", || release(p));
     }
     let mut under_one = None;
     if let Some(p) = sections.run("load the adapter", || load(&adapted(&one))) {
@@ -173,9 +230,10 @@ fn run_all() {
             let answer = generate(&p, &asks::with_results(&first, &called, true)).0;
             asks::check_codes(&answer, true);
         });
-        let efforts = p.descriptor().capabilities.reasoning_efforts.clone();
-        sections.run("some effort is advertised", || assert!(!efforts.is_empty()));
-        for effort in efforts {
+        sections.run("every effort is advertised", || {
+            assert_eq!(p.descriptor().capabilities.reasoning_efforts, asks::EFFORTS)
+        });
+        for effort in asks::EFFORTS {
             sections.run(&format!("effort {}", effort.as_str()), || {
                 let req = asks::sum(effort);
                 let (out, seen) = generate(&p, &req);
@@ -183,27 +241,27 @@ fn run_all() {
                 asks::check_effort(&req, &seen.prompt, &p.tokenizer);
             });
         }
-        under_one = sections.run("adapter output", || state(&p));
+        under_one = sections.run("adapter output", || logits(&p));
         p.clear_prefix_cache();
         sections.run("prefix under the first adapter", || {
             store_and_reuse(&p, &digests[0], &digests[1])
         });
-        release(p);
+        sections.release("the adapter", || release(p));
     }
     if let Some(p) = sections.run("load the other adapter", || load(&adapted(other.path()))) {
         sections.run("prefix under the other adapter", || {
             store_and_reuse(&p, &digests[1], &digests[0])
         });
         sections.run("the other adapter changes the logits", || {
-            assert!(state(&p).0 != under_one.as_ref().unwrap().0);
+            asks::check_moved(under_one.as_ref().unwrap(), &logits(&p))
         });
-        release(p);
+        sections.release("the other adapter", || release(p));
     }
     if let Some(p) = sections.run("load the draft", || load(&drafted)) {
         sections.run("the base is back after the adapters", || {
             assert!(p.adapter_identity().is_none());
             let (before, under_one) = (before.unwrap(), under_one.unwrap());
-            assert!(before.0 != under_one.0, "the adapter changed nothing");
+            asks::check_moved(&before.0, &under_one);
             let after = state(&p);
             assert!(before.0 == after.0, "the logits of the base changed");
             assert_eq!(before.1, after.1);
@@ -212,7 +270,10 @@ fn run_all() {
             assert!(p.block_draft.is_some(), "{:?}", p.load_report);
             drafted_tool_turns(&p)
         });
-        release(p);
+        sections.run("a request without room for the draft", || {
+            request_without_draft_room(&p)
+        });
+        sections.release("the draft", || release(p));
     }
     sections.finish();
 }
