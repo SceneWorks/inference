@@ -94,10 +94,16 @@ struct Observations {
     router: Option<feed_forward::Route>,
 }
 
+/// CUDA index_select requires a contiguous source even for one sampled row.
+/// Only compact the current proof tile. Prefix snapshots and weights stay shared.
+fn sample_rows(tile: &Tensor, rows: &Tensor) -> Result<Tensor> {
+    tile.contiguous()?.index_select(rows, 0)
+}
+
 impl Observations {
     fn observe_delta(&mut self, value: &Tensor) -> Result<()> {
         if let Some(samples) = &self.samples {
-            let selected = value.index_select(samples, 0)?;
+            let selected = sample_rows(value, samples)?;
             self.first.get_or_insert_with(|| selected.clone());
             self.last = Some(selected);
         }
@@ -107,8 +113,8 @@ impl Observations {
     fn observe_sparse(&mut self, update: &Tensor, indices: &Tensor) -> Result<()> {
         if let (Some(samples), None) = (&self.samples, &self.sparse) {
             self.sparse = Some((
-                update.index_select(samples, 0)?,
-                indices.index_select(samples, 0)?,
+                sample_rows(update, samples)?,
+                sample_rows(indices, samples)?,
             ));
         }
         Ok(())
@@ -381,5 +387,42 @@ impl Model {
         state.caches = next;
         state.position += n;
         Ok(hidden)
+    }
+}
+
+#[cfg(test)]
+mod observation_layout {
+    use super::*;
+
+    #[test]
+    fn strided_router_and_mixer_rows_keep_position_order() -> Result<()> {
+        let device = &candle_core::Device::Cpu;
+        let rows = Tensor::from_slice(&[2u32, 0], 2, device)?;
+        let full = Tensor::arange(0u32, 12, device)?.reshape((3, 4))?;
+        let ids = full.narrow(1, 1, 2)?;
+        assert!(!ids.is_contiguous());
+        let scores = ids.to_dtype(DType::F32)?;
+        let route = feed_forward::Route {
+            logits: scores.clone(),
+            ids,
+            weights: scores.clone(),
+        };
+        let picked = route.select(&rows)?;
+        assert_eq!(picked.ids.to_vec2::<u32>()?, [[9, 10], [1, 2]]);
+        assert_eq!(picked.weights.to_vec2::<f32>()?, [[9., 10.], [1., 2.]]);
+        let mut taps = Observations {
+            samples: Some(rows),
+            ..Default::default()
+        };
+        taps.observe_delta(&scores)?;
+        taps.observe_sparse(&scores, &route.ids)?;
+        assert_eq!(
+            taps.first.unwrap().to_vec2::<f32>()?,
+            picked.logits.to_vec2::<f32>()?
+        );
+        let (output, membership) = taps.sparse.unwrap();
+        assert_eq!(output.to_vec2::<f32>()?, picked.weights.to_vec2::<f32>()?);
+        assert_eq!(membership.to_vec2::<u32>()?, picked.ids.to_vec2::<u32>()?);
+        Ok(())
     }
 }

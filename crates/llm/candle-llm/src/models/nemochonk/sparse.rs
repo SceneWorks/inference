@@ -144,9 +144,10 @@ fn attend(
     for start in (0..n).step_by(TILE) {
         check_cancel(cancel)?;
         let rows = TILE.min(n - start);
-        let positions = ids.narrow(0, start, rows)?.flatten_all()?;
+        let positions = ids.narrow(0, start, rows)?.flatten_all()?.contiguous()?;
         let take = |table: &Tensor| {
             table
+                .contiguous()?
                 .index_select(&positions, 0)?
                 .reshape((rows, count, HEAD_DIM))
         };
