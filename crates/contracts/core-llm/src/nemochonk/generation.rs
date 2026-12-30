@@ -1,5 +1,8 @@
 //! Sampling and streaming shared by the native Nano providers.
 use super::chat::Prompt;
+
+#[cfg(test)]
+mod tests;
 use crate::{CancelFlag, Result, TextLlmRequest};
 
 pub trait Session {
@@ -56,6 +59,13 @@ impl Generator {
         let mut sampled = Vec::new();
         let mut logprobs = Vec::new();
         let mut stream = Stream::new(&self.tokenizer, &req.tools);
+        // A textual stop may bisect a UTF-8 JSON value or its required final brace.
+        // The constrained automaton owns termination for these turns.
+        if req.constraint.is_some() && req.stop.iter().any(|stop| !stop.is_empty()) {
+            return Err(Error::Unsupported(
+                "Nano JSON completion requires grammar-controlled termination".into(),
+            ));
+        }
         let mut stops = StopMatcher::new(req.stop.clone());
         let mut text = String::new();
         let mut mask = req.constraint.as_ref().map(|constraint| {
@@ -84,6 +94,11 @@ impl Generator {
         for index in 0..req.max_new_tokens as usize {
             req.cancel.check()?;
             let allowed = mask.as_mut().map(ReasoningJsonMask::allowed);
+            if allowed.is_some_and(|mask| mask.len() != logits.len()) {
+                return Err(Error::InvalidRequest(
+                    "invalid Nano constraint vocabulary".into(),
+                ));
+            }
             let (id, logprob) = crate::sample_processed_with_logprob(
                 &logits,
                 &history,
