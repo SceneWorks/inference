@@ -3641,6 +3641,8 @@ impl Qwen35Model {
         &mut self,
         validated: &core_llm::adapter::ValidatedLlmAdapter,
     ) -> Result<()> {
+        let _verified = core_llm::adapter::read_verified_adapter_weights_bytes(validated)
+            .map_err(|e| Error::Config(e.to_string()))?;
         let mut adapter_weights = Weights::from_file(&validated.weights_path)?;
         let groups = self.apply_qwen_lora_adapter(validated, &adapter_weights)?;
         let report = adapter_weights.materialize_groups(&groups)?;

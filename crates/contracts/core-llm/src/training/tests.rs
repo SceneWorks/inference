@@ -2692,3 +2692,181 @@ fn processed_sampling_refuses_invalid_sampling_parameters() {
         );
     }
 }
+
+#[test]
+fn committed_resume_and_serving_adapter_byte_verification_refuses_post_validation_swaps() {
+    use crate::adapter::{
+        read_verified_adapter_weights_bytes, validate_qwen_peft_dir_for_geometry,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_val: serde_json::Value = serde_json::from_str(tiny_qwen4_config_json()).unwrap();
+    let geometry = QwenAdapterGeometry::from_json_value(&cfg_val).unwrap();
+    let lora = LoraTrainingSpec {
+        rank: 2,
+        alpha: 4.0,
+        use_rslora: false,
+        target_modules: vec!["q_proj".to_string()],
+        target_parameters: Vec::new(),
+        rank_pattern: BTreeMap::new(),
+        alpha_pattern: BTreeMap::new(),
+        init_seed: 17,
+    };
+    let targets = lora
+        .resolve_target_specs_for_geometry(TrainingBaseFamily::Qwen4Moe, &geometry)
+        .unwrap();
+    let target_set: BTreeSet<(usize, QwenLoraProjection)> =
+        targets.iter().map(|t| (t.layer, t.projection)).collect();
+    let payloads = build_payloads_for_targets(&geometry, &target_set, 2, SafetensorsDType::BF16);
+    let peft_dir = tmp.path().join("peft-step-1");
+    let peft_receipt = write_peft_adapter(
+        &peft_dir,
+        &PeftExportConfig {
+            base_family: TrainingBaseFamily::Qwen4Moe,
+            base_model_name_or_path: QWEN4_OFFICIAL_BASE_REPO.to_string(),
+            base_revision: Some(QWEN4_OFFICIAL_BASE_REVISION.to_string()),
+            lora: lora.clone(),
+        },
+        &geometry,
+        &payloads,
+    )
+    .unwrap();
+
+    let mut shapes = BTreeMap::new();
+    let mut moments = Vec::new();
+    let mut masters = BTreeMap::new();
+    for target in &targets {
+        let a_len = target.rank as usize * target.in_features;
+        let b_len = target.out_features * target.rank as usize;
+        shapes.insert(
+            target.lora_a_key.clone(),
+            vec![target.rank as usize, target.in_features],
+        );
+        shapes.insert(
+            target.lora_b_key.clone(),
+            vec![target.out_features, target.rank as usize],
+        );
+        moments.push(AdamWMomentEntry {
+            param_key: target.lora_a_key.clone(),
+            shape: vec![target.rank as usize, target.in_features],
+            m: vec![0.125; a_len],
+            v: vec![0.0625; a_len],
+        });
+        moments.push(AdamWMomentEntry {
+            param_key: target.lora_b_key.clone(),
+            shape: vec![target.out_features, target.rank as usize],
+            m: vec![-0.25; b_len],
+            v: vec![0.03125; b_len],
+        });
+        masters.insert(target.lora_a_key.clone(), vec![0.01; a_len]);
+        masters.insert(target.lora_b_key.clone(), vec![0.0; b_len]);
+    }
+    let opt_bytes =
+        encode_adamw_state_with_master_params_safetensors(1, &moments, Some(&masters)).unwrap();
+
+    let mut job = sample_job_spec(TrainingBaseFamily::Qwen4Moe);
+    job.lora = lora;
+    let resume_dir = tmp.path().join("resume-step-1");
+    let resume_input = ResumeWriteInput {
+        step: 1,
+        optimizer_step: 1,
+        policy_state: PolicyResumeState {
+            policy_version: "pol-v0-step-1".to_string(),
+            accepted_groups: 1,
+            rejected_groups: 0,
+            flat_reward_groups: 0,
+            last_committed_group_ids: vec!["grp-1".to_string()],
+            last_committed_episode_ids: vec!["ep-1".to_string()],
+        },
+        rng_state: RngResumeState {
+            seed: job.seed,
+            step_cursor: 1,
+            draw_counter: 4,
+            stream_version: TRAINING_RNG_STREAM_VERSION.to_string(),
+        },
+        metrics: TrainingMetricsSnapshot {
+            loss: 0.5,
+            mean_reward: Some(0.25),
+            kl_divergence: Some(0.01),
+            grad_norm: 0.4,
+            tokens_processed: 16,
+        },
+        optimizer_state_safetensors: opt_bytes.clone(),
+    };
+    write_committed_resume(&resume_dir, &job, &peft_receipt, &resume_input).unwrap();
+
+    // Validate committed bundle and serving adapter before any swaps.
+    let bundle = read_and_validate_resume(&resume_dir, &job).unwrap();
+    let validated =
+        validate_qwen_peft_dir_for_geometry(&peft_dir, &geometry, &job.base.config_sha256).unwrap();
+
+    // Untouched files pass exact-byte verification.
+    assert_eq!(read_committed_optimizer_bytes(&bundle).unwrap(), opt_bytes);
+    let (peft_bytes, receipt) = read_committed_peft_weights_bytes(&bundle, &peft_dir).unwrap();
+    assert_eq!(receipt, peft_receipt);
+    verify_committed_peft_identity(&bundle, &validated.identity).unwrap();
+    assert_eq!(
+        read_verified_adapter_weights_bytes(&validated).unwrap(),
+        peft_bytes
+    );
+
+    // Deterministic post-validation swap: change ONLY one finite moment at identical length, step,
+    // shapes, and lossless F32 masters.
+    let mut swapped_moments = moments.clone();
+    swapped_moments[0].m[0] += 0.25;
+    let swapped_opt_bytes =
+        encode_adamw_state_with_master_params_safetensors(1, &swapped_moments, Some(&masters))
+            .unwrap();
+    assert_eq!(swapped_opt_bytes.len(), opt_bytes.len());
+    let decoded_swapped =
+        decode_adamw_state_safetensors(&swapped_opt_bytes, &shapes, Some(1)).unwrap();
+    assert_eq!(decoded_swapped.master_params.as_ref(), Some(&masters));
+
+    let opt_path = resume_dir.join(RESUME_OPTIMIZER_FILENAME);
+    fs::write(&opt_path, &swapped_opt_bytes).unwrap();
+    assert!(matches!(
+        verify_committed_optimizer_bytes(&bundle, &opt_path, &swapped_opt_bytes),
+        Err(TrainingContractError::CorruptCheckpoint { .. })
+    ));
+    assert!(matches!(
+        read_committed_optimizer_bytes(&bundle),
+        Err(TrainingContractError::CorruptCheckpoint { .. })
+    ));
+    fs::write(&opt_path, &opt_bytes).unwrap();
+
+    // Post-validation swap of adapter_model.safetensors fails both resume and serving consumption.
+    let weights_path = peft_dir.join("adapter_model.safetensors");
+    let orig_weights = fs::read(&weights_path).unwrap();
+    let mut swapped_weights = orig_weights.clone();
+    let last = swapped_weights.len() - 1;
+    swapped_weights[last] ^= 0x01;
+    fs::write(&weights_path, &swapped_weights).unwrap();
+    assert!(matches!(
+        read_committed_peft_weights_bytes(&bundle, &peft_dir),
+        Err(TrainingContractError::ConflictingAdapterDigest { .. })
+    ));
+    assert!(read_verified_adapter_weights_bytes(&validated).is_err());
+    fs::write(&weights_path, &orig_weights).unwrap();
+
+    // Post-validation swap of adapter_config.json fails both resume and serving consumption.
+    let config_path = peft_dir.join("adapter_config.json");
+    let orig_config = fs::read(&config_path).unwrap();
+    let mut swapped_config = orig_config.clone();
+    swapped_config.push(b'\n');
+    fs::write(&config_path, &swapped_config).unwrap();
+    assert!(matches!(
+        read_committed_peft_weights_bytes(&bundle, &peft_dir),
+        Err(TrainingContractError::ConflictingAdapterDigest { .. })
+    ));
+    assert!(read_verified_adapter_weights_bytes(&validated).is_err());
+    fs::write(&config_path, &orig_config).unwrap();
+
+    // Tampered adapter identity fails both resume and serving consumption.
+    let mut bad_validated = validated.clone();
+    bad_validated.identity.adapter_digest = format!("sha256:{}", "0".repeat(64));
+    assert!(matches!(
+        verify_committed_peft_identity(&bundle, &bad_validated.identity),
+        Err(TrainingContractError::ConflictingAdapterDigest { .. })
+    ));
+    assert!(read_verified_adapter_weights_bytes(&bad_validated).is_err());
+}

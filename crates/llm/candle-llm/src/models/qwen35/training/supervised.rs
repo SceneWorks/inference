@@ -10,18 +10,21 @@ use candle_core::{DType, Device, Tensor, Var};
 use candle_layers::exec_policy::CandleExecPolicy;
 use candle_layers::gen_core::exec_policy::ExecPolicy;
 use core_llm::adapter::{
-    inspect_safetensors_header, validate_qwen_peft_dir_for_geometry, SafetensorsDType,
+    inspect_safetensors_header_bytes, validate_qwen_peft_dir_for_geometry, SafetensorsDType,
+    SafetensorsHeader, ValidatedLlmAdapter,
 };
 use core_llm::training::{
     checkpoint_artifact_dirs, decode_adamw_state_safetensors, encode_adamw_state_safetensors,
-    encode_adamw_state_with_master_params_safetensors, read_and_validate_resume, sha256_bytes_hex,
-    validate_supervised_resume_invariants, verify_master_matches_peft_values,
-    verify_resume_peft_binding, write_cancelled_resume_unique, write_committed_resume,
-    write_peft_adapter, AdamWMomentEntry, CommittedResumeReceipt, NativeTrainingJobSpec,
-    OptimizerSpec, PeftExportConfig, PeftExportReceipt, PolicyResumeState, ResumeWriteInput,
-    RngResumeState, SupervisedDatasetBundle, SupervisedJobOptions, SupervisedJobPlan,
-    SupervisedJobReport, SupervisedJobStatus, SupervisedStepRecord, TrainingCancelFlag,
-    TrainingContractError, TrainingMetricsSnapshot, TrainingRngCursor, ValidatedSupervisedSequence,
+    encode_adamw_state_with_master_params_safetensors, read_and_validate_resume,
+    read_committed_optimizer_bytes, read_committed_peft_weights_bytes, sha256_bytes_hex,
+    validate_supervised_resume_invariants, verify_committed_optimizer_bytes,
+    verify_committed_peft_identity, verify_master_matches_peft_values, verify_resume_peft_binding,
+    write_cancelled_resume_unique, write_committed_resume, write_peft_adapter, AdamWMomentEntry,
+    CommittedResumeReceipt, NativeTrainingJobSpec, OptimizerSpec, PeftExportConfig,
+    PeftExportReceipt, PolicyResumeState, ResumeWriteInput, RngResumeState,
+    SupervisedDatasetBundle, SupervisedJobOptions, SupervisedJobPlan, SupervisedJobReport,
+    SupervisedJobStatus, SupervisedStepRecord, TrainingCancelFlag, TrainingContractError,
+    TrainingMetricsSnapshot, TrainingRngCursor, ValidatedResumeBundle, ValidatedSupervisedSequence,
     RESUME_OPTIMIZER_FILENAME,
 };
 
@@ -497,35 +500,33 @@ impl CandleAdamW {
 /// Fail-closed restore of trainable F32 master LoRA parameters and AdamW moments from a committed
 /// `(peft_dir, optimizer_state.safetensors)` checkpoint pair.
 ///
-/// Always validates `peft_dir` against `model` geometry and `job.lora`. When `master.<key>` F32
-/// tensors are persisted in `optimizer_state.safetensors`, verifies that rounding each master
-/// tensor to the serving PEFT tensor's dtype matches `adapter_model.safetensors` and restores the
-/// exact lossless F32 master values into `lora`. When `master.<key>` is absent (legacy moment-only
-/// checkpoint), fails closed unless every serving PEFT tensor is already lossless `F32`.
+/// Always authenticates `opt_bytes` against `bundle.manifest` before decoding any state, validates
+/// `peft_dir` against `model` geometry, `job.lora`, and `bundle.state`, and loads tensors directly
+/// from the SHA-256-verified PEFT bytes. When `master.<key>` F32 tensors are persisted in
+/// `optimizer_state.safetensors`, verifies that rounding each master tensor to the serving PEFT
+/// tensor's dtype matches `adapter_model.safetensors` and restores the exact lossless F32 master
+/// values into `lora`. When `master.<key>` is absent (legacy moment-only checkpoint), fails
+/// closed unless every serving PEFT tensor is already lossless `F32`.
 pub(super) fn restore_lora_and_optimizer_from_resume(
     model: &Qwen35Model,
     job: &NativeTrainingJobSpec,
     peft_dir: &Path,
     opt_path: &Path,
     opt_bytes: &[u8],
-    expected_step: u32,
+    bundle: &ValidatedResumeBundle,
     policy: BaseDtypePolicy,
 ) -> TrainingResult<(QwenTrainableLora, CandleAdamW)> {
-    let lora = load_lora_from_peft_dir(model, job, peft_dir, policy)?;
+    verify_committed_optimizer_bytes(bundle, opt_path, opt_bytes)?;
+    let (lora, peft_header) =
+        load_lora_from_committed_peft_dir(model, job, peft_dir, bundle, policy)?;
     let (optimizer, master_params) = CandleAdamW::from_safetensors_bytes_with_master_params(
         &lora,
         job.optimizer.clone(),
         &model.device,
         opt_bytes,
-        expected_step,
+        bundle.state.optimizer_step,
     )?;
     let weights_path = peft_dir.join("adapter_model.safetensors");
-    let peft_header = inspect_safetensors_header(&weights_path).map_err(|e| {
-        QwenTrainingError::Contract(TrainingContractError::CorruptCheckpoint {
-            path: weights_path.display().to_string(),
-            reason: format!("failed to inspect PEFT adapter safetensors header: {e}"),
-        })
-    })?;
 
     match master_params {
         Some(master_map) => {
@@ -583,14 +584,12 @@ pub(super) fn restore_lora_and_optimizer_from_resume(
     Ok((lora, optimizer))
 }
 
-/// Validate a pure PEFT 0.22 directory (`adapter_config.json` + `adapter_model.safetensors`)
-/// against `model` geometry and `job.lora`, then load every LoRA tensor into master F32 [`Var`]s.
-pub fn load_lora_from_peft_dir(
+fn validate_peft_dir_for_job(
     model: &Qwen35Model,
     job: &NativeTrainingJobSpec,
     peft_dir: &Path,
     policy: BaseDtypePolicy,
-) -> TrainingResult<QwenTrainableLora> {
+) -> TrainingResult<ValidatedLlmAdapter> {
     validate_model_for_training(model, policy)?;
     job.validate()?;
     let geometry = adapter_geometry_from_config(&model.cfg);
@@ -693,9 +692,17 @@ pub fn load_lora_from_peft_dir(
         }
     }
 
-    let weights_path = validated.weights_path.clone();
-    let adapter_weights = Weights::from_file(&weights_path, &model.device)?;
-    let lora = QwenTrainableLora::from_peft_weights(model, &validated, &adapter_weights, policy)?;
+    Ok(validated)
+}
+
+fn build_finite_lora_from_weights(
+    model: &Qwen35Model,
+    validated: &ValidatedLlmAdapter,
+    adapter_weights: &Weights,
+    policy: BaseDtypePolicy,
+) -> TrainingResult<QwenTrainableLora> {
+    let weights_path = &validated.weights_path;
+    let lora = QwenTrainableLora::from_peft_weights(model, validated, adapter_weights, policy)?;
     for (target, (key_a, key_b)) in lora.targets().iter().zip(lora.peft_keys()) {
         for (key, var) in [(&key_a, &target.lora_a), (&key_b, &target.lora_b)] {
             let vals = var
@@ -715,6 +722,40 @@ pub fn load_lora_from_peft_dir(
         }
     }
     Ok(lora)
+}
+
+fn load_lora_from_committed_peft_dir(
+    model: &Qwen35Model,
+    job: &NativeTrainingJobSpec,
+    peft_dir: &Path,
+    bundle: &ValidatedResumeBundle,
+    policy: BaseDtypePolicy,
+) -> TrainingResult<(QwenTrainableLora, SafetensorsHeader)> {
+    let validated = validate_peft_dir_for_job(model, job, peft_dir, policy)?;
+    verify_committed_peft_identity(bundle, &validated.identity)?;
+    let (weights_bytes, _receipt) = read_committed_peft_weights_bytes(bundle, peft_dir)?;
+    let peft_header = inspect_safetensors_header_bytes(&weights_bytes).map_err(|e| {
+        QwenTrainingError::Contract(TrainingContractError::CorruptCheckpoint {
+            path: validated.weights_path.display().to_string(),
+            reason: format!("failed to inspect PEFT adapter safetensors header: {e}"),
+        })
+    })?;
+    let adapter_weights = Weights::from_safetensors_bytes(&weights_bytes, &model.device)?;
+    let lora = build_finite_lora_from_weights(model, &validated, &adapter_weights, policy)?;
+    Ok((lora, peft_header))
+}
+
+/// Validate a pure PEFT 0.22 directory (`adapter_config.json` + `adapter_model.safetensors`)
+/// against `model` geometry and `job.lora`, then load every LoRA tensor into master F32 [`Var`]s.
+pub fn load_lora_from_peft_dir(
+    model: &Qwen35Model,
+    job: &NativeTrainingJobSpec,
+    peft_dir: &Path,
+    policy: BaseDtypePolicy,
+) -> TrainingResult<QwenTrainableLora> {
+    let validated = validate_peft_dir_for_job(model, job, peft_dir, policy)?;
+    let adapter_weights = Weights::from_validated_qwen_adapter(&validated, &model.device)?;
+    build_finite_lora_from_weights(model, &validated, &adapter_weights, policy)
 }
 
 /// Admit memory pre-load, load a bf16 (or opt-in F32 proof) Qwen4 or Qwen3.8 snapshot (skipping
@@ -808,6 +849,68 @@ fn run_supervised_lora_job_on_model_inner(
     )
 }
 
+struct RestoredSupervisedResume {
+    lora: QwenTrainableLora,
+    optimizer: CandleAdamW,
+    rng: TrainingRngCursor,
+    start_step: u32,
+    total_tokens: u64,
+    last_committed: LastCommittedSnapshot,
+}
+
+fn restore_supervised_resume_state_with_hook(
+    model: &Qwen35Model,
+    job: &NativeTrainingJobSpec,
+    src: &core_llm::training::ResumeSource,
+    policy: BaseDtypePolicy,
+    mut on_after_validation: Option<&mut dyn FnMut(&ValidatedResumeBundle)>,
+) -> TrainingResult<RestoredSupervisedResume> {
+    let bundle = read_and_validate_resume(&src.resume_dir, job)?;
+    let peft_receipt = verify_resume_peft_binding(&src.peft_dir, &bundle)?;
+    validate_supervised_resume_invariants(&bundle, job)?;
+    if let Some(hook) = on_after_validation.as_deref_mut() {
+        hook(&bundle);
+    }
+    let opt_path = src.resume_dir.join(RESUME_OPTIMIZER_FILENAME);
+    let opt_bytes = read_committed_optimizer_bytes(&bundle)?;
+    let optimizer_state_sha256 = sha256_bytes_hex(&opt_bytes);
+    let (lora, optimizer) = restore_lora_and_optimizer_from_resume(
+        model,
+        job,
+        &src.peft_dir,
+        &opt_path,
+        &opt_bytes,
+        &bundle,
+        policy,
+    )?;
+    let rng = TrainingRngCursor::from_resume(&bundle.state.rng_state)?;
+    let receipt = CommittedResumeReceipt {
+        resume_dir: bundle.resume_dir.clone(),
+        checkpoint_digest: bundle.manifest.checkpoint_digest.clone(),
+        job_identity_digest: bundle.state.job_identity_digest.clone(),
+        adapter_digest: bundle.state.adapter_digest.clone(),
+        step: bundle.state.step,
+        optimizer_step: bundle.state.optimizer_step,
+    };
+    let committed = LastCommittedSnapshot {
+        step: bundle.state.step,
+        optimizer_step: bundle.state.optimizer_step,
+        peft_receipt,
+        resume_receipt: receipt,
+        rng_state: bundle.state.rng_state.clone(),
+        metrics: bundle.state.metrics.clone(),
+        optimizer_state_sha256,
+    };
+    Ok(RestoredSupervisedResume {
+        lora,
+        optimizer,
+        rng,
+        start_step: bundle.state.step,
+        total_tokens: bundle.state.metrics.tokens_processed,
+        last_committed: committed,
+    })
+}
+
 fn run_supervised_lora_job_on_model_with_hook(
     model: &Qwen35Model,
     job: &NativeTrainingJobSpec,
@@ -826,51 +929,15 @@ fn run_supervised_lora_job_on_model_with_hook(
 
     let (lora, mut optimizer, mut rng, start_step, mut total_tokens, mut last_committed) =
         if let Some(src) = &options.resume_from {
-            let bundle = read_and_validate_resume(&src.resume_dir, job)?;
-            let peft_receipt = verify_resume_peft_binding(&src.peft_dir, &bundle)?;
-            validate_supervised_resume_invariants(&bundle, job)?;
-            let opt_path = src.resume_dir.join(RESUME_OPTIMIZER_FILENAME);
-            let opt_bytes = fs::read(&opt_path).map_err(|e| {
-                QwenTrainingError::Contract(TrainingContractError::Io {
-                    path: opt_path.display().to_string(),
-                    reason: e.to_string(),
-                })
-            })?;
-            let optimizer_state_sha256 = sha256_bytes_hex(&opt_bytes);
-            let (lora, optimizer) = restore_lora_and_optimizer_from_resume(
-                model,
-                job,
-                &src.peft_dir,
-                &opt_path,
-                &opt_bytes,
-                bundle.state.optimizer_step,
-                policy,
-            )?;
-            let rng = TrainingRngCursor::from_resume(&bundle.state.rng_state)?;
-            let receipt = CommittedResumeReceipt {
-                resume_dir: bundle.resume_dir.clone(),
-                checkpoint_digest: bundle.manifest.checkpoint_digest.clone(),
-                job_identity_digest: bundle.state.job_identity_digest.clone(),
-                adapter_digest: bundle.state.adapter_digest.clone(),
-                step: bundle.state.step,
-                optimizer_step: bundle.state.optimizer_step,
-            };
-            let committed = LastCommittedSnapshot {
-                step: bundle.state.step,
-                optimizer_step: bundle.state.optimizer_step,
-                peft_receipt,
-                resume_receipt: receipt,
-                rng_state: bundle.state.rng_state.clone(),
-                metrics: bundle.state.metrics.clone(),
-                optimizer_state_sha256,
-            };
+            let restored =
+                restore_supervised_resume_state_with_hook(model, job, src, policy, None)?;
             (
-                lora,
-                optimizer,
-                rng,
-                bundle.state.step,
-                bundle.state.metrics.tokens_processed,
-                Some(committed),
+                restored.lora,
+                restored.optimizer,
+                restored.rng,
+                restored.start_step,
+                restored.total_tokens,
+                Some(restored.last_committed),
             )
         } else {
             let lora = QwenTrainableLora::init_from_job(model, job, policy)?;
@@ -1194,7 +1261,10 @@ fn record_cancelled_marker(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_llm::adapter::{LlmAdapterSpec, QwenLayerKind, QwenLoraProjection, SafetensorsDType};
+    use core_llm::adapter::{
+        inspect_safetensors_header, LlmAdapterSpec, QwenLayerKind, QwenLoraProjection,
+        SafetensorsDType,
+    };
     use core_llm::training::{
         sha256_file_hex, write_cancelled_resume, CheckpointStatus, DataPermissionBinding,
         DatasetSplitKind, LoraTrainingSpec, PeftTensorPayload, ResumeSource, ResumeState,
@@ -1871,6 +1941,372 @@ mod tests {
             BaseDtypePolicy::AllowF32ProofBase,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn candle_supervised_restore_and_serving_adapter_bind_committed_bytes_qwen4_and_qwen38() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Build tiny Qwen4 MoE and tiny Qwen3.8 Dense models on CPU (zero learned forward/backward).
+        let qwen4_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/qwen4/tiny");
+        let qwen38_dir = tmp.path().join("qwen38-tiny");
+        write_qwen38_tiny_bf16_for_serving(&qwen38_dir);
+
+        let cases = [
+            (
+                "qwen4",
+                qwen4_dir.as_path(),
+                "model.language_model",
+                TrainingBaseFamily::Qwen4Moe,
+                all_qwen4_lora_spec(2, 4.0),
+                DType::F32,
+                BaseDtypePolicy::AllowF32ProofBase,
+            ),
+            (
+                "qwen38",
+                qwen38_dir.as_path(),
+                "model",
+                TrainingBaseFamily::Qwen38Dense,
+                all_qwen38_lora_spec(2, 4.0),
+                DType::BF16,
+                BaseDtypePolicy::Bf16Only,
+            ),
+        ];
+
+        for (label, dir, prefix, family, lora_spec, load_dtype, policy) in cases {
+            let cfg_val: Value =
+                serde_json::from_str(&fs::read_to_string(dir.join("config.json")).unwrap())
+                    .unwrap();
+            let cfg = crate::models::Qwen35Config::from_json(&cfg_val).unwrap();
+            let weights = Weights::from_dir(dir, &Device::Cpu).unwrap();
+            let model = crate::models::Qwen35Model::from_weights_dtype(
+                &weights, prefix, cfg, None, load_dtype,
+            )
+            .unwrap();
+            let cfg_sha = sha256_file_hex(&dir.join("config.json")).unwrap();
+            let geometry = adapter_geometry_from_config(&model.cfg);
+
+            let job = NativeTrainingJobSpec {
+                schema_version: NATIVE_TRAINING_JOB_SCHEMA_VERSION.to_string(),
+                job_id: format!("candle-supervised-bind-{label}"),
+                objective: TrainingObjectiveKind::SupervisedLora,
+                base: TrainingBaseSpec {
+                    family,
+                    repo_id: dir.to_string_lossy().into_owned(),
+                    revision: "rev-1".to_string(),
+                    config_sha256: cfg_sha.clone(),
+                    build_dtype: "bf16".to_string(),
+                    proof_base: true,
+                },
+                lora: lora_spec.clone(),
+                template: sample_template(),
+                dataset_digest: hex_sha('d'),
+                interchange_schema_version: ROLLOUT_INTERCHANGE_SCHEMA_VERSION.to_string(),
+                producer_revision: "rev-1".to_string(),
+                optimizer: sample_optimizer(),
+                grpo: None,
+                seed: 77,
+                max_steps: 4,
+                max_seq_len: 16,
+                memory_budget_bytes: 16u64 << 30,
+            };
+
+            let lora = QwenTrainableLora::init_from_job(&model, &job, policy).unwrap();
+            let mut opt = CandleAdamW::new(&lora, job.optimizer.clone(), &Device::Cpu).unwrap();
+            let mut synthetic_grads = BTreeMap::new();
+            let mut shapes = BTreeMap::new();
+            for (idx, (target, (key_a, key_b))) in
+                lora.targets().iter().zip(lora.peft_keys()).enumerate()
+            {
+                let a_dims = target.lora_a.dims().to_vec();
+                let b_dims = target.lora_b.dims().to_vec();
+                let a_len: usize = a_dims.iter().product();
+                let b_len: usize = b_dims.iter().product();
+                let a_val = 0.03125f32 + (idx as f32) * 1e-4;
+                let b_val = -0.015625f32 - (idx as f32) * 1e-4;
+                synthetic_grads.insert(
+                    key_a.clone(),
+                    Tensor::from_vec(vec![a_val; a_len], a_dims.as_slice(), &Device::Cpu).unwrap(),
+                );
+                synthetic_grads.insert(
+                    key_b.clone(),
+                    Tensor::from_vec(vec![b_val; b_len], b_dims.as_slice(), &Device::Cpu).unwrap(),
+                );
+                shapes.insert(key_a, a_dims);
+                shapes.insert(key_b, b_dims);
+            }
+            opt.apply_step(&lora, &synthetic_grads).unwrap();
+
+            let expected_opt_bytes = opt.to_safetensors_bytes_with_master_params(&lora).unwrap();
+            let decoded_orig =
+                decode_adamw_state_safetensors(&expected_opt_bytes, &shapes, Some(1)).unwrap();
+            let expected_masters = decoded_orig.master_params.clone().unwrap();
+
+            let mut rng_step1 = TrainingRngCursor::new(job.seed);
+            rng_step1.set_step_cursor(1);
+            let _ = rng_step1.select_indices(4, 2);
+            let expected_rng = rng_step1.state();
+
+            // AC2: Valid F32 and BF16 exports restore matching lossless F32 masters, moments, and RNG.
+            for export_dtype in [SafetensorsDType::F32, SafetensorsDType::BF16] {
+                let tag = format!("{label}-{}", export_dtype.as_str().to_ascii_lowercase());
+                let peft_dir = tmp.path().join(format!("peft-{tag}"));
+                let resume_dir = tmp.path().join(format!("resume-{tag}"));
+                let payloads = lora.export_peft_payloads_with_dtype(export_dtype).unwrap();
+                let peft_receipt = write_peft_adapter(
+                    &peft_dir,
+                    &PeftExportConfig {
+                        base_family: family,
+                        base_model_name_or_path: job.base.repo_id.clone(),
+                        base_revision: Some("rev-1".to_string()),
+                        lora: lora_spec.clone(),
+                    },
+                    &geometry,
+                    &payloads,
+                )
+                .unwrap();
+                write_committed_resume(
+                    &resume_dir,
+                    &job,
+                    &peft_receipt,
+                    &ResumeWriteInput {
+                        step: 1,
+                        optimizer_step: 1,
+                        policy_state: PolicyResumeState {
+                            policy_version: "supervised-step-1".to_string(),
+                            accepted_groups: 0,
+                            rejected_groups: 0,
+                            flat_reward_groups: 0,
+                            last_committed_group_ids: vec![],
+                            last_committed_episode_ids: vec![],
+                        },
+                        rng_state: expected_rng.clone(),
+                        metrics: TrainingMetricsSnapshot {
+                            loss: 0.75,
+                            mean_reward: None,
+                            kl_divergence: None,
+                            grad_norm: 0.4,
+                            tokens_processed: 8,
+                        },
+                        optimizer_state_safetensors: expected_opt_bytes.clone(),
+                    },
+                )
+                .unwrap();
+
+                let src = ResumeSource {
+                    peft_dir: peft_dir.clone(),
+                    resume_dir: resume_dir.clone(),
+                };
+                let restored =
+                    restore_supervised_resume_state_with_hook(&model, &job, &src, policy, None)
+                        .unwrap();
+                assert_eq!(restored.start_step, 1);
+                assert_eq!(restored.optimizer.step_count(), 1);
+                assert_eq!(restored.rng.state(), expected_rng);
+                assert_eq!(
+                    restored.last_committed.peft_receipt.adapter_digest,
+                    peft_receipt.adapter_digest
+                );
+                assert_eq!(
+                    restored
+                        .optimizer
+                        .to_safetensors_bytes_with_master_params(&restored.lora)
+                        .unwrap(),
+                    expected_opt_bytes,
+                    "{tag}: restored F32 masters and moments must match committed state bit-for-bit"
+                );
+
+                // AC2: Legacy moment-only checkpoint succeeds for F32 and fails closed for BF16.
+                let legacy_entries: Vec<AdamWMomentEntry> =
+                    decoded_orig.moments.values().cloned().collect();
+                let moment_only_bytes = encode_adamw_state_safetensors(1, &legacy_entries).unwrap();
+                let legacy_resume_dir = tmp.path().join(format!("resume-legacy-{tag}"));
+                write_committed_resume(
+                    &legacy_resume_dir,
+                    &job,
+                    &peft_receipt,
+                    &ResumeWriteInput {
+                        step: 1,
+                        optimizer_step: 1,
+                        policy_state: PolicyResumeState {
+                            policy_version: "supervised-step-1".to_string(),
+                            accepted_groups: 0,
+                            rejected_groups: 0,
+                            flat_reward_groups: 0,
+                            last_committed_group_ids: vec![],
+                            last_committed_episode_ids: vec![],
+                        },
+                        rng_state: expected_rng.clone(),
+                        metrics: TrainingMetricsSnapshot {
+                            loss: 0.75,
+                            mean_reward: None,
+                            kl_divergence: None,
+                            grad_norm: 0.4,
+                            tokens_processed: 8,
+                        },
+                        optimizer_state_safetensors: moment_only_bytes,
+                    },
+                )
+                .unwrap();
+                let legacy_src = ResumeSource {
+                    peft_dir: peft_dir.clone(),
+                    resume_dir: legacy_resume_dir,
+                };
+                let legacy_res = restore_supervised_resume_state_with_hook(
+                    &model,
+                    &job,
+                    &legacy_src,
+                    policy,
+                    None,
+                );
+                if export_dtype == SafetensorsDType::F32 {
+                    assert!(
+                        legacy_res.is_ok(),
+                        "{tag}: legacy F32 moment-only restore must succeed"
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            legacy_res,
+                            Err(QwenTrainingError::Contract(
+                                TrainingContractError::CorruptCheckpoint { .. }
+                            ))
+                        ),
+                        "{tag}: legacy BF16 moment-only restore must fail closed"
+                    );
+                }
+            }
+
+            // AC1: Deterministic post-validation swaps on the BF16 checkpoint.
+            let bf16_peft = tmp.path().join(format!("peft-{label}-bf16"));
+            let bf16_resume = tmp.path().join(format!("resume-{label}-bf16"));
+            let src = ResumeSource {
+                peft_dir: bf16_peft.clone(),
+                resume_dir: bf16_resume.clone(),
+            };
+
+            // 1) Swap optimizer_state.safetensors after validation: only ONE finite moment changes
+            //    at identical length, step, shapes, and lossless F32 masters.
+            let mut swapped_entries: Vec<AdamWMomentEntry> =
+                decoded_orig.moments.values().cloned().collect();
+            swapped_entries[0].m[0] += 0.25;
+            let swapped_opt_bytes = encode_adamw_state_with_master_params_safetensors(
+                1,
+                &swapped_entries,
+                Some(&expected_masters),
+            )
+            .unwrap();
+            assert_eq!(swapped_opt_bytes.len(), expected_opt_bytes.len());
+            let decoded_swapped =
+                decode_adamw_state_safetensors(&swapped_opt_bytes, &shapes, Some(1)).unwrap();
+            assert_eq!(
+                decoded_swapped.master_params.as_ref(),
+                Some(&expected_masters)
+            );
+
+            let opt_path = bf16_resume.join(RESUME_OPTIMIZER_FILENAME);
+            let mut opt_swap_hook = |_bundle: &ValidatedResumeBundle| {
+                fs::write(&opt_path, &swapped_opt_bytes).unwrap();
+            };
+            let opt_swap_err = restore_supervised_resume_state_with_hook(
+                &model,
+                &job,
+                &src,
+                policy,
+                Some(&mut opt_swap_hook),
+            );
+            assert!(
+                matches!(
+                    opt_swap_err,
+                    Err(QwenTrainingError::Contract(
+                        TrainingContractError::CorruptCheckpoint { .. }
+                    ))
+                ),
+                "{label}: post-validation single-moment optimizer swap must fail closed"
+            );
+            fs::write(&opt_path, &expected_opt_bytes).unwrap();
+
+            // 2) Swap adapter_model.safetensors after validation.
+            let weights_path = bf16_peft.join("adapter_model.safetensors");
+            let orig_weights = fs::read(&weights_path).unwrap();
+            let mut swapped_weights = orig_weights.clone();
+            let last = swapped_weights.len() - 1;
+            swapped_weights[last] ^= 0x01;
+            let mut weights_swap_hook = |_bundle: &ValidatedResumeBundle| {
+                fs::write(&weights_path, &swapped_weights).unwrap();
+            };
+            let weights_swap_err = restore_supervised_resume_state_with_hook(
+                &model,
+                &job,
+                &src,
+                policy,
+                Some(&mut weights_swap_hook),
+            );
+            assert!(
+                matches!(
+                    weights_swap_err,
+                    Err(QwenTrainingError::Contract(
+                        TrainingContractError::ConflictingAdapterDigest { .. }
+                    ))
+                ),
+                "{label}: post-validation adapter weights swap must fail closed"
+            );
+            fs::write(&weights_path, &orig_weights).unwrap();
+
+            // 3) Swap adapter_config.json after validation.
+            let config_path = bf16_peft.join("adapter_config.json");
+            let orig_config = fs::read(&config_path).unwrap();
+            let mut swapped_config = orig_config.clone();
+            swapped_config.push(b'\n');
+            let mut config_swap_hook = |_bundle: &ValidatedResumeBundle| {
+                fs::write(&config_path, &swapped_config).unwrap();
+            };
+            let config_swap_err = restore_supervised_resume_state_with_hook(
+                &model,
+                &job,
+                &src,
+                policy,
+                Some(&mut config_swap_hook),
+            );
+            assert!(
+                matches!(
+                    config_swap_err,
+                    Err(QwenTrainingError::Contract(
+                        TrainingContractError::ConflictingAdapterDigest { .. }
+                    ))
+                ),
+                "{label}: post-validation adapter config swap must fail closed"
+            );
+            fs::write(&config_path, &orig_config).unwrap();
+
+            // 4) Serving adapter consumption verifies exact bytes and identity.
+            let validated =
+                validate_qwen_peft_dir_for_geometry(&bf16_peft, &geometry, &cfg_sha).unwrap();
+            let serving_weights =
+                Weights::from_validated_qwen_adapter(&validated, &Device::Cpu).unwrap();
+            assert!(!serving_weights.is_empty());
+
+            fs::write(&weights_path, &swapped_weights).unwrap();
+            assert!(
+                Weights::from_validated_qwen_adapter(&validated, &Device::Cpu).is_err(),
+                "{label}: serving adapter load must refuse swapped adapter_model.safetensors"
+            );
+            fs::write(&weights_path, &orig_weights).unwrap();
+
+            fs::write(&config_path, &swapped_config).unwrap();
+            assert!(
+                Weights::from_validated_qwen_adapter(&validated, &Device::Cpu).is_err(),
+                "{label}: serving adapter load must refuse swapped adapter_config.json"
+            );
+            fs::write(&config_path, &orig_config).unwrap();
+
+            let mut bad_identity = validated.clone();
+            bad_identity.identity.adapter_digest = format!("sha256:{}", hex_sha('0'));
+            assert!(
+                Weights::from_validated_qwen_adapter(&bad_identity, &Device::Cpu).is_err(),
+                "{label}: serving adapter load must refuse mismatched identity"
+            );
+        }
     }
 
     // ---------------------------------------------------------------------------------------------

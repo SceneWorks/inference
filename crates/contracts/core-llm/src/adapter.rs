@@ -1428,6 +1428,77 @@ pub struct ValidatedLlmAdapter<G = QwenAdapterGeometry, P = QwenLoraProjection> 
     pub projections: Vec<ResolvedLoraProjection<P>>,
 }
 
+fn read_non_symlink_adapter_bytes(path: &Path) -> Result<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        Error::Load(format!(
+            "adapter file `{}` is missing or unreadable: {e}",
+            path.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(Error::Load(format!(
+            "adapter file `{}` must not be a symlink",
+            path.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Err(Error::Load(format!(
+            "adapter path `{}` is not a regular file",
+            path.display()
+        )));
+    }
+    std::fs::read(path).map_err(|e| {
+        Error::Load(format!(
+            "failed to read adapter file `{}`: {e}",
+            path.display()
+        ))
+    })
+}
+
+/// Read `validated.weights_path` into memory while verifying that neither `config_path` nor
+/// `weights_path` is a symlink and that the exact consumed bytes still match
+/// `validated.identity.{config_sha256, weights_sha256, adapter_digest}`.
+pub fn read_verified_adapter_weights_bytes<G, P>(
+    validated: &ValidatedLlmAdapter<G, P>,
+) -> Result<Vec<u8>> {
+    let config_bytes = read_non_symlink_adapter_bytes(&validated.config_path)?;
+    let actual_config_sha = format!("{:x}", Sha256::digest(&config_bytes));
+    let expected_config_sha =
+        normalize_sha256_hex(&validated.identity.config_sha256, "identity.config_sha256")?;
+    if actual_config_sha != expected_config_sha {
+        return Err(Error::Load(format!(
+            "adapter config `{}` changed after validation: expected SHA-256 `{expected_config_sha}`, got `{actual_config_sha}`",
+            validated.config_path.display()
+        )));
+    }
+
+    let weights_bytes = read_non_symlink_adapter_bytes(&validated.weights_path)?;
+    let actual_weights_sha = format!("{:x}", Sha256::digest(&weights_bytes));
+    let expected_weights_sha = normalize_sha256_hex(
+        &validated.identity.weights_sha256,
+        "identity.weights_sha256",
+    )?;
+    if actual_weights_sha != expected_weights_sha {
+        return Err(Error::Load(format!(
+            "adapter weights `{}` changed after validation: expected SHA-256 `{expected_weights_sha}`, got `{actual_weights_sha}`",
+            validated.weights_path.display()
+        )));
+    }
+
+    let actual_digest = canonical_adapter_digest(&actual_config_sha, &actual_weights_sha)?;
+    let expected_digest = normalize_sha256_ref(
+        &validated.identity.adapter_digest,
+        "identity.adapter_digest",
+    )?;
+    if actual_digest != expected_digest {
+        return Err(Error::Load(format!(
+            "adapter digest mismatch at consumption: expected `{expected_digest}`, got `{actual_digest}`"
+        )));
+    }
+
+    Ok(weights_bytes)
+}
+
 /// Inspect ONLY the binary header and tensor table of a `.safetensors` file without reading
 /// tensor payload bytes into memory.
 pub fn inspect_safetensors_header(path: &Path) -> Result<SafetensorsHeader> {

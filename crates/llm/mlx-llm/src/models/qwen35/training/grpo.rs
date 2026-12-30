@@ -7,14 +7,15 @@ use std::fs;
 use std::path::Path;
 
 use core_llm::training::{
-    checkpoint_artifact_dirs, next_grpo_policy_version, read_and_validate_resume, sha256_bytes_hex,
-    validate_grpo_job_and_bundle, validate_grpo_job_spec, validate_grpo_resume_invariants,
-    verify_resume_peft_binding, write_cancelled_resume_unique, write_committed_resume,
-    CommittedResumeReceipt, GrpoGroupEligibility, GrpoGroupStepRecord, GrpoJobOptions,
-    GrpoJobReport, GrpoJobStatus, GrpoProvenanceAccumulator, GrpoProvenanceReport,
-    GrpoResourceProvenance, NativeTrainingJobSpec, PeftExportConfig, PeftExportReceipt,
-    PolicyIdentity, PolicyResumeState, ResumeWriteInput, RngResumeState, RolloutInterchangeBundle,
-    TrainingContractError, TrainingMetricsSnapshot, TrainingRngCursor, RESUME_OPTIMIZER_FILENAME,
+    checkpoint_artifact_dirs, next_grpo_policy_version, read_and_validate_resume,
+    read_committed_optimizer_bytes, sha256_bytes_hex, validate_grpo_job_and_bundle,
+    validate_grpo_job_spec, validate_grpo_resume_invariants, verify_resume_peft_binding,
+    write_cancelled_resume_unique, write_committed_resume, CommittedResumeReceipt,
+    GrpoGroupEligibility, GrpoGroupStepRecord, GrpoJobOptions, GrpoJobReport, GrpoJobStatus,
+    GrpoProvenanceAccumulator, GrpoProvenanceReport, GrpoResourceProvenance, NativeTrainingJobSpec,
+    PeftExportConfig, PeftExportReceipt, PolicyIdentity, PolicyResumeState, ResumeWriteInput,
+    RngResumeState, RolloutInterchangeBundle, TrainingContractError, TrainingMetricsSnapshot,
+    TrainingRngCursor, RESUME_OPTIMIZER_FILENAME,
 };
 use mlx_layers::exec_policy::MlxExecPolicy;
 use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
@@ -313,12 +314,7 @@ where
         let peft_receipt = verify_resume_peft_binding(&src.peft_dir, &bundle)?;
         validate_grpo_resume_invariants(&bundle, job, &options.initial_policy_version)?;
         let opt_path = src.resume_dir.join(RESUME_OPTIMIZER_FILENAME);
-        let opt_bytes = fs::read(&opt_path).map_err(|e| {
-            QwenTrainingError::Contract(TrainingContractError::Io {
-                path: opt_path.display().to_string(),
-                reason: e.to_string(),
-            })
-        })?;
+        let opt_bytes = read_committed_optimizer_bytes(&bundle)?;
         let optimizer_state_sha256 = sha256_bytes_hex(&opt_bytes);
         let (params, optimizer) = restore_lora_params_and_optimizer_from_resume(
             session,

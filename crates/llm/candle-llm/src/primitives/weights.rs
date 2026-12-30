@@ -208,6 +208,33 @@ impl Weights {
         Ok(weights)
     }
 
+    /// Load every tensor directly from an in-memory `.safetensors` buffer onto `device` so
+    /// callers can authenticate the exact consumed bytes before decoding tensors.
+    pub fn from_safetensors_bytes(bytes: &[u8], device: &Device) -> Result<Self> {
+        check_load_canceled()?;
+        let tensors = candle_core::safetensors::load_buffer(bytes, device)?;
+        Ok(Self::from_map(tensors, device.clone()))
+    }
+
+    /// Authenticate a validated PEFT LoRA adapter's config and weights on disk against its
+    /// recorded SHA-256 identity and load tensors directly from the verified bytes.
+    pub fn from_validated_qwen_adapter(
+        validated: &core_llm::adapter::ValidatedLlmAdapter,
+        device: &Device,
+    ) -> Result<Self> {
+        check_load_canceled()?;
+        let bytes = core_llm::adapter::read_verified_adapter_weights_bytes(validated)
+            .map_err(|e| Error::Msg(e.to_string()))?;
+        let weights = Self::from_safetensors_bytes(&bytes, device)?;
+        #[cfg(feature = "model-inference-proof")]
+        crate::model_input_proof::record_reader_paths(
+            "candle-llm::primitives::Weights::from_validated_qwen_adapter",
+            crate::model_input_proof::InputRole::ModelWeights,
+            &[validated.weights_path.as_path()],
+        );
+        Ok(weights)
+    }
+
     /// Load one shard onto the host with [`Weights::from_dir`]'s placement rules — a ModelOpt
     /// NVFP4 triple as raw bytes (E4M3 scales as U8 codes). The ModelOpt converter reads shards
     /// through this (SW-7099).

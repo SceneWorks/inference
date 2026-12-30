@@ -9,18 +9,21 @@ use std::path::Path;
 use std::rc::Rc;
 
 use core_llm::adapter::{
-    inspect_safetensors_header, validate_qwen_peft_dir_for_geometry, SafetensorsDType,
+    inspect_safetensors_header_bytes, read_verified_adapter_weights_bytes,
+    validate_qwen_peft_dir_for_geometry, SafetensorsDType,
 };
 use core_llm::training::{
     checkpoint_artifact_dirs, decode_adamw_state_safetensors, encode_adamw_state_safetensors,
-    encode_adamw_state_with_master_params_safetensors, read_and_validate_resume, sha256_bytes_hex,
-    validate_supervised_resume_invariants, verify_master_matches_peft_values,
-    verify_resume_peft_binding, write_cancelled_resume_unique, write_committed_resume,
-    AdamWMomentEntry, CommittedResumeReceipt, NativeTrainingJobSpec, OptimizerSpec,
-    PeftExportConfig, PeftExportReceipt, PolicyResumeState, ResumeWriteInput, RngResumeState,
-    SupervisedDatasetBundle, SupervisedJobOptions, SupervisedJobPlan, SupervisedJobReport,
-    SupervisedJobStatus, SupervisedStepRecord, TrainingContractError, TrainingMetricsSnapshot,
-    TrainingRngCursor, ValidatedSupervisedSequence, RESUME_OPTIMIZER_FILENAME,
+    encode_adamw_state_with_master_params_safetensors, read_and_validate_resume,
+    read_committed_optimizer_bytes, read_committed_peft_weights_bytes, sha256_bytes_hex,
+    validate_supervised_resume_invariants, verify_committed_optimizer_bytes,
+    verify_master_matches_peft_values, verify_resume_peft_binding, write_cancelled_resume_unique,
+    write_committed_resume, AdamWMomentEntry, CommittedResumeReceipt, NativeTrainingJobSpec,
+    OptimizerSpec, PeftExportConfig, PeftExportReceipt, PolicyResumeState, ResumeWriteInput,
+    RngResumeState, SupervisedDatasetBundle, SupervisedJobOptions, SupervisedJobPlan,
+    SupervisedJobReport, SupervisedJobStatus, SupervisedStepRecord, TrainingContractError,
+    TrainingMetricsSnapshot, TrainingRngCursor, ValidatedSupervisedSequence,
+    RESUME_OPTIMIZER_FILENAME,
 };
 use mlx_layers::exec_policy::MlxExecPolicy;
 use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
@@ -426,26 +429,14 @@ pub(super) fn restore_lora_params_and_optimizer_from_resume(
     bundle: &core_llm::training::ValidatedResumeBundle,
 ) -> Result<(QwenLoraParams, MlxAdamW), QwenTrainingError> {
     let plan = session.targets();
-    if bundle
-        .manifest
-        .files
-        .get(RESUME_OPTIMIZER_FILENAME)
-        .is_none_or(|file| {
-            file.size_bytes != opt_bytes.len() as u64 || file.sha256 != sha256_bytes_hex(opt_bytes)
-        })
-    {
-        return Err(TrainingContractError::CorruptCheckpoint {
-            path: opt_path.display().to_string(),
-            reason: "optimizer changed after committed resume validation".into(),
-        }
-        .into());
-    }
+    verify_committed_optimizer_bytes(bundle, opt_path, opt_bytes)?;
     let expected_step = bundle.state.optimizer_step;
     let mut params = session.resume_params(peft_dir, &bundle.state.adapter_digest)?;
     let (optimizer, master_params) =
         MlxAdamW::from_safetensors_bytes_with_master_params(plan, spec, opt_bytes, expected_step)?;
     let weights_path = peft_dir.join("adapter_model.safetensors");
-    let peft_header = inspect_safetensors_header(&weights_path).map_err(|e| {
+    let (weights_bytes, _receipt) = read_committed_peft_weights_bytes(bundle, peft_dir)?;
+    let peft_header = inspect_safetensors_header_bytes(&weights_bytes).map_err(|e| {
         QwenTrainingError::Contract(TrainingContractError::CorruptCheckpoint {
             path: weights_path.display().to_string(),
             reason: format!("failed to inspect PEFT adapter safetensors header: {e}"),
@@ -513,6 +504,14 @@ pub fn load_lora_params_from_peft_dir(
     plan: &QwenLoraTargetPlan,
     peft_dir: &Path,
 ) -> Result<QwenLoraParams, QwenTrainingError> {
+    load_lora_params_from_peft_dir_with_digest(plan, peft_dir, None)
+}
+
+pub(super) fn load_lora_params_from_peft_dir_with_digest(
+    plan: &QwenLoraTargetPlan,
+    peft_dir: &Path,
+    expected_digest: Option<&str>,
+) -> Result<QwenLoraParams, QwenTrainingError> {
     let dummy_base_sha = "0".repeat(64);
     let validated = validate_qwen_peft_dir_for_geometry(peft_dir, &plan.geometry, &dummy_base_sha)
         .map_err(|e| {
@@ -521,6 +520,21 @@ pub fn load_lora_params_from_peft_dir(
                 reason: format!("PEFT adapter directory validation failed: {e}"),
             })
         })?;
+    if let Some(expected) = expected_digest {
+        if validated.identity.adapter_digest != expected {
+            return Err(TrainingContractError::ConflictingAdapterDigest {
+                expected: expected.to_string(),
+                found: validated.identity.adapter_digest.clone(),
+            }
+            .into());
+        }
+    }
+    let _verified = read_verified_adapter_weights_bytes(&validated).map_err(|e| {
+        QwenTrainingError::Contract(TrainingContractError::CorruptCheckpoint {
+            path: peft_dir.display().to_string(),
+            reason: format!("PEFT adapter changed after validation: {e}"),
+        })
+    })?;
     load_validated_params(
         plan,
         &validated,
@@ -884,12 +898,7 @@ pub(super) fn run_session(
             let peft_receipt = verify_resume_peft_binding(&src.peft_dir, &bundle)?;
             validate_supervised_resume_invariants(&bundle, job)?;
             let opt_path = src.resume_dir.join(RESUME_OPTIMIZER_FILENAME);
-            let opt_bytes = fs::read(&opt_path).map_err(|e| {
-                QwenTrainingError::Contract(TrainingContractError::Io {
-                    path: opt_path.display().to_string(),
-                    reason: e.to_string(),
-                })
-            })?;
+            let opt_bytes = read_committed_optimizer_bytes(&bundle)?;
             let optimizer_state_sha256 = sha256_bytes_hex(&opt_bytes);
             let (params, optimizer) = restore_lora_params_and_optimizer_from_resume(
                 session,
@@ -1278,7 +1287,10 @@ fn record_cancelled_marker(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_llm::adapter::{LlmAdapterSpec, QwenAdapterGeometry, QwenLayerKind, SafetensorsDType};
+    use core_llm::adapter::{
+        inspect_safetensors_header, LlmAdapterSpec, QwenAdapterGeometry, QwenLayerKind,
+        SafetensorsDType,
+    };
     use core_llm::training::{
         sha256_file_hex, write_cancelled_resume, CheckpointStatus, DataPermissionBinding,
         DatasetSplitKind, LoraTrainingSpec, ResumeSource, ResumeState, SupervisedExample,
@@ -1969,6 +1981,183 @@ mod tests {
             assert_eq!(st1.optimizer_step, 1);
             assert_eq!(st1.rng_state.step_cursor, 1);
             assert_eq!(st1.rng_state.seed, job.seed);
+        });
+    }
+
+    #[test]
+    fn mlx_shared_integrity_refuses_post_validation_optimizer_and_adapter_swaps() {
+        crate::primitives::kv_cache::testing::on_cpu(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let geom = tiny_geometry();
+            let lora = LoraTrainingSpec {
+                rank: 2,
+                alpha: 4.0,
+                use_rslora: false,
+                target_modules: vec!["o_proj".to_string()],
+                target_parameters: vec![],
+                rank_pattern: BTreeMap::new(),
+                alpha_pattern: BTreeMap::new(),
+                init_seed: 11,
+            };
+            let plan =
+                QwenLoraTargetPlan::resolve(TrainingBaseFamily::Qwen38Dense, &lora, &geom).unwrap();
+            let job = NativeTrainingJobSpec {
+                schema_version: NATIVE_TRAINING_JOB_SCHEMA_VERSION.to_string(),
+                job_id: "mlx-post-validation-swap".to_string(),
+                objective: TrainingObjectiveKind::SupervisedLora,
+                base: TrainingBaseSpec {
+                    family: TrainingBaseFamily::Qwen38Dense,
+                    repo_id: "proof/qwen38".to_string(),
+                    revision: "rev-1".to_string(),
+                    config_sha256: hex_sha('c'),
+                    build_dtype: "bf16".to_string(),
+                    proof_base: true,
+                },
+                lora: lora.clone(),
+                template: sample_template(),
+                dataset_digest: hex_sha('a'),
+                interchange_schema_version: ROLLOUT_INTERCHANGE_SCHEMA_VERSION.to_string(),
+                producer_revision: "rev-1".to_string(),
+                optimizer: sample_optimizer(),
+                grpo: None,
+                seed: 42,
+                max_steps: 3,
+                max_seq_len: 8,
+                memory_budget_bytes: 16u64 << 30,
+            };
+
+            let peft_dir = tmp.path().join("peft-step1");
+            let mut params = plan.init_params(Dtype::Float32).unwrap();
+            let mut grads = HashMap::new();
+            for entry in plan.entries() {
+                grads.insert(
+                    Rc::clone(&entry.lora_a_key),
+                    Array::from_slice(
+                        &vec![0.25f32; entry.packed_rank * entry.in_features],
+                        &entry.lora_a_shape(),
+                    ),
+                );
+                grads.insert(
+                    Rc::clone(&entry.lora_b_key),
+                    Array::from_slice(
+                        &vec![-0.125f32; entry.out_features * entry.packed_rank],
+                        &entry.lora_b_shape(),
+                    ),
+                );
+            }
+            let mut opt = MlxAdamW::new(&plan, job.optimizer.clone()).unwrap();
+            opt.apply_step(&plan, &mut params, &grads).unwrap();
+
+            let payloads = plan
+                .export_peft_payloads(&params, SafetensorsDType::BF16)
+                .unwrap();
+            let peft_receipt = write_peft_adapter(
+                &peft_dir,
+                &PeftExportConfig {
+                    base_family: TrainingBaseFamily::Qwen38Dense,
+                    base_model_name_or_path: "proof/qwen38".to_string(),
+                    base_revision: Some("rev-1".to_string()),
+                    lora: lora.clone(),
+                },
+                &geom,
+                &payloads,
+            )
+            .unwrap();
+            let opt_bytes = opt
+                .to_safetensors_bytes_with_master_params(&plan, &params)
+                .unwrap();
+            let mut rng_step1 = TrainingRngCursor::new(job.seed);
+            rng_step1.set_step_cursor(1);
+            let resume_dir = tmp.path().join("resume-step1");
+            write_committed_resume(
+                &resume_dir,
+                &job,
+                &peft_receipt,
+                &ResumeWriteInput {
+                    step: 1,
+                    optimizer_step: 1,
+                    policy_state: PolicyResumeState {
+                        policy_version: "supervised-step-1".to_string(),
+                        accepted_groups: 0,
+                        rejected_groups: 0,
+                        flat_reward_groups: 0,
+                        last_committed_group_ids: vec![],
+                        last_committed_episode_ids: vec![],
+                    },
+                    rng_state: rng_step1.state(),
+                    metrics: TrainingMetricsSnapshot {
+                        loss: 0.75,
+                        mean_reward: None,
+                        kl_divergence: None,
+                        grad_norm: 0.5,
+                        tokens_processed: 4,
+                    },
+                    optimizer_state_safetensors: opt_bytes.clone(),
+                },
+            )
+            .unwrap();
+
+            let bundle = read_and_validate_resume(&resume_dir, &job).unwrap();
+            let mut shapes = BTreeMap::new();
+            for entry in plan.entries() {
+                shapes.insert(
+                    entry.lora_a_key.to_string(),
+                    vec![entry.packed_rank, entry.in_features],
+                );
+                shapes.insert(
+                    entry.lora_b_key.to_string(),
+                    vec![entry.out_features, entry.packed_rank],
+                );
+            }
+            let decoded = decode_adamw_state_safetensors(&opt_bytes, &shapes, Some(1)).unwrap();
+            let mut swapped_entries: Vec<AdamWMomentEntry> =
+                decoded.moments.values().cloned().collect();
+            swapped_entries[0].m[0] += 0.25;
+            let swapped_opt_bytes = encode_adamw_state_with_master_params_safetensors(
+                1,
+                &swapped_entries,
+                decoded.master_params.as_ref(),
+            )
+            .unwrap();
+            assert_eq!(swapped_opt_bytes.len(), opt_bytes.len());
+            assert!(matches!(
+                verify_committed_optimizer_bytes(
+                    &bundle,
+                    &resume_dir.join(RESUME_OPTIMIZER_FILENAME),
+                    &swapped_opt_bytes
+                ),
+                Err(TrainingContractError::CorruptCheckpoint { .. })
+            ));
+
+            // Digest-bound PEFT load succeeds on matching digest and fails on mismatched digest.
+            assert!(load_lora_params_from_peft_dir_with_digest(
+                &plan,
+                &peft_dir,
+                Some(&bundle.state.adapter_digest),
+            )
+            .is_ok());
+            assert!(matches!(
+                load_lora_params_from_peft_dir_with_digest(
+                    &plan,
+                    &peft_dir,
+                    Some(&format!("sha256:{}", hex_sha('0'))),
+                ),
+                Err(QwenTrainingError::Contract(
+                    TrainingContractError::ConflictingAdapterDigest { .. }
+                ))
+            ));
+
+            // Post-validation PEFT swap is refused by shared committed-PEFT byte check.
+            let config_path = peft_dir.join("adapter_config.json");
+            let orig_cfg = fs::read(&config_path).unwrap();
+            let mut swapped_cfg = orig_cfg.clone();
+            swapped_cfg.push(b'\n');
+            fs::write(&config_path, &swapped_cfg).unwrap();
+            assert!(matches!(
+                read_committed_peft_weights_bytes(&bundle, &peft_dir),
+                Err(TrainingContractError::ConflictingAdapterDigest { .. })
+            ));
+            fs::write(&config_path, &orig_cfg).unwrap();
         });
     }
 
