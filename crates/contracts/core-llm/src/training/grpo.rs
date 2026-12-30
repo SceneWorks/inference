@@ -15,9 +15,84 @@ use super::sampling::build_grpo_filtered_support_plan;
 use super::{normalize_sha256_hex, require_non_empty, TrainingContractError};
 
 /// Symmetric clamp applied to `log_p_new - log_p_old` and `log_p_ref - log_p_new` inside
-/// differentiable tensor GRPO objectives so `exp(...)` never overflows `f32` (`exp(20) ~ 4.85e8`
+/// scalar, MLX, and Candle GRPO objectives so `exp(...)` never overflows `f32` (`exp(20) ~ 4.85e8`
 /// is orders of magnitude outside any valid PPO/GRPO clip bound).
 pub const GRPO_LOG_RATIO_CLAMP: f64 = 20.0;
+
+/// Single canonical numerical guard result for a GRPO log-probability difference
+/// (`cur - old` or `ref - cur`).
+///
+/// Defined once here and matched in both value and derivative by scalar, MLX, and Candle GRPO
+/// objectives:
+/// - `|delta| <= GRPO_LOG_RATIO_CLAMP`: `guarded_delta = delta`, `activated = false`,
+///   `derivative = 1.0`.
+/// - `delta > GRPO_LOG_RATIO_CLAMP`: `guarded_delta = +GRPO_LOG_RATIO_CLAMP`,
+///   `activated = true`, `derivative = 0.0`.
+/// - `delta < -GRPO_LOG_RATIO_CLAMP`: `guarded_delta = -GRPO_LOG_RATIO_CLAMP`,
+///   `activated = true`, `derivative = 0.0`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GrpoLogDeltaGuard {
+    pub guarded_delta: f64,
+    pub activated: bool,
+    pub derivative: f64,
+}
+
+/// Apply the single canonical `±GRPO_LOG_RATIO_CLAMP` numerical guard to a finite log-probability
+/// difference.
+pub fn guard_grpo_log_delta(delta: f64) -> Result<GrpoLogDeltaGuard, TrainingContractError> {
+    if !delta.is_finite() {
+        return Err(TrainingContractError::InvalidField {
+            field: "grpo_log_delta".to_string(),
+            reason: format!("log-probability difference must be finite, got {delta}"),
+        });
+    }
+    if delta > GRPO_LOG_RATIO_CLAMP {
+        Ok(GrpoLogDeltaGuard {
+            guarded_delta: GRPO_LOG_RATIO_CLAMP,
+            activated: true,
+            derivative: 0.0,
+        })
+    } else if delta < -GRPO_LOG_RATIO_CLAMP {
+        Ok(GrpoLogDeltaGuard {
+            guarded_delta: -GRPO_LOG_RATIO_CLAMP,
+            activated: true,
+            derivative: 0.0,
+        })
+    } else {
+        Ok(GrpoLogDeltaGuard {
+            guarded_delta: delta,
+            activated: false,
+            derivative: 1.0,
+        })
+    }
+}
+
+/// Visible counts of active masked tokens where the canonical `±GRPO_LOG_RATIO_CLAMP` numerical
+/// guard activated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrpoNumericalGuardActivations {
+    /// Active tokens where `|log_p_cur - log_p_old| > GRPO_LOG_RATIO_CLAMP`.
+    pub log_ratio: usize,
+    /// Active tokens where `kl_beta > 0` and `|log_p_ref - log_p_cur| > GRPO_LOG_RATIO_CLAMP`.
+    pub kl_delta: usize,
+}
+
+impl GrpoNumericalGuardActivations {
+    /// Total guard activations across both importance ratios and k3 KL deltas.
+    #[inline]
+    pub const fn total(&self) -> usize {
+        self.log_ratio.saturating_add(self.kl_delta)
+    }
+
+    /// Component-wise saturating addition for accumulating across chunks/turns.
+    #[inline]
+    pub const fn saturating_add(self, other: Self) -> Self {
+        Self {
+            log_ratio: self.log_ratio.saturating_add(other.log_ratio),
+            kl_delta: self.kl_delta.saturating_add(other.kl_delta),
+        }
+    }
+}
 
 /// Validation knobs for admitting one GRPO rollout group.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -353,8 +428,8 @@ pub fn compute_group_advantages(
     }
 }
 
-/// Importance sampling ratio `exp(current_logprob - behavior_logprob)` with finiteness and
-/// log-probability domain guards.
+/// Guarded importance sampling ratio `exp(guard_grpo_log_delta(current_logprob - behavior_logprob))`
+/// with finiteness and log-probability domain guards.
 pub fn importance_ratio(
     current_logprob: f64,
     behavior_logprob: f64,
@@ -371,7 +446,8 @@ pub fn importance_ratio(
             reason: format!("must be finite and <= 0.0, got {behavior_logprob}"),
         });
     }
-    let ratio = (current_logprob - behavior_logprob).exp();
+    let guard = guard_grpo_log_delta(current_logprob - behavior_logprob)?;
+    let ratio = guard.guarded_delta.exp();
     if !ratio.is_finite() {
         return Err(TrainingContractError::InvalidField {
             field: "importance_ratio".to_string(),
@@ -383,7 +459,7 @@ pub fn importance_ratio(
     Ok(ratio)
 }
 
-/// Per-token clipped GRPO/PPO surrogate objective terms.
+/// Per-token clipped GRPO/PPO surrogate objective terms under the canonical guarded contract.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GrpoTokenObjective {
     pub ratio: f64,
@@ -391,10 +467,12 @@ pub struct GrpoTokenObjective {
     pub surrogate: f64,
     pub loss: f64,
     pub was_clipped: bool,
+    pub log_ratio_guard_activated: bool,
+    pub d_loss_d_current_logprob: f64,
 }
 
 /// Compute the per-token PPO/GRPO clipped surrogate objective with asymmetric clip bounds
-/// `[1 - clip_eps_low, 1 + clip_eps_high]`.
+/// `[1 - clip_eps_low, 1 + clip_eps_high]` under the canonical [`guard_grpo_log_delta`] contract.
 pub fn clipped_surrogate_token_objective(
     current_logprob: f64,
     behavior_logprob: f64,
@@ -402,6 +480,18 @@ pub fn clipped_surrogate_token_objective(
     clip_eps_low: f64,
     clip_eps_high: f64,
 ) -> Result<GrpoTokenObjective, TrainingContractError> {
+    if !current_logprob.is_finite() || current_logprob > 0.0 {
+        return Err(TrainingContractError::InvalidField {
+            field: "current_logprob".to_string(),
+            reason: format!("must be finite and <= 0.0, got {current_logprob}"),
+        });
+    }
+    if !behavior_logprob.is_finite() || behavior_logprob > 0.0 {
+        return Err(TrainingContractError::InvalidField {
+            field: "behavior_logprob".to_string(),
+            reason: format!("must be finite and <= 0.0, got {behavior_logprob}"),
+        });
+    }
     if !advantage.is_finite() {
         return Err(TrainingContractError::InvalidField {
             field: "advantage".to_string(),
@@ -420,8 +510,12 @@ pub fn clipped_surrogate_token_objective(
             reason: format!("must be finite and > 0, got {clip_eps_high}"),
         });
     }
-    let ratio = importance_ratio(current_logprob, behavior_logprob)?;
-    let clipped_ratio = ratio.clamp(1.0 - clip_eps_low, 1.0 + clip_eps_high);
+    let guard = guard_grpo_log_delta(current_logprob - behavior_logprob)?;
+    let ratio = guard.guarded_delta.exp();
+    let lo = 1.0 - clip_eps_low;
+    let hi = 1.0 + clip_eps_high;
+    let clipped_ratio = ratio.clamp(lo, hi);
+    let was_clipped = (advantage > 0.0 && ratio > hi) || (advantage < 0.0 && ratio < lo);
     let unclipped = ratio * advantage;
     let clipped = clipped_ratio * advantage;
     if !unclipped.is_finite() || !clipped.is_finite() {
@@ -432,9 +526,14 @@ pub fn clipped_surrogate_token_objective(
             ),
         });
     }
-    let surrogate = unclipped.min(clipped);
+    let surrogate = if was_clipped { clipped } else { unclipped };
     let loss = -surrogate;
-    if !surrogate.is_finite() || !loss.is_finite() {
+    let d_loss_d_current_logprob = if was_clipped {
+        0.0
+    } else {
+        -advantage * ratio * guard.derivative
+    };
+    if !surrogate.is_finite() || !loss.is_finite() || !d_loss_d_current_logprob.is_finite() {
         return Err(TrainingContractError::InvalidField {
             field: "loss".to_string(),
             reason: format!("token surrogate/loss is non-finite ({surrogate}/{loss})"),
@@ -445,15 +544,26 @@ pub fn clipped_surrogate_token_objective(
         clipped_ratio,
         surrogate,
         loss,
-        was_clipped: clipped < unclipped,
+        was_clipped,
+        log_ratio_guard_activated: guard.activated,
+        d_loss_d_current_logprob,
     })
 }
 
-/// Unbiased non-negative Schulman k3 KL penalty approximation `exp(ref - cur) - (ref - cur) - 1`.
-pub fn kl_penalty_approx(
+/// Guarded Schulman k3 KL evaluation with visible activation flag and exact analytical derivative.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GrpoKlEvaluation {
+    pub kl: f64,
+    pub guard_activated: bool,
+    pub d_kl_d_current_logprob: f64,
+}
+
+/// Guarded non-negative Schulman k3 KL penalty approximation `exp(g) - g - 1` where
+/// `g = guard_grpo_log_delta(ref_logprob - current_logprob)`.
+pub fn kl_penalty_approx_guarded(
     current_logprob: f64,
     ref_logprob: f64,
-) -> Result<f64, TrainingContractError> {
+) -> Result<GrpoKlEvaluation, TrainingContractError> {
     if !current_logprob.is_finite() || current_logprob > 0.0 {
         return Err(TrainingContractError::InvalidField {
             field: "current_logprob".to_string(),
@@ -466,16 +576,31 @@ pub fn kl_penalty_approx(
             reason: format!("must be finite and <= 0.0, got {ref_logprob}"),
         });
     }
-    let delta = ref_logprob - current_logprob;
-    let kl = delta.exp() - delta - 1.0;
-    if !kl.is_finite() {
+    let guard = guard_grpo_log_delta(ref_logprob - current_logprob)?;
+    let exp_delta = guard.guarded_delta.exp();
+    let kl = exp_delta - guard.guarded_delta - 1.0;
+    let d_kl_d_current_logprob = (1.0 - exp_delta) * guard.derivative;
+    if !kl.is_finite() || !d_kl_d_current_logprob.is_finite() {
         return Err(TrainingContractError::InvalidField {
             field: "kl_penalty_approx".to_string(),
             reason: "KL estimator overflowed to non-finite value".to_string(),
         });
     }
     // Guard against tiny negative rounding noise near delta == 0.
-    Ok(kl.max(0.0))
+    Ok(GrpoKlEvaluation {
+        kl: kl.max(0.0),
+        guard_activated: guard.activated,
+        d_kl_d_current_logprob,
+    })
+}
+
+/// Unbiased non-negative Schulman k3 KL penalty approximation `exp(ref - cur) - (ref - cur) - 1`
+/// under the canonical [`guard_grpo_log_delta`] contract.
+pub fn kl_penalty_approx(
+    current_logprob: f64,
+    ref_logprob: f64,
+) -> Result<f64, TrainingContractError> {
+    Ok(kl_penalty_approx_guarded(current_logprob, ref_logprob)?.kl)
 }
 
 /// Hyperparameters for [`grpo_sequence_loss`].
@@ -494,10 +619,17 @@ pub struct GrpoSequenceLossSummary {
     pub mean_kl: f64,
     pub clipped_fraction: f64,
     pub trainable_tokens: usize,
+    #[serde(default)]
+    pub numerical_guard_activations: GrpoNumericalGuardActivations,
 }
 
 /// Compute mean masked GRPO loss over sampled tokens, optionally adding `kl_beta * k3_kl`.
 /// `sampled_action_mask` aligns 1-to-1 with `current_logprobs` and `behavior_logprobs`.
+///
+/// - Required (`mask == 1`) zero-support actions (`-inf` log-probability) are refused with
+///   [`TrainingContractError::GrpoZeroSupportAction`].
+/// - Masked-out (`mask == 0`) actions are ignored even if their log-probability is `-inf`.
+/// - When `params.kl_beta == 0.0`, `ref_logprobs` is unused and never blocks an eligible action.
 pub fn grpo_sequence_loss(
     current_logprobs: &[f64],
     behavior_logprobs: &[f64],
@@ -542,6 +674,7 @@ pub fn grpo_sequence_loss(
     let mut kl_sum = 0.0;
     let mut clipped_count = 0usize;
     let mut trainable_tokens = 0usize;
+    let mut guard_activations = GrpoNumericalGuardActivations::default();
 
     for i in 0..len {
         match sampled_action_mask[i] {
@@ -554,9 +687,29 @@ pub fn grpo_sequence_loss(
                 });
             }
         }
+        let cur_lp = current_logprobs[i];
+        let old_lp = behavior_logprobs[i];
+        if cur_lp == f64::NEG_INFINITY {
+            return Err(TrainingContractError::GrpoZeroSupportAction {
+                distribution: "current".to_string(),
+                step: i,
+                token_id: None,
+                reason: "required action has zero probability (-inf logprob) under current policy"
+                    .to_string(),
+            });
+        }
+        if old_lp == f64::NEG_INFINITY {
+            return Err(TrainingContractError::GrpoZeroSupportAction {
+                distribution: "behavior".to_string(),
+                step: i,
+                token_id: None,
+                reason: "required action has zero probability (-inf logprob) under behavior policy"
+                    .to_string(),
+            });
+        }
         let tok = clipped_surrogate_token_objective(
-            current_logprobs[i],
-            behavior_logprobs[i],
+            cur_lp,
+            old_lp,
             advantage,
             params.clip_eps_low,
             params.clip_eps_high,
@@ -571,8 +724,26 @@ pub fn grpo_sequence_loss(
         if tok.was_clipped {
             clipped_count += 1;
         }
-        if let Some(refs) = ref_logprobs {
-            kl_sum += kl_penalty_approx(current_logprobs[i], refs[i])?;
+        if tok.log_ratio_guard_activated {
+            guard_activations.log_ratio = guard_activations.log_ratio.saturating_add(1);
+        }
+        if params.kl_beta > 0.0 {
+            let ref_lp = ref_logprobs.expect("checked above")[i];
+            if ref_lp == f64::NEG_INFINITY {
+                return Err(TrainingContractError::GrpoZeroSupportAction {
+                    distribution: "reference".to_string(),
+                    step: i,
+                    token_id: None,
+                    reason:
+                        "required action has zero probability (-inf logprob) under frozen reference policy with kl_beta > 0"
+                            .to_string(),
+                });
+            }
+            let kl_eval = kl_penalty_approx_guarded(cur_lp, ref_lp)?;
+            kl_sum += kl_eval.kl;
+            if kl_eval.guard_activated {
+                guard_activations.kl_delta = guard_activations.kl_delta.saturating_add(1);
+            }
             if !kl_sum.is_finite() {
                 return Err(TrainingContractError::InvalidField {
                     field: "mean_kl".to_string(),
@@ -608,6 +779,7 @@ pub fn grpo_sequence_loss(
         mean_kl,
         clipped_fraction: (clipped_count as f64) / denom,
         trainable_tokens,
+        numerical_guard_activations: guard_activations,
     })
 }
 
@@ -784,42 +956,46 @@ pub fn compute_grpo_reference_token_logprobs_f64(
                 (target_scaled - max_scaled - sum_exp.ln()).min(0.0)
             }
             Some(p) => {
-                let k = p.max_support_len;
-                let base = step * k;
-                let mut max_scaled = f64::NEG_INFINITY;
-                for j in 0..k {
-                    if p.valid_mask[base + j] == 0.0 {
-                        continue;
+                if !p.in_support[step] {
+                    f64::NEG_INFINITY
+                } else {
+                    let k = p.max_support_len;
+                    let base = step * k;
+                    let mut max_scaled = f64::NEG_INFINITY;
+                    for j in 0..k {
+                        if p.valid_mask[base + j] == 0.0 {
+                            continue;
+                        }
+                        let v_idx = p.indices_u32[base + j] as usize;
+                        let s = f64::from(row[v_idx]) / temp;
+                        if s > max_scaled {
+                            max_scaled = s;
+                        }
                     }
-                    let v_idx = p.indices_u32[base + j] as usize;
-                    let s = f64::from(row[v_idx]) / temp;
-                    if s > max_scaled {
-                        max_scaled = s;
+                    let mut sum_exp = 0.0f64;
+                    for j in 0..k {
+                        if p.valid_mask[base + j] == 0.0 {
+                            continue;
+                        }
+                        let v_idx = p.indices_u32[base + j] as usize;
+                        sum_exp += ((f64::from(row[v_idx]) / temp) - max_scaled).exp();
                     }
-                }
-                let mut sum_exp = 0.0f64;
-                for j in 0..k {
-                    if p.valid_mask[base + j] == 0.0 {
-                        continue;
+                    if !sum_exp.is_finite() || sum_exp <= 0.0 {
+                        return Err(TrainingContractError::InvalidField {
+                            field: format!("logits_rows[{step}]"),
+                            reason: format!("invalid filtered softmax normalizer `{sum_exp}`"),
+                        });
                     }
-                    let v_idx = p.indices_u32[base + j] as usize;
-                    sum_exp += ((f64::from(row[v_idx]) / temp) - max_scaled).exp();
+                    let target_scaled = f64::from(row[tok_idx]) / temp;
+                    (target_scaled - max_scaled - sum_exp.ln()).min(0.0)
                 }
-                if !sum_exp.is_finite() || sum_exp <= 0.0 {
-                    return Err(TrainingContractError::InvalidField {
-                        field: format!("logits_rows[{step}]"),
-                        reason: format!("invalid filtered softmax normalizer `{sum_exp}`"),
-                    });
-                }
-                let target_scaled = f64::from(row[tok_idx]) / temp;
-                (target_scaled - max_scaled - sum_exp.ln()).min(0.0)
             }
         };
         let lp = if lp == 0.0 { 0.0 } else { lp };
-        if !lp.is_finite() {
+        if lp.is_nan() || lp == f64::INFINITY || lp > 0.0 {
             return Err(TrainingContractError::InvalidField {
                 field: format!("log_prob[{step}]"),
-                reason: format!("non-finite log-probability `{lp}`"),
+                reason: format!("invalid log-probability `{lp}`"),
             });
         }
         out.push(lp);
@@ -846,10 +1022,17 @@ pub struct GrpoReferenceLossBreakdown {
     pub mean_kl: f64,
     pub clipped_fraction: f64,
     pub trainable_tokens: usize,
+    #[serde(default)]
+    pub numerical_guard_activations: GrpoNumericalGuardActivations,
 }
 
 /// Exact deterministic `f64` group-level GRPO clipped surrogate + optional Schulman k3 KL loss
 /// averaged over all active sampled tokens across all turns of a validated group.
+///
+/// - Required (`mask == 1`) zero-support actions (`-inf` log-probability) are refused with
+///   [`TrainingContractError::GrpoZeroSupportAction`].
+/// - Masked-out (`mask == 0`) actions are ignored even if their log-probability is `-inf`.
+/// - When `grpo.kl_beta == 0.0`, `ref_logprobs` is unused and never blocks an eligible action.
 pub fn grpo_reference_group_loss_f64(
     turns: &[GrpoTurnReferenceInput<'_>],
     grpo: &GrpoSpec,
@@ -866,6 +1049,7 @@ pub fn grpo_reference_group_loss_f64(
     let mut kl_sum = 0.0f64;
     let mut clipped_count = 0usize;
     let mut total_trainable = 0usize;
+    let mut guard_activations = GrpoNumericalGuardActivations::default();
 
     for (turn_idx, turn) in turns.iter().enumerate() {
         let len = turn.current_logprobs.len();
@@ -907,6 +1091,26 @@ pub fn grpo_reference_group_loss_f64(
             }
             let cur_lp = turn.current_logprobs[i];
             let old_lp = turn.behavior_logprobs[i];
+            if cur_lp == f64::NEG_INFINITY {
+                return Err(TrainingContractError::GrpoZeroSupportAction {
+                    distribution: "current".to_string(),
+                    step: i,
+                    token_id: None,
+                    reason: format!(
+                        "turns[{turn_idx}] required action has zero probability (-inf logprob) under current policy"
+                    ),
+                });
+            }
+            if old_lp == f64::NEG_INFINITY {
+                return Err(TrainingContractError::GrpoZeroSupportAction {
+                    distribution: "behavior".to_string(),
+                    step: i,
+                    token_id: None,
+                    reason: format!(
+                        "turns[{turn_idx}] required action has zero probability (-inf logprob) under behavior policy"
+                    ),
+                });
+            }
             let tok = clipped_surrogate_token_objective(
                 cur_lp,
                 old_lp,
@@ -918,11 +1122,26 @@ pub fn grpo_reference_group_loss_f64(
             if tok.was_clipped {
                 clipped_count += 1;
             }
+            if tok.log_ratio_guard_activated {
+                guard_activations.log_ratio = guard_activations.log_ratio.saturating_add(1);
+            }
             if grpo.kl_beta > 0.0 {
                 let ref_lp = turn.ref_logprobs.expect("checked above")[i];
-                kl_sum += kl_penalty_approx(cur_lp, ref_lp)?;
-            } else if let Some(refs) = turn.ref_logprobs {
-                kl_sum += kl_penalty_approx(cur_lp, refs[i])?;
+                if ref_lp == f64::NEG_INFINITY {
+                    return Err(TrainingContractError::GrpoZeroSupportAction {
+                        distribution: "reference".to_string(),
+                        step: i,
+                        token_id: None,
+                        reason: format!(
+                            "turns[{turn_idx}] required action has zero probability (-inf logprob) under frozen reference policy with kl_beta > 0"
+                        ),
+                    });
+                }
+                let kl_eval = kl_penalty_approx_guarded(cur_lp, ref_lp)?;
+                kl_sum += kl_eval.kl;
+                if kl_eval.guard_activated {
+                    guard_activations.kl_delta = guard_activations.kl_delta.saturating_add(1);
+                }
             }
             total_trainable += 1;
         }
@@ -953,5 +1172,6 @@ pub fn grpo_reference_group_loss_f64(
         mean_kl,
         clipped_fraction: (clipped_count as f64) / denom,
         trainable_tokens: total_trainable,
+        numerical_guard_activations: guard_activations,
     })
 }

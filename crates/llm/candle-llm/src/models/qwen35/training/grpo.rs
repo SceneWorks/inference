@@ -11,14 +11,16 @@ use candle_core::{DType, Device, Tensor};
 use candle_layers::exec_policy::CandleExecPolicy;
 use candle_layers::gen_core::exec_policy::ExecPolicy;
 use core_llm::training::{
-    checkpoint_artifact_dirs, next_grpo_policy_version, read_and_validate_resume, sha256_bytes_hex,
-    validate_grpo_job_and_bundle, validate_grpo_job_spec, validate_grpo_resume_invariants,
-    verify_resume_peft_binding, write_cancelled_resume_unique, write_committed_resume,
-    write_peft_adapter, CommittedResumeReceipt, GrpoGroupEligibility, GrpoGroupStepRecord,
-    GrpoJobOptions, GrpoJobReport, GrpoJobStatus, GrpoProvenanceAccumulator, GrpoProvenanceReport,
-    GrpoResourceProvenance, NativeTrainingJobSpec, PeftExportConfig, PeftExportReceipt,
-    PolicyIdentity, PolicyResumeState, ResumeWriteInput, RngResumeState, RolloutInterchangeBundle,
-    TrainingContractError, TrainingMetricsSnapshot, TrainingRngCursor, RESUME_OPTIMIZER_FILENAME,
+    checkpoint_artifact_dirs, next_grpo_policy_version, read_and_validate_resume,
+    read_committed_optimizer_bytes, sha256_bytes_hex, validate_grpo_job_and_bundle,
+    validate_grpo_job_spec, validate_grpo_resume_invariants, verify_resume_peft_binding,
+    write_cancelled_resume_unique, write_committed_resume, write_peft_adapter,
+    CommittedResumeReceipt, GrpoGroupEligibility, GrpoGroupStepRecord, GrpoJobOptions,
+    GrpoJobReport, GrpoJobStatus, GrpoNumericalGuardActivations, GrpoProvenanceAccumulator,
+    GrpoProvenanceReport, GrpoResourceProvenance, NativeTrainingJobSpec, PeftExportConfig,
+    PeftExportReceipt, PolicyIdentity, PolicyResumeState, ResumeSource, ResumeWriteInput,
+    RngResumeState, RolloutInterchangeBundle, TrainingContractError, TrainingMetricsSnapshot,
+    TrainingRngCursor, ValidatedResumeBundle, RESUME_OPTIMIZER_FILENAME,
 };
 
 use super::super::Qwen35Model;
@@ -135,6 +137,73 @@ pub fn run_grpo_job_on_model(
     )
 }
 
+struct RestoredGrpoResume {
+    lora: QwenTrainableLora,
+    optimizer: CandleAdamW,
+    rng: TrainingRngCursor,
+    policy_state: PolicyResumeState,
+    active_adapter_digest: String,
+    total_tokens: u64,
+    last_committed: LastCommittedGrpoSnapshot,
+}
+
+fn restore_grpo_resume_state_with_hook(
+    model: &Qwen35Model,
+    job: &NativeTrainingJobSpec,
+    src: &ResumeSource,
+    initial_policy_version: &str,
+    policy: BaseDtypePolicy,
+    on_after_validation: Option<&mut dyn FnMut(&ValidatedResumeBundle)>,
+) -> TrainingResult<RestoredGrpoResume> {
+    let bundle = read_and_validate_resume(&src.resume_dir, job)?;
+    let peft_receipt = verify_resume_peft_binding(&src.peft_dir, &bundle)?;
+    validate_grpo_resume_invariants(&bundle, job, initial_policy_version)?;
+    if let Some(hook) = on_after_validation {
+        hook(&bundle);
+    }
+    let opt_path = src.resume_dir.join(RESUME_OPTIMIZER_FILENAME);
+    let opt_bytes = read_committed_optimizer_bytes(&bundle)?;
+    let optimizer_state_sha256 = sha256_bytes_hex(&opt_bytes);
+    let (lora, optimizer) = restore_lora_and_optimizer_from_resume(
+        model,
+        job,
+        &src.peft_dir,
+        &opt_path,
+        &opt_bytes,
+        &bundle,
+        policy,
+    )?;
+    let rng = TrainingRngCursor::from_resume(&bundle.state.rng_state)?;
+    let receipt = CommittedResumeReceipt {
+        resume_dir: bundle.resume_dir.clone(),
+        checkpoint_digest: bundle.manifest.checkpoint_digest.clone(),
+        job_identity_digest: bundle.state.job_identity_digest.clone(),
+        adapter_digest: bundle.state.adapter_digest.clone(),
+        step: bundle.state.step,
+        optimizer_step: bundle.state.optimizer_step,
+    };
+    let adapter_digest = peft_receipt.adapter_digest.clone();
+    let committed = LastCommittedGrpoSnapshot {
+        step: bundle.state.step,
+        optimizer_step: bundle.state.optimizer_step,
+        peft_receipt,
+        resume_receipt: receipt,
+        policy_state: bundle.policy_state.clone(),
+        rng_state: bundle.state.rng_state.clone(),
+        metrics: bundle.state.metrics.clone(),
+        optimizer_state_sha256,
+    };
+    Ok(RestoredGrpoResume {
+        lora,
+        optimizer,
+        rng,
+        policy_state: bundle.policy_state,
+        active_adapter_digest: adapter_digest,
+        total_tokens: bundle.state.metrics.tokens_processed,
+        last_committed: committed,
+    })
+}
+
 /// Run a native Candle GRPO LoRA job against an already-loaded [`Qwen35Model`] using a live
 /// closed-loop rollout group provider closure.
 pub fn run_grpo_job_on_model_with_provider<F>(
@@ -143,7 +212,102 @@ pub fn run_grpo_job_on_model_with_provider<F>(
     options: &GrpoJobOptions,
     policy: BaseDtypePolicy,
     memory_estimate_device_bytes: u64,
+    next_group: F,
+) -> TrainingResult<GrpoJobReport>
+where
+    F: FnMut(
+        &PolicyIdentity,
+        &mut TrainingRngCursor,
+        u32,
+    ) -> TrainingResult<Option<RolloutInterchangeBundle>>,
+{
+    run_grpo_job_on_model_with_provider_inner(
+        model,
+        job,
+        options,
+        policy,
+        memory_estimate_device_bytes,
+        next_group,
+        #[cfg(test)]
+        None,
+        #[cfg(test)]
+        None,
+        None,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+pub(super) fn run_grpo_job_for_audit<F>(
+    model: &Qwen35Model,
+    job: &NativeTrainingJobSpec,
+    options: &GrpoJobOptions,
+    policy: BaseDtypePolicy,
+    next_group: F,
+    initial_adapter: &BTreeMap<String, (Vec<usize>, Vec<f32>)>,
+    on_step_grads: &mut dyn FnMut(u32, &BTreeMap<String, Vec<f32>>),
+) -> TrainingResult<GrpoJobReport>
+where
+    F: FnMut(
+        &PolicyIdentity,
+        &mut TrainingRngCursor,
+        u32,
+    ) -> TrainingResult<Option<RolloutInterchangeBundle>>,
+{
+    run_grpo_job_on_model_with_provider_inner(
+        model,
+        job,
+        options,
+        policy,
+        0,
+        next_group,
+        Some(initial_adapter),
+        Some(on_step_grads),
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn run_grpo_job_on_model_with_provider_and_state_observer<F>(
+    model: &Qwen35Model,
+    job: &NativeTrainingJobSpec,
+    options: &GrpoJobOptions,
+    policy: BaseDtypePolicy,
+    memory_estimate_device_bytes: u64,
+    next_group: F,
+    mut on_exit: impl FnMut(&QwenTrainableLora, &CandleAdamW) -> TrainingResult<()>,
+) -> TrainingResult<GrpoJobReport>
+where
+    F: FnMut(
+        &PolicyIdentity,
+        &mut TrainingRngCursor,
+        u32,
+    ) -> TrainingResult<Option<RolloutInterchangeBundle>>,
+{
+    run_grpo_job_on_model_with_provider_inner(
+        model,
+        job,
+        options,
+        policy,
+        memory_estimate_device_bytes,
+        next_group,
+        None,
+        None,
+        Some(&mut on_exit),
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn run_grpo_job_on_model_with_provider_inner<F>(
+    model: &Qwen35Model,
+    job: &NativeTrainingJobSpec,
+    options: &GrpoJobOptions,
+    policy: BaseDtypePolicy,
+    memory_estimate_device_bytes: u64,
     mut next_group: F,
+    #[cfg(test)] initial_adapter: Option<&BTreeMap<String, (Vec<usize>, Vec<f32>)>>,
+    #[cfg(test)] mut on_step_grads: Option<&mut dyn FnMut(u32, &BTreeMap<String, Vec<f32>>)>,
+    on_exit: Option<&mut dyn FnMut(&QwenTrainableLora, &CandleAdamW) -> TrainingResult<()>>,
 ) -> TrainingResult<GrpoJobReport>
 where
     F: FnMut(
@@ -176,57 +340,40 @@ where
         mut total_tokens,
         mut last_committed,
     ) = if let Some(src) = &options.resume_from {
-        let bundle = read_and_validate_resume(&src.resume_dir, job)?;
-        let peft_receipt = verify_resume_peft_binding(&src.peft_dir, &bundle)?;
-        validate_grpo_resume_invariants(&bundle, job, &options.initial_policy_version)?;
-        let opt_path = src.resume_dir.join(RESUME_OPTIMIZER_FILENAME);
-        let opt_bytes = fs::read(&opt_path).map_err(|e| {
-            QwenTrainingError::Contract(TrainingContractError::Io {
-                path: opt_path.display().to_string(),
-                reason: e.to_string(),
-            })
-        })?;
-        let optimizer_state_sha256 = sha256_bytes_hex(&opt_bytes);
-        let (lora, optimizer) = restore_lora_and_optimizer_from_resume(
+        let restored = restore_grpo_resume_state_with_hook(
             model,
             job,
-            &src.peft_dir,
-            &opt_path,
-            &opt_bytes,
-            bundle.state.optimizer_step,
+            src,
+            &options.initial_policy_version,
             policy,
+            None,
         )?;
-        let rng = TrainingRngCursor::from_resume(&bundle.state.rng_state)?;
-        let receipt = CommittedResumeReceipt {
-            resume_dir: bundle.resume_dir.clone(),
-            checkpoint_digest: bundle.manifest.checkpoint_digest.clone(),
-            job_identity_digest: bundle.state.job_identity_digest.clone(),
-            adapter_digest: bundle.state.adapter_digest.clone(),
-            step: bundle.state.step,
-            optimizer_step: bundle.state.optimizer_step,
-        };
-        let adapter_digest = peft_receipt.adapter_digest.clone();
-        let committed = LastCommittedGrpoSnapshot {
-            step: bundle.state.step,
-            optimizer_step: bundle.state.optimizer_step,
-            peft_receipt,
-            resume_receipt: receipt,
-            policy_state: bundle.policy_state.clone(),
-            rng_state: bundle.state.rng_state.clone(),
-            metrics: bundle.state.metrics.clone(),
-            optimizer_state_sha256,
-        };
         (
-            lora,
-            optimizer,
-            rng,
-            bundle.policy_state,
-            Some(adapter_digest),
-            bundle.state.metrics.tokens_processed,
-            Some(committed),
+            restored.lora,
+            restored.optimizer,
+            restored.rng,
+            restored.policy_state,
+            Some(restored.active_adapter_digest),
+            restored.total_tokens,
+            Some(restored.last_committed),
         )
     } else {
         let lora = QwenTrainableLora::init_from_job(model, job, policy)?;
+        #[cfg(test)]
+        if let Some(init_map) = initial_adapter {
+            for (target, (ka, kb)) in lora.targets().iter().zip(lora.peft_keys()) {
+                for (key, var) in [(ka, &target.lora_a), (kb, &target.lora_b)] {
+                    let (shape, vals) =
+                        init_map
+                            .get(&key)
+                            .ok_or_else(|| QwenTrainingError::InvalidBatch {
+                                reason: format!("missing audit initial_adapter key `{key}`"),
+                            })?;
+                    let t = Tensor::from_slice(vals, shape.as_slice(), &model.device)?;
+                    var.set(&t)?;
+                }
+            }
+        }
         let optimizer = CandleAdamW::new(&lora, job.optimizer.clone(), &model.device)?;
         let rng = TrainingRngCursor::new(job.seed);
         let policy_state = PolicyResumeState {
@@ -320,6 +467,7 @@ where
                     clipped_grad_norm: 0.0,
                     trainable_tokens: validated_bundle.trainable_token_count as u64,
                     rng_draw_counter: rng.draw_counter(),
+                    numerical_guard_activations: GrpoNumericalGuardActivations::default(),
                 });
                 continue;
             }
@@ -337,19 +485,12 @@ where
                 }
                 let group_denom_f64 = group_trainable_tokens as f64;
 
-                let mut accum_grads: BTreeMap<String, Tensor> = BTreeMap::new();
-                let mut total_loss_sum = 0.0f64;
-                let mut policy_loss_sum = 0.0f64;
-                let mut kl_sum = 0.0f64;
-                let mut clipped_tokens = 0usize;
-                let mut cancelled_mid_group = false;
-
-                'episodes: for (ep, &adv) in bundle.episodes.iter().zip(advantages.iter()) {
-                    for turn in &ep.turns {
-                        if options.cancel.is_cancelled() {
-                            cancelled_mid_group = true;
-                            break 'episodes;
-                        }
+                let Some(accum) = accumulate_eligible_group_turns(
+                    &bundle,
+                    &advantages,
+                    &group_id,
+                    &options.cancel,
+                    |turn, adv| {
                         let (input_ids, sampled_mask) = build_turn_inputs(turn);
 
                         let ref_lps = if grpo.kl_beta > 0.0 {
@@ -381,19 +522,7 @@ where
                         };
                         let turn_out =
                             grpo_turn_forward_and_backward_checkpointed(model, &lora, &turn_in)?;
-                        if !turn_out.total_loss_contrib.is_finite() {
-                            return Err(QwenTrainingError::InvalidBatch {
-                                reason: format!(
-                                    "non-finite GRPO loss ({}) on group `{group_id}` episode `{}` turn {}",
-                                    turn_out.total_loss_contrib, ep.episode_id, turn.turn_index
-                                ),
-                            });
-                        }
-                        total_loss_sum += turn_out.total_loss_contrib;
-                        policy_loss_sum += turn_out.policy_loss_sum;
-                        kl_sum += turn_out.kl_sum;
-                        clipped_tokens = clipped_tokens.saturating_add(turn_out.clipped_tokens);
-
+                        let mut turn_grads = BTreeMap::new();
                         for (target, (key_a, key_b)) in lora.targets().iter().zip(lora.peft_keys())
                         {
                             for (key, var) in [(key_a, &target.lora_a), (key_b, &target.lora_b)] {
@@ -402,20 +531,23 @@ where
                                     None => Tensor::zeros(var.dims(), DType::F32, &model.device)?
                                         .detach(),
                                 };
-                                let next = match accum_grads.remove(&key) {
-                                    Some(prev) => (prev + g_turn)?.detach(),
-                                    None => g_turn,
-                                };
-                                accum_grads.insert(key, next);
+                                turn_grads.insert(key, g_turn);
                             }
                         }
+                        let eval = EligibleTurnEval {
+                            total_loss_contrib: turn_out.total_loss_contrib,
+                            policy_loss_sum: turn_out.policy_loss_sum,
+                            kl_sum: turn_out.kl_sum,
+                            clipped_tokens: turn_out.clipped_tokens,
+                            numerical_guard_activations: turn_out.numerical_guard_activations,
+                            grads: turn_grads,
+                        };
                         drop(turn_out);
                         super::trim_cuda_mem_pool(&model.device);
-                    }
-                }
-
-                if cancelled_mid_group || options.cancel.is_cancelled() {
-                    drop(accum_grads);
+                        Ok(eval)
+                    },
+                )?
+                else {
                     super::trim_cuda_mem_pool(&model.device);
                     let cancelled_dir =
                         record_cancelled_grpo_marker(options, job, last_committed.as_ref())?;
@@ -424,6 +556,28 @@ where
                         cancelled_resume_dir: cancelled_dir,
                     };
                     break;
+                };
+                let EligibleGroupAccum {
+                    accum_grads,
+                    total_loss_sum,
+                    policy_loss_sum,
+                    kl_sum,
+                    clipped_tokens,
+                    numerical_guard_activations,
+                } = accum;
+
+                #[cfg(test)]
+                if let Some(hook) = on_step_grads.as_deref_mut() {
+                    let mut host_grads = BTreeMap::new();
+                    for (k, g) in &accum_grads {
+                        let v = g
+                            .to_device(&Device::Cpu)?
+                            .to_dtype(DType::F32)?
+                            .flatten_all()?
+                            .to_vec1::<f32>()?;
+                        host_grads.insert(k.clone(), v);
+                    }
+                    hook(optimizer.step_count() + 1, &host_grads);
                 }
 
                 let opt_out = optimizer.apply_step(&lora, &accum_grads)?;
@@ -476,6 +630,7 @@ where
                     clipped_grad_norm: opt_out.clipped_grad_norm,
                     trainable_tokens: group_trainable_tokens as u64,
                     rng_draw_counter: rng.draw_counter(),
+                    numerical_guard_activations,
                 });
 
                 let should_commit = (options.checkpoint_every_steps > 0
@@ -525,6 +680,9 @@ where
     }
 
     sync_candle_device(&model.device)?;
+    if let Some(observer) = on_exit {
+        observer(&lora, &optimizer)?;
+    }
     let frozen_base_digest_after = compute_frozen_base_digest(model)?;
     if frozen_base_digest_after != frozen_base_digest_before {
         return Err(QwenTrainingError::Checkpoint(format!(
@@ -578,6 +736,90 @@ where
         resume_receipt,
         provenance,
     })
+}
+
+struct EligibleTurnEval {
+    total_loss_contrib: f64,
+    policy_loss_sum: f64,
+    kl_sum: f64,
+    clipped_tokens: usize,
+    numerical_guard_activations: GrpoNumericalGuardActivations,
+    grads: BTreeMap<String, Tensor>,
+}
+
+struct EligibleGroupAccum {
+    accum_grads: BTreeMap<String, Tensor>,
+    total_loss_sum: f64,
+    policy_loss_sum: f64,
+    kl_sum: f64,
+    clipped_tokens: usize,
+    numerical_guard_activations: GrpoNumericalGuardActivations,
+}
+
+/// Evaluate and accumulate every turn of an eligible GRPO group before any
+/// optimizer update or checkpoint publication. Returns `Ok(None)` if cancelled
+/// before the group completes, or `Err(..)` on any turn refusal (such as a
+/// required zero-support action) so the caller never mutates optimizer state
+/// or publishes checkpoints.
+fn accumulate_eligible_group_turns<F>(
+    bundle: &RolloutInterchangeBundle,
+    advantages: &[f64],
+    group_id: &str,
+    cancel: &core_llm::training::TrainingCancelFlag,
+    mut eval_turn: F,
+) -> TrainingResult<Option<EligibleGroupAccum>>
+where
+    F: FnMut(&core_llm::training::RolloutTurn, f64) -> TrainingResult<EligibleTurnEval>,
+{
+    let mut accum_grads: BTreeMap<String, Tensor> = BTreeMap::new();
+    let mut total_loss_sum = 0.0f64;
+    let mut policy_loss_sum = 0.0f64;
+    let mut kl_sum = 0.0f64;
+    let mut clipped_tokens = 0usize;
+    let mut numerical_guard_activations = GrpoNumericalGuardActivations::default();
+
+    for (ep, &adv) in bundle.episodes.iter().zip(advantages.iter()) {
+        for turn in &ep.turns {
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            let turn_out = eval_turn(turn, adv)?;
+            if !turn_out.total_loss_contrib.is_finite() {
+                return Err(QwenTrainingError::InvalidBatch {
+                    reason: format!(
+                        "non-finite GRPO loss ({}) on group `{group_id}` episode `{}` turn {}",
+                        turn_out.total_loss_contrib, ep.episode_id, turn.turn_index
+                    ),
+                });
+            }
+            total_loss_sum += turn_out.total_loss_contrib;
+            policy_loss_sum += turn_out.policy_loss_sum;
+            kl_sum += turn_out.kl_sum;
+            clipped_tokens = clipped_tokens.saturating_add(turn_out.clipped_tokens);
+            numerical_guard_activations =
+                numerical_guard_activations.saturating_add(turn_out.numerical_guard_activations);
+            for (key, g_turn) in turn_out.grads {
+                let next = match accum_grads.remove(&key) {
+                    Some(prev) => (prev + g_turn)?.detach(),
+                    None => g_turn,
+                };
+                accum_grads.insert(key, next);
+            }
+        }
+    }
+
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
+
+    Ok(Some(EligibleGroupAccum {
+        accum_grads,
+        total_loss_sum,
+        policy_loss_sum,
+        kl_sum,
+        clipped_tokens,
+        numerical_guard_activations,
+    }))
 }
 
 pub(crate) fn build_turn_inputs(turn: &core_llm::training::RolloutTurn) -> (Vec<u32>, Vec<f32>) {
@@ -1146,6 +1388,902 @@ mod tests {
                 Err(QwenTrainingError::InvalidBatch { .. })
             ));
         }
+    }
+
+    #[test]
+    fn candle_grpo_restore_binds_committed_optimizer_and_adapter_qwen4_and_qwen38() {
+        use core_llm::training::{
+            encode_adamw_state_safetensors, encode_adamw_state_with_master_params_safetensors,
+            AdamWMomentEntry,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let qwen4_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/qwen4/tiny");
+        let qwen38_dir = tmp.path().join("qwen38-tiny");
+        write_qwen38_tiny_bf16_for_serving(&qwen38_dir);
+
+        let cases = [
+            (
+                "qwen4",
+                qwen4_dir.as_path(),
+                TrainingBaseFamily::Qwen4Moe,
+                all_qwen4_lora_spec(2, 4.0),
+                DType::F32,
+                BaseDtypePolicy::AllowF32ProofBase,
+            ),
+            (
+                "qwen38",
+                qwen38_dir.as_path(),
+                TrainingBaseFamily::Qwen38Dense,
+                all_qwen38_lora_spec(2, 4.0),
+                DType::BF16,
+                BaseDtypePolicy::Bf16Only,
+            ),
+        ];
+
+        for (label, dir, family, lora_spec, load_dtype, policy) in cases {
+            let cfg_val: Value =
+                serde_json::from_str(&fs::read_to_string(dir.join("config.json")).unwrap())
+                    .unwrap();
+            let cfg = crate::models::Qwen35Config::from_json(&cfg_val).unwrap();
+            let weights = Weights::from_dir(dir, &Device::Cpu).unwrap();
+            let prefix = if weights.contains("model.language_model.embed_tokens.weight") {
+                "model.language_model"
+            } else {
+                "model"
+            };
+            let model = crate::models::Qwen35Model::from_weights_dtype(
+                &weights, prefix, cfg, None, load_dtype,
+            )
+            .unwrap();
+            let cfg_sha = sha256_file_hex(&dir.join("config.json")).unwrap();
+            let geometry = adapter_geometry_from_config(&model.cfg);
+
+            let job = NativeTrainingJobSpec {
+                schema_version: NATIVE_TRAINING_JOB_SCHEMA_VERSION.to_string(),
+                job_id: format!("candle-grpo-bind-{label}"),
+                objective: TrainingObjectiveKind::Grpo,
+                base: TrainingBaseSpec {
+                    family,
+                    repo_id: dir.to_string_lossy().into_owned(),
+                    revision: "rev-1".to_string(),
+                    config_sha256: cfg_sha,
+                    build_dtype: "bf16".to_string(),
+                    proof_base: true,
+                },
+                lora: lora_spec.clone(),
+                template: sample_template(),
+                dataset_digest: hex_sha('a'),
+                interchange_schema_version: ROLLOUT_INTERCHANGE_SCHEMA_VERSION.to_string(),
+                producer_revision: "rev-1".to_string(),
+                optimizer: OptimizerSpec {
+                    lr: 1e-4,
+                    beta1: 0.9,
+                    beta2: 0.999,
+                    eps: 1e-8,
+                    weight_decay: 0.0,
+                    max_grad_norm: 1.0,
+                    grad_accum_steps: 1,
+                },
+                grpo: Some(GrpoSpec {
+                    group_size: 2,
+                    clip_eps_low: 0.2,
+                    clip_eps_high: 0.2,
+                    kl_beta: 0.01,
+                    reward_std_eps: 1e-8,
+                    allow_budget_exhausted: false,
+                }),
+                seed: 91,
+                max_steps: 4,
+                max_seq_len: 32,
+                memory_budget_bytes: 16u64 << 30,
+            };
+
+            let lora = QwenTrainableLora::init_from_job(&model, &job, policy).unwrap();
+            let mut opt = CandleAdamW::new(&lora, job.optimizer.clone(), &Device::Cpu).unwrap();
+            let mut synthetic_grads = BTreeMap::new();
+            let mut shapes = BTreeMap::new();
+            for (idx, (target, (key_a, key_b))) in
+                lora.targets().iter().zip(lora.peft_keys()).enumerate()
+            {
+                let a_dims = target.lora_a.dims().to_vec();
+                let b_dims = target.lora_b.dims().to_vec();
+                let a_len: usize = a_dims.iter().product();
+                let b_len: usize = b_dims.iter().product();
+                synthetic_grads.insert(
+                    key_a.clone(),
+                    Tensor::from_vec(
+                        vec![0.02f32 + (idx as f32) * 1e-4; a_len],
+                        a_dims.as_slice(),
+                        &Device::Cpu,
+                    )
+                    .unwrap(),
+                );
+                synthetic_grads.insert(
+                    key_b.clone(),
+                    Tensor::from_vec(
+                        vec![-0.01f32 - (idx as f32) * 1e-4; b_len],
+                        b_dims.as_slice(),
+                        &Device::Cpu,
+                    )
+                    .unwrap(),
+                );
+                shapes.insert(key_a, a_dims);
+                shapes.insert(key_b, b_dims);
+            }
+            opt.apply_step(&lora, &synthetic_grads).unwrap();
+
+            let expected_opt_bytes = opt.to_safetensors_bytes_with_master_params(&lora).unwrap();
+            let decoded_orig =
+                decode_adamw_state_safetensors(&expected_opt_bytes, &shapes, Some(1)).unwrap();
+            let expected_masters = decoded_orig.master_params.clone().unwrap();
+
+            let mut rng_step1 = TrainingRngCursor::new(job.seed);
+            rng_step1.set_step_cursor(1);
+            let _ = rng_step1.select_indices(4, 1);
+            let expected_rng = rng_step1.state();
+            let expected_policy = PolicyResumeState {
+                policy_version: "pol-v0-step-1".to_string(),
+                accepted_groups: 1,
+                rejected_groups: 0,
+                flat_reward_groups: 0,
+                last_committed_group_ids: vec!["grp-1".to_string()],
+                last_committed_episode_ids: vec!["ep-1".to_string(), "ep-2".to_string()],
+            };
+
+            // AC2: Valid F32 and BF16 exports restore matching masters, moments, policy, and RNG.
+            for export_dtype in [SafetensorsDType::F32, SafetensorsDType::BF16] {
+                let tag = format!("{label}-{}", export_dtype.as_str().to_ascii_lowercase());
+                let peft_dir = tmp.path().join(format!("grpo-peft-{tag}"));
+                let resume_dir = tmp.path().join(format!("grpo-resume-{tag}"));
+                let payloads = lora.export_peft_payloads_with_dtype(export_dtype).unwrap();
+                let peft_receipt = write_peft_adapter(
+                    &peft_dir,
+                    &PeftExportConfig {
+                        base_family: family,
+                        base_model_name_or_path: job.base.repo_id.clone(),
+                        base_revision: Some("rev-1".to_string()),
+                        lora: lora_spec.clone(),
+                    },
+                    &geometry,
+                    &payloads,
+                )
+                .unwrap();
+                write_committed_resume(
+                    &resume_dir,
+                    &job,
+                    &peft_receipt,
+                    &ResumeWriteInput {
+                        step: 1,
+                        optimizer_step: 1,
+                        policy_state: expected_policy.clone(),
+                        rng_state: expected_rng.clone(),
+                        metrics: TrainingMetricsSnapshot {
+                            loss: 0.4,
+                            mean_reward: Some(0.5),
+                            kl_divergence: Some(0.01),
+                            grad_norm: 0.3,
+                            tokens_processed: 12,
+                        },
+                        optimizer_state_safetensors: expected_opt_bytes.clone(),
+                    },
+                )
+                .unwrap();
+
+                let src = ResumeSource {
+                    peft_dir: peft_dir.clone(),
+                    resume_dir: resume_dir.clone(),
+                };
+                let restored =
+                    restore_grpo_resume_state_with_hook(&model, &job, &src, "pol-v0", policy, None)
+                        .unwrap();
+                assert_eq!(restored.optimizer.step_count(), 1);
+                assert_eq!(restored.policy_state, expected_policy);
+                assert_eq!(restored.rng.state(), expected_rng);
+                assert_eq!(restored.active_adapter_digest, peft_receipt.adapter_digest);
+                assert_eq!(
+                    restored
+                        .optimizer
+                        .to_safetensors_bytes_with_master_params(&restored.lora)
+                        .unwrap(),
+                    expected_opt_bytes,
+                    "{tag}: restored GRPO F32 masters and moments must match bit-for-bit"
+                );
+
+                // AC2: Legacy moment-only checkpoint succeeds for F32 and fails closed for BF16.
+                let legacy_entries: Vec<AdamWMomentEntry> =
+                    decoded_orig.moments.values().cloned().collect();
+                let moment_only_bytes = encode_adamw_state_safetensors(1, &legacy_entries).unwrap();
+                let legacy_resume_dir = tmp.path().join(format!("grpo-resume-legacy-{tag}"));
+                write_committed_resume(
+                    &legacy_resume_dir,
+                    &job,
+                    &peft_receipt,
+                    &ResumeWriteInput {
+                        step: 1,
+                        optimizer_step: 1,
+                        policy_state: expected_policy.clone(),
+                        rng_state: expected_rng.clone(),
+                        metrics: TrainingMetricsSnapshot {
+                            loss: 0.4,
+                            mean_reward: Some(0.5),
+                            kl_divergence: Some(0.01),
+                            grad_norm: 0.3,
+                            tokens_processed: 12,
+                        },
+                        optimizer_state_safetensors: moment_only_bytes,
+                    },
+                )
+                .unwrap();
+                let legacy_src = ResumeSource {
+                    peft_dir: peft_dir.clone(),
+                    resume_dir: legacy_resume_dir,
+                };
+                let legacy_res = restore_grpo_resume_state_with_hook(
+                    &model,
+                    &job,
+                    &legacy_src,
+                    "pol-v0",
+                    policy,
+                    None,
+                );
+                if export_dtype == SafetensorsDType::F32 {
+                    assert!(
+                        legacy_res.is_ok(),
+                        "{tag}: legacy F32 GRPO moment-only restore must succeed"
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            legacy_res,
+                            Err(QwenTrainingError::Contract(
+                                TrainingContractError::CorruptCheckpoint { .. }
+                            ))
+                        ),
+                        "{tag}: legacy BF16 GRPO moment-only restore must fail closed"
+                    );
+                }
+            }
+
+            // AC1: Deterministic post-validation swaps on the BF16 GRPO checkpoint.
+            let bf16_peft = tmp.path().join(format!("grpo-peft-{label}-bf16"));
+            let bf16_resume = tmp.path().join(format!("grpo-resume-{label}-bf16"));
+            let src = ResumeSource {
+                peft_dir: bf16_peft.clone(),
+                resume_dir: bf16_resume.clone(),
+            };
+
+            let mut swapped_entries: Vec<AdamWMomentEntry> =
+                decoded_orig.moments.values().cloned().collect();
+            swapped_entries[0].m[0] += 0.25;
+            let swapped_opt_bytes = encode_adamw_state_with_master_params_safetensors(
+                1,
+                &swapped_entries,
+                Some(&expected_masters),
+            )
+            .unwrap();
+            assert_eq!(swapped_opt_bytes.len(), expected_opt_bytes.len());
+            let decoded_swapped =
+                decode_adamw_state_safetensors(&swapped_opt_bytes, &shapes, Some(1)).unwrap();
+            assert_eq!(
+                decoded_swapped.master_params.as_ref(),
+                Some(&expected_masters)
+            );
+
+            let opt_path = bf16_resume.join(RESUME_OPTIMIZER_FILENAME);
+            let mut opt_swap_hook = |_bundle: &ValidatedResumeBundle| {
+                fs::write(&opt_path, &swapped_opt_bytes).unwrap();
+            };
+            let opt_swap_err = restore_grpo_resume_state_with_hook(
+                &model,
+                &job,
+                &src,
+                "pol-v0",
+                policy,
+                Some(&mut opt_swap_hook),
+            );
+            assert!(
+                matches!(
+                    opt_swap_err,
+                    Err(QwenTrainingError::Contract(
+                        TrainingContractError::CorruptCheckpoint { .. }
+                    ))
+                ),
+                "{label}: GRPO post-validation single-moment optimizer swap must fail closed"
+            );
+            fs::write(&opt_path, &expected_opt_bytes).unwrap();
+
+            // Post-validation adapter weights swap fails closed.
+            let weights_path = bf16_peft.join("adapter_model.safetensors");
+            let orig_weights = fs::read(&weights_path).unwrap();
+            let mut swapped_weights = orig_weights.clone();
+            let last = swapped_weights.len() - 1;
+            swapped_weights[last] ^= 0x01;
+            let mut weights_swap_hook = |_bundle: &ValidatedResumeBundle| {
+                fs::write(&weights_path, &swapped_weights).unwrap();
+            };
+            let weights_swap_err = restore_grpo_resume_state_with_hook(
+                &model,
+                &job,
+                &src,
+                "pol-v0",
+                policy,
+                Some(&mut weights_swap_hook),
+            );
+            assert!(
+                matches!(
+                    weights_swap_err,
+                    Err(QwenTrainingError::Contract(
+                        TrainingContractError::ConflictingAdapterDigest { .. }
+                    ))
+                ),
+                "{label}: GRPO post-validation adapter weights swap must fail closed"
+            );
+            fs::write(&weights_path, &orig_weights).unwrap();
+
+            // Post-validation adapter config swap fails closed.
+            let config_path = bf16_peft.join("adapter_config.json");
+            let orig_config = fs::read(&config_path).unwrap();
+            let mut swapped_config = orig_config.clone();
+            swapped_config.push(b'\n');
+            let mut config_swap_hook = |_bundle: &ValidatedResumeBundle| {
+                fs::write(&config_path, &swapped_config).unwrap();
+            };
+            let config_swap_err = restore_grpo_resume_state_with_hook(
+                &model,
+                &job,
+                &src,
+                "pol-v0",
+                policy,
+                Some(&mut config_swap_hook),
+            );
+            assert!(
+                matches!(
+                    config_swap_err,
+                    Err(QwenTrainingError::Contract(
+                        TrainingContractError::ConflictingAdapterDigest { .. }
+                    ))
+                ),
+                "{label}: GRPO post-validation adapter config swap must fail closed"
+            );
+            fs::write(&config_path, &orig_config).unwrap();
+        }
+    }
+
+    #[test]
+    fn candle_grpo_ac1_replay_cutoff_zero_support_refusal_masks_and_beta_zero() {
+        use crate::models::qwen35::training::reference_logprobs_for_chunk;
+        use core_llm::training::{
+            build_grpo_filtered_support_plan, grpo_reference_group_loss_f64,
+            processed_log_probs_f64,
+        };
+
+        // 1) Replay of [1, 0, -0.1] with k=2 assigns zero (-inf logprob) to token 2.
+        let row_k2 = [1.0f32, 0.0, -0.1];
+        let s_k2 = Sampling {
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 2,
+            repetition_penalty: 1.0,
+            repetition_context: 0,
+            presence_penalty: 0.0,
+            presence_penalty_generated_only: true,
+        };
+        let sup_k2 = SamplingSupport::from_sampling(&s_k2, None);
+        let logits_k2 =
+            Tensor::from_vec([row_k2, row_k2, row_k2].concat(), (3, 3), &Device::Cpu).unwrap();
+        let ref_picked = reference_logprobs_for_chunk(&logits_k2, &[0, 1, 2], &sup_k2).unwrap();
+        let exact_lp = processed_log_probs_f64(&row_k2, &[], &s_k2, 0, None).unwrap();
+        assert!((f64::from(ref_picked[0]) - exact_lp[0]).abs() < 1e-6);
+        assert!((f64::from(ref_picked[1]) - exact_lp[1]).abs() < 1e-6);
+        assert_eq!(ref_picked[2], f32::NEG_INFINITY);
+        assert_eq!(ref_picked[2].exp(), 0.0);
+
+        // Required zero-support action on current policy refuses with specific reason.
+        let single_k2 = Tensor::from_vec(row_k2.to_vec(), (1, 3), &Device::Cpu).unwrap();
+        let err_cur = candle_grpo_surrogate_and_kl_loss_tensors(
+            &single_k2,
+            &[2],
+            &[-1.0],
+            None,
+            &[1.0],
+            &sup_k2,
+            1.0,
+            0.2,
+            0.2,
+            0.0,
+            1.0,
+        )
+        .err()
+        .expect("required zero-support current action must be refused");
+        assert!(matches!(
+            err_cur,
+            QwenTrainingError::Contract(TrainingContractError::GrpoZeroSupportAction {
+                ref distribution,
+                step: 0,
+                token_id: Some(2),
+                ..
+            }) if distribution == "current"
+        ));
+
+        // 2) Different current vs reference supports, ties, masks, and unused reference at beta == 0.
+        let cur_row0 = [1.1f32, 1.0, -0.2, -1.5]; // k=2 keeps {0, 1}
+        let cur_row1 = [1.0f32, 1.0, 1.0, 0.5]; // tie: k=2 keeps {0, 1}, token 2 is zero-support
+        let ref_row0 = [1.3f32, -0.8, 0.7, -1.0]; // k=2 keeps {0, 2} -> token 1 is zero-support!
+        let ref_row1 = [1.0f32, 0.5, 0.2, 0.1]; // k=2 keeps {0, 1} -> token 2 is zero-support!
+        let cur_logits = Var::from_tensor(
+            &Tensor::from_vec([cur_row0, cur_row1].concat(), (2, 4), &Device::Cpu).unwrap(),
+        )
+        .unwrap();
+        let ref_logits =
+            Tensor::from_vec([ref_row0, ref_row1].concat(), (2, 4), &Device::Cpu).unwrap();
+        let ref_lps = reference_logprobs_for_chunk(&ref_logits, &[1, 2], &sup_k2).unwrap();
+        assert_eq!(ref_lps[0], f32::NEG_INFINITY);
+        assert_eq!(ref_lps[1], f32::NEG_INFINITY);
+
+        let beh_lp0 = processed_log_probs_f64(&cur_row0, &[], &s_k2, 0, None).unwrap()[1] as f32;
+        // Required token 1 (mask=1) with zero-support reference refuses when kl_beta > 0.
+        let err_ref = candle_grpo_surrogate_and_kl_loss_tensors(
+            cur_logits.as_tensor(),
+            &[1, 2],
+            &[beh_lp0, f32::NEG_INFINITY],
+            Some(&ref_lps),
+            &[1.0, 0.0],
+            &sup_k2,
+            1.2,
+            0.2,
+            0.35,
+            0.05,
+            1.0,
+        )
+        .err()
+        .expect("required zero-support reference action must be refused when kl_beta > 0");
+        assert!(matches!(
+            err_ref,
+            QwenTrainingError::Contract(TrainingContractError::GrpoZeroSupportAction {
+                ref distribution,
+                step: 0,
+                token_id: Some(1),
+                ..
+            }) if distribution == "reference"
+        ));
+
+        // Unused reference at kl_beta == 0.0 does NOT block the eligible action, and masked-out
+        // zero-support step 1 produces exact 0.0 gradient without NaN.
+        let ok_beta0 = candle_grpo_surrogate_and_kl_loss_tensors(
+            cur_logits.as_tensor(),
+            &[1, 2],
+            &[beh_lp0, f32::NEG_INFINITY],
+            Some(&ref_lps),
+            &[1.0, 0.0],
+            &sup_k2,
+            1.2,
+            0.2,
+            0.35,
+            0.0,
+            1.0,
+        )
+        .unwrap();
+        assert_eq!(ok_beta0.kl_sum, 0.0);
+        let scalar_ref = grpo_reference_group_loss_f64(
+            &[GrpoTurnReferenceInput {
+                advantage: 1.2,
+                current_logprobs: &[f64::from(beh_lp0), f64::NEG_INFINITY],
+                behavior_logprobs: &[f64::from(beh_lp0), f64::NEG_INFINITY],
+                ref_logprobs: Some(&[f64::NEG_INFINITY, f64::NEG_INFINITY]),
+                sampled_action_mask: &[1, 0],
+            }],
+            &GrpoSpec {
+                group_size: 2,
+                clip_eps_low: 0.2,
+                clip_eps_high: 0.35,
+                kl_beta: 0.0,
+                reward_std_eps: 1e-8,
+                allow_budget_exhausted: false,
+            },
+        )
+        .unwrap();
+        assert!((ok_beta0.policy_loss_sum - scalar_ref.policy_loss).abs() < 1e-5);
+        let grads = ok_beta0.total_loss.backward().unwrap();
+        let g = grads
+            .get(cur_logits.as_tensor())
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert!(g.iter().all(|v| v.is_finite()));
+        // Row 1 is masked out -> exact 0.0 gradient.
+        for &v in &g[4..8] {
+            assert_eq!(v, 0.0);
+        }
+        // Row 0 excluded tokens {2, 3} -> exact 0.0 gradient.
+        assert_eq!(g[2], 0.0);
+        assert_eq!(g[3], 0.0);
+        let _ = build_grpo_filtered_support_plan(&[&cur_row0[..]], &[1], &sup_k2).unwrap();
+    }
+
+    #[test]
+    fn candle_grpo_zero_support_refuses_before_optimizer_update_or_checkpoint() {
+        use crate::models::qwen35::training::reference_logprobs_for_chunk;
+        use core_llm::training::processed_log_probs_f64;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let peft_dir = tmp.path().join("peft");
+        let resume_dir = tmp.path().join("resume");
+
+        let s_k2 = Sampling {
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 2,
+            repetition_penalty: 1.0,
+            repetition_context: 0,
+            presence_penalty: 0.0,
+            presence_penalty_generated_only: true,
+        };
+        let sup_k2 = SamplingSupport::from_sampling(&s_k2, None);
+        let row = [1.0f32, 0.0, -0.1];
+        let valid_lp0 = processed_log_probs_f64(&row, &[], &s_k2, 0, None).unwrap()[0] as f32;
+
+        // Real CandleAdamW + raw Var parameter (no learned model).
+        let param_key = "test.lora_A.weight".to_string();
+        let init_vals = [1.0f32, 0.0, -0.1];
+        let param_var =
+            Var::from_tensor(&Tensor::from_vec(init_vals.to_vec(), (1, 3), &Device::Cpu).unwrap())
+                .unwrap();
+        let mut vars = BTreeMap::new();
+        vars.insert(param_key.clone(), param_var.clone());
+        let mut shapes = BTreeMap::new();
+        shapes.insert(param_key.clone(), vec![1usize, 3]);
+        let mut optimizer = CandleAdamW::from_shapes(
+            &shapes,
+            OptimizerSpec {
+                lr: 1e-2,
+                beta1: 0.9,
+                beta2: 0.999,
+                eps: 1e-8,
+                weight_decay: 0.0,
+                max_grad_norm: 1.0,
+                grad_accum_steps: 1,
+            },
+            &Device::Cpu,
+        )
+        .unwrap();
+
+        let task = DevWorksGrpoTaskSpec::tiny_byte_patch_task().to_task_identity();
+        let policy = PolicyIdentity {
+            policy_version: "pol-v0".to_string(),
+            base_family: TrainingBaseFamily::Qwen4Moe,
+            base_model_repo: "proof/qwen4-zero-support".to_string(),
+            base_model_revision: "rev-1".to_string(),
+            base_config_sha256: QWEN4_OFFICIAL_BASE_CONFIG_SHA256.to_string(),
+            adapter_digest: None,
+            template: sample_template(),
+        };
+        let make_episode =
+            |idx: u32, episode_id: &str, sampled_tok: u32, beh_lp: f32, score: f64| {
+                let prompt = vec![0u32];
+                let sampled = vec![sampled_tok];
+                let action_mask = build_action_mask(prompt.len(), sampled.len());
+                RolloutEpisode {
+                    episode_id: episode_id.to_string(),
+                    attempt_id: format!("att-zero-support-{idx}"),
+                    group_id: "grp-zero-support".to_string(),
+                    retry_index: idx,
+                    task: task.clone(),
+                    policy: policy.clone(),
+                    turns: vec![RolloutTurn {
+                        turn_index: 0,
+                        context_epoch: 0,
+                        attempt_id: format!("att-zero-support-{idx}-t0"),
+                        policy_version: policy.policy_version.clone(),
+                        prompt_token_ids: prompt,
+                        sampled_token_ids: sampled,
+                        processed_logprobs: vec![beh_lp],
+                        sampling_support: sup_k2.clone(),
+                        action_mask,
+                        tool_receipts: Vec::new(),
+                        finish_reason: FinishReason::Stop,
+                    }],
+                    reward: RewardRecord {
+                        score,
+                        passed: score >= 0.5,
+                        grader_digest: task.grader_digest.clone(),
+                        evidence_digest: hex_sha(if idx == 0 { 'e' } else { 'f' }),
+                        reproducible: true,
+                        outcome_kind: EpisodeOutcomeKind::Completed,
+                    },
+                }
+            };
+
+        let bundle = RolloutInterchangeBundle {
+            schema_version: ROLLOUT_INTERCHANGE_SCHEMA_VERSION.to_string(),
+            producer_repo: "SceneWorks/DevWorks".to_string(),
+            producer_revision: "sw-7703".to_string(),
+            dataset_manifest_digest: hex_sha('a'),
+            fixture_digest: hex_sha('b'),
+            split: DatasetSplitKind::Training,
+            permissions: sample_permissions(),
+            episodes: vec![
+                make_episode(0, "ep-valid", 0, valid_lp0, 1.0),
+                make_episode(1, "ep-zero-support", 2, -1.0, 0.0),
+            ],
+        };
+        let cancel = TrainingCancelFlag::new();
+        let mut checkpoint_published = false;
+
+        // 1) Current-policy required zero-support action on episode 1 refuses the group.
+        let run_group = |kl_beta: f64,
+                         ref_row: Option<[f32; 3]>,
+                         optimizer: &mut CandleAdamW,
+                         checkpoint_published: &mut bool|
+         -> TrainingResult<()> {
+            let Some(accum) = accumulate_eligible_group_turns(
+                &bundle,
+                &[1.0, -1.0],
+                "grp-zero-support",
+                &cancel,
+                |turn, adv| {
+                    let (_, sampled_mask) = build_turn_inputs(turn);
+                    let ref_lps = if kl_beta > 0.0 {
+                        let ref_logits = Tensor::from_vec(
+                            ref_row.expect("ref_row").to_vec(),
+                            (1, 3),
+                            &Device::Cpu,
+                        )?;
+                        Some(reference_logprobs_for_chunk(
+                            &ref_logits,
+                            &turn.sampled_token_ids,
+                            &turn.sampling_support,
+                        )?)
+                    } else {
+                        None
+                    };
+                    let loss = candle_grpo_surrogate_and_kl_loss_tensors(
+                        param_var.as_tensor(),
+                        &turn.sampled_token_ids,
+                        &turn.processed_logprobs,
+                        ref_lps.as_deref(),
+                        &sampled_mask,
+                        &turn.sampling_support,
+                        adv,
+                        0.2,
+                        0.2,
+                        kl_beta,
+                        2.0,
+                    )?;
+                    let grads_store = loss.total_loss.backward()?;
+                    let g = grads_store
+                        .get(param_var.as_tensor())
+                        .expect("connected logit gradient")
+                        .detach()
+                        .to_dtype(DType::F32)?;
+                    let mut grads = BTreeMap::new();
+                    grads.insert(param_key.clone(), g);
+                    Ok(EligibleTurnEval {
+                        total_loss_contrib: f64::from(loss.total_loss.to_scalar::<f32>()?),
+                        policy_loss_sum: loss.policy_loss_sum,
+                        kl_sum: loss.kl_sum,
+                        clipped_tokens: loss.clipped_tokens,
+                        numerical_guard_activations: loss.numerical_guard_activations,
+                        grads,
+                    })
+                },
+            )?
+            else {
+                return Ok(());
+            };
+            optimizer.apply_step_to_vars(&vars, &accum.accum_grads)?;
+            *checkpoint_published = true;
+            std::fs::create_dir_all(&peft_dir).unwrap();
+            std::fs::create_dir_all(&resume_dir).unwrap();
+            Ok(())
+        };
+
+        let err_cur = run_group(0.0, None, &mut optimizer, &mut checkpoint_published)
+            .expect_err("required zero-support current action must refuse before update");
+        assert!(matches!(
+            err_cur,
+            QwenTrainingError::Contract(TrainingContractError::GrpoZeroSupportAction {
+                ref distribution,
+                step: 0,
+                token_id: Some(2),
+                ..
+            }) if distribution == "current"
+        ));
+        assert_eq!(optimizer.step_count(), 0);
+        assert!(!checkpoint_published);
+        assert!(!peft_dir.exists());
+        assert!(!resume_dir.exists());
+        let after_cur = param_var
+            .as_tensor()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert_eq!(after_cur, init_vals);
+
+        // 2) Reference-policy required zero-support action on episode 0 when kl_beta > 0
+        //    also refuses before optimizer update or checkpoint publication.
+        let ref_excludes_tok0 = [-0.5f32, 1.0, 0.8]; // k=2 keeps {1, 2}, excluding token 0
+        let err_ref = run_group(
+            0.05,
+            Some(ref_excludes_tok0),
+            &mut optimizer,
+            &mut checkpoint_published,
+        )
+        .expect_err("required zero-support reference action must refuse before update");
+        assert!(matches!(
+            err_ref,
+            QwenTrainingError::Contract(TrainingContractError::GrpoZeroSupportAction {
+                ref distribution,
+                step: 0,
+                token_id: Some(0),
+                ..
+            }) if distribution == "reference"
+        ));
+        assert_eq!(optimizer.step_count(), 0);
+        assert!(!checkpoint_published);
+        assert!(!peft_dir.exists());
+        assert!(!resume_dir.exists());
+        let after_ref = param_var
+            .as_tensor()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert_eq!(after_ref, init_vals);
+    }
+
+    #[test]
+    fn candle_grpo_ac2_guarded_contract_parity_at_and_beyond_plus_minus_20() {
+        use core_llm::training::{
+            clipped_surrogate_token_objective, kl_penalty_approx_guarded,
+            GrpoNumericalGuardActivations,
+        };
+
+        // 4 tokens exercising: -25 (guarded), -20 (exact boundary), +20 (exact boundary), +25 (guarded)
+        let vocab = 3usize;
+        let logits_vec: Vec<f32> = vec![
+            0.4, -0.2, 0.1, // row 0
+            -0.3, 0.5, 0.2, // row 1
+            0.2, 0.1, -0.4, // row 2
+            0.6, -0.1, 0.3, // row 3
+        ];
+        let sampled_ids = [0u32, 1, 2, 0];
+        let support = SamplingSupport {
+            support_kind: SamplingSupportKind::FullSoftmax,
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            presence_penalty: 0.0,
+            presence_penalty_generated_only: true,
+            repetition_penalty: 1.0,
+            repetition_context: 0,
+            constraint_digest: None,
+        };
+        let rows: Vec<&[f32]> = logits_vec.chunks_exact(vocab).collect();
+        let cur_lps_f64 =
+            compute_grpo_reference_token_logprobs_f64(&rows, &sampled_ids, &support).unwrap();
+        let cur_lps_f32: Vec<f32> = cur_lps_f64.iter().map(|&v| v as f32).collect();
+
+        // Construct 4 rows exercising exact -25, -20, +20, +25 deltas in both f32 and f64:
+        // - row 0: cur_lp ~ -26.693, old/ref = cur + 25 -> cur - old = -25 (guard activates)
+        // - row 1: cur_lp == -20.0 exactly (exp(-20) < f32 eps), old/ref = 0.0 -> cur - old == -20.0 exact
+        // - row 2: cur_lp == -0.5 exactly (z1 = ln(e^0.5 - 1)), old/ref = -20.5 -> cur - old == +20.0 exact
+        // - row 3: cur_lp == -0.5 exactly, old/ref = -25.5 -> cur - old == +25.0 (guard activates)
+        let z_seed = -0.43f32;
+        // Pick z_exact so cur_lp = -(1 + exp(z_exact)).ln() in f32 has exact +/-20.0 delta in
+        // both f32 and f64 with zero rounding drift across the boundary.
+        let z_exact = (0..512u32)
+            .map(|d| f32::from_bits(z_seed.to_bits() - d))
+            .find(|&z| {
+                let lp = -(1.0f32 + z.exp()).ln();
+                let old = lp - 20.0f32;
+                f64::from(lp) - f64::from(old) == 20.0 && (lp - old) == 20.0f32
+            })
+            .expect("exact f32 z_exact");
+        let extreme_logits: Vec<f32> = vec![
+            -26.0, 0.0, 0.0, // row 0: cur - old = -25 (guard activates)
+            -20.0, 0.0, -100.0, // row 1: cur_lp == -20.0f32 exact -> cur - old == -20.0 exact
+            0.0, z_exact, -100.0, // row 2: cur - old == +20.0 exact
+            0.0, z_exact, -100.0, // row 3: cur - old == +25.0 (guard activates)
+        ];
+        let ex_rows: Vec<&[f32]> = extreme_logits.chunks_exact(vocab).collect();
+        let ex_ids = [0u32, 0, 0, 0];
+        let ex_cur_f64 =
+            compute_grpo_reference_token_logprobs_f64(&ex_rows, &ex_ids, &support).unwrap();
+        let ex_cur_f32: Vec<f32> = ex_cur_f64.iter().map(|&v| v as f32).collect();
+        assert_eq!(ex_cur_f32[1], -20.0f32);
+        let old_lps: Vec<f32> = vec![
+            ex_cur_f32[0] + 25.0,
+            0.0,
+            ex_cur_f32[2] - 20.0,
+            ex_cur_f32[3] - 25.0,
+        ];
+        let ref_lps = old_lps.clone();
+        let mask_f32 = [1.0f32; 4];
+        let clip_lo = 0.2;
+        let clip_hi = 0.35;
+        let kl_beta = 0.05;
+        let denom = 4.0;
+
+        for &adv in &[-1.25f64, 1.5f64] {
+            let logits_var = Var::from_tensor(
+                &Tensor::from_vec(extreme_logits.clone(), (4, vocab), &Device::Cpu).unwrap(),
+            )
+            .unwrap();
+            let out = candle_grpo_surrogate_and_kl_loss_tensors(
+                logits_var.as_tensor(),
+                &ex_ids,
+                &old_lps,
+                Some(&ref_lps),
+                &mask_f32,
+                &support,
+                adv,
+                clip_lo,
+                clip_hi,
+                kl_beta,
+                denom,
+            )
+            .unwrap();
+            assert_eq!(
+                out.numerical_guard_activations,
+                GrpoNumericalGuardActivations {
+                    log_ratio: 2,
+                    kl_delta: 2,
+                }
+            );
+            let grads = out.total_loss.backward().unwrap();
+            let got_grad = grads
+                .get(logits_var.as_tensor())
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+
+            // Compare each row's exact analytical gradient against the single guarded contract.
+            let mut exp_pol = 0.0;
+            let mut exp_kl = 0.0;
+            for i in 0..4 {
+                let c = f64::from(ex_cur_f32[i]);
+                let o = f64::from(old_lps[i]);
+                let r = f64::from(ref_lps[i]);
+                let tok = clipped_surrogate_token_objective(c, o, adv, clip_lo, clip_hi).unwrap();
+                let kl = kl_penalty_approx_guarded(c, r).unwrap();
+                exp_pol += tok.loss;
+                exp_kl += kl.kl;
+
+                let d_loss_d_cur =
+                    (tok.d_loss_d_current_logprob + kl_beta * kl.d_kl_d_current_logprob) / denom;
+                // Softmax probs for row i
+                let row = ex_rows[i];
+                let max_z = row
+                    .iter()
+                    .copied()
+                    .map(f64::from)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let exps: Vec<f64> = row.iter().map(|&z| (f64::from(z) - max_z).exp()).collect();
+                let sum_e: f64 = exps.iter().sum();
+                for v in 0..vocab {
+                    let p_v = exps[v] / sum_e;
+                    let indicator = if v == ex_ids[i] as usize { 1.0 } else { 0.0 };
+                    let expected_g = d_loss_d_cur * (indicator - p_v);
+                    let actual_g = f64::from(got_grad[i * vocab + v]);
+                    let scale = expected_g.abs().max(1.0);
+                    assert!(
+                        (actual_g - expected_g).abs() <= 1e-4 * scale,
+                        "Candle guarded grad mismatch adv={adv} row={i} v={v}: got={actual_g}, expected={expected_g}"
+                    );
+                }
+            }
+            let pol_scale = exp_pol.abs().max(1.0);
+            let kl_scale = exp_kl.abs().max(1.0);
+            assert!((out.policy_loss_sum - exp_pol).abs() <= 1e-5 * pol_scale);
+            assert!((out.kl_sum - exp_kl).abs() <= 1e-5 * kl_scale);
+        }
+        let _ = cur_lps_f32;
     }
 
     #[test]
@@ -1822,12 +2960,11 @@ mod tests {
         let decoded_opt =
             decode_adamw_state_safetensors(&opt_bytes, &expected_shapes, Some(1)).unwrap();
 
-        let opt = &job1.optimizer;
-        let bc1 = 1.0 - opt.beta1;
-        let bc2 = 1.0 - opt.beta2;
-        let decay = 1.0 - opt.lr * opt.weight_decay;
+        // Replace circular trainer-moment update check with an independent forward-only
+        // finite-difference directional derivative check along the actual update direction
+        // `delta = w1 - w0` (which rejects reversed gradients with coherent moments!).
+        let mut delta_vecs: BTreeMap<String, Vec<f32>> = BTreeMap::new();
         let mut total_delta_sq = 0.0f64;
-        let mut max_param_err = 0.0f64;
         for (target, (ka, kb)) in updated_lora.targets().iter().zip(updated_lora.peft_keys()) {
             for (key, var) in [(ka, &target.lora_a), (kb, &target.lora_b)] {
                 let w1_vec = var
@@ -1841,29 +2978,97 @@ mod tests {
                     .to_vec1::<f32>()
                     .unwrap();
                 let w0_vec = &init_param_vecs[&key];
-                let moment = &decoded_opt.moments[&key];
-                for ((&w0, &w1), (&m1, &v1)) in w0_vec
+                let delta: Vec<f32> = w1_vec
                     .iter()
-                    .zip(w1_vec.iter())
-                    .zip(moment.m.iter().zip(moment.v.iter()))
-                {
-                    let d = f64::from(w1 - w0);
-                    total_delta_sq += d * d;
-                    let m_hat = f64::from(m1) / bc1;
-                    let v_hat = f64::from(v1) / bc2;
-                    let expected_w1 =
-                        f64::from(w0) * decay - opt.lr * m_hat / (v_hat.sqrt() + opt.eps);
-                    max_param_err = max_param_err.max((f64::from(w1) - expected_w1).abs());
-                }
+                    .zip(w0_vec.iter())
+                    .map(|(&w1, &w0)| {
+                        let d = f64::from(w1 - w0);
+                        total_delta_sq += d * d;
+                        d as f32
+                    })
+                    .collect();
+                let moment = &decoded_opt.moments[&key];
+                assert!(
+                    moment.m.iter().all(|x| x.is_finite())
+                        && moment.v.iter().all(|x| x.is_finite() && *x >= 0.0),
+                    "{label}: AdamW moments must be finite and v >= 0 for {key}"
+                );
+                delta_vecs.insert(key, delta);
             }
         }
+        let delta_norm = total_delta_sq.sqrt();
         assert!(
-            total_delta_sq.sqrt() > 1e-5,
+            delta_norm > 1e-5,
             "{label}: GRPO update must move LoRA parameters"
         );
+        let eval_group_loss_at_offset = |eps_scale: f64| -> f64 {
+            let probe_lora = QwenTrainableLora::init_from_job(&model, &job1, policy_dtype).unwrap();
+            for (target, (ka, kb)) in probe_lora.targets().iter().zip(probe_lora.peft_keys()) {
+                for (key, var) in [(ka, &target.lora_a), (kb, &target.lora_b)] {
+                    let w0 = &init_param_vecs[&key];
+                    let d = &delta_vecs[&key];
+                    let perturbed: Vec<f32> = w0
+                        .iter()
+                        .zip(d.iter())
+                        .map(|(&a, &b)| (f64::from(a) + eps_scale * f64::from(b)) as f32)
+                        .collect();
+                    let t = Tensor::from_slice(&perturbed, var.dims(), &model.device).unwrap();
+                    var.set(&t).unwrap();
+                }
+            }
+            let mut turn_cur = Vec::new();
+            for ep in &ref_group.episodes {
+                for turn in &ep.turns {
+                    let (input_ids, _) = build_turn_inputs(turn);
+                    let logits = forward_logits(&model, &probe_lora, &[input_ids]).unwrap();
+                    let flat = logits
+                        .to_device(&Device::Cpu)
+                        .unwrap()
+                        .to_dtype(DType::F32)
+                        .unwrap()
+                        .flatten_all()
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap();
+                    let v = model.cfg.vocab_size as usize;
+                    let p_len = turn.prompt_token_ids.len();
+                    let g = turn.sampled_token_ids.len();
+                    let rows: Vec<&[f32]> = (0..g)
+                        .map(|j| {
+                            let pos = p_len - 1 + j;
+                            &flat[pos * v..(pos + 1) * v]
+                        })
+                        .collect();
+                    turn_cur.push(
+                        compute_grpo_reference_token_logprobs_f64(
+                            &rows,
+                            &turn.sampled_token_ids,
+                            &turn.sampling_support,
+                        )
+                        .unwrap(),
+                    );
+                }
+            }
+            let inputs: Vec<GrpoTurnReferenceInput<'_>> = (0..turn_cur.len())
+                .map(|i| GrpoTurnReferenceInput {
+                    advantage: ref_turn_adv[i],
+                    current_logprobs: &turn_cur[i],
+                    behavior_logprobs: &ref_turn_old[i],
+                    ref_logprobs: Some(&ref_turn_ref[i]),
+                    sampled_action_mask: &ref_turn_mask[i],
+                })
+                .collect();
+            grpo_reference_group_loss_f64(&inputs, &grpo_spec)
+                .unwrap()
+                .total_loss
+        };
+        let fd_eps = 1e-3 / delta_norm.max(1e-3);
+        let loss_plus = eval_group_loss_at_offset(fd_eps);
+        let loss_minus = eval_group_loss_at_offset(-fd_eps);
+        let directional_deriv = (loss_plus - loss_minus) / (2.0 * fd_eps);
         assert!(
-            max_param_err < 1e-5,
-            "{label}: one-step AdamW parameter update deviates from f64 reference by {max_param_err}"
+            directional_deriv < -1e-6,
+            "{label}: independent forward-only directional derivative along (w1 - w0) must be strictly negative (descent), got {directional_deriv}"
         );
 
         // 2. Explicit refusals: stale policy, mixed policy, mixed task, incomplete, cancelled,

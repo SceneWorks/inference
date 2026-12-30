@@ -6,7 +6,7 @@ use std::ops::Range;
 
 impl shared::TrainingHead for Trainer {
     fn vocab(&self) -> usize {
-        g::VOCAB_SIZE
+        self.model.cfg.vocab_size as usize
     }
     fn project(&self, h: &Tensor) -> Result<Tensor> {
         let logits = __model_proof_output!(self.model.project_logits(h))?;
@@ -250,7 +250,24 @@ impl Trainer {
         };
         // Same-device Tensor::to_device only clones the immutable handles.
         let mut layer = layers[index].copy_to_device(&self.model.device)?;
-        let (attn, mlp) = layer.glimmer_slots()?;
+        #[cfg(test)]
+        let (attn, mlp) = if self.base.is_none() {
+            layer.glimmer_slots_for_audit()?
+        } else {
+            let h = self.model.cfg.hidden_size as usize;
+            let inter = self.model.cfg.intermediate_size as usize;
+            let q = (self.model.cfg.num_heads * self.model.cfg.head_dim) as usize;
+            let kv = (self.model.cfg.num_kv_heads * self.model.cfg.head_dim) as usize;
+            layer.glimmer_slots_for_dims(q, kv, h, inter)?
+        };
+        #[cfg(not(test))]
+        let (attn, mlp) = {
+            let h = self.model.cfg.hidden_size as usize;
+            let inter = self.model.cfg.intermediate_size as usize;
+            let q = (self.model.cfg.num_heads * self.model.cfg.head_dim) as usize;
+            let kv = (self.model.cfg.num_kv_heads * self.model.cfg.head_dim) as usize;
+            layer.glimmer_slots_for_dims(q, kv, h, inter)?
+        };
         if !reference {
             let pairs = self.targets.iter().filter(|t| t.layer == index).map(|t| {
                 (
@@ -303,7 +320,7 @@ impl Trainer {
             })?;
         }
         let mut inputs = Vec::new();
-        for i in 0..g::NUM_LAYERS {
+        for i in 0..self.model.cfg.num_layers {
             self.cancel.check("Glimmer forward layer")?;
             let layer = self.layer(i, false, reference)?;
             let Attention::Gqa(a) = &layer.attn else {

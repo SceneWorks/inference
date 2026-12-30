@@ -1,0 +1,141 @@
+name: Trainer Qualification (SW-F413)
+
+# Dedicated unsealed manual-only workflow for SW-F413 trainer qualification retention,
+# independent CPU regrading, and per-family/backend/objective matrix reporting.
+on:
+  workflow_dispatch:
+    inputs:
+      campaign_id:
+        description: 'Controlled-storage campaign identifier (e.g. sw-f413-manual-1)'
+        type: string
+        required: true
+      candidate_sha:
+        description: '40-hex candidate commit SHA (defaults to github.sha when blank)'
+        type: string
+        required: false
+        default: ''
+      evidence_dir:
+        description: 'Optional relative path to staged trainer-qualification evidence bundles to retain'
+        type: string
+        required: false
+        default: ''
+      qwen4_consumption_path:
+        description: 'Optional relative path to source-bound Qwen4 adapter consumption JSON'
+        type: string
+        required: false
+        default: ''
+      changed_paths_json:
+        description: 'Optional relative path to changed-paths-by-source JSON'
+        type: string
+        required: false
+        default: ''
+      storage_root:
+        description: 'Optional persistent self-hosted controlled storage root (defaults to TRAINER_QUALIFICATION_EVIDENCE_DIR or DEV_HOST_ROOT/campaigns/inference/trainer-qualification)'
+        type: string
+        required: false
+        default: ''
+      publish_retained_artifact:
+        description: 'Publish the complete retained campaign directory (bundles, replay_inputs, storage-index.json) as a 90-day Actions artifact'
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    name: Retain and grade trainer qualification matrix (CPU)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve controlled storage and retain staged trainer evidence
+        shell: bash
+        env:
+          CAMPAIGN_ID: ${{ inputs.campaign_id }}
+          EVIDENCE_DIR: ${{ inputs.evidence_dir }}
+          STORAGE_ROOT_INPUT: ${{ inputs.storage_root }}
+          PUBLISH_RETAINED_ARTIFACT: ${{ inputs.publish_retained_artifact }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${STORAGE_ROOT_INPUT}" ]]; then
+            STORAGE_ROOT="${STORAGE_ROOT_INPUT}"
+          elif [[ -n "${TRAINER_QUALIFICATION_EVIDENCE_DIR:-}" ]]; then
+            STORAGE_ROOT="${TRAINER_QUALIFICATION_EVIDENCE_DIR}"
+          elif [[ -n "${DEV_HOST_ROOT:-}" ]]; then
+            STORAGE_ROOT="${DEV_HOST_ROOT}/campaigns/inference/trainer-qualification"
+          elif [[ "${PUBLISH_RETAINED_ARTIFACT}" == "true" ]]; then
+            STORAGE_ROOT="${RUNNER_TEMP}/trainer-qualification-storage"
+          else
+            echo "::error::Neither persistent controlled storage (storage_root / TRAINER_QUALIFICATION_EVIDENCE_DIR / DEV_HOST_ROOT) nor retained artifact publication (publish_retained_artifact=true) is configured; refusing to silently discard retained evidence on ephemeral RUNNER_TEMP." >&2
+            exit 1
+          fi
+          CAMPAIGN_DIR="${STORAGE_ROOT}/${CAMPAIGN_ID}"
+          mkdir -p "${CAMPAIGN_DIR}"
+          echo "TRAINER_QUALIFICATION_STORAGE_ROOT=${STORAGE_ROOT}" >> "${GITHUB_ENV}"
+          echo "TRAINER_QUALIFICATION_CAMPAIGN_DIR=${CAMPAIGN_DIR}" >> "${GITHUB_ENV}"
+          if [[ -n "${EVIDENCE_DIR}" ]]; then
+            python3 scripts/release/trainer_qualification.py retain \
+              --evidence-dir "${EVIDENCE_DIR}" \
+              --campaign-id "${CAMPAIGN_ID}" \
+              --storage-root "${STORAGE_ROOT}"
+          fi
+
+      - name: Build and summarize per-family / per-backend / per-objective qualification matrix
+        shell: bash
+        env:
+          CAMPAIGN_ID: ${{ inputs.campaign_id }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          QWEN4_CONSUMPTION_PATH: ${{ inputs.qwen4_consumption_path }}
+          CHANGED_PATHS_JSON: ${{ inputs.changed_paths_json }}
+        run: |
+          set -euo pipefail
+          TARGET_SHA="${CANDIDATE_SHA:-${GITHUB_SHA}}"
+          BUNDLES_DIR="${TRAINER_QUALIFICATION_STORAGE_ROOT}/${CAMPAIGN_ID}"
+          mkdir -p "${BUNDLES_DIR}" "${RUNNER_TEMP}/trainer-qualification-report"
+          ARGS=(
+            scripts/release/trainer_qualification.py matrix
+            --bundles-dir "${BUNDLES_DIR}"
+            --candidate-sha "${TARGET_SHA}"
+            --json-out "${RUNNER_TEMP}/trainer-qualification-report/matrix.json"
+            --markdown-out "${RUNNER_TEMP}/trainer-qualification-report/summary.md"
+          )
+          if [[ -n "${QWEN4_CONSUMPTION_PATH}" ]]; then
+            ARGS+=(--qwen4-consumption "${QWEN4_CONSUMPTION_PATH}")
+          fi
+          if [[ -n "${CHANGED_PATHS_JSON}" ]]; then
+            ARGS+=(--changed-paths-json "${CHANGED_PATHS_JSON}")
+          fi
+          set +e
+          python3 "${ARGS[@]}"
+          STATUS=$?
+          set -e
+          if [[ -f "${RUNNER_TEMP}/trainer-qualification-report/summary.md" ]]; then
+            cat "${RUNNER_TEMP}/trainer-qualification-report/summary.md" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          exit "${STATUS}"
+
+      - name: Upload trainer qualification matrix report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trainer-qualification-matrix-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/trainer-qualification-report
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Upload retained trainer qualification campaign evidence
+        if: always() && inputs.publish_retained_artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trainer-qualification-evidence-${{ inputs.campaign_id }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.TRAINER_QUALIFICATION_CAMPAIGN_DIR }}
+          retention-days: 90
+          if-no-files-found: warn

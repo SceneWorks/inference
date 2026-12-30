@@ -154,3 +154,129 @@ class AdapterWindow(unittest.TestCase):
         for bad in (dict(numeric, failure=w.FIDELITY_FAILURE), dict(numeric, raw=[1]), gate):
             with self.assertRaises(ValueError):
                 w.verify_gate(bad, limits, miss, margins)
+
+    def test_independent_original_limit_verdict_flags_masked_v1_failure(self):
+        diag_row = dict(max_abs=1.5, rmse=0.0491041020161874, cosine_distance=0.00011340556132022339)
+        verdict = w.original_limit_verdict(diag_row, w.V1_WINDOW_TAP25_LIMITS, w.V2_WINDOW_TAP25_LIMITS)
+        self.assertFalse(verdict['original_v1_passed'])
+        self.assertTrue(verdict['newer_rule_passed'])
+        self.assertTrue(verdict['masked_by_newer_rule'])
+        self.assertEqual(
+            verdict['original_v1_failures'],
+            [dict(metric='max_abs', observed=1.5, limit=1.272735595703125)],
+        )
+
+        later_row = dict(max_abs=0.75, rmse=0.04343729247811595, cosine_distance=8.985694781382669e-05)
+        ok = w.original_limit_verdict(later_row, w.V1_WINDOW_TAP25_LIMITS, w.V2_WINDOW_TAP25_LIMITS)
+        self.assertTrue(ok['original_v1_passed'])
+        self.assertTrue(ok['newer_rule_passed'])
+        self.assertFalse(ok['masked_by_newer_rule'])
+        self.assertEqual(ok['original_v1_failures'], [])
+
+    def test_recurrence_capture_localizes_first_diverging_site_and_kernel_settings(self):
+        row0 = dict(max_abs=0.03125, rmse=0.003, cosine_distance=3.7e-6)
+        row1_base = dict(max_abs=0.0625, rmse=0.0031, cosine_distance=3.9e-6)
+        row1_cand = dict(max_abs=0.0625, rmse=0.0029, cosine_distance=3.4e-6)
+        row5_fail = dict(max_abs=1.5, rmse=0.049, cosine_distance=0.00011)
+        row5_ok = dict(max_abs=0.75, rmse=0.043, cosine_distance=8.9e-5)
+
+        def make_matrices(r1, tap25_r5):
+            out = {}
+            for key in w.LAYER_ORDER:
+                rows = [dict(row0), dict(r1), dict(row0), dict(row0), dict(row0), dict(row0), dict(row0)]
+                limits = dict(max_abs=1.0, rmse=0.5, cosine_distance=0.01)
+                if key == 'tap25':
+                    rows[5] = dict(tap25_r5)
+                    limits = dict(w.V1_WINDOW_TAP25_LIMITS)
+                out[key] = dict(rows=rows, gate=dict(limits=limits))
+            return out
+
+        baseline = make_matrices(row1_base, row5_ok)
+        candidate = make_matrices(row1_cand, row5_fail)
+        runtime = dict(
+            repo='SceneWorks/muse-glimmer-1.5-30b-candle-q8-v4',
+            revision='0237c16133b18089684244e36e506f8c9d8c8c7d',
+            config_sha256='4481790db8623f77ef5537dd29b81326a41a059e269a23c74a3d13f412cba86c',
+            adapter_digest='sha256:502883fbd922181f4c334a5e6fbb4c9993eea576f7ef16d3768ba0a36479ff57',
+            adapter_origin='bf16',
+            adapter_base_revision='4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa',
+            local_kv='bf16',
+            global_kv='bf16',
+            layer_residency='resident',
+            offload_policy='resident',
+            cuda_visibility='GPU-b1a31911-c7b4-2901-3d8b-9a62e228bfc0',
+            cuda_ordinal=0,
+            kernel_settings=dict(
+                fixed_order_decode=True,
+                prefill_projection='cublas_bf16_w8a16',
+                decode_projection='block_gemv_fixed_order',
+                decode_attention='deterministic_in_place_kv',
+                qk_norm_rope='fused_glimmer_rms_rope',
+                direct_softmax=False,
+                prefill_chunk_size=256,
+                workspace_bytes=32 << 20,
+            ),
+        )
+        file_hashes = {'x.bf16': 'a' * 64, 'stock.q.f32le': 'b' * 64}
+        capture = w.build_recurrence_capture(
+            candidate, file_hashes, runtime,
+            baseline_matrices=baseline,
+            v2_limits={'tap25': w.V2_WINDOW_TAP25_LIMITS},
+        )
+        self.assertFalse(capture['original_v1_passed'])
+        self.assertEqual(len(capture['failing_rows']), 1)
+        self.assertEqual(capture['failing_rows'][0]['matrix'], 'tap25')
+        self.assertEqual(capture['failing_rows'][0]['row'], 5)
+        self.assertTrue(capture['failing_rows'][0]['masked_by_newer_rule'])
+        self.assertTrue(capture['first_diverging_site']['prefill_row0_identical'])
+        self.assertEqual(capture['first_diverging_site']['first_diverging']['matrix'], 'tap1')
+        self.assertEqual(capture['first_diverging_site']['first_diverging']['row'], 1)
+        self.assertTrue(capture['kernel_settings']['recorded'])
+        self.assertEqual(capture['kernel_settings']['decode_projection'], 'block_gemv_fixed_order')
+
+        historical = copy.deepcopy(runtime)
+        historical.pop('kernel_settings')
+        hist_capture = w.build_recurrence_capture(baseline, file_hashes, historical)
+        self.assertTrue(hist_capture['original_v1_passed'])
+        self.assertFalse(hist_capture['kernel_settings']['recorded'])
+
+        bad_settings = dict(runtime['kernel_settings'], workspace_bytes=16)
+        with self.assertRaises(ValueError):
+            w.verify_kernel_settings(bad_settings)
+
+    def test_first_diverging_site_prefers_earlier_chronological_row_over_earlier_layer(self):
+        row_ok = dict(max_abs=0.03125, rmse=0.003, cosine_distance=3.7e-6)
+        row_diff = dict(max_abs=0.0625, rmse=0.004, cosine_distance=4.1e-6)
+        baseline = {key: dict(rows=[dict(row_ok), dict(row_ok)]) for key in w.LAYER_ORDER}
+        candidate = copy.deepcopy(baseline)
+        candidate['tap13']['rows'][0] = dict(row_diff)
+        candidate['tap1']['rows'][1] = dict(row_diff)
+
+        result = w.first_diverging_site(baseline, candidate)
+        self.assertFalse(result['prefill_row0_identical'])
+        self.assertEqual(result['first_diverging']['matrix'], 'tap13')
+        self.assertEqual(result['first_diverging']['row'], 0)
+
+        mismatched = copy.deepcopy(baseline)
+        mismatched['tap13']['rows'].append(dict(row_ok))
+        with self.assertRaises(ValueError):
+            w.first_diverging_site(mismatched, copy.deepcopy(mismatched))
+
+    def test_retained_cuda_q8_lora_window_evidence_artifact(self):
+        import json
+        root = Path(__file__).resolve().parents[2]
+        evidence = json.loads((root / w.EVIDENCE_PATH).read_text(encoding='utf-8'))
+        w.verify_retained_evidence(evidence)
+        for mutate in (
+            lambda d: d['diagnostic_evidence'].update(evidence_role='qualifying'),
+            lambda d: d['diagnostic_evidence'].update(qualifying=True),
+            lambda d: d['later_retained_runs'][0].update(comparable_target_rows=293),
+            lambda d: d['later_retained_runs'][1].update(v1_rejected_rows=1),
+            lambda d: d['later_retained_runs'][0]['window_tap25_row5'].update(max_abs=1.5),
+            lambda d: d['bounded_residual_uncertainty'].update(historical_cause_identified=True),
+            lambda d: d['old_vs_new_localization'].update(prefill_row0_identical_all_six_matrices=False),
+        ):
+            changed = copy.deepcopy(evidence)
+            mutate(changed)
+            with self.assertRaises(ValueError):
+                w.verify_retained_evidence(changed)

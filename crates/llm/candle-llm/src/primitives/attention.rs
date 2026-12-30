@@ -227,7 +227,7 @@ pub fn sdpa_gqa_causal(
 // here: NVFP4 in prefill, decode and verification, regardless of global KV format,
 // and W8A16 in prefill. W8A16 and BF16 decode and verify through the decode-attention
 // kernel instead, which divides the summed values by the summed weights once.
-fn glimmer_text_direct_softmax(mode: GlimmerMode) -> bool {
+pub(crate) fn glimmer_text_direct_softmax(mode: GlimmerMode) -> bool {
     !matches!(mode, GlimmerMode::Nvfp4 { .. } | GlimmerMode::CandleQ8W8A16)
 }
 

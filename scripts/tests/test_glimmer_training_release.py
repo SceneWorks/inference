@@ -33,6 +33,16 @@ class ReleaseTrainingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 select([bad])
 
+    def test_historical_receipt_stays_historical_and_cannot_bypass_replayable_verification(self):
+        old_receipt = {
+            "schema": training.HISTORICAL_SCHEMA,
+            "accepted": True,
+            "request": {"backend": "mlx", "mode": "numerical"},
+        }
+        self.assertTrue(training.is_historical_receipt(old_receipt))
+        with self.assertRaises(ValueError):
+            training.verify_replayable_evidence(old_receipt, "mlx", "numerical")
+
 
 if __name__ == "__main__":
     unittest.main()

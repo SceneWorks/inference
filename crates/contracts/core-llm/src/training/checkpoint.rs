@@ -18,7 +18,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::adapter::{canonical_adapter_digest, inspect_safetensors_header, SafetensorsHeader};
+use crate::adapter::{
+    canonical_adapter_digest, inspect_safetensors_header, AdapterIdentity, SafetensorsHeader,
+};
 
 use super::interchange::TemplateIdentity;
 use super::job::{NativeTrainingJobSpec, TrainingBaseSpec};
@@ -877,4 +879,189 @@ pub fn read_and_validate_resume_with_pins(
         policy_state,
         optimizer_header,
     })
+}
+
+fn read_non_symlink_checkpoint_bytes(path: &Path) -> Result<Vec<u8>, TrainingContractError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| TrainingContractError::Io {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(TrainingContractError::SymlinkNotAllowed {
+            path: path.display().to_string(),
+        });
+    }
+    if !meta.is_file() {
+        return Err(TrainingContractError::CorruptCheckpoint {
+            path: path.display().to_string(),
+            reason: "expected regular file inside committed checkpoint".to_string(),
+        });
+    }
+    fs::read(path).map_err(|e| TrainingContractError::Io {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })
+}
+
+/// Verify that the exact `optimizer_state.safetensors` bytes about to be consumed still match
+/// the size and SHA-256 recorded in `bundle.manifest`.
+pub fn verify_committed_optimizer_bytes(
+    bundle: &ValidatedResumeBundle,
+    opt_path: &Path,
+    opt_bytes: &[u8],
+) -> Result<(), TrainingContractError> {
+    let Some(file) = bundle.manifest.files.get(RESUME_OPTIMIZER_FILENAME) else {
+        return Err(TrainingContractError::CorruptCheckpoint {
+            path: opt_path.display().to_string(),
+            reason: "optimizer changed after committed resume validation".into(),
+        });
+    };
+    let expected_sha = normalize_sha256_hex("manifest.files.sha256", &file.sha256)?;
+    if file.size_bytes != opt_bytes.len() as u64 || expected_sha != sha256_bytes_hex(opt_bytes) {
+        return Err(TrainingContractError::CorruptCheckpoint {
+            path: opt_path.display().to_string(),
+            reason: "optimizer changed after committed resume validation".into(),
+        });
+    }
+    Ok(())
+}
+
+/// Read `optimizer_state.safetensors` from `bundle.resume_dir` (refusing symlinks) and verify
+/// the exact consumed bytes against `bundle.manifest`.
+pub fn read_committed_optimizer_bytes(
+    bundle: &ValidatedResumeBundle,
+) -> Result<Vec<u8>, TrainingContractError> {
+    let opt_path = bundle.resume_dir.join(RESUME_OPTIMIZER_FILENAME);
+    let opt_bytes = read_non_symlink_checkpoint_bytes(&opt_path)?;
+    verify_committed_optimizer_bytes(bundle, &opt_path, &opt_bytes)?;
+    Ok(opt_bytes)
+}
+
+/// Verify that a validated PEFT adapter's identity (`config_sha256`, `weights_sha256`,
+/// `adapter_digest`) matches the committed resume state in `bundle.state`.
+pub fn verify_committed_peft_identity(
+    bundle: &ValidatedResumeBundle,
+    identity: &AdapterIdentity,
+) -> Result<(), TrainingContractError> {
+    let expected_cfg = normalize_sha256_hex(
+        "resume_state.peft_config_sha256",
+        &bundle.state.peft_config_sha256,
+    )?;
+    let expected_wts = normalize_sha256_hex(
+        "resume_state.peft_weights_sha256",
+        &bundle.state.peft_weights_sha256,
+    )?;
+    let expected_digest =
+        normalize_sha256_ref("resume_state.adapter_digest", &bundle.state.adapter_digest)?;
+
+    let found_cfg =
+        normalize_sha256_hex("adapter.identity.config_sha256", &identity.config_sha256)?;
+    if found_cfg != expected_cfg {
+        return Err(TrainingContractError::ConflictingAdapterDigest {
+            expected: expected_cfg,
+            found: found_cfg,
+        });
+    }
+    let found_wts =
+        normalize_sha256_hex("adapter.identity.weights_sha256", &identity.weights_sha256)?;
+    if found_wts != expected_wts {
+        return Err(TrainingContractError::ConflictingAdapterDigest {
+            expected: expected_wts,
+            found: found_wts,
+        });
+    }
+    let found_digest =
+        normalize_sha256_ref("adapter.identity.adapter_digest", &identity.adapter_digest)?;
+    if found_digest != expected_digest {
+        return Err(TrainingContractError::ConflictingAdapterDigest {
+            expected: expected_digest,
+            found: found_digest,
+        });
+    }
+    Ok(())
+}
+
+/// Verify that exact consumed `adapter_config.json` and `adapter_model.safetensors` bytes still
+/// match the hashes and canonical `adapter_digest` recorded in `bundle.state`.
+pub fn verify_committed_peft_bytes(
+    bundle: &ValidatedResumeBundle,
+    peft_dir: &Path,
+    config_bytes: &[u8],
+    weights_bytes: &[u8],
+) -> Result<PeftExportReceipt, TrainingContractError> {
+    let config_sha256 = sha256_bytes_hex(config_bytes);
+    let weights_sha256 = sha256_bytes_hex(weights_bytes);
+    let expected_cfg = normalize_sha256_hex(
+        "resume_state.peft_config_sha256",
+        &bundle.state.peft_config_sha256,
+    )?;
+    let expected_wts = normalize_sha256_hex(
+        "resume_state.peft_weights_sha256",
+        &bundle.state.peft_weights_sha256,
+    )?;
+    if config_sha256 != expected_cfg {
+        return Err(TrainingContractError::ConflictingAdapterDigest {
+            expected: expected_cfg,
+            found: config_sha256,
+        });
+    }
+    if weights_sha256 != expected_wts {
+        return Err(TrainingContractError::ConflictingAdapterDigest {
+            expected: expected_wts,
+            found: weights_sha256,
+        });
+    }
+    let adapter_digest =
+        canonical_adapter_digest(&config_sha256, &weights_sha256).map_err(|e| {
+            TrainingContractError::CorruptCheckpoint {
+                path: peft_dir.display().to_string(),
+                reason: e.to_string(),
+            }
+        })?;
+    let expected_digest =
+        normalize_sha256_ref("resume_state.adapter_digest", &bundle.state.adapter_digest)?;
+    if adapter_digest != expected_digest {
+        return Err(TrainingContractError::ConflictingAdapterDigest {
+            expected: expected_digest,
+            found: adapter_digest,
+        });
+    }
+    Ok(PeftExportReceipt {
+        peft_dir: peft_dir.to_path_buf(),
+        config_sha256,
+        weights_sha256,
+        adapter_digest,
+    })
+}
+
+/// Read `adapter_config.json` and `adapter_model.safetensors` from `peft_dir` (refusing symlinks
+/// and overlapping directories), verify the exact bytes against `bundle.state`, and return the
+/// verified `adapter_model.safetensors` bytes along with the matching [`PeftExportReceipt`].
+pub fn read_committed_peft_weights_bytes(
+    bundle: &ValidatedResumeBundle,
+    peft_dir: &Path,
+) -> Result<(Vec<u8>, PeftExportReceipt), TrainingContractError> {
+    ensure_disjoint_artifact_dirs(peft_dir, &bundle.resume_dir)?;
+    let dir_meta = fs::symlink_metadata(peft_dir).map_err(|e| {
+        TrainingContractError::IncompleteCheckpoint {
+            path: peft_dir.display().to_string(),
+            reason: format!("resume PEFT directory missing or unreadable: {e}"),
+        }
+    })?;
+    if dir_meta.file_type().is_symlink() {
+        return Err(TrainingContractError::SymlinkNotAllowed {
+            path: peft_dir.display().to_string(),
+        });
+    }
+    if !dir_meta.is_dir() {
+        return Err(TrainingContractError::CorruptCheckpoint {
+            path: peft_dir.display().to_string(),
+            reason: "resume PEFT path is not a directory".to_string(),
+        });
+    }
+    let config_bytes = read_non_symlink_checkpoint_bytes(&peft_dir.join("adapter_config.json"))?;
+    let weights_bytes =
+        read_non_symlink_checkpoint_bytes(&peft_dir.join("adapter_model.safetensors"))?;
+    let receipt = verify_committed_peft_bytes(bundle, peft_dir, &config_bytes, &weights_bytes)?;
+    Ok((weights_bytes, receipt))
 }

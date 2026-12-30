@@ -379,8 +379,62 @@ def check_record(folder, prefix, activations):
     return attempted(records)
 
 
+def check_grpo_kl_loss(data, job):
+    """Reject loss-only omission, doubling, or reversal of KL even below the 32-ulp scalar floor."""
+    kl_beta = float(job["grpo"]["kl_beta"])
+    if not math.isfinite(kl_beta) or kl_beta < 0.0:
+        raise ValueError("invalid kl_beta in training job")
+    surrogate = [float(x) for x in data["grpo.surrogate"]]
+    kl = [float(x) for x in data["grpo.kl"]]
+    loss_arr = data["grpo.loss"]
+    if not surrogate or len(surrogate) != len(kl) or len(loss_arr) != 1:
+        raise ValueError("invalid GRPO scalar tensor layout")
+    actual_loss = float(loss_arr[0])
+    if not all(math.isfinite(x) for x in (*surrogate, *kl, actual_loss)):
+        raise ValueError("nonfinite GRPO loss or KL component")
+    n = float(len(surrogate))
+    policy_loss = math.fsum(-s for s in surrogate) / n
+    mean_kl = math.fsum(kl) / n
+    kl_term = kl_beta * mean_kl
+    expected_loss = policy_loss + kl_term
+    err_expected = abs(actual_loss - expected_loss)
+    dominant = max(abs(policy_loss), abs(expected_loss), abs(kl_term), 1e-12)
+    fp32_tight = 8.0 * (2.0**-24) * dominant
+    if kl_beta > 0.0 and kl_term > 0.0:
+        err_omitted = abs(actual_loss - policy_loss)
+        err_doubled = abs(actual_loss - (policy_loss + 2.0 * kl_term))
+        err_reversed = abs(actual_loss - (policy_loss - kl_term))
+        if err_expected >= err_reversed and err_reversed < err_omitted:
+            raise ValueError(
+                f"inconsistent GRPO KL contribution in loss (reversed KL): "
+                f"actual={actual_loss!r} expected={expected_loss!r} reversed={policy_loss - kl_term!r} kl_term={kl_term!r}"
+            )
+        if err_expected >= err_omitted:
+            raise ValueError(
+                f"inconsistent GRPO KL contribution in loss (omitted KL): "
+                f"actual={actual_loss!r} expected={expected_loss!r} omitted={policy_loss!r} kl_term={kl_term!r}"
+            )
+        if err_expected >= err_doubled:
+            raise ValueError(
+                f"inconsistent GRPO KL contribution in loss (doubled KL): "
+                f"actual={actual_loss!r} expected={expected_loss!r} doubled={policy_loss + 2.0 * kl_term!r} kl_term={kl_term!r}"
+            )
+        kl_tol = min(fp32_tight, 0.25 * kl_term) if kl_term > 4.0 * fp32_tight else 0.25 * kl_term
+        if err_expected > max(kl_tol, 2.0 * (2.0**-24) * dominant):
+            raise ValueError(
+                f"inconsistent GRPO KL contribution in loss: "
+                f"|actual - expected|={err_expected!r} exceeds tight KL bound"
+            )
+    elif err_expected > fp32_tight:
+        raise ValueError(
+            f"inconsistent GRPO loss with zero KL term: actual={actual_loss!r} expected={expected_loss!r}"
+        )
+
+
 def check_math(path, job, actions):
-    training.check_math(training.decode(path.read_bytes()), job, actions)
+    data = training.decode(path.read_bytes())
+    training.check_math(data, job, actions)
+    check_grpo_kl_loss(data, job)
 
 
 def grade_training(bound, folder, backend, reference, old_limits):

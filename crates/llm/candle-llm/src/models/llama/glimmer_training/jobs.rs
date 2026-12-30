@@ -304,6 +304,7 @@ pub(super) fn run_grpo_update(
             rng: trainer.progress.rng.state(),
             frozen_base_digest_before: before,
             frozen_base_digest_after: after,
+            numerical_guard_activations: trainer.last_numerical_guard_activations,
         });
         Ok(report)
     })();
@@ -382,7 +383,7 @@ fn unchanged(trainer: &Trainer, before: &str) -> core_llm::Result<String> {
 // LM head, every layer's norms, and all eight frozen projections. The base
 // seal also checks the original source each time.
 pub(super) fn frozen_digest(trainer: &Trainer) -> Result<String> {
-    trainer.base.ensure_unchanged().map_err(source_error)?;
+    trainer.ensure_base_unchanged()?;
     let mut hash = Sha256::new();
     let mut add = |tensor: &Tensor| shared::hash_tensor_bytes(&mut hash, tensor, Some(4096));
     let weight = |projection: &Projection| match projection {

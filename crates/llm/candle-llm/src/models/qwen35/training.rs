@@ -35,9 +35,9 @@ use core_llm::adapter::{
 };
 use core_llm::training::{
     build_grpo_filtered_support_plan, grpo_logprob_temperature, grpo_support_requires_filtering,
-    validate_grpo_sampling_support, GrpoFilteredSupportPlan, LoraTrainingSpec,
-    NativeTrainingJobSpec, PeftTensorPayload, SamplingSupport, TrainingBaseFamily,
-    TrainingContractError,
+    guard_grpo_log_delta, validate_grpo_sampling_support, GrpoFilteredSupportPlan,
+    GrpoNumericalGuardActivations, LoraTrainingSpec, NativeTrainingJobSpec, PeftTensorPayload,
+    SamplingSupport, TrainingBaseFamily, TrainingContractError,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -3043,6 +3043,7 @@ pub(crate) struct CandleGrpoTurnOutput {
     pub policy_loss_sum: f64,
     pub kl_sum: f64,
     pub clipped_tokens: usize,
+    pub numerical_guard_activations: GrpoNumericalGuardActivations,
     pub grads: GradStore,
 }
 
@@ -3055,6 +3056,7 @@ pub struct CandleGrpoLossBreakdown {
     pub policy_loss_sum: f64,
     pub kl_sum: f64,
     pub clipped_tokens: usize,
+    pub numerical_guard_activations: GrpoNumericalGuardActivations,
 }
 
 /// Differentiable Candle GRPO clipped surrogate + optional Schulman k3 KL loss over `[G, V]`
@@ -3117,6 +3119,11 @@ pub fn candle_grpo_surrogate_and_kl_loss_tensors(
             });
         }
     }
+    if kl_beta > 0.0 && ref_logprobs.is_none() {
+        return Err(QwenTrainingError::InvalidBatch {
+            reason: "ref_logprobs required when kl_beta > 0".to_string(),
+        });
+    }
     for (idx, &tok) in sampled_ids.iter().enumerate() {
         if tok as usize >= vocab {
             return Err(QwenTrainingError::InvalidBatch {
@@ -3138,53 +3145,160 @@ pub fn candle_grpo_surrogate_and_kl_loss_tensors(
     } else {
         None
     };
+
+    // Fail closed on any required (masked-in) zero-support action BEFORE constructing autograd
+    // loss terms, while ignoring masked-out tokens and ignoring unused references when kl_beta == 0.
+    for i in 0..n {
+        let mask_f32 = sampled_action_mask[i];
+        if !mask_f32.is_finite() || mask_f32 < 0.0 {
+            return Err(QwenTrainingError::InvalidBatch {
+                reason: format!("sampled_action_mask[{i}] must be finite and >= 0, got {mask_f32}"),
+            });
+        }
+        if mask_f32 == 0.0 {
+            continue;
+        }
+        if let Some(p) = &plan {
+            if !p.in_support[i] {
+                return Err(TrainingContractError::GrpoZeroSupportAction {
+                    distribution: "current".to_string(),
+                    step: i,
+                    token_id: Some(sampled_ids[i]),
+                    reason: "required action falls outside filtered current policy support"
+                        .to_string(),
+                }
+                .into());
+            }
+        }
+        let old_lp = behavior_logprobs[i];
+        if old_lp == f32::NEG_INFINITY {
+            return Err(TrainingContractError::GrpoZeroSupportAction {
+                distribution: "behavior".to_string(),
+                step: i,
+                token_id: Some(sampled_ids[i]),
+                reason: "required action has zero probability (-inf logprob) under behavior policy"
+                    .to_string(),
+            }
+            .into());
+        }
+        if !old_lp.is_finite() || old_lp > 0.0 {
+            return Err(QwenTrainingError::InvalidBatch {
+                reason: format!("behavior_logprobs[{i}] must be finite and <= 0.0, got {old_lp}"),
+            });
+        }
+        if kl_beta > 0.0 {
+            let ref_lp = ref_logprobs.expect("checked above")[i];
+            if ref_lp == f32::NEG_INFINITY {
+                return Err(TrainingContractError::GrpoZeroSupportAction {
+                    distribution: "reference".to_string(),
+                    step: i,
+                    token_id: Some(sampled_ids[i]),
+                    reason:
+                        "required action falls outside filtered frozen reference support with kl_beta > 0"
+                            .to_string(),
+                }
+                .into());
+            }
+            if !ref_lp.is_finite() || ref_lp > 0.0 {
+                return Err(QwenTrainingError::InvalidBatch {
+                    reason: format!("ref_logprobs[{i}] must be finite and <= 0.0, got {ref_lp}"),
+                });
+            }
+        }
+    }
+
     let scaled = (&logits_f32 * (1.0 / temperature))?;
     let cur_lp = candle_processed_selected_logprobs(&scaled, sampled_ids, plan.as_ref())?;
 
-    // Compute detached clip decisions in f64 on host for exact tie-free analytical derivatives.
-    let cur_lp_host = cur_lp.detach().to_device(&Device::Cpu)?.to_vec1::<f32>()?;
-    let clamp_lim = core_llm::training::GRPO_LOG_RATIO_CLAMP;
+    // Compute detached clip & numerical-guard decisions in f64 on host using the single canonical
+    // `guard_grpo_log_delta` contract for exact tie-free analytical derivatives.
+    let mut cur_lp_host = cur_lp.detach().to_device(&Device::Cpu)?.to_vec1::<f32>()?;
+    if let Some(p) = &plan {
+        for (i, lp) in cur_lp_host.iter_mut().enumerate() {
+            if !p.in_support[i] {
+                *lp = f32::NEG_INFINITY;
+            }
+        }
+    }
     let lo = 1.0 - clip_eps_low;
     let hi = 1.0 + clip_eps_high;
 
+    let mut old_lp_safe = Vec::with_capacity(n);
+    let mut ref_lp_safe = Vec::with_capacity(if kl_beta > 0.0 { n } else { 0 });
+    let mut ratio_grad_mask = Vec::with_capacity(n);
+    let mut ratio_clamped_const = Vec::with_capacity(n);
+    let mut kl_grad_mask = Vec::with_capacity(if kl_beta > 0.0 { n } else { 0 });
+    let mut kl_clamped_const = Vec::with_capacity(if kl_beta > 0.0 { n } else { 0 });
     let mut unclipped_w = Vec::with_capacity(n);
     let mut clipped_const = Vec::with_capacity(n);
     let mut clipped_tokens = 0usize;
     let mut policy_loss_sum = 0.0f64;
     let mut kl_sum = 0.0f64;
+    let mut guard_activations = GrpoNumericalGuardActivations::default();
 
     for i in 0..n {
         let mask_i = f64::from(sampled_action_mask[i]);
+        if mask_i == 0.0 {
+            // Masked-out step: feed finite neutral values so `-inf`/`NaN` never enters autograd.
+            old_lp_safe.push(0.0f32);
+            ratio_grad_mask.push(0.0f32);
+            ratio_clamped_const.push(0.0f32);
+            unclipped_w.push(0.0f32);
+            clipped_const.push(0.0f32);
+            if kl_beta > 0.0 {
+                ref_lp_safe.push(0.0f32);
+                kl_grad_mask.push(0.0f32);
+                kl_clamped_const.push(0.0f32);
+            }
+            continue;
+        }
         let cur_i = f64::from(cur_lp_host[i]);
         let old_i = f64::from(behavior_logprobs[i]);
-        let log_r = (cur_i - old_i).clamp(-clamp_lim, clamp_lim);
-        let ratio_i = log_r.exp();
+        old_lp_safe.push(behavior_logprobs[i]);
+
+        let ratio_guard = guard_grpo_log_delta(cur_i - old_i)?;
+        if ratio_guard.activated {
+            guard_activations.log_ratio = guard_activations.log_ratio.saturating_add(1);
+            ratio_grad_mask.push(0.0f32);
+            ratio_clamped_const.push(ratio_guard.guarded_delta as f32);
+        } else {
+            ratio_grad_mask.push(1.0f32);
+            ratio_clamped_const.push(0.0f32);
+        }
+        let ratio_i = ratio_guard.guarded_delta.exp();
         let clipped_r = ratio_i.clamp(lo, hi);
         let is_clipped = (advantage > 0.0 && ratio_i > hi) || (advantage < 0.0 && ratio_i < lo);
         if is_clipped {
             unclipped_w.push(0.0f32);
             clipped_const.push((-(clipped_r * advantage) * mask_i) as f32);
-            if mask_i > 0.0 {
-                clipped_tokens += 1;
-                policy_loss_sum += -(clipped_r * advantage) * mask_i;
-            }
+            clipped_tokens += 1;
+            policy_loss_sum += -(clipped_r * advantage) * mask_i;
         } else {
             unclipped_w.push(((-advantage) * mask_i) as f32);
             clipped_const.push(0.0f32);
-            if mask_i > 0.0 {
-                policy_loss_sum += -(ratio_i * advantage) * mask_i;
-            }
+            policy_loss_sum += -(ratio_i * advantage) * mask_i;
         }
-        if let Some(refs) = ref_logprobs {
-            if mask_i > 0.0 {
-                let delta = (f64::from(refs[i]) - cur_i).clamp(-clamp_lim, clamp_lim);
-                kl_sum += (delta.exp() - delta - 1.0) * mask_i;
+        if kl_beta > 0.0 {
+            let ref_i = f64::from(ref_logprobs.expect("checked above")[i]);
+            ref_lp_safe.push(ref_logprobs.expect("checked above")[i]);
+            let kl_guard = guard_grpo_log_delta(ref_i - cur_i)?;
+            if kl_guard.activated {
+                guard_activations.kl_delta = guard_activations.kl_delta.saturating_add(1);
+                kl_grad_mask.push(0.0f32);
+                kl_clamped_const.push(kl_guard.guarded_delta as f32);
+            } else {
+                kl_grad_mask.push(1.0f32);
+                kl_clamped_const.push(0.0f32);
             }
+            kl_sum +=
+                (kl_guard.guarded_delta.exp() - kl_guard.guarded_delta - 1.0).max(0.0) * mask_i;
         }
     }
 
-    let old_lp_t = Tensor::from_vec(behavior_logprobs.to_vec(), (n,), dev)?;
-    let log_ratio = (&cur_lp - &old_lp_t)?.clamp(-clamp_lim as f32, clamp_lim as f32)?;
+    let old_lp_t = Tensor::from_vec(old_lp_safe, (n,), dev)?;
+    let ratio_grad_mask_t = Tensor::from_vec(ratio_grad_mask, (n,), dev)?;
+    let ratio_clamped_const_t = Tensor::from_vec(ratio_clamped_const, (n,), dev)?;
+    let log_ratio = (((&cur_lp - &old_lp_t)? * ratio_grad_mask_t)? + ratio_clamped_const_t)?;
     let ratio = log_ratio.exp()?;
     let unclipped_w_t = Tensor::from_vec(unclipped_w, (n,), dev)?;
     let clipped_const_t = Tensor::from_vec(clipped_const, (n,), dev)?;
@@ -3192,12 +3306,11 @@ pub fn candle_grpo_surrogate_and_kl_loss_tensors(
     let policy_sum_t = policy_tok_loss.sum_all()?;
 
     let total_sum_t = if kl_beta > 0.0 {
-        let refs = ref_logprobs.ok_or_else(|| QwenTrainingError::InvalidBatch {
-            reason: "ref_logprobs required when kl_beta > 0".to_string(),
-        })?;
-        let ref_lp_t = Tensor::from_vec(refs.to_vec(), (n,), dev)?;
+        let ref_lp_t = Tensor::from_vec(ref_lp_safe, (n,), dev)?;
         let mask_t = Tensor::from_vec(sampled_action_mask.to_vec(), (n,), dev)?;
-        let kl_delta = (&ref_lp_t - &cur_lp)?.clamp(-clamp_lim as f32, clamp_lim as f32)?;
+        let kl_grad_mask_t = Tensor::from_vec(kl_grad_mask, (n,), dev)?;
+        let kl_clamped_const_t = Tensor::from_vec(kl_clamped_const, (n,), dev)?;
+        let kl_delta = (((&ref_lp_t - &cur_lp)? * kl_grad_mask_t)? + kl_clamped_const_t)?;
         let kl_tok = ((kl_delta.exp()? - &kl_delta)? - 1.0)?;
         let kl_sum_t = (kl_tok * mask_t)?.sum_all()?;
         (&policy_sum_t + (kl_sum_t * kl_beta)?)?
@@ -3213,6 +3326,7 @@ pub fn candle_grpo_surrogate_and_kl_loss_tensors(
         policy_loss_sum,
         kl_sum,
         clipped_tokens,
+        numerical_guard_activations: guard_activations,
     })
 }
 
@@ -3324,9 +3438,16 @@ pub(crate) fn reference_logprobs_for_chunk(
         None
     };
     let scaled = (logits_f32 * (1.0 / temperature))?;
-    let picked = candle_processed_selected_logprobs(&scaled, chunk_ids, plan.as_ref())?
+    let mut picked = candle_processed_selected_logprobs(&scaled, chunk_ids, plan.as_ref())?
         .to_device(&Device::Cpu)?
         .to_vec1::<f32>()?;
+    if let Some(p) = &plan {
+        for (i, lp) in picked.iter_mut().enumerate() {
+            if !p.in_support[i] {
+                *lp = f32::NEG_INFINITY;
+            }
+        }
+    }
     Ok(picked)
 }
 
@@ -3382,6 +3503,7 @@ pub(crate) fn grpo_turn_forward_and_backward_checkpointed(
             policy_loss_sum,
             kl_sum,
             clipped_tokens,
+            numerical_guard_activations,
             cot,
         } = chunked_grpo_loss_and_cotangent(model, h_last, turn)?;
         // 3. Reverse per-layer checkpointed VJP using per-expert leaf `Var`s.
@@ -3392,6 +3514,7 @@ pub(crate) fn grpo_turn_forward_and_backward_checkpointed(
             policy_loss_sum,
             kl_sum,
             clipped_tokens,
+            numerical_guard_activations,
             grads: master,
         })
     })
@@ -3402,6 +3525,7 @@ pub(crate) struct GrpoHeadOutput {
     pub policy_loss_sum: f64,
     pub kl_sum: f64,
     pub clipped_tokens: usize,
+    pub numerical_guard_activations: GrpoNumericalGuardActivations,
     pub cot: Tensor,
 }
 
@@ -3427,6 +3551,7 @@ pub(crate) fn chunked_grpo_loss_and_cotangent(
     let mut policy_loss_sum = 0.0f64;
     let mut kl_sum = 0.0f64;
     let mut clipped_tokens = 0usize;
+    let mut numerical_guard_activations = GrpoNumericalGuardActivations::default();
 
     let mut offset = 0usize;
     while offset < g {
@@ -3462,6 +3587,8 @@ pub(crate) fn chunked_grpo_loss_and_cotangent(
         policy_loss_sum += breakdown.policy_loss_sum;
         kl_sum += breakdown.kl_sum;
         clipped_tokens = clipped_tokens.saturating_add(breakdown.clipped_tokens);
+        numerical_guard_activations =
+            numerical_guard_activations.saturating_add(breakdown.numerical_guard_activations);
 
         let chunk_grads = breakdown.total_loss.backward()?;
         let g_chunk = model.chunk_gradient(&chunk_grads, &h_chunk_var)?;
@@ -3488,6 +3615,7 @@ pub(crate) fn chunked_grpo_loss_and_cotangent(
         policy_loss_sum,
         kl_sum,
         clipped_tokens,
+        numerical_guard_activations,
         cot,
     })
 }

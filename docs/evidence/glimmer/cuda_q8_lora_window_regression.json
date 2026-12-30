@@ -1,0 +1,250 @@
+{
+  "schema": "glimmer-cuda-q8-lora-window-regression-v1",
+  "item": "SW-7711",
+  "extends": "SW-7685",
+  "original_v1_window_tap25_limits": {
+    "max_abs": 1.272735595703125,
+    "rmse": 0.07154647030986237,
+    "cosine_distance": 0.0002375122010671582
+  },
+  "newer_v2_window_tap25_limits": {
+    "max_abs": 2.1259613037109375,
+    "rmse": 0.08371617852143032,
+    "cosine_distance": 0.0003240766771182404
+  },
+  "comparable_target_rows": 294,
+  "comparable_target_matrices": 44,
+  "diagnostic_evidence": {
+    "evidence_role": "diagnostic",
+    "qualifying": false,
+    "prior_failure": {
+      "run_id": 51380369443,
+      "run_attempt": 1,
+      "artifact_id": 17687214414,
+      "source_sha": "31d4c63314ec3805638a58a6a3c802c3b33647d3",
+      "artifact_sha256": "2a4220a3a6e5c43aced13558a4c1d9a27ab09b69982c8611d606a943265d16fe",
+      "window_tap25_row5_max_abs": 1.5,
+      "original_v1_verdict": {
+        "original_v1_passed": false,
+        "original_v1_failures": [
+          {
+            "metric": "max_abs",
+            "observed": 1.5,
+            "limit": 1.272735595703125
+          }
+        ],
+        "newer_rule_passed": true,
+        "masked_by_newer_rule": true
+      }
+    },
+    "sw7685_control": {
+      "run_id": 51401845366,
+      "run_attempt": 1,
+      "artifact_id": 17705717101,
+      "source_sha": "cc792f8c17cacd7d7676a05b19df3c77bcf356b2",
+      "artifact_sha256": "fb91f12d6c309b2e7c156c9de3e10859ee7d7d6918262ffe5d1c513bbbdd40bf",
+      "cuda_device_uuid": "GPU-b1a31911-c7b4-2901-3d8b-9a62e228bfc0",
+      "arms": [
+        "stock",
+        "view",
+        "scheduled",
+        "scheduled-view"
+      ],
+      "all_arms_byte_identical": true,
+      "window_tap25_row5": {
+        "max_abs": 1.5,
+        "rmse": 0.0491041020161874,
+        "cosine_distance": 0.00011340556132022339
+      },
+      "original_v1_verdict": {
+        "original_v1_passed": false,
+        "original_v1_failures": [
+          {
+            "metric": "max_abs",
+            "observed": 1.5,
+            "limit": 1.272735595703125
+          }
+        ],
+        "newer_rule_passed": true,
+        "masked_by_newer_rule": true
+      },
+      "l0_operand_sha256": {
+        "x.bf16": "806c5edd37b54230b1d071b2a0024bd8ebb145584110fc7b010b5fb8909bac1c",
+        "q.base.bf16": "9a72b3d0f947ef9c051d6e93d424014fa0453c13b58df49d5891b2acd24451ef",
+        "k.base.bf16": "bd8d23178a047ab7ef818eb3b013435aaf2dd64fb0844054bf389c94e988bcec",
+        "gate.base.bf16": "17f36c32f0aba4966cc0c27da24dc3efd63268197c7796ef9eba69c3ba621567",
+        "stock.q.f32le": "15cb4b4dac29141d2a594b9d102c6c03ba1360002388eb8199b3db6f17d46e7e",
+        "stock.k.f32le": "56bef7f12a6fc9e90d7666b98905b6772f81445440fe46a77b3a3f3e8711918c",
+        "stock.gate.f32le": "dc6f42717e66c592a2e6bff49d0a23ee11d65b6cec5d676dc564f72dc9f32659",
+        "stock.q.sha256": "d2f82d3e7637320a764238406bcc17ec8e21c33b10f0d4fca2d90a820e5ab081",
+        "stock.k.sha256": "e22f4a0474e544c3b17cb13f95684bfbd8cd71ba1b0c4c7b9ca4458d4e0de092",
+        "stock.gate.sha256": "71bf3bf92ab4e6d404beb533e21217e229e42c8eaa9d28f639ea243328a2f722"
+      },
+      "window_matrix_sha256": {
+        "tap1": "d76cbf955bc55d6d2e1518e6ce7e7d0f286656cc769182e873a8b37b2addc0fe",
+        "tap13": "24193865813e5cc902d8b288119a1e35904ec560e3ce81343cab3dd1e1dda6e0",
+        "tap25": "0d08aa1f970e73a97dddbb32459a72bf9cc43b5819f6b2f8b956fe9302e1e0bb",
+        "tap37": "6e1c6f5c635a15e77a463d56d909149308adf2c92541c681752588e7de1db51c",
+        "tap49": "6e9b74e89ad08b77d929f44157518a590c8927073ebac9d43011d8be575288cc",
+        "logits": "cde47c08450b75a8a55067b50d643f4bdaccc4a19949505cd2887e25098fee38"
+      }
+    }
+  },
+  "later_retained_runs": [
+    {
+      "label": "adapter_draft",
+      "run_id": 52250440617,
+      "run_attempt": 1,
+      "artifact_id": 18032851907,
+      "source_sha": "475a622e2467207a26d0cc82eb72754157706222",
+      "artifact_sha256": "ed5a0a815b1210fa964312f51f80060cb80b9ea8d29f514c3cc1c90ee57b028e",
+      "receipt_sha256": "8ab057593a4d9d7d71779bb5be977885954f2f1129a7520a8499026dd5df9835",
+      "cuda_device_uuid": "GPU-e4b79931-7be6-f216-460a-f5405cfafffe",
+      "draft_precision": "bf16",
+      "comparable_target_rows": 294,
+      "comparable_target_matrices": 44,
+      "v1_rejected_rows": 0,
+      "v1_passed_all_rows": true,
+      "window_tap25_row5": {
+        "max_abs": 0.75,
+        "rmse": 0.04343729247811595,
+        "cosine_distance": 8.985694781382669e-05
+      },
+      "original_v1_verdict": {
+        "original_v1_passed": true,
+        "original_v1_failures": [],
+        "newer_rule_passed": true,
+        "masked_by_newer_rule": false
+      },
+      "window_matrix_sha256": {
+        "tap1": "76daa535dcdfbd311a215f9c57dce4a09c572ebfb2d881e6d26370fbe8713a08",
+        "tap13": "62ed2834765a41ed466a5fd3894ab08cabe46edf5d148faef8578341445faf5d",
+        "tap25": "27e97e56fc1380bd43aff4f59361bf80d403b9e4269fd9c4db34c2e772afe7e7",
+        "tap37": "cd826109eadbbc2d529e689429f375db9145681eea2fa8771c7733bda475f664",
+        "tap49": "202ea319bd3153c0339a1d8e1accc35935b8fd9db9187f579526fd177a309dba",
+        "logits": "6e59ab46d918297a776237b2999662e9e9d3b583f6947197b02f0712b24f9dc6"
+      }
+    },
+    {
+      "label": "adapter_only",
+      "run_id": 52277902811,
+      "run_attempt": 1,
+      "artifact_id": 18044057231,
+      "source_sha": "475a622e2467207a26d0cc82eb72754157706222",
+      "artifact_sha256": "7c0d2eacfdc45e03d652ae6431e7f02cd958c08cf9af861350056ac0f21b52b0",
+      "receipt_sha256": "012a881b433526e4214ecb561dc2247764823c10dbbe6fd09b1bb50eed8137c6",
+      "cuda_device_uuid": "GPU-b1a31911-c7b4-2901-3d8b-9a62e228bfc0",
+      "draft_precision": null,
+      "comparable_target_rows": 294,
+      "comparable_target_matrices": 44,
+      "v1_rejected_rows": 0,
+      "v1_passed_all_rows": true,
+      "window_tap25_row5": {
+        "max_abs": 0.75,
+        "rmse": 0.04343729247811595,
+        "cosine_distance": 8.985694781382669e-05
+      },
+      "original_v1_verdict": {
+        "original_v1_passed": true,
+        "original_v1_failures": [],
+        "newer_rule_passed": true,
+        "masked_by_newer_rule": false
+      },
+      "window_matrix_sha256": {
+        "tap1": "76daa535dcdfbd311a215f9c57dce4a09c572ebfb2d881e6d26370fbe8713a08",
+        "tap13": "62ed2834765a41ed466a5fd3894ab08cabe46edf5d148faef8578341445faf5d",
+        "tap25": "27e97e56fc1380bd43aff4f59361bf80d403b9e4269fd9c4db34c2e772afe7e7",
+        "tap37": "cd826109eadbbc2d529e689429f375db9145681eea2fa8771c7733bda475f664",
+        "tap49": "202ea319bd3153c0339a1d8e1accc35935b8fd9db9187f579526fd177a309dba",
+        "logits": "6e59ab46d918297a776237b2999662e9e9d3b583f6947197b02f0712b24f9dc6"
+      }
+    }
+  ],
+  "later_runs_all_44_target_matrices_identical": true,
+  "matched_controls": {
+    "weights_repo": "SceneWorks/muse-glimmer-1.5-30b-candle-q8-v4",
+    "weights_revision": "0237c16133b18089684244e36e506f8c9d8c8c7d",
+    "weights_config_sha256": "4481790db8623f77ef5537dd29b81326a41a059e269a23c74a3d13f412cba86c",
+    "adapter_digest": "sha256:502883fbd922181f4c334a5e6fbb4c9993eea576f7ef16d3768ba0a36479ff57",
+    "adapter_origin": "bf16",
+    "adapter_base_revision": "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+    "prompt_case": "window",
+    "prompt_tokens": 2367,
+    "prefill_chunks": [
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      256,
+      57,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1
+    ],
+    "oracle_tiles": [
+      1024,
+      1024,
+      319
+    ],
+    "cache": {
+      "local_kv": "bf16",
+      "global_kv": "bf16",
+      "layer_residency": "resident",
+      "offload_policy": "resident"
+    },
+    "matched_device_pair": {
+      "old_run_id": 51401845366,
+      "new_run_id": 52277902811,
+      "cuda_device_uuid": "GPU-b1a31911-c7b4-2901-3d8b-9a62e228bfc0"
+    }
+  },
+  "old_vs_new_localization": {
+    "prefill_row0_identical_all_six_matrices": true,
+    "first_diverging_site": {
+      "matrix": "tap1",
+      "row": 1,
+      "step_kind": "first_single_token_decode",
+      "old_metrics": {
+        "max_abs": 0.0625,
+        "rmse": 0.0029207572638742223,
+        "cosine_distance": 3.4422830961222672e-06
+      },
+      "new_metrics": {
+        "max_abs": 0.0625,
+        "rmse": 0.0031169906925338914,
+        "cosine_distance": 3.925908530377775e-06
+      }
+    },
+    "decode_rows_changed": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
+    ]
+  },
+  "bounded_residual_uncertainty": {
+    "cause_status": "unknown_bounded",
+    "historical_cause_identified": false,
+    "ruled_out_causes": [
+      "layer-0 LoRA factor layout and 1024-row oracle tiling schedule (SW-7685 run 51401845366 produced identical bytes across stock, view, scheduled, and scheduled-view arms)",
+      "GPU hardware difference (old run 51401845366 and new run 52277902811 ran on the exact same GPU-b1a31911-c7b4-2901-3d8b-9a62e228bfc0, and 52250440617 produced byte-identical target outputs on GPU-e4b79931-7be6-f216-460a-f5405cfafffe)",
+      "prefill arithmetic path (row 0 metrics match identically across all six window matrices between 51401845366 and 52250440617/52277902811)"
+    ],
+    "candidate_decode_path_commits": [
+      "9788c34fae214ce2f572848980d38daa376b9d6c",
+      "a3d6a48c80396a0717c1467e61f60b55dd6037ce",
+      "d92017a8ce201d57a5d822769c29eb4baa6d8331",
+      "0d5642ca15050656b02842c24cc823a9895d62ea"
+    ],
+    "summary": "Matched-control comparison of retained runs isolates the divergence between old code (cc792f8c1) and new code (475a622e2) to single-token decode rows 1..6 starting at window.tap1 row 1, while prefill row 0 stayed identical. Because multiple CUDA decode-path kernel changes landed between those commits and no controlled CUDA ablation isolated each commit individually, the exact historical cause of the earlier 1.5 spike remains unknown."
+  }
+}

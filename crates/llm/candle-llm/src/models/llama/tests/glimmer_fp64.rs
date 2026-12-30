@@ -4,6 +4,7 @@
 //! every rounding. At 17,000 keys that is too wide to refuse BF16 partial sums. This limit follows
 //! from the expected size of the roundings and refuses them. It changes no rule of the step check.
 use super::*;
+#[cfg(feature = "cuda")]
 use candle_layers::attention::AttentionOp;
 use half::bf16;
 
@@ -11,13 +12,16 @@ const HEADS: usize = 32;
 const KV_HEADS: usize = 2;
 const DIM: usize = 128;
 /// The first global layer.
+#[cfg(feature = "cuda")]
 const GLOBAL: usize = 3;
 /// The keys of one partial result of the kernel for single rows (`DECODE_ATTN_CHUNK`).
 const CHUNK: usize = 64;
 
 /// The rows of a verified block of drafted tokens. They fill one launch of the kernel.
+#[cfg(feature = "cuda")]
 const VERIFIED: usize = GLIMMER_ATTENTION_ROWS;
 /// The columns of a wrapped ring that are stored before its first one, no multiple of a chunk.
+#[cfg(feature = "cuda")]
 const WRAPPED: usize = 700;
 
 /// Fixed-seed standard normal values (SplitMix64 and Box-Muller).
@@ -185,28 +189,124 @@ fn fp64_rows(
     found
 }
 
-/// How far a BF16 value is from the FP64 one beyond what one rounding to BF16 explains. The FP64
-/// values that round to a BF16 value reach halfway to its two neighbours.
-fn beyond(value: f64, exact: f64) -> f64 {
-    let bits = bf16::from_f64(value).to_bits();
-    let half = |bits: u16| (bf16::from_bits(bits).to_f64() - value).abs() / 2.;
-    let edge = match (exact.abs() < value.abs(), bits & 0x7fff) {
-        (_, 0) => half(1),
-        (true, _) => half(bits - 1),
-        (false, _) => half(bits + 1),
+/// Result of comparing sampled attention rows against their FP64 references and limits.
+#[derive(Debug, Clone)]
+struct BeyondReport {
+    worst: f64,
+    worst_location: (usize, usize, usize),
+    sampled_rows: usize,
+    heads: Vec<usize>,
+    rows: Vec<usize>,
+}
+
+impl BeyondReport {
+    fn summary(&self) -> String {
+        format!(
+            "{} sampled rows (heads {:?}, rows {:?})",
+            self.sampled_rows, self.heads, self.rows
+        )
+    }
+}
+
+/// How far a finite BF16 value is from the finite FP64 reference beyond what one rounding to BF16
+/// explains. Rejects nonfinite values before BF16 rounding. The FP64 values that round to a BF16
+/// value reach halfway to its two neighbours.
+fn beyond(value: f64, exact: f64, head: usize, row: usize, col: usize) -> Result<f64> {
+    if !value.is_finite() {
+        return Err(crate::Error::Msg(format!(
+            "nonfinite attention output at head {head} row {row} col {col}: {value}"
+        )));
+    }
+    let rounded = bf16::from_f64(value);
+    if !rounded.is_finite() {
+        return Err(crate::Error::Msg(format!(
+            "attention output overflows BF16 at head {head} row {row} col {col}: {value}"
+        )));
+    }
+    if !exact.is_finite() {
+        return Err(crate::Error::Msg(format!(
+            "nonfinite FP64 reference value at head {head} row {row} col {col}: {exact}"
+        )));
+    }
+    let bits = rounded.to_bits();
+    let half = |neighbor: u16| (bf16::from_bits(neighbor).to_f64() - value).abs() / 2.;
+    let mag = bits & 0x7fff;
+    let edge = if mag == 0 {
+        half(1)
+    } else if mag == 0x7f7f {
+        // Both sides of ±bf16::MAX have the same half-ULP (2^119); bits + 1 would be infinity.
+        half(bits - 1)
+    } else if (value > 0.0 && exact < value) || (value < 0.0 && exact > value) {
+        half(bits - 1)
+    } else {
+        half(bits + 1)
     };
-    (exact - value).abs() - edge
+    let excess = (exact - value).abs() - edge;
+    if !excess.is_finite() {
+        return Err(crate::Error::Msg(format!(
+            "nonfinite attention error at head {head} row {row} col {col}: exact={exact}, value={value}"
+        )));
+    }
+    Ok(excess)
 }
 
 /// The largest distance of the values that `of` selects, in units of the limit.
-fn worst<'a>(rows: &'a [Row], of: impl Fn(&'a Row) -> &'a [f64]) -> f64 {
-    let ratios = rows.iter().flat_map(|r| {
-        let values = of(r).iter().zip(r.exact).zip(r.limit);
-        values.map(|((value, exact), limit)| beyond(*value, exact) / limit)
-    });
-    // A maximum skips NaN, so a NaN counts as infinitely far.
-    let ratios = ratios.map(|x| if x.is_nan() { f64::INFINITY } else { x });
-    ratios.fold(f64::NEG_INFINITY, f64::max)
+/// Refuses empty row sets, missing or truncated observations, and nonfinite values or limits.
+fn worst<'a>(rows: &'a [Row], of: impl Fn(&'a Row) -> Option<&'a [f64]>) -> Result<BeyondReport> {
+    if rows.is_empty() {
+        return Err(crate::Error::Msg(
+            "missing required attention observations: no sampled rows provided".into(),
+        ));
+    }
+    let mut max_ratio = 0f64;
+    let mut worst_location = (rows[0].head, rows[0].row, 0usize);
+    let mut heads = std::collections::BTreeSet::new();
+    let mut row_indices = std::collections::BTreeSet::new();
+    for r in rows {
+        let Some(slice) = of(r) else {
+            return Err(crate::Error::Msg(format!(
+                "missing required attention observation at head {} row {}",
+                r.head, r.row
+            )));
+        };
+        if slice.len() != DIM {
+            return Err(crate::Error::Msg(format!(
+                "missing required attention observation at head {} row {}: expected {DIM} values, got {}",
+                r.head,
+                r.row,
+                slice.len()
+            )));
+        }
+        heads.insert(r.head);
+        row_indices.insert(r.row);
+        for (col, ((&value, exact), limit)) in slice.iter().zip(r.exact).zip(r.limit).enumerate() {
+            let excess = beyond(value, exact, r.head, r.row, col)?;
+            if !limit.is_finite() || limit < 0.0 {
+                return Err(crate::Error::Msg(format!(
+                    "invalid attention limit at head {} row {} col {}: {limit}",
+                    r.head, r.row, col
+                )));
+            }
+            let ratio = if excess <= 0.0 {
+                0.0
+            } else if limit == 0.0 {
+                f64::INFINITY
+            } else {
+                excess / limit
+            };
+            if ratio > max_ratio {
+                max_ratio = ratio;
+                worst_location = (r.head, r.row, col);
+            }
+        }
+    }
+    Ok(BeyondReport {
+        worst: max_ratio,
+        worst_location,
+        sampled_rows: rows.len(),
+        heads: heads.into_iter().collect(),
+        rows: row_indices.into_iter().collect(),
+    })
 }
 
 /// Every attention route of the W4A8 modes at `base` earlier keys: a prompt piece of `rows` rows, a
@@ -215,6 +315,7 @@ fn worst<'a>(rows: &'a [Row], of: impl Fn(&'a Row) -> &'a [f64]) -> f64 {
 ///
 /// `peak` multiplies the queries, and with them every score. At 8 a few keys carry most of the weight.
 /// The limit is not changed for that: it already follows from the scores.
+#[cfg(feature = "cuda")]
 fn compare(device: &Device, base: usize, rows: usize, peak: f64) -> Result<()> {
     let layer = recorder_layer([HEADS, KV_HEADS, DIM, 64, 96], &Calls::default())?;
     let Attention::Gqa(mut a) = layer.attn else {
@@ -236,19 +337,36 @@ fn compare(device: &Device, base: usize, rows: usize, peak: f64) -> Result<()> {
             let exact = fp64_rows(&operands, f64::from(a.scale), window, part);
             assert_eq!((out.dims(), out.dtype()), (q.dims(), DType::BF16));
             let out = host(&out)?;
-            let native = worst(&exact, |r| &out[(r.head * rows + r.row) * DIM..][..DIM]);
-            let sums = worst(&exact, |r| &r.partial_sums);
-            let weights = worst(&exact, |r| &r.weights);
+            let native = worst(&exact, |r| {
+                let start = (r.head * rows + r.row) * DIM;
+                out.get(start..start + DIM)
+            })?;
+            let sums = worst(&exact, |r| Some(&r.partial_sums[..]))?;
+            let weights = worst(&exact, |r| Some(&r.weights[..]))?;
             println!(
-                "GLIMMER_FP64_ATTENTION {name}, {rows} rows of {keys} keys, peak {peak}: beyond FP64 {native:.3} \
-                 of the limit, BF16 partial sums {sums:.1}, BF16 weights {weights:.1}"
+                "GLIMMER_FP64_ATTENTION {name}, {rows} rows of {keys} keys, peak {peak}: beyond FP64 {:.3} \
+                 of the limit ({}), BF16 partial sums {:.1}, BF16 weights {:.1}",
+                native.worst,
+                native.summary(),
+                sums.worst,
+                weights.worst
             );
             assert!(
-                native <= 1.,
-                "{name}, {rows} rows of {keys} keys, peak {peak}: {native}"
+                native.worst <= 1.,
+                "{name}, {rows} rows of {keys} keys, peak {peak}: {:.3} at {:?}",
+                native.worst,
+                native.worst_location
             );
-            assert!(sums > 1., "{name}: BF16 partial sums pass: {sums}");
-            assert!(weights > 1., "{name}: BF16 weights pass: {weights}");
+            assert!(
+                sums.worst > 1.,
+                "{name}: BF16 partial sums pass: {:.3}",
+                sums.worst
+            );
+            assert!(
+                weights.worst > 1.,
+                "{name}: BF16 weights pass: {:.3}",
+                weights.worst
+            );
             Result::Ok(())
         };
         // Local layers keep BF16 K/V in both modes.
@@ -329,6 +447,7 @@ fn compare(device: &Device, base: usize, rows: usize, peak: f64) -> Result<()> {
 }
 
 /// Both W4A8 modes at the length of the step check's long case and past the wrap of a local layer.
+#[cfg(feature = "cuda")]
 #[test]
 #[ignore = "CUDA compute: run by the validation workflow, not CI"]
 fn glimmer_attention_keeps_fp32_sums_on_cuda() -> Result<()> {
@@ -339,5 +458,193 @@ fn glimmer_attention_keeps_fp32_sums_on_cuda() -> Result<()> {
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::llama::tests::glimmer_fp64::glimmer_attention_keeps_fp32_sums_on_cuda");
+    Ok(())
+}
+
+#[test]
+fn glimmer_fp64_rejects_nonfinite_values_and_missing_observations() -> Result<()> {
+    let mut normal = Normal(7687);
+    let device = Device::Cpu;
+    let rows = 10;
+    let keys = 192;
+    let q = host(&normal.tensor(HEADS, rows, &device)?)?;
+    let k = host(&normal.tensor(KV_HEADS, keys, &device)?)?;
+    let v = host(&normal.tensor(KV_HEADS, keys, &device)?)?;
+    let exact = fp64_rows(&[q, k, v], (DIM as f64).sqrt().recip(), None, CHUNK);
+    assert_eq!(exact.len(), HEADS * 3);
+
+    // Valid finite rows pass and report sampled heads/rows; planted defects fail.
+    let rounded: Vec<[f64; DIM]> = exact.iter().map(|r| r.exact.map(narrow)).collect();
+    let ok = worst(&exact, |r| {
+        let idx = exact
+            .iter()
+            .position(|e| e.head == r.head && e.row == r.row)?;
+        Some(&rounded[idx][..])
+    })?;
+    assert!(ok.worst <= 1., "valid rounded rows failed: {}", ok.worst);
+    assert_eq!(ok.sampled_rows, HEADS * 3);
+    assert_eq!(ok.heads.len(), HEADS);
+    assert_eq!(ok.rows, vec![0, rows / 3, rows - 1]);
+    assert!(ok.worst_location.0 < HEADS && ok.worst_location.1 < rows && ok.worst_location.2 < DIM);
+    assert!(ok
+        .summary()
+        .contains(&format!("{} sampled rows", HEADS * 3)));
+
+    let sums = worst(&exact, |r| Some(&r.partial_sums[..]))?;
+    let weights = worst(&exact, |r| Some(&r.weights[..]))?;
+    assert!(sums.worst > 1., "planted partial-sum defect passed");
+    assert!(weights.worst > 1., "planted weight defect passed");
+
+    let base_row = Row {
+        head: 5,
+        row: 7,
+        exact: [1.0; DIM],
+        limit: [1e-4; DIM],
+        partial_sums: [1.0; DIM],
+        weights: [1.0; DIM],
+    };
+
+    // Single NaN, all-NaN row, +inf, -inf, and BF16-overflowing finite output fail with location.
+    let mut one_nan = [1.0; DIM];
+    one_nan[19] = f64::NAN;
+    let err = worst(std::slice::from_ref(&base_row), |_| Some(&one_nan[..]))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("head 5 row 7 col 19"),
+        "expected location in error, got: {err}"
+    );
+
+    let all_nan = [f64::NAN; DIM];
+    let err = worst(std::slice::from_ref(&base_row), |_| Some(&all_nan[..]))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("head 5 row 7 col 0"),
+        "expected location in error, got: {err}"
+    );
+
+    for (label, bad) in [
+        ("+inf", f64::INFINITY),
+        ("-inf", f64::NEG_INFINITY),
+        ("bf16 overflow", f64::from(f32::MAX)),
+    ] {
+        let mut out = [1.0; DIM];
+        out[42] = bad;
+        let err = worst(std::slice::from_ref(&base_row), |_| Some(&out[..]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("head 5 row 7 col 42"),
+            "{label}: expected location in error, got: {err}"
+        );
+    }
+
+    // Nonfinite reference values fail with location.
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut row = Row {
+            head: 3,
+            row: 2,
+            exact: [1.0; DIM],
+            limit: [1e-4; DIM],
+            partial_sums: [1.0; DIM],
+            weights: [1.0; DIM],
+        };
+        row.exact[11] = bad;
+        let out = [1.0; DIM];
+        let err = worst(&[row], |_| Some(&out[..])).unwrap_err().to_string();
+        assert!(
+            err.contains("head 3 row 2 col 11"),
+            "nonfinite exact {bad}: expected location, got: {err}"
+        );
+    }
+
+    // Nonfinite or negative limits fail with location even when output equals exact.
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1e-4] {
+        let mut row = Row {
+            head: 4,
+            row: 9,
+            exact: [1.0; DIM],
+            limit: [1e-4; DIM],
+            partial_sums: [1.0; DIM],
+            weights: [1.0; DIM],
+        };
+        row.limit[63] = bad;
+        let out = [1.0; DIM];
+        let err = worst(&[row], |_| Some(&out[..])).unwrap_err().to_string();
+        assert!(
+            err.contains("head 4 row 9 col 63"),
+            "invalid limit {bad}: expected location, got: {err}"
+        );
+    }
+
+    // Missing required observations: empty rows, None observation, and truncated row.
+    assert!(worst(&[], |_| Some(&[0.0; DIM][..])).is_err());
+    let err = worst(std::slice::from_ref(&base_row), |_| None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("head 5 row 7"),
+        "missing row should report location: {err}"
+    );
+    let short = [1.0; DIM - 1];
+    let err = worst(std::slice::from_ref(&base_row), |_| Some(&short[..]))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("head 5 row 7"),
+        "truncated row should report location: {err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn glimmer_fp64_rounding_envelope_boundaries() -> Result<()> {
+    let lim = 1e-4;
+    let check = |value: f64, exact: f64, limit: f64| -> Result<f64> {
+        let row = Row {
+            head: 0,
+            row: 0,
+            exact: [exact; DIM],
+            limit: [limit; DIM],
+            partial_sums: [value; DIM],
+            weights: [value; DIM],
+        };
+        let out = [value; DIM];
+        Ok(worst(&[row], |_| Some(&out[..]))?.worst)
+    };
+
+    // Power-of-two boundary (+1.0): lower half-ULP is 2^-9, upper half-ULP is 2^-8.
+    let lower_half = 2f64.powi(-9);
+    let upper_half = 2f64.powi(-8);
+    assert_eq!(check(1.0, 1.0 - lower_half, lim)?, 0.0);
+    assert_eq!(check(1.0, 1.0 + upper_half, lim)?, 0.0);
+    assert!(check(1.0, 1.0 - lower_half - lim * 0.99, lim)? <= 1.0);
+    assert!(check(1.0, 1.0 - lower_half - lim * 1.01, lim)? > 1.0);
+    assert!(check(1.0, 1.0 + upper_half + lim * 0.99, lim)? <= 1.0);
+    assert!(check(1.0, 1.0 + upper_half + lim * 1.01, lim)? > 1.0);
+
+    // Opposite sign uses the toward-zero neighbor (2^-9), not the away-from-zero neighbor (2^-8).
+    let opp = beyond(1.0, -1.0, 0, 0, 0)?;
+    assert_eq!(opp, 2.0 - lower_half);
+
+    // Zero boundary: half of smallest positive BF16 subnormal.
+    let zero_half = bf16::from_bits(1).to_f64() / 2.0;
+    assert_eq!(check(0.0, zero_half, lim)?, 0.0);
+    assert_eq!(check(-0.0, -zero_half, lim)?, 0.0);
+    assert!(check(0.0, zero_half + lim * 1.01, lim)? > 1.0);
+
+    // ±bf16::MAX boundary: must not overflow bits+1 to infinity.
+    let max_bf16 = bf16::MAX.to_f64();
+    let max_half = 2f64.powi(119);
+    let max_lim = 2f64.powi(116);
+    assert_eq!(check(max_bf16, max_bf16 + max_half, max_lim)?, 0.0);
+    assert!(check(max_bf16, max_bf16 + max_half + max_lim * 1.01, max_lim)? > 1.0);
+    assert_eq!(check(-max_bf16, -max_bf16 - max_half, max_lim)?, 0.0);
+    assert!(check(-max_bf16, -max_bf16 - max_half - max_lim * 1.01, max_lim)? > 1.0);
+
+    // Zero limit: inside envelope passes (0.0), outside envelope fails (> 1.0).
+    assert_eq!(check(0.0, 0.0, 0.0)?, 0.0);
+    assert!(check(0.0, 1.0, 0.0)? > 1.0);
     Ok(())
 }

@@ -8,6 +8,7 @@ use shared::TrainingHead;
 pub(super) struct Totals {
     pub loss: f64,
     pub kl: f64,
+    pub numerical_guard_activations: GrpoNumericalGuardActivations,
 }
 
 impl Trainer {
@@ -95,6 +96,9 @@ impl Trainer {
                 )?;
                 totals.loss += f64::from(loss.total_loss.to_scalar::<f32>()?);
                 totals.kl += loss.kl_sum;
+                totals.numerical_guard_activations = totals
+                    .numerical_guard_activations
+                    .saturating_add(loss.numerical_guard_activations);
                 #[cfg(test)]
                 if let Some(audit) = &self.audit {
                     audit.borrow_mut().turn(

@@ -24,6 +24,8 @@ pub struct GlimmerGrpoCommit {
     pub rng: RngResumeState,
     pub frozen_base_digest_before: String,
     pub frozen_base_digest_after: String,
+    #[serde(default)]
+    pub numerical_guard_activations: GrpoNumericalGuardActivations,
 }
 
 /// The caller may start another stage only from the committed resume. Flat

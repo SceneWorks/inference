@@ -1,0 +1,519 @@
+{
+  "schema": "glimmer-pass-rules-sensitivity-v1",
+  "item": "SW-7710",
+  "sources": [
+    "docs/evidence/glimmer/replaced_limits.md",
+    "docs/evidence/glimmer/pass_rules_native_outcomes.json",
+    "crates/llm/testdata/glimmer/pass_rules_v3.md",
+    "crates/llm/testdata/glimmer/lora_layers_v1.md",
+    "crates/llm/testdata/glimmer/nvfp4_lora_layers_v1.md",
+    "crates/llm/testdata/glimmer/lora_q8_draft_rules_v1.md",
+    "crates/llm/mlx-llm/src/provider/glimmer_proof/step_limit.rs"
+  ],
+  "historical_cases": [
+    {
+      "id": "training-cuda-51353110466",
+      "area": "training_bf16_and_fp32",
+      "row": "2",
+      "run_id": 51353110466,
+      "backend": "candle-cuda",
+      "build": "bf16",
+      "original_verdict": "refused",
+      "limit_basis": "hybrid_calibrated_and_arithmetic",
+      "old_rule": "v1 training_oracle (2x max, 2x RMSE, 4x cosine)",
+      "new_rule": "v3 BF16 calibrated (199 variants, campaign 51682034823) + FP32 arithmetic (FP32_LIMIT)",
+      "old_rule_checks": [
+        {"metric": "matrix_rejections", "measured": 25, "limit": 0}
+      ],
+      "new_rule_checks": null,
+      "tensors_available": false,
+      "note": "Original 25 v1 matrix rejections preserved; old raw tensors are not archived locally so v3 replay stays explicitly unverified."
+    },
+    {
+      "id": "training-cuda-52146748293",
+      "area": "training_bf16_and_fp32",
+      "row": "2",
+      "run_id": 52146748293,
+      "backend": "candle-cuda",
+      "build": "bf16",
+      "original_verdict": "refused",
+      "limit_basis": "hybrid_calibrated_and_arithmetic",
+      "old_rule": "v1/v2 training_oracle",
+      "new_rule": "v3 BF16 calibrated + FP32 arithmetic + exact RoPE table parity",
+      "old_rule_checks": null,
+      "new_rule_checks": [
+        {"metric": "rope_table_mismatch_bytes", "measured": 4096, "limit": 0}
+      ],
+      "tensors_available": true,
+      "note": "Recorded refusal in pass_rules_native_outcomes.json: every v3 score passed, but RoPE tables differed between BF16 and FP32 halves; fixed by 597c6b478."
+    },
+    {
+      "id": "training-mlx-52024330722",
+      "area": "training_bf16_and_fp32",
+      "row": "2",
+      "run_id": 52024330722,
+      "backend": "mlx",
+      "build": "bf16",
+      "original_verdict": "accepted",
+      "limit_basis": "hybrid_calibrated_and_arithmetic",
+      "old_rule": "v1/v2 training_oracle",
+      "new_rule": "v3 BF16 calibrated + FP32 arithmetic (campaign 51682034823)",
+      "old_rule_checks": [
+        {"metric": "sft.layer51.v_proj.lora_A.max_v1", "measured": 2.781e-15, "limit": 4.361e-16},
+        {"metric": "sft.layer51.v_proj.lora_A.max_v2", "measured": 2.781e-15, "limit": 1.730e-15},
+        {"metric": "sft.layer51.v_proj.lora_A.rmse_v1", "measured": 3.817e-17, "limit": 6.550e-18},
+        {"metric": "sft.layer51.v_proj.lora_A.rmse_v2", "measured": 3.817e-17, "limit": 3.058e-17}
+      ],
+      "new_rule_checks": [
+        {"metric": "bf16.factors", "measured": 1.6794, "limit": 7.3844},
+        {"metric": "bf16.level", "measured": 0.8321, "limit": 1.1032},
+        {"metric": "bf16.rows", "measured": 1.4652, "limit": 2.4296},
+        {"metric": "bf16.scalars", "measured": 2.0214, "limit": 7.6154},
+        {"metric": "fp32.worst_fraction", "measured": 0.082, "limit": 1.0}
+      ],
+      "tensors_available": true,
+      "note": "Recorded MLX BF16 training run misses v1 and v2 at layer 51 v_proj lora_A update; passes sealed v3 BF16 and FP32 halves."
+    },
+    {
+      "id": "training-cuda-52211577505",
+      "area": "training_bf16_and_fp32",
+      "row": "2",
+      "run_id": 52211577505,
+      "backend": "candle-cuda",
+      "build": "bf16",
+      "original_verdict": "accepted",
+      "limit_basis": "hybrid_calibrated_and_arithmetic",
+      "old_rule": "v1/v2 training_oracle",
+      "new_rule": "v3 BF16 calibrated + FP32 arithmetic (campaign 51682034823)",
+      "old_rule_checks": [
+        {"metric": "grpo.kl[2].v1", "measured": 6.640e-5, "limit": 1.478e-5},
+        {"metric": "grpo.kl[2].v2", "measured": 6.640e-5, "limit": 5.895e-5}
+      ],
+      "new_rule_checks": [
+        {"metric": "bf16.factors", "measured": 1.9906, "limit": 7.3844},
+        {"metric": "bf16.level", "measured": 0.9498, "limit": 1.1032},
+        {"metric": "bf16.rows", "measured": 1.5147, "limit": 2.4296},
+        {"metric": "bf16.scalars", "measured": 2.1267, "limit": 7.6154},
+        {"metric": "fp32.worst_fraction", "measured": 0.059, "limit": 1.0}
+      ],
+      "tensors_available": true,
+      "note": "Recorded CUDA BF16 training run misses v1 and v2 at grpo.kl[2]; passes sealed v3 BF16 and FP32 halves."
+    },
+    {
+      "id": "whole-model-cuda-w4a16-51380485257",
+      "area": "whole_models",
+      "row": "1",
+      "run_id": 51380485257,
+      "backend": "candle-cuda",
+      "build": "int4-w4a16",
+      "original_verdict": "refused",
+      "limit_basis": "calibrated_limit",
+      "old_rule": "v1 whole-model limits",
+      "new_rule": "v2 whole-model limits (8 permutation variants)",
+      "old_rule_checks": [
+        {"metric": "tool.tap13.max_error", "measured": 1.0, "limit": 0.693}
+      ],
+      "new_rule_checks": null,
+      "tensors_available": false,
+      "note": "Original v1 refusal preserved; run 51380485257 tensors are not archived locally so v2 verdict stays explicitly unverified."
+    },
+    {
+      "id": "whole-model-cuda-w4a16-51380674536",
+      "area": "whole_models",
+      "row": "1",
+      "run_id": 51380674536,
+      "backend": "candle-cuda",
+      "build": "int4-w4a16",
+      "original_verdict": "refused",
+      "limit_basis": "calibrated_limit",
+      "old_rule": "v1 whole-model limits",
+      "new_rule": "v2 whole-model limits",
+      "old_rule_checks": [
+        {"metric": "short.tap37.max_error", "measured": 1.5, "limit": 1.49995}
+      ],
+      "new_rule_checks": null,
+      "tensors_available": false,
+      "note": "Tight boundary v1 refusal (1.5 vs 1.49995) preserved; old tensors missing for v2 replay."
+    },
+    {
+      "id": "whole-model-cuda-q8-lora-51380369443",
+      "area": "whole_models",
+      "row": "1",
+      "run_id": 51380369443,
+      "backend": "candle-cuda",
+      "build": "q8-lora",
+      "original_verdict": "refused",
+      "limit_basis": "calibrated_limit",
+      "old_rule": "v1 whole-model limits",
+      "new_rule": "v2 whole-model limits",
+      "old_rule_checks": [
+        {"metric": "window.tap25.max_error", "measured": 1.5, "limit": 1.273}
+      ],
+      "new_rule_checks": null,
+      "tensors_available": false,
+      "note": "Original v1 refusal preserved; cause of old miss remains unknown and old tensors are not archived locally."
+    },
+    {
+      "id": "whole-model-cuda-w4a16-52260357059",
+      "area": "whole_models",
+      "row": "1",
+      "run_id": 52260357059,
+      "backend": "candle-cuda",
+      "build": "int4-w4a16-bf16kv",
+      "original_verdict": "accepted",
+      "limit_basis": "calibrated_limit",
+      "old_rule": "v1 whole-model limits",
+      "new_rule": "v2 whole-model limits",
+      "old_rule_checks": [
+        {"metric": "long.logits.rmse", "measured": 0.204, "limit": 0.1745},
+        {"metric": "tool.tap13.max_error", "measured": 1.0, "limit": 0.6931}
+      ],
+      "new_rule_checks": [
+        {"metric": "v2_misses", "measured": 0, "limit": 0}
+      ],
+      "tensors_available": true,
+      "note": "Recorded run misses v1 whole-model limits and passes v2."
+    },
+    {
+      "id": "whole-model-mlx-q8-lora-drift-52016278338",
+      "area": "whole_models",
+      "row": "12",
+      "run_id": 52016278338,
+      "backend": "mlx",
+      "build": "mlx_q8-lora",
+      "original_verdict": "refused",
+      "limit_basis": "calibrated_limit",
+      "old_rule": "native output vs adapted BF16 (0.1 rel RMSE, 0.005 cosine) on all 44 matrices",
+      "new_rule": "Rule A: FP32 Q8 reference vs adapted BF16 on logits/taps; native on projections",
+      "old_rule_checks": [
+        {"metric": "native.long.tap49.rel_rmse", "measured": 0.1200, "limit": 0.1},
+        {"metric": "native.long.tap49.cosine", "measured": 0.00721, "limit": 0.005}
+      ],
+      "new_rule_checks": [
+        {"metric": "fp32_ref.long.tap49.rel_rmse", "measured": 0.0805, "limit": 0.1},
+        {"metric": "fp32_ref.long.tap49.cosine", "measured": 0.00324, "limit": 0.005},
+        {"metric": "native.image.projection.rel_rmse", "measured": 0.0801, "limit": 0.1},
+        {"metric": "native.video.projection.rel_rmse", "measured": 0.0861, "limit": 0.1}
+      ],
+      "tensors_available": true,
+      "note": "Original refusal preserved. First wording of Rule A also failed image.projection (FP32 ref 0.1223 > 0.1, 0.00748 > 0.005) before correction restored native check on projections."
+    },
+    {
+      "id": "step-cuda-w4a8-51697350084",
+      "area": "layer_and_step_replacements",
+      "row": "5a",
+      "run_id": 51697350084,
+      "backend": "candle-cuda",
+      "build": "int4-w4a8",
+      "original_verdict": "refused",
+      "limit_basis": "arithmetic_bound",
+      "old_rule": "v1 whole-model limits",
+      "new_rule": "glimmer-w4a8-steps-v2 arithmetic step check",
+      "old_rule_checks": [
+        {"metric": "window.tap37.max_error", "measured": 15.75, "limit": 12.88}
+      ],
+      "new_rule_checks": null,
+      "tensors_available": false,
+      "note": "Original v1 refusal preserved; old per-step captures do not exist so step-check verdict stays unverified."
+    },
+    {
+      "id": "step-mlx-w4a8-51770804616",
+      "area": "layer_and_step_replacements",
+      "row": "5b",
+      "run_id": 51770804616,
+      "backend": "mlx",
+      "build": "int4-w4a8",
+      "original_verdict": "refused",
+      "limit_basis": "arithmetic_bound",
+      "old_rule": "v1 whole-model limits",
+      "new_rule": "glimmer-w4a8-steps-v2 arithmetic step check",
+      "old_rule_checks": [
+        {"metric": "image.tap25.max_error", "measured": 7.5, "limit": 7.04},
+        {"metric": "tool.tap37.max_error", "measured": 11.25, "limit": 10.17}
+      ],
+      "new_rule_checks": [
+        {"metric": "attention_bf16_rounding_defect", "measured": 1, "limit": 0}
+      ],
+      "tensors_available": true,
+      "note": "Real defect caught by BOTH old v1 and new step check: MLX attention rounded partial sums or softmax weights before fix to FP32 sums."
+    },
+    {
+      "id": "step-mlx-w4a8-51770808387",
+      "area": "layer_and_step_replacements",
+      "row": "5b",
+      "run_id": 51770808387,
+      "backend": "mlx",
+      "build": "int4-w4a8",
+      "original_verdict": "refused",
+      "limit_basis": "arithmetic_bound",
+      "old_rule": "v1 whole-model limits",
+      "new_rule": "glimmer-w4a8-steps-v2 arithmetic step check",
+      "old_rule_checks": [
+        {"metric": "tool.tap37.max_error", "measured": 19.5, "limit": 13.25}
+      ],
+      "new_rule_checks": [
+        {"metric": "attention_bf16_rounding_defect", "measured": 1, "limit": 0}
+      ],
+      "tensors_available": true,
+      "note": "Real defect caught by BOTH old v1 and new step check (MLX attention BF16 rounding)."
+    },
+    {
+      "id": "step-mlx-w4a16-51960364235",
+      "area": "layer_and_step_replacements",
+      "row": "6",
+      "run_id": 51960364235,
+      "backend": "mlx",
+      "build": "int4-w4a16",
+      "original_verdict": "refused",
+      "limit_basis": "arithmetic_bound",
+      "old_rule": "v2 whole-model limits",
+      "new_rule": "glimmer-w4a16-steps-v1 arithmetic step check",
+      "old_rule_checks": [
+        {"metric": "tool.tap49.max_error", "measured": 3.125, "limit": 2.515}
+      ],
+      "new_rule_checks": null,
+      "tensors_available": false,
+      "note": "Original v2 refusal preserved; per-step tensors not archived for 51960364235."
+    },
+    {
+      "id": "layer-cuda-bf16-lora-52010906059",
+      "area": "layer_and_step_replacements",
+      "row": "9",
+      "run_id": 52010906059,
+      "backend": "candle-cuda",
+      "build": "bf16-lora",
+      "original_verdict": "refused",
+      "limit_basis": "arithmetic_bound",
+      "old_rule": "v2 whole-model limits",
+      "new_rule": "glimmer-lora-layers-v1 arithmetic layer check + v3 adapter",
+      "old_rule_checks": [
+        {"metric": "schema.logits.rmse", "measured": 0.2795, "limit": 0.2536}
+      ],
+      "new_rule_checks": null,
+      "tensors_available": false,
+      "note": "Original v2 refusal preserved; old run lacked per-layer captures so layer check stays unverified for 52010906059."
+    },
+    {
+      "id": "layer-mlx-w4a8-q4kv-lora-52016515444",
+      "area": "layer_and_step_replacements",
+      "row": "11",
+      "run_id": 52016515444,
+      "backend": "mlx",
+      "build": "int4-w4a8-q4kv-lora",
+      "original_verdict": "refused",
+      "limit_basis": "arithmetic_bound",
+      "old_rule": "v1 whole-model limits",
+      "new_rule": "glimmer-lora-layers-v1 arithmetic layer check (still unrecorded in runtime)",
+      "old_rule_checks": [
+        {"metric": "window.tap25.max_error", "measured": 11.0, "limit": 8.23},
+        {"metric": "window.tap37.max_error", "measured": 8.5, "limit": 7.91}
+      ],
+      "new_rule_checks": null,
+      "tensors_available": false,
+      "note": "Original refusal preserved; MLX INT4 w4a8-q4kv with LoRA stays refused by runtime because LoRA/drafting proofs were not rerun."
+    },
+    {
+      "id": "layer-cuda-nvfp4-lora-52206897637",
+      "area": "layer_and_step_replacements",
+      "row": "7",
+      "run_id": 52206897637,
+      "backend": "candle-cuda",
+      "build": "nvfp4-mixed-bf16kv-lora",
+      "original_verdict": "accepted",
+      "limit_basis": "arithmetic_bound",
+      "old_rule": "fixed LoRA residual limits (0.10 rel RMSE)",
+      "new_rule": "glimmer-nvfp4-lora-layers-v1 arithmetic layer check",
+      "old_rule_checks": [
+        {"metric": "layer51.v_proj.lora_residual.rel_rmse", "measured": 0.543, "limit": 0.10}
+      ],
+      "new_rule_checks": [
+        {"metric": "nvfp4_lora_layer_failures", "measured": 0, "limit": 0}
+      ],
+      "tensors_available": true,
+      "note": "Misses 16 fixed LoRA limits; v3 campaign 51682066723 was invalid (accepted broken version 3.13 < 4.12); accepted via arithmetic layer check."
+    },
+    {
+      "id": "draft-nvfp4-51350585999",
+      "area": "drafts",
+      "row": "3",
+      "run_id": 51350585999,
+      "backend": "candle-cuda",
+      "build": "nvfp4-draft",
+      "original_verdict": "refused",
+      "limit_basis": "hybrid_calibrated_and_arithmetic",
+      "old_rule": "fixed draft limits (0.08 layer rel RMSE, 0.10 selector)",
+      "new_rule": "v3 draft calibrated (199 variants, campaign 51682044793) + exact FP32 selector bound",
+      "old_rule_checks": [
+        {"metric": "block_hidden.rel_rmse", "measured": 0.187, "limit": 0.08}
+      ],
+      "new_rule_checks": null,
+      "tensors_available": false,
+      "note": "Original refusal preserved; old tensors missing so v3 draft verdict stays unverified."
+    },
+    {
+      "id": "draft-mlx-w4a16-52008581978",
+      "area": "drafts",
+      "row": "3",
+      "run_id": 52008581978,
+      "backend": "mlx",
+      "build": "int4-w4a16-draft",
+      "original_verdict": "refused",
+      "limit_basis": "hybrid_calibrated_and_arithmetic",
+      "old_rule": "fixed draft limits",
+      "new_rule": "v3 draft calibrated + exact FP32 selector arithmetic bound",
+      "old_rule_checks": null,
+      "new_rule_checks": [
+        {"metric": "selector_fp32_bound_ratio", "measured": 1.2, "limit": 1.0}
+      ],
+      "tensors_available": true,
+      "note": "Recorded refusal in pass_rules_native_outcomes.json: both v3 scores passed, but MLX M5 TF32 GEMM missed exact FP32 selector bound by up to 1.2x; fixed by 73b5d348b."
+    },
+    {
+      "id": "draft-mlx-bf16-52219163336",
+      "area": "drafts",
+      "row": "3",
+      "run_id": 52219163336,
+      "backend": "mlx",
+      "build": "bf16-draft",
+      "original_verdict": "accepted",
+      "limit_basis": "hybrid_calibrated_and_arithmetic",
+      "old_rule": "fixed draft limits (0.005 cosine)",
+      "new_rule": "v3 draft calibrated (campaign 51682038085)",
+      "old_rule_checks": [
+        {"metric": "short.layer2_mlp_pre.cosine", "measured": 0.0278, "limit": 0.005}
+      ],
+      "new_rule_checks": [
+        {"metric": "v3.worst_row", "measured": 3.5560, "limit": 3.6464}
+      ],
+      "tensors_available": true,
+      "note": "Recorded draft run fails 350 fixed draft limits; passes sealed v3 calibrated limits (tight margin: 3.5560 vs 3.6464)."
+    },
+    {
+      "id": "draft-cuda-bf16-52274450168",
+      "area": "drafts",
+      "row": "3",
+      "run_id": 52274450168,
+      "backend": "candle-cuda",
+      "build": "bf16-draft",
+      "original_verdict": "accepted",
+      "limit_basis": "hybrid_calibrated_and_arithmetic",
+      "old_rule": "fixed draft limits (0.08 layer rel RMSE)",
+      "new_rule": "v3 draft calibrated (campaign 51682038085)",
+      "old_rule_checks": [
+        {"metric": "window.layer4_mlp_post.rel_rmse", "measured": 0.1467, "limit": 0.08}
+      ],
+      "new_rule_checks": [
+        {"metric": "v3.level", "measured": 1.0213, "limit": 1.0406}
+      ],
+      "tensors_available": true,
+      "note": "Recorded draft run fails 89 fixed draft limits; passes sealed v3 calibrated limits (tight margin: 1.0213 vs 1.0406)."
+    },
+    {
+      "id": "nvfp4-bias-51795728747",
+      "area": "nvfp4_bias",
+      "row": "8",
+      "run_id": 51795728747,
+      "backend": "candle-cuda",
+      "build": "nvfp4",
+      "original_verdict": "refused",
+      "limit_basis": "arithmetic_bound",
+      "old_rule": "unbiased NVFP4 rounding (mean error <= 0.125 of reach)",
+      "new_rule": "one-sided 2u tensor-core truncation lean_limit (42332418d / 39d086c15)",
+      "old_rule_checks": [
+        {"metric": "mlp.down_proj.row1.mean_over_reach", "measured": 0.164, "limit": 0.125},
+        {"metric": "mlp.down_proj.row8.mean_over_reach", "measured": 0.168, "limit": 0.125}
+      ],
+      "new_rule_checks": [
+        {"metric": "measured_lean_over_new_limit", "measured": 0.26, "limit": 1.0}
+      ],
+      "tensors_available": true,
+      "note": "Original refusal preserved (9 test-fault cases + 2 real one-sided lean cases). Revised arithmetic bound derived from mma shapes (P, L) and 2u truncation, not from measured values; run 51798711932 passed all 45 cases."
+    },
+    {
+      "id": "attention-rounding-mlx-51785482814",
+      "area": "attention_rounding",
+      "row": "extra",
+      "run_id": 51785482814,
+      "backend": "mlx",
+      "build": "mlx-attention-fp64",
+      "original_verdict": "accepted",
+      "limit_basis": "arithmetic_bound",
+      "old_rule": "4e-7 * sqrt(keys) * rms(row)",
+      "new_rule": "6 * sigma of kernel FP32 roundings (step_limit.rs, c708db474 / ec03bc039)",
+      "old_rule_checks": [
+        {"metric": "old_heuristic_passed", "measured": 0, "limit": 0}
+      ],
+      "new_rule_checks": null,
+      "tensors_available": false,
+      "note": "Old per-row attention tensors of run 51785482814 are not archived locally so historical replay stays unverified; synthetic FP32 vs BF16-sum sensitivity tests verify the 6*sigma bound directly."
+    },
+    {
+      "id": "lora-coverage-cuda-w4a16-52125771618",
+      "area": "per_adapter_lora_coverage",
+      "row": "14",
+      "run_id": 52125771618,
+      "backend": "candle-cuda",
+      "build": "int4-w4a16-q4kv-lora",
+      "original_verdict": "refused",
+      "limit_basis": "arithmetic_bound",
+      "old_rule": "each rounding defect needs >= 1 required place per (adapter, projection, row_group)",
+      "new_rule": "elsewhere() cross-adapter coverage: refused everywhere on this adapter AND required on the other adapter",
+      "old_rule_checks": [
+        {"metric": "required_share_shortfall", "measured": 0.0566, "limit": 0.0538}
+      ],
+      "new_rule_checks": null,
+      "tensors_available": false,
+      "note": "Original refusal preserved (predicted share 0.0538 needed > 0.0566; no native value was refused). Old capture tensors not archived locally so replay under new rule stays unverified; new run 52247980526 passed."
+    }
+  ],
+  "remaining_exemptions": [
+    {
+      "id": "lora-layers-elsewhere-cross-adapter",
+      "rule": "lora_layers_v1.md section 4 / glimmer_lora_layers.elsewhere",
+      "scope": "One adapter, projection, and row group where 2 * permitted >= predicted * total",
+      "condition": "Defect must still be refused at 100% of places for this adapter AND have a required place on the other adapter for the same projection and row group.",
+      "actual_rejected_defect": "Rounding defects (activation-int8, partial-bf16, weight-fp32, scale-bf16, weights-swapped, activation-unquantized, activation-bf16, accumulator-bf16, extra-adapter) if accepted at even one place or unrequired on both adapters.",
+      "enforcement_mechanism": "glimmer_lora_layers.verdict emits UNMET if not refused everywhere or not required on the other adapter."
+    },
+    {
+      "id": "lora-layers-mlx-prompt-hidden",
+      "rule": "lora_layers_v1.md section 5 / glimmer_lora_layers.PROMPT_HIDDEN",
+      "scope": "MLX backend, prompt rows only (10-bit factor reading)",
+      "condition": "a-bf16, a-tf32, b-bf16, factors-bf16, and packed-input are recorded as exempt on MLX prompt rows.",
+      "actual_rejected_defect": "All five factor/input precision defects remain strictly required and refused on MLX one-token rows and on all CUDA rows.",
+      "enforcement_mechanism": "glimmer_lora_layers.loose() returns False for one-token rows and for all CUDA components."
+    },
+    {
+      "id": "lora-layers-rare-h-movement",
+      "rule": "lora_layers_v1.md / nvfp4_lora_layers_v1.md RARE controls",
+      "scope": "Individual places where LoRA h movement is <= 1.0 of both bounds (far == 0)",
+      "condition": "An individual place is exempt only when operands prove h did not move beyond bounds; at least one place per (adapter, control, row_group) must have far > 0.",
+      "actual_rejected_defect": "Rare adapter controls (scale-alpha-over-r, left-out, swapped-gate-up, etc.) accepted where h moves > 1.0 of bounds, or having zero required places across the whole (adapter, row_group).",
+      "enforcement_mechanism": "glimmer_lora_layers.verdict checks consistent movement of h and emits UNMET if no place had far > 0."
+    },
+    {
+      "id": "mlx-q8-lora-rule-a-drift",
+      "rule": "lora_q8_draft_rules_v1.md Rule A / glimmer_adapted_q8.py",
+      "scope": "MLX mlx_q8 with LoRA (with or without draft), logits and taps relative RMSE (0.1) and cosine (0.005) only",
+      "condition": "Native logits/taps rel RMSE and cosine are recorded-only; FP32 Q8 reference logits/taps must pass 0.1/0.005; native vision projections must pass 0.1/0.005.",
+      "actual_rejected_defect": "Q8 reference drift > 0.1 rel RMSE or > 0.005 cosine on logits/taps; native vision projection drift > 0.1/0.005; native rel max > 0.20, KL, JS, NLL, or Q8 reference mismatch.",
+      "enforcement_mechanism": "glimmer_adapted_q8.decisions raises ValueError on FP32 text drift > limit and delegates native projections and KEPT metrics to adapter.decisions."
+    },
+    {
+      "id": "pass-rules-v3-report-only-controls",
+      "rule": "pass_rules_v3.md section 9 / glimmer_pass_rules.CONTROLS",
+      "scope": "Declared report-only controls (training: split-sum, split-sum-one; draft: conv-group, window; adapter: one-head, kv-unquantized)",
+      "condition": "Marked None in CONTROLS; still evaluated and reported, and blocked by old_rule condition if old rule is discriminating and catches them while v3 misses them.",
+      "actual_rejected_defect": "All required controls (rope-bf16, lora-scale, gate-detached, lora-negated, gradient-negated, position-gap, projection-skip, one-head, block-position, context-row, no-previous-row, lora-skip, wrong-row, one-channel) plus any control dropped relative to a discriminating old rule.",
+      "enforcement_mechanism": "glimmer_pass_rules.validate fails conditions['controls'] or conditions['old_rule']."
+    },
+    {
+      "id": "step-and-layer-check-scope-boundary",
+      "rule": "quant_native.md / lora_layers_v1.md section 8",
+      "scope": "Step and layer checks do not cover the vision tower and at ~17k keys their attention limit accepts BF16-rounded sums",
+      "condition": "Vision tower keeps v1/v2 whole-model limits; long-context attention is verified by the separate FP64 6-sigma attention test.",
+      "actual_rejected_defect": "Vision tower projection errors above v1/v2 limits; attention partial sums or softmax weights rounded to BF16 beyond 6 * sigma.",
+      "enforcement_mechanism": "Whole-model vision gate in glimmer_native.py + MLX FP64 step_limit.rs 6-sigma check."
+    }
+  ]
+}

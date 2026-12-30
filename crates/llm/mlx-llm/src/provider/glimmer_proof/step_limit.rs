@@ -197,10 +197,15 @@ pub(super) fn checked(
     [q, k, v]: [&Array; 3],
     window: Option<i32>,
     step: usize,
-    mut found: impl FnMut(i32, i32, Seen<'_>),
+    mut found: impl FnMut(i32, i32, Seen<'_>) -> crate::Result<()>,
 ) -> crate::Result<()> {
     use mlx_rs::ops::indexing::TryIndexOp as _;
     let (rows, keys) = (q.shape()[2], k.shape()[2]);
+    if step == 0 || rows <= 0 || keys < rows {
+        return Err(crate::Error::Msg(format!(
+            "invalid decode sampling geometry: rows={rows}, keys={keys}, step={step}"
+        )));
+    }
     let checked: std::collections::BTreeSet<_> = [0, rows / 3, rows - 1].into();
     for group in 0..2 {
         let of = |a: &Array| to_f32_host(&a.try_index((0, group, .., ..))?);
@@ -222,7 +227,7 @@ pub(super) fn checked(
                         v: &v[seen],
                         scale: super::packed::PROMPT_SCALE,
                     },
-                );
+                )?;
             }
         }
     }
@@ -299,19 +304,87 @@ fn glimmer_steps_are_compared_with_fp64() -> crate::Result<()> {
                 let k = normal(&[1, 2, keys, 128], 2, 1.)?;
                 let v = normal(&[1, 2, keys, 128], 3, 1.)?;
                 let (mut own, mut faults) = (0f64, [0f64; 2]);
+                let mut sampled = Vec::new();
                 checked([&q, &k, &v], window, 8, |head, row, seen| {
                     let exact = seen.row(head, row);
-                    own = own.max(exact.beyond(&simulated(&seen)));
+                    own = own.max(exact.beyond(&simulated(&seen))?);
                     for (worst, faulty) in faults.iter_mut().zip(seen.faulty()) {
-                        *worst = worst.max(exact.beyond(&faulty));
+                        *worst = worst.max(exact.beyond(&faulty)?);
                     }
+                    sampled.push((head, row));
+                    Ok(())
                 })?;
-                println!("{keys} keys, queries times {spread}: {own:.3}, faults {faults:.1?}");
+                assert!(!sampled.is_empty(), "no decode rows were sampled");
+                println!(
+                    "{keys} keys, queries times {spread} ({} sampled rows): {own:.3}, faults {faults:.1?}",
+                    sampled.len()
+                );
                 assert!(own <= 1., "{keys} {spread}: {own}");
                 // The weight of a lone key is one and its value is BF16 already.
                 assert_eq!(faults.iter().all(|f| *f > 1.), keys > 1, "{keys} {spread}");
             }
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn glimmer_step_verifier_rejects_nonfinite_decode_outputs_and_operands() -> crate::Result<()> {
+    mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+        let q = super::packed::seeded_normal(&[1, 32, 1, 128], 11)?.as_dtype(Dtype::Bfloat16)?;
+        let k = super::packed::seeded_normal(&[1, 2, 16, 128], 12)?.as_dtype(Dtype::Bfloat16)?;
+        let v = super::packed::seeded_normal(&[1, 2, 16, 128], 13)?.as_dtype(Dtype::Bfloat16)?;
+
+        let mut verified = 0usize;
+        checked([&q, &k, &v], None, 16, |head, row, seen| {
+            let exact = seen.row(head, row);
+            let mut out = simulated(&seen);
+            assert!(exact.beyond(&out)? <= 1.);
+
+            // One NaN, all-NaN row, +inf, and -inf fail with location.
+            out[7] = f32::NAN;
+            let err = exact.beyond(&out).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("head {head} row {row} col 7")),
+                "{err}"
+            );
+
+            let err = exact.beyond(&[f32::NAN; 128]).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("head {head} row {row} col 0")),
+                "{err}"
+            );
+
+            for bad in [f32::INFINITY, f32::NEG_INFINITY] {
+                let mut inf_out = simulated(&seen);
+                inf_out[12] = bad;
+                let err = exact.beyond(&inf_out).unwrap_err().to_string();
+                assert!(
+                    err.contains(&format!("head {head} row {row} col 12")),
+                    "{err}"
+                );
+            }
+
+            // Nonfinite operand produces nonfinite FP64 reference/limit and fails with location.
+            let mut bad_v = seen.v.to_vec();
+            bad_v[5] = f32::NAN;
+            let bad_seen = Seen {
+                q: seen.q,
+                k: seen.k,
+                v: &bad_v,
+                scale: seen.scale,
+            };
+            let bad_exact = bad_seen.row(head, row);
+            let err = bad_exact.beyond(&simulated(&seen)).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("head {head} row {row} col 5")),
+                "{err}"
+            );
+
+            verified += 1;
+            Ok(())
+        })?;
+        assert_eq!(verified, 2);
         Ok(())
     })
 }

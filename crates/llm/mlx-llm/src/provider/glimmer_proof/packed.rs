@@ -1167,18 +1167,27 @@ fn verify_prompt_pieces() -> crate::Result<()> {
         let fused = beyond_fp64(&exact, &fused)?;
         println!(
             "Glimmer Q8 prompt kernel: {name}: {:.2} ms in {launches} launches ({:.2} to {:.2}); \
-             beyond FP64 {kernel:.3} of the limit, MLX's fused attention {fused:.3}; \
+             beyond FP64 {:.3} of the limit ({}), MLX's fused attention {:.3}; \
              MLX's peak in this case {:.2} GB",
             times[1],
             times[0],
             times[2],
+            kernel.worst,
+            kernel.summary(),
+            fused.worst,
             get_peak_memory().max(whole_peak.get()) as f64 / 1e9
         );
-        assert!(kernel <= 1., "{name}: {kernel}");
+        assert!(
+            kernel.worst <= 1.,
+            "{name}: {:.3} at {:?}",
+            kernel.worst,
+            kernel.worst_location
+        );
         if rows > 1 && super::app_build::accelerator() {
             assert!(
-                fused > 1.,
-                "{name}: the comparison accepts reduced products: {fused}"
+                fused.worst > 1.,
+                "{name}: the comparison accepts reduced products: {:.3}",
+                fused.worst
             );
         }
         mlx_rs::memory::clear_cache();
@@ -1228,6 +1237,11 @@ pub(super) fn fp64_rows(
     const EXP2: f64 = 64. * THIRD;
     let scale = f64::from(PROMPT_SCALE);
     let (rows, keys) = (q.shape()[2], k.shape()[2]);
+    if step == 0 || rows <= 0 || keys < rows {
+        return Err(crate::Error::Msg(format!(
+            "invalid FP64 sampling geometry: rows={rows}, keys={keys}, step={step}"
+        )));
+    }
     let checked: std::collections::BTreeSet<_> = [0, rows / 3, rows - 1].into();
     let mut found = Vec::new();
     for group in 0..2 {
@@ -1302,35 +1316,152 @@ pub(super) fn fp64_rows(
     Ok(found)
 }
 
-/// How far `out` is from the FP64 values beyond what its one rounding to BF16 explains, in units of the
-/// limit. The FP64 values that round to a BF16 value reach halfway to its two neighbours.
-pub(super) fn beyond_fp64(rows: &[Fp64Row], out: &Array) -> crate::Result<f64> {
-    use mlx_rs::ops::indexing::TryIndexOp as _;
-    let mut worst = 0f64;
-    for r in rows {
-        let out = to_f32_host(&out.try_index((0, r.head, r.row, ..))?)?;
-        worst = worst.max(r.beyond(&out));
+/// Result of comparing sampled attention rows against their FP64 references and limits.
+#[derive(Debug, Clone)]
+pub(super) struct BeyondReport {
+    pub(super) worst: f64,
+    pub(super) worst_location: (i32, i32, usize),
+    pub(super) sampled_rows: usize,
+    pub(super) heads: Vec<i32>,
+    pub(super) rows: Vec<i32>,
+}
+
+impl BeyondReport {
+    pub(super) fn summary(&self) -> String {
+        format!(
+            "{} sampled rows (heads {:?}, rows {:?})",
+            self.sampled_rows, self.heads, self.rows
+        )
     }
-    Ok(worst)
+}
+
+/// How far `out` is from the FP64 values beyond what its one rounding to BF16 explains, in units of the
+/// limit. Refuses empty row sets, missing or out-of-bounds observations, and nonfinite values or limits.
+pub(super) fn beyond_fp64(rows: &[Fp64Row], out: &Array) -> crate::Result<BeyondReport> {
+    use mlx_rs::ops::indexing::TryIndexOp as _;
+    if rows.is_empty() {
+        return Err(crate::Error::Msg(
+            "missing required attention observations: no sampled rows provided".into(),
+        ));
+    }
+    let shape = out.shape();
+    if shape.len() != 4 || shape[0] < 1 || shape[3] != 128 {
+        return Err(crate::Error::Msg(format!(
+            "unexpected attention output shape {shape:?}: expected [batch>=1, heads, rows, 128]"
+        )));
+    }
+    let (num_heads, num_rows) = (shape[1], shape[2]);
+    let mut worst = 0f64;
+    let mut worst_location = (rows[0].head, rows[0].row, 0usize);
+    let mut heads = std::collections::BTreeSet::new();
+    let mut row_indices = std::collections::BTreeSet::new();
+    for r in rows {
+        if r.head < 0 || r.head >= num_heads || r.row < 0 || r.row >= num_rows {
+            return Err(crate::Error::Msg(format!(
+                "missing required attention observation at head {} row {} for output shape {shape:?}",
+                r.head, r.row
+            )));
+        }
+        heads.insert(r.head);
+        row_indices.insert(r.row);
+        let slice = to_f32_host(&out.try_index((0, r.head, r.row, ..))?)?;
+        let (row_worst, col) = r.beyond_located(&slice)?;
+        if row_worst > worst {
+            worst = row_worst;
+            worst_location = (r.head, r.row, col);
+        }
+    }
+    Ok(BeyondReport {
+        worst,
+        worst_location,
+        sampled_rows: rows.len(),
+        heads: heads.into_iter().collect(),
+        rows: row_indices.into_iter().collect(),
+    })
 }
 
 impl Fp64Row {
     /// [`beyond_fp64`] for the 128 BF16 values of this row.
-    pub(super) fn beyond(&self, out: &[f32]) -> f64 {
+    /// Rejects nonfinite outputs, BF16-overflowing outputs, nonfinite reference values, and
+    /// nonfinite or negative limits before BF16 rounding and maximum reduction.
+    pub(super) fn beyond(&self, out: &[f32]) -> crate::Result<f64> {
+        Ok(self.beyond_located(out)?.0)
+    }
+
+    /// Like [`Self::beyond`], also returning the column index of the worst ratio.
+    pub(super) fn beyond_located(&self, out: &[f32]) -> crate::Result<(f64, usize)> {
         use half::bf16;
-        assert_eq!(out.len(), 128);
-        let mut worst = 0f64;
-        for ((out, exact), limit) in out.iter().zip(self.exact).zip(self.limit) {
-            let (value, bits) = (f64::from(*out), bf16::from_f32(*out).to_bits());
-            let half = |bits: u16| (f64::from(bf16::from_bits(bits)) - value).abs() / 2.;
-            let edge = match (exact.abs() < value.abs(), bits & 0x7fff) {
-                (_, 0) => f64::from(bf16::from_bits(1)) / 2.,
-                (true, _) => half(bits - 1),
-                (false, _) => half(bits + 1),
-            };
-            worst = worst.max(((exact - value).abs() - edge) / limit);
+        if out.len() != 128 {
+            return Err(crate::Error::Msg(format!(
+                "missing required attention observation at head {} row {}: expected 128 values, got {}",
+                self.head,
+                self.row,
+                out.len()
+            )));
         }
-        worst
+        let mut worst = 0f64;
+        let mut worst_col = 0usize;
+        for (col, ((&raw, exact), limit)) in out.iter().zip(self.exact).zip(self.limit).enumerate()
+        {
+            if !raw.is_finite() {
+                return Err(crate::Error::Msg(format!(
+                    "nonfinite attention output at head {} row {} col {}: {raw}",
+                    self.head, self.row, col
+                )));
+            }
+            let rounded = bf16::from_f32(raw);
+            if !rounded.is_finite() {
+                return Err(crate::Error::Msg(format!(
+                    "attention output overflows BF16 at head {} row {} col {}: {raw}",
+                    self.head, self.row, col
+                )));
+            }
+            if !exact.is_finite() {
+                return Err(crate::Error::Msg(format!(
+                    "nonfinite FP64 reference value at head {} row {} col {}: {exact}",
+                    self.head, self.row, col
+                )));
+            }
+            if !limit.is_finite() || limit < 0.0 {
+                return Err(crate::Error::Msg(format!(
+                    "invalid attention limit at head {} row {} col {}: {limit}",
+                    self.head, self.row, col
+                )));
+            }
+            let value = f64::from(raw);
+            let bits = rounded.to_bits();
+            let half = |neighbor: u16| (f64::from(bf16::from_bits(neighbor)) - value).abs() / 2.;
+            let mag = bits & 0x7fff;
+            let edge = if mag == 0 {
+                f64::from(bf16::from_bits(1)) / 2.
+            } else if mag == 0x7f7f {
+                // Both sides of ±bf16::MAX have the same half-ULP (2^119); bits + 1 would be infinity.
+                half(bits - 1)
+            } else if (value > 0.0 && exact < value) || (value < 0.0 && exact > value) {
+                half(bits - 1)
+            } else {
+                half(bits + 1)
+            };
+            let excess = (exact - value).abs() - edge;
+            if !excess.is_finite() {
+                return Err(crate::Error::Msg(format!(
+                    "nonfinite attention error at head {} row {} col {}: exact={exact}, value={value}",
+                    self.head, self.row, col
+                )));
+            }
+            let ratio = if excess <= 0.0 {
+                0.0
+            } else if limit == 0.0 {
+                f64::INFINITY
+            } else {
+                excess / limit
+            };
+            if ratio > worst {
+                worst = ratio;
+                worst_col = col;
+            }
+        }
+        Ok((worst, worst_col))
     }
 }
 
@@ -1356,7 +1487,9 @@ fn prompt_pieces_are_compared_with_fp64() -> crate::Result<()> {
             let exact = fp64_rows(&q, &k, &v, window, 1)?;
             let out = AttentionOp::attend_prompt(&q, &k, &v, PROMPT_SCALE, mask, || Ok(()))?;
             let found = beyond_fp64(&exact, &out)?;
-            assert!(found <= 1., "{found}");
+            assert!(found.worst <= 1., "{found:?}");
+            assert_eq!(found.sampled_rows, exact.len());
+            assert_eq!(found.rows, vec![0, 40 / 3, 39]);
             let wide = |a: &Array| a.as_dtype(Dtype::Float32);
             let sums =
                 AttentionOp::attend_llm(&wide(&q)?, &wide(&k)?, &wide(&v)?, PROMPT_SCALE, mask)?;
@@ -1365,10 +1498,154 @@ fn prompt_pieces_are_compared_with_fp64() -> crate::Result<()> {
                 .multiply(Array::from_f32(1.2e-4))?
                 .multiply(&rms)?;
             let found = beyond_fp64(&exact, &bf(sums.add(&error)?)?)?;
-            assert!(found > 1., "{found}");
+            assert!(found.worst > 1., "{found:?}");
         }
         Ok(())
     })
+}
+
+#[test]
+fn fp64_beyond_rejects_nonfinite_values_and_missing_observations() -> crate::Result<()> {
+    mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+        let base = Fp64Row {
+            head: 7,
+            row: 13,
+            exact: [1.0; 128],
+            limit: [1e-4; 128],
+        };
+
+        // Single NaN, all-NaN row, +inf, -inf, and BF16-overflowing finite output fail with location.
+        let mut one_nan = [1.0f32; 128];
+        one_nan[27] = f32::NAN;
+        let err = base.beyond(&one_nan).unwrap_err().to_string();
+        assert!(err.contains("head 7 row 13 col 27"), "{err}");
+
+        let all_nan = [f32::NAN; 128];
+        let err = base.beyond(&all_nan).unwrap_err().to_string();
+        assert!(err.contains("head 7 row 13 col 0"), "{err}");
+
+        for (label, bad) in [
+            ("+inf", f32::INFINITY),
+            ("-inf", f32::NEG_INFINITY),
+            ("bf16 overflow", f32::MAX),
+        ] {
+            let mut out = [1.0f32; 128];
+            out[55] = bad;
+            let err = base.beyond(&out).unwrap_err().to_string();
+            assert!(err.contains("head 7 row 13 col 55"), "{label}: {err}");
+        }
+
+        // Nonfinite reference values fail with location.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut row = Fp64Row {
+                head: 2,
+                row: 5,
+                exact: [1.0; 128],
+                limit: [1e-4; 128],
+            };
+            row.exact[18] = bad;
+            let err = row.beyond(&[1.0f32; 128]).unwrap_err().to_string();
+            assert!(err.contains("head 2 row 5 col 18"), "{bad}: {err}");
+        }
+
+        // Nonfinite or negative limits fail with location even when output equals exact.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1e-4] {
+            let mut row = Fp64Row {
+                head: 3,
+                row: 9,
+                exact: [1.0; 128],
+                limit: [1e-4; 128],
+            };
+            row.limit[99] = bad;
+            let err = row.beyond(&[1.0f32; 128]).unwrap_err().to_string();
+            assert!(err.contains("head 3 row 9 col 99"), "{bad}: {err}");
+        }
+
+        // Missing or truncated observations fail with location.
+        let err = base.beyond(&[1.0f32; 127]).unwrap_err().to_string();
+        assert!(err.contains("head 7 row 13"), "{err}");
+
+        let ok_tensor = Array::from_slice(&vec![1.0f32; 2 * 4 * 128], &[1, 2, 4, 128])
+            .as_dtype(Dtype::Bfloat16)?;
+        assert!(beyond_fp64(&[], &ok_tensor).is_err());
+
+        let missing_row = Fp64Row {
+            head: 1,
+            row: 4,
+            exact: [1.0; 128],
+            limit: [1e-4; 128],
+        };
+        let err = beyond_fp64(&[missing_row], &ok_tensor)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("head 1 row 4"), "{err}");
+
+        // Prefill beyond_fp64 also rejects a single NaN planted in a BF16 output tensor.
+        let mut host = vec![1.0f32; 2 * 4 * 128];
+        host[(4 + 2) * 128 + 31] = f32::NAN;
+        let bad_tensor = Array::from_slice(&host, &[1, 2, 4, 128]).as_dtype(Dtype::Bfloat16)?;
+        let target = Fp64Row {
+            head: 1,
+            row: 2,
+            exact: [1.0; 128],
+            limit: [1e-4; 128],
+        };
+        let err = beyond_fp64(&[target], &bad_tensor).unwrap_err().to_string();
+        assert!(err.contains("head 1 row 2 col 31"), "{err}");
+        Ok(())
+    })
+}
+
+#[test]
+fn fp64_rounding_envelope_boundaries() -> crate::Result<()> {
+    use half::bf16;
+    let lim = 1e-4;
+    let check = |value: f32, exact: f64, limit: f64| -> crate::Result<f64> {
+        let row = Fp64Row {
+            head: 0,
+            row: 0,
+            exact: [exact; 128],
+            limit: [limit; 128],
+        };
+        row.beyond(&[value; 128])
+    };
+
+    // Power-of-two boundary (+1.0 and -1.0): lower half-ULP is 2^-9, upper half-ULP is 2^-8.
+    let lower_half = 2f64.powi(-9);
+    let upper_half = 2f64.powi(-8);
+    assert_eq!(check(1.0, 1.0 - lower_half, lim)?, 0.0);
+    assert_eq!(check(1.0, 1.0 + upper_half, lim)?, 0.0);
+    assert!(check(1.0, 1.0 - lower_half - lim * 0.99, lim)? <= 1.0);
+    assert!(check(1.0, 1.0 - lower_half - lim * 1.01, lim)? > 1.0);
+    assert!(check(1.0, 1.0 + upper_half + lim * 0.99, lim)? <= 1.0);
+    assert!(check(1.0, 1.0 + upper_half + lim * 1.01, lim)? > 1.0);
+    assert_eq!(check(-1.0, -1.0 + lower_half, lim)?, 0.0);
+    assert_eq!(check(-1.0, -1.0 - upper_half, lim)?, 0.0);
+
+    // Opposite sign uses the toward-zero neighbor (2^-9), not the away-from-zero neighbor (2^-8).
+    let opp = check(1.0, -1.0, 1.0)?;
+    assert_eq!(opp, 2.0 - lower_half);
+
+    // Zero boundary: half of smallest positive BF16 subnormal.
+    let zero_half = f64::from(bf16::from_bits(1)) / 2.0;
+    assert_eq!(check(0.0, zero_half, lim)?, 0.0);
+    assert_eq!(check(-0.0, -zero_half, lim)?, 0.0);
+    assert!(check(0.0, zero_half + lim * 1.01, lim)? > 1.0);
+
+    // ±bf16::MAX boundary: must not overflow bits+1 to infinity.
+    let max_bf16 = bf16::MAX.to_f32();
+    let max_f64 = f64::from(max_bf16);
+    let max_half = 2f64.powi(119);
+    let max_lim = 2f64.powi(116);
+    assert_eq!(check(max_bf16, max_f64 + max_half, max_lim)?, 0.0);
+    assert!(check(max_bf16, max_f64 + max_half + max_lim * 1.01, max_lim)? > 1.0);
+    assert_eq!(check(-max_bf16, -max_f64 - max_half, max_lim)?, 0.0);
+    assert!(check(-max_bf16, -max_f64 - max_half - max_lim * 1.01, max_lim)? > 1.0);
+
+    // Zero limit: inside envelope passes (0.0), outside envelope fails (> 1.0).
+    assert_eq!(check(0.0, 0.0, 0.0)?, 0.0);
+    assert!(check(0.0, 1.0, 0.0)? > 1.0);
+    Ok(())
 }
 
 /// A step reads its keys from a block of 256. It must repeat the products over K/V of exactly its

@@ -249,7 +249,7 @@ enum Objective {
 
 pub(crate) struct Trainer {
     model: CausalLm,
-    base: Base,
+    base: Option<Base>,
     job: NativeTrainingJobSpec,
     objective: Objective,
     cancel: TrainingCancelFlag,
@@ -260,6 +260,7 @@ pub(crate) struct Trainer {
     adapter_digest: Option<String>,
     metrics: Option<TrainingMetricsSnapshot>,
     last_clipped_grad_norm: f64,
+    last_numerical_guard_activations: GrpoNumericalGuardActivations,
     memory_estimate_device_bytes: u64,
     // A failed write to a device Var must never become a publishable step.
     usable: bool,
@@ -267,6 +268,8 @@ pub(crate) struct Trainer {
     audit: Option<std::cell::RefCell<proof::Audit>>,
     #[cfg(test)]
     cancel_after_head: bool,
+    #[cfg(test)]
+    last_grads: Option<BTreeMap<String, Vec<f32>>>,
 }
 
 impl Trainer {
@@ -404,7 +407,7 @@ impl Trainer {
         base.ensure_unchanged().map_err(source_error)?;
         Ok(Self {
             model,
-            base,
+            base: Some(base),
             job: job.clone(),
             objective,
             cancel,
@@ -415,13 +418,23 @@ impl Trainer {
             adapter_digest,
             metrics,
             last_clipped_grad_norm: 0.,
+            last_numerical_guard_activations: GrpoNumericalGuardActivations::default(),
             memory_estimate_device_bytes: memory.total_device_bytes,
             usable: true,
             #[cfg(test)]
             audit: None,
             #[cfg(test)]
             cancel_after_head: false,
+            #[cfg(test)]
+            last_grads: None,
         })
+    }
+
+    pub(super) fn ensure_base_unchanged(&self) -> Result<()> {
+        if let Some(base) = &self.base {
+            base.ensure_unchanged().map_err(source_error)?;
+        }
+        Ok(())
     }
 
     fn check(&self, stage: &str) -> Result<()> {
@@ -432,7 +445,7 @@ impl Trainer {
                 "optimizer commit failed, reload last committed state",
             ));
         }
-        self.base.ensure_unchanged().map_err(source_error)
+        self.ensure_base_unchanged()
     }
 
     fn check_step(&self) -> Result<()> {
@@ -459,8 +472,20 @@ impl Trainer {
             return Err(invalid("Glimmer optimizer and staged RNG disagree"));
         }
         #[cfg(test)]
-        if let Some(audit) = &mut self.audit {
-            audit.get_mut().update(grads, &updated)?;
+        {
+            if let Some(audit) = &mut self.audit {
+                audit.get_mut().update(grads, &updated)?;
+            }
+            let mut host_grads = BTreeMap::new();
+            for (k, g) in grads {
+                let v = g
+                    .to_device(&Device::Cpu)?
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                host_grads.insert(k.clone(), v);
+            }
+            self.last_grads = Some(host_grads);
         }
         self.progress = progress;
         self.adapter_digest = None;
@@ -489,8 +514,10 @@ impl Trainer {
                 self.cancel.check("Glimmer microbatch")?;
                 let idx = progress.rng.next_usize_bound(plan.sequences.len());
                 let batch = shared::supervised::sequence_to_candle_batch(&plan.sequences[idx])?;
-                let (active, mask_sum) =
-                    batch.validate_for_model(g::VOCAB_SIZE, Some(self.job.max_seq_len))?;
+                let (active, mask_sum) = batch.validate_for_model(
+                    self.model.cfg.vocab_size as usize,
+                    Some(self.job.max_seq_len),
+                )?;
                 let states = self.stash(&batch.input_ids[0], false)?;
                 let (value, cot) = self.supervised_head(&states.output, &batch, mask_sum)?;
                 self.backward(states, cot, &mut grads, 1. / count as f64)?;
@@ -600,7 +627,7 @@ impl Trainer {
             }
             Ok(())
         })?;
-        self.update(
+        let metrics = self.update(
             &grads,
             progress,
             TrainingMetricsSnapshot {
@@ -610,10 +637,14 @@ impl Trainer {
                 grad_norm: 0.,
                 tokens_processed: tokens as u64,
             },
-        )
+        )?;
+        self.last_numerical_guard_activations = totals.numerical_guard_activations;
+        Ok(metrics)
     }
 }
 
+#[cfg(test)]
+mod learning_and_resume;
 #[cfg(test)]
 mod tests {
     use super::*;

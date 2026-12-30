@@ -237,6 +237,8 @@ impl Bank {
             training: false,
             layer,
             bound: std::cell::Cell::new(0),
+            #[cfg(test)]
+            allow_custom_shapes: false,
         })
     }
 }
@@ -244,7 +246,11 @@ impl Bank {
 /// Functional views of this layer's FP32 primals. Creating these views inside
 /// the VJP keeps gradients connected to canonical PEFT A and B parameters.
 #[derive(Default)]
-pub(crate) struct TrainingFactors(Layer);
+pub(crate) struct TrainingFactors {
+    layer: Layer,
+    #[cfg(test)]
+    allow_custom_shapes: bool,
+}
 
 impl TrainingFactors {
     pub(crate) fn insert(
@@ -255,7 +261,18 @@ impl TrainingFactors {
         b: &Array,
         scale: f32,
     ) -> Result<()> {
-        let (n, k) = target.shape();
+        self.insert_with_shape(layer, target, target.shape(), a, b, scale)
+    }
+
+    pub(crate) fn insert_with_shape(
+        &mut self,
+        layer: usize,
+        target: Target,
+        (n, k): (usize, usize),
+        a: &Array,
+        b: &Array,
+        scale: f32,
+    ) -> Result<()> {
         let rank = a.shape().first().copied().unwrap_or(0);
         if rank <= 0
             || a.shape() != [rank, k as i32]
@@ -268,7 +285,53 @@ impl TrainingFactors {
             return Err(Error::Config("invalid Glimmer training primals".into()));
         }
         if self
-            .0
+            .layer
+            .insert(
+                projection_key(layer, target),
+                Pair {
+                    target,
+                    a_t: a.t(),
+                    b_t: b.t(),
+                    scale,
+                },
+            )
+            .is_some()
+        {
+            return Err(Error::Config(
+                "duplicate Glimmer training projection".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_for_audit(
+        &mut self,
+        layer: usize,
+        target: Target,
+        a: &Array,
+        b: &Array,
+        scale: f32,
+    ) -> Result<()> {
+        let a_shape = a.shape();
+        let b_shape = b.shape();
+        let rank = a_shape.first().copied().unwrap_or(0);
+        if a_shape.len() != 2
+            || b_shape.len() != 2
+            || rank <= 0
+            || a_shape[1] <= 0
+            || b_shape[0] <= 0
+            || b_shape[1] != rank
+            || a.dtype() != Dtype::Float32
+            || b.dtype() != Dtype::Float32
+            || !scale.is_finite()
+            || scale == 0.0
+        {
+            return Err(Error::Config("invalid Glimmer training primals".into()));
+        }
+        self.allow_custom_shapes = true;
+        if self
+            .layer
             .insert(
                 projection_key(layer, target),
                 Pair {
@@ -291,8 +354,10 @@ impl TrainingFactors {
         Bindings {
             variant: Variant::Bf16,
             training: true,
-            layer: &self.0,
+            layer: &self.layer,
             bound: std::cell::Cell::new(0),
+            #[cfg(test)]
+            allow_custom_shapes: self.allow_custom_shapes,
         }
     }
 }
@@ -304,6 +369,8 @@ pub(crate) struct Bindings<'a> {
     training: bool,
     layer: &'a Layer,
     bound: std::cell::Cell<u8>,
+    #[cfg(test)]
+    allow_custom_shapes: bool,
 }
 
 impl Bindings<'_> {
@@ -315,8 +382,22 @@ impl Bindings<'_> {
         let Some(pair) = self.layer.get(key) else {
             return Ok(projection);
         };
-        let (output, input) = pair.target.shape();
-        let (n, k) = (output as i32, input as i32);
+        let use_pair_shapes = {
+            #[cfg(test)]
+            {
+                self.training || self.allow_custom_shapes
+            }
+            #[cfg(not(test))]
+            {
+                self.training
+            }
+        };
+        let (n, k) = if use_pair_shapes {
+            (pair.b_t.shape()[1], pair.a_t.shape()[0])
+        } else {
+            let (output, input) = pair.target.shape();
+            (output as i32, input as i32)
+        };
         let retained = self.variant == Variant::MlxQ8
             && key
                 .strip_suffix(".weight")
@@ -326,7 +407,18 @@ impl Bindings<'_> {
             (variant, Projection::Dense { weight, bias: None })
                 if variant == Variant::Bf16 || retained =>
             {
-                weight.dtype() == Dtype::Bfloat16 && weight.shape() == [n, k]
+                let dtype_ok = {
+                    #[cfg(test)]
+                    {
+                        weight.dtype() == Dtype::Bfloat16
+                            || (self.allow_custom_shapes && weight.dtype() == Dtype::Float32)
+                    }
+                    #[cfg(not(test))]
+                    {
+                        weight.dtype() == Dtype::Bfloat16
+                    }
+                };
+                dtype_ok && weight.shape() == [n, k]
             }
             (Variant::MlxQ8, Projection::Quantized(q)) if !retained => {
                 q.bias.is_none()
@@ -533,7 +625,7 @@ mod tests {
                     factors
                         .insert(i, t.projection, &a, &b, t.scale as f32)
                         .unwrap();
-                    let pair = &factors.0[&key(t)];
+                    let pair = &factors.layer[&key(t)];
                     assert_eq!(pair.a_t.shape(), [k, r]);
                     assert_eq!(pair.b_t.shape(), [r, n]);
                 }

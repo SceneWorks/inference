@@ -319,6 +319,7 @@
       "mode": "native-bf16kv",
       "draft": null,
       "adapter_digest": "sha256:502883fbd922181f4c334a5e6fbb4c9993eea576f7ef16d3768ba0a36479ff57",
+      "fidelity_status": "reference-parity-only",
       "capabilities": [
         "image",
         "video",
@@ -457,6 +458,7 @@
       "mode": "native-bf16kv",
       "draft": "bf16",
       "adapter_digest": "sha256:502883fbd922181f4c334a5e6fbb4c9993eea576f7ef16d3768ba0a36479ff57",
+      "fidelity_status": "reference-parity-only",
       "capabilities": [
         "image",
         "video",
