@@ -127,29 +127,38 @@ impl Generator {
             }
             let mut stop = id == EOS;
             let in_call = stream.completion() == crate::ToolCallCompletion::Incomplete;
-            let event = match stream.push(id) {
+            let mut event = match stream.push(id) {
                 Ok(event) => event,
                 Err(_) if in_call => {
                     // Poison the entire parallel group and preserve partial usage.
-                    finish = FinishReason::Stop;
-                    break;
+                    stop = true;
+                    None
                 }
                 Err(error) => return Err(error),
-            };
-            if let Some(mut event) = event {
-                if let StreamEvent::Token {
-                    text: delta,
-                    channel: Channel::Content,
-                    ..
-                } = &mut event
-                {
-                    let chunk = stops.push(delta);
-                    *delta = chunk.emit;
-                    text.push_str(delta);
-                    stop |= chunk.stop;
-                }
-                events(event);
             }
+            .unwrap_or_else(|| StreamEvent::Token {
+                index,
+                id,
+                text: String::new(),
+                channel: Channel::Content,
+            });
+            if let StreamEvent::Token {
+                text: delta,
+                channel: Channel::Content,
+                ..
+            } = &mut event
+            {
+                let chunk = stops.push(delta);
+                *delta = chunk.emit;
+                stop |= chunk.stop;
+                if stop || index + 1 == req.max_new_tokens as usize {
+                    delta.push_str(&stops.flush());
+                }
+                text.push_str(delta);
+            }
+            // Include control IDs and empty deltas so the broker can bind
+            // stream placement and usage to every native policy action.
+            events(event);
             req.cancel.check()?;
             if stop {
                 finish = FinishReason::Stop;
@@ -158,16 +167,6 @@ impl Generator {
             if index + 1 < req.max_new_tokens as usize {
                 logits = session.advance(id, &req.cancel)?;
             }
-        }
-        let tail = stops.flush();
-        if !tail.is_empty() {
-            text.push_str(&tail);
-            events(StreamEvent::Token {
-                id: *sampled.last().expect("nonempty stop prefix"),
-                text: tail,
-                index: sampled.len() - 1,
-                channel: Channel::Content,
-            });
         }
         req.cancel.check()?;
         let tool_completion = stream.completion();
@@ -208,6 +207,14 @@ impl Generator {
             usage,
             finish_reason: Some(finish),
             policy_trace,
+            decode: Some(crate::DecodeReport {
+                path: "reference".into(),
+                sampler: "host:processed-logits".into(),
+                kv_cache: "growing".into(),
+                attention: "indexed_mqa".into(),
+                graph_path: "none".into(),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         events(StreamEvent::Done {
