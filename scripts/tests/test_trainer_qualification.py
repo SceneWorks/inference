@@ -4,9 +4,11 @@ from __future__ import annotations
 from copy import deepcopy
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
+import yaml
 
 from scripts.release import glimmer_training, qwen4_lora, trainer_qualification as tq
 
@@ -318,6 +320,40 @@ class TrainerQualificationAC2Tests(unittest.TestCase):
         self.assertFalse(grade["accepted"])
         self.assertTrue(any("tampered evidence" in r for r in grade["reasons"]))
 
+        # Tampered measurement, learning control, or fidelity_claim without resealing fails binding_digest
+        sup, _ = _base_bundle("glimmer", "mlx", "supervised")
+        tampered_meas = deepcopy(sup)
+        tampered_meas["heldout_measurements"]["per_example"][0]["adapted_ce"] = 2.14
+        grade_meas = tq.regrade_evidence(tampered_meas)
+        self.assertFalse(grade_meas["accepted"])
+        self.assertTrue(any("tampered evidence" in r for r in grade_meas["reasons"]))
+
+        tampered_ctrl = deepcopy(sup)
+        tampered_ctrl["learning_controls"]["frozen_control_passed"] = False
+        grade_ctrl = tq.regrade_evidence(tampered_ctrl)
+        self.assertFalse(grade_ctrl["accepted"])
+        self.assertTrue(any("tampered evidence" in r for r in grade_ctrl["reasons"]))
+
+        tampered_claim = deepcopy(sup)
+        tampered_claim["fidelity_claim"] = {
+            "fidelity_status": tq.REFERENCE_PARITY_ONLY,
+            "reference_parity": True,
+            "native_fidelity": False,
+        }
+        grade_claim = tq.regrade_evidence(tampered_claim)
+        self.assertFalse(grade_claim["accepted"])
+        self.assertTrue(any("tampered evidence" in r for r in grade_claim["reasons"]))
+
+        # Swapped executable binding (valid for another scope, resealed) must be refused
+        swapped_exe = deepcopy(bundle)
+        other_binding = tq.TRAINER_QUALIFICATION_PROOFS[("qwen4", "mlx", "numerical")]["binding"]
+        pkg, target, fqn = other_binding.split("/", 2)
+        swapped_exe["executable"].update(package=pkg, target=target, fqn=fqn)
+        swapped_exe = tq.seal_evidence_bundle(swapped_exe)
+        grade_exe = tq.regrade_evidence(swapped_exe)
+        self.assertFalse(grade_exe["accepted"])
+        self.assertTrue(any("swapped executable binding" in r for r in grade_exe["reasons"]))
+
         # Stale rule version
         stale_rule = deepcopy(bundle)
         stale_rule["rule_version"] = "old-rules-v0"
@@ -339,19 +375,23 @@ class TrainerQualificationAC2Tests(unittest.TestCase):
         # Numerical mutation control not rejected
         num, _ = _base_bundle("qwen4", "mlx", "numerical")
         num["numerical"]["mutation_controls"][0]["rejected"] = False
+        num = tq.seal_evidence_bundle(num)
         self.assertFalse(tq.regrade_evidence(num)["accepted"])
 
         # Supervised memorization control not rejected
         sup, _ = _base_bundle("glimmer", "mlx", "supervised")
         sup["learning_controls"]["memorization_control_rejected"] = False
+        sup = tq.seal_evidence_bundle(sup)
         self.assertFalse(tq.regrade_evidence(sup)["accepted"])
 
         # GRPO flat reward control not rejected + reused rollout trace
         grpo, _ = _base_bundle("qwen4", "candle-cuda", "grpo")
         grpo["learning_controls"]["flat_reward_control_rejected"] = False
+        grpo = tq.seal_evidence_bundle(grpo)
         self.assertFalse(tq.regrade_evidence(grpo)["accepted"])
         grpo2, _ = _base_bundle("qwen4", "candle-cuda", "grpo")
         grpo2["policy_traces"][2]["rollout_bundle_sha256"] = grpo2["policy_traces"][0]["rollout_bundle_sha256"]
+        grpo2 = tq.seal_evidence_bundle(grpo2)
         self.assertFalse(tq.regrade_evidence(grpo2)["accepted"])
 
     def test_refuses_unsupported_fidelity_claims_and_q8_uncertainty_violation(self) -> None:
@@ -363,15 +403,17 @@ class TrainerQualificationAC2Tests(unittest.TestCase):
             "reference_parity": True,
             "native_fidelity": False,
         }
+        bad_claim = tq.seal_evidence_bundle(bad_claim)
         self.assertFalse(tq.regrade_evidence(bad_claim)["accepted"])
 
-        # Valid reference-parity-only claim passes
+        # Valid reference-parity-only claim passes when sealed
         ok_claim = deepcopy(bundle)
         ok_claim["fidelity_claim"] = {
             "fidelity_status": tq.REFERENCE_PARITY_ONLY,
             "reference_parity": True,
             "native_fidelity": False,
         }
+        ok_claim = tq.seal_evidence_bundle(ok_claim)
         self.assertTrue(tq.regrade_evidence(ok_claim)["accepted"])
 
         # Exceeded CUDA Q8 uncertainty bound is refused
@@ -382,6 +424,7 @@ class TrainerQualificationAC2Tests(unittest.TestCase):
             "native_fidelity": True,
             "q8_uncertainty_bound": {"measured_drift": 0.08, "bound": 0.05, "bounded": False},
         }
+        q8_bad = tq.seal_evidence_bundle(q8_bad)
         self.assertFalse(tq.regrade_evidence(q8_bad)["accepted"])
 
     def test_old_receipts_remain_historical_and_cannot_satisfy_new_qualification(self) -> None:
@@ -414,12 +457,97 @@ class TrainerQualificationAC2Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             tq.validate_trial_branch_reuse(cuda_qwen4, SHA_CAND, changed_paths=candle_qwen4_diff)
 
-        # Shared training contract change expires BOTH
-        shared_diff = ["crates/contracts/core-llm/src/training/grpo.rs"]
+        # Shared training contract change (both training.rs and training/*) expires BOTH
+        for shared_path in (
+            "crates/contracts/core-llm/src/training.rs",
+            "crates/contracts/core-llm/src/training/grpo.rs",
+        ):
+            with self.assertRaises(ValueError):
+                tq.validate_trial_branch_reuse(mlx_glimmer, SHA_CAND, changed_paths=[shared_path])
+            with self.assertRaises(ValueError):
+                tq.validate_trial_branch_reuse(cuda_qwen4, SHA_CAND, changed_paths=[shared_path])
+
+        # Real Qwen4 model paths invalidate only their own backend's Qwen4 proofs
+        mlx_qwen4, _ = _base_bundle("qwen4", "mlx", "supervised", source_sha=SHA_OBS)
+        mlx_qwen4_diff = ["crates/llm/mlx-llm/src/models/qwen35/qwen4.rs"]
         with self.assertRaises(ValueError):
-            tq.validate_trial_branch_reuse(mlx_glimmer, SHA_CAND, changed_paths=shared_diff)
+            tq.validate_trial_branch_reuse(mlx_qwen4, SHA_CAND, changed_paths=mlx_qwen4_diff)
+        self.assertEqual(
+            tq.validate_trial_branch_reuse(cuda_qwen4, SHA_CAND, changed_paths=mlx_qwen4_diff)["disposition"],
+            "reused",
+        )
+        self.assertEqual(
+            tq.validate_trial_branch_reuse(mlx_glimmer, SHA_CAND, changed_paths=mlx_qwen4_diff)["disposition"],
+            "reused",
+        )
+
+        candle_qwen4_model_diff = ["crates/llm/candle-llm/src/models/qwen35/qwen4.rs"]
         with self.assertRaises(ValueError):
-            tq.validate_trial_branch_reuse(cuda_qwen4, SHA_CAND, changed_paths=shared_diff)
+            tq.validate_trial_branch_reuse(cuda_qwen4, SHA_CAND, changed_paths=candle_qwen4_model_diff)
+        self.assertEqual(
+            tq.validate_trial_branch_reuse(mlx_qwen4, SHA_CAND, changed_paths=candle_qwen4_model_diff)["disposition"],
+            "reused",
+        )
+        self.assertEqual(
+            tq.validate_trial_branch_reuse(mlx_glimmer, SHA_CAND, changed_paths=candle_qwen4_model_diff)["disposition"],
+            "reused",
+        )
+
+    def test_retain_fails_closed_when_replay_inputs_dir_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "storage"
+            ev_dir = Path(tmp) / "staged"
+            ev_dir.mkdir(parents=True)
+            bundle, _ = _base_bundle("glimmer", "mlx", "supervised")
+            (ev_dir / "trainer-qualification-evidence.json").write_bytes(tq.canonical_bytes(bundle))
+            with self.assertRaises(ValueError):
+                tq.retain_workflow_evidence(ev_dir, root, campaign_id="sw-f413-missing-replay")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symlink test")
+    def test_symlink_rejection_in_persist_retain_and_load(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            outside = base / "outside"
+            outside.mkdir()
+            bundle, replay_files = _base_bundle("glimmer", "mlx", "supervised")
+
+            # 1. Ancestor symlink under storage_root rejected BEFORE mkdir
+            storage_anc = base / "storage-anc"
+            (storage_anc / "camp-1").mkdir(parents=True)
+            (storage_anc / "camp-1" / "evidence").symlink_to(outside)
+            with self.assertRaises(ValueError):
+                tq.persist_evidence_bundle(bundle, storage_anc, campaign_id="camp-1", replay_files=replay_files)
+            self.assertEqual(list(outside.iterdir()), [])
+
+            # 2. Dangling storage-index.json symlink rejected before write
+            storage_idx = base / "storage-idx"
+            (storage_idx / "camp-2").mkdir(parents=True)
+            (storage_idx / "camp-2" / "storage-index.json").symlink_to(outside / "nonexistent-index.json")
+            with self.assertRaises(ValueError):
+                tq.persist_evidence_bundle(bundle, storage_idx, campaign_id="camp-2", replay_files=replay_files)
+            self.assertFalse((outside / "nonexistent-index.json").exists())
+
+            # 3. Symlinked parent directory under evidence_dir rejected in retain_workflow_evidence
+            ev_root = base / "staged-sym"
+            ev_root.mkdir()
+            real_sub = outside / "sub"
+            real_sub.mkdir()
+            (real_sub / "trainer-qualification-evidence.json").write_bytes(tq.canonical_bytes(bundle))
+            (ev_root / "linked").symlink_to(real_sub)
+            with self.assertRaises(ValueError):
+                tq.retain_workflow_evidence(ev_root, base / "storage-ok", campaign_id="camp-3")
+
+            # 4. Symlinked evidence.json rejected by load_evidence_bundle even without explicit storage_root
+            storage_load = base / "storage-load"
+            entry = tq.persist_evidence_bundle(
+                bundle, storage_load, campaign_id="camp-4", replay_files=replay_files
+            )
+            ev_dir = Path(entry["evidence_dir"])
+            moved = outside / "evidence.json"
+            (ev_dir / "evidence.json").rename(moved)
+            (ev_dir / "evidence.json").symlink_to(moved)
+            with self.assertRaises(ValueError):
+                tq.load_evidence_bundle(ev_dir)
 
 
 class TrainerQualificationAC3Tests(unittest.TestCase):
@@ -452,7 +580,9 @@ class TrainerQualificationAC3Tests(unittest.TestCase):
     def test_broken_backend_cannot_hide_behind_passing_backend(self) -> None:
         bundles = self._full_bundles(source_sha=SHA_CAND)
         # Break candle-cuda/qwen4/grpo while mlx passes every single cell
-        bundles[("qwen4", "candle-cuda", "grpo")]["learning_controls"]["flat_reward_control_rejected"] = False
+        broken = bundles[("qwen4", "candle-cuda", "grpo")]
+        broken["learning_controls"]["flat_reward_control_rejected"] = False
+        bundles[("qwen4", "candle-cuda", "grpo")] = tq.seal_evidence_bundle(broken)
         matrix = tq.build_qualification_matrix(
             bundles,
             candidate_sha=SHA_CAND,
@@ -481,6 +611,33 @@ class TrainerQualificationAC3Tests(unittest.TestCase):
         self.assertFalse(matrix["accepted"])
         self.assertEqual(matrix["broken_backends"], ["candle-cuda"])
         self.assertIn("qwen4/candle-cuda/adapter-consumption", matrix["failed_cells"])
+
+    def test_missing_observed_sha_in_changed_paths_by_source_fails_closed(self) -> None:
+        bundles = self._full_bundles(source_sha=SHA_OBS)
+        matrix = tq.build_qualification_matrix(
+            bundles,
+            candidate_sha=SHA_CAND,
+            changed_paths_by_source={},  # SHA_OBS missing -> must fail closed, never default to []
+            qwen4_adapter_consumption={b: _qwen4_consumption(b, SHA_CAND) for b in tq.BACKENDS},
+        )
+        self.assertFalse(matrix["accepted"])
+        self.assertEqual(matrix["reused_cells"], [])
+        self.assertEqual(len(matrix["failed_cells"]), 12)
+        self.assertEqual(matrix["broken_backends"], ["candle-cuda", "mlx"])
+        cell = matrix["cells"]["glimmer"]["mlx"]["numerical"]
+        self.assertEqual(cell["status"], "stale")
+        self.assertTrue(any("missing changed_paths_by_source" in r for r in cell["reasons"]))
+
+    def test_manual_trainer_qualification_workflow_is_dispatch_only_and_wired(self) -> None:
+        wf_path = ROOT / ".github" / "workflows" / "trainer-qualification.yml"
+        self.assertTrue(wf_path.is_file())
+        raw = wf_path.read_text(encoding="utf-8")
+        doc = yaml.safe_load(raw)
+        events = doc.get("on", doc.get(True))
+        self.assertEqual(set(events), {"workflow_dispatch"})
+        self.assertIn("scripts/release/trainer_qualification.py retain", raw)
+        self.assertIn("scripts/release/trainer_qualification.py matrix", raw)
+        self.assertIn("GITHUB_STEP_SUMMARY", raw)
 
 
 if __name__ == "__main__":

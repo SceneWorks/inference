@@ -194,7 +194,7 @@ SHARED_RELEVANT_EXACT = frozenset({
 })
 
 SHARED_RELEVANT_PREFIXES = (
-    "crates/contracts/core-llm/src/training/",
+    "crates/contracts/core-llm/src/training",
     "crates/contracts/core-llm/src/adapter",
 )
 
@@ -239,7 +239,7 @@ BACKEND_FAMILY_PREFIXES = {
     ("mlx", "qwen4"): (
         "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs",
         "crates/llm/mlx-llm/src/learning_and_resume_tests.rs",
-        "crates/llm/mlx-llm/src/models/qwen35/lora",
+        "crates/llm/mlx-llm/src/models/qwen35/qwen4",
         "crates/llm/mlx-llm/src/provider/qwen4",
     ),
     ("candle-cuda", "glimmer"): (
@@ -248,6 +248,7 @@ BACKEND_FAMILY_PREFIXES = {
     ("candle-cuda", "qwen4"): (
         "crates/llm/candle-llm/src/models/qwen35/training",
         "crates/llm/candle-llm/src/models/qwen35/lora",
+        "crates/llm/candle-llm/src/models/qwen35/qwen4",
         "crates/llm/candle-llm/src/learning_and_resume_tests.rs",
     ),
 }
@@ -292,6 +293,8 @@ def _safe_relpath(rel: str) -> PurePosixPath:
 
 
 def _ensure_no_symlink_under(root: Path, target: Path) -> None:
+    if root.is_symlink():
+        raise ValueError(f"symlink root forbidden under controlled storage: {root}")
     resolved_root = root.resolve()
     current = target
     while True:
@@ -302,6 +305,17 @@ def _ensure_no_symlink_under(root: Path, target: Path) -> None:
         if current == current.parent:
             raise ValueError(f"path escapes controlled storage root: {target}")
         current = current.parent
+
+
+def _reject_any_symlink_in_tree(root: Path) -> None:
+    if root.is_symlink():
+        raise ValueError(f"symlink path forbidden: {root}")
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        base = Path(dirpath)
+        for name in (*dirnames, *filenames):
+            p = base / name
+            if p.is_symlink():
+                raise ValueError(f"symlink path forbidden under {root}: {p}")
 
 
 def classify_proof_binding(binding: str, backend: str) -> tuple[str, str, str] | None:
@@ -347,6 +361,8 @@ def persist_evidence_bundle(
     demand(isinstance(bundle.get("binding_digest"), str) and SHA256_RE.fullmatch(bundle["binding_digest"]),
            "bundle must carry a valid binding_digest before persistence")
 
+    if storage_root.is_symlink():
+        raise ValueError("controlled storage root cannot be a symlink")
     storage_root.mkdir(parents=True, exist_ok=True)
     if storage_root.is_symlink():
         raise ValueError("controlled storage root cannot be a symlink")
@@ -354,17 +370,22 @@ def persist_evidence_bundle(
     raw_bytes = canonical_bytes(bundle)
     bundle_sha = hashlib.sha256(raw_bytes).hexdigest()
     target_dir = storage_root / campaign_id / "evidence" / family / backend / objective / bundle_sha[:16]
+    _ensure_no_symlink_under(storage_root, target_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     _ensure_no_symlink_under(storage_root, target_dir)
 
     evidence_path = target_dir / "evidence.json"
+    sha_path = target_dir / "evidence.json.sha256"
+    _ensure_no_symlink_under(storage_root, evidence_path)
+    _ensure_no_symlink_under(storage_root, sha_path)
     evidence_path.write_bytes(raw_bytes)
-    (target_dir / "evidence.json.sha256").write_text(f"{bundle_sha}  evidence.json\n", encoding="utf-8", newline="\n")
+    sha_path.write_text(f"{bundle_sha}  evidence.json\n", encoding="utf-8", newline="\n")
 
     replay_spec = bundle.get("replay_inputs", {})
     if replay_files is not None:
         demand(isinstance(replay_spec, dict), "bundle replay_inputs must be a mapping")
         replay_dir = target_dir / "replay_inputs"
+        _ensure_no_symlink_under(storage_root, replay_dir)
         replay_dir.mkdir(parents=True, exist_ok=True)
         for name, meta in replay_spec.items():
             demand(isinstance(meta, dict) and "relpath" in meta, f"replay input {name!r} missing relpath")
@@ -377,13 +398,14 @@ def persist_evidence_bundle(
             demand(len(payload) == meta.get("bytes") and actual_sha == meta.get("sha256"),
                    f"replay input {name!r} bytes or sha256 differ from declared binding")
             dest = replay_dir / Path(*rel.parts)
+            _ensure_no_symlink_under(storage_root, dest)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            _ensure_no_symlink_under(storage_root, dest.parent)
+            _ensure_no_symlink_under(storage_root, dest)
             dest.write_bytes(payload)
 
     index_path = storage_root / campaign_id / "storage-index.json"
+    _ensure_no_symlink_under(storage_root, index_path)
     if index_path.exists():
-        _ensure_no_symlink_under(storage_root, index_path)
         index_doc = json.loads(index_path.read_text(encoding="utf-8"))
         demand(index_doc.get("schema") == STORAGE_INDEX_SCHEMA, "corrupt controlled storage index schema")
     else:
@@ -413,14 +435,13 @@ def persist_evidence_bundle(
 
 def load_evidence_bundle(bundle_dir: Path, *, storage_root: Path | None = None) -> dict[str, Any]:
     """Load and authenticate a retained evidence bundle and its replay inputs from controlled storage."""
-    if storage_root is not None:
-        _ensure_no_symlink_under(storage_root, bundle_dir)
+    check_root = storage_root if storage_root is not None else bundle_dir
+    _ensure_no_symlink_under(check_root, bundle_dir)
     evidence_path = bundle_dir / "evidence.json"
     sha_path = bundle_dir / "evidence.json.sha256"
+    _ensure_no_symlink_under(check_root, evidence_path)
+    _ensure_no_symlink_under(check_root, sha_path)
     demand(evidence_path.is_file() and sha_path.is_file(), f"missing evidence.json or sha256 seal in {bundle_dir}")
-    if storage_root is not None:
-        _ensure_no_symlink_under(storage_root, evidence_path)
-        _ensure_no_symlink_under(storage_root, sha_path)
     expected_line = sha_path.read_text(encoding="utf-8").strip()
     expected_sha = expected_line.split()[0] if expected_line else ""
     demand(SHA256_RE.fullmatch(expected_sha), "invalid evidence.json.sha256 format")
@@ -432,14 +453,14 @@ def load_evidence_bundle(bundle_dir: Path, *, storage_root: Path | None = None) 
     replay_spec = bundle.get("replay_inputs")
     if isinstance(replay_spec, dict) and replay_spec:
         replay_dir = bundle_dir / "replay_inputs"
+        _ensure_no_symlink_under(check_root, replay_dir)
         demand(replay_dir.is_dir(), f"missing replay_inputs directory in {bundle_dir}")
         for name, meta in replay_spec.items():
             demand(isinstance(meta, dict) and "relpath" in meta, f"invalid replay input metadata: {name}")
             rel = _safe_relpath(meta["relpath"])
             file_path = replay_dir / Path(*rel.parts)
+            _ensure_no_symlink_under(check_root, file_path)
             demand(file_path.is_file(), f"missing replay input file on disk: {rel}")
-            if storage_root is not None:
-                _ensure_no_symlink_under(storage_root, file_path)
             size = file_path.stat().st_size
             digest = file_sha256(file_path)
             demand(size == meta.get("bytes") and digest == meta.get("sha256"),
@@ -466,7 +487,7 @@ BINDING_FIELDS = (
 
 
 def compute_binding_digest(bundle: dict[str, Any]) -> str:
-    payload = {field: bundle.get(field) for field in BINDING_FIELDS}
+    payload = {field: value for field, value in bundle.items() if field != "binding_digest"}
     return canonical_sha256(payload)
 
 
@@ -618,6 +639,16 @@ def _validate_bindings(
         feats = exe.get("cargo_features")
         if not (isinstance(feats, list) and "model-inference-proof" in feats):
             errors.append("executable.cargo_features must include model-inference-proof")
+        expected_proof = TRAINER_QUALIFICATION_PROOFS.get((family, backend, objective))
+        if (
+            expected_proof is not None
+            and all(isinstance(exe.get(k), str) and exe[k].strip() for k in ("package", "target", "fqn"))
+        ):
+            actual_binding = f"{exe['package']}/{exe['target']}/{exe['fqn']}"
+            if actual_binding != expected_proof["binding"]:
+                errors.append(
+                    f"swapped executable binding: got {actual_binding!r}, expected {expected_proof['binding']!r}"
+                )
 
     # Device binding
     device = bundle.get("device")
@@ -1381,7 +1412,14 @@ def build_qualification_matrix(
 
                 observed_sha = grade["source_sha"]
                 try:
-                    changed = None if changed_paths_by_source is None else changed_paths_by_source.get(observed_sha, [])
+                    if observed_sha == candidate_sha or changed_paths_by_source is None:
+                        changed = None
+                    elif observed_sha not in changed_paths_by_source or changed_paths_by_source[observed_sha] is None:
+                        raise ValueError(
+                            f"missing changed_paths_by_source entry for observed source {observed_sha}"
+                        )
+                    else:
+                        changed = changed_paths_by_source[observed_sha]
                     reuse = validate_trial_branch_reuse(bundle, candidate_sha, changed_paths=changed)
                     disposition = reuse["disposition"]
                     if disposition == "reused":
@@ -1514,21 +1552,27 @@ def retain_workflow_evidence(
 ) -> list[dict[str, Any]]:
     """Scan a manual workflow's owned evidence directory and retain any valid trainer-qualification bundles."""
     retained: list[dict[str, Any]] = []
+    if evidence_dir.is_symlink():
+        raise ValueError(f"symlinked evidence_dir forbidden: {evidence_dir}")
     if not evidence_dir.is_dir():
         return retained
+    _reject_any_symlink_in_tree(evidence_dir)
     for candidate in sorted(evidence_dir.rglob("trainer-qualification-evidence.json")):
-        if candidate.is_symlink():
-            raise ValueError(f"symlinked trainer evidence forbidden: {candidate}")
+        _ensure_no_symlink_under(evidence_dir, candidate)
         bundle = json.loads(candidate.read_text(encoding="utf-8"))
         require_regraded(bundle)
         replay_dir = candidate.parent / "replay_inputs"
+        replay_spec = bundle.get("replay_inputs")
         replay_files: dict[str, bytes] | None = None
-        if isinstance(bundle.get("replay_inputs"), dict) and replay_dir.is_dir():
+        if isinstance(replay_spec, dict) and replay_spec:
+            _ensure_no_symlink_under(evidence_dir, replay_dir)
+            demand(replay_dir.is_dir(), f"missing replay_inputs directory: {replay_dir}")
             replay_files = {}
-            for name, meta in bundle["replay_inputs"].items():
+            for name, meta in replay_spec.items():
                 rel = _safe_relpath(meta["relpath"])
                 src = replay_dir / Path(*rel.parts)
-                demand(src.is_file() and not src.is_symlink(), f"missing replay input file: {src}")
+                _ensure_no_symlink_under(evidence_dir, src)
+                demand(src.is_file(), f"missing replay input file: {src}")
                 replay_files[name] = src.read_bytes()
         retained.append(persist_evidence_bundle(bundle, storage_root, campaign_id=campaign_id, replay_files=replay_files))
     return retained
@@ -1540,6 +1584,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_regrade = sub.add_parser("regrade", help="Independently regrade one evidence bundle on CPU")
     p_regrade.add_argument("--bundle", type=Path, required=True)
+    p_regrade.add_argument("--storage-root", type=Path)
     p_regrade.add_argument("--family", choices=FAMILIES)
     p_regrade.add_argument("--backend", choices=BACKENDS)
     p_regrade.add_argument("--objective", choices=OBJECTIVES)
@@ -1560,9 +1605,13 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.command == "regrade":
+        if args.bundle.is_symlink():
+            raise ValueError(f"symlinked bundle path forbidden: {args.bundle}")
         if args.bundle.is_dir():
-            bundle = load_evidence_bundle(args.bundle)
+            bundle = load_evidence_bundle(args.bundle, storage_root=args.storage_root or args.bundle)
         else:
+            if args.storage_root is not None:
+                _ensure_no_symlink_under(args.storage_root, args.bundle)
             bundle = json.loads(args.bundle.read_text(encoding="utf-8"))
         grade = regrade_evidence(
             bundle,
@@ -1581,9 +1630,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "matrix":
+        if args.bundles_dir.is_symlink():
+            raise ValueError(f"symlinked bundles_dir forbidden: {args.bundles_dir}")
+        if args.bundles_dir.is_dir():
+            _reject_any_symlink_in_tree(args.bundles_dir)
         bundles: dict[tuple[str, str, str], dict[str, Any]] = {}
         for ev_path in sorted(args.bundles_dir.rglob("evidence.json")):
-            bundle = load_evidence_bundle(ev_path.parent)
+            bundle = load_evidence_bundle(ev_path.parent, storage_root=args.bundles_dir)
             key = (bundle.get("family"), bundle.get("backend"), bundle.get("objective"))
             if all(isinstance(x, str) for x in key):
                 bundles[key] = bundle
