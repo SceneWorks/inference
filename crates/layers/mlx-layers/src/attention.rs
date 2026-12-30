@@ -494,6 +494,33 @@ fn submit_parts(
 }
 
 impl AttentionOp {
+    /// Multi-query attention over a caller-bounded shortlist. Each row owns
+    /// its own keys; all query heads in that row share one physical KV bank.
+    /// Scores and softmax stay FP32. Only probabilities and PV round to BF16.
+    /// A true entry in `future` excludes the corresponding key.
+    pub fn attend_gathered_rows(
+        query: &Array,
+        keys_t: &Array,
+        values: &Array,
+        future: &Array,
+        scale: f32,
+    ) -> Result<Array> {
+        // A common short prefix can broadcast [D, K] across query rows.
+        // The sparse lane instead supplies one [D, K] matrix per row.
+        let dots = matmul(
+            query.as_dtype(Dtype::Float32)?,
+            keys_t.as_dtype(Dtype::Float32)?,
+        )?;
+        let scaled = multiply(&dots, Array::from_f32(scale))?;
+        let scores = which(
+            future.expand_dims(1)?,
+            Array::from_f32(f32::NEG_INFINITY),
+            &scaled,
+        )?;
+        let weights = softmax_axis(&scores, -1, true)?.as_dtype(Dtype::Bfloat16)?;
+        Ok(matmul(&weights, values)?)
+    }
+
     /// Unified entry point dispatching [`AttnInputs`] under [`AttnPolicy`].
     pub fn attend(inputs: AttnInputs<'_>, policy: AttnPolicy<'_>) -> Result<Array> {
         if let Some(nag) = inputs.nag {
