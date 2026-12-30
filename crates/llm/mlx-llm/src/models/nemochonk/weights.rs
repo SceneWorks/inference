@@ -42,7 +42,7 @@ impl Weights {
                 .map_err(|e| Error::Load(format!("{}: {e}", path.display())))?;
             unopened.extend(shard);
         }
-        #[cfg(feature = "model-inference-proof")]
+        #[cfg(all(test, feature = "model-inference-proof"))]
         crate::model_input_proof::record_reader_paths(
             "mlx-llm::nemochonk::Weights::load",
             crate::model_input_proof::InputRole::ModelWeights,

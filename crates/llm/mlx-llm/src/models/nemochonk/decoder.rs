@@ -17,7 +17,7 @@ pub(super) use ff::activation;
 mod trace;
 pub(crate) use cache::Cache;
 use trace::Recorder;
-#[cfg(feature = "model-inference-proof")]
+#[cfg(all(test, feature = "model-inference-proof"))]
 pub(crate) use trace::Trace;
 
 /// Bound simultaneous layer work, independently of the provider's prefill chunk.
@@ -65,7 +65,7 @@ impl Decoder {
         self.run(embeddings, cache, cancel, &mut Recorder::default())
     }
 
-    #[cfg(feature = "model-inference-proof")]
+    #[cfg(all(test, feature = "model-inference-proof"))]
     pub(crate) fn forward_traced(
         &self,
         embeddings: &Array,
@@ -103,7 +103,10 @@ impl Decoder {
         }
         let rows = shape[0] as usize;
         check_positions(cache.position, rows)?;
-        let mut staged = cache.clone();
+        // The request owns this state and abandons it on any failure.
+        // Keep no redundant handles that disable buffer donation in MLX.
+        // Published prefix snapshots own their forks independently.
+        let mut staged = std::mem::take(cache);
         let mut outputs = Vec::new();
         for start in (0..rows).step_by(TILE) {
             cancel.check()?;

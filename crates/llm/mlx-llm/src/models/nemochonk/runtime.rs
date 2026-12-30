@@ -72,7 +72,7 @@ impl Runtime {
         self.prefixes.bytes()
     }
 
-    #[cfg(feature = "model-inference-proof")]
+    #[cfg(all(test, feature = "model-inference-proof"))]
     pub(crate) fn decoder(&self) -> &Decoder {
         &self.decoder
     }

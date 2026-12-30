@@ -2,18 +2,18 @@
 //! transfers or inclusion of application data in ordinary runtime telemetry.
 
 use super::ff::Routing;
-#[cfg(feature = "model-inference-proof")]
+#[cfg(all(test, feature = "model-inference-proof"))]
 use super::join;
 use crate::Result;
 use mlx_rs::Array;
 
 #[derive(Default)]
 pub(super) struct Recorder {
-    #[cfg(feature = "model-inference-proof")]
+    #[cfg(all(test, feature = "model-inference-proof"))]
     taps: Option<Taps>,
 }
 
-#[cfg(feature = "model-inference-proof")]
+#[cfg(all(test, feature = "model-inference-proof"))]
 #[derive(Default)]
 struct Taps {
     samples: Vec<usize>,
@@ -31,7 +31,7 @@ struct Taps {
     indices: Vec<Array>,
 }
 
-#[cfg(feature = "model-inference-proof")]
+#[cfg(all(test, feature = "model-inference-proof"))]
 pub(crate) struct Trace {
     pub gdp_first: Array,
     pub gdp_last: Array,
@@ -43,7 +43,7 @@ pub(crate) struct Trace {
 }
 
 impl Recorder {
-    #[cfg(feature = "model-inference-proof")]
+    #[cfg(all(test, feature = "model-inference-proof"))]
     pub(super) fn new(
         samples: &[usize],
         len: i32,
@@ -81,7 +81,7 @@ impl Recorder {
     }
 
     pub(super) fn begin(&mut self, _start: usize, _end: usize) {
-        #[cfg(feature = "model-inference-proof")]
+        #[cfg(all(test, feature = "model-inference-proof"))]
         if let Some(taps) = self.taps.as_mut() {
             taps.start = _start;
             taps.rows = taps.positions(_start, _end);
@@ -89,7 +89,7 @@ impl Recorder {
     }
 
     pub(super) fn wants_indices(&self, _index: usize, _begin: i32, _end: i32) -> bool {
-        #[cfg(feature = "model-inference-proof")]
+        #[cfg(all(test, feature = "model-inference-proof"))]
         if let Some(taps) = &self.taps {
             return taps.sparse == _index
                 && taps.rows.is_some()
@@ -107,7 +107,7 @@ impl Recorder {
         _begin: i32,
         _end: i32,
     ) -> Result<()> {
-        #[cfg(feature = "model-inference-proof")]
+        #[cfg(all(test, feature = "model-inference-proof"))]
         if let Some(taps) = self.taps.as_mut() {
             use core_llm::nemochonk::INDEX_TOP_K;
             use mlx_rs::ops::{concatenate_axis, r#where};
@@ -135,7 +135,7 @@ impl Recorder {
     }
 
     pub(super) fn mixer(&mut self, _index: usize, _output: &Array) -> Result<()> {
-        #[cfg(feature = "model-inference-proof")]
+        #[cfg(all(test, feature = "model-inference-proof"))]
         if let Some(t) = self.taps.as_mut() {
             if let Some(rows) = &t.rows {
                 if _index == t.first {
@@ -153,7 +153,7 @@ impl Recorder {
     }
 
     pub(super) fn moe(&mut self, _index: usize, _route: &Routing) -> Result<()> {
-        #[cfg(feature = "model-inference-proof")]
+        #[cfg(all(test, feature = "model-inference-proof"))]
         if let Some(t) = self.taps.as_mut() {
             if let Some(rows) = &t.rows {
                 if _index == t.sparse {
@@ -166,7 +166,7 @@ impl Recorder {
         Ok(())
     }
 
-    #[cfg(feature = "model-inference-proof")]
+    #[cfg(all(test, feature = "model-inference-proof"))]
     pub(super) fn finish(self) -> Result<Trace> {
         let t = self.taps.expect("explicit trace only");
         Ok(Trace {
@@ -181,7 +181,7 @@ impl Recorder {
     }
 }
 
-#[cfg(feature = "model-inference-proof")]
+#[cfg(all(test, feature = "model-inference-proof"))]
 impl Taps {
     fn positions(&self, start: usize, end: usize) -> Option<Array> {
         let rows = self

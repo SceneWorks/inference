@@ -21,7 +21,7 @@ pub(crate) fn activation(x: &Array) -> Result<Array> {
 }
 
 pub(super) struct Routing {
-    #[cfg(feature = "model-inference-proof")]
+    #[cfg(all(test, feature = "model-inference-proof"))]
     pub logits: Array,
     pub ids: Array,
     pub weights: Array,
@@ -44,7 +44,7 @@ fn route(shortcut: &Array, gate: &Array, bias: &Array) -> Result<Routing> {
         Array::from_f32(ROUTED_SCALE as f32),
     )?;
     Ok(Routing {
-        #[cfg(feature = "model-inference-proof")]
+        #[cfg(all(test, feature = "model-inference-proof"))]
         logits,
         ids,
         weights,

@@ -54,7 +54,7 @@ impl Block<'_> {
             self.linear("weights_proj", x)?.as_dtype(Dtype::Float32)?,
             Array::from_f32(1. / ((R * P) as f32).sqrt()),
         )?;
-        let dots = matmul(&query, &keys.as_dtype(Dtype::Float32)?.t())?;
+        let dots = matmul(&query, keys.as_dtype(Dtype::Float32)?.t())?;
         let rectified = maximum(dots, Array::from_f32(0.))?;
         let scores = sum_axis(multiply(rectified, factors.expand_dims(-1)?)?, 1, false)?;
         let future = causal_mask(offset, count)?;
