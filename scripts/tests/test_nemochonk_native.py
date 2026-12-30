@@ -66,4 +66,3 @@ class NativeEvidence(unittest.TestCase):
         with patch.dict(self.metrics["long"], prompt_tokens=20), self.assertRaises(ValueError):
             self.verify()
         self.assertFalse(self.compare.called)
-
