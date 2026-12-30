@@ -3,9 +3,7 @@
 //! apply decay only on the first step of each token.
 
 use super::{cache::Recurrent, Block};
-use crate::primitives::gated_delta::{
-    causal_depthwise_conv, compute_g, gated_delta_chunked, gated_delta_kernel,
-};
+use crate::primitives::gated_delta::{causal_depthwise_conv, compute_g, gated_delta_kernel};
 use crate::Result;
 use core_llm::nemochonk::{
     CONV_KERNEL_SIZE, GDP_HEADS, GDP_KEY_DIM, GDP_VALUE_DIM, HOUSEHOLDER_STEPS,
@@ -79,15 +77,7 @@ impl Block<'_> {
         let gates = stack_axis(&[&decay, &unit, &unit], 1)?.reshape(&[1, t * STEPS, HEADS])?;
         let queries =
             stack_axis(&[&scaled, &scaled, &scaled], 1)?.reshape(&[1, t * STEPS, HEADS, K])?;
-        // In prefill the reference solves a causal block of innovations
-        // together. Keep the same FP32 factorization across the three steps
-        // of adjacent tokens. Decode reuses the terminal [B,H,V,K] matrix.
-        let scan = if t > 1 {
-            gated_delta_chunked
-        } else {
-            gated_delta_kernel
-        };
-        let (read, state) = scan(
+        let (read, state) = gated_delta_kernel(
             &queries,
             &keys,
             &values,
