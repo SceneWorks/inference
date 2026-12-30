@@ -1,0 +1,1547 @@
+{
+  "central_differences": {
+    "grpo": [
+      {
+        "abs_err": 9.342090295794137e-11,
+        "autograd_grad": 0.005546645715896949,
+        "central_diff": 0.005546645809317852,
+        "coord": [
+          0,
+          3
+        ],
+        "loss_minus": -1.4164593917626547,
+        "loss_plus": -1.416459380669363,
+        "param_key": "base_model.model.model.language_model.layers.0.self_attn.gate_proj.lora_A.weight",
+        "step_size": 1e-06
+      },
+      {
+        "abs_err": 5.0062384793214676e-11,
+        "autograd_grad": -0.010366347619092733,
+        "central_diff": -0.010366347669155118,
+        "coord": [
+          5,
+          1
+        ],
+        "loss_minus": -1.4164593758496855,
+        "loss_plus": -1.4164593965823808,
+        "param_key": "base_model.model.model.language_model.layers.0.self_attn.gate_proj.lora_B.weight",
+        "step_size": 1e-06
+      },
+      {
+        "abs_err": 3.9557620989738107e-10,
+        "autograd_grad": -2.576556335329083e-05,
+        "central_diff": -2.5765167777080933e-05,
+        "coord": [
+          1,
+          4
+        ],
+        "loss_minus": -1.4164593861902415,
+        "loss_plus": -1.4164593862417718,
+        "param_key": "base_model.model.model.language_model.layers.3.mlp.gate_proj.lora_A.weight",
+        "step_size": 1e-06
+      },
+      {
+        "abs_err": 1.939287315802507e-10,
+        "autograd_grad": 0.002345837052026259,
+        "central_diff": 0.0023458368580975275,
+        "coord": [
+          7,
+          0
+        ],
+        "loss_minus": -1.4164593885618437,
+        "loss_plus": -1.41645938387017,
+        "param_key": "base_model.model.model.language_model.layers.3.mlp.down_proj.lora_B.weight",
+        "step_size": 1e-06
+      }
+    ],
+    "supervised": [
+      {
+        "abs_err": 5.041376396203168e-10,
+        "autograd_grad": 0.013051300544838293,
+        "central_diff": 0.013051300040700653,
+        "coord": [
+          0,
+          3
+        ],
+        "loss_minus": 5.575847850731362,
+        "loss_plus": 5.575847876833962,
+        "param_key": "base_model.model.model.language_model.layers.0.self_attn.gate_proj.lora_A.weight",
+        "step_size": 1e-06
+      },
+      {
+        "abs_err": 1.5407012747851653e-10,
+        "autograd_grad": -0.00014847782866981711,
+        "central_diff": -0.00014847767459968964,
+        "coord": [
+          5,
+          1
+        ],
+        "loss_minus": 5.575847863931136,
+        "loss_plus": 5.575847863634181,
+        "param_key": "base_model.model.model.language_model.layers.0.self_attn.gate_proj.lora_B.weight",
+        "step_size": 1e-06
+      },
+      {
+        "abs_err": 9.673937172161029e-11,
+        "autograd_grad": 0.0030596568754869494,
+        "central_diff": 0.003059656972226321,
+        "coord": [
+          1,
+          4
+        ],
+        "loss_minus": 5.575847860722997,
+        "loss_plus": 5.575847866842311,
+        "param_key": "base_model.model.model.language_model.layers.3.mlp.gate_proj.lora_A.weight",
+        "step_size": 1e-06
+      },
+      {
+        "abs_err": 1.0051416556716708e-10,
+        "autograd_grad": -0.0039202937667958,
+        "central_diff": -0.003920293867309965,
+        "coord": [
+          7,
+          0
+        ],
+        "loss_minus": 5.575847867702949,
+        "loss_plus": 5.575847859862361,
+        "param_key": "base_model.model.model.language_model.layers.3.mlp.down_proj.lora_B.weight",
+        "step_size": 1e-06
+      }
+    ]
+  },
+  "dependencies": {
+    "numpy": "2.5.5",
+    "safetensors": "0.8.0",
+    "torch": "2.15.0"
+  },
+  "family": "glimmer",
+  "grpo": {
+    "config": {
+      "allow_budget_exhausted": false,
+      "clip_eps_high": 0.15,
+      "clip_eps_low": 0.2,
+      "group_size": 3,
+      "kl_beta": 0.1,
+      "reward_std_eps": 1e-08
+    },
+    "groups": [
+      {
+        "advantages": [
+          1.3198240351921797,
+          -0.21997067253202995,
+          -1.0998533626601497
+        ],
+        "clip_scale": 0.15056695567433276,
+        "clipped_fraction": 0.25,
+        "clipped_grad_norm": 0.05,
+        "counters": {
+          "accepted_groups": 1,
+          "flat_reward_groups": 0,
+          "optimizer_step": 1,
+          "policy_version": "glimmer-audit-v1-step-1",
+          "rejected_groups": 0,
+          "step": 1,
+          "tokens_processed": 12
+        },
+        "episodes": [
+          {
+            "action_mask": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              1,
+              0,
+              1,
+              1
+            ],
+            "behavior_logprobs": [
+              -3.451097249984741,
+              -3.1412909030914307,
+              -3.198232889175415,
+              -3.0913400650024414
+            ],
+            "episode_id": "glimmer-grpo-g0-ep0",
+            "per_token_terms": [
+              {
+                "action_mask": 1,
+                "behavior_logprob": -3.451097249984741,
+                "clipped_ratio": 1.15,
+                "common_support_size": 5,
+                "cur_logprob": -3.150992586416249,
+                "cutoff_crossed": true,
+                "kl": 0.00019749907498135474,
+                "ratio": 1.3500000960095115,
+                "ref_logprob": -3.1311836415797565,
+                "support_symmetric_diff_count": 36,
+                "surrogate": 1.5177976404710065,
+                "token_id": 100,
+                "was_clipped": true
+              },
+              {
+                "action_mask": 0,
+                "behavior_logprob": -3.1412909030914307,
+                "clipped_ratio": 0.9999999633353356,
+                "common_support_size": 5,
+                "cur_logprob": -3.1412909397560957,
+                "cutoff_crossed": true,
+                "kl": 0.0008276080203167141,
+                "ratio": 0.9999999633353356,
+                "ref_logprob": -3.1822530362461467,
+                "support_symmetric_diff_count": 36,
+                "surrogate": 1.3198239868012744,
+                "token_id": 231,
+                "was_clipped": false
+              },
+              {
+                "action_mask": 1,
+                "behavior_logprob": -3.198232889175415,
+                "clipped_ratio": 1.050000086560835,
+                "common_support_size": 11,
+                "cur_logprob": -3.149442642567096,
+                "cutoff_crossed": true,
+                "kl": 0.0014955629464826758,
+                "ratio": 1.050000086560835,
+                "ref_logprob": -3.0952454658421105,
+                "support_symmetric_diff_count": 24,
+                "surrogate": 1.3858153511968592,
+                "token_id": 46,
+                "was_clipped": false
+              },
+              {
+                "action_mask": 1,
+                "behavior_logprob": -3.0913400650024414,
+                "clipped_ratio": 1.020000095634927,
+                "common_support_size": 4,
+                "cur_logprob": -3.0715373439465337,
+                "cutoff_crossed": true,
+                "kl": 0.0028597358644554954,
+                "ratio": 1.020000095634927,
+                "ref_logprob": -3.148129915248228,
+                "support_symmetric_diff_count": 38,
+                "surrogate": 1.3462206421172986,
+                "token_id": 20,
+                "was_clipped": false
+              }
+            ],
+            "prompt_token_ids": [
+              5,
+              22,
+              61,
+              84,
+              17
+            ],
+            "reward": 2.0,
+            "sampled_token_ids": [
+              100,
+              231,
+              46,
+              20
+            ],
+            "sampling_support": {
+              "presence_penalty": 0.0,
+              "presence_penalty_generated_only": false,
+              "repetition_context": 0,
+              "repetition_penalty": 1.0,
+              "support_kind": "top_k_top_p_filtered",
+              "temperature": 1.0,
+              "top_k": 32,
+              "top_p": 0.72
+            }
+          },
+          {
+            "action_mask": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              1,
+              1,
+              0,
+              1,
+              1
+            ],
+            "behavior_logprobs": [
+              -3.148883104324341,
+              -3.103334426879883,
+              -3.061032772064209,
+              -3.1826670169830322,
+              -3.099982738494873
+            ],
+            "episode_id": "glimmer-grpo-g0-ep1",
+            "per_token_terms": [
+              {
+                "action_mask": 1,
+                "behavior_logprob": -3.148883104324341,
+                "clipped_ratio": 1.0200000642920646,
+                "common_support_size": 3,
+                "cur_logprob": -3.129080413996727,
+                "cutoff_crossed": true,
+                "kl": 0.00021858103674486304,
+                "ratio": 1.0200000642920646,
+                "ref_logprob": -3.108244600035841,
+                "support_symmetric_diff_count": 40,
+                "surrogate": -0.22437010012503925,
+                "token_id": 40,
+                "was_clipped": false
+              },
+              {
+                "action_mask": 1,
+                "behavior_logprob": -3.103334426879883,
+                "clipped_ratio": 0.980000175088681,
+                "common_support_size": 4,
+                "cur_logprob": -3.123536955535499,
+                "cutoff_crossed": true,
+                "kl": 0.00017299547148750746,
+                "ratio": 0.980000175088681,
+                "ref_logprob": -3.14219563168833,
+                "support_symmetric_diff_count": 38,
+                "surrogate": -0.21557129759576427,
+                "token_id": 91,
+                "was_clipped": false
+              },
+              {
+                "action_mask": 0,
+                "behavior_logprob": -3.061032772064209,
+                "clipped_ratio": 0.9999999574792744,
+                "common_support_size": 2,
+                "cur_logprob": -3.0610328145849355,
+                "cutoff_crossed": true,
+                "kl": 0.003049584326044061,
+                "ratio": 0.9999999574792744,
+                "ref_logprob": -3.1401598868764875,
+                "support_symmetric_diff_count": 42,
+                "surrogate": -0.21997066317871736,
+                "token_id": 106,
+                "was_clipped": false
+              },
+              {
+                "action_mask": 1,
+                "behavior_logprob": -3.1826670169830322,
+                "clipped_ratio": 1.0399999476024477,
+                "common_support_size": 4,
+                "cur_logprob": -3.143446354212014,
+                "cutoff_crossed": true,
+                "kl": 3.124735556051363e-07,
+                "ratio": 1.0399999476024477,
+                "ref_logprob": -3.1442369943481174,
+                "support_symmetric_diff_count": 38,
+                "surrogate": -0.22876948790738635,
+                "token_id": 241,
+                "was_clipped": false
+              },
+              {
+                "action_mask": 1,
+                "behavior_logprob": -3.099982738494873,
+                "clipped_ratio": 0.9599999292045229,
+                "common_support_size": 3,
+                "cur_logprob": -3.1408048067604195,
+                "cutoff_crossed": true,
+                "kl": 0.00018605343495311372,
+                "ratio": 0.9599999292045229,
+                "ref_logprob": -3.1601570962698156,
+                "support_symmetric_diff_count": 40,
+                "surrogate": -0.21117183005782006,
+                "token_id": 120,
+                "was_clipped": false
+              }
+            ],
+            "prompt_token_ids": [
+              9,
+              31,
+              72,
+              104,
+              18,
+              42
+            ],
+            "reward": 0.25,
+            "sampled_token_ids": [
+              40,
+              91,
+              106,
+              241,
+              120
+            ],
+            "sampling_support": {
+              "presence_penalty": 0.0,
+              "presence_penalty_generated_only": false,
+              "repetition_context": 0,
+              "repetition_penalty": 1.0,
+              "support_kind": "top_k_top_p_filtered",
+              "temperature": 1.0,
+              "top_k": 32,
+              "top_p": 0.72
+            }
+          },
+          {
+            "action_mask": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              1,
+              1,
+              0,
+              1,
+              1,
+              1
+            ],
+            "behavior_logprobs": [
+              -2.727424383163452,
+              -3.067155361175537,
+              -3.141493558883667,
+              -2.967966079711914,
+              -2.644057512283325,
+              -3.1281397342681885
+            ],
+            "episode_id": "glimmer-grpo-g0-ep2",
+            "per_token_terms": [
+              {
+                "action_mask": 1,
+                "behavior_logprob": -2.727424383163452,
+                "clipped_ratio": 0.8,
+                "common_support_size": 8,
+                "cur_logprob": -3.1582074796760082,
+                "cutoff_crossed": true,
+                "kl": 0.0003814021273037989,
+                "ratio": 0.6499998827269444,
+                "ref_logprob": -3.130715119475385,
+                "support_symmetric_diff_count": 30,
+                "surrogate": -0.8798826901281198,
+                "token_id": 91,
+                "was_clipped": true
+              },
+              {
+                "action_mask": 1,
+                "behavior_logprob": -3.067155361175537,
+                "clipped_ratio": 0.9500000851094801,
+                "common_support_size": 2,
+                "cur_logprob": -3.118448565974165,
+                "cutoff_crossed": true,
+                "kl": 0.0005751509766045923,
+                "ratio": 0.9500000851094801,
+                "ref_logprob": -3.152557473273491,
+                "support_symmetric_diff_count": 42,
+                "surrogate": -1.04486078813509,
+                "token_id": 33,
+                "was_clipped": false
+              },
+              {
+                "action_mask": 0,
+                "behavior_logprob": -3.141493558883667,
+                "clipped_ratio": 0.9999997382449265,
+                "common_support_size": 5,
+                "cur_logprob": -3.141493820638775,
+                "cutoff_crossed": true,
+                "kl": 1.5089694734029234e-06,
+                "ratio": 0.9999997382449265,
+                "ref_logprob": -3.1397571018659316,
+                "support_symmetric_diff_count": 36,
+                "surrogate": -1.0998530747679518,
+                "token_id": 88,
+                "was_clipped": false
+              },
+              {
+                "action_mask": 1,
+                "behavior_logprob": -2.967966079711914,
+                "clipped_ratio": 0.9200000427525848,
+                "common_support_size": 8,
+                "cur_logprob": -3.0513476421807653,
+                "cutoff_crossed": true,
+                "kl": 0.001882393904107653,
+                "ratio": 0.9200000427525848,
+                "ref_logprob": -3.1133394428753003,
+                "support_symmetric_diff_count": 30,
+                "surrogate": -1.0118651406689119,
+                "token_id": 63,
+                "was_clipped": false
+              },
+              {
+                "action_mask": 1,
+                "behavior_logprob": -2.644057512283325,
+                "clipped_ratio": 0.8,
+                "common_support_size": 10,
+                "cur_logprob": -3.122093419612646,
+                "cutoff_crossed": true,
+                "kl": 0.00026332309698714335,
+                "ratio": 0.6199999340404845,
+                "ref_logprob": -3.0992320860286555,
+                "support_symmetric_diff_count": 26,
+                "surrogate": -0.8798826901281198,
+                "token_id": 201,
+                "was_clipped": true
+              },
+              {
+                "action_mask": 1,
+                "behavior_logprob": -3.1281397342681885,
+                "clipped_ratio": 0.9699999152705643,
+                "common_support_size": 9,
+                "cur_logprob": -3.1585990291028345,
+                "cutoff_crossed": true,
+                "kl": 5.859583817585841e-06,
+                "ratio": 0.9699999152705643,
+                "ref_logprob": -3.15517765420016,
+                "support_symmetric_diff_count": 28,
+                "surrogate": -1.0668576685903903,
+                "token_id": 64,
+                "was_clipped": false
+              }
+            ],
+            "prompt_token_ids": [
+              13,
+              47,
+              89,
+              25,
+              66
+            ],
+            "reward": -0.75,
+            "sampled_token_ids": [
+              91,
+              33,
+              88,
+              63,
+              201,
+              64
+            ],
+            "sampling_support": {
+              "presence_penalty": 0.0,
+              "presence_penalty_generated_only": false,
+              "repetition_context": 0,
+              "repetition_penalty": 1.0,
+              "support_kind": "top_k_top_p_filtered",
+              "temperature": 1.0,
+              "top_k": 32,
+              "top_p": 0.72
+            }
+          }
+        ],
+        "grad_norm": 0.3320781759587873,
+        "group_id": "glimmer-grpo-g0",
+        "mean_kl": 0.0006865724992901157,
+        "mean_reward": 0.5,
+        "policy_loss": 0.12611650496262308,
+        "skipped_flat_reward": false,
+        "std_reward": 1.136515141415488,
+        "total_loss": 0.1261851622125521
+      },
+      {
+        "advantages": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "counters": {
+          "accepted_groups": 1,
+          "flat_reward_groups": 1,
+          "optimizer_step": 1,
+          "policy_version": "glimmer-audit-v1-step-1",
+          "rejected_groups": 0,
+          "step": 1,
+          "tokens_processed": 12
+        },
+        "episodes": [
+          {
+            "action_mask": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              1,
+              1,
+              1
+            ],
+            "behavior_logprobs": [
+              -3.1579596996307373,
+              -3.15419340133667,
+              -3.115020751953125
+            ],
+            "episode_id": "glimmer-grpo-flat-ep0",
+            "prompt_token_ids": [
+              4,
+              18,
+              52,
+              77,
+              11
+            ],
+            "reward": 0.5,
+            "sampled_token_ids": [
+              117,
+              85,
+              16
+            ],
+            "sampling_support": {
+              "presence_penalty": 0.0,
+              "presence_penalty_generated_only": false,
+              "repetition_context": 0,
+              "repetition_penalty": 1.0,
+              "support_kind": "top_k_top_p_filtered",
+              "temperature": 1.0,
+              "top_k": 32,
+              "top_p": 0.72
+            }
+          },
+          {
+            "action_mask": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              1,
+              0,
+              1,
+              1
+            ],
+            "behavior_logprobs": [
+              -3.1563098430633545,
+              -3.136582136154175,
+              -3.1611926555633545,
+              -3.1079084873199463
+            ],
+            "episode_id": "glimmer-grpo-flat-ep1",
+            "prompt_token_ids": [
+              8,
+              27,
+              65,
+              93,
+              20
+            ],
+            "reward": 0.5,
+            "sampled_token_ids": [
+              207,
+              181,
+              208,
+              112
+            ],
+            "sampling_support": {
+              "presence_penalty": 0.0,
+              "presence_penalty_generated_only": false,
+              "repetition_context": 0,
+              "repetition_penalty": 1.0,
+              "support_kind": "top_k_top_p_filtered",
+              "temperature": 1.0,
+              "top_k": 32,
+              "top_p": 0.72
+            }
+          },
+          {
+            "action_mask": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              1,
+              1,
+              1
+            ],
+            "behavior_logprobs": [
+              -3.1133134365081787,
+              -3.1603498458862305,
+              -3.131239891052246
+            ],
+            "episode_id": "glimmer-grpo-flat-ep2",
+            "prompt_token_ids": [
+              12,
+              40,
+              81,
+              33,
+              59
+            ],
+            "reward": 0.5,
+            "sampled_token_ids": [
+              12,
+              226,
+              22
+            ],
+            "sampling_support": {
+              "presence_penalty": 0.0,
+              "presence_penalty_generated_only": false,
+              "repetition_context": 0,
+              "repetition_penalty": 1.0,
+              "support_kind": "top_k_top_p_filtered",
+              "temperature": 1.0,
+              "top_k": 32,
+              "top_p": 0.72
+            }
+          }
+        ],
+        "group_id": "glimmer-grpo-flat",
+        "mean_reward": 0.5,
+        "skipped_flat_reward": true,
+        "std_reward": 0.0
+      },
+      {
+        "advantages": [
+          1.382189480930176,
+          -0.43193421279068006,
+          -0.9502552681394961
+        ],
+        "clip_scale": 0.061843899595722195,
+        "clipped_fraction": 0.2727272727272727,
+        "clipped_grad_norm": 0.05,
+        "counters": {
+          "accepted_groups": 2,
+          "flat_reward_groups": 1,
+          "optimizer_step": 2,
+          "policy_version": "glimmer-audit-v1-step-2",
+          "rejected_groups": 0,
+          "step": 2,
+          "tokens_processed": 23
+        },
+        "episodes": [
+          {
+            "action_mask": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              1,
+              1,
+              0,
+              1
+            ],
+            "behavior_logprobs": [
+              -3.414067268371582,
+              -3.1778323650360107,
+              -3.156252861022949,
+              -3.1948957443237305
+            ],
+            "episode_id": "glimmer-grpo-g2-ep0",
+            "per_token_terms": [
+              {
+                "action_mask": 1,
+                "behavior_logprob": -3.414067268371582,
+                "clipped_ratio": 1.15,
+                "common_support_size": 7,
+                "cur_logprob": -3.1364355418531407,
+                "cutoff_crossed": true,
+                "kl": 5.581742527458952e-06,
+                "ratio": 1.3199999866946137,
+                "ref_logprob": -3.1330962212094224,
+                "support_symmetric_diff_count": 32,
+                "surrogate": 1.5895179030697022,
+                "token_id": 90,
+                "was_clipped": true
+              },
+              {
+                "action_mask": 1,
+                "behavior_logprob": -3.1778323650360107,
+                "clipped_ratio": 1.0400000657660071,
+                "common_support_size": 3,
+                "cur_logprob": -3.138611588646186,
+                "cutoff_crossed": true,
+                "kl": 0.000420554368553136,
+                "ratio": 1.0400000657660071,
+                "ref_logprob": -3.16775432838137,
+                "support_symmetric_diff_count": 40,
+                "surrogate": 1.4374771510684663,
+                "token_id": 136,
+                "was_clipped": false
+              },
+              {
+                "action_mask": 0,
+                "behavior_logprob": -3.156252861022949,
+                "clipped_ratio": 1.000000040943498,
+                "common_support_size": 7,
+                "cur_logprob": -3.156252820079452,
+                "cutoff_crossed": true,
+                "kl": 0.0001245874696460432,
+                "ratio": 1.000000040943498,
+                "ref_logprob": -3.172079734752761,
+                "support_symmetric_diff_count": 32,
+                "surrogate": 1.3821895375218483,
+                "token_id": 27,
+                "was_clipped": false
+              },
+              {
+                "action_mask": 1,
+                "behavior_logprob": -3.1948957443237305,
+                "clipped_ratio": 1.029999898114832,
+                "common_support_size": 3,
+                "cur_logprob": -3.16533704099983,
+                "cutoff_crossed": true,
+                "kl": 5.960001309196841e-06,
+                "ratio": 1.029999898114832,
+                "ref_logprob": -3.161886490844761,
+                "support_symmetric_diff_count": 40,
+                "surrogate": 1.4236550245334738,
+                "token_id": 23,
+                "was_clipped": false
+              }
+            ],
+            "prompt_token_ids": [
+              6,
+              25,
+              64,
+              88,
+              19
+            ],
+            "reward": 1.75,
+            "sampled_token_ids": [
+              90,
+              136,
+              27,
+              23
+            ],
+            "sampling_support": {
+              "presence_penalty": 0.0,
+              "presence_penalty_generated_only": false,
+              "repetition_context": 0,
+              "repetition_penalty": 1.0,
+              "support_kind": "top_k_top_p_filtered",
+              "temperature": 1.0,
+              "top_k": 32,
+              "top_p": 0.72
+            }
+          },
+          {
+            "action_mask": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              1,
+              0,
+              1,
+              1,
+              1
+            ],
+            "behavior_logprobs": [
+              -3.1307849884033203,
+              -3.1226837635040283,
+              -3.1370015144348145,
+              -3.134772777557373,
+              -3.1663997173309326
+            ],
+            "episode_id": "glimmer-grpo-g2-ep1",
+            "per_token_terms": [
+              {
+                "action_mask": 1,
+                "behavior_logprob": -3.1307849884033203,
+                "clipped_ratio": 0.9899999104801311,
+                "common_support_size": 6,
+                "cur_logprob": -3.140835414680936,
+                "cutoff_crossed": true,
+                "kl": 0.00011481314266318168,
+                "ratio": 0.9899999104801311,
+                "ref_logprob": -3.1560272074513804,
+                "support_symmetric_diff_count": 34,
+                "surrogate": -0.4276148319960792,
+                "token_id": 112,
+                "was_clipped": false
+              },
+              {
+                "action_mask": 0,
+                "behavior_logprob": -3.1226837635040283,
+                "clipped_ratio": 1.0000002082629096,
+                "common_support_size": 8,
+                "cur_logprob": -3.1226835552411405,
+                "cutoff_crossed": true,
+                "kl": 0.0003340573394680184,
+                "ratio": 1.0000002082629096,
+                "ref_logprob": -3.0969465152313833,
+                "support_symmetric_diff_count": 30,
+                "surrogate": -0.431934302746556,
+                "token_id": 72,
+                "was_clipped": false
+              },
+              {
+                "action_mask": 1,
+                "behavior_logprob": -3.1370015144348145,
+                "clipped_ratio": 1.010000093020896,
+                "common_support_size": 3,
+                "cur_logprob": -3.1270510914817535,
+                "cutoff_crossed": true,
+                "kl": 0.00016316996517606874,
+                "ratio": 1.010000093020896,
+                "ref_logprob": -3.1090404369729465,
+                "support_symmetric_diff_count": 40,
+                "surrogate": -0.4362535950974944,
+                "token_id": 145,
+                "was_clipped": false
+              },
+              {
+                "action_mask": 1,
+                "behavior_logprob": -3.134772777557373,
+                "clipped_ratio": 0.9800000216210729,
+                "common_support_size": 3,
+                "cur_logprob": -3.1549754628125735,
+                "cutoff_crossed": true,
+                "kl": 1.4481350902845191e-05,
+                "ratio": 0.9800000216210729,
+                "ref_logprob": -3.1495985849604446,
+                "support_symmetric_diff_count": 40,
+                "surrogate": -0.4232955378737476,
+                "token_id": 38,
+                "was_clipped": false
+              },
+              {
+                "action_mask": 1,
+                "behavior_logprob": -3.1663997173309326,
+                "clipped_ratio": 1.0199999521382086,
+                "common_support_size": 2,
+                "cur_logprob": -3.146597136958079,
+                "cutoff_crossed": true,
+                "kl": 8.638894379957643e-05,
+                "ratio": 1.0199999521382086,
+                "ref_logprob": -3.159770496748413,
+                "support_symmetric_diff_count": 42,
+                "surrogate": -0.44057287637334847,
+                "token_id": 39,
+                "was_clipped": false
+              }
+            ],
+            "prompt_token_ids": [
+              10,
+              34,
+              75,
+              109,
+              21,
+              46
+            ],
+            "reward": 0.0,
+            "sampled_token_ids": [
+              112,
+              72,
+              145,
+              38,
+              39
+            ],
+            "sampling_support": {
+              "presence_penalty": 0.0,
+              "presence_penalty_generated_only": false,
+              "repetition_context": 0,
+              "repetition_penalty": 1.0,
+              "support_kind": "top_k_top_p_filtered",
+              "temperature": 1.0,
+              "top_k": 32,
+              "top_p": 0.72
+            }
+          },
+          {
+            "action_mask": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              1,
+              1,
+              0,
+              1,
+              1
+            ],
+            "behavior_logprobs": [
+              -2.6855664253234863,
+              -3.0556259155273438,
+              -3.132953643798828,
+              -3.1091437339782715,
+              -2.7206854820251465
+            ],
+            "episode_id": "glimmer-grpo-g2-ep2",
+            "per_token_terms": [
+              {
+                "action_mask": 1,
+                "behavior_logprob": -2.6855664253234863,
+                "clipped_ratio": 0.8,
+                "common_support_size": 2,
+                "cur_logprob": -3.1010818792168795,
+                "cutoff_crossed": true,
+                "kl": 4.335459193259908e-05,
+                "ratio": 0.65999999344506,
+                "ref_logprob": -3.1104081298260087,
+                "support_symmetric_diff_count": 42,
+                "surrogate": -0.7602042145115969,
+                "token_id": 196,
+                "was_clipped": true
+              },
+              {
+                "action_mask": 1,
+                "behavior_logprob": -3.0556259155273438,
+                "clipped_ratio": 0.9399999410883881,
+                "common_support_size": 5,
+                "cur_logprob": -3.1175013819173607,
+                "cutoff_crossed": true,
+                "kl": 0.0005854933318264824,
+                "ratio": 0.9399999410883881,
+                "ref_logprob": -3.1519173469295754,
+                "support_symmetric_diff_count": 36,
+                "surrogate": -0.8932398960700568,
+                "token_id": 30,
+                "was_clipped": false
+              },
+              {
+                "action_mask": 0,
+                "behavior_logprob": -3.132953643798828,
+                "clipped_ratio": 1.0000000985870292,
+                "common_support_size": 9,
+                "cur_logprob": -3.132953545211804,
+                "cutoff_crossed": true,
+                "kl": 5.647989494383682e-06,
+                "ratio": 1.0000000985870292,
+                "ref_logprob": -3.129594477700623,
+                "support_symmetric_diff_count": 28,
+                "surrogate": -0.95025536182234,
+                "token_id": 16,
+                "was_clipped": false
+              },
+              {
+                "action_mask": 1,
+                "behavior_logprob": -3.1091437339782715,
+                "clipped_ratio": 0.9599998492665849,
+                "common_support_size": 8,
+                "cur_logprob": -3.149965885512513,
+                "cutoff_crossed": true,
+                "kl": 1.1180210586255422e-05,
+                "ratio": 0.9599998492665849,
+                "ref_logprob": -3.154698295889372,
+                "support_symmetric_diff_count": 30,
+                "surrogate": -0.9122449141786945,
+                "token_id": 206,
+                "was_clipped": false
+              },
+              {
+                "action_mask": 1,
+                "behavior_logprob": -2.7206854820251465,
+                "clipped_ratio": 0.8,
+                "common_support_size": 7,
+                "cur_logprob": -3.166972596346899,
+                "cutoff_crossed": true,
+                "kl": 0.002963012292806766,
+                "ratio": 0.639999992516267,
+                "ref_logprob": -3.0909670479093068,
+                "support_symmetric_diff_count": 32,
+                "surrogate": -0.7602042145115969,
+                "token_id": 154,
+                "was_clipped": true
+              }
+            ],
+            "prompt_token_ids": [
+              15,
+              50,
+              92,
+              28,
+              70
+            ],
+            "reward": -0.5,
+            "sampled_token_ids": [
+              196,
+              30,
+              16,
+              206,
+              154
+            ],
+            "sampling_support": {
+              "presence_penalty": 0.0,
+              "presence_penalty_generated_only": false,
+              "repetition_context": 0,
+              "repetition_penalty": 1.0,
+              "support_kind": "top_k_top_p_filtered",
+              "temperature": 1.0,
+              "top_k": 32,
+              "top_p": 0.72
+            }
+          }
+        ],
+        "grad_norm": 0.8084871802530795,
+        "group_id": "glimmer-grpo-g2",
+        "mean_kl": 0.0004012718129166879,
+        "mean_reward": 0.4166666666666667,
+        "policy_loss": 0.05481636381281573,
+        "skipped_flat_reward": false,
+        "std_reward": 0.9646530752325188,
+        "total_loss": 0.0548564909941074
+      }
+    ],
+    "optimizer": {
+      "beta1": 0.9,
+      "beta2": 0.999,
+      "eps": 1e-08,
+      "grad_accum_steps": 1,
+      "lr": 0.05,
+      "max_grad_norm": 0.05,
+      "weight_decay": 0.05
+    },
+    "seed": 770502
+  },
+  "lora": {
+    "adapter_seed": 770500,
+    "alpha": 4.0,
+    "alpha_pattern": {
+      "mlp\\.gate_proj": 6.0
+    },
+    "effective_targets": [
+      {
+        "alpha": 4.0,
+        "kind": "linear_module",
+        "lora_a_key": "base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight",
+        "lora_a_shape": [
+          2,
+          96
+        ],
+        "lora_b_key": "base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_B.weight",
+        "lora_b_shape": [
+          64,
+          2
+        ],
+        "module_path": "model.language_model.layers.0.self_attn.q_proj",
+        "rank": 2,
+        "scale": 2.82842712474619,
+        "target": "model.language_model.layers.0.self_attn.q_proj",
+        "use_rslora": true
+      },
+      {
+        "alpha": 4.0,
+        "kind": "linear_module",
+        "lora_a_key": "base_model.model.model.language_model.layers.0.self_attn.k_proj.lora_A.weight",
+        "lora_a_shape": [
+          2,
+          96
+        ],
+        "lora_b_key": "base_model.model.model.language_model.layers.0.self_attn.k_proj.lora_B.weight",
+        "lora_b_shape": [
+          32,
+          2
+        ],
+        "module_path": "model.language_model.layers.0.self_attn.k_proj",
+        "rank": 2,
+        "scale": 2.82842712474619,
+        "target": "model.language_model.layers.0.self_attn.k_proj",
+        "use_rslora": true
+      },
+      {
+        "alpha": 4.0,
+        "kind": "linear_module",
+        "lora_a_key": "base_model.model.model.language_model.layers.0.self_attn.gate_proj.lora_A.weight",
+        "lora_a_shape": [
+          3,
+          96
+        ],
+        "lora_b_key": "base_model.model.model.language_model.layers.0.self_attn.gate_proj.lora_B.weight",
+        "lora_b_shape": [
+          64,
+          3
+        ],
+        "module_path": "model.language_model.layers.0.self_attn.gate_proj",
+        "rank": 3,
+        "scale": 2.3094010767585034,
+        "target": "model.language_model.layers.0.self_attn.gate_proj",
+        "use_rslora": true
+      },
+      {
+        "alpha": 4.0,
+        "kind": "linear_module",
+        "lora_a_key": "base_model.model.model.language_model.layers.3.self_attn.v_proj.lora_A.weight",
+        "lora_a_shape": [
+          2,
+          96
+        ],
+        "lora_b_key": "base_model.model.model.language_model.layers.3.self_attn.v_proj.lora_B.weight",
+        "lora_b_shape": [
+          32,
+          2
+        ],
+        "module_path": "model.language_model.layers.3.self_attn.v_proj",
+        "rank": 2,
+        "scale": 2.82842712474619,
+        "target": "model.language_model.layers.3.self_attn.v_proj",
+        "use_rslora": true
+      },
+      {
+        "alpha": 4.0,
+        "kind": "linear_module",
+        "lora_a_key": "base_model.model.model.language_model.layers.3.self_attn.o_proj.lora_A.weight",
+        "lora_a_shape": [
+          2,
+          64
+        ],
+        "lora_b_key": "base_model.model.model.language_model.layers.3.self_attn.o_proj.lora_B.weight",
+        "lora_b_shape": [
+          96,
+          2
+        ],
+        "module_path": "model.language_model.layers.3.self_attn.o_proj",
+        "rank": 2,
+        "scale": 2.82842712474619,
+        "target": "model.language_model.layers.3.self_attn.o_proj",
+        "use_rslora": true
+      },
+      {
+        "alpha": 6.0,
+        "kind": "linear_module",
+        "lora_a_key": "base_model.model.model.language_model.layers.3.mlp.gate_proj.lora_A.weight",
+        "lora_a_shape": [
+          2,
+          96
+        ],
+        "lora_b_key": "base_model.model.model.language_model.layers.3.mlp.gate_proj.lora_B.weight",
+        "lora_b_shape": [
+          192,
+          2
+        ],
+        "module_path": "model.language_model.layers.3.mlp.gate_proj",
+        "rank": 2,
+        "scale": 4.242640687119285,
+        "target": "model.language_model.layers.3.mlp.gate_proj",
+        "use_rslora": true
+      },
+      {
+        "alpha": 4.0,
+        "kind": "linear_module",
+        "lora_a_key": "base_model.model.model.language_model.layers.3.mlp.up_proj.lora_A.weight",
+        "lora_a_shape": [
+          2,
+          96
+        ],
+        "lora_b_key": "base_model.model.model.language_model.layers.3.mlp.up_proj.lora_B.weight",
+        "lora_b_shape": [
+          192,
+          2
+        ],
+        "module_path": "model.language_model.layers.3.mlp.up_proj",
+        "rank": 2,
+        "scale": 2.82842712474619,
+        "target": "model.language_model.layers.3.mlp.up_proj",
+        "use_rslora": true
+      },
+      {
+        "alpha": 4.0,
+        "kind": "linear_module",
+        "lora_a_key": "base_model.model.model.language_model.layers.3.mlp.down_proj.lora_A.weight",
+        "lora_a_shape": [
+          2,
+          192
+        ],
+        "lora_b_key": "base_model.model.model.language_model.layers.3.mlp.down_proj.lora_B.weight",
+        "lora_b_shape": [
+          96,
+          2
+        ],
+        "module_path": "model.language_model.layers.3.mlp.down_proj",
+        "rank": 2,
+        "scale": 2.82842712474619,
+        "target": "model.language_model.layers.3.mlp.down_proj",
+        "use_rslora": true
+      }
+    ],
+    "rank": 2,
+    "rank_pattern": {
+      "self_attn\\.gate_proj": 3
+    },
+    "use_rslora": true
+  },
+  "pinned_files": {
+    "crates/llm/testdata/glimmer/tiny/config.json": "88df27dc49dfed52e88234c21316dd3e3653391ed58338dc1221954a54625a65",
+    "crates/llm/testdata/glimmer/tiny/model.safetensors": "8f9a8bacee76b40642edd9801b3b0dcfc35d52a7d70a66b4237f651152c95de7",
+    "crates/llm/testdata/glimmer/training_audit/expected_grpo.safetensors": "c4581f1de1841fefc0a91faffbc1a86f541ce1060717b60b07cdf99a9f7549d9",
+    "crates/llm/testdata/glimmer/training_audit/expected_sft.safetensors": "ef0a0aa36580bad99e21cdb816667cdeb041078940ee1546d50270194e342147",
+    "crates/llm/testdata/glimmer/training_audit/initial_adapter/adapter_config.json": "eb26c8ba7d482b858e75b5477af56f99d7e583f26895e2df7993c451c51cc89b",
+    "crates/llm/testdata/glimmer/training_audit/initial_adapter/adapter_model.safetensors": "51332df13740f9bb0b9dca63f7b73a3f5ff89e54f433807762ed6b41eda1b9d5"
+  },
+  "provenance": {
+    "adamw_source": "independent_numpy_decoupled_adamw",
+    "autograd_source": "independent_pytorch_glimmer_decoder",
+    "support_source": "independent_python_f64_filtered_support",
+    "uses_shared_support_plan": false,
+    "uses_trainer_moments": false
+  },
+  "publisher": {
+    "repo_id": "meta-models/Muse-Glimmer-1.5-30B",
+    "revision": "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa"
+  },
+  "schema": "sw-7705-two-update-audit-v1",
+  "supervised": {
+    "examples": [
+      {
+        "example_id": "glimmer-sft-short",
+        "loss_mask": [
+          0,
+          0,
+          0,
+          1,
+          1,
+          0,
+          1,
+          1,
+          0,
+          1
+        ],
+        "token_ids": [
+          3,
+          19,
+          44,
+          71,
+          88,
+          12,
+          55,
+          102,
+          134,
+          21
+        ]
+      },
+      {
+        "example_id": "glimmer-sft-mid",
+        "loss_mask": [
+          0,
+          0,
+          0,
+          0,
+          1,
+          1,
+          0,
+          1,
+          1,
+          1,
+          0,
+          1,
+          1
+        ],
+        "token_ids": [
+          7,
+          29,
+          63,
+          91,
+          14,
+          120,
+          45,
+          77,
+          189,
+          22,
+          64,
+          111,
+          8
+        ]
+      },
+      {
+        "example_id": "glimmer-sft-long",
+        "loss_mask": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          1,
+          1,
+          0,
+          1,
+          1,
+          0,
+          1,
+          1,
+          1,
+          1
+        ],
+        "token_ids": [
+          11,
+          35,
+          58,
+          82,
+          107,
+          145,
+          16,
+          49,
+          73,
+          99,
+          128,
+          152,
+          179,
+          204,
+          33
+        ]
+      }
+    ],
+    "optimizer": {
+      "beta1": 0.9,
+      "beta2": 0.999,
+      "eps": 1e-08,
+      "grad_accum_steps": 2,
+      "lr": 0.05,
+      "max_grad_norm": 0.05,
+      "weight_decay": 0.05
+    },
+    "seed": 770501,
+    "updates": [
+      {
+        "clip_scale": 0.04508634447418336,
+        "clipped_grad_norm": 0.05,
+        "counters": {
+          "optimizer_step": 1,
+          "rng_draw_counter": 2,
+          "rng_step_cursor": 1,
+          "step": 1,
+          "tokens_processed": 13
+        },
+        "grad_norm": 1.1089832316884822,
+        "loss": 5.5345991315503955,
+        "microbatches": [
+          {
+            "active_tokens": 8,
+            "example_id": "glimmer-sft-long",
+            "example_index": 2,
+            "loss": 5.493350489780632,
+            "per_token_logprob": [
+              -5.386907621128291,
+              -5.527162552232534,
+              -5.575261442512481,
+              -5.494171243363712,
+              -5.501949457406031,
+              -5.511921122671012,
+              -5.592330051384265,
+              -5.58660356703682,
+              -5.390388235313248,
+              -5.5898046990963675,
+              -5.503155940942226,
+              -5.503964141282303,
+              -5.478701108401607,
+              -5.470120345191802
+            ],
+            "per_token_nll": [
+              5.386907621128291,
+              5.527162552232534,
+              5.575261442512481,
+              5.494171243363712,
+              5.501949457406031,
+              5.511921122671012,
+              5.592330051384265,
+              5.58660356703682,
+              5.390388235313248,
+              5.5898046990963675,
+              5.503155940942226,
+              5.503964141282303,
+              5.478701108401607,
+              5.470120345191802
+            ]
+          },
+          {
+            "active_tokens": 5,
+            "example_id": "glimmer-sft-short",
+            "example_index": 0,
+            "loss": 5.5758477733201595,
+            "per_token_logprob": [
+              -5.596706896961686,
+              -5.630175957821421,
+              -5.587578818972001,
+              -5.490312358171583,
+              -5.463445890332061,
+              -5.580894444314455,
+              -5.533861369891717,
+              -5.620799235217867,
+              -5.68659187525104
+            ],
+            "per_token_nll": [
+              5.596706896961686,
+              5.630175957821421,
+              5.587578818972001,
+              5.490312358171583,
+              5.463445890332061,
+              5.580894444314455,
+              5.533861369891717,
+              5.620799235217867,
+              5.68659187525104
+            ]
+          }
+        ],
+        "selected_example_indices": [
+          2,
+          0
+        ],
+        "update": 1
+      },
+      {
+        "clip_scale": 0.03324644874334416,
+        "clipped_grad_norm": 0.05,
+        "counters": {
+          "optimizer_step": 2,
+          "rng_draw_counter": 4,
+          "rng_step_cursor": 2,
+          "step": 2,
+          "tokens_processed": 26
+        },
+        "grad_norm": 1.5039200242404793,
+        "loss": 5.496093077343855,
+        "microbatches": [
+          {
+            "active_tokens": 8,
+            "example_id": "glimmer-sft-long",
+            "example_index": 2,
+            "loss": 5.486260145960582,
+            "per_token_logprob": [
+              -5.3804608213062926,
+              -5.520034185793874,
+              -5.633320613409821,
+              -5.5150163504067775,
+              -5.653608492393233,
+              -5.575090632262552,
+              -5.629360385458191,
+              -5.538841336004892,
+              -5.418219134989714,
+              -5.487464444192408,
+              -5.438923339152875,
+              -5.51033297580966,
+              -5.438535437819064,
+              -5.3165298192526755
+            ],
+            "per_token_nll": [
+              5.3804608213062926,
+              5.520034185793874,
+              5.633320613409821,
+              5.5150163504067775,
+              5.653608492393233,
+              5.575090632262552,
+              5.629360385458191,
+              5.538841336004892,
+              5.418219134989714,
+              5.487464444192408,
+              5.438923339152875,
+              5.51033297580966,
+              5.438535437819064,
+              5.3165298192526755
+            ]
+          },
+          {
+            "active_tokens": 5,
+            "example_id": "glimmer-sft-short",
+            "example_index": 0,
+            "loss": 5.505926008727128,
+            "per_token_logprob": [
+              -5.5659245771721775,
+              -5.474118272976758,
+              -5.603834655408817,
+              -5.413014817072704,
+              -5.593007516475177,
+              -5.424257907821232,
+              -5.412589485869909,
+              -5.611315118410333,
+              -5.675933177462977
+            ],
+            "per_token_nll": [
+              5.5659245771721775,
+              5.474118272976758,
+              5.603834655408817,
+              5.413014817072704,
+              5.593007516475177,
+              5.424257907821232,
+              5.412589485869909,
+              5.611315118410333,
+              5.675933177462977
+            ]
+          }
+        ],
+        "selected_example_indices": [
+          2,
+          0
+        ],
+        "update": 2
+      }
+    ]
+  }
+}

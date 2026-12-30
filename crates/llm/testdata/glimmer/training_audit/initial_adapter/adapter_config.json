@@ -1,0 +1,28 @@
+{
+  "alpha_pattern": {
+    "mlp\\.gate_proj": 6.0
+  },
+  "base_model_name_or_path": "meta-models/Muse-Glimmer-1.5-30B",
+  "bias": "none",
+  "inference_mode": true,
+  "lora_alpha": 4.0,
+  "peft_type": "LORA",
+  "peft_version": "0.22.0",
+  "r": 2,
+  "rank_pattern": {
+    "self_attn\\.gate_proj": 3
+  },
+  "revision": "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+  "target_modules": [
+    "model.language_model.layers.0.self_attn.q_proj",
+    "model.language_model.layers.0.self_attn.k_proj",
+    "model.language_model.layers.0.self_attn.gate_proj",
+    "model.language_model.layers.3.self_attn.v_proj",
+    "model.language_model.layers.3.self_attn.o_proj",
+    "model.language_model.layers.3.mlp.gate_proj",
+    "model.language_model.layers.3.mlp.up_proj",
+    "model.language_model.layers.3.mlp.down_proj"
+  ],
+  "task_type": "CAUSAL_LM",
+  "use_rslora": true
+}
