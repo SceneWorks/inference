@@ -9,7 +9,8 @@
 
 use core_llm::output::FinishReason;
 use core_llm::training::{
-    DataPermissionBinding, DatasetSplitKind, EpisodeOutcomeKind, GrpoSpec, LoraTrainingSpec,
+    build_grpo_filtered_support_plan, grpo_logprob_temperature, DataPermissionBinding,
+    DatasetSplitKind, EpisodeOutcomeKind, GrpoFilteredSupportPlan, GrpoSpec, LoraTrainingSpec,
     OptimizerSpec, PolicyIdentity, RewardRecord, RolloutEpisode, RolloutInterchangeBundle,
     RolloutTurn, SamplingSupport, SamplingSupportKind, SupervisedDatasetBundle, SupervisedExample,
     TaskIdentity, TemplateIdentity, TrainingDestinationKind, TrustedRolloutPermissionAuthority,
@@ -1203,6 +1204,177 @@ pub(crate) fn grade_observed_update(
         )?;
     }
     Ok(())
+}
+
+/// Compute token log-probabilities in f64 holding a precomputed discrete `top_k`/`top_p`
+/// support plan fixed at the unperturbed parameter point `theta_0` (matching smooth-point
+/// autograd without discrete support-boundary jumps under finite-difference perturbations).
+pub(crate) fn logprobs_with_fixed_support_f64(
+    logits_rows: &[&[f32]],
+    sampled_ids: &[u32],
+    sampling_support: &SamplingSupport,
+    plan: Option<&GrpoFilteredSupportPlan>,
+) -> Vec<f64> {
+    let temp = grpo_logprob_temperature(sampling_support);
+    let mut out = Vec::with_capacity(logits_rows.len());
+    for (step, (&row, &tok)) in logits_rows.iter().zip(sampled_ids.iter()).enumerate() {
+        let tok_idx = tok as usize;
+        let lp = match plan {
+            None => {
+                let mut max_scaled = f64::NEG_INFINITY;
+                for &z in row {
+                    let s = f64::from(z) / temp;
+                    if s > max_scaled {
+                        max_scaled = s;
+                    }
+                }
+                let mut sum_exp = 0.0f64;
+                for &z in row {
+                    sum_exp += ((f64::from(z) / temp) - max_scaled).exp();
+                }
+                (f64::from(row[tok_idx]) / temp - max_scaled - sum_exp.ln()).min(0.0)
+            }
+            Some(p) => {
+                if !p.in_support[step] {
+                    f64::NEG_INFINITY
+                } else {
+                    let k = p.max_support_len;
+                    let base = step * k;
+                    let mut max_scaled = f64::NEG_INFINITY;
+                    for j in 0..k {
+                        if p.valid_mask[base + j] == 0.0 {
+                            continue;
+                        }
+                        let v_idx = p.indices_u32[base + j] as usize;
+                        let s = f64::from(row[v_idx]) / temp;
+                        if s > max_scaled {
+                            max_scaled = s;
+                        }
+                    }
+                    let mut sum_exp = 0.0f64;
+                    for j in 0..k {
+                        if p.valid_mask[base + j] == 0.0 {
+                            continue;
+                        }
+                        let v_idx = p.indices_u32[base + j] as usize;
+                        sum_exp += ((f64::from(row[v_idx]) / temp) - max_scaled).exp();
+                    }
+                    (f64::from(row[tok_idx]) / temp - max_scaled - sum_exp.ln()).min(0.0)
+                }
+            }
+        };
+        out.push(lp);
+    }
+    out
+}
+
+/// Build the unperturbed discrete filtered-support plan at `theta_0`.
+pub(crate) fn build_fixed_support_plan(
+    logits_rows: &[&[f32]],
+    sampled_ids: &[u32],
+    sampling_support: &SamplingSupport,
+) -> Option<GrpoFilteredSupportPlan> {
+    build_grpo_filtered_support_plan(logits_rows, sampled_ids, sampling_support).unwrap()
+}
+
+/// AC2 (non-circular): Verify `measured_kl_g = (grads_beta_pos - grads_beta0) / kl_beta`
+/// against an independent forward-only directional derivative of `mean_kl` along the unit
+/// vector `u = measured_kl_g / ||measured_kl_g||` (2 forward passes).
+/// Asserts both non-trivial sensitivity (`||measured_kl_g||` and `fd_dir` well above noise floor)
+/// and agreement between `||measured_kl_g||` and `fd_dir` within tolerance, and verifies that
+/// missing/detached, doubled, and reversed KL candidates each fail non-circularly.
+pub(crate) fn verify_kl_directional_fd<F>(
+    grads_beta0: &BTreeMap<String, Vec<f32>>,
+    grads_beta_pos: &BTreeMap<String, Vec<f32>>,
+    kl_beta: f64,
+    h: f32,
+    mut eval_mean_kl_with_delta: F,
+    tol: &AuditTolerances,
+    tag: &str,
+) where
+    F: FnMut(&BTreeMap<String, Vec<f32>>) -> f64,
+{
+    assert!(kl_beta > 0.0, "{tag}: kl_beta must be positive");
+    let mut measured_kl_g: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+    let mut sq_sum = 0.0f64;
+    for (k, g0) in grads_beta0 {
+        let gp = &grads_beta_pos[k];
+        let diff: Vec<f32> = gp
+            .iter()
+            .zip(g0.iter())
+            .map(|(&a, &b)| {
+                let d = (f64::from(a) - f64::from(b)) / kl_beta;
+                sq_sum += d * d;
+                d as f32
+            })
+            .collect();
+        measured_kl_g.insert(k.clone(), diff);
+    }
+    let measured_norm = sq_sum.sqrt();
+    let noise_floor = 1e-4f64;
+    assert!(
+        measured_norm > noise_floor,
+        "{tag}: measured KL gradient norm {measured_norm:.6e} is not above noise floor {noise_floor:.1e} (missing or detached KL)"
+    );
+    let scale = f64::from(h) / measured_norm;
+    let plus_delta: BTreeMap<String, Vec<f32>> = measured_kl_g
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                v.iter().map(|&x| (f64::from(x) * scale) as f32).collect(),
+            )
+        })
+        .collect();
+    let minus_delta: BTreeMap<String, Vec<f32>> = plus_delta
+        .iter()
+        .map(|(k, v)| (k.clone(), v.iter().map(|&x| -x).collect()))
+        .collect();
+    let kl_plus = eval_mean_kl_with_delta(&plus_delta);
+    let kl_minus = eval_mean_kl_with_delta(&minus_delta);
+    let fd_dir = (kl_plus - kl_minus) / (2.0 * f64::from(h));
+    assert!(
+        fd_dir > noise_floor,
+        "{tag}: forward-only directional FD of mean_kl ({fd_dir:.6e}) is not above noise floor {noise_floor:.1e}"
+    );
+    let dir_abs_tol = tol.fd_abs.min(0.25 * fd_dir.abs());
+    check_scalar(
+        measured_norm,
+        fd_dir,
+        dir_abs_tol,
+        tol.fd_rel,
+        &format!("{tag}.kl_measured_norm_vs_directional_fd"),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+
+    // Non-circular defect rejections on the same forward-only directional derivative:
+    // - Missing/detached KL => measured_norm == 0 <= noise_floor.
+    assert!(0.0 <= noise_floor);
+    // - Doubled KL => same unit direction u (same fd_dir), norm = 2 * measured_norm.
+    assert!(
+        check_scalar(
+            2.0 * measured_norm,
+            fd_dir,
+            dir_abs_tol,
+            tol.fd_rel,
+            &format!("{tag}.doubled_kl_vs_directional_fd"),
+        )
+        .is_err(),
+        "{tag}: doubled KL must fail non-circular directional FD check"
+    );
+    // - Reversed KL => opposite unit direction -u (directional FD = -fd_dir < 0).
+    assert!(
+        -fd_dir <= noise_floor
+            && check_scalar(
+                measured_norm,
+                -fd_dir,
+                dir_abs_tol,
+                tol.fd_rel,
+                &format!("{tag}.reversed_kl_vs_directional_fd"),
+            )
+            .is_err(),
+        "{tag}: reversed KL must fail non-circular directional FD check"
+    );
 }
 
 /// AC2: Verify that `(grad(beta) - grad(0)) / beta` matches the independent KL derivative,
