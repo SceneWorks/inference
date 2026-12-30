@@ -662,6 +662,7 @@ def load_registry(path: Path = REGISTRY_PATH, *, root: Path = ROOT) -> tuple[dic
 
 
 def select(rows: tuple[dict, ...], selection: str, backend: str, configuration: str | None = None) -> tuple[dict, ...]:
+    from scripts.ci import nemochonk_reference_artifact as nano
     validate_parent_helpers(rows)
     if backend not in LANES:
         raise ValueError('unknown fixed proof backend')
@@ -678,6 +679,7 @@ def select(rows: tuple[dict, ...], selection: str, backend: str, configuration: 
     candidates = tuple(row for row in candidates if selection == identity(row) or (
         identity(row) not in SENSENOVA_PROOFS.values()
         and identity(row) not in glimmer.PROOFS.values()
+        and identity(row) not in nano.PROOFS.values()
         and identity(row) not in H3_CONTINUITY_PROOFS.values()
         and identity(row) not in H3_PROTECTION_PROOFS.values()
         and identity(row) not in H3_WINDOWS_PROOFS.values()
@@ -707,13 +709,14 @@ def binding(raw: str) -> tuple[str, dict]:
 
 
 def request(raw: str, backend: str) -> dict:
+    from scripts.ci import nemochonk_reference_artifact as nano
     if backend not in LANES:
         raise ValueError('unknown fixed proof backend')
     value = json.loads(raw)
     if (not isinstance(value, dict) or not {'selection', 'policy'} <= set(value)
             or not set(value) <= {'selection', 'policy', 'runner', 'configuration', 'training_comparison', 'download_missing',
                                   'hub_snapshots', 'sensenova_reference_policy', 'sensenova_publish',
-                                  'sensenova_source_sha', 'glimmer_reference'} | multi_cuda.FIELDS):
+                                  'sensenova_source_sha', 'glimmer_reference', 'nemochonk_reference'} | multi_cuda.FIELDS):
         raise ValueError('request requires selection and explicit resource policy; only declared runner/configuration/comparison/resource options may be optional')
     if 'configuration' in value and (not isinstance(value['configuration'], str) or not NAME.fullmatch(value['configuration'])):
         raise ValueError('configuration must select one fixed declared name')
@@ -755,6 +758,7 @@ def request(raw: str, backend: str) -> dict:
         if value.get('runner') != 'nax-cv-validation' or value.get('download_missing') is not True:
             raise ValueError('H3 continuity requires the provisioned nax-cv-validation route and download_missing=true')
     glimmer.validate_request(value, backend)
+    nano.validate_request(value, backend)
     ltx_carry_evidence.check_route(value, backend)
     ltx_windows_evidence.check_route(value, backend)
     video_long_chain_evidence.check_route(value, backend)
@@ -1170,7 +1174,7 @@ def validate_generated_lora_bytes(raw: bytes, spec: dict) -> None:
         raise ValueError('generated adapter contains truncated or trailing payload')
 
 
-def publish_file(source: Path, destination: Path, owned: Path, cap: int, *, log: bool = False, destination_root: Path | None = None, adapter: dict | None = None) -> dict:
+def publish_file(source: Path, destination: Path, owned: Path, cap: int, *, log: bool = False, destination_root: Path | None = None, adapter: dict | None = None, nano_rows: bool = False) -> dict:
     unlinked_path(source, owned)
     unlinked_path(destination, destination_root if destination_root is not None else owned)
     info = source.lstat()
@@ -1180,7 +1184,10 @@ def publish_file(source: Path, destination: Path, owned: Path, cap: int, *, log:
         raise ValueError('evidence path/size violates the owned-output contract')
     if adapter is not None and (log or source.suffix != '.safetensors'):
         raise ValueError('generated adapter exception is only for its original safetensors format')
-    if not log and adapter is None and source.suffix.lower() not in {'.png', '.jpg', '.jpeg', '.webp', '.svg', '.wav', '.flac', '.json', '.txt', '.csv', '.npy'}:
+    if nano_rows:
+        from scripts.ci.nemochonk_native import validate_payload
+        validate_payload(source, owned)
+    elif not log and adapter is None and source.suffix.lower() not in {'.png', '.jpg', '.jpeg', '.webp', '.svg', '.wav', '.flac', '.json', '.txt', '.csv', '.npy'}:
         raise ValueError('checkpoint/model payload is not an uploadable output')
     if not log and any(re.search(r'checkpoint|huggingface|models--|optimizer|credentials', part, re.I) for part in source.parts):
         raise ValueError('model/cache/credential path is not evidence')
@@ -1397,6 +1404,7 @@ def verified_windows_toolchain(env: dict[str, str], root: Path, declaration: byt
 def run(rows: tuple[dict, ...], backend: str, value: dict, expected: str, output: Path,
         *, comparison_work: Path | None = None, comparison_deadline_monotonic: float | None = None,
         abandon_wait=None) -> int:
+    from scripts.ci import nemochonk_reference_artifact as nano
     if comparison_deadline_monotonic is not None and (backend != 'candle-cuda'
             or not all(row.get('training_comparison_stage') for row in rows)
             or type(comparison_deadline_monotonic) not in (int, float) or not math.isfinite(comparison_deadline_monotonic)):
@@ -1460,6 +1468,8 @@ def run(rows: tuple[dict, ...], backend: str, value: dict, expected: str, output
         'accepted': False, 'cases': []}
     if 'glimmer_reference' in value:
         receipt['glimmer_reference'] = glimmer.native_binding(value, expected)
+    if 'nemochonk_reference' in value:
+        receipt['nemochonk_reference'] = nano.native_binding(value, expected)
     receipt.update(receipt_claims([], False))
     card = {'selection': None, 'pending': card_free, 'env': None}
     if card_free:
@@ -1493,6 +1503,9 @@ def run(rows: tuple[dict, ...], backend: str, value: dict, expected: str, output
             if row.get('training_comparison_stage') and training_comparison.spec(row)['model'] == 'iris-restoration' and env.get('GITHUB_SHA') != expected:
                 raise ValueError('Iris frozen cache source/run provenance differs from actual expected producer')
             apply_configuration(row, env)
+            if 'nemochonk_reference' in value:
+                env['NEMOCHONK_SOURCE_SHA'] = expected
+                env['NEMOCHONK_REFERENCE_RECEIPT_SHA256'] = value['nemochonk_reference']['reference_receipt_sha256']
             long_chain_family = video_long_chain_evidence.family_for(identity(row))
             env.update(video_long_chain_evidence.configuration(identity(row), backend))
             if long_chain_family:
@@ -1693,15 +1706,22 @@ def run(rows: tuple[dict, ...], backend: str, value: dict, expected: str, output
                         published['path'] = (case_artifact / path.name).relative_to(artifact).as_posix()
                         result['outputs'].append(published)
                 adapter_specs = validate_generated_adapter_artifacts(row)
+                if 'nemochonk_reference' in value:
+                    from scripts.ci.nemochonk_native import seal
+                    seal(generated, backend, expected)
                 for relative in row.get('output_artifacts', []):
                     if not isinstance(relative, str) or Path(relative).is_absolute() or '..' in Path(relative).parts:
                         raise ValueError('known output must be confined to the owned generated directory')
                     destination = case_artifact / 'generated' / relative
                     adapter = adapter_specs.get(relative)
                     cap = adapter['max_bytes'] if adapter is not None else policy.stdout_cap_bytes
-                    published = publish_file(generated / relative, destination, generated, cap, destination_root=artifact, adapter=adapter)
+                    published = publish_file(generated / relative, destination, generated, cap, destination_root=artifact, adapter=adapter,
+                                               nano_rows='nemochonk_reference' in value and relative.endswith('/rows.f32le'))
                     published['path'] = destination.relative_to(artifact).as_posix()
                     result['outputs'].append(published)
+                if 'nemochonk_reference' in value:
+                    from scripts.ci.nemochonk_native import verify_native
+                    result['nemochonk_parity'] = verify_native(case_artifact / 'generated', backend, expected)
                 if identity(row) in H3_PROTECTION_PROOFS.values():
                     result['h3_protection_comparisons'] = h3_protection_evidence.verify_artifacts(
                         case_artifact / 'generated', backend)
@@ -1957,6 +1977,7 @@ def verify_artifacts(output: Path, temporary: Path, value: dict, expected: str,
     Stream budgets are per command: discovery and body each get those explicit limits.
     Each case/result metadata copy gets at most their sum; no unbounded aggregate upload.
     """
+    from scripts.ci import nemochonk_reference_artifact as nano
     if not approved_rows:
         raise ValueError('an approved nonempty selection is required for evidence validation')
     unlinked_path(output, temporary)
@@ -2000,6 +2021,8 @@ def verify_artifacts(output: Path, temporary: Path, value: dict, expected: str,
         raise ValueError('evidence belongs to another source revision')
     if 'glimmer_reference' in value and receipt.get('glimmer_reference') != glimmer.native_binding(value, expected):
         raise ValueError('Glimmer reference receipt changed after execution')
+    if 'nemochonk_reference' in value and receipt.get('nemochonk_reference') != nano.native_binding(value, expected):
+        raise ValueError('Nano reference changed after execution')
     approved_bindings = [identity(row) for row in approved_rows]
     approved_uuids = ()
     if multi_cuda.FIELDS.intersection(value) or any(all(row.get(key) == item for key, item in multi_cuda.CASE.items()) for row in approved_rows):
@@ -2086,6 +2109,10 @@ def verify_artifacts(output: Path, temporary: Path, value: dict, expected: str,
             continue
         if identity(approved_rows[index]) in IRIS_QUANT_PROOFS:
             validate_iris_asset_receipt(case.get('asset_preflight'), backend)
+        if 'nemochonk_reference' in value:
+            from scripts.ci.nemochonk_native import verify_native
+            if verify_native(root / f'{index:05d}/generated', backend, expected) != case.get('nemochonk_parity'):
+                raise ValueError('Nano measured output changed after publication')
         if identity(approved_rows[index]) in H3_PROTECTION_PROOFS.values():
             comparisons = h3_protection_evidence.verify_artifacts(root / f'{index:05d}/generated', backend)
             if comparisons != case.get('h3_protection_comparisons'):
@@ -2156,6 +2183,7 @@ def verify_artifacts(output: Path, temporary: Path, value: dict, expected: str,
 
 
 def main() -> int:
+    from scripts.ci import nemochonk_reference_artifact as nano
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--backend', choices=LANES)
     requests = parser.add_mutually_exclusive_group(required=True)
@@ -2181,6 +2209,10 @@ def main() -> int:
                 raise ValueError('explicit fixed backend is required')
             raw = args.request if args.request_env is None else os.environ.get(args.request_env, '')
             value = request(raw, args.backend)
+        if 'nemochonk_reference' in value:
+            if args.binding_env is not None:
+                raise ValueError('dispatch Nano directly through model-inference-proofs.yml')
+            nano.verify_ancestry(value['nemochonk_reference']['source_sha'], args.expected_sha)
         if 'glimmer_reference' in value:
             if args.binding_env is not None:
                 raise ValueError('dispatch Glimmer directly through model-inference-proofs.yml')
@@ -2277,6 +2309,9 @@ def main() -> int:
             if 'glimmer_reference' in value:
                 glimmer.check_slots(rows, hub_snapshots)
                 plan['glimmer_reference'] = value['glimmer_reference']
+            if 'nemochonk_reference' in value:
+                nano.check_slots(rows, hub_snapshots)
+                plan['nemochonk_reference'] = value['nemochonk_reference']
             if hub_snapshots:
                 plan['hub_snapshots'] = hub_snapshots
             configured = {identity(row): row['selected_configuration'] for row in rows if 'selected_configuration' in row}
