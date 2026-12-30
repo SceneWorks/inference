@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "source_contract_sha256": "3e7bda7fa1c8ee64ee4facf923bdd6b17ffc1d1738eae5a9895f25ab19d1208c",
+  "source_contract_sha256": "af6cb6ac6542f0eacf43c874edc63f5ae0c00707b2c418b383c42382985cc0f4",
   "scope": "Source-declared role/grade registry, Iris source extension and explicit H3 fixture verified-content observers. source_contract_sha256 hashes canonical readers/supporting/source-extension metadata; not runtime evidence.",
   "supporting_not_consumption": [
     "candle-audio-yue2::snapshot::verify_component"
@@ -14,6 +14,12 @@
     },
     "core-llm::nemochonk::native_publisher_parity::capture": {
       "role": "reference",
+      "grades": [
+        "reader-binding"
+      ]
+    },
+    "mlx-llm::nemochonk::Weights::load": {
+      "role": "model-weights",
       "grades": [
         "reader-binding"
       ]

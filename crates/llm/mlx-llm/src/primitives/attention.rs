@@ -89,6 +89,8 @@ pub(crate) enum BidirectionalPrecision {
     /// instead scales Q first on its vector route (D=96), and its fallback
     /// (D=16) additionally rounds the scores and probabilities to BF16.
     F32PostScale,
+    /// FP32 logits and softmax. Narrow normalized probabilities before PV.
+    F32Scores,
 }
 
 impl BidirectionalPrecision {
@@ -96,7 +98,7 @@ impl BidirectionalPrecision {
         let budget = max_scores.unwrap_or(usize::MAX);
         let rows = i32::try_from((budget / row_scores.max(1)).max(1)).unwrap_or(i32::MAX);
         match self {
-            Self::Native => rows,
+            Self::Native | Self::F32Scores => rows,
             // Retain the vector query bound charged by prefill_attention_tile_bytes.
             Self::F32PostScale => rows.min(SDPA_MAX_FUSED_QLEN),
         }
@@ -123,8 +125,8 @@ impl BidirectionalPrecision {
         let row_scores = batch.saturating_mul(heads).saturating_mul(k_len);
         let q_chunk = self.tile_rows(row_scores, max_scores);
         // Widen K/V once per independent segment, never per query tile.
-        // Cast Q per tile; the shared eager path narrows only the final output.
-        let widened = if self == Self::F32PostScale {
+        // Cast Q per tile. The arithmetic policy selects probability precision.
+        let widened = if self != Self::Native {
             crate::decode::cancel::check_prefill()?;
             Some((
                 keys.as_dtype(Dtype::Float32)?,
@@ -136,6 +138,9 @@ impl BidirectionalPrecision {
         let tile = |q: &Array| -> Result<Array> {
             if let Some((k, v)) = &widened {
                 crate::decode::cancel::check_prefill()?;
+                if self == Self::F32Scores {
+                    return Ok(AttentionOp::attend_bhsd_f32_scores(q, k, v, scale)?);
+                }
                 Ok(AttentionOp::attend_gemv_fp32_post_scale_bhsd(
                     q, k, v, scale,
                 )?)
