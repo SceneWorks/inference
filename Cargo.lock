@@ -3806,6 +3806,7 @@ dependencies = [
  "core-llm",
  "sceneworks-gen-core",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
