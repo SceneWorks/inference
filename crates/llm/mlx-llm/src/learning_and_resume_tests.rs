@@ -363,7 +363,7 @@ fn mlx_qwen4_supervised_learning_export_resume_and_controls_proof() {
     let step_scale = Array::from_f32(0.2);
     for (k, g) in &rev_out.grads {
         let p = rev_params.get(k).unwrap();
-        let next = ops::add(p, &ops::multiply(g, &step_scale).unwrap()).unwrap();
+        let next = ops::add(p, ops::multiply(g, &step_scale).unwrap()).unwrap();
         MlxExecPolicy::new().materialize(&next).unwrap();
         rev_params.insert(k.clone(), next);
     }
@@ -690,6 +690,7 @@ fn mlx_qwen4_supervised_learning_export_resume_and_controls_proof() {
         load_lora_params_from_peft_dir(rev_session.plan(), &final_peft_receipt.peft_dir)
             .expect("reload peft");
 
+    crate::model_inference_device::record_model_inference_device();
     #[cfg(feature = "model-inference-proof")]
     println!(
         "\nMODEL_INFERENCE_BODY_COMPLETED learning_and_resume_tests::mlx_qwen4_supervised_learning_export_resume_and_controls_proof"
@@ -1381,6 +1382,7 @@ fn mlx_qwen4_grpo_learning_export_resume_and_controls_proof() {
     )
     .is_err());
 
+    crate::model_inference_device::record_model_inference_device();
     #[cfg(feature = "model-inference-proof")]
     println!(
         "\nMODEL_INFERENCE_BODY_COMPLETED learning_and_resume_tests::mlx_qwen4_grpo_learning_export_resume_and_controls_proof"

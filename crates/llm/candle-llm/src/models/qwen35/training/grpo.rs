@@ -153,12 +153,12 @@ fn restore_grpo_resume_state_with_hook(
     src: &ResumeSource,
     initial_policy_version: &str,
     policy: BaseDtypePolicy,
-    mut on_after_validation: Option<&mut dyn FnMut(&ValidatedResumeBundle)>,
+    on_after_validation: Option<&mut dyn FnMut(&ValidatedResumeBundle)>,
 ) -> TrainingResult<RestoredGrpoResume> {
     let bundle = read_and_validate_resume(&src.resume_dir, job)?;
     let peft_receipt = verify_resume_peft_binding(&src.peft_dir, &bundle)?;
     validate_grpo_resume_invariants(&bundle, job, initial_policy_version)?;
-    if let Some(hook) = on_after_validation.as_deref_mut() {
+    if let Some(hook) = on_after_validation {
         hook(&bundle);
     }
     let opt_path = src.resume_dir.join(RESUME_OPTIMIZER_FILENAME);
@@ -237,6 +237,7 @@ where
 }
 
 #[cfg(test)]
+#[allow(clippy::type_complexity)]
 pub(super) fn run_grpo_job_for_audit<F>(
     model: &Qwen35Model,
     job: &NativeTrainingJobSpec,
@@ -306,7 +307,7 @@ fn run_grpo_job_on_model_with_provider_inner<F>(
     mut next_group: F,
     #[cfg(test)] initial_adapter: Option<&BTreeMap<String, (Vec<usize>, Vec<f32>)>>,
     #[cfg(test)] mut on_step_grads: Option<&mut dyn FnMut(u32, &BTreeMap<String, Vec<f32>>)>,
-    mut on_exit: Option<&mut dyn FnMut(&QwenTrainableLora, &CandleAdamW) -> TrainingResult<()>>,
+    on_exit: Option<&mut dyn FnMut(&QwenTrainableLora, &CandleAdamW) -> TrainingResult<()>>,
 ) -> TrainingResult<GrpoJobReport>
 where
     F: FnMut(
@@ -679,7 +680,7 @@ where
     }
 
     sync_candle_device(&model.device)?;
-    if let Some(observer) = on_exit.as_deref_mut() {
+    if let Some(observer) = on_exit {
         observer(&lora, &optimizer)?;
     }
     let frozen_base_digest_after = compute_frozen_base_digest(model)?;
@@ -2080,8 +2081,7 @@ mod tests {
         };
 
         let err_cur = run_group(0.0, None, &mut optimizer, &mut checkpoint_published)
-            .err()
-            .expect("required zero-support current action must refuse before update");
+            .expect_err("required zero-support current action must refuse before update");
         assert!(matches!(
             err_cur,
             QwenTrainingError::Contract(TrainingContractError::GrpoZeroSupportAction {
@@ -2112,8 +2112,7 @@ mod tests {
             &mut optimizer,
             &mut checkpoint_published,
         )
-        .err()
-        .expect("required zero-support reference action must refuse before update");
+        .expect_err("required zero-support reference action must refuse before update");
         assert!(matches!(
             err_ref,
             QwenTrainingError::Contract(TrainingContractError::GrpoZeroSupportAction {

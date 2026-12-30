@@ -962,9 +962,23 @@ fn candle_qwen4_supervised_learning_export_resume_and_controls_proof() {
             .expect("load_lora_from_peft_dir must succeed");
 
     #[cfg(feature = "model-inference-proof")]
-    println!(
-        "\nMODEL_INFERENCE_BODY_COMPLETED learning_and_resume_tests::candle_qwen4_supervised_learning_export_resume_and_controls_proof"
-    );
+    {
+        if let Some(scope) = crate::model_proof::requested_scope() {
+            let backend = if device.is_cuda() {
+                "candle-cuda"
+            } else if device.is_metal() {
+                "candle-metal"
+            } else if device.is_cpu() {
+                "candle-cpu"
+            } else {
+                "unknown"
+            };
+            crate::model_proof::emit_observed_tensor_backend(&scope, backend);
+        }
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED learning_and_resume_tests::candle_qwen4_supervised_learning_export_resume_and_controls_proof"
+        );
+    }
 }
 
 #[test]
@@ -1742,7 +1756,21 @@ fn candle_qwen4_grpo_learning_export_resume_and_controls_proof() {
     );
 
     #[cfg(feature = "model-inference-proof")]
-    println!(
-        "\nMODEL_INFERENCE_BODY_COMPLETED learning_and_resume_tests::candle_qwen4_grpo_learning_export_resume_and_controls_proof"
-    );
+    {
+        if let Some(scope) = crate::model_proof::requested_scope() {
+            let backend = if device.is_cuda() {
+                "candle-cuda"
+            } else if device.is_metal() {
+                "candle-metal"
+            } else if device.is_cpu() {
+                "candle-cpu"
+            } else {
+                "unknown"
+            };
+            crate::model_proof::emit_observed_tensor_backend(&scope, backend);
+        }
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED learning_and_resume_tests::candle_qwen4_grpo_learning_export_resume_and_controls_proof"
+        );
+    }
 }

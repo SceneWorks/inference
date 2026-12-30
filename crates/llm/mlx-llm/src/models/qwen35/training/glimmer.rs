@@ -2947,6 +2947,7 @@ mod tests {
             );
         }
 
+        crate::model_inference_device::record_model_inference_device();
         #[cfg(feature = "model-inference-proof")]
         println!(
             "\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::training::glimmer::tests::mlx_glimmer_tiny_independent_two_step_audit_proof"

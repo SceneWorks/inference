@@ -1,6 +1,7 @@
 //! SW-7707: Preregistered supervised and GRPO learning, export, serving reload,
 //! cancel/resume parity, and defect-control verification for Muse Glimmer on Candle (CPU/CUDA).
 
+#[allow(clippy::duplicate_mod)]
 #[path = "../../../../../test-support/learning_and_resume.rs"]
 mod lr;
 
@@ -118,7 +119,7 @@ fn resolve_tiny_glimmer_targets(cfg: &ModelConfig, job: &NativeTrainingJobSpec) 
         .resolve_glimmer_target_specs()
         .expect("resolve glimmer targets");
     for t in &mut targets {
-        assert!(t.layer < cfg.num_layers as usize);
+        assert!(t.layer < cfg.num_layers);
         let (out_f, in_f) = tiny_glimmer_shape(cfg, t.projection);
         t.out_features = out_f;
         t.in_features = in_f;
@@ -432,15 +433,14 @@ impl ReloadedGlimmerServing {
                 .unwrap()
                 .detach();
         }
-        let logits = __model_proof_output!(self.model.project_logits(&h))
+        __model_proof_output!(self.model.project_logits(&h))
             .unwrap()
             .squeeze(0)
             .unwrap()
             .to_dtype(DType::F32)
             .unwrap()
             .to_vec2::<f32>()
-            .unwrap();
-        logits
+            .unwrap()
     }
 
     fn prompt_next_logits(&self, prompt: &[u32]) -> Vec<f32> {
@@ -928,9 +928,23 @@ fn candle_glimmer_supervised_learning_export_resume_and_controls_proof() {
     );
 
     #[cfg(feature = "model-inference-proof")]
-    println!(
-        "\nMODEL_INFERENCE_BODY_COMPLETED models::llama::glimmer_training::learning_and_resume::candle_glimmer_supervised_learning_export_resume_and_controls_proof"
-    );
+    {
+        if let Some(scope) = crate::model_proof::requested_scope() {
+            let backend = if device.is_cuda() {
+                "candle-cuda"
+            } else if device.is_metal() {
+                "candle-metal"
+            } else if device.is_cpu() {
+                "candle-cpu"
+            } else {
+                "unknown"
+            };
+            crate::model_proof::emit_observed_tensor_backend(&scope, backend);
+        }
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED models::llama::glimmer_training::learning_and_resume::candle_glimmer_supervised_learning_export_resume_and_controls_proof"
+        );
+    }
 }
 
 #[test]
@@ -1405,7 +1419,21 @@ fn candle_glimmer_grpo_learning_export_resume_and_controls_proof() {
     );
 
     #[cfg(feature = "model-inference-proof")]
-    println!(
-        "\nMODEL_INFERENCE_BODY_COMPLETED models::llama::glimmer_training::learning_and_resume::candle_glimmer_grpo_learning_export_resume_and_controls_proof"
-    );
+    {
+        if let Some(scope) = crate::model_proof::requested_scope() {
+            let backend = if device.is_cuda() {
+                "candle-cuda"
+            } else if device.is_metal() {
+                "candle-metal"
+            } else if device.is_cpu() {
+                "candle-cpu"
+            } else {
+                "unknown"
+            };
+            crate::model_proof::emit_observed_tensor_backend(&scope, backend);
+        }
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED models::llama::glimmer_training::learning_and_resume::candle_glimmer_grpo_learning_export_resume_and_controls_proof"
+        );
+    }
 }

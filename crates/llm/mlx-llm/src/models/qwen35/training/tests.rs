@@ -3659,6 +3659,7 @@ fn mlx_qwen4_tiny_independent_two_step_audit_proof() {
         );
     }
 
+    crate::model_inference_device::record_model_inference_device();
     #[cfg(feature = "model-inference-proof")]
     println!(
         "\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::training::tests::mlx_qwen4_tiny_independent_two_step_audit_proof"

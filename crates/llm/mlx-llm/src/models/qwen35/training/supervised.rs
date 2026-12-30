@@ -904,6 +904,7 @@ pub(super) fn run_session(
 }
 
 #[cfg(test)]
+#[allow(clippy::type_complexity)]
 pub(super) fn run_session_for_audit(
     session: &impl super::NativeSession,
     job: &NativeTrainingJobSpec,
@@ -924,7 +925,7 @@ pub(super) fn run_session_for_audit(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn run_session_impl(
     session: &impl super::NativeSession,
     job: &NativeTrainingJobSpec,

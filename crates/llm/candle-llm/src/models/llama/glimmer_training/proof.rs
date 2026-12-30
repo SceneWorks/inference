@@ -481,6 +481,7 @@ fn native_glimmer_training() {
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::llama::glimmer_training::proof::native_glimmer_training");
 }
 
+#[allow(clippy::duplicate_mod)]
 #[path = "../../../../../test-support/training_audit.rs"]
 mod training_audit;
 
@@ -572,6 +573,7 @@ fn load_tiny_glimmer_config(tiny_dir: &Path) -> crate::ModelConfig {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_tiny_glimmer_trainer(
     tiny_dir: &Path,
     device: &Device,
@@ -681,6 +683,7 @@ fn candle_glimmer_tiny_independent_two_step_audit_proof() {
 
     let base_spec = TrainingBaseSpec::official_glimmer();
 
+    #[allow(clippy::type_complexity)]
     let snapshot_state = |t: &Trainer,
                           step: u32|
      -> (
@@ -1689,7 +1692,21 @@ fn candle_glimmer_tiny_independent_two_step_audit_proof() {
     }
 
     #[cfg(feature = "model-inference-proof")]
-    println!(
-        "\nMODEL_INFERENCE_BODY_COMPLETED models::llama::glimmer_training::proof::candle_glimmer_tiny_independent_two_step_audit_proof"
-    );
+    {
+        if let Some(scope) = crate::model_proof::requested_scope() {
+            let backend = if device.is_cuda() {
+                "candle-cuda"
+            } else if device.is_metal() {
+                "candle-metal"
+            } else if device.is_cpu() {
+                "candle-cpu"
+            } else {
+                "unknown"
+            };
+            crate::model_proof::emit_observed_tensor_backend(&scope, backend);
+        }
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED models::llama::glimmer_training::proof::candle_glimmer_tiny_independent_two_step_audit_proof"
+        );
+    }
 }

@@ -196,6 +196,7 @@ SHARED_RELEVANT_EXACT = frozenset({
 SHARED_RELEVANT_PREFIXES = (
     "crates/contracts/core-llm/src/training",
     "crates/contracts/core-llm/src/adapter",
+    "crates/kernels/",
 )
 
 FAMILY_RELEVANT_PREFIXES = {
@@ -227,25 +228,30 @@ BACKEND_SHARED_PREFIXES = {
     "candle-cuda": (
         "crates/llm/candle-llm/Cargo.toml",
         "crates/llm/candle-llm/src/lib.rs",
+        "crates/llm/candle-llm/src/primitives/",
     ),
 }
 
 BACKEND_FAMILY_PREFIXES = {
     ("mlx", "glimmer"): (
         "crates/llm/mlx-llm/src/models/qwen35/training/glimmer",
+        "crates/llm/mlx-llm/src/models/glimmer",
         "crates/llm/mlx-llm/src/primitives/glimmer_lora.rs",
         "crates/llm/mlx-llm/src/provider/glimmer",
     ),
     ("mlx", "qwen4"): (
+        "crates/llm/mlx-llm/src/models/qwen35.rs",
         "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs",
         "crates/llm/mlx-llm/src/learning_and_resume_tests.rs",
         "crates/llm/mlx-llm/src/models/qwen35/qwen4",
         "crates/llm/mlx-llm/src/provider/qwen4",
     ),
     ("candle-cuda", "glimmer"): (
+        "crates/llm/candle-llm/src/models/llama.rs",
         "crates/llm/candle-llm/src/models/llama/glimmer",
     ),
     ("candle-cuda", "qwen4"): (
+        "crates/llm/candle-llm/src/models/qwen35.rs",
         "crates/llm/candle-llm/src/models/qwen35/training",
         "crates/llm/candle-llm/src/models/qwen35/lora",
         "crates/llm/candle-llm/src/models/qwen35/qwen4",
@@ -755,7 +761,7 @@ def _regrade_numerical_precision_half(
                 errors,
             )
 
-    # 3. Optimizer state (step, m, v, master)
+    # 3. Optimizer state (step, m, v, master, prev_master + master_delta)
     obs_opt = half.get("optimizer_state")
     ref_opt = ref.get("optimizer_state")
     if not (isinstance(obs_opt, dict) and isinstance(ref_opt, dict)):
@@ -763,10 +769,10 @@ def _regrade_numerical_precision_half(
     else:
         if not (is_int(obs_opt.get("step")) and obs_opt.get("step") == ref_opt.get("step") and obs_opt["step"] >= 1):
             errors.append(f"{label}: optimizer_state.step mismatch or invalid")
-        for field, abs_k, rel_k, cos_k in (
-            ("m", "moment_abs", "moment_rel", None),
-            ("v", "moment_abs", "moment_rel", None),
-            ("master", "master_abs", "master_rel", "master_delta_min_cosine"),
+        for field, abs_k, rel_k in (
+            ("m", "moment_abs", "moment_rel"),
+            ("v", "moment_abs", "moment_rel"),
+            ("master", "master_abs", "master_rel"),
         ):
             o_map = obs_opt.get(field)
             r_map = ref_opt.get(field)
@@ -780,7 +786,45 @@ def _regrade_numerical_precision_half(
                     r_map[key],
                     tol[abs_k],
                     tol[rel_k],
-                    tol[cos_k] if cos_k else None,
+                    None,
+                    errors,
+                )
+
+        prev_map = obs_opt.get("prev_master")
+        if prev_map is None:
+            prev_map = ref_opt.get("prev_master")
+        o_master = obs_opt.get("master")
+        r_master = ref_opt.get("master")
+        if not (
+            isinstance(prev_map, dict)
+            and isinstance(o_master, dict)
+            and isinstance(r_master, dict)
+            and prev_map
+            and prev_map.keys() == r_master.keys()
+            and o_master.keys() == r_master.keys()
+        ):
+            errors.append(f"{label}: missing or mismatched optimizer_state.prev_master")
+        else:
+            for key in sorted(r_master):
+                try:
+                    prev_vec = _as_float_list(prev_map[key], f"{label}.optimizer_state.prev_master.{key}")
+                    obs_vec = _as_float_list(o_master[key], f"{label}.optimizer_state.master.{key}")
+                    exp_vec = _as_float_list(r_master[key], f"{label}.optimizer_state.master.{key}")
+                except ValueError as exc:
+                    errors.append(str(exc))
+                    continue
+                if not (len(prev_vec) == len(obs_vec) == len(exp_vec)):
+                    errors.append(f"{label}.optimizer_state.master_delta.{key}: length mismatch")
+                    continue
+                obs_delta = [a - p for a, p in zip(obs_vec, prev_vec)]
+                exp_delta = [e - p for e, p in zip(exp_vec, prev_vec)]
+                _check_vector(
+                    f"{label}.optimizer_state.master_delta.{key}",
+                    obs_delta,
+                    exp_delta,
+                    tol["master_abs"],
+                    tol["master_rel"],
+                    tol["master_delta_min_cosine"],
                     errors,
                 )
 
@@ -885,6 +929,7 @@ def _regrade_resume_evidence(bundle: dict[str, Any], errors: list[str]) -> dict[
         elif u_val != r_val:
             errors.append(f"resume trajectory divergence in {key}")
 
+    max_loss_diff: float | None = None
     try:
         u_losses = _as_float_list(unint.get("step_losses"), "resume.uninterrupted.step_losses")
         r_losses = _as_float_list(res.get("step_losses"), "resume.resumed.step_losses")
@@ -896,7 +941,6 @@ def _regrade_resume_evidence(bundle: dict[str, Any], errors: list[str]) -> dict[
                 errors.append(f"resume step_losses diverged: max_abs={max_loss_diff:.6g} > {RESUME_MAX_LOSS_DIFF}")
     except ValueError as exc:
         errors.append(str(exc))
-        max_loss_diff = math.nan
 
     for field in ("final_master", "final_m", "final_v"):
         u_map, r_map = unint.get(field), res.get(field)
@@ -915,7 +959,7 @@ def _regrade_resume_evidence(bundle: dict[str, Any], errors: list[str]) -> dict[
                         errors.append(f"resume.{field}.{k} diverged: max_abs={d:.6g} > {RESUME_MAX_TENSOR_DIFF}")
             except ValueError as exc:
                 errors.append(str(exc))
-    return {"max_loss_diff": max_loss_diff if math.isfinite(max_loss_diff) else None}
+    return {"max_loss_diff": max_loss_diff if max_loss_diff is not None and math.isfinite(max_loss_diff) else None}
 
 
 def _regrade_supervised(bundle: dict[str, Any], errors: list[str]) -> dict[str, Any]:
@@ -983,6 +1027,11 @@ def _regrade_supervised(bundle: dict[str, Any], errors: list[str]) -> dict[str, 
     return metrics
 
 
+def _rewarded_odds(prob: float) -> float:
+    p_clamped = min(max(prob, 1e-9), 1.0 - 1e-9)
+    return p_clamped / (1.0 - p_clamped)
+
+
 def _regrade_grpo(bundle: dict[str, Any], errors: list[str]) -> dict[str, Any]:
     heldout = bundle.get("heldout_measurements")
     if not isinstance(heldout, dict):
@@ -994,7 +1043,7 @@ def _regrade_grpo(bundle: dict[str, Any], errors: list[str]) -> dict[str, Any]:
         return {}
 
     base_rewards, adapted_rewards, replay_errs = [], [], []
-    base_lps, adapted_lps = [], []
+    base_odds, adapted_odds = [], []
     for idx, row in enumerate(per_ex):
         if not (isinstance(row, dict) and isinstance(row.get("example_id"), str) and row["example_id"]
                 and all(is_number(row.get(k)) for k in (
@@ -1002,10 +1051,25 @@ def _regrade_grpo(bundle: dict[str, Any], errors: list[str]) -> dict[str, Any]:
                 ))):
             errors.append(f"malformed grpo per_example[{idx}]")
             continue
+        if "base_rewarded_prob" in row or "adapted_rewarded_prob" in row:
+            bp = row.get("base_rewarded_prob")
+            ap = row.get("adapted_rewarded_prob")
+            if not (is_number(bp) and is_number(ap) and 0.0 <= float(bp) <= 1.0 and 0.0 <= float(ap) <= 1.0):
+                errors.append(f"malformed grpo rewarded probabilities at per_example[{idx}]")
+                continue
+            base_p, adapted_p = float(bp), float(ap)
+        else:
+            base_lp = float(row["base_logprob"])
+            adapted_lp = float(row["adapted_logprob"])
+            if base_lp > 1e-9 or adapted_lp > 1e-9:
+                errors.append(f"invalid positive grpo logprob at per_example[{idx}]")
+                continue
+            base_p = math.exp(min(base_lp, 0.0))
+            adapted_p = math.exp(min(adapted_lp, 0.0))
         base_rewards.append(float(row["base_reward"]))
         adapted_rewards.append(float(row["adapted_reward"]))
-        base_lps.append(float(row["base_logprob"]))
-        adapted_lps.append(float(row["adapted_logprob"]))
+        base_odds.append(_rewarded_odds(base_p))
+        adapted_odds.append(_rewarded_odds(adapted_p))
         replay_errs.append(abs(float(row["adapted_logprob"]) - float(row["replay_logprob"])))
 
     metrics: dict[str, Any] = {}
@@ -1013,8 +1077,9 @@ def _regrade_grpo(bundle: dict[str, Any], errors: list[str]) -> dict[str, Any]:
         recomputed_base_r = math.fsum(base_rewards) / len(base_rewards)
         recomputed_adapted_r = math.fsum(adapted_rewards) / len(adapted_rewards)
         reward_gain = recomputed_adapted_r - recomputed_base_r
-        mean_lp_gain = (math.fsum(adapted_lps) - math.fsum(base_lps)) / len(base_lps)
-        odds_ratio_gain = math.exp(min(max(mean_lp_gain, -50.0), 50.0))
+        mean_base_odds = math.fsum(base_odds) / len(base_odds)
+        mean_adapted_odds = math.fsum(adapted_odds) / len(adapted_odds)
+        odds_ratio_gain = mean_adapted_odds / max(mean_base_odds, 1e-9)
         max_replay_err = max(replay_errs)
 
         _check_scalar("heldout.base_expected_reward", heldout.get("base_expected_reward"), recomputed_base_r, 1e-6, 1e-6, errors)

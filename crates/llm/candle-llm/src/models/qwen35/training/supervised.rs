@@ -863,12 +863,12 @@ fn restore_supervised_resume_state_with_hook(
     job: &NativeTrainingJobSpec,
     src: &core_llm::training::ResumeSource,
     policy: BaseDtypePolicy,
-    mut on_after_validation: Option<&mut dyn FnMut(&ValidatedResumeBundle)>,
+    on_after_validation: Option<&mut dyn FnMut(&ValidatedResumeBundle)>,
 ) -> TrainingResult<RestoredSupervisedResume> {
     let bundle = read_and_validate_resume(&src.resume_dir, job)?;
     let peft_receipt = verify_resume_peft_binding(&src.peft_dir, &bundle)?;
     validate_supervised_resume_invariants(&bundle, job)?;
-    if let Some(hook) = on_after_validation.as_deref_mut() {
+    if let Some(hook) = on_after_validation {
         hook(&bundle);
     }
     let opt_path = src.resume_dir.join(RESUME_OPTIMIZER_FILENAME);
@@ -936,6 +936,7 @@ pub(crate) fn run_supervised_lora_job_on_model_with_hook(
 }
 
 #[cfg(test)]
+#[allow(clippy::type_complexity)]
 pub(super) fn run_supervised_lora_job_for_audit(
     model: &Qwen35Model,
     job: &NativeTrainingJobSpec,
@@ -958,7 +959,7 @@ pub(super) fn run_supervised_lora_job_for_audit(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn run_supervised_lora_job_on_model_impl(
     model: &Qwen35Model,
     job: &NativeTrainingJobSpec,

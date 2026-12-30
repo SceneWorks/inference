@@ -1,6 +1,7 @@
 //! SW-7707: Preregistered supervised and GRPO learning, export, serving reload,
 //! cancel/resume parity, and defect-control verification for Muse Glimmer on MLX (CPU/Metal).
 
+#[allow(clippy::duplicate_mod)]
 #[path = "../../../../../../test-support/learning_and_resume.rs"]
 mod lr;
 
@@ -128,7 +129,7 @@ impl TinyGlimmerSession {
         cfg.head_dim = tc["head_dim"].as_i64().unwrap() as i32;
         cfg.vocab_size = tc["vocab_size"].as_i64().unwrap() as i32;
         let source = WeightsSource::validated_dir(
-            &std::path::absolute(&dir).unwrap(),
+            std::path::absolute(&dir).unwrap(),
             vec![dir.join("model.safetensors")],
         );
         let shards = source.resolve_shard_plan().unwrap();
@@ -306,7 +307,7 @@ impl NativeSession for TinyGlimmerSession {
         policy
             .materialize_all([&cos, &sin, &h])
             .map_err(crate::error::Error::from)?;
-        let num_layers = self.cfg.num_layers as usize;
+        let num_layers = self.cfg.num_layers;
         let mut saved = Vec::with_capacity(num_layers + 1);
         for i in 0..num_layers {
             let w = self.stage(i)?;
@@ -611,7 +612,7 @@ fn mlx_glimmer_supervised_learning_export_resume_and_controls_proof() {
     let step_scale = Array::from_f32(0.2);
     for (k, g) in &rev_out.grads {
         let p = rev_params.get(k).unwrap();
-        let next = ops::add(p, &ops::multiply(g, &step_scale).unwrap()).unwrap();
+        let next = ops::add(p, ops::multiply(g, &step_scale).unwrap()).unwrap();
         MlxExecPolicy::new().materialize(&next).unwrap();
         rev_params.insert(k.clone(), next);
     }
@@ -925,6 +926,7 @@ fn mlx_glimmer_supervised_learning_export_resume_and_controls_proof() {
     )
     .is_err());
 
+    crate::model_inference_device::record_model_inference_device();
     #[cfg(feature = "model-inference-proof")]
     println!(
         "\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::training::glimmer::learning_and_resume::mlx_glimmer_supervised_learning_export_resume_and_controls_proof"
@@ -1588,6 +1590,7 @@ fn mlx_glimmer_grpo_learning_export_resume_and_controls_proof() {
     )
     .is_err());
 
+    crate::model_inference_device::record_model_inference_device();
     #[cfg(feature = "model-inference-proof")]
     println!(
         "\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::training::glimmer::learning_and_resume::mlx_glimmer_grpo_learning_export_resume_and_controls_proof"

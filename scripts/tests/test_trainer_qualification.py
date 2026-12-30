@@ -4,6 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import tempfile
@@ -86,6 +87,7 @@ def _base_bundle(
                 "step": 2,
                 "m": {"layer0.q_proj.lora_a": [0.01, -0.02, 0.03, 0.04]},
                 "v": {"layer0.q_proj.lora_a": [0.001, 0.002, 0.003, 0.004]},
+                "prev_master": {"layer0.q_proj.lora_a": [0.51, -0.51, 0.26, -0.26]},
                 "master": {"layer0.q_proj.lora_a": [0.50, -0.50, 0.25, -0.25]},
             },
         }
@@ -97,6 +99,7 @@ def _base_bundle(
                     "step": 2,
                     "m": {"layer0.q_proj.lora_a": [0.0102, -0.0198, 0.0301, 0.0402]},
                     "v": {"layer0.q_proj.lora_a": [0.00102, 0.00201, 0.00301, 0.00401]},
+                    "prev_master": {"layer0.q_proj.lora_a": [0.51, -0.51, 0.26, -0.26]},
                     "master": {"layer0.q_proj.lora_a": [0.501, -0.499, 0.251, -0.249]},
                 },
                 "reference": deepcopy(ref_half),
@@ -110,6 +113,7 @@ def _base_bundle(
                     "step": 2,
                     "m": {"layer0.q_proj.lora_a": [0.010001, -0.020001, 0.030001, 0.040001]},
                     "v": {"layer0.q_proj.lora_a": [0.0010001, 0.0020001, 0.0030001, 0.0040001]},
+                    "prev_master": {"layer0.q_proj.lora_a": [0.51, -0.51, 0.26, -0.26]},
                     "master": {"layer0.q_proj.lora_a": [0.50001, -0.50001, 0.25001, -0.25001]},
                 },
                 "reference": deepcopy(ref_half),
@@ -493,6 +497,88 @@ class TrainerQualificationAC2Tests(unittest.TestCase):
             "reused",
         )
 
+        # Executed model & shared-kernel dependencies invalidate Glimmer CUDA retained evidence
+        cuda_glimmer, _ = _base_bundle("glimmer", "candle-cuda", "supervised", source_sha=SHA_OBS)
+        for path in (
+            "crates/llm/candle-llm/src/models/llama.rs",
+            "crates/llm/candle-llm/src/primitives/projection.rs",
+            "crates/kernels/src/cuda.rs",
+        ):
+            with self.assertRaises(ValueError, msg=path):
+                tq.validate_trial_branch_reuse(cuda_glimmer, SHA_CAND, changed_paths=[path])
+
+        # Shared model roots invalidate their respective backend/family
+        with self.assertRaises(ValueError):
+            tq.validate_trial_branch_reuse(
+                cuda_qwen4, SHA_CAND, changed_paths=["crates/llm/candle-llm/src/models/qwen35.rs"]
+            )
+        with self.assertRaises(ValueError):
+            tq.validate_trial_branch_reuse(
+                mlx_qwen4, SHA_CAND, changed_paths=["crates/llm/mlx-llm/src/models/qwen35.rs"]
+            )
+
+    def test_resume_length_mismatch_returns_rejected_cell_with_none_max_loss_diff(self) -> None:
+        sup, _ = _base_bundle("glimmer", "mlx", "supervised")
+        sup["resume_evidence"]["uninterrupted"]["step_losses"] = [1.0, 0.5]
+        sup["resume_evidence"]["resumed"]["step_losses"] = [1.0]
+        sup = tq.seal_evidence_bundle(sup)
+        grade = tq.regrade_evidence(sup)
+        self.assertFalse(grade["accepted"])
+        self.assertIsNone(grade["metrics"]["resume"]["max_loss_diff"])
+        self.assertTrue(any("step_losses length mismatch" in r for r in grade["reasons"]))
+
+    def test_numerical_master_delta_cosine_rejects_unchanged_and_reversed_updates(self) -> None:
+        # prev=[0.5, -0.5], expected=[0.499, -0.499] -> exp_delta=[-0.001, 0.001]
+        for label, bad_master in (
+            ("unchanged", [0.5, -0.5]),
+            ("reversed", [0.501, -0.501]),
+        ):
+            num, _ = _base_bundle("qwen4", "candle-cuda", "numerical")
+            fp32 = num["numerical"]["fp32"]
+            fp32["optimizer_state"]["prev_master"] = {"layer0.q_proj.lora_a": [0.5, -0.5]}
+            fp32["optimizer_state"]["master"] = {"layer0.q_proj.lora_a": bad_master}
+            fp32["reference"]["optimizer_state"]["prev_master"] = {"layer0.q_proj.lora_a": [0.5, -0.5]}
+            fp32["reference"]["optimizer_state"]["master"] = {"layer0.q_proj.lora_a": [0.499, -0.499]}
+            num = tq.seal_evidence_bundle(num)
+            grade = tq.regrade_evidence(num)
+            self.assertFalse(grade["accepted"], f"{label} master update must be rejected")
+            self.assertTrue(
+                any("master_delta" in r and "cosine" in r for r in grade["reasons"]),
+                (label, grade["reasons"]),
+            )
+
+    def test_grpo_odds_ratio_uses_per_prompt_rewarded_odds_not_exp_logprob_diff(self) -> None:
+        # 0.50 -> 0.52: odds_base = 1.0, odds_adapted = 0.52/0.48 = 1.08333... >= 1.05 (passes!)
+        # Old exp(log(0.52) - log(0.50)) = 1.04 < 1.05 would have falsely rejected.
+        grpo, _ = _base_bundle("glimmer", "mlx", "grpo")
+        lp_base = math.log(0.50)
+        lp_adapted = math.log(0.52)
+        grpo["heldout_measurements"]["base_expected_reward"] = 0.50
+        grpo["heldout_measurements"]["adapted_expected_reward"] = 0.52
+        grpo["heldout_measurements"]["max_replay_logprob_err"] = 0.0
+        grpo["heldout_measurements"]["per_example"] = [
+            {
+                "example_id": "g0",
+                "base_reward": 0.50,
+                "adapted_reward": 0.52,
+                "base_logprob": lp_base,
+                "adapted_logprob": lp_adapted,
+                "replay_logprob": lp_adapted,
+            },
+            {
+                "example_id": "g1",
+                "base_reward": 0.50,
+                "adapted_reward": 0.52,
+                "base_logprob": lp_base,
+                "adapted_logprob": lp_adapted,
+                "replay_logprob": lp_adapted,
+            },
+        ]
+        grpo = tq.seal_evidence_bundle(grpo)
+        grade = tq.regrade_evidence(grpo)
+        self.assertTrue(grade["accepted"], grade["reasons"])
+        self.assertAlmostEqual(grade["metrics"]["odds_ratio_gain"], 0.52 / 0.48, places=6)
+
     def test_retain_fails_closed_when_replay_inputs_dir_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "storage"
@@ -635,9 +721,15 @@ class TrainerQualificationAC3Tests(unittest.TestCase):
         doc = yaml.safe_load(raw)
         events = doc.get("on", doc.get(True))
         self.assertEqual(set(events), {"workflow_dispatch"})
+        inputs = events["workflow_dispatch"]["inputs"]
+        self.assertIn("storage_root", inputs)
+        self.assertIn("publish_retained_artifact", inputs)
         self.assertIn("scripts/release/trainer_qualification.py retain", raw)
         self.assertIn("scripts/release/trainer_qualification.py matrix", raw)
         self.assertIn("GITHUB_STEP_SUMMARY", raw)
+        self.assertIn("TRAINER_QUALIFICATION_CAMPAIGN_DIR", raw)
+        self.assertIn("retention-days: 90", raw)
+        self.assertIn("refusing to silently discard retained evidence", raw)
 
 
 if __name__ == "__main__":

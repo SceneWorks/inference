@@ -2841,7 +2841,9 @@ fn candle_qwen4_tiny_independent_two_step_audit_proof() {
                 {
                     let sup = ep.sampling_support.to_core();
                     let p_len = ep.prompt_token_ids.len();
-                    let logits = forward_logits(&model, &base_lora, &[input_ids.clone()]).unwrap();
+                    let logits =
+                        forward_logits(&model, &base_lora, std::slice::from_ref(input_ids))
+                            .unwrap();
                     let flat = logits
                         .to_device(&Device::Cpu)
                         .unwrap()
@@ -2949,7 +2951,8 @@ fn candle_qwen4_tiny_independent_two_step_audit_proof() {
                         }
                     }
                     let logits =
-                        forward_logits(&model, &base_lora, &[ep_input_ids.clone()]).unwrap();
+                        forward_logits(&model, &base_lora, std::slice::from_ref(ep_input_ids))
+                            .unwrap();
                     let flat = logits
                         .to_device(&Device::Cpu)
                         .unwrap()
@@ -3257,7 +3260,21 @@ fn candle_qwen4_tiny_independent_two_step_audit_proof() {
     }
 
     #[cfg(feature = "model-inference-proof")]
-    println!(
-        "\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::training::tests::candle_qwen4_tiny_independent_two_step_audit_proof"
-    );
+    {
+        if let Some(scope) = crate::model_proof::requested_scope() {
+            let backend = if device.is_cuda() {
+                "candle-cuda"
+            } else if device.is_metal() {
+                "candle-metal"
+            } else if device.is_cpu() {
+                "candle-cpu"
+            } else {
+                "unknown"
+            };
+            crate::model_proof::emit_observed_tensor_backend(&scope, backend);
+        }
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::training::tests::candle_qwen4_tiny_independent_two_step_audit_proof"
+        );
+    }
 }

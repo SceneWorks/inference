@@ -1582,7 +1582,7 @@ fn fp64_beyond_rejects_nonfinite_values_and_missing_observations() -> crate::Res
 
         // Prefill beyond_fp64 also rejects a single NaN planted in a BF16 output tensor.
         let mut host = vec![1.0f32; 2 * 4 * 128];
-        host[(1 * 4 + 2) * 128 + 31] = f32::NAN;
+        host[(4 + 2) * 128 + 31] = f32::NAN;
         let bad_tensor = Array::from_slice(&host, &[1, 2, 4, 128]).as_dtype(Dtype::Bfloat16)?;
         let target = Fp64Row {
             head: 1,

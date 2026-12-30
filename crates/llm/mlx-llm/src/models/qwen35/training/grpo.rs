@@ -353,6 +353,7 @@ where
 }
 
 #[cfg(test)]
+#[allow(clippy::type_complexity)]
 pub(super) fn run_session_for_audit<F>(
     session: &impl super::NativeSession,
     job: &NativeTrainingJobSpec,
@@ -430,7 +431,7 @@ fn run_session_inner<F>(
     #[cfg(test)] mut on_step_grads: Option<
         &mut dyn FnMut(u32, &std::collections::BTreeMap<String, Vec<f32>>),
     >,
-    mut on_exit: Option<&mut dyn FnMut(&QwenLoraParams, &[u8]) -> Result<(), QwenTrainingError>>,
+    on_exit: Option<&mut dyn FnMut(&QwenLoraParams, &[u8]) -> Result<(), QwenTrainingError>>,
 ) -> Result<GrpoJobReport, QwenTrainingError>
 where
     F: FnMut(
@@ -918,7 +919,7 @@ where
     } else {
         finish_status(options, job, stopped, last_committed.as_ref())?
     };
-    if let Some(observer) = on_exit.as_deref_mut() {
+    if let Some(observer) = on_exit {
         let opt_bytes =
             optimizer.to_safetensors_bytes_with_master_params(session.targets(), &params)?;
         observer(&params, &opt_bytes)?;
@@ -1910,8 +1911,9 @@ mod tests {
                 std::slice::from_ref(&raw_logits),
                 &[Array::from_f32(1.0)],
             )
-            .err()
-            .expect("required zero-support action must fail through fallible_vjp_preserve_error");
+            .expect_err(
+                "required zero-support action must fail through fallible_vjp_preserve_error",
+            );
             assert!(matches!(
                 vjp_err,
                 QwenTrainingError::Contract(TrainingContractError::GrpoZeroSupportAction {
@@ -2175,8 +2177,7 @@ mod tests {
                     Ok(Some(make_bundle(policy)))
                 },
             )
-            .err()
-            .expect("required zero-support action in episode 1 must refuse the group");
+            .expect_err("required zero-support action in episode 1 must refuse the group");
 
             assert!(matches!(
                 err,

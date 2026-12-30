@@ -35,8 +35,10 @@ pub const SEP_TOKEN: u32 = 14;
 pub const ANS_ALPHA: [u32; 2] = [20, 21];
 pub const ANS_BETA: [u32; 2] = [30, 31];
 
+pub type SplitSpecRow = ([u32; 2], u32, [u32; 2], [u32; 2]);
+
 /// Distinct training examples: `(prefix, cue, target_answer, distractor_answer)`.
-pub const TRAIN_SPEC: &[([u32; 2], u32, [u32; 2], [u32; 2])] = &[
+pub const TRAIN_SPEC: &[SplitSpecRow] = &[
     ([40, 41], CUE_ALPHA, ANS_ALPHA, ANS_BETA),
     ([50, 51], CUE_ALPHA, ANS_ALPHA, ANS_BETA),
     ([42, 43], CUE_ALPHA, ANS_ALPHA, ANS_BETA),
@@ -46,7 +48,7 @@ pub const TRAIN_SPEC: &[([u32; 2], u32, [u32; 2], [u32; 2])] = &[
 ];
 
 /// Strictly withheld held-out examples: disjoint prefixes, never seen during training.
-pub const HELDOUT_SPEC: &[([u32; 2], u32, [u32; 2], [u32; 2])] = &[
+pub const HELDOUT_SPEC: &[SplitSpecRow] = &[
     ([80, 81], CUE_ALPHA, ANS_ALPHA, ANS_BETA),
     ([90, 91], CUE_ALPHA, ANS_ALPHA, ANS_BETA),
     ([82, 83], CUE_ALPHA, ANS_ALPHA, ANS_BETA),
@@ -329,7 +331,7 @@ pub fn build_grpo_loop_authority() -> TrustedRolloutPermissionAuthority {
 /// - `CUE_BETA` rewards odd tokens (`token_id % 2 == 1`) with `1.0`, even tokens `0.0`.
 pub fn is_rewarded_action(cue: u32, token_id: u32) -> bool {
     match cue {
-        CUE_ALPHA => token_id % 2 == 0,
+        CUE_ALPHA => token_id.is_multiple_of(2),
         CUE_BETA => token_id % 2 == 1,
         _ => false,
     }
@@ -396,7 +398,7 @@ pub fn independent_filtered_logprobs_f64(
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     if support.top_k > 0 {
-        let k = (support.top_k as usize).max(1).min(ranked.len());
+        let k = support.top_k.max(1).min(ranked.len());
         ranked.truncate(k);
     }
 
