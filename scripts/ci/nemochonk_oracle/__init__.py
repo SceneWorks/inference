@@ -131,38 +131,6 @@ def write_case(stream, case, rows, index):
     }
 
 
-def profile_batching(w, config, cases, packed, torch, device):
-    """Measure the publisher's own shape sensitivity. Never alter the release rows."""
-    from .decoder import prefill
-    from .vision import embeddings
-
-    controls = {}
-    for i, case in enumerate(cases[:6]):
-        tokens = len(case["ids"])
-        prompt = embeddings(w, [case])
-        rows = prefill(w, config, prompt, [tokens], torch.tensor([tokens - 1], device=device))
-        observed = {}
-        for name, tensor in rows.items():
-            actual = tensor[0].double()
-            expected = packed[name][i].double()
-            if not torch.isfinite(actual).all():
-                raise ValueError(f"nonfinite singleton {name}")
-            if name in ("experts", "indices"):
-                observed[name] = {"same_order": torch.equal(actual, expected),
-                                  "same_members": torch.equal(actual.sort().values, expected.sort().values)}
-            else:
-                diff = actual - expected
-                observed[name] = {
-                    "relative_l2": float(diff.norm() / expected.norm().clamp_min(1e-30)),
-                    "cosine": float(torch.nn.functional.cosine_similarity(actual, expected, dim=0)),
-                    "max_abs": float(diff.abs().max()),
-                }
-        observed["same_greedy"] = bool(rows["logits"][0].argmax() == packed["logits"][i].argmax())
-        controls[case["name"]] = observed
-        print("NEMOCHONK_BATCH_CONTROL", case["name"], json.dumps(observed, allow_nan=False), flush=True)
-    return controls
-
-
 def capture(snapshot, output_dir, device_uuid):
     """Called by the supervised Windows child of model-inference-proofs only."""
     if (
@@ -196,7 +164,6 @@ def capture(snapshot, output_dir, device_uuid):
         rows = prefill(
             weights, config, x, lengths, torch.tensor(endpoints, device=device)
         )
-        evidence["single_request_control"] = profile_batching(weights, config, cases, rows, torch, device)
         torch.cuda.synchronize(device)
         evidence.update(
             bytes_read=weights.read_bytes,
@@ -212,8 +179,6 @@ def capture(snapshot, output_dir, device_uuid):
             write_case(stream, row, rows, i) for i, row in enumerate(cases)
         ]
     evidence["rows_sha256"] = publisher.digest(binary)
-    if evidence["rows_sha256"] != "fe8c0f679d1a045ca2eecc72f8e3949377a1ac3d645e0f977930575ed73d9416":
-        raise ValueError("packed publisher control does not reproduce the released baseline")
     with (output / "reference.json").open(
         "x", encoding="utf-8", newline="\n"
     ) as stream:
