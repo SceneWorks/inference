@@ -164,27 +164,22 @@ mod tests {
         assert!(actual.get("runtime_commit").is_none());
         assert!(check_revision(actual["fixture_producer_revision"].as_str().unwrap()).is_err());
 
-        let dir = env::temp_dir().join(format!("sw7720-{}", std::process::id()));
-        fs::create_dir(&dir)?;
-        let path = dir.to_str().ok_or("non-UTF8 fixture path")?;
-        let result = (|| -> Result<()> {
-            let witness = dir.join("peft");
-            reference::write(&witness)?;
-            let source = witness.to_str().ok_or("non-UTF8 reference path")?;
-            let adapted = check(JOB, ADAPTED, ADAPTED_REQUEST, Some(source))?;
-            assert_eq!(serde_json::to_vec_pretty(&adapted)?, ADAPTED_RECEIPT);
-            assert_ne!(actual["bundle_digest"], adapted["bundle_digest"]);
-            assert_ne!(actual["group_id"], adapted["group_id"]);
-            assert!(check(JOB, ADAPTED, ADAPTED_REQUEST, Some(path)).is_err());
-            let weights = witness.join("adapter_model.safetensors");
-            let mut bytes = fs::read(&weights)?;
-            *bytes.last_mut().unwrap() ^= 1;
-            fs::write(weights, bytes)?;
-            assert!(check(JOB, ADAPTED, ADAPTED_REQUEST, Some(source)).is_err());
-            Ok(())
-        })();
-        fs::remove_dir_all(dir)?;
-        result
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().to_str().ok_or("non-UTF8 fixture path")?;
+        let witness = dir.path().join("peft");
+        reference::write(&witness)?;
+        let source = witness.to_str().ok_or("non-UTF8 reference path")?;
+        let adapted = check(JOB, ADAPTED, ADAPTED_REQUEST, Some(source))?;
+        assert_eq!(serde_json::to_vec_pretty(&adapted)?, ADAPTED_RECEIPT);
+        assert_ne!(actual["bundle_digest"], adapted["bundle_digest"]);
+        assert_ne!(actual["group_id"], adapted["group_id"]);
+        assert!(check(JOB, ADAPTED, ADAPTED_REQUEST, Some(path)).is_err());
+        let weights = witness.join("adapter_model.safetensors");
+        let mut bytes = fs::read(&weights)?;
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(weights, bytes)?;
+        assert!(check(JOB, ADAPTED, ADAPTED_REQUEST, Some(source)).is_err());
+        Ok(())
     }
 
     #[test]
