@@ -15,9 +15,9 @@ pub(super) struct Route {
 impl Route {
     pub(super) fn select(&self, samples: &Tensor) -> Result<Self> {
         Ok(Self {
-            logits: self.logits.index_select(samples, 0)?,
-            ids: self.ids.index_select(samples, 0)?,
-            weights: self.weights.index_select(samples, 0)?,
+            logits: super::sample_rows(&self.logits, samples)?,
+            ids: super::sample_rows(&self.ids, samples)?,
+            weights: super::sample_rows(&self.weights, samples)?,
         })
     }
 }
