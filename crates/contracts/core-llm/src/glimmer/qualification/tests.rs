@@ -204,7 +204,8 @@ fn every_dispatched_native_request_is_admitted() {
     for (variant, _, mode) in MODES {
         for backend in [DecodeBackend::Mlx, DecodeBackend::CandleCuda] {
             assert_eq!(
-                keys.iter().any(|k| k.backend == backend && k.mode == *mode),
+                keys.iter()
+                    .any(|entry| entry.key.backend == backend && entry.key.mode == *mode),
                 variant.check_backend(backend).is_ok()
             );
         }
@@ -357,11 +358,14 @@ fn release_combinations_are_exact_and_non_transitive() {
                     if variant.check_backend(backend).is_ok() {
                         assert_eq!(
                             actual,
-                            Some(vec![Key {
-                                backend,
-                                mode,
-                                draft,
-                                adapter
+                            Some(vec![QualifiedRow {
+                                key: Key {
+                                    backend,
+                                    mode,
+                                    draft,
+                                    adapter
+                                },
+                                fidelity: FidelityStatus::NativeFidelity,
                             }])
                         );
                         rows.push(r);
@@ -385,18 +389,20 @@ fn release_combinations_are_exact_and_non_transitive() {
     let mut draft = draft;
     draft["proofs"]["draft"]["artifact_id"] = json!(40);
     let keys = parse(&inventory(vec![draft, adapter]).to_string()).unwrap();
-    assert!(!keys.contains(&Key {
-        backend: DecodeBackend::Mlx,
-        mode: Mode::MlxQ8,
-        draft: true,
-        adapter: true
-    }));
-    assert!(!keys.contains(&Key {
-        backend: DecodeBackend::Mlx,
-        mode: Mode::Bf16,
-        draft: false,
-        adapter: true
-    }));
+    assert!(!keys.iter().any(|entry| entry.key
+        == Key {
+            backend: DecodeBackend::Mlx,
+            mode: Mode::MlxQ8,
+            draft: true,
+            adapter: true
+        }));
+    assert!(!keys.iter().any(|entry| entry.key
+        == Key {
+            backend: DecodeBackend::Mlx,
+            mode: Mode::Bf16,
+            draft: false,
+            adapter: true
+        }));
 }
 
 #[test]
@@ -457,20 +463,130 @@ fn embedded_qualification_and_proof_build_are_distinct() {
         for backend in DecodeBackend::ALL {
             for draft in [false, true] {
                 for adapter in [false, true] {
-                    let approved = actual.contains(&Key {
-                        backend,
-                        mode,
-                        draft,
-                        adapter,
+                    let entry = actual.iter().find(|entry| {
+                        entry.key
+                            == Key {
+                                backend,
+                                mode,
+                                draft,
+                                adapter,
+                            }
                     });
+                    let native_approved =
+                        entry.is_some_and(|row| row.fidelity == FidelityStatus::NativeFidelity);
                     let allowed = variant.check_backend(backend).is_ok()
-                        && (approved
+                        && (native_approved
                             || cfg!(feature = "model-inference-proof")
                             || (mode == Mode::Bf16 && !draft && !adapter));
                     assert_eq!(require(backend, mode, draft, adapter).is_ok(), allowed);
+                    let reference_allowed = variant.check_backend(backend).is_ok()
+                        && (entry.is_some()
+                            || cfg!(feature = "model-inference-proof")
+                            || (mode == Mode::Bf16 && !draft && !adapter));
+                    assert_eq!(
+                        require_reference_parity(backend, mode, draft, adapter).is_ok(),
+                        reference_allowed
+                    );
                 }
             }
         }
+    }
+}
+
+#[test]
+fn mlx_q8_adapter_reference_parity_is_distinct_from_native_fidelity() {
+    let actual = QUALIFIED.as_ref().expect("invalid checked-in evidence");
+    assert_eq!(actual.len(), 54);
+    assert_eq!(
+        actual
+            .iter()
+            .filter(|entry| entry.fidelity == FidelityStatus::NativeFidelity)
+            .count(),
+        52
+    );
+    assert_eq!(
+        actual
+            .iter()
+            .filter(|entry| entry.fidelity == FidelityStatus::ReferenceParityOnly)
+            .count(),
+        2
+    );
+    for draft in [false, true] {
+        // Plain and drafted MLX Q8 without an adapter remain native-fidelity.
+        assert_eq!(
+            fidelity(DecodeBackend::Mlx, Mode::MlxQ8, draft, false),
+            Some(FidelityStatus::NativeFidelity)
+        );
+        assert!(require(DecodeBackend::Mlx, Mode::MlxQ8, draft, false).is_ok());
+
+        // Historical MLX Q8 + LoRA rows stay visible as reference-parity-only,
+        // and cannot be admitted as satisfying native BF16 fidelity.
+        assert_eq!(
+            fidelity(DecodeBackend::Mlx, Mode::MlxQ8, draft, true),
+            Some(FidelityStatus::ReferenceParityOnly)
+        );
+        assert_eq!(
+            require_reference_parity(DecodeBackend::Mlx, Mode::MlxQ8, draft, true).unwrap(),
+            FidelityStatus::ReferenceParityOnly
+        );
+        if !cfg!(feature = "model-inference-proof") {
+            let err = require(DecodeBackend::Mlx, Mode::MlxQ8, draft, true)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("reference-parity-only"), "{err}");
+        }
+
+        // CUDA Q8 with or without LoRA remains native-fidelity.
+        for adapter in [false, true] {
+            assert_eq!(
+                fidelity(
+                    DecodeBackend::CandleCuda,
+                    Mode::CandleQ8W8A16,
+                    draft,
+                    adapter
+                ),
+                Some(FidelityStatus::NativeFidelity)
+            );
+            assert!(require(
+                DecodeBackend::CandleCuda,
+                Mode::CandleQ8W8A16,
+                draft,
+                adapter
+            )
+            .is_ok());
+        }
+    }
+
+    // Synthetic parser rejects reference-parity-only on non-MLX-Q8-adapter rows or invalid values.
+    let mut valid = row("mlx", Variant::MlxQ8, "native-bf16kv", false, true);
+    valid["fidelity_status"] = json!("reference-parity-only");
+    assert_eq!(
+        parse(&inventory(vec![valid.clone()]).to_string()),
+        Some(vec![QualifiedRow {
+            key: Key {
+                backend: DecodeBackend::Mlx,
+                mode: Mode::MlxQ8,
+                draft: false,
+                adapter: true,
+            },
+            fidelity: FidelityStatus::ReferenceParityOnly,
+        }])
+    );
+    valid["fidelity_status"] = json!("unknown-tier");
+    assert!(parse(&inventory(vec![valid]).to_string()).is_none());
+    for mut bad in [
+        row("mlx", Variant::MlxQ8, "native-bf16kv", false, false),
+        row(
+            "candle-cuda",
+            Variant::CandleQ8,
+            "w8a16-bf16kv",
+            false,
+            true,
+        ),
+        row("mlx", Variant::Bf16, "native-bf16kv", false, true),
+    ] {
+        bad["fidelity_status"] = json!("reference-parity-only");
+        assert!(parse(&inventory(vec![bad]).to_string()).is_none());
     }
 }
 

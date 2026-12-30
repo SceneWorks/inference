@@ -26,15 +26,19 @@ class Drift(unittest.TestCase):
     def compare(self, native_y, shadow_y, primary_y=1.1, *, vision=(.8, .8, .8), backend="mlx", versions=None, with_draft=False):
         build, mode = ("mlx_q8", "native-bf16kv") if backend == "mlx" else ("candle_q8", "w8a16-bf16kv")
         value = request("adapter", backend, build, mode, with_draft=with_draft)
-        document = dict(request=value, draft={} if with_draft else None, adapter=dict(origin="bf16", bf16_origin_transfer="same-origin"))
+        document = dict(request=value, draft={} if with_draft else None,
+                        adapter=dict(origin="bf16", bf16_origin_transfer="reference-fidelity-required"))
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             oracle, bf16, base, output = (root / name for name in ("oracle", "bf16", "base", "output"))
             for path in (oracle, bf16, base, output):
                 path.mkdir()
 
+            def vec(entry):
+                return list(entry) if isinstance(entry, (tuple, list)) else [10., entry]
+
             def save(path, y, projection, logits):
-                for key, row in dict(tap49=[10., y], projection=[10., projection], logits=logits).items():
+                for key, row in dict(tap49=vec(y), projection=vec(projection), logits=logits).items():
                     Path(str(path).replace("KEY", key)).write_bytes(struct.pack("<2f", *row))
             save(oracle / "long.KEY.primary.f32le", primary_y, vision[2], [2., 1.])
             save(oracle / "long.KEY.shadow.f32le", shadow_y, vision[1], [2., 1.001])
@@ -69,11 +73,102 @@ class Drift(unittest.TestCase):
             self.assertAlmostEqual(decision["native_drift"]["long.tap49"]["max_relative_rmse"], .12)
             self.assertEqual([(entry["matrix"], entry["metric"], entry["limit"]) for entry in decision["native_over_limit"]],
                              [("long.tap49", "max_relative_rmse", .1), ("long.tap49", "max_cosine_distance", .005)])
-            self.assertEqual(json.loads(printed.call_args.args[0])["native_over_limit"], decision["native_over_limit"])
-            self.assertIs(result["transfer_parity"], True)
+            logged = json.loads(printed.call_args.args[0])
+            self.assertEqual(logged["native_over_limit"], decision["native_over_limit"])
+            self.assertIs(logged["reference_parity_passed"], True)
+            self.assertIs(logged["native_fidelity_passed"], False)
+            self.assertEqual(logged["fidelity_status"], q8.REFERENCE_PARITY_ONLY)
+            # A passing FP32 Q8 reference alone cannot grant native fidelity.
+            self.assertIs(decision["reference_parity"]["passed"], True)
+            self.assertIs(decision["native_fidelity"]["passed"], False)
+            self.assertIs(decision["native_fidelity"]["logits_and_taps_passed"], False)
+            self.assertIs(decision["native_fidelity"]["projections_passed"], True)
+            self.assertEqual(decision["fidelity_status"], q8.REFERENCE_PARITY_ONLY)
+            self.assertIs(decision["passed"], False)
+            self.assertIs(result["reference_parity"], True)
+            self.assertIs(result["native_fidelity"], False)
+            self.assertEqual(result["fidelity_status"], q8.REFERENCE_PARITY_ONLY)
+            self.assertIs(result["transfer_parity"], False)
             # The published records keep the native values too.
             self.assertAlmostEqual(result["cases"][0]["tap49"]["adapted_bf16_fidelity"]["max_relative_rmse"], .12)
             self.assertEqual(json.loads(json.dumps(decision)), decision)
+
+    def test_all_four_long_tap49_payloads_reproduce_same_native_over_limit_verdict(self):
+        """Both rejected (52016278338, 52029214729) and both accepted (52212561690, 52216190905)
+        long.tap49 payloads reproduce ~0.120015 relative RMSE and ~0.007211 cosine distance."""
+        native_tap49 = (9.913846, 1.197074)
+        shadow_tap49 = (9.9676, 0.80433)
+        payloads = [
+            ("rejected-52016278338-plain", False, None),
+            ("rejected-52029214729-drafted", True, None),
+            ("accepted-52212561690-plain", False, dict(v1=dict(accepted=False), v2=dict(accepted=True))),
+            ("accepted-52216190905-drafted", True, dict(v1=dict(accepted=False), v2=dict(accepted=True))),
+        ]
+        verdicts = []
+        for label, with_draft, versions in payloads:
+            with self.subTest(payload=label):
+                document, result, _ = self.compare(
+                    native_tap49, shadow_tap49, primary_y=(9.92, 1.15),
+                    vision=(.801, 1.223, .95), versions=versions, with_draft=with_draft)
+                decision = result["adapter_decisions"]["adapted_bf16_fidelity"]
+                observed = decision["native_drift"]["long.tap49"]
+                self.assertAlmostEqual(observed["max_relative_rmse"], 0.120015, places=5)
+                self.assertAlmostEqual(observed["max_cosine_distance"], 0.007211, places=5)
+                self.assertIs(decision["reference_parity"]["passed"], True)
+                self.assertIs(decision["native_fidelity"]["passed"], False)
+                self.assertIs(decision["native_fidelity"]["logits_and_taps_passed"], False)
+                self.assertIs(decision["native_fidelity"]["projections_passed"], True)
+                self.assertIs(decision["passed"], False)
+                self.assertEqual(decision["fidelity_status"], q8.REFERENCE_PARITY_ONLY)
+                self.assertIs(result["reference_parity"], True)
+                self.assertIs(result["native_fidelity"], False)
+                self.assertIs(result["transfer_parity"], False)
+                receipt = controller.acceptance(
+                    "adapter",
+                    document | dict(model=dict(revision="c"*40, sha256={"config.json": "d"*64}),
+                                    draft=dict(revision="e"*40) if with_draft else None,
+                                    source=dict(revision=SOURCE)),
+                    dict(target=result, draft={} if with_draft else None, generation=dict(rollback={})),
+                    7, 1, COMPLETED)
+                self.assertIs(receipt["reference_parity"], True)
+                self.assertIs(receipt["native_fidelity"], False)
+                self.assertEqual(receipt["fidelity_status"], q8.REFERENCE_PARITY_ONLY)
+                self.assertIs(receipt["transfer_parity"], False)
+                verdicts.append((
+                    decision["passed"],
+                    decision["fidelity_status"],
+                    decision["reference_parity"]["passed"],
+                    decision["native_fidelity"]["passed"],
+                    [(e["matrix"], e["metric"], e["limit"]) for e in decision["native_over_limit"]],
+                ))
+        self.assertEqual(len(set(tuple((a, b, c, d, tuple(e)) for a, b, c, d, e in verdicts))), 1)
+
+    def test_native_fidelity_passes_only_when_native_and_reference_both_pass(self):
+        for with_draft in (False, True):
+            document, result, printed = self.compare(.8, .8, primary_y=.8, with_draft=with_draft)
+            decision = result["adapter_decisions"]["adapted_bf16_fidelity"]
+            self.assertEqual(decision["native_over_limit"], [])
+            self.assertIs(decision["reference_parity"]["passed"], True)
+            self.assertIs(decision["native_fidelity"]["passed"], True)
+            self.assertEqual(decision["fidelity_status"], q8.NATIVE_FIDELITY)
+            self.assertIs(decision["passed"], True)
+            self.assertIs(result["reference_parity"], True)
+            self.assertIs(result["native_fidelity"], True)
+            self.assertIs(result["transfer_parity"], True)
+            logged = json.loads(printed.call_args.args[0])
+            self.assertIs(logged["native_fidelity_passed"], True)
+            self.assertEqual(logged["fidelity_status"], q8.NATIVE_FIDELITY)
+            receipt = controller.acceptance(
+                "adapter",
+                document | dict(model=dict(revision="c"*40, sha256={"config.json": "d"*64}),
+                                draft=dict(revision="e"*40) if with_draft else None,
+                                source=dict(revision=SOURCE)),
+                dict(target=result, draft={} if with_draft else None, generation=dict(rollback={})),
+                7, 1, COMPLETED)
+            self.assertIs(receipt["reference_parity"], True)
+            self.assertIs(receipt["native_fidelity"], True)
+            self.assertEqual(receipt["fidelity_status"], q8.NATIVE_FIDELITY)
+            self.assertIs(receipt["transfer_parity"], True)
 
     def test_an_fp32_reference_beyond_the_limit_refuses_whatever_the_native_run_does(self):
         for native_y in (1.2, .9):

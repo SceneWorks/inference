@@ -16,6 +16,9 @@ MOVED = ("max_relative_rmse", "max_cosine_distance")
 LIMITS = {name: adapter.fmt.Q8_FIDELITY[name] for name in MOVED}
 KEPT = {name: limit for name, limit in adapter.fmt.Q8_FIDELITY.items() if name not in MOVED}
 FP32, NATIVE = "fp32-output-of-the-adapted-q8-reference", "native-output"
+NATIVE_FIDELITY = "native-fidelity"
+REFERENCE_PARITY_ONLY = "reference-parity-only"
+FIDELITY_STATUSES = (NATIVE_FIDELITY, REFERENCE_PARITY_ONLY)
 # The receipt names the limited output of each kind of matrix with this value, and the release gate accepts no other.
 LIMITED = dict(rule="glimmer-lora-q8-draft-rules-v1", limited=dict(logits=FP32, taps=FP32, projections=NATIVE),
                recorded=dict(logits=NATIVE, taps=NATIVE, projections=FP32), against="adapted-bf16-reference", limits=LIMITS)
@@ -44,8 +47,41 @@ def over(drifts):
             for label, values in drifts.items() for name, limit in LIMITS.items() if not values[name] <= limit]
 
 
+def verdict(native, reference):
+    """Independent reference-parity and native-fidelity verdicts from per-matrix drifts."""
+    missed, beyond = over(native), over(reference)
+    refused = [entry for entry in beyond if moved(entry["matrix"].rsplit(".", 1)[1])]
+    native_text = [entry for entry in missed if moved(entry["matrix"].rsplit(".", 1)[1])]
+    native_vision = [entry for entry in missed if not moved(entry["matrix"].rsplit(".", 1)[1])]
+    reference_passed = not refused
+    native_passed = not missed
+    return dict(
+        reference_parity=dict(
+            against="adapted-bf16-reference",
+            limits=LIMITS,
+            limited=LIMITED["limited"],
+            passed=reference_passed,
+            over_limit=beyond,
+        ),
+        native_fidelity=dict(
+            against="adapted-bf16-reference",
+            limits=LIMITS,
+            passed=native_passed,
+            logits_and_taps_passed=not native_text,
+            projections_passed=not native_vision,
+            over_limit=missed,
+        ),
+        fidelity_status=NATIVE_FIDELITY if native_passed else REFERENCE_PARITY_ONLY,
+        native_over_limit=missed,
+        reference_over_limit=beyond,
+        refused=refused,
+        passed=reference_passed and native_passed,
+    )
+
+
 def decisions(request, results, sealed, adapted_bf16):
-    """What adapter.decisions decides, with the two moved limits of the logits and taps on the FP32 reference.
+    """What adapter.decisions decides, with the two moved limits of the logits and taps on the FP32 reference,
+    plus an independent native-to-adapted-BF16 fidelity verdict.
 
     results: the native records."""
     native, kept = {}, []
@@ -61,16 +97,32 @@ def decisions(request, results, sealed, adapted_bf16):
                  for case in quant.cases() for key, shape in adapter.matrix_shapes(case).items()}
     if native.keys() != reference.keys():
         raise ValueError("the adapted Q8 drift needs every frozen matrix")
-    missed, beyond = over(native), over(reference)
-    refused = [entry for entry in beyond if moved(entry["matrix"].rsplit(".", 1)[1])]
-    print(json.dumps(dict(q8_drift_limit=LIMITED["limited"], reference=worst(reference), native=worst(native), native_over_limit=missed,
-                          reference_over_limit=beyond)), flush=True)
+    graded = verdict(native, reference)
+    print(json.dumps(dict(
+        q8_drift_limit=LIMITED["limited"],
+        reference=worst(reference),
+        native=worst(native),
+        native_over_limit=graded["native_over_limit"],
+        reference_over_limit=graded["reference_over_limit"],
+        reference_parity_passed=graded["reference_parity"]["passed"],
+        native_fidelity_passed=graded["native_fidelity"]["passed"],
+        fidelity_status=graded["fidelity_status"],
+    )), flush=True)
     decision = adapter.decisions(request, kept)
-    if refused:
-        raise ValueError(f"the FP32 output of the adapted Q8 reference drifts too far from adapted BF16: {json.dumps(refused)}")
+    if graded["refused"]:
+        raise ValueError(f"the FP32 output of the adapted Q8 reference drifts too far from adapted BF16: {json.dumps(graded['refused'])}")
     return dict(decision, adapted_bf16_fidelity=dict(
-        LIMITED, native_limits=dict(logits=KEPT, taps=KEPT, projections=adapter.fmt.Q8_FIDELITY), reference_drift=reference, native_drift=native,
-        native_over_limit=missed, reference_over_limit=beyond, passed=True))
+        LIMITED,
+        native_limits=dict(logits=KEPT, taps=KEPT, projections=adapter.fmt.Q8_FIDELITY),
+        reference_drift=reference,
+        native_drift=native,
+        native_over_limit=graded["native_over_limit"],
+        reference_over_limit=graded["reference_over_limit"],
+        reference_parity=graded["reference_parity"],
+        native_fidelity=graded["native_fidelity"],
+        fidelity_status=graded["fidelity_status"],
+        passed=graded["passed"],
+    ))
 
 
 def worst(drifts):

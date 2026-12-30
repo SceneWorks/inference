@@ -17,10 +17,19 @@ import zipfile
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from scripts.ci import glimmer_app_build as app_build, glimmer_reference_artifact as actions
+from scripts.ci import glimmer_adapted_q8 as adapted_q8, glimmer_app_build as app_build, glimmer_reference_artifact as actions
 from scripts.ci.glimmer_source_closure import source_identity
 from scripts.release.glimmer_q8 import unique
 from scripts.release.glimmer_release import CONSUMERS, consumer_rows, formats, inventory, require
+
+NATIVE_FIDELITY = adapted_q8.NATIVE_FIDELITY
+REFERENCE_PARITY_ONLY = adapted_q8.REFERENCE_PARITY_ONLY
+FIDELITY_STATUSES = adapted_q8.FIDELITY_STATUSES
+
+
+def row_fidelity_status(row):
+    """The declared fidelity tier of a qualification row (defaulting to native-fidelity)."""
+    return row.get("fidelity_status", NATIVE_FIDELITY)
 
 REAL = ".github/workflows/real-weights.yml"
 BACKENDS = ("mlx", "candle-cuda")
@@ -139,7 +148,7 @@ def native_receipt(link, scope, build, architecture=None):
     require(app_build.requested(receipt.get("request", {})) == architecture, MIXED_KERNELS)
 
 
-def component_receipt(link, identity, build, draft, architecture=None):
+def component_receipt(link, identity, build, draft, architecture=None, *, fidelity_status=None):
     """An adapter or draft proof. Either producer can publish a run with both, whose receipt then names both."""
     receipt = artifact(link, {(REAL, f'glimmer-{kind}-{link["source_sha"]}') for kind in ("adapter", "draft")}, "receipt.json")
     limits = replaced_limits(identity)
@@ -151,6 +160,25 @@ def component_receipt(link, identity, build, draft, architecture=None):
     require(limits is None or request["layer_residency"] == "resident" and (
         layer_component(identity) or request["offload_policy"] == "resident"),
             "a step or layer check decides only for a resident proof")
+    if identity[:2] == ("mlx", "mlx_q8") and identity[4] is not None:
+        if "reference_parity" in receipt:
+            require(receipt["reference_parity"] is True, "adapted Q8 reference parity failed")
+        if "native_fidelity" in receipt:
+            require(type(receipt["native_fidelity"]) is bool, "invalid receipt native_fidelity")
+            receipt_native = receipt["native_fidelity"]
+        elif "fidelity_status" in receipt:
+            require(receipt["fidelity_status"] in FIDELITY_STATUSES, "invalid receipt fidelity_status")
+            receipt_native = receipt["fidelity_status"] == NATIVE_FIDELITY
+        else:
+            receipt_native = False if "q8_drift_limit" in receipt else receipt.get("transfer_parity") is True
+        if "fidelity_status" in receipt:
+            expected_status = NATIVE_FIDELITY if receipt_native else REFERENCE_PARITY_ONLY
+            require(receipt["fidelity_status"] == expected_status, "inconsistent receipt fidelity_status")
+        if fidelity_status is not None:
+            if fidelity_status == NATIVE_FIDELITY:
+                require(receipt_native is True, "over-limit native MLX Q8 LoRA build cannot claim native-fidelity")
+            elif fidelity_status == REFERENCE_PARITY_ONLY:
+                require(receipt_native is False, "native-fidelity receipt should not be marked reference-parity-only")
 
 
 def step_receipt(link):
@@ -249,9 +277,14 @@ def _select_rows(doc, assistants, *, candidate=True):
     result = {}
     required = set(required_identities(doc))
     for row in doc["qualifications"]:
-        require(set(row) == {"backend", "build", "mode", "draft", "adapter_digest", "capabilities", "proofs"},
+        require(set(row) - {"fidelity_status"} == {"backend", "build", "mode", "draft", "adapter_digest", "capabilities", "proofs"},
                 "invalid Glimmer release combination")
+        fidelity_status = row_fidelity_status(row)
+        require(fidelity_status in FIDELITY_STATUSES, "invalid Glimmer fidelity status")
         backend, key = row["backend"], row["build"]
+        if fidelity_status == REFERENCE_PARITY_ONLY:
+            require((backend, key) == ("mlx", "mlx_q8") and row["adapter_digest"] is not None,
+                    "reference-parity-only fidelity status applies only to MLX Q8 with an adapter")
         identity = (backend, key, row["mode"], row["draft"], row["adapter_digest"])
         require(identity in required, "unsupported Glimmer release combination")
         draft = assistants[row["draft"]] if row["draft"] else None
@@ -426,13 +459,14 @@ def validate(doc, assistants):
     return rows, trainers, claims
 
 
-def verify_link(kind, scope, link, builds, assistants):
+def verify_link(kind, scope, link, builds, assistants, fidelity_status=None):
     """Check one new result against GitHub: its run succeeded, its bytes are the recorded ones and it proves this scope."""
     from scripts.release import glimmer_training as training
     if kind == "native":
         native_receipt(link, scope, builds[scope[1]])
     elif kind == "component":
-        component_receipt(link, scope, builds[scope[1]], assistants[scope[3]] if scope[3] else None)
+        component_receipt(link, scope, builds[scope[1]], assistants[scope[3]] if scope[3] else None,
+                          fidelity_status=fidelity_status)
     elif kind == "older" and len(scope) == 5:
         component_receipt(link, scope, builds[scope[1]], None, app_build.FULL_MODEL_ARCHITECTURE)
     elif kind == "older":
@@ -454,6 +488,10 @@ def summary(doc, rows, trainers):
         backend, build, mode, draft, adapter = identity
         return " ".join([backend, build, mode, *(["draft"] if draft else []), *(["adapter"] if adapter else [])])
     return {"recorded": [name(identity) for identity in rows],
+            "native_fidelity_recorded": [name(identity) for identity, row in rows.items()
+                                         if row_fidelity_status(row) == NATIVE_FIDELITY],
+            "reference_parity_only": [name(identity) for identity, row in rows.items()
+                                      if row_fidelity_status(row) == REFERENCE_PARITY_ONLY],
             "not_recorded": [name(identity) for identity in required_identities(doc) if identity not in rows],
             "training_recorded": list(trainers), "training_not_recorded": [name for name in BACKENDS if name not in trainers]}
 
@@ -470,10 +508,14 @@ def verify_candidate(expected, path):
     empty = dict.fromkeys(("qualifications", "training_qualifications", "step_proofs", "older_mac_proofs", "attention_proofs", "layer_proofs"), [])
     require(same(proposed | empty, doc | empty), "candidate changed the sealed Glimmer inventory")
     rows, trainers, claims = validate(proposed, assistants)
-    committed = validate(doc, assistants)[2]
-    new = [claim for aid, claim in claims.items() if aid not in committed or not same(claim, committed[aid])]
+    committed_rows, _, committed = validate(doc, assistants)
+    new = [claim for aid, claim in claims.items()
+           if aid not in committed or not same(claim, committed[aid])
+           or (claim[0] == "component" and row_fidelity_status(rows[claim[1]]) != row_fidelity_status(committed_rows[claim[1]]))]
     for claim in new:
-        verify_link(*claim, builds, assistants)
+        kind, scope, link = claim
+        verify_link(kind, scope, link, builds, assistants,
+                    row_fidelity_status(rows[scope]) if kind == "component" else None)
     require(repository_identity(expected) == source and path.read_bytes() == data,
             "candidate evidence or source changed during verification")
     return {"source": source, "candidate_sha256": hashlib.sha256(data).hexdigest(),

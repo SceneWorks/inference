@@ -148,7 +148,7 @@ class Published:
         return self.publish("glimmer-quant-native-{}", dict(quant_native.acceptance(request), request=request, model=model, proof=proof,
                                                             build_preparation=preparation(backend)), request=request)
 
-    def component(self, kind, identity, older=False):
+    def component(self, kind, identity, older=False, *, native_fidelity=True):
         """The receipt that the producer writes for this row."""
         backend, build, mode, draft, adapter = identity
         limits, component = {}, COMPONENTS.get(identity[:3]) if adapter else None
@@ -163,7 +163,11 @@ class Published:
                        **(dict(limits_reference=self.LIMITS) if component and component.v3 else {}))
         document = dict(request=request, source=dict(revision=SHA), adapter=adapter, draft=self.assistants[draft] if draft else None,
                         model=dict(revision=self.builds[build]["revision"], sha256={"config.json": "e"*64}))
-        receipt = glimmer_native.acceptance(kind, document, dict(draft={}, generation=dict(rollback={}), target=dict(bf16_transfer=None, transfer_parity=None)),
+        target = dict(bf16_transfer=None, transfer_parity=native_fidelity)
+        if (backend, build) == ("mlx", "mlx_q8") and adapter:
+            target.update(reference_parity=True, native_fidelity=native_fidelity,
+                          fidelity_status=gate.NATIVE_FIDELITY if native_fidelity else gate.REFERENCE_PARITY_ONLY)
+        receipt = glimmer_native.acceptance(kind, document, dict(draft={}, generation=dict(rollback={}), target=target),
                                             1, 1, dict(actual_devices=["device"], body_completed=1))
         return self.publish(f"glimmer-{kind}-{{}}", receipt | dict(
             request=request, build_preparation=preparation(backend),
@@ -770,6 +774,71 @@ class GlimmerReleaseTests(unittest.TestCase):
                         release.verify_model_receipt(wrong, build, hw)
                 with self.assertRaises(ValueError):
                     release.verify_model_receipt(model | {"adapter": None if adapter else {}}, build, hw)
+
+    def test_mlx_q8_adapter_reference_parity_and_native_fidelity_are_separated(self):
+        # Checked-in release evidence preserves all 54 historical results while separating
+        # the 2 over-limit MLX Q8 + LoRA rows from the 52 native-fidelity modes.
+        with patch("scripts.ci.model_inference_proofs.repository_identity", return_value=dict(revision=SHA)):
+            report = gate.verify_release(SHA)
+        self.assertEqual(len(report["recorded"]), 54)
+        self.assertEqual(len(report["native_fidelity_recorded"]), 52)
+        self.assertEqual(report["reference_parity_only"],
+                         ["mlx mlx_q8 native-bf16kv adapter", "mlx mlx_q8 native-bf16kv draft adapter"])
+        self.assertNotIn("mlx mlx_q8 native-bf16kv adapter", report["native_fidelity_recorded"])
+        self.assertNotIn("mlx mlx_q8 native-bf16kv draft adapter", report["native_fidelity_recorded"])
+        self.assertIn("mlx mlx_q8 native-bf16kv", report["native_fidelity_recorded"])
+        self.assertIn("mlx mlx_q8 native-bf16kv draft", report["native_fidelity_recorded"])
+
+        # An over-limit native MLX Q8 + LoRA receipt cannot be advertised as native-fidelity.
+        github = self.published()
+        bf16_adapter = self.document["adapters"]["bf16"]["digest"]
+        for draft in (None, "bf16"):
+            identity = ("mlx", "mlx_q8", gate.ORIGINAL, draft, bf16_adapter)
+            entry = github.rows[identity]
+            link = github.component("adapter", identity, native_fidelity=False)
+            entry["proofs"]["adapter"] = link
+            if draft:
+                entry["proofs"]["draft"] = link
+            entry.pop("fidelity_status", None)
+            with self.subTest(draft=draft), self.assertRaisesRegex(ValueError, "cannot claim native-fidelity"):
+                github.verify(self.document)
+            entry["fidelity_status"] = gate.REFERENCE_PARITY_ONLY
+        result, _ = github.verify(self.document)
+        self.assertEqual(result["reference_parity_only"],
+                         ["mlx mlx_q8 native-bf16kv adapter", "mlx mlx_q8 native-bf16kv draft adapter"])
+        self.assertEqual(len(result["native_fidelity_recorded"]), 54)
+        self.assertEqual(len(result["recorded"]), 56)
+
+        # Upgrading an already-committed reference-parity-only row to native-fidelity
+        # re-verifies its receipt and refuses if native_fidelity is False.
+        committed = deepcopy(github.document)
+        upgraded = deepcopy(committed)
+        for entry in upgraded["qualifications"]:
+            if entry["build"] == "mlx_q8" and entry["adapter_digest"]:
+                entry["fidelity_status"] = gate.NATIVE_FIDELITY
+        with self.assertRaisesRegex(ValueError, "cannot claim native-fidelity"):
+            github.verify(committed, upgraded)
+
+        # Non-MLX-Q8-adapter rows cannot carry reference-parity-only, and unknown statuses are refused.
+        for bad_identity in (("mlx", "mlx_q8", gate.ORIGINAL, None, None),
+                             ("candle-cuda", "candle_q8", "w8a16-bf16kv", None, bf16_adapter)):
+            bad = deepcopy(github.document)
+            target = next(r for r in bad["qualifications"]
+                          if (r["backend"], r["build"], r["mode"], r["draft"], r["adapter_digest"]) == bad_identity)
+            target["fidelity_status"] = gate.REFERENCE_PARITY_ONLY
+            with self.assertRaisesRegex(ValueError, "applies only to MLX Q8 with an adapter"):
+                gate.validate(bad, self.assistants)
+        bad_status = deepcopy(github.document)
+        bad_status["qualifications"][0]["fidelity_status"] = "unknown"
+        with self.assertRaisesRegex(ValueError, "invalid Glimmer fidelity status"):
+            gate.validate(bad_status, self.assistants)
+
+        # Consumer selection refuses a reference-parity-only row.
+        rows, trainers, _ = gate.validate(github.document, self.assistants)
+        rows["mlx", "mlx_q8", gate.ORIGINAL, None, None] = dict(
+            rows["mlx", "mlx_q8", gate.ORIGINAL, None, None], fidelity_status=gate.REFERENCE_PARITY_ONLY)
+        with self.assertRaisesRegex(ValueError, "unqualified Glimmer consumer on mlx"):
+            release.consumer_rows(github.document, rows, trainers, "mlx")
 
 
 if __name__ == "__main__":
