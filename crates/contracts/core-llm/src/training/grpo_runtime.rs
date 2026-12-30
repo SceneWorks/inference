@@ -415,6 +415,10 @@ pub fn validate_grpo_job_spec(
         })
 }
 
+/// Checks rollout contents and permissions. Nano controllers must consume
+/// a live challenge with [`super::nemochonk::validate_fresh_grpo_group`] before
+/// any update. Static fixture validation confers no draw authority.
+///
 /// Fail-closed training admission of one [`RolloutInterchangeBundle`] against the job,
 /// active policy and trusted out-of-band permission authority.
 pub fn validate_grpo_job_and_bundle(
@@ -488,7 +492,7 @@ pub(crate) fn validate_grpo_job_and_bundle_structure(
         &expected_policy.base_config_sha256,
     )?;
     if expected_policy.base_family != job_base.family
-        || pol_base_repo != job_base.repo_id
+        || pol_base_repo != crate::adapter::normalize_model_id(&job_base.repo_id)
         || expected_policy.base_model_revision.trim() != job_base.revision
         || pol_base_cfg != job_base.config_sha256
     {
@@ -508,6 +512,9 @@ pub(crate) fn validate_grpo_job_and_bundle_structure(
     }
 
     let validated = bundle.validate(Some(expected_policy))?;
+    if job.base.family == super::TrainingBaseFamily::NemoChonkNano {
+        super::nemochonk::validate_group(job, bundle, grpo)?;
+    }
 
     for ep in &bundle.episodes {
         for turn in &ep.turns {
@@ -558,6 +565,13 @@ pub fn validate_grpo_resume_invariants(
 ) -> Result<(), TrainingContractError> {
     validate_grpo_job_spec(job)?;
     let initial_pv = require_non_empty("initial_policy_version", initial_policy_version)?;
+    if job.base.family == super::TrainingBaseFamily::NemoChonkNano
+        && initial_policy_version != "base"
+    {
+        return Err(TrainingContractError::InvalidJobSpec {
+            reason: "Nano resumes require the exact base policy version".into(),
+        });
+    }
     if bundle.state.step >= job.max_steps {
         return Err(TrainingContractError::InvalidJobSpec {
             reason: format!(

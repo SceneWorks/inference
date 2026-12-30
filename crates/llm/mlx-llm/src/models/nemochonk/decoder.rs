@@ -2,7 +2,7 @@
 //! A fork is a complete transaction boundary, including all FIR and GDP rows.
 
 use super::weights::Weights;
-use crate::primitives::{nn, stream_is_gpu};
+use crate::primitives::stream_is_gpu;
 use crate::{Error, Result};
 use core_llm::{nemochonk::*, CancelFlag};
 use mlx_rs::ops::{concatenate_axis, indexing::TryIndexOp};
@@ -176,12 +176,14 @@ fn join(mut parts: Vec<Array>) -> Result<Array> {
 }
 
 fn norm(x: &Array, weight: &Array) -> Result<Array> {
-    Ok(nn::rms_norm(
-        &x.as_dtype(Dtype::Float32)?,
-        &weight.as_dtype(Dtype::Float32)?,
-        RMS_NORM_EPS as f32,
-    )?
-    .as_dtype(Dtype::Bfloat16)?)
+    // Preserve the publisher's explicit FP32 normalization and scale order,
+    // including GDP's independent, learned scale vector for every value head.
+    use mlx_rs::ops::{add, mean_axis, multiply, rsqrt};
+    let x = x.as_dtype(Dtype::Float32)?;
+    let mean = mean_axis(multiply(&x, &x)?, -1, true)?;
+    let inverse = rsqrt(add(mean, Array::from_f32(RMS_NORM_EPS as f32))?)?;
+    let unit = multiply(x, inverse)?;
+    Ok(multiply(unit, weight.as_dtype(Dtype::Float32)?)?.as_dtype(Dtype::Bfloat16)?)
 }
 
 struct Block<'a> {

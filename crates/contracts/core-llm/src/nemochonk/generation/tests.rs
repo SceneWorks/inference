@@ -23,12 +23,51 @@ impl Session for Forced {
     }
 }
 
+fn test_generator() -> Generator {
+    let base = crate::TrainingBaseSpec::official_nemo_chonk_nano();
+    Generator::new(
+        byte_tokenizer(),
+        "nano",
+        "test",
+        crate::ObservedBasePolicy {
+            base_family: base.family,
+            base_model_repo: base.repo_id,
+            base_model_revision: base.revision,
+            base_config_sha256: base.config_sha256,
+            template: Some(crate::TemplateIdentity::official_nemo_chonk_nano()),
+        },
+    )
+}
+
+#[test]
+fn traces_bind_the_loaded_base_and_reject_foreign_templates_before_prefill() {
+    let mut req = request(1);
+    let mut template = crate::TemplateIdentity::official_nemo_chonk_nano();
+    req.policy_trace_context = Some(crate::PolicyTraceContext {
+        policy_version: Some("base".into()),
+        template: Some(template.clone()),
+        ..Default::default()
+    });
+    let output = run(&req, &[EOS], &mut |_| {}).unwrap().output;
+    let policy = output.policy_trace.unwrap().policy_identity.unwrap();
+    assert_eq!(policy.template, template);
+    assert_eq!(policy.policy_version, "base");
+    assert_eq!(policy.base_model_revision, crate::nemochonk::REVISION);
+    assert!(policy.adapter_digest.is_none());
+    template.renderer_revision.push('0');
+    req.policy_trace_context.as_mut().unwrap().template = Some(template);
+    assert!(matches!(
+        run(&req, &[], &mut |_| panic!("early event")),
+        Err(Error::InvalidRequest(_))
+    ));
+}
+
 fn run(
     req: &TextLlmRequest,
     ids: &[u32],
     events: &mut dyn FnMut(StreamEvent),
 ) -> Result<StrictTextLlmOutput> {
-    let generator = Generator::new(byte_tokenizer(), "nano", "test");
+    let generator = test_generator();
     let prompt = generator.prompt(req)?;
     generator.generate(Forced(ids.to_vec().into()), prompt, req, events)
 }
@@ -135,7 +174,7 @@ fn constrained_thought_cannot_open_tools_and_bypass_json() {
     assert_eq!(output.text, "{}");
     assert_eq!(output.policy_trace.unwrap().sampled_token_ids[1], END_THINK);
     req.stop = vec!["}".into()];
-    let generator = Generator::new(byte_tokenizer(), "nano", "test");
+    let generator = test_generator();
     assert!(matches!(generator.prompt(&req), Err(Error::Unsupported(_))));
 }
 

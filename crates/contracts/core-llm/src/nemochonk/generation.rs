@@ -26,10 +26,16 @@ pub struct Generator {
     pub descriptor: TextLlmDescriptor,
     tokenizer: Tekken,
     table: ConstraintDecodeTable,
+    observed: crate::ObservedBasePolicy,
 }
 
 impl Generator {
-    pub fn new(tokenizer: Tekken, id: &str, backend: &str) -> Self {
+    pub fn new(
+        tokenizer: Tekken,
+        id: &str,
+        backend: &str,
+        observed: crate::ObservedBasePolicy,
+    ) -> Self {
         let table = tokenizer.constraint_decode_table();
         Self {
             descriptor: TextLlmDescriptor {
@@ -40,11 +46,28 @@ impl Generator {
             },
             tokenizer,
             table,
+            observed,
         }
+    }
+
+    fn policy(&self, req: &TextLlmRequest) -> Result<Option<crate::PolicyIdentity>> {
+        if !req.capture_policy_trace {
+            return Ok(None);
+        }
+        let ctx = req.policy_trace_context.as_ref();
+        self.observed
+            .to_policy_identity(
+                ctx.and_then(|c| c.policy_version.as_deref()),
+                None,
+                ctx.and_then(|c| c.template.as_ref()),
+            )
+            .map(Some)
+            .ok_or_else(|| Error::InvalidRequest("Nano trace conflicts with loaded policy".into()))
     }
 
     pub fn prompt(&self, req: &TextLlmRequest) -> Result<Prompt> {
         req.cancel.check()?;
+        self.policy(req)?;
         // A textual stop may bisect a UTF-8 JSON value or its required final brace.
         // The constrained automaton owns termination for these turns.
         if req.constraint.is_some() && req.stop.iter().any(|stop| !stop.is_empty()) {
@@ -62,6 +85,7 @@ impl Generator {
         req: &TextLlmRequest,
         events: &mut dyn FnMut(StreamEvent),
     ) -> Result<StrictTextLlmOutput> {
+        let policy_identity = self.policy(req)?;
         let mut history: Vec<i32> = prompt.ids.iter().map(|&id| id as i32).collect();
         let mut sampled = Vec::new();
         let mut logprobs = Vec::new();
@@ -192,7 +216,7 @@ impl Generator {
                     .as_ref()
                     .map(crate::Constraint::digest_sha256),
             ),
-            policy_identity: None,
+            policy_identity,
             trace_context: req.policy_trace_context.clone(),
             finish_reason: finish,
         });

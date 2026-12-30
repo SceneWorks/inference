@@ -9,9 +9,10 @@ use core_llm::{
     nemochonk::{HEAD_DIM, INDEX_HEADS, INDEX_HEAD_DIM, INDEX_TOP_K, NUM_HEADS},
     CancelFlag,
 };
+use mlx_layers::attention::AttentionOp;
 use mlx_rs::ops::{
     argsort_axis, concatenate_axis, ge, indexing::TryIndexOp, matmul, maximum, multiply, r#where,
-    softmax_axis, sum_axis,
+    sum_axis,
 };
 use mlx_rs::{Array, Dtype};
 
@@ -96,9 +97,7 @@ impl Block<'_> {
             let end = (start + tile).min(rows);
             let n = end - start;
             let prefix = offset + end;
-            let q = query
-                .try_index((start..end, .., ..))?
-                .as_dtype(Dtype::Float32)?;
+            let q = query.try_index((start..end, .., ..))?;
             let sparse = prefix > LIMIT;
             let capture = recorder.wants_indices(index, start, end);
             let selection = if sparse || capture {
@@ -129,15 +128,11 @@ impl Block<'_> {
                     causal_mask(offset + start, n)?,
                 )
             };
-            let scores = multiply(
-                matmul(q, kt.as_dtype(Dtype::Float32)?)?,
-                Array::from_f32(1. / (D as f32).sqrt()),
-            )?;
-            let masked = mask(&scores, &invalid.expand_dims(1)?)?;
-            let probs = softmax_axis(&masked, -1, true)?.as_dtype(Dtype::Bfloat16)?;
-            let mixed = matmul(&probs, &vt)?.reshape(&[n, H * D])?;
+            let mixed =
+                AttentionOp::attend_gathered_rows(&q, &kt, &vt, &invalid, 1. / (D as f32).sqrt())?
+                    .reshape(&[n, H * D])?;
             // Release scores, gathered rows and sort workspace before the next tile.
-            mixed.eval()?;
+            mlx_layers::exec_policy::materialize(&mixed)?;
             outputs.push(mixed);
             start = end;
         }

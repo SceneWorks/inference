@@ -15,6 +15,28 @@ fn turn(backend: Backend) -> Request {
 }
 
 #[test]
+fn metal_budgets_the_widest_text_projection_even_for_a_single_turn() {
+    let mut prompt = turn(Backend::Mlx);
+    prompt.prompt_tokens = 128;
+    prompt.max_new_tokens = 1;
+    let worst = Config::parse(include_bytes!("../config/params.json"))
+        .unwrap()
+        .tensors()
+        .into_iter()
+        .filter(|(key, spec)| {
+            key.starts_with("layers.") && key.ends_with(".weight") && spec.dtype == "BF16"
+        })
+        .map(|(_, spec)| spec.shape.iter().product::<usize>())
+        .max()
+        .unwrap();
+    assert_eq!(worst, HIDDEN_SIZE * INTERMEDIATE_SIZE);
+    let widened = (4 * (worst + 128 * (HIDDEN_SIZE + INTERMEDIATE_SIZE))) as u64;
+    let plan = prompt.plan().unwrap();
+    assert!(plan.workspace_bytes >= widened);
+    assert!(prompt.admit(plan.required_bytes - widened).is_err());
+}
+
+#[test]
 fn pinned_physical_weights_and_staging_precede_upload() {
     let payload: u64 = super::super::snapshot::manifest()
         .shards
