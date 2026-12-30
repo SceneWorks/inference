@@ -12,6 +12,13 @@ Pillow 13.0.0, OpenCV headless 5.1.0.95 and NumPy 2.6.0. From this folder run
 `python generate_chat.py "$SNAPSHOT" --check` against the local snapshot and
 `python generate_math.py --check`. Omit `--check` to regenerate.
 
+From the repository root, verify the shared renderer against all pinned IDs
+with the local vocabulary.
+
+```sh
+NEMOCHONK_TEKKEN="$SNAPSHOT/tekken.json" cargo test --locked -p core-llm --lib publisher_chat_goldens -- --ignored
+```
+
 The publisher's `vllm/tokenizers/mistral.py` passes effort through to Mistral
 Common. The pinned V15 renderer encodes High for omission and null. Tools
 and results follow call order, even when the caller returned results in
