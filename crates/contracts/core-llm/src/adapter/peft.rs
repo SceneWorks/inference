@@ -6,6 +6,7 @@ pub(crate) enum Family {
     QwenDense,
     Qwen4,
     Glimmer,
+    NemoChonk,
 }
 
 impl Family {
@@ -24,6 +25,9 @@ impl Family {
 
 pub(crate) trait Projection: Copy + Ord {
     fn peft_suffix(self) -> &'static str;
+    fn module_path(self, layer: usize, stem: &str) -> String {
+        module_path(layer, stem)
+    }
     fn short_name(self) -> &'static str {
         self.peft_suffix().rsplit('.').next().unwrap()
     }
