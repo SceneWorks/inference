@@ -4,10 +4,17 @@
 //! prediction; the remaining steps run on that region's crop, which is pasted back into the source.
 //! With no region, or one that covers too much of the frame, the same trajectory simply continues on
 //! the whole frame and is read once more; failing that too, the result is the ordinary edit.
+//!
+//! Memory: the ordinary edit's estimate covers this one. Its references are encoded and its result is
+//! decoded at the whole frame while the transformer is loaded; the reads and the region's references
+//! repeat that work, one at a time, at the same size or smaller, and [`decode_tile`] keeps the
+//! ordinary edit's tiling. What a region keeps besides is its latents and its references' embedded
+//! tokens.
 
 use std::cell::{Cell, RefCell};
 
 use candle_gen::candle_core::{DType, Tensor};
+use candle_gen::codecs::wan_causal3d::QWEN_DECODE_TILE_ABOVE_PX;
 use candle_gen::gen_core::imageops::resize_bicubic_u8;
 use candle_gen::gen_core::sampling::{
     canonical_solver_or_euler, step_index_for_eval, ModelSampling, SolverRunState,
@@ -62,6 +69,13 @@ struct ActiveRegion<C> {
     source: Image,
     conditioning: C,
     read_after_steps: usize,
+}
+
+/// The tile (edge, overlap) every decode of a region edit uses. The codec picks its default tiling from
+/// the picture it is given, so a crop of a tiled frame would otherwise decode in one piece and need
+/// more memory than the frame.
+pub(crate) fn decode_tile((width, height): (u32, u32)) -> Option<(u32, u32)> {
+    (width.max(height) as usize > QWEN_DECODE_TILE_ABOVE_PX).then_some((512, 128))
 }
 
 /// The step to read the region after, or why this edit runs whole-frame from the start.

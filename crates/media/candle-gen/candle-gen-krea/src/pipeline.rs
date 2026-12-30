@@ -3131,7 +3131,7 @@ fn render_edit_from_context(
                                     heavy.vae.as_ref(),
                                     None,
                                     latent,
-                                    None,
+                                    crate::edit_region::decode_tile((req.width, req.height)),
                                     Some(&req.cancel),
                                 )?)
                             },

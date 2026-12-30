@@ -3,6 +3,11 @@
 //! prediction; the remaining steps run on that region's crop, which is pasted back into the source.
 //! With no region, or one that covers too much of the frame, the same trajectory simply continues on
 //! the whole frame and is read once more; failing that too, the result is the ordinary edit.
+//!
+//! Memory: the ordinary edit's estimate covers this one. Its references are encoded and its result is
+//! decoded at the whole frame while the transformer is loaded; the reads and the region's references
+//! repeat that work, one at a time, at the same size or smaller and with the same decode tiling. What
+//! a region keeps besides is its latents and its references' embedded tokens.
 
 use std::cell::{Cell, RefCell};
 

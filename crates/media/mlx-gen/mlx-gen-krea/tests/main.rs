@@ -51,6 +51,9 @@ mod dit_real_weights;
 #[path = "e2e_real_weights.rs"]
 mod e2e_real_weights;
 
+#[path = "edit_region_memory_real_weights.rs"]
+mod edit_region_memory_real_weights;
+
 #[path = "img2img_spike_real_weights.rs"]
 mod img2img_spike_real_weights;
 
