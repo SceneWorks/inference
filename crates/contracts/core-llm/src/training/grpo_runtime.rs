@@ -14,7 +14,9 @@ use crate::adapter::SafetensorsDType;
 use super::checkpoint::{
     ensure_disjoint_artifact_dirs, CommittedResumeReceipt, PolicyResumeState, ValidatedResumeBundle,
 };
-use super::grpo::{validate_grpo_group, GrpoGroupConfig, GrpoGroupEligibility};
+use super::grpo::{
+    validate_grpo_group, GrpoGroupConfig, GrpoGroupEligibility, GrpoNumericalGuardActivations,
+};
 use super::interchange::{
     DataPermissionBinding, DatasetSplitKind, EpisodeOutcomeKind, PolicyIdentity, RewardRecord,
     RolloutInterchangeBundle, SamplingSupportKind, TaskIdentity, TrainingDestinationKind,
@@ -202,6 +204,8 @@ pub struct GrpoGroupStepRecord {
     pub clipped_grad_norm: f64,
     pub trainable_tokens: u64,
     pub rng_draw_counter: u64,
+    #[serde(default)]
+    pub numerical_guard_activations: GrpoNumericalGuardActivations,
 }
 
 /// Sampling provenance aggregated across all admitted GRPO groups in one run.
@@ -1972,14 +1976,415 @@ mod tests {
         assert!((ref_filt[0] - f64::from(flp0)).abs() < 1e-6);
         assert!((ref_filt[1] - f64::from(flp1)).abs() < 1e-6);
 
-        // Case C: Off-policy fallback when token falls outside current top_k cut stays finite <= 0
+        // Case C: Out-of-support token receives exact zero probability (-inf logprob) without
+        // silent insertion into the filtered support.
         let out_of_cut = compute_grpo_reference_token_logprobs_f64(
             &[&row0[..]],
             &[5], // lowest logit (-1.2), outside top_k = 1
             &sup_top1,
         )
         .unwrap();
-        assert!(out_of_cut[0].is_finite() && out_of_cut[0] < 0.0);
+        assert_eq!(out_of_cut[0], f64::NEG_INFINITY);
+        assert_eq!(out_of_cut[0].exp(), 0.0);
+    }
+
+    /// Independent exact top-k + nucleus sampler in pure f64 (does not share implementation with
+    /// `core-llm::training::sampling`). Returns exact probabilities (`0.0` outside support).
+    fn independent_exact_filtered_probs(
+        logits: &[f32],
+        temp: f64,
+        top_k: usize,
+        top_p: f64,
+    ) -> Vec<f64> {
+        let max_z = logits
+            .iter()
+            .copied()
+            .map(f64::from)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let mut items: Vec<(usize, f64)> = logits
+            .iter()
+            .enumerate()
+            .map(|(i, &z)| (i, ((f64::from(z) - max_z) / temp).exp()))
+            .collect();
+        items.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        if top_k > 0 && top_k < items.len() {
+            items.truncate(top_k);
+        }
+        if top_p < 1.0 {
+            let total: f64 = items.iter().map(|x| x.1).sum();
+            let threshold = top_p * total;
+            let mut cum = 0.0;
+            let mut keep = 0usize;
+            for &(_, w) in &items {
+                cum += w;
+                keep += 1;
+                if cum >= threshold {
+                    break;
+                }
+            }
+            items.truncate(keep.max(1));
+        }
+        let sum_w: f64 = items.iter().map(|x| x.1).sum();
+        let mut probs = vec![0.0f64; logits.len()];
+        for (idx, w) in items {
+            probs[idx] = w / sum_w;
+        }
+        probs
+    }
+
+    fn independent_exact_draw(probs: &[f64], u: f64) -> (u32, f64) {
+        let mut cum = 0.0;
+        let mut last_pos = 0usize;
+        for (i, &p) in probs.iter().enumerate() {
+            if p > 0.0 {
+                last_pos = i;
+                cum += p;
+                if cum > u {
+                    return (i as u32, p.ln());
+                }
+            }
+        }
+        (last_pos as u32, probs[last_pos].ln())
+    }
+
+    #[test]
+    fn grpo_ac1_sampler_faithful_replay_cutoff_ties_temperature_masks_and_beta_zero() {
+        use crate::request::Sampling;
+        use crate::training::{
+            build_grpo_filtered_support_plan, grpo_sequence_loss, processed_log_probs_f64,
+            sample_processed_with_logprob, GrpoLossParams,
+        };
+
+        // 1) Replay of [1, 0, -0.1] with k=2 assigns zero probability to token 2 and never
+        //    silently inserts token 2 into the filtered support plan.
+        let row_k2 = [1.0f32, 0.0, -0.1];
+        let s_k2 = Sampling {
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 2,
+            repetition_penalty: 1.0,
+            repetition_context: 0,
+            presence_penalty: 0.0,
+            presence_penalty_generated_only: true,
+        };
+        let sup_k2 = SamplingSupport::from_sampling(&s_k2, None);
+        let plan_k2 = build_grpo_filtered_support_plan(&[&row_k2[..]], &[2], &sup_k2)
+            .unwrap()
+            .expect("k=2 requires filtered plan");
+        assert_eq!(plan_k2.in_support, vec![false]);
+        assert_eq!(plan_k2.indices_u32, vec![0, 1]);
+        let exact_k2 = independent_exact_filtered_probs(&row_k2, 1.0, 2, 1.0);
+        assert_eq!(exact_k2[2], 0.0);
+        let replayed_k2 = compute_grpo_reference_token_logprobs_f64(
+            &[&row_k2[..], &row_k2[..], &row_k2[..]],
+            &[0, 1, 2],
+            &sup_k2,
+        )
+        .unwrap();
+        assert!((replayed_k2[0].exp() - exact_k2[0]).abs() < 1e-12);
+        assert!((replayed_k2[1].exp() - exact_k2[1]).abs() < 1e-12);
+        assert_eq!(replayed_k2[2], f64::NEG_INFINITY);
+        assert_eq!(replayed_k2[2].exp(), 0.0);
+        let proc_k2 = processed_log_probs_f64(&row_k2, &[], &s_k2, 0, None).unwrap();
+        assert_eq!(proc_k2[2], f64::NEG_INFINITY);
+
+        // 2) Ties at top-k and nucleus boundaries keep lowest indices and assign zero outside.
+        let tie_logits = [1.0f32, 1.0, 1.0, 0.5];
+        let exact_tie_k2 = independent_exact_filtered_probs(&tie_logits, 1.0, 2, 1.0);
+        let replayed_tie_k2 = compute_grpo_reference_token_logprobs_f64(
+            &[&tie_logits[..]; 4],
+            &[0, 1, 2, 3],
+            &sup_k2,
+        )
+        .unwrap();
+        for tok in 0..4 {
+            assert!((replayed_tie_k2[tok].exp() - exact_tie_k2[tok]).abs() < 1e-12);
+        }
+        assert_eq!(replayed_tie_k2[2], f64::NEG_INFINITY);
+        assert_eq!(replayed_tie_k2[3], f64::NEG_INFINITY);
+
+        let nuc_tie = [0.0f32, 0.0, 0.0, 0.0];
+        let s_nuc = Sampling {
+            temperature: 1.0,
+            top_p: 0.5,
+            top_k: 0,
+            ..s_k2
+        };
+        let sup_nuc = SamplingSupport::from_sampling(&s_nuc, None);
+        let exact_nuc = independent_exact_filtered_probs(&nuc_tie, 1.0, 0, 0.5);
+        let replayed_nuc =
+            compute_grpo_reference_token_logprobs_f64(&[&nuc_tie[..]; 4], &[0, 1, 2, 3], &sup_nuc)
+                .unwrap();
+        for tok in 0..4 {
+            assert!((replayed_nuc[tok].exp() - exact_nuc[tok]).abs() < 1e-12);
+        }
+        assert_eq!(replayed_nuc[2], f64::NEG_INFINITY);
+        assert_eq!(replayed_nuc[3], f64::NEG_INFINITY);
+
+        // 3) Temperature shifts nucleus support; replay tracks exact sampler at both temperatures.
+        let temp_logits = [2.0f32, 1.0, 0.0, -1.0];
+        for temp in [0.5f32, 2.0f32] {
+            let s_t = Sampling {
+                temperature: temp,
+                top_p: 0.85,
+                top_k: 0,
+                ..s_k2
+            };
+            let sup_t = SamplingSupport::from_sampling(&s_t, None);
+            let exact_t = independent_exact_filtered_probs(&temp_logits, f64::from(temp), 0, 0.85);
+            let replayed_t = compute_grpo_reference_token_logprobs_f64(
+                &[&temp_logits[..]; 4],
+                &[0, 1, 2, 3],
+                &sup_t,
+            )
+            .unwrap();
+            for tok in 0..4 {
+                assert!(
+                    (replayed_t[tok].exp() - exact_t[tok]).abs() < 1e-12,
+                    "temp={temp}, tok={tok}"
+                );
+            }
+        }
+
+        // 4) Different policy and frozen-reference supports, fresh draws, masks, refusal on
+        //    required zero-support action, and non-blocking unused reference at beta == 0.
+        let behavior_logits = [1.4f32, 0.9, -0.5, -1.2]; // k=2 keeps {0, 1}
+        let current_logits = [1.1f32, 1.0, -0.2, -1.5]; // k=2 keeps {0, 1}
+        let ref_logits = [1.3f32, -0.8, 0.7, -1.0]; // k=2 keeps {0, 2} -> token 1 is zero-support!
+        let exact_beh = independent_exact_filtered_probs(&behavior_logits, 1.0, 2, 1.0);
+        let exact_cur = independent_exact_filtered_probs(&current_logits, 1.0, 2, 1.0);
+        let exact_ref = independent_exact_filtered_probs(&ref_logits, 1.0, 2, 1.0);
+        assert!(exact_beh[1] > 0.0 && exact_cur[1] > 0.0 && exact_ref[1] == 0.0);
+
+        // Fresh draws match independent exact sampler across multiple uniforms.
+        for u in [0.05f32, 0.37, 0.68, 0.93] {
+            let (tok_ref, lp_ref) = independent_exact_draw(&exact_beh, f64::from(u));
+            let (tok_got, lp_got) =
+                sample_processed_with_logprob(&behavior_logits, &[], &s_k2, 0, None, || u).unwrap();
+            assert_eq!(tok_got, tok_ref);
+            assert!((f64::from(lp_got) - lp_ref).abs() < 1e-6);
+            let cur_lp = compute_grpo_reference_token_logprobs_f64(
+                &[&current_logits[..]],
+                &[tok_got],
+                &sup_k2,
+            )
+            .unwrap()[0];
+            let ref_lp =
+                compute_grpo_reference_token_logprobs_f64(&[&ref_logits[..]], &[tok_got], &sup_k2)
+                    .unwrap()[0];
+            assert!((cur_lp.exp() - exact_cur[tok_got as usize]).abs() < 1e-12);
+            assert!((ref_lp.exp() - exact_ref[tok_got as usize]).abs() < 1e-12);
+        }
+
+        // Token 1 is in behavior/current support, zero-support in reference.
+        let beh_lps = compute_grpo_reference_token_logprobs_f64(
+            &[&behavior_logits[..], &behavior_logits[..]],
+            &[0, 1],
+            &sup_k2,
+        )
+        .unwrap();
+        let cur_lps = compute_grpo_reference_token_logprobs_f64(
+            &[&current_logits[..], &current_logits[..]],
+            &[0, 1],
+            &sup_k2,
+        )
+        .unwrap();
+        let ref_lps = compute_grpo_reference_token_logprobs_f64(
+            &[&ref_logits[..], &ref_logits[..]],
+            &[0, 1],
+            &sup_k2,
+        )
+        .unwrap();
+        assert_eq!(ref_lps[1], f64::NEG_INFINITY);
+
+        // Required zero-support reference action refuses when kl_beta > 0.
+        let err_ref = grpo_sequence_loss(
+            &cur_lps,
+            &beh_lps,
+            Some(&ref_lps),
+            &[1, 1],
+            1.0,
+            GrpoLossParams {
+                clip_eps_low: 0.2,
+                clip_eps_high: 0.2,
+                kl_beta: 0.05,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_ref,
+            TrainingContractError::GrpoZeroSupportAction {
+                ref distribution,
+                step: 1,
+                ..
+            } if distribution == "reference"
+        ));
+
+        // Unused reference at beta == 0 does NOT block the eligible action even when ref_lps[1] == -inf.
+        let ok_beta0 = grpo_sequence_loss(
+            &cur_lps,
+            &beh_lps,
+            Some(&ref_lps),
+            &[1, 1],
+            1.0,
+            GrpoLossParams {
+                clip_eps_low: 0.2,
+                clip_eps_high: 0.2,
+                kl_beta: 0.0,
+            },
+        )
+        .unwrap();
+        assert_eq!(ok_beta0.mean_kl, 0.0);
+        assert_eq!(ok_beta0.trainable_tokens, 2);
+
+        // Masked-out zero-support action (mask == 0 on step 1) does NOT refuse even with kl_beta > 0.
+        let ok_masked = grpo_sequence_loss(
+            &[cur_lps[0], f64::NEG_INFINITY],
+            &[beh_lps[0], f64::NEG_INFINITY],
+            Some(&[ref_lps[0], f64::NEG_INFINITY]),
+            &[1, 0],
+            1.0,
+            GrpoLossParams {
+                clip_eps_low: 0.2,
+                clip_eps_high: 0.2,
+                kl_beta: 0.05,
+            },
+        )
+        .unwrap();
+        assert_eq!(ok_masked.trainable_tokens, 1);
+        assert!(ok_masked.total_loss.is_finite());
+
+        // Required zero-support current policy action refuses with specific reason.
+        let cur_zero =
+            compute_grpo_reference_token_logprobs_f64(&[&row_k2[..]], &[2], &sup_k2).unwrap();
+        let err_cur = grpo_reference_group_loss_f64(
+            &[GrpoTurnReferenceInput {
+                advantage: 1.0,
+                current_logprobs: &cur_zero,
+                behavior_logprobs: &[-1.0],
+                ref_logprobs: None,
+                sampled_action_mask: &[1],
+            }],
+            &GrpoSpec {
+                group_size: 2,
+                clip_eps_low: 0.2,
+                clip_eps_high: 0.2,
+                kl_beta: 0.0,
+                reward_std_eps: 1e-8,
+                allow_budget_exhausted: false,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_cur,
+            TrainingContractError::GrpoZeroSupportAction {
+                ref distribution,
+                step: 0,
+                ..
+            } if distribution == "current"
+        ));
+    }
+
+    #[test]
+    fn grpo_ac2_numerical_guard_contract_values_derivatives_and_visible_counts() {
+        use crate::training::{
+            clipped_surrogate_token_objective, grpo_sequence_loss, guard_grpo_log_delta,
+            kl_penalty_approx_guarded, GrpoLossParams, GrpoNumericalGuardActivations,
+            GRPO_LOG_RATIO_CLAMP,
+        };
+
+        // Direct guard boundary check at ±20 and beyond (±25).
+        let g_neg25 = guard_grpo_log_delta(-25.0).unwrap();
+        assert!(
+            g_neg25.activated
+                && g_neg25.guarded_delta == -GRPO_LOG_RATIO_CLAMP
+                && g_neg25.derivative == 0.0
+        );
+        let g_neg20 = guard_grpo_log_delta(-20.0).unwrap();
+        assert!(
+            !g_neg20.activated
+                && g_neg20.guarded_delta == -GRPO_LOG_RATIO_CLAMP
+                && g_neg20.derivative == 1.0
+        );
+        let g_pos20 = guard_grpo_log_delta(20.0).unwrap();
+        assert!(
+            !g_pos20.activated
+                && g_pos20.guarded_delta == GRPO_LOG_RATIO_CLAMP
+                && g_pos20.derivative == 1.0
+        );
+        let g_pos25 = guard_grpo_log_delta(25.0).unwrap();
+        assert!(
+            g_pos25.activated
+                && g_pos25.guarded_delta == GRPO_LOG_RATIO_CLAMP
+                && g_pos25.derivative == 0.0
+        );
+
+        // Unclipped negative advantage at +20 (unguarded derivative) vs +25 (guarded derivative == 0).
+        let tok_pos20 = clipped_surrogate_token_objective(-0.5, -20.5, -1.25, 0.2, 0.35).unwrap();
+        assert!(!tok_pos20.log_ratio_guard_activated);
+        assert!(!tok_pos20.was_clipped);
+        assert!((tok_pos20.ratio - 20.0f64.exp()).abs() / 20.0f64.exp() < 1e-12);
+        assert!(
+            (tok_pos20.d_loss_d_current_logprob - (1.25 * 20.0f64.exp())).abs()
+                / (1.25 * 20.0f64.exp())
+                < 1e-12
+        );
+
+        let tok_pos25 = clipped_surrogate_token_objective(-0.5, -25.5, -1.25, 0.2, 0.35).unwrap();
+        assert!(tok_pos25.log_ratio_guard_activated);
+        assert!(!tok_pos25.was_clipped);
+        assert!((tok_pos25.ratio - 20.0f64.exp()).abs() / 20.0f64.exp() < 1e-12);
+        assert_eq!(tok_pos25.d_loss_d_current_logprob, 0.0);
+
+        // Unclipped positive advantage at -20 vs -25.
+        let tok_neg20 = clipped_surrogate_token_objective(-20.5, -0.5, 1.5, 0.2, 0.35).unwrap();
+        assert!(!tok_neg20.log_ratio_guard_activated);
+        assert!(!tok_neg20.was_clipped);
+        assert!((tok_neg20.d_loss_d_current_logprob - (-1.5 * (-20.0f64).exp())).abs() < 1e-18);
+
+        let tok_neg25 = clipped_surrogate_token_objective(-25.5, -0.5, 1.5, 0.2, 0.35).unwrap();
+        assert!(tok_neg25.log_ratio_guard_activated);
+        assert!(!tok_neg25.was_clipped);
+        assert_eq!(tok_neg25.d_loss_d_current_logprob, 0.0);
+
+        // k3 KL at ±20 vs ±25.
+        let kl_pos20 = kl_penalty_approx_guarded(-20.5, -0.5).unwrap();
+        assert!(!kl_pos20.guard_activated);
+        assert!(
+            (kl_pos20.d_kl_d_current_logprob - (1.0 - 20.0f64.exp())).abs() / 20.0f64.exp() < 1e-12
+        );
+        let kl_pos25 = kl_penalty_approx_guarded(-25.5, -0.5).unwrap();
+        assert!(kl_pos25.guard_activated);
+        assert_eq!(kl_pos25.d_kl_d_current_logprob, 0.0);
+        let kl_neg20 = kl_penalty_approx_guarded(-0.5, -20.5).unwrap();
+        assert!(!kl_neg20.guard_activated);
+        assert!((kl_neg20.d_kl_d_current_logprob - (1.0 - (-20.0f64).exp())).abs() < 1e-12);
+        let kl_neg25 = kl_penalty_approx_guarded(-0.5, -25.5).unwrap();
+        assert!(kl_neg25.guard_activated);
+        assert_eq!(kl_neg25.d_kl_d_current_logprob, 0.0);
+
+        // Visible activation counts in grpo_sequence_loss ignore masked-out steps.
+        let summary = grpo_sequence_loss(
+            &[-0.5, -0.5, -25.5, -0.5],
+            &[-25.5, -20.5, -0.5, -30.5],
+            Some(&[-25.5, -20.5, -0.5, -30.5]),
+            &[1, 1, 1, 0], // step 3 is masked out; steps 0 and 2 activate both ratio & KL guards
+            1.0,
+            GrpoLossParams {
+                clip_eps_low: 0.2,
+                clip_eps_high: 0.35,
+                kl_beta: 0.05,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            summary.numerical_guard_activations,
+            GrpoNumericalGuardActivations {
+                log_ratio: 2,
+                kl_delta: 2,
+            }
+        );
+        assert_eq!(summary.numerical_guard_activations.total(), 4);
     }
 
     #[test]

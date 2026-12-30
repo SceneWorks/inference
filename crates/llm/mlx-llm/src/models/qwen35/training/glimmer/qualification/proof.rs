@@ -701,6 +701,7 @@ fn glimmer_training_only_accepts_one_live_update_after_optional_flat_groups() {
         clipped_grad_norm: 1.,
         trainable_tokens: 10,
         rng_draw_counter: 4,
+        numerical_guard_activations: Default::default(),
     };
     let valid = |records: &[_]| valid_step(records, 2, "p1", "p2");
     assert!(valid(std::slice::from_ref(&update)));

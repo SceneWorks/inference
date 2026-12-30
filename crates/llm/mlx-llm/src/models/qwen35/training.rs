@@ -42,8 +42,9 @@ use core_llm::model_config::Architecture;
 use core_llm::qwen4::{is_table_tensor, weight_shards, Qwen4Moe};
 use core_llm::training::{
     build_grpo_filtered_support_plan, grpo_logprob_temperature, grpo_support_requires_filtering,
-    validate_grpo_sampling_support, LoraTrainingSpec, NativeTrainingJobSpec, PeftTensorPayload,
-    SamplingSupport, TrainingBaseFamily, TrainingContractError,
+    validate_grpo_sampling_support, GrpoNumericalGuardActivations, LoraTrainingSpec,
+    NativeTrainingJobSpec, PeftTensorPayload, SamplingSupport, TrainingBaseFamily,
+    TrainingContractError,
 };
 use half::{bf16, f16};
 use mlx_layers::exec_policy::MlxExecPolicy;
@@ -1829,7 +1830,18 @@ trait NativeSession {
                 MlxExecPolicy::new()
                     .materialize(&picked_c)
                     .map_err(Error::from)?;
-                out.extend_from_slice(picked_c.as_slice::<f32>());
+                let picked_slice = picked_c.as_slice::<f32>();
+                if let Some(plan) = &filtered {
+                    for (i, &lp) in picked_slice.iter().enumerate() {
+                        if plan.in_support[i] {
+                            out.push(lp);
+                        } else {
+                            out.push(f32::NEG_INFINITY);
+                        }
+                    }
+                } else {
+                    out.extend_from_slice(picked_slice);
+                }
             }
         }
         Ok(())
@@ -1905,11 +1917,15 @@ trait NativeSession {
                     breakdown.policy_loss_sum,
                     breakdown.kl_sum,
                     breakdown.clipped_count,
+                    breakdown.log_ratio_guard_count,
+                    breakdown.kl_guard_count,
                 ])
             },
             std::slice::from_ref(shared_logits.unwrap_or(h_chunk)),
             &[
                 Array::from_f32(1.0),
+                Array::from_f32(0.0),
+                Array::from_f32(0.0),
                 Array::from_f32(0.0),
                 Array::from_f32(0.0),
                 Array::from_f32(0.0),
@@ -1920,18 +1936,36 @@ trait NativeSession {
         let chunk_pol = &values[1];
         let chunk_kl = &values[2];
         let chunk_clip = &values[3];
+        let chunk_ratio_guard = &values[4];
+        let chunk_kl_guard = &values[5];
         let chunk_grad = grads.into_iter().next().ok_or_else(|| {
             QwenTrainingError::Backend(Error::Msg(
                 "GRPO chunked tail vjp returned no cotangent".into(),
             ))
         })?;
         MlxExecPolicy::new()
-            .materialize_all([chunk_loss, chunk_pol, chunk_kl, chunk_clip, &chunk_grad])
+            .materialize_all([
+                chunk_loss,
+                chunk_pol,
+                chunk_kl,
+                chunk_clip,
+                chunk_ratio_guard,
+                chunk_kl_guard,
+                &chunk_grad,
+            ])
             .map_err(Error::from)?;
         output.total_loss_contrib += f64::from(chunk_loss.item::<f32>());
         output.policy_loss_sum += f64::from(chunk_pol.item::<f32>());
         output.kl_sum += f64::from(chunk_kl.item::<f32>());
         output.clipped_tokens += chunk_clip.item::<f32>().round().max(0.0) as usize;
+        output.numerical_guard_activations.log_ratio = output
+            .numerical_guard_activations
+            .log_ratio
+            .saturating_add(chunk_ratio_guard.item::<f32>().round().max(0.0) as usize);
+        output.numerical_guard_activations.kl_delta = output
+            .numerical_guard_activations
+            .kl_delta
+            .saturating_add(chunk_kl_guard.item::<f32>().round().max(0.0) as usize);
         Ok(chunk_grad)
     }
 
@@ -2194,6 +2228,7 @@ pub struct MlxGrpoFilteredSupport {
     pub indices: Array,
     pub valid_mask: Array,
     pub target_slots: Array,
+    pub in_support: Vec<bool>,
 }
 
 impl MlxGrpoFilteredSupport {
@@ -2238,6 +2273,7 @@ impl MlxGrpoFilteredSupport {
             indices: Array::from_slice(&plan.indices_i32, &[b as i32, g as i32, k_max]),
             valid_mask: Array::from_slice(&plan.valid_mask, &[b as i32, g as i32, k_max]),
             target_slots: Array::from_slice(&plan.target_slots_i32, &[b as i32, g as i32, 1]),
+            in_support: plan.in_support,
         }))
     }
 }
@@ -2290,6 +2326,7 @@ pub(crate) struct MlxGrpoTurnOutput {
     pub policy_loss_sum: f64,
     pub kl_sum: f64,
     pub clipped_tokens: usize,
+    pub numerical_guard_activations: GrpoNumericalGuardActivations,
 }
 
 /// Differentiable tensor breakdown of one GRPO chunk's clipped surrogate + Schulman k3 KL loss.
@@ -2298,9 +2335,34 @@ pub struct MlxGrpoLossTensors {
     pub policy_loss_sum: Array,
     pub kl_sum: Array,
     pub clipped_count: Array,
+    pub log_ratio_guard_count: Array,
+    pub kl_guard_count: Array,
     /// Exact graph intermediates for the independent, manual arithmetic comparison.
     #[cfg(all(test, feature = "model-inference-proof"))]
     probe: (Array, Array, Array),
+}
+
+/// Pure-graph implementation of the single canonical `core_llm::training::guard_grpo_log_delta`
+/// contract:
+/// - `|delta| <= GRPO_LOG_RATIO_CLAMP`: identity (`derivative = 1.0`, `activated = 0.0`)
+/// - `|delta| > GRPO_LOG_RATIO_CLAMP`: detached `±GRPO_LOG_RATIO_CLAMP` (`derivative = 0.0`,
+///   `activated = 1.0`)
+fn mlx_apply_grpo_log_delta_guard(delta: &Array) -> Result<(Array, Array), QwenTrainingError> {
+    let clamp_lim = core_llm::training::GRPO_LOG_RATIO_CLAMP as f32;
+    let hi = Array::from_f32(clamp_lim);
+    let lo = Array::from_f32(-clamp_lim);
+    let delta_det = mlx_rs::stop_gradient(delta)?;
+    let above = delta_det.gt(&hi)?.as_dtype(Dtype::Float32)?;
+    let below = delta_det.lt(&lo)?.as_dtype(Dtype::Float32)?;
+    let activated = mlx_rs::stop_gradient(add(&above, &below)?)?;
+    let one = Array::from_f32(1.0);
+    let unguarded = subtract(&one, &activated)?;
+    let clamped_det = mlx_rs::stop_gradient(clip(&delta_det, (-clamp_lim, clamp_lim))?)?;
+    let guarded = add(
+        &multiply(&unguarded, delta)?,
+        &multiply(&activated, &clamped_det)?,
+    )?;
+    Ok((guarded, activated))
 }
 
 /// Differentiable MLX GRPO clipped surrogate + optional Schulman k3 KL loss over `[B, G, V]`
@@ -2360,13 +2422,123 @@ pub fn mlx_grpo_surrogate_and_kl_loss_tensors(
             reason: "ref_logprobs required when kl_beta > 0".to_string(),
         });
     }
+
+    // Validate non-traced mask, behavior logprobs, filtered support membership, and (when
+    // kl_beta > 0) reference logprobs. Sanitize masked-out slots so `-inf` never enters autograd.
+    let mask_host = to_f32_host(sampled_action_mask)?;
+    let old_host = to_f32_host(behavior_logprobs)?;
+    let ids_c = contiguous(&sampled_ids.as_dtype(Dtype::Int32)?)?;
+    MlxExecPolicy::new()
+        .materialize(&ids_c)
+        .map_err(Error::from)?;
+    let ids_host = ids_c.as_slice::<i32>();
+    let n = mask_host.len();
+    if old_host.len() != n || ids_host.len() != n {
+        return Err(QwenTrainingError::InvalidBatch {
+            reason: format!(
+                "GRPO MLX shape mismatch: mask={n}, behavior_logprobs={}, sampled_ids={}",
+                old_host.len(),
+                ids_host.len()
+            ),
+        });
+    }
+    if let Some(plan) = filtered_support {
+        if plan.in_support.len() != n {
+            return Err(QwenTrainingError::InvalidBatch {
+                reason: format!(
+                    "MlxGrpoFilteredSupport in_support len {} != {n}",
+                    plan.in_support.len()
+                ),
+            });
+        }
+    }
+    let ref_host_opt = if kl_beta > 0.0 {
+        let host = to_f32_host(ref_logprobs.expect("checked above"))?;
+        if host.len() != n {
+            return Err(QwenTrainingError::InvalidBatch {
+                reason: format!("GRPO MLX ref_logprobs len {} != {n}", host.len()),
+            });
+        }
+        Some(host)
+    } else {
+        None
+    };
+
+    let mut old_safe = Vec::with_capacity(n);
+    let mut ref_safe = Vec::with_capacity(if kl_beta > 0.0 { n } else { 0 });
+    for i in 0..n {
+        let m = mask_host[i];
+        if !m.is_finite() || m < 0.0 {
+            return Err(QwenTrainingError::InvalidBatch {
+                reason: format!("sampled_action_mask[{i}] must be finite and >= 0, got {m}"),
+            });
+        }
+        if m == 0.0 {
+            old_safe.push(0.0f32);
+            if kl_beta > 0.0 {
+                ref_safe.push(0.0f32);
+            }
+            continue;
+        }
+        let tok_id = u32::try_from(ids_host[i]).ok();
+        if let Some(plan) = filtered_support {
+            if !plan.in_support[i] {
+                return Err(TrainingContractError::GrpoZeroSupportAction {
+                    distribution: "current".to_string(),
+                    step: i,
+                    token_id: tok_id,
+                    reason: "required action falls outside filtered current policy support"
+                        .to_string(),
+                }
+                .into());
+            }
+        }
+        let old_lp_i = old_host[i];
+        if old_lp_i == f32::NEG_INFINITY {
+            return Err(TrainingContractError::GrpoZeroSupportAction {
+                distribution: "behavior".to_string(),
+                step: i,
+                token_id: tok_id,
+                reason: "required action has zero probability (-inf logprob) under behavior policy"
+                    .to_string(),
+            }
+            .into());
+        }
+        if !old_lp_i.is_finite() || old_lp_i > 0.0 {
+            return Err(QwenTrainingError::InvalidBatch {
+                reason: format!("behavior_logprobs[{i}] must be finite and <= 0.0, got {old_lp_i}"),
+            });
+        }
+        old_safe.push(old_lp_i);
+        if let Some(ref_host) = &ref_host_opt {
+            let ref_lp_i = ref_host[i];
+            if ref_lp_i == f32::NEG_INFINITY {
+                return Err(TrainingContractError::GrpoZeroSupportAction {
+                    distribution: "reference".to_string(),
+                    step: i,
+                    token_id: tok_id,
+                    reason:
+                        "required action falls outside filtered frozen reference support with kl_beta > 0"
+                            .to_string(),
+                }
+                .into());
+            }
+            if !ref_lp_i.is_finite() || ref_lp_i > 0.0 {
+                return Err(QwenTrainingError::InvalidBatch {
+                    reason: format!("ref_logprobs[{i}] must be finite and <= 0.0, got {ref_lp_i}"),
+                });
+            }
+            ref_safe.push(ref_lp_i);
+        }
+    }
+
     let inv_temp = Array::from_f32(1.0f32 / temperature);
     let logits_f32 = multiply(&logits.as_dtype(Dtype::Float32)?, &inv_temp)?;
     let cur_lp = mlx_processed_selected_logprobs(&logits_f32, sampled_ids, filtered_support)?;
 
-    let old_lp = behavior_logprobs.as_dtype(Dtype::Float32)?;
-    let clamp_lim = core_llm::training::GRPO_LOG_RATIO_CLAMP as f32;
-    let log_ratio = clip(&subtract(&cur_lp, &old_lp)?, (-clamp_lim, clamp_lim))?;
+    let old_lp = Array::from_slice(&old_safe, behavior_logprobs.shape());
+    let (log_ratio, ratio_guard_active) =
+        mlx_apply_grpo_log_delta_guard(&subtract(&cur_lp, &old_lp)?)?;
     let ratio = exp(&log_ratio)?;
     let ratio_det = mlx_rs::stop_gradient(&ratio)?;
 
@@ -2398,14 +2570,19 @@ pub fn mlx_grpo_surrogate_and_kl_loss_tensors(
     let masked_policy = multiply(&policy_loss_tok, &mask_f32)?;
     let policy_loss_sum = sum(&masked_policy, None)?;
     let clipped_count = sum(&multiply(&is_clipped, &mask_f32)?, None)?;
+    let log_ratio_guard_count = sum(&multiply(&ratio_guard_active, &mask_f32)?, None)?;
 
-    let kl_sum = if let Some(ref_lp_arr) = ref_logprobs {
-        let ref_lp = ref_lp_arr.as_dtype(Dtype::Float32)?;
-        let kl_delta = clip(&subtract(&ref_lp, &cur_lp)?, (-clamp_lim, clamp_lim))?;
+    let (kl_sum, kl_guard_count) = if kl_beta > 0.0 {
+        let ref_lp = Array::from_slice(&ref_safe, ref_logprobs.expect("checked above").shape());
+        let (kl_delta, kl_guard_active) =
+            mlx_apply_grpo_log_delta_guard(&subtract(&ref_lp, &cur_lp)?)?;
         let kl_tok = subtract(&subtract(&exp(&kl_delta)?, &kl_delta)?, &one)?;
-        sum(&multiply(&kl_tok, &mask_f32)?, None)?
+        (
+            sum(&multiply(&kl_tok, &mask_f32)?, None)?,
+            sum(&multiply(&kl_guard_active, &mask_f32)?, None)?,
+        )
     } else {
-        Array::from_f32(0.0)
+        (Array::from_f32(0.0), Array::from_f32(0.0))
     };
 
     let weighted_total = if kl_beta > 0.0 {
@@ -2423,6 +2600,8 @@ pub fn mlx_grpo_surrogate_and_kl_loss_tensors(
         policy_loss_sum,
         kl_sum,
         clipped_count,
+        log_ratio_guard_count,
+        kl_guard_count,
         #[cfg(all(test, feature = "model-inference-proof"))]
         probe: (cur_lp, ratio, clipped_ratio_det),
     })

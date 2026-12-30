@@ -49,9 +49,11 @@ pub use grpo::{
     clipped_surrogate_token_objective, compute_group_advantages,
     compute_grpo_reference_token_logprobs_f64, grpo_logprob_temperature,
     grpo_reference_group_loss_f64, grpo_sequence_loss, grpo_support_requires_filtering,
-    importance_ratio, kl_penalty_approx, validate_grpo_group, validate_grpo_sampling_support,
-    GrpoGroupConfig, GrpoGroupEligibility, GrpoLossParams, GrpoReferenceLossBreakdown,
-    GrpoSequenceLossSummary, GrpoTokenObjective, GrpoTurnReferenceInput, GRPO_LOG_RATIO_CLAMP,
+    guard_grpo_log_delta, importance_ratio, kl_penalty_approx, kl_penalty_approx_guarded,
+    validate_grpo_group, validate_grpo_sampling_support, GrpoGroupConfig, GrpoGroupEligibility,
+    GrpoKlEvaluation, GrpoLogDeltaGuard, GrpoLossParams, GrpoNumericalGuardActivations,
+    GrpoReferenceLossBreakdown, GrpoSequenceLossSummary, GrpoTokenObjective,
+    GrpoTurnReferenceInput, GRPO_LOG_RATIO_CLAMP,
 };
 pub use grpo_runtime::{
     grade_devworks_episode_in_throwaway_workspace, next_grpo_policy_version,
@@ -148,6 +150,14 @@ pub enum TrainingContractError {
 
     #[error("GRPO group `{group_id}` refused: {reason}")]
     InvalidGrpoGroup { group_id: String, reason: String },
+
+    #[error("GRPO zero-support action on {distribution} policy at step {step}{}: {reason}", token_id.map(|id| format!(" (token {id})")).unwrap_or_default())]
+    GrpoZeroSupportAction {
+        distribution: String,
+        step: usize,
+        token_id: Option<u32>,
+        reason: String,
+    },
 
     #[error("unsupported GRPO sampling support on turn {turn_index}: {reason}")]
     UnsupportedSamplingSupport { turn_index: u32, reason: String },

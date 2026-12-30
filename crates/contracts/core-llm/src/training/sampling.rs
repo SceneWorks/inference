@@ -420,10 +420,13 @@ pub fn sample_processed_with_logprob(
 /// over `num_rows` logit rows.
 ///
 /// Every row `i` gathers its exact kept vocabulary indices matching [`processed_log_probs_f64`]
-/// and [`sample_processed_with_logprob`] bit-for-bit (and includes `sampled_ids[i]` as a finite
-/// fallback if the policy drifted off-policy so `sampled_ids[i]` fell outside the current
-/// top-k/top-p cut). Rows shorter than `max_support_len` are padded with a valid duplicate index
-/// and `valid_mask = 0.0` so `-inf` never enters the differentiable `log_softmax` graph.
+/// and [`sample_processed_with_logprob`] bit-for-bit without ever inserting filtered-out tokens
+/// into the support. Rows where `sampled_ids[i]` falls outside the kept top-k/top-p support have
+/// `in_support[i] == false` (zero probability / `-inf` log-probability) and point `target_slots[i]`
+/// at a safe dummy slot `0` so masked-out rows never introduce `-inf` / `NaN` into differentiable
+/// graphs while required zero-support actions are refused explicitly. Rows shorter than
+/// `max_support_len` are padded with a valid duplicate index and `valid_mask = 0.0` so `-inf`
+/// never enters the differentiable `log_softmax` graph.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GrpoFilteredSupportPlan {
     /// Number of logit rows (`N`).
@@ -436,10 +439,14 @@ pub struct GrpoFilteredSupportPlan {
     pub indices_i32: Vec<i32>,
     /// Flattened `[N, K_max]` validity mask (`1.0` for kept tokens, `0.0` for padding).
     pub valid_mask: Vec<f32>,
-    /// Length-`N` slot index in `0..K_max` identifying `sampled_ids[i]` inside row `i`'s gathered slice.
+    /// Length-`N` slot index in `0..K_max` identifying `sampled_ids[i]` inside row `i`'s gathered
+    /// slice when `in_support[i]` is `true`, or safe dummy slot `0` when `in_support[i]` is `false`.
     pub target_slots_u32: Vec<u32>,
     /// Length-`N` slot index in `0..K_max` as `i32` for MLX `take_along_axis`.
     pub target_slots_i32: Vec<i32>,
+    /// Length-`N` exact support membership: `true` iff `sampled_ids[i]` survived the top-k / top-p
+    /// filter for row `i`, `false` iff the filter assigned it zero probability (`-inf` logprob).
+    pub in_support: Vec<bool>,
 }
 
 /// Build the exact padded gather plan for a GRPO-admitted [`SamplingSupport`].
@@ -482,6 +489,7 @@ pub fn build_grpo_filtered_support_plan(
     let num_rows = logits_rows.len();
     let mut row_kept: Vec<Vec<usize>> = Vec::with_capacity(num_rows);
     let mut target_slots: Vec<usize> = Vec::with_capacity(num_rows);
+    let mut in_support: Vec<bool> = Vec::with_capacity(num_rows);
     let mut max_support_len = 0usize;
 
     for (step, (&row, &tok)) in logits_rows.iter().zip(sampled_ids.iter()).enumerate() {
@@ -506,23 +514,21 @@ pub fn build_grpo_filtered_support_plan(
         }
 
         let processed = build_processed_support(row, &[], &sampling, 0, None)?;
-        let mut kept: Vec<usize> = match processed {
+        let kept: Vec<usize> = match processed {
             ProcessedSupport::PointMass(idx) => vec![idx],
             ProcessedSupport::Categorical { entries, .. } => {
                 entries.into_iter().map(|(idx, _, _)| idx).collect()
             }
         };
 
-        let slot = match kept.binary_search(&tok_idx) {
-            Ok(pos) => pos,
-            Err(insert_pos) => {
-                kept.insert(insert_pos, tok_idx);
-                insert_pos
-            }
+        let (slot, is_in_support) = match kept.binary_search(&tok_idx) {
+            Ok(pos) => (pos, true),
+            Err(_) => (0usize, false),
         };
         max_support_len = max_support_len.max(kept.len());
         row_kept.push(kept);
         target_slots.push(slot);
+        in_support.push(is_in_support);
     }
 
     let total_elems = num_rows * max_support_len;
@@ -582,6 +588,7 @@ pub fn build_grpo_filtered_support_plan(
         valid_mask,
         target_slots_u32,
         target_slots_i32,
+        in_support,
     }))
 }
 
