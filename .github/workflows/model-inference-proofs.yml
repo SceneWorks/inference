@@ -65,7 +65,7 @@ jobs:
           ref: ${{ github.sha }}
           # Paired video proofs verify their migration base as an ancestor before building; the
           # adapter, terminal and Dec 1 pilot pairs verify their exact ancestor with bounded history.
-          fetch-depth: ${{ (fromJSON(inputs.request).glimmer_reference || fromJSON(inputs.request).selection == 'wan-curated-tier1' || contains(fromJSON('["mochi-tier1","scail2-tier1"]'), fromJSON(inputs.request).selection)) && '0' || (env.MODEL_PROOF_SCRIPT == 'sga_adapter_comparison.py' || env.MODEL_PROOF_SCRIPT == 'sga_terminal_comparison.py' || env.MODEL_PROOF_SCRIPT == 'sga_dec1_pilot_comparison.py') && '128' || '1' }}
+          fetch-depth: ${{ (fromJSON(inputs.request).glimmer_reference || fromJSON(inputs.request).nemochonk_reference || fromJSON(inputs.request).selection == 'wan-curated-tier1' || contains(fromJSON('["mochi-tier1","scail2-tier1"]'), fromJSON(inputs.request).selection)) && '0' || (env.MODEL_PROOF_SCRIPT == 'sga_adapter_comparison.py' || env.MODEL_PROOF_SCRIPT == 'sga_terminal_comparison.py' || env.MODEL_PROOF_SCRIPT == 'sga_dec1_pilot_comparison.py') && '128' || '1' }}
           persist-credentials: false
       - name: Install pinned uv on Linux
         if: runner.os == 'Linux'
@@ -97,10 +97,11 @@ jobs:
           setup = plan["asset_setup"]
           paired = setup in ("wan-curated-tier1", "mochi-tier1", "scail2-tier1")
           glimmer = "glimmer_reference" in plan
+          nano = "nemochonk_reference" in plan
           video = paired or plan.get("protocol") == "scail2-plural-fit-v1"
           canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"), allow_nan=False).encode() if video else b""
           row = {"runner": plan["runner"], "asset_setup": setup, "glimmer": glimmer, "paired_source": paired,
-                 "fresh_source": video or glimmer,
+                 "nano": nano, "fresh_source": video or glimmer or nano,
                  "video_plan_sha256": hashlib.sha256(canonical).hexdigest() if canonical else ""}
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               print("matrix=" + json.dumps({"include": [row]}, separators=(",", ":")), file=output)
@@ -201,7 +202,7 @@ jobs:
           path: ${{ env.MODEL_PROOF_CWD }}
           ref: ${{ github.sha }}
           # Both paired video and native Glimmer verify an ancestor from a fresh full-history checkout.
-          fetch-depth: ${{ (matrix.paired_source || matrix.glimmer) && '0' || (env.MODEL_PROOF_SCRIPT == 'sga_adapter_comparison.py' || env.MODEL_PROOF_SCRIPT == 'sga_terminal_comparison.py' || env.MODEL_PROOF_SCRIPT == 'sga_dec1_pilot_comparison.py') && '128' || '1' }}
+          fetch-depth: ${{ (matrix.paired_source || matrix.glimmer || matrix.nano) && '0' || (env.MODEL_PROOF_SCRIPT == 'sga_adapter_comparison.py' || env.MODEL_PROOF_SCRIPT == 'sga_terminal_comparison.py' || env.MODEL_PROOF_SCRIPT == 'sga_dec1_pilot_comparison.py') && '128' || '1' }}
           persist-credentials: false
       - name: Own disposable Windows proof storage
         if: runner.os == 'Windows' && !matrix.fresh_source
@@ -434,6 +435,15 @@ jobs:
           >>"%GITHUB_ENV%" echo MINIMAX_H3_SNAPSHOT=%MINIMAX_H3_SNAPSHOT%
           >>"%GITHUB_ENV%" echo MINIMAX_H3_REFMOD_DIT=%MINIMAX_H3_REFMOD_DIT%
           >>"%GITHUB_ENV%" echo MINIMAX_H3_REFMOD_TE=%MINIMAX_H3_REFMOD_TE%
+      - name: Verify exact Nano reference and publisher rows
+        working-directory: ${{ env.MODEL_PROOF_CWD }}
+        if: matrix.nano
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then PYTHON=python3.12; else PYTHON="$REVIEWED_PYTHON"; fi
+          "$PYTHON" -I scripts/ci/nemochonk_reference_artifact.py
       - name: Verify exact Glimmer reference source and successful artifact
         working-directory: ${{ env.MODEL_PROOF_CWD }}
         if: matrix.glimmer

@@ -53,12 +53,24 @@ impl<'a> Stream<'a> {
         result
     }
 
+    pub(crate) fn in_reasoning(&self) -> bool {
+        self.state == State::Thinking
+    }
+
     pub fn completion(&self) -> ToolCallCompletion {
         if matches!(self.state, State::Failed | State::Name | State::Arguments) {
             ToolCallCompletion::Incomplete
         } else {
             ToolCallCompletion::Complete
         }
+    }
+
+    /// A length boundary may interrupt reasoning, a UTF-8 sequence, or a
+    /// parallel call group. Retain only complete text already streamed.
+    pub(crate) fn truncate(mut self) -> Reply {
+        self.reply.tool_calls.clear();
+        self.reply.call_ids.clear();
+        self.reply
     }
 
     pub fn finish(self) -> Result<Reply> {

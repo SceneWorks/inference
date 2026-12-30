@@ -146,13 +146,16 @@ class ModelWorkflowRoutes(unittest.TestCase):
         # SW-F407 retired SVD: the former "mochi-svd-tier1" selector routes nowhere.
         self.assertNotIn("mochi-svd-tier1", json.dumps(workflow))
         self.assertIn("fromJSON(inputs.request).glimmer_reference", steps[0]["with"]["fetch-depth"])
-        for selector in (*selectors, "scail2-plural-fit", "hub-snapshots", "glimmer-native", "glimmer-reference",
+        self.assertIn("fromJSON(inputs.request).nemochonk_reference", steps[0]["with"]["fetch-depth"])
+        for selector in (*selectors, "scail2-plural-fit", "hub-snapshots", "glimmer-native", "nemochonk-native", "glimmer-reference",
                          "registered", "mochi-tier1-other", "mochi-svd-tier1"):
             with self.subTest(selector=selector), tempfile.TemporaryDirectory() as location:
                 root = Path(location)
                 data = {"runner": ["expected"], "asset_setup": selector}
                 if selector == "scail2-plural-fit":
                     data.update(protocol="scail2-plural-fit-v1", asset_setup="hub-snapshots")
+                if selector == "nemochonk-native":
+                    data.update(nemochonk_reference={"source_sha": "b" * 40}, asset_setup="hub-snapshots")
                 if selector == "glimmer-native":
                     data.update(glimmer_reference={"source_sha": "a" * 40}, asset_setup="hub-snapshots")
                 (root / "model-proof-plan.json").write_text(json.dumps(data), encoding="utf-8")
@@ -163,7 +166,8 @@ class ModelWorkflowRoutes(unittest.TestCase):
                 self.assertEqual(row["paired_source"], selector in selectors)
                 video = selector in (*selectors, "scail2-plural-fit")
                 self.assertEqual(row["glimmer"], selector == "glimmer-native")
-                self.assertEqual(row["fresh_source"], video or selector == "glimmer-native")
+                self.assertEqual(row["nano"], selector == "nemochonk-native")
+                self.assertEqual(row["fresh_source"], video or selector in ("glimmer-native", "nemochonk-native"))
                 digest = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
                 self.assertEqual(row["video_plan_sha256"], digest if video else "")
         self.assertEqual(workflow["jobs"]["prove"]["env"]["VIDEO_TIER1_PLAN_SHA256"], "${{ matrix.video_plan_sha256 }}")
@@ -222,7 +226,7 @@ class ModelWorkflowRoutes(unittest.TestCase):
         self.assertEqual(source["with"]["path"], "${{ env.MODEL_PROOF_CWD }}")
         self.assertEqual(source["with"]["ref"], "${{ github.sha }}")
         self.assertEqual(source["with"]["fetch-depth"],
-                         "${{ (matrix.paired_source || matrix.glimmer) && '0' || (env.MODEL_PROOF_SCRIPT == 'sga_adapter_comparison.py'"
+                         "${{ (matrix.paired_source || matrix.glimmer || matrix.nano) && '0' || (env.MODEL_PROOF_SCRIPT == 'sga_adapter_comparison.py'"
                          " || env.MODEL_PROOF_SCRIPT == 'sga_terminal_comparison.py'"
                          " || env.MODEL_PROOF_SCRIPT == 'sga_dec1_pilot_comparison.py') && '128' || '1' }}")
         self.assertIs(source["with"]["persist-credentials"], False)
@@ -232,6 +236,8 @@ class ModelWorkflowRoutes(unittest.TestCase):
         self.assertEqual(evidence["if"], "always() && (!matrix.fresh_source || steps.source.outcome == 'success')")
         artifact = next(s for s in steps if "glimmer_reference_artifact.py" in s.get("run", ""))
         self.assertEqual(artifact["if"], "matrix.glimmer")
+        nano = next(s for s in steps if "nemochonk_reference_artifact.py" in s.get("run", ""))
+        self.assertEqual(nano["if"], "matrix.nano")
         self.assertEqual(artifact["working-directory"], source["with"]["path"])
         slots = {s["shell"]: s for s in steps if s.get("name") == "Use the dev-host build slot"}
         self.assertIn('--worktree "$PWD"', slots["bash"]["run"])

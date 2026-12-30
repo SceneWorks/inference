@@ -13,6 +13,8 @@ use serde_json::{json, Value};
 use super::tokenizer::{Tekken, ARGS, BOS, END_THINK, EOS, THINK, TOOL_CALLS};
 use super::vision;
 
+#[cfg(any(test, feature = "model-inference-proof"))]
+pub mod goldens;
 mod json;
 #[cfg(test)]
 mod tests;
