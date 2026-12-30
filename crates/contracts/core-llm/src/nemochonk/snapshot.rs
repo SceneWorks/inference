@@ -7,6 +7,7 @@ use crate::adapter::{peft, verified_seal};
 use crate::{Error, LoadSpec, Result, SourceSeal, WeightsSource};
 use serde::Deserialize;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -120,6 +121,35 @@ fn seal(root: &Path, spec: &FileSpec, load: &LoadSpec) -> Result<SourceSeal> {
 pub fn validate(root: &Path) -> Result<Config> {
     let load = LoadSpec::from_weights_source(WeightsSource::Dir(root.to_owned()));
     Ok(verify(&load)?.config)
+}
+
+/// Select the strict Nano loader without opening any weight file. Hub
+/// identity routes incomplete and foreign revisions to the same verifier.
+/// For a relocated snapshot only publisher parameters identify this family.
+/// Every candidate still requires [`verify`] before backend allocation.
+pub fn candidate(spec: &LoadSpec) -> bool {
+    let root = spec.source_path();
+    if !root.is_dir() {
+        return false;
+    }
+    if peft::hub_identity(root).is_some_and(|(repo, _)| repo == REPOSITORY) {
+        return true;
+    }
+    // The pinned file is 3,908 bytes. Bound the actual read as well as the
+    // metadata probe in case something replaces the file between them.
+    const LIMIT: u64 = 64 * 1024;
+    let path = root.join(PARAMS);
+    if !fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= LIMIT) {
+        return false;
+    }
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    if file.take(LIMIT + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > LIMIT {
+        return false;
+    }
+    serde_json::from_slice(&bytes).is_ok_and(|value| Config::recognizes(&value))
 }
 
 pub fn verify(load: &LoadSpec) -> Result<Snapshot> {
