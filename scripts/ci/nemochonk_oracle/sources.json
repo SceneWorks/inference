@@ -1,0 +1,20 @@
+{
+  "revision": "16916ca8d880553d3fa46e40715654c1b6d2f2c3",
+  "files": {
+    "model_executor/models/pixtral.py": "c30bcfe3fd238a23bb48f27de872655dee46ceda1f0ad4a25b891ab3b9dbfda3",
+    "transformers_utils/configs/mistral.py": "58b6e2c3d5db3e68f50e3c51996cf3ff88a5453af23284aa1a4f46279b0b3bf8",
+    "third_party/flash_linear_attention/ops/l2norm.py": "5050521dfef0d66ed0539005ddb1808d2c6ddeb14e2faecc2927f785861b71da",
+    "third_party/flash_linear_attention/ops/chunk.py": "f605e9b14c31813031c6d82fa97ce31e251f373ac9aa56c73556900309e986aa",
+    "model_executor/layers/quantization/utils/mxfp8_utils.py": "f7a56c7534969d7392ed74769eea4f93c0f9d0e610d91e132ce78987225d35fe",
+    "models/mistral/mistral_large5/nvidia/moe.py": "4a1eeb196129d38ae5d60f25ab56096e0ea967b0be123df62cde865e15f0c620",
+    "models/mistral/mistral_large5/nvidia/mlp.py": "fa90acbee467dc966ccf4ae367a70ad4b2ea9d43ef04d0fba81ef44ae6dbc1a7",
+    "models/mistral/mistral_large5/nvidia/wide_residual.py": "205ecdd61cec3f3367ffc29d70ae45471ff813d023942a2a001a738d3cf8faea",
+    "models/mistral/mistral_large5/nvidia/gdp.py": "9ebe8e459f49a91a97efcae263511f48df8dcc3a25cf14b0d84a7f399059f3b9",
+    "models/mistral/mistral_large5/nvidia/indexer.py": "7e607d6784a8769412380b61772610e874ef118abe80db49052ed89224cf87f4",
+    "models/mistral/mistral_large5/nvidia/model.py": "d946533e0630c027fc307a96bff44608f4d3198eb8882cbddb5fe07d93151348",
+    "models/mistral/mistral_large5/nvidia/sparse_mqa.py": "f2f36f8eb172d2fcb36cf7108e0ae44763b3f403475e1cc4ac02f0a7db7f13a9",
+    "models/mistral/mistral_large5/nvidia/mxfp4_routed_experts.py": "0fe6a4e0d48eb93d4569e0077fbae2b857e0bbfbc5c864238ffc0d290c5f1624",
+    "models/mistral/mistral_large5/nvidia/sparse_mqa_fp8_cache.py": "70d081f5ec0da86099d793f73c5234992c454a0e88688a038244667abceb2b50",
+    "models/mistral/mistral_large5/nvidia/sparse_mqa_triton.py": "be480627a7927882ecd835fcc35dce887139dd99ddee4c7099666adc8dc5155b"
+  }
+}
