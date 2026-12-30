@@ -44,14 +44,21 @@ fn photograph(top: u32, width: u32, height: u32) -> Image {
     }
 }
 
+/// The most memory a render used, and what its last stage, the final decode, used.
+#[derive(Clone, Copy, Debug)]
+struct Peak {
+    whole: usize,
+    decode: usize,
+}
+
 /// The edit, ordinary or finished on its region.
 fn render(
     name: &str,
     generator: &dyn Generator,
     (prompt, sources): (&str, &[Image]),
     memory: GenerationMemory,
-    region: bool,
-) -> (Image, Vec<EditRegionReport>, usize) {
+    region: Option<EditRegionSpec>,
+) -> (Image, Vec<EditRegionReport>, Peak) {
     let mut request = GenerationRequest {
         prompt: prompt.into(),
         width: EDGE,
@@ -64,28 +71,39 @@ fn render(
         memory: Some(memory),
         ..Default::default()
     };
-    request.features.edit_region = region.then(EditRegionSpec::default);
+    request.features.edit_region = region;
     let output = env_path("MODEL_PROOF_OUTPUT_DIR");
     std::fs::create_dir_all(&output).expect("create the proof artifact directory");
     clear_cache();
     reset_peak_memory();
     let started = Instant::now();
+    let mut stages = Vec::new();
     let report = generator
-        .generate_with_report(&request, &mut |_| {})
+        .generate_with_report(&request, &mut |progress| {
+            stages.push((format!("{progress:?}"), get_peak_memory()));
+            reset_peak_memory();
+        })
         .unwrap_or_else(|error| panic!("{name}: {error}"));
-    let peak = get_peak_memory();
+    let decode = get_peak_memory();
+    let whole = stages
+        .iter()
+        .fold(decode, |peak, (_, stage)| peak.max(*stage));
     println!(
-        "{name}: {:.1} s, peak {peak} bytes, {:?}",
+        "{name}: {:.1} s, peak {whole} bytes, {:?}",
         started.elapsed().as_secs_f64(),
         report.edit_regions
     );
+    for (until, stage) in &stages {
+        println!("{name}: {stage} bytes until {until}");
+    }
+    println!("{name}: {decode} bytes until the end");
     let Some(GenerationOutput::Images(mut images)) = report.output else {
         panic!("{name}: expected an image");
     };
     assert_eq!(images.len(), 1, "{name}");
     let image = images.remove(0);
     save_png(&image, output.join(format!("{name}.png")));
-    (image, report.edit_regions, peak)
+    (image, report.edit_regions, Peak { whole, decode })
 }
 
 #[test]
@@ -118,17 +136,22 @@ fn a_region_edit_fits_where_the_ordinary_edit_does() {
         transformer_window_component: Some(TransformerComponent::Dit),
         ..staged
     };
+    let local = Some(EditRegionSpec::default());
+    // Nothing is too large, so an edit of the whole scene finishes on a crop of nearly all of it.
+    let largest = Some(EditRegionSpec {
+        max_share: 1.0,
+        ..EditRegionSpec::default()
+    });
     let source = photograph(420, EDGE, EDGE);
     let pair = [source.clone(), photograph(0, 700, 1500)];
 
-    let mut ordinary_peaks = Vec::new();
+    let mut levels = Vec::new();
     for (level, memory) in [("staged", staged), ("least", least)] {
+        let name = |kind: &str| format!("{level}-{kind}");
         let edit = (LOCAL, &pair[..]);
-        let (_, none, ordinary) =
-            render(&format!("{level}-ordinary"), generator, edit, memory, false);
+        let (_, none, ordinary) = render(&name("ordinary"), generator, edit, memory, None);
         assert!(none.is_empty());
-        let (image, reports, peak) =
-            render(&format!("{level}-region"), generator, edit, memory, true);
+        let (image, reports, region) = render(&name("region"), generator, edit, memory, local);
         let [EditRegionReport::Region {
             x,
             y,
@@ -147,18 +170,19 @@ fn a_region_edit_fits_where_the_ordinary_edit_does() {
                 "{level}: ({column}, {row}) is outside the region"
             );
         }
+        let edit = (WHOLE_SCENE, &pair[..]);
+        let (_, reports, widest) = render(&name("widest"), generator, edit, memory, largest);
         assert!(
-            peak <= ordinary + REGION_STATE,
-            "{level}: region {peak}, ordinary {ordinary}"
+            matches!(reports[..], [EditRegionReport::Region { .. }]),
+            "{level}: {reports:?}"
         );
-        ordinary_peaks.push(ordinary);
+        levels.push((level, ordinary, region, widest));
     }
-    assert!(ordinary_peaks[1] < ordinary_peaks[0], "{ordinary_peaks:?}");
 
     // Read twice, then finished on the whole frame.
     let scene = (WHOLE_SCENE, &pair[..1]);
-    let (whole, _, ordinary) = render("least-scene-ordinary", generator, scene, least, false);
-    let (fallback, reports, peak) = render("least-scene-region", generator, scene, least, true);
+    let (whole, _, ordinary) = render("least-scene-ordinary", generator, scene, least, None);
+    let (fallback, reports, peak) = render("least-scene-region", generator, scene, least, local);
     assert!(
         matches!(
             reports[..],
@@ -173,10 +197,19 @@ fn a_region_edit_fits_where_the_ordinary_edit_does() {
         fallback.pixels, whole.pixels,
         "the fallback is the ordinary edit"
     );
-    assert!(
-        peak <= ordinary + REGION_STATE,
-        "fallback {peak}, ordinary {ordinary}"
-    );
+    levels.push(("fallback", ordinary, peak, peak));
+
+    println!("{levels:#?}");
+    // Tiles, so the levers were really on.
+    assert!(levels[1].1.decode < levels[0].1.decode);
+    for (level, ordinary, region, widest) in levels {
+        for peak in [region, widest] {
+            assert!(
+                peak.whole <= ordinary.whole + REGION_STATE,
+                "{level}: {peak:?}, ordinary {ordinary:?}"
+            );
+        }
+    }
     #[cfg(target_os = "macos")]
     crate::model_inference_device::record_model_inference_device();
     println!("\nMODEL_INFERENCE_BODY_COMPLETED edit_region_memory_real_weights::a_region_edit_fits_where_the_ordinary_edit_does");

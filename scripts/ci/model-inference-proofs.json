@@ -212318,12 +212318,14 @@
       }
     ],
     "device_witness": "Actual selected MLX execution stream readback after the completed render.",
-    "output_contract": "Local 1024x1024 eight-step Q4 Turbo edits with two references, staged and with every memory lever, finish on a region at no more than the ordinary edit's peak plus the region's own state; a whole-scene edit equals the ordinary edit. Every pixel outside a region equals the source. Retain the PNGs; exact BODY and DEVICE.",
+    "output_contract": "Local 1024x1024 eight-step Q4 Turbo edits with two references, staged and with every memory lever, finish on a region, and an edit of the whole scene on a crop of nearly all of it, at no more than the ordinary edit's peak plus the region's own state; a whole-scene edit at the default area limit equals the ordinary edit. Every pixel outside a region equals the source. Retain the PNGs; exact BODY and DEVICE.",
     "output_artifacts": [
       "staged-ordinary.png",
       "staged-region.png",
+      "staged-widest.png",
       "least-ordinary.png",
       "least-region.png",
+      "least-widest.png",
       "least-scene-ordinary.png",
       "least-scene-region.png"
     ],
