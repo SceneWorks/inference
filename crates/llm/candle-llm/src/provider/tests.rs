@@ -6594,6 +6594,156 @@ mod prefix_cache {
         .unwrap()
     }
 
+    /// [`causal_provider`] with Gemma 4's audio projector: one sample per soft token, so a clip's
+    /// expanded prompt is far longer than the prompt the first admission prices.
+    fn gemma4_audio_provider() -> LlamaProvider {
+        use crate::models::gemma4_mm::{Gemma4AudioConfig, Gemma4AudioEmbedder, Gemma4MmConfig};
+        let (mut cfg, weights) = tiny_llama_parts();
+        cfg["max_position_embeddings"] = 2048.into();
+        let (dtype, device) = (DType::F32, Device::Cpu);
+        let audio = Gemma4AudioConfig {
+            samples_per_token: 1,
+            sample_rate: 16_000,
+            max_soft_tokens: 1024,
+        };
+        let projection = weights["model.embed_tokens.weight"]
+            .narrow(0, 1, 1)
+            .unwrap();
+        let projection = projection.t().unwrap().contiguous().unwrap();
+        let key = "audio_projector.embedding_projection.weight".to_string();
+        let projector = Gemma4AudioEmbedder::from_weights(
+            &Weights::from_map([(key, projection)].into(), device.clone()),
+            Gemma4Layout::LtxPacked,
+            audio.clone(),
+            dtype,
+        )
+        .unwrap();
+        let vocab = synthetic_tokenizer_json(40)
+            .replace("\"t36\"", "\"<|audio|>\"")
+            .replace(
+                "\"added_tokens\": []",
+                "\"added_tokens\": [{\"id\": 36, \"content\": \"<|audio|>\", \"single_word\": false, \
+                 \"lstrip\": false, \"rstrip\": false, \"normalized\": false, \"special\": true}]",
+            );
+        let mut provider = LlamaProvider::from_parts(
+            tiny_causal_from(cfg, weights),
+            Tokenizer::from_json(&vocab).unwrap(),
+            vec![],
+        );
+        provider.descriptor.capabilities.supports_audio = true;
+        provider.gemma4 = Some(Gemma4Runtime {
+            mm: Gemma4Mm {
+                cfg: Gemma4MmConfig {
+                    image_token_id: 33,
+                    boi_token_id: 34,
+                    eoi_token_id: 35,
+                    audio_token_id: 36,
+                    boa_token_id: 37,
+                    eoa_token_id: 38,
+                    vision: None,
+                    audio: Some(audio),
+                },
+                vision: None,
+                audio: Some(projector),
+            },
+            dtype,
+            device,
+        });
+        provider
+    }
+
+    /// `auto` runs plain, and says why, in memory that holds the request but not prompt lookup
+    /// (SW-7702). An explicit prompt lookup is refused there, and so is `auto` without room for the
+    /// plain request.
+    #[test]
+    #[ignore = "model inference; explicit model workflow only"]
+    fn auto_runs_plain_when_prompt_lookup_does_not_fit() {
+        for provider in [causal_provider(), qwen35_provider(false)] {
+            let ask = |speculative| chat(vec![Message::user("t11 t12 t13 t14")], speculative);
+            let plain = run(&provider, &ask(Speculative::Off)).1;
+            let required = required_bytes(&provider, &ask(Speculative::Off));
+            let run_in = |memory, speculative| {
+                provider.clear_prefix_cache();
+                let _budget = MemoryOverride::set(memory);
+                let mut ids = Vec::new();
+                let out = provider.generate(&ask(speculative), &mut |event| {
+                    if let CoreEvent::Token { id, .. } = event {
+                        ids.push(id);
+                    }
+                })?;
+                CoreResult::Ok((out.decode.unwrap(), ids))
+            };
+            let exhausted = |error| matches!(error, CoreError::RequestResourceExhausted(_));
+
+            let (report, _) = run_in(u64::MAX, Speculative::Auto).unwrap();
+            let first = report.adaptive_speculative.unwrap().initial_proposer;
+            assert_eq!(first, ProposerKind::PromptLookup);
+
+            let (report, ids) = run_in(required, Speculative::Auto).unwrap();
+            assert_eq!(report.proposer, ProposerKind::None);
+            let reason = core_llm::PROMPT_LOOKUP_NOT_ADMITTED;
+            assert!(report.fallbacks.iter().any(|why| why == reason));
+            assert_eq!(ids, plain);
+
+            let lookup = Speculative::proposer(core_llm::SpeculativeProposer::PromptLookup, 4);
+            assert!(exhausted(run_in(required, lookup).unwrap_err()));
+            assert!(exhausted(
+                run_in(required - 1, Speculative::Auto).unwrap_err()
+            ));
+        }
+
+        // Gemma 4 audio is admitted again once its soft tokens are expanded: here the first check,
+        // on the prompt before expansion, still holds prompt lookup.
+        let provider = gemma4_audio_provider();
+        let clip = core_llm::AudioRef::new(16_000, vec![0.5; 1024]).unwrap();
+        let ask = |speculative| {
+            let content = vec![
+                Content::text("t11 t12 t13 t14"),
+                Content::Audio(clip.clone()),
+            ];
+            chat(
+                vec![Message {
+                    content,
+                    ..Message::user("")
+                }],
+                speculative,
+            )
+        };
+        let (out, plain) = {
+            let _budget = MemoryOverride::set(u64::MAX);
+            run(&provider, &ask(Speculative::Off))
+        };
+        let expanded = out.usage.prompt_tokens as usize;
+        assert!(expanded > 1024);
+        let required = provider
+            .spliced_request_bytes(DecodeRoute::PLAIN_ENGINE, expanded, 8)
+            .unwrap();
+        let run_in = |memory, speculative| {
+            provider.clear_prefix_cache();
+            let _budget = MemoryOverride::set(memory);
+            let mut ids = Vec::new();
+            let out = provider.generate(&ask(speculative), &mut |event| {
+                if let CoreEvent::Token { id, .. } = event {
+                    ids.push(id);
+                }
+            })?;
+            CoreResult::Ok((out.decode.unwrap(), ids))
+        };
+        let (report, ids) = run_in(required, Speculative::Auto).unwrap();
+        assert_eq!(report.proposer, ProposerKind::None);
+        let reason = core_llm::PROMPT_LOOKUP_NOT_ADMITTED;
+        assert!(report.fallbacks.iter().any(|why| why == reason));
+        assert_eq!(ids, plain);
+        let lookup = Speculative::proposer(core_llm::SpeculativeProposer::PromptLookup, 4);
+        for (memory, speculative) in [(required, lookup), (required - 1, Speculative::Auto)] {
+            let error = run_in(memory, speculative).unwrap_err();
+            assert!(matches!(error, CoreError::RequestResourceExhausted(_)));
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::prefix_cache::auto_runs_plain_when_prompt_lookup_does_not_fit");
+    }
+
     /// E7 per request, on the softmax family: a request keeps its KV copy only when memory
     /// holds the request and the copy; held entries are evicted to make room, and one byte
     /// short of that the request still runs — without keeping anything.

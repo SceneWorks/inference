@@ -565,18 +565,63 @@ struct AutoResolveFlags {
     depth_limit: Option<u32>,
 }
 
+impl AutoResolveFlags {
+    /// How the request resolves again after memory refused `route` with `error`, or `None` where the
+    /// refusal stands. Under `auto`, first clamp adaptive depth growth headroom back to
+    /// `recommended_depth` so a tight request that previously fit is never refused for adaptive
+    /// ceiling sizing, and on Qwen4 further down to one draft; then withdraw an un-admitted proposer.
+    fn after_refusal(
+        self,
+        mode: core_llm::Speculative,
+        route: DecodeRoute,
+        adaptive_ceiling: u32,
+        qwen4: bool,
+        error: &CoreError,
+    ) -> Option<Self> {
+        let proposer = route.proposer();
+        let auto_exhausted = mode == core_llm::Speculative::Auto
+            && matches!(error, CoreError::RequestResourceExhausted(_));
+        let depth_limit = if adaptive_ceiling > route.drafts() {
+            route.drafts()
+        } else if qwen4 {
+            route.drafts() / 2
+        } else {
+            0
+        };
+        if auto_exhausted && depth_limit > 0 {
+            return Some(Self {
+                depth_limit: Some(depth_limit),
+                ..self
+            });
+        }
+        let mut next = Self {
+            depth_limit: None,
+            ..self
+        };
+        if core_llm::withdraws_auto_block_draft(mode, proposer, error) {
+            next.block_draft_withheld = true;
+        } else if core_llm::withdraws_auto_draft_model(mode, proposer, error) {
+            next.draft_model_withheld = true;
+        } else if qwen4 && core_llm::withdraws_mtp(proposer, error) {
+            next.mtp_withheld = true;
+        } else if withdraws_auto_prompt_lookup(mode, proposer, error) {
+            next.prompt_lookup_withheld = true;
+        } else {
+            return None;
+        }
+        Some(next)
+    }
+}
+
 /// Whether a request's memory refusal `error` withdraws `auto`'s prompt lookup, so that the request
 /// runs plain and names [`core_llm::PROMPT_LOOKUP_NOT_ADMITTED`]. An explicit `prompt_lookup` keeps
-/// its refusal, and so do the families that are not listed.
+/// its refusal.
 pub(super) fn withdraws_auto_prompt_lookup(
-    family: core_llm::BlockDraftFamily,
     mode: core_llm::Speculative,
     route: ProposerKind,
     error: &CoreError,
 ) -> bool {
-    use core_llm::BlockDraftFamily as Family;
-    matches!(family, Family::Qwen4 | Family::Gemma4 | Family::Glimmer)
-        && mode == core_llm::Speculative::Auto
+    mode == core_llm::Speculative::Auto
         && route == ProposerKind::PromptLookup
         && matches!(error, CoreError::RequestResourceExhausted(_))
 }
@@ -1464,89 +1509,16 @@ impl LlamaProvider {
                     },
                 );
             }
-            // Under `auto`, first clamp adaptive depth growth headroom back to `recommended_depth`
-            // so a tight request that previously fit is never refused for adaptive ceiling sizing,
-            // and on Qwen4 further down to one draft; then withdraw an un-admitted proposer and
-            // re-resolve cleanly.
-            let auto_exhausted = requested_speculative == core_llm::Speculative::Auto
-                && matches!(error, CoreError::RequestResourceExhausted(_));
-            let depth_limit = if adaptive_ceiling > route.drafts() {
-                route.drafts()
-            } else if qwen4 {
-                route.drafts() / 2
-            } else {
-                0
-            };
-            if auto_exhausted && depth_limit > 0 {
-                drop(_cuda_graphs_scope);
-                drop(_progress);
-                return self.generate_resolving(
-                    req,
-                    on_event,
-                    AutoResolveFlags {
-                        depth_limit: Some(depth_limit),
-                        ..flags
-                    },
-                );
-            }
-            if core_llm::withdraws_auto_block_draft(requested_speculative, route.proposer(), &error)
-            {
-                drop(_cuda_graphs_scope);
-                drop(_progress);
-                return self.generate_resolving(
-                    req,
-                    on_event,
-                    AutoResolveFlags {
-                        block_draft_withheld: true,
-                        depth_limit: None,
-                        ..flags
-                    },
-                );
-            }
-            if core_llm::withdraws_auto_draft_model(requested_speculative, route.proposer(), &error)
-            {
-                drop(_cuda_graphs_scope);
-                drop(_progress);
-                return self.generate_resolving(
-                    req,
-                    on_event,
-                    AutoResolveFlags {
-                        draft_model_withheld: true,
-                        depth_limit: None,
-                        ..flags
-                    },
-                );
-            }
-            if qwen4 && core_llm::withdraws_mtp(route.proposer(), &error) {
-                drop(_cuda_graphs_scope);
-                drop(_progress);
-                return self.generate_resolving(
-                    req,
-                    on_event,
-                    AutoResolveFlags {
-                        mtp_withheld: true,
-                        depth_limit: None,
-                        ..flags
-                    },
-                );
-            }
-            if withdraws_auto_prompt_lookup(
-                self.model.block_draft_family(),
+            if let Some(flags) = flags.after_refusal(
                 requested_speculative,
-                route.proposer(),
+                route,
+                adaptive_ceiling,
+                qwen4,
                 &error,
             ) {
                 drop(_cuda_graphs_scope);
                 drop(_progress);
-                return self.generate_resolving(
-                    req,
-                    on_event,
-                    AutoResolveFlags {
-                        prompt_lookup_withheld: true,
-                        depth_limit: None,
-                        ..flags
-                    },
-                );
+                return self.generate_resolving(req, on_event, flags);
             }
             return Err(error);
         }
@@ -1648,6 +1620,46 @@ impl LlamaProvider {
         } else {
             (adaptive_ceiling as usize).max(route.drafts() as usize)
         };
+        // Gemma 4's expanded prompt (soft-token spans included) is only known now, so its static
+        // preallocation is admitted here, before anything is allocated for the route.
+        if let Some(m) = &g4 {
+            let spliced_route = match route {
+                DecodeRoute::Engine { proposer, drafts } if drafts > 0 => DecodeRoute::Engine {
+                    proposer,
+                    drafts: u32::try_from(provisioned_drafts).unwrap_or(u32::MAX),
+                },
+                other => other,
+            };
+            let required = self
+                .spliced_request_bytes(spliced_route, m.expanded_ids.len(), req.max_new_tokens)
+                .ok_or_else(|| {
+                    CoreError::InvalidRequest("request memory estimate overflow".into())
+                })?;
+            let available = self.request_memory()?;
+            // Bound first: a retry locks the prefix cache again.
+            let admitted = core_llm::admit_request_memory_with_geometry(
+                m.expanded_ids.len(),
+                req.max_new_tokens,
+                self.descriptor.capabilities.max_context_tokens,
+                required,
+                self.prefix_cache().reclaim_for(required, available),
+            );
+            if let Err(error) = admitted {
+                if let Some(flags) = flags.after_refusal(
+                    requested_speculative,
+                    route,
+                    adaptive_ceiling,
+                    qwen4,
+                    &error,
+                ) {
+                    drop(g4);
+                    drop(_cuda_graphs_scope);
+                    drop(_progress);
+                    return self.generate_resolving(req, on_event, flags);
+                }
+                return Err(error);
+            }
+        }
         if let Some(ap) = adaptive_plan.as_mut() {
             *ap = ap.clone().clamped_to(provisioned_drafts as u32);
         }
@@ -2460,36 +2472,8 @@ impl LlamaProvider {
                     (None, Some(m)) => {
                         // Gemma 4 multimodal: the spliced embeddings prefill the step cache on
                         // ordinary causal 1-D positions (no M-RoPE, so no position shift), then the
-                        // continuation decodes through the engine. The expanded prompt (soft-token
-                        // spans included) is only known here, so its static preallocation is
-                        // admitted here, before anything is allocated.
+                        // continuation decodes through the engine.
                         let capacity = m.expanded_ids.len().saturating_add(config.max_new_tokens);
-                        let spliced_route = match route {
-                            DecodeRoute::Engine { proposer, drafts } if drafts > 0 => {
-                                DecodeRoute::Engine {
-                                    proposer,
-                                    drafts: u32::try_from(provisioned_drafts).unwrap_or(u32::MAX),
-                                }
-                            }
-                            other => other,
-                        };
-                        let required = self
-                            .spliced_request_bytes(
-                                spliced_route,
-                                m.expanded_ids.len(),
-                                req.max_new_tokens,
-                            )
-                            .ok_or_else(|| {
-                                CoreError::InvalidRequest("request memory estimate overflow".into())
-                            })?;
-                        let available = self.request_memory()?;
-                        core_llm::admit_request_memory_with_geometry(
-                            m.expanded_ids.len(),
-                            req.max_new_tokens,
-                            self.descriptor.capabilities.max_context_tokens,
-                            required,
-                            self.prefix_cache().reclaim_for(required, available),
-                        )?;
                         let mut cache = model
                             .new_cache_for(
                                 capacity + tree_extra_positions(provisioned_drafts, tree_workspace),
