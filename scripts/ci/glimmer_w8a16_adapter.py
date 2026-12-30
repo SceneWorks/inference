@@ -25,6 +25,33 @@ PRIOR = parity.coordinate('31d4c63314ec3805638a58a6a3c802c3b33647d3', 5138036944
 PLAIN = parity.coordinate('62ee26b06359d212f3eb1d8ccaae576a186e3a29', 51374272634, 17680713899,
                           '32538e303654354a8726ea2bef20cd7bdb9beb06d2da14c3779c2788a8a30376')
 PLAIN_RECEIPT = 'b8a664d51c38b0b778ab06ebc667feef24b5a73e7e16a60c5e986bf8d83620e5'
+DIAGNOSTIC_CONTROL = parity.coordinate('cc792f8c17cacd7d7676a05b19df3c77bcf356b2', 51401845366, 17705717101,
+                                       'fb91f12d6c309b2e7c156c9de3e10859ee7d7d6918262ffe5d1c513bbbdd40bf')
+LATER_RUNS = (
+    dict(label='adapter_draft',
+         **parity.coordinate('475a622e2467207a26d0cc82eb72754157706222', 52250440617, 18032851907,
+                             'ed5a0a815b1210fa964312f51f80060cb80b9ea8d29f514c3cc1c90ee57b028e'),
+         receipt_sha256='8ab057593a4d9d7d71779bb5be977885954f2f1129a7520a8499026dd5df9835',
+         cuda_device_uuid='GPU-e4b79931-7be6-f216-460a-f5405cfafffe', draft_precision='bf16'),
+    dict(label='adapter_only',
+         **parity.coordinate('475a622e2467207a26d0cc82eb72754157706222', 52277902811, 18044057231,
+                             '7c0d2eacfdc45e03d652ae6431e7f02cd958c08cf9af861350056ac0f21b52b0'),
+         receipt_sha256='012a881b433526e4214ecb561dc2247764823c10dbbe6fd09b1bb50eed8137c6',
+         cuda_device_uuid='GPU-b1a31911-c7b4-2901-3d8b-9a62e228bfc0', draft_precision=None),
+)
+EVIDENCE_SCHEMA = 'glimmer-cuda-q8-lora-window-regression-v1'
+EVIDENCE_PATH = 'docs/evidence/glimmer/cuda_q8_lora_window_regression.json'
+COMPARABLE_TARGET_ROWS = 294
+COMPARABLE_TARGET_MATRICES = 44
+LATER_WINDOW_TAP25_ROW5_MAX_ABS = 0.75
+V1_WINDOW_TAP25_LIMITS = dict(max_abs=1.272735595703125, rmse=0.07154647030986237,
+                              cosine_distance=0.0002375122010671582)
+V2_WINDOW_TAP25_LIMITS = dict(max_abs=2.1259613037109375, rmse=0.08371617852143032,
+                              cosine_distance=0.0003240766771182404)
+LAYER_ORDER = ('tap1', 'tap13', 'tap25', 'tap37', 'tap49', 'logits')
+KERNEL_SETTINGS_KEYS = ('fixed_order_decode', 'prefill_projection', 'decode_projection',
+                        'decode_attention', 'qk_norm_rope', 'direct_softmax',
+                        'prefill_chunk_size', 'workspace_bytes')
 MISS = dict(first_observed=1.5, first_row=5, limit=1.272735595703125, worst_observed=1.5, worst_row=5)
 N = 2367
 CHUNKS = [256]*9 + [57] + [1]*6
@@ -246,13 +273,28 @@ def verify_teacher(document, report, hashes, plan_sha):
                     check_delta(measured[what], width, hashes[f'{arm}.{key}.{suffix}'] == pair[what])
 
 
+def verify_kernel_settings(settings):
+    if not isinstance(settings, dict):
+        raise ValueError('kernel_settings must be an object')
+    parity.exact_keys(settings, KERNEL_SETTINGS_KEYS, 'W8A16 kernel settings')
+    if (type(settings['fixed_order_decode']) is not bool or type(settings['direct_softmax']) is not bool
+            or not all(isinstance(settings[k], str) and settings[k]
+                       for k in ('prefill_projection', 'decode_projection', 'decode_attention', 'qk_norm_rope'))
+            or not parity.integer(settings['prefill_chunk_size'], 1, N)
+            or settings['workspace_bytes'] != (32 << 20)):
+        raise ValueError('invalid W8A16 kernel settings')
+
+
 def verify_runtime(document, runtime):
     from scripts.ci import glimmer_native as g
-    parity.exact_keys(runtime, ('build mode repo revision config_sha256 device local_kv global_kv cuda_ordinal '
-                      'cuda_visibility host_required_bytes device_required_bytes activation layer_residency '
-                      'offload_policy draft_revision draft_sha256 draft_precision adapter_digest bf16_transfer '
-                      'adapter_transfer_refusal adapter_origin adapter_base_revision window_extra_bytes workspace_bytes').split(),
-                      'W8A16 adapter runtime')
+    base_keys = ('build mode repo revision config_sha256 device local_kv global_kv cuda_ordinal '
+                 'cuda_visibility host_required_bytes device_required_bytes activation layer_residency '
+                 'offload_policy draft_revision draft_sha256 draft_precision adapter_digest bf16_transfer '
+                 'adapter_transfer_refusal adapter_origin adapter_base_revision window_extra_bytes workspace_bytes').split()
+    expected_keys = (*base_keys, 'kernel_settings') if 'kernel_settings' in runtime else base_keys
+    parity.exact_keys(runtime, expected_keys, 'W8A16 adapter runtime')
+    if 'kernel_settings' in runtime:
+        verify_kernel_settings(runtime['kernel_settings'])
     g.quant_native.verify_identity(document, runtime)
     g.verify_pair(document, runtime)
     if (runtime['window_extra_bytes'] != EXTRA_BYTES or runtime['workspace_bytes'] != 32 << 20
@@ -417,3 +459,194 @@ def fetch(coordinate, out, document, roots):
     report = raw.read_json(out/'diagnostic.json')
     validate(document, report, roots, authenticate_prior(), digest(out/'plan.json'), run, attempt)
     return report
+
+
+def original_limit_verdict(observed, v1_limits, v2_limits=None):
+    """Evaluate the original v1 three-metric bound independently of any newer rule."""
+    if not isinstance(observed, dict) or not isinstance(v1_limits, dict):
+        raise ValueError('observed metrics and v1_limits must be dicts')
+    failures = []
+    for metric in raw.METRICS:
+        if metric not in observed:
+            continue
+        if metric not in v1_limits:
+            raise ValueError(f'missing original v1 limit for {metric}')
+        value, limit = observed[metric], v1_limits[metric]
+        if not nonnegative(value) or not nonnegative(limit):
+            raise ValueError(f'invalid metric or limit for {metric}')
+        if value > limit:
+            failures.append(dict(metric=metric, observed=float(value), limit=float(limit)))
+    if not any(metric in observed for metric in raw.METRICS):
+        raise ValueError('no comparable metrics supplied')
+    v1_passed = not failures
+    newer_passed = None
+    if v2_limits is not None:
+        newer_passed = True
+        for metric in raw.METRICS:
+            if metric not in observed:
+                continue
+            if metric not in v2_limits or not nonnegative(v2_limits[metric]):
+                raise ValueError(f'invalid newer limit for {metric}')
+            if observed[metric] > v2_limits[metric]:
+                newer_passed = False
+    return dict(
+        original_v1_passed=v1_passed,
+        original_v1_failures=failures,
+        newer_rule_passed=newer_passed,
+        masked_by_newer_rule=(not v1_passed) and (newer_passed is True),
+    )
+
+
+def first_diverging_site(baseline_matrices, candidate_matrices):
+    """Locate the earliest forward layer/row where candidate diverges from baseline."""
+    prefill_row0_identical = True
+    first = None
+    for matrix in LAYER_ORDER:
+        if matrix not in baseline_matrices or matrix not in candidate_matrices:
+            raise ValueError(f'missing window matrix {matrix} for divergence scan')
+        base_rows = baseline_matrices[matrix]['rows']
+        cand_rows = candidate_matrices[matrix]['rows']
+        if len(base_rows) != len(cand_rows) or not base_rows:
+            raise ValueError(f'mismatched row counts for {matrix}')
+        if base_rows[0] != cand_rows[0]:
+            prefill_row0_identical = False
+        if first is None:
+            for idx, (b_row, c_row) in enumerate(zip(base_rows, cand_rows, strict=True)):
+                if b_row != c_row:
+                    delta = max(abs(float(c_row[m]) - float(b_row[m])) for m in raw.METRICS)
+                    first = dict(matrix=matrix, row=idx, baseline=dict(b_row), candidate=dict(c_row),
+                                 max_metric_delta=delta)
+                    break
+    return dict(prefill_row0_identical=prefill_row0_identical, first_diverging=first)
+
+
+def build_recurrence_capture(matrices, file_hashes, runtime, *, baseline_matrices=None, v2_limits=None):
+    """Capture failing rows, operands, first diverging site, and kernel settings on recurrence."""
+    failing_rows = []
+    for matrix in LAYER_ORDER:
+        record = matrices[matrix]
+        limits = record['gate']['limits']
+        v2 = v2_limits.get(matrix) if v2_limits else None
+        for idx, row in enumerate(record['rows']):
+            verdict = original_limit_verdict(row, limits, v2)
+            for item in verdict['original_v1_failures']:
+                failing_rows.append(dict(
+                    matrix=matrix, row=idx, metric=item['metric'],
+                    observed=item['observed'], v1_limit=item['limit'],
+                    v2_limit=v2[item['metric']] if v2 else None,
+                    masked_by_newer_rule=verdict['masked_by_newer_rule'],
+                ))
+    operand_keys = ('x.bf16', 'q.base.bf16', 'k.base.bf16', 'gate.base.bf16',
+                    'stock.q.f32le', 'stock.k.f32le', 'stock.gate.f32le',
+                    'stock.q.sha256', 'stock.k.sha256', 'stock.gate.sha256')
+    operands = dict(
+        weights_repo=runtime['repo'],
+        weights_revision=runtime['revision'],
+        weights_config_sha256=runtime['config_sha256'],
+        adapter_digest=runtime['adapter_digest'],
+        adapter_origin=runtime['adapter_origin'],
+        adapter_base_revision=runtime['adapter_base_revision'],
+        prompt_case='window',
+        prompt_tokens=N,
+        prefill_chunks=list(CHUNKS),
+        oracle_tiles=list(ORACLE),
+        local_kv=runtime['local_kv'],
+        global_kv=runtime['global_kv'],
+        layer_residency=runtime['layer_residency'],
+        offload_policy=runtime['offload_policy'],
+        cuda_device_uuid=runtime['cuda_visibility'],
+        cuda_ordinal=runtime['cuda_ordinal'],
+        l0_operand_sha256={k: file_hashes[k] for k in operand_keys if k in file_hashes},
+    )
+    if 'kernel_settings' in runtime:
+        verify_kernel_settings(runtime['kernel_settings'])
+        kernel_settings = dict(recorded=True, **runtime['kernel_settings'])
+    else:
+        kernel_settings = dict(recorded=False, reason='historical_pre_sw7711_run')
+    return dict(
+        original_v1_passed=not failing_rows,
+        failing_rows=failing_rows,
+        operands=operands,
+        first_diverging_site=(first_diverging_site(baseline_matrices, matrices)
+                              if baseline_matrices is not None else None),
+        kernel_settings=kernel_settings,
+    )
+
+
+def verify_retained_evidence(evidence):
+    """Validate the SW-7711 retained-runs evidence record (AC1 & AC2)."""
+    if not isinstance(evidence, dict) or evidence.get('schema') != EVIDENCE_SCHEMA:
+        raise ValueError('wrong CUDA Q8 LoRA window regression evidence schema')
+    if (evidence.get('item') != 'SW-7711' or evidence.get('extends') != 'SW-7685'
+            or evidence.get('comparable_target_rows') != COMPARABLE_TARGET_ROWS
+            or evidence.get('comparable_target_matrices') != COMPARABLE_TARGET_MATRICES):
+        raise ValueError('wrong SW-7711 evidence identity or row count')
+    v1_limits = evidence['original_v1_window_tap25_limits']
+    v2_limits = evidence['newer_v2_window_tap25_limits']
+    if v1_limits != V1_WINDOW_TAP25_LIMITS or v2_limits != V2_WINDOW_TAP25_LIMITS:
+        raise ValueError('altered window.tap25 v1/v2 limits')
+
+    diag = evidence['diagnostic_evidence']
+    if diag.get('evidence_role') != 'diagnostic' or diag.get('qualifying') is not False:
+        raise ValueError('earlier 1.5 evidence must be labeled as non-qualifying diagnostic evidence')
+    prior = diag['prior_failure']
+    for key in ('run_id', 'run_attempt', 'artifact_id', 'source_sha', 'artifact_sha256'):
+        if prior.get(key) != PRIOR[key]:
+            raise ValueError(f'prior failure provenance mismatch on {key}')
+    if prior.get('window_tap25_row5_max_abs') != MISS['first_observed']:
+        raise ValueError('prior failure max_abs mismatch')
+    expected_prior_verdict = original_limit_verdict({'max_abs': prior['window_tap25_row5_max_abs']},
+                                                    v1_limits, v2_limits)
+    if (prior.get('original_v1_verdict') != expected_prior_verdict
+            or expected_prior_verdict['original_v1_passed'] is not False
+            or expected_prior_verdict['masked_by_newer_rule'] is not True):
+        raise ValueError('prior diagnostic 1.5 must fail v1 even when v2 passes')
+
+    ctrl = diag['sw7685_control']
+    for key in ('run_id', 'run_attempt', 'artifact_id', 'source_sha', 'artifact_sha256'):
+        if ctrl.get(key) != DIAGNOSTIC_CONTROL[key]:
+            raise ValueError(f'SW-7685 control provenance mismatch on {key}')
+    if ctrl.get('arms') != list(ARMS) or ctrl.get('all_arms_byte_identical') is not True:
+        raise ValueError('SW-7685 control arms mismatch')
+    ctrl_verdict = original_limit_verdict(ctrl['window_tap25_row5'], v1_limits, v2_limits)
+    if (ctrl.get('original_v1_verdict') != ctrl_verdict
+            or ctrl['window_tap25_row5']['max_abs'] != MISS['first_observed']
+            or ctrl_verdict['original_v1_passed'] is not False
+            or ctrl_verdict['masked_by_newer_rule'] is not True):
+        raise ValueError('SW-7685 diagnostic 1.5 must fail v1 even when v2 passes')
+
+    later = evidence['later_retained_runs']
+    if len(later) != len(LATER_RUNS):
+        raise ValueError('expected both later retained runs')
+    later_hashes = []
+    for actual, expected in zip(later, LATER_RUNS, strict=True):
+        for key in ('label', 'run_id', 'run_attempt', 'artifact_id', 'source_sha',
+                    'artifact_sha256', 'receipt_sha256', 'cuda_device_uuid', 'draft_precision'):
+            if actual.get(key) != expected[key]:
+                raise ValueError(f'later run provenance mismatch on {key}')
+        if (actual.get('comparable_target_rows') != COMPARABLE_TARGET_ROWS
+                or actual.get('comparable_target_matrices') != COMPARABLE_TARGET_MATRICES
+                or actual.get('v1_rejected_rows') != 0
+                or actual.get('v1_passed_all_rows') is not True
+                or actual['window_tap25_row5']['max_abs'] != LATER_WINDOW_TAP25_ROW5_MAX_ABS):
+            raise ValueError('later run failed to reproduce 0.75 or pass all 294 rows under v1')
+        verdict = original_limit_verdict(actual['window_tap25_row5'], v1_limits, v2_limits)
+        if actual.get('original_v1_verdict') != verdict or verdict['original_v1_passed'] is not True:
+            raise ValueError('later run original v1 verdict mismatch')
+        later_hashes.append(actual['window_matrix_sha256'])
+    if later_hashes[0] != later_hashes[1] or evidence.get('later_runs_all_44_target_matrices_identical') is not True:
+        raise ValueError('later retained runs must match across all window and target matrices')
+
+    loc = evidence['old_vs_new_localization']
+    if (loc.get('prefill_row0_identical_all_six_matrices') is not True
+            or loc['first_diverging_site'].get('matrix') != 'tap1'
+            or loc['first_diverging_site'].get('row') != 1
+            or loc.get('decode_rows_changed') != [1, 2, 3, 4, 5, 6]):
+        raise ValueError('unexpected old-vs-new localization')
+
+    uncertainty = evidence['bounded_residual_uncertainty']
+    if (uncertainty.get('cause_status') != 'unknown_bounded'
+            or uncertainty.get('historical_cause_identified') is not False
+            or not uncertainty.get('ruled_out_causes')
+            or not uncertainty.get('candidate_decode_path_commits')):
+        raise ValueError('historical cause must remain explicitly bounded and unknown without controlled ablation')
