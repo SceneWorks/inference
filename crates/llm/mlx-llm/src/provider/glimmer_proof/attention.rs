@@ -100,16 +100,33 @@ fn refuse_faults(
     exact: &[Fp64Row],
 ) -> crate::Result<()> {
     let (mut rows, mut worst) = (exact.iter(), [0f64; 2]);
+    let mut sampled = 0usize;
     step_limit::checked(operands, window, heads, |head, row, seen| {
-        let exact = rows.next().expect("a checked row");
-        assert_eq!((exact.head, exact.row), (head, row));
-        for (worst, faulty) in worst.iter_mut().zip(seen.faulty()) {
-            *worst = worst.max(exact.beyond(&faulty));
+        let exact = rows.next().ok_or_else(|| {
+            crate::Error::Msg(format!(
+                "{name}: missing required FP64 reference row for head {head} row {row}"
+            ))
+        })?;
+        if (exact.head, exact.row) != (head, row) {
+            return Err(crate::Error::Msg(format!(
+                "{name}: expected reference row ({head}, {row}), found ({}, {})",
+                exact.head, exact.row
+            )));
         }
+        for (worst, faulty) in worst.iter_mut().zip(seen.faulty()) {
+            *worst = worst.max(exact.beyond(&faulty)?);
+        }
+        sampled += 1;
+        Ok(())
     })?;
-    assert!(rows.next().is_none());
+    if sampled == 0 || rows.next().is_some() {
+        return Err(crate::Error::Msg(format!(
+            "{name}: sampled {sampled} rows, mismatch with {} expected rows",
+            exact.len()
+        )));
+    }
     println!(
-        "Glimmer attention {name}: BF16 weights {:.1} of the limit, BF16 partial sums {:.1}",
+        "Glimmer attention {name} ({sampled} sampled rows): BF16 weights {:.1} of the limit, BF16 partial sums {:.1}",
         worst[0], worst[1]
     );
     let keys = operands[1].shape()[2];
@@ -142,17 +159,27 @@ fn report(
     let (kernel, replaced) = (beyond_fp64(exact, &now.0)?, beyond_fp64(exact, &before.0)?);
     let ms = |t: &[f64; 3]| format!("{:.2} ms ({:.2} to {:.2})", t[0], t[1], t[2]);
     println!(
-        "Glimmer attention {name}: {}, before {}; beyond FP64 {kernel:.3} of the limit, before \
-         {replaced:.3}, MLX's fused attention {refused:.3}; {:.1} MB beside the operands, before {:.1}",
+        "Glimmer attention {name}: {}, before {}; beyond FP64 {:.3} of the limit ({}), before \
+         {:.3}, MLX's fused attention {:.3}; {:.1} MB beside the operands, before {:.1}",
         ms(&now.1),
         ms(&before.1),
+        kernel.worst,
+        kernel.summary(),
+        replaced.worst,
+        refused.worst,
         now.2 as f64 / 1e6,
         before.2 as f64 / 1e6
     );
-    assert!(kernel <= 1., "{name}: {kernel}");
     assert!(
-        !refuse || refused > 1.,
-        "{name}: the comparison accepts MLX's sums: {refused}"
+        kernel.worst <= 1.,
+        "{name}: {:.3} at {:?}",
+        kernel.worst,
+        kernel.worst_location
+    );
+    assert!(
+        !refuse || refused.worst > 1.,
+        "{name}: the comparison accepts MLX's sums: {:.3}",
+        refused.worst
     );
     Ok(())
 }
@@ -604,6 +631,7 @@ fn step_rows(
     let mut rows = Vec::new();
     step_limit::checked(operands, window, heads, |head, row, seen| {
         rows.push(seen.row(head, row));
+        Ok(())
     })?;
     Ok(rows)
 }
