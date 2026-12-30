@@ -44,7 +44,7 @@ impl Runtime {
             last_reused: Default::default(),
             prefixes: Prefixes::new(budget),
         };
-        runtime.synchronize()?;
+        runtime.drain_device()?;
         spec.check_canceled()?;
         Ok(runtime)
     }
@@ -53,12 +53,8 @@ impl Runtime {
         self.model.weights().resident_bytes()
     }
 
-    pub(crate) fn synchronize(&self) -> Result<()> {
-        self.model
-            .weights()
-            .device()
-            .synchronize()
-            .map_err(Error::backend)
+    pub(crate) fn drain_device(&self) -> Result<()> {
+        crate::provider::sync_device(self.model.weights().device()).map_err(Error::backend)
     }
 
     pub(crate) fn clear_prefix_cache(&self) {
@@ -169,7 +165,7 @@ impl Session for Request<'_> {
                 )?;
                 // Keep queued work and cancellation latency bounded even during
                 // a very long prompt with no host-visible intermediate outputs.
-                self.runtime.synchronize()?;
+                self.runtime.drain_device()?;
                 continue;
             }
             let output = device_result(model.forward(&embeddings, &mut state, &canceled), cancel)?;

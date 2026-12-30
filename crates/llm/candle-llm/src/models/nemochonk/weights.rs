@@ -128,7 +128,7 @@ impl Weights {
                 .ok_or(candle_core::Error::CannotFindTensor { path: key })?;
             *w = rounded(w, BLOCK_SIZE, Some(&scales))?;
         }
-        device.synchronize()?;
+        crate::provider::sync_device(device)?;
         snapshot
             .ensure_unchanged()
             .map_err(candle_core::Error::wrap)?;

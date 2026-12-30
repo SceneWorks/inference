@@ -48,7 +48,7 @@ impl Native for Runtime {
         self.clear_prefix_cache()
     }
     fn synchronize(&self) -> CoreResult<()> {
-        self.synchronize()
+        self.drain_device()
     }
     fn session(&self, limit: u64) -> impl Session + '_ {
         self.session_with_cache_limit(limit)
