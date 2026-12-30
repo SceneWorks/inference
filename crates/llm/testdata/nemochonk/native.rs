@@ -510,7 +510,26 @@ fn stream(model: &dyn TextLlm, req: &TextLlmRequest) -> core_llm::TextLlmOutput 
     output
 }
 
-fn exercise(model: &dyn TextLlm, tokenizer: &Tekken) -> Value {
+fn answer_schema() -> core_llm::JsonSchema {
+    core_llm::JsonSchema::compile(&json!({
+        "type": "object",
+        "properties": {"answer": {"type": "integer"}},
+        "required": ["answer"],
+        "additionalProperties": false
+    }))
+    .expect("valid coordinator response schema")
+}
+
+#[test]
+fn coordinator_schema_compiles_without_device_setup() {
+    let _ = answer_schema();
+}
+
+fn exercise(
+    model: &dyn TextLlm,
+    tokenizer: &Tekken,
+    response_schema: core_llm::JsonSchema,
+) -> Value {
     let request = greedy(
         "Reply with the number of days in a week, as a single digit.",
         256,
@@ -569,9 +588,7 @@ fn exercise(model: &dyn TextLlm, tokenizer: &Tekken) -> Value {
         "Return JSON with the key answer and the number of days in a week.",
         384,
     );
-    schema.constraint = Some(core_llm::Constraint::JsonSchema(
-        core_llm::JsonSchema::compile(&json!({"type":"object","properties":{"answer":{"type":"integer","enum":[7]}},"required":["answer"],"additionalProperties":false})).unwrap()
-    ));
+    schema.constraint = Some(core_llm::Constraint::JsonSchema(response_schema));
     assert_eq!(
         parse(stream(model, &schema).text.as_bytes()),
         json!({"answer":7})
@@ -697,6 +714,7 @@ pub(super) fn run<R: Native + 'static>(
     assert!(source
         .bytes()
         .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    let schema = answer_schema();
     let mut spec = LoadSpec::dense(snapshot);
     spec.prefix_cache_bytes = Some(1024 * 1024 * 1024);
     let tokenizer = Tekken::from_file(&Path::new(snapshot).join("tekken.json")).unwrap();
@@ -727,7 +745,7 @@ pub(super) fn run<R: Native + 'static>(
     let budget = report.prefix_cache_bytes.expect("Nano prefix budget");
     assert!(budget <= spec.prefix_cache_bytes.unwrap());
     metrics["prefix_budget_bytes"] = json!(budget);
-    metrics["long"] = exercise(&*model, &tokenizer);
+    metrics["long"] = exercise(&*model, &tokenizer, schema);
     model.synchronize_before_release().unwrap();
     metrics["peak_bytes"] = json!(peak());
     // A numerical refusal must still allow independent cache, streaming,
