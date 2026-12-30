@@ -42,6 +42,7 @@ All 7 required areas are replayed programmatically from `pass_rules_sensitivity_
 | `drafts` | 51350585999 | refused | hybrid | refused | `unverified_missing_tensors` | NVFP4 draft `block_hidden` 0.187 > 0.08; old tensors absent. |
 | `drafts` | 52008581978 | refused | hybrid | not_graded | **refused** | MLX W4A16 draft passed both v3 scores; refused by exact FP32 selector bound (1.2x); fixed by `73b5d348b`. |
 | `drafts` | 52219163336 | accepted | hybrid | refused | accepted | MLX BF16 draft misses 350 fixed limits; passes v3 (`3.5560 <= 3.6464`). |
+| `drafts` | 52274450168 | accepted | hybrid | refused | accepted | CUDA BF16 draft misses 89 fixed limits; passes v3 (`1.0213 <= 1.0406`). |
 | `nvfp4_bias` | 51795728747 | refused | arithmetic | refused | accepted (revised 2u lean) | Two real one-sided lean cases (`-0.164`, `-0.168` vs `0.125`); revised `2u` lean bound passes (`<= 0.26` of new limit); run 51798711932 passed all 45 cases. |
 | `attention_rounding` | 51785482814 | accepted | arithmetic | accepted | `unverified_missing_tensors` | Old per-row tensors absent; synthetic FP32 vs BF16-sum tests verify `6 * sigma`. |
 | `per_adapter_lora_coverage` | 52125771618 | refused | arithmetic | refused | `unverified_missing_tensors` | CUDA W4A16 predicted share `0.0538` vs `> 0.0566` required; old capture absent; new run `52247980526` passed. |

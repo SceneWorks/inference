@@ -383,11 +383,30 @@
         {"metric": "short.layer2_mlp_pre.cosine", "measured": 0.0278, "limit": 0.005}
       ],
       "new_rule_checks": [
-        {"metric": "v3.worst_row", "measured": 3.5560, "limit": 3.6464},
-        {"metric": "v3.level", "measured": 1.0213, "limit": 1.0406}
+        {"metric": "v3.worst_row", "measured": 3.5560, "limit": 3.6464}
       ],
       "tensors_available": true,
       "note": "Recorded draft run fails 350 fixed draft limits; passes sealed v3 calibrated limits (tight margin: 3.5560 vs 3.6464)."
+    },
+    {
+      "id": "draft-cuda-bf16-52274450168",
+      "area": "drafts",
+      "row": "3",
+      "run_id": 52274450168,
+      "backend": "candle-cuda",
+      "build": "bf16-draft",
+      "original_verdict": "accepted",
+      "limit_basis": "hybrid_calibrated_and_arithmetic",
+      "old_rule": "fixed draft limits (0.08 layer rel RMSE)",
+      "new_rule": "v3 draft calibrated (campaign 51682038085)",
+      "old_rule_checks": [
+        {"metric": "window.layer4_mlp_post.rel_rmse", "measured": 0.1467, "limit": 0.08}
+      ],
+      "new_rule_checks": [
+        {"metric": "v3.level", "measured": 1.0213, "limit": 1.0406}
+      ],
+      "tensors_available": true,
+      "note": "Recorded draft run fails 89 fixed draft limits; passes sealed v3 calibrated limits (tight margin: 1.0213 vs 1.0406)."
     },
     {
       "id": "nvfp4-bias-51795728747",

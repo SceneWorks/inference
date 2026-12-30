@@ -4,6 +4,7 @@ CPU-only unit tests (no torch, no numpy, no GPU, no learned model/layer/training
 """
 from __future__ import annotations
 
+from dataclasses import FrozenInstanceError
 import hashlib
 import json
 import math
@@ -32,7 +33,7 @@ class HistoricalReplayTests(unittest.TestCase):
     def test_replays_all_seven_required_areas_and_preserves_original_verdicts(self) -> None:
         summary = sens.replay_historical_evidence()
         self.assertEqual(summary["areas_covered"], sorted(sens.REQUIRED_AREAS))
-        self.assertGreaterEqual(summary["total_cases"], 20)
+        self.assertGreaterEqual(summary["total_cases"], 23)
         self.assertGreater(summary["unverified_missing_tensors_count"], 0)
         self.assertGreater(summary["preserved_refusals_count"], 0)
         # Arithmetic bounds and calibrated limits are explicitly distinguished.
@@ -70,9 +71,21 @@ class HistoricalReplayTests(unittest.TestCase):
             "whole-model-cuda-w4a16-52260357059",
             "layer-cuda-nvfp4-lora-52206897637",
             "draft-mlx-bf16-52219163336",
+            "draft-cuda-bf16-52274450168",
         ):
             self.assertEqual(by_id[case_id]["old_rule_verdict"], "refused", case_id)
             self.assertEqual(by_id[case_id]["new_rule_verdict"], "accepted", case_id)
+
+        # Verify MLX BF16 52219163336 and CUDA BF16 52274450168 carry their distinct v3 metrics.
+        fixture_by_id = {case["id"]: case for case in sens.load_sensitivity_fixture()["historical_cases"]}
+        self.assertEqual(
+            fixture_by_id["draft-mlx-bf16-52219163336"]["new_rule_checks"],
+            [{"metric": "v3.worst_row", "measured": 3.5560, "limit": 3.6464}],
+        )
+        self.assertEqual(
+            fixture_by_id["draft-cuda-bf16-52274450168"]["new_rule_checks"],
+            [{"metric": "v3.level", "measured": 1.0213, "limit": 1.0406}],
+        )
 
     def test_aligns_with_committed_outcomes_and_preserves_locked_files(self) -> None:
         alignment = sens.verify_outcomes_alignment(ROOT)
@@ -212,6 +225,94 @@ class DefectSensitivityAndBoundaryTests(unittest.TestCase):
         bf16_out = [s_j / bf16_mass for s_j in bf16_partial]
         bad = sens.check_attention_rounding(q, k_rows, v_rows, scale, bf16_out)
         self.assertFalse(bad["passes_new"])
+
+    def test_attention_lane_reduction_matches_step_limit_strided_order(self) -> None:
+        # With 64 keys, parts 0..63 are populated and 64..127 are empty.
+        # step_limit.rs reduces `parts.iter().skip(lane).step_by(32)` (so lane l gets parts l and l+32),
+        # unlike contiguous `lane * 4 + slot` (which puts 4 populated parts in lanes 0..15 and 0 in 16..31).
+        dim = 4
+        keys = 64
+        scale = 0.5
+        q = [1.0, 0.0, 0.0, 0.0]
+        # Distinct scores and values so lane partial-sum squaring distinguishes strided vs contiguous order.
+        k_rows = [[float(i % 7) * 0.25, 0.0, 0.0, 0.0] for i in range(keys)]
+        v_rows = [[float((i + 1) * (j + 1)) for j in range(dim)] for i in range(keys)]
+
+        ref = sens.attention_step_reference_and_limits(q, k_rows, v_rows, scale)
+
+        # Independently compute step_limit.rs strided lane reduction (lane, lane+32, lane+64, lane+96)
+        # and contiguous lane reduction (lane*4 + slot) to verify exact match with strided and divergence from contiguous.
+        scores = [math.fsum(a * b for a, b in zip(q, k_vec, strict=True)) * scale for k_vec in k_rows]
+        top = max(scores)
+        parts_peak = [-math.inf] * sens.ATTENTION_PARTS
+        parts_mass = [0.0] * sens.ATTENTION_PARTS
+        parts_sum = [[0.0] * dim for _ in range(sens.ATTENTION_PARTS)]
+        errors = 0.0
+        base_masses = 0.0
+        linear = [0.0] * dim
+        square = [0.0] * dim
+        base_sums_sq = [0.0] * dim
+        base_rescaled: list[tuple[float, float, list[float]]] = []
+        for i, (s, k_vec, v_vec) in enumerate(zip(scores, k_rows, v_rows, strict=True)):
+            p = i % sens.ATTENTION_PARTS
+            parts_peak[p] = s
+            w = math.exp(s - top)
+            e = w * w * (sens._attention_score_variance(q, k_vec, s, scale) + sens.EXP_VAR)
+            errors += e
+            parts_mass[p] += w
+            base_masses += parts_mass[p] * parts_mass[p]
+            for j in range(dim):
+                parts_sum[p][j] += w * v_vec[j]
+                base_sums_sq[j] += parts_sum[p][j] * parts_sum[p][j]
+                linear[j] += e * v_vec[j]
+                square[j] += e * v_vec[j] * v_vec[j]
+
+        def reduce_sigmas(strided: bool) -> list[float]:
+            masses = base_masses
+            sums_sq = list(base_sums_sq)
+            rescaled = list(base_rescaled)
+            total_mass = 0.0
+            total_sum = [0.0] * dim
+            for lane in range(sens.ATTENTION_LANES):
+                lane_mass = 0.0
+                lane_sum = [0.0] * dim
+                indices = (
+                    range(lane, sens.ATTENTION_PARTS, sens.ATTENTION_LANES)
+                    if strided
+                    else range(lane * 4, lane * 4 + 4)
+                )
+                for p in indices:
+                    if parts_mass[p] > 0.0:
+                        change = top - parts_peak[p]
+                        rescaled.append((sens.EXP_VAR + sens.THIRD * change * change, parts_mass[p], list(parts_sum[p])))
+                        lane_mass += parts_mass[p]
+                        masses += lane_mass * lane_mass
+                        for j in range(dim):
+                            lane_sum[j] += parts_sum[p][j]
+                            sums_sq[j] += lane_sum[j] * lane_sum[j]
+                total_mass += lane_mass
+                masses += total_mass * total_mass
+                for j in range(dim):
+                    total_sum[j] += lane_sum[j]
+                    sums_sq[j] += total_sum[j] * total_sum[j]
+            exact = [s_j / total_mass for s_j in total_sum]
+            inv_mass_sq = 1.0 / (total_mass * total_mass)
+            out = []
+            for j in range(dim):
+                y = exact[j]
+                w_var = (square[j] - 2.0 * y * linear[j] + y * y * errors) * inv_mass_sq
+                r_var = math.fsum(
+                    var * (p_sum[j] - y * p_mass) * (p_sum[j] - y * p_mass) for var, p_mass, p_sum in rescaled
+                ) * inv_mass_sq
+                rd_var = sens.THIRD * ((sums_sq[j] + y * y * masses) * inv_mass_sq + y * y)
+                out.append(math.sqrt(max(0.0, w_var + r_var + rd_var)))
+            return out
+
+        expected_strided = reduce_sigmas(strided=True)
+        wrong_contiguous = reduce_sigmas(strided=False)
+        for got, exp, wrong in zip(ref["sigmas"], expected_strided, wrong_contiguous, strict=True):
+            self.assertAlmostEqual(got, exp, places=15)
+            self.assertNotAlmostEqual(got, wrong, places=12)
 
     def test_rejects_wrong_projection_scale(self) -> None:
         exact = [1.5, -2.25, 3.0, -0.75]
@@ -373,6 +474,26 @@ class PreEvaluationPinningAndAntiPostHocTests(unittest.TestCase):
             "layers": [0, 1, 2, 3],
             "controls": {"rope-bf16": True, "projection-skip": True, "one-head": True},
         }
+
+    def test_pin_rule_spec_preserves_tuple_immutability(self) -> None:
+        spec = sens.pin_rule_spec(
+            rule_id="immutability-check",
+            limit_basis="arithmetic_bound",
+            measured_quantity="fp64_error",
+            thresholds={"max_error": 0.01},
+            controls=["b-ctrl", "a-ctrl"],
+            expected_layers=[3, 1, 2],
+            exemptions=["ex-2", "ex-1"],
+        )
+        self.assertIsInstance(spec.controls, tuple)
+        self.assertIsInstance(spec.expected_layers, tuple)
+        self.assertIsInstance(spec.exemptions, tuple)
+        self.assertEqual(spec.controls, ("a-ctrl", "b-ctrl"))
+        self.assertEqual(spec.expected_layers, (1, 2, 3))
+        self.assertEqual(spec.exemptions, ("ex-1", "ex-2"))
+        self.assertEqual(spec.pinned_digest, spec.compute_digest())
+        with self.assertRaises(FrozenInstanceError):
+            spec.controls = ("tampered",)  # type: ignore[misc]
 
     def test_correct_control_passes(self) -> None:
         result = sens.evaluate_pinned(self.spec, self.good_candidate)

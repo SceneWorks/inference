@@ -9,7 +9,7 @@ for NVFP4 one-sided lean and MLX attention 6-sigma rounding.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import math
@@ -148,7 +148,7 @@ def pin_rule_spec(
         exemptions=tuple(sorted(set(exemptions))),
         pinned_digest="",
     )
-    return PinnedRuleSpec(**spec.payload(), pinned_digest=spec.compute_digest())
+    return replace(spec, pinned_digest=spec.compute_digest())
 
 
 def evaluate_pinned(spec: PinnedRuleSpec, candidate: dict[str, Any]) -> dict[str, Any]:
@@ -414,8 +414,9 @@ def attention_step_reference_and_limits(
     for lane in range(ATTENTION_LANES):
         lane_mass = 0.0
         lane_sum = [0.0] * dim
-        for slot in range(4):
-            p = lane * 4 + slot
+        # Strided lane reduction matching step_limit.rs (`parts.iter().skip(lane).step_by(LANES)`).
+        for slot in range(ATTENTION_PARTS // ATTENTION_LANES):
+            p = lane + slot * ATTENTION_LANES
             if parts_mass[p] > 0.0:
                 change = top - parts_peak[p]
                 rescaled.append((EXP_VAR + THIRD * change * change, parts_mass[p], list(parts_sum[p])))
