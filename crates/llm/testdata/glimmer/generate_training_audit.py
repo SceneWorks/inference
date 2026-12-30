@@ -9,8 +9,8 @@
 """Generate SW-7705 independent two-update training audit expectations for Muse Glimmer.
 
 Extends the tiny 4-layer publisher-layout Glimmer fixture using independent PyTorch
-autograd (`scripts/ci/glimmer_training_model.py`) and independent decoupled AdamW
-(`scripts/ci/glimmer_training_contract.py`). Uses neither trainer moments nor the
+autograd (`scripts/ci/glimmer_tiny_training_model.py`) and independent decoupled AdamW
+(`scripts/ci/training_audit_contract.py`). Uses neither trainer moments nor the
 shared support plan as expected values.
 
 Run on CPU via:
@@ -37,8 +37,8 @@ ROOT = HERE.parents[3]
 sys.path.insert(0, str(ROOT))
 
 from scripts.ci import glimmer_reference_model as ref_model
-from scripts.ci import glimmer_training_contract as spec
-from scripts.ci.glimmer_training_model import TinyGlimmerDecoder
+from scripts.ci import training_audit_contract as spec
+from scripts.ci.glimmer_tiny_training_model import TinyGlimmerDecoder
 
 TINY_DIR = HERE / "tiny"
 OUT_DIR = HERE / "training_audit"
@@ -128,7 +128,7 @@ def materialize_tiny_glimmer() -> tuple[dict, dict[str, torch.Tensor]]:
 def resolve_targets(weights: dict[str, torch.Tensor]) -> list[dict]:
     targets = []
     for suffix in TARGET_SUFFIXES:
-        module_path = spec.LANG + "layers." + suffix
+        module_path = spec.GLIMMER_LANG + "layers." + suffix
         w = weights[module_path + ".weight"]
         out_features, in_features = int(w.shape[0]), int(w.shape[1])
         rank = 3 if suffix.endswith("self_attn.gate_proj") else BASE_RANK
@@ -142,8 +142,8 @@ def resolve_targets(weights: dict[str, torch.Tensor]) -> list[dict]:
             alpha=alpha,
             use_rslora=USE_RSLORA,
             scale=scale,
-            lora_a_key=spec.PREFIX + suffix + ".lora_A.weight",
-            lora_b_key=spec.PREFIX + suffix + ".lora_B.weight",
+            lora_a_key=spec.GLIMMER_PREFIX + suffix + ".lora_A.weight",
+            lora_b_key=spec.GLIMMER_PREFIX + suffix + ".lora_B.weight",
             lora_a_shape=[rank, in_features],
             lora_b_shape=[out_features, rank],
         ))
@@ -589,10 +589,10 @@ def central_difference_probes(config, weights, targets, init_weights: dict[str, 
     """Verify float64 autograd against central differences at smooth points."""
     h = 1e-6
     probe_specs = [
-        (spec.PREFIX + "0.self_attn.gate_proj.lora_A.weight", [0, 3]),
-        (spec.PREFIX + "0.self_attn.gate_proj.lora_B.weight", [5, 1]),
-        (spec.PREFIX + "3.mlp.gate_proj.lora_A.weight", [1, 4]),
-        (spec.PREFIX + "3.mlp.down_proj.lora_B.weight", [7, 0]),
+        (spec.GLIMMER_PREFIX + "0.self_attn.gate_proj.lora_A.weight", [0, 3]),
+        (spec.GLIMMER_PREFIX + "0.self_attn.gate_proj.lora_B.weight", [5, 1]),
+        (spec.GLIMMER_PREFIX + "3.mlp.gate_proj.lora_A.weight", [1, 4]),
+        (spec.GLIMMER_PREFIX + "3.mlp.down_proj.lora_B.weight", [7, 0]),
     ]
 
     # 1. Supervised smooth-point probes

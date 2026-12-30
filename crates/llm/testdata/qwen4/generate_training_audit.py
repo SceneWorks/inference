@@ -45,7 +45,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 sys.path.insert(0, str(ROOT))
 
-from scripts.ci import glimmer_training_contract as spec
+from scripts.ci import training_audit_contract as spec
 
 # Deterministic tie-break matching generate_tiny_checkpoint.py
 modeling_qwen4_moe.select_topk_indices.__defaults__ = (True,)
@@ -658,7 +658,7 @@ def central_difference_probes(init_weights: dict[str, np.ndarray], sft_info: dic
     """
     h = 1e-3
     probe_specs = [
-        ("base_model.model.model.language_model.layers.0.linear_attn.out_proj.lora_A.weight", [1, 3]),
+        ("base_model.model.model.language_model.layers.0.linear_attn.out_proj.lora_A.weight", [2, 0]),
         ("base_model.model.model.language_model.layers.3.self_attn.q_proj.lora_B.weight", [4, 2]),
         ("base_model.model.model.language_model.layers.0.mlp.shared_expert.gate_proj.lora_A.weight", [0, 5]),
         ("base_model.model.model.language_model.layers.0.mlp.experts.base_layer.lora_A.weight", [1, 4]),

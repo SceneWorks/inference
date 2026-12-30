@@ -2,15 +2,15 @@
   "central_differences": {
     "grpo": [
       {
-        "abs_err": 0.00023803289754319168,
-        "autograd_grad": 0.0018561343451845153,
-        "central_diff": 0.002094167242727707,
+        "abs_err": 1.9063150641498994e-05,
+        "autograd_grad": -0.10315361637963662,
+        "central_diff": -0.10313455322899512,
         "coord": [
-          1,
-          3
+          2,
+          0
         ],
-        "loss_minus": 0.22151991951395875,
-        "loss_plus": 0.22152201368120147,
+        "loss_minus": 0.22157387418875613,
+        "loss_plus": 0.22147073963552713,
         "param_key": "base_model.model.model.language_model.layers.0.linear_attn.out_proj.lora_A.weight",
         "step_size": 0.0005
       },
@@ -69,15 +69,15 @@
     ],
     "supervised": [
       {
-        "abs_err": 1.912234006365421e-05,
-        "autograd_grad": 0.09099348021122441,
-        "central_diff": 0.09101260255128807,
+        "abs_err": 2.5000543067310588e-05,
+        "autograd_grad": 0.28685131578197565,
+        "central_diff": 0.28682631523890834,
         "coord": [
-          1,
-          3
+          2,
+          0
         ],
-        "loss_minus": 5.826339483178566,
-        "loss_plus": 5.826521508383669,
+        "loss_minus": 5.826145223219416,
+        "loss_plus": 5.826718875849894,
         "param_key": "base_model.model.model.language_model.layers.0.linear_attn.out_proj.lora_A.weight",
         "step_size": 0.001
       },
@@ -1509,7 +1509,7 @@
     "crates/llm/testdata/qwen4/tiny/model.safetensors.index.json": "0e06209bb2d48d4be9ccb1a58468d3d219f098e8d647e934745abd730e9d3126",
     "crates/llm/testdata/qwen4/training_audit/expected_grpo.safetensors": "026f551dbaed6926f4db98a2babfd69cb771ab369b385d95139d0cb656ad646a",
     "crates/llm/testdata/qwen4/training_audit/expected_sft.safetensors": "7641e9760d22dee803136184f6028692b15375d1aad18676b161ac39f9562ad4",
-    "crates/llm/testdata/qwen4/training_audit/initial_adapter/adapter_config.json": "92bbe1a828c7e60030a41fe344ad6ffb863e32bada852ca655ef51c7540951a9",
+    "crates/llm/testdata/qwen4/training_audit/initial_adapter/adapter_config.json": "bf3ed5c16b88bb6187083a0f30843315cfbd3d6fcbf385bb2f2f203fa36a8b8d",
     "crates/llm/testdata/qwen4/training_audit/initial_adapter/adapter_model.safetensors": "69edb7ac1430985909829616ebb6eb0a12b49b558c1f9a9250d1b1b48ad1fb8c"
   },
   "provenance": {

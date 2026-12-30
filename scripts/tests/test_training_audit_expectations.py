@@ -15,7 +15,8 @@ import unittest
 import numpy as np
 from safetensors.numpy import load_file as load_np, save_file as save_np
 
-from scripts.ci import glimmer_training_contract as spec
+from scripts.ci import glimmer_training_contract as glimmer_ref_spec
+from scripts.ci import training_audit_contract as spec
 
 ROOT = Path(__file__).resolve().parents[2]
 GLIMMER_AUDIT = ROOT / "crates/llm/testdata/glimmer/training_audit"
@@ -58,7 +59,7 @@ class TrainingAuditExpectationsTests(unittest.TestCase):
 
         # Verify Qwen4 covers both linear_module and routed_expert_parameter targets,
         # and both families have tight smooth-point central-difference agreement.
-        for fixture_dir, max_err in ((GLIMMER_AUDIT, 1e-6), (QWEN4_AUDIT, 5e-4)):
+        for fixture_dir, max_err in ((GLIMMER_AUDIT, 1e-6), (QWEN4_AUDIT, 5e-5)):
             manifest = json.loads((fixture_dir / "manifest.json").read_text(encoding="utf-8"))
             for obj in ("supervised", "grpo"):
                 for probe in manifest["central_differences"][obj]:
@@ -74,10 +75,10 @@ class TrainingAuditExpectationsTests(unittest.TestCase):
         self.assertGreaterEqual(len(expert_probes), 2)
 
     def test_manual_glimmer_reference_preserved_as_crosscheck(self) -> None:
-        job = spec.contract()
-        self.assertEqual(job["schema"], spec.SCHEMA)
+        job = glimmer_ref_spec.contract()
+        self.assertEqual(job["schema"], glimmer_ref_spec.SCHEMA)
         self.assertEqual(len(job["shapes"]), 16)
-        self.assertEqual(len(spec.layout()), 143)
+        self.assertEqual(len(glimmer_ref_spec.layout()), 143)
         self.assertEqual(job["conditions"]["depth"], 52)
         self.assertEqual(job["optimizer"]["max_grad_norm"], 1e-4)
 
@@ -286,6 +287,36 @@ class TrainingAuditExpectationsTests(unittest.TestCase):
             mp.write_text(json.dumps(m), encoding="utf-8")
 
         mutate_and_expect_failure(QWEN4_AUDIT, tamper_cd, "disagreed")
+
+        # 9. Small-magnitude wrong gradient (ag=0.0, fd=0.004) must be rejected.
+        def tamper_small_grad(dst: Path, _tmp_root: Path) -> None:
+            mp = dst / "manifest.json"
+            m = json.loads(mp.read_text(encoding="utf-8"))
+            probe = m["central_differences"]["grpo"][0]
+            h = float(probe["step_size"])
+            base_loss = float(probe["loss_minus"])
+            probe["loss_plus"] = base_loss + 2.0 * h * 0.004
+            probe["central_diff"] = 0.004
+            probe["autograd_grad"] = 0.0
+            probe["abs_err"] = 0.004
+            mp.write_text(json.dumps(m), encoding="utf-8")
+
+        mutate_and_expect_failure(QWEN4_AUDIT, tamper_small_grad, "disagreed")
+
+        # 10. Dropping any required entry from pinned_files is refused.
+        for src_dir, drop_rel in (
+            (GLIMMER_AUDIT, "crates/llm/testdata/glimmer/tiny/model.safetensors"),
+            (GLIMMER_AUDIT, "crates/llm/testdata/glimmer/training_audit/expected_sft.safetensors"),
+            (QWEN4_AUDIT, "crates/llm/testdata/qwen4/tiny/model-00001-of-00003.safetensors"),
+            (QWEN4_AUDIT, "crates/llm/testdata/qwen4/training_audit/initial_adapter/adapter_model.safetensors"),
+        ):
+            def drop_pinned(dst: Path, _tmp_root: Path, key=drop_rel) -> None:
+                mp = dst / "manifest.json"
+                m = json.loads(mp.read_text(encoding="utf-8"))
+                del m["pinned_files"][key]
+                mp.write_text(json.dumps(m), encoding="utf-8")
+
+            mutate_and_expect_failure(src_dir, drop_pinned, "missing required pinned_files")
 
 
 if __name__ == "__main__":
