@@ -180,9 +180,17 @@ fn weights(input: usize, output: usize, grow: bool) -> Vec<Vec<(usize, f32)>> {
 
 fn resize_area(rgb: &[u8], width: usize, height: usize, out: ImageGeometry, chw: &mut [f32]) {
     let grow = out.width > width || out.height > height;
-    let horizontal = weights(width, out.width, grow);
+    let mut horizontal = weights(width, out.width, grow);
+    // OpenCV's arm64 growing pass vectorizes four f32 lanes at a time up
+    // to the right border. The scalar remainder fuses the first tap.
+    let mut scalar_start = 0;
     let mut vertical = weights(height, out.height, grow);
     if grow {
+        let border = horizontal.partition_point(|column| column[0].0 + 1 < width);
+        scalar_start = border * 3 / 4 * 4;
+        for columns in &mut horizontal[scalar_start / 3..] {
+            columns.reverse();
+        }
         for rows in &mut vertical {
             rows.reverse();
         }
@@ -196,7 +204,7 @@ fn resize_area(rgb: &[u8], width: usize, height: usize, out: ImageGeometry, chw:
                     let offset = (sy * width + sx) * 3;
                     for channel in 0..3 {
                         let pixel = rgb[offset + channel] as f32;
-                        row[channel] = if grow {
+                        row[channel] = if grow && x * 3 + channel < scalar_start {
                             row[channel] + pixel * alpha
                         } else {
                             pixel.mul_add(alpha, row[channel])
@@ -261,6 +269,7 @@ mod tests {
 
     #[test]
     fn normalized_rgb_planes_match_mistral_common() {
+        // The reference size is tuple(n * 28 for n in encoder._image_to_num_tokens(image)).
         // transform_image(Image.fromarray(arange(w*h*3, dtype=uint8).reshape(h,w,3)), size)
         // mistral-common 2.0.0rc1, OpenCV 5.1.0 arm64, SHA-256 of little-endian CHW f32.
         for (width, height, expected) in [
@@ -275,6 +284,11 @@ mod tests {
                 "9785d2c0d2b4074876f73d5c778875b179395529bb57985fa09c1dc83239ac67",
             ),
             (
+                103,
+                229,
+                "dbb105f97c5cbbaf7bf00ca6b7084169b91fd73c5f358880f92bb97e1fa81edd",
+            ),
+            (
                 1700,
                 7,
                 "9f8a849602c4e517f98c3165d2a7b831dbce585474f18787282d29f815719ced",
@@ -282,7 +296,12 @@ mod tests {
             (
                 1541,
                 29,
-                "333118472dd39b9cec0f855bebd9c35d82c03f723a5df215c974fb3b55a47f79",
+                "7b0013b9a56576374bc80fbccb91bff6aa508d18cfb9c07f6e43f5b85400e398",
+            ),
+            (
+                1567,
+                113,
+                "d15f3c6d5172eb944151b17653a02d794167cbc06b38cd76355b9a4df87bb9a8",
             ),
             (
                 3080,
