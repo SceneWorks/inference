@@ -113,7 +113,10 @@ def requests():
                 "type": "json_schema",
                 "json_schema": {
                     "name": "place",
-                    "schema": tool["function"]["parameters"],
+                    "schema": {
+                        **tool["function"]["parameters"],
+                        "additionalProperties": False,
+                    },
                 },
             },
         },
