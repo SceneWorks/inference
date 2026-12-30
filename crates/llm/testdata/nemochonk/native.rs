@@ -112,6 +112,16 @@ impl Capture {
             .collect()
     }
 
+    fn observe(&self, case: &Value, actual: &Rows, mode: &str) {
+        let expected = self.expected(case);
+        let name = case["name"].as_str().unwrap();
+        let mut drift = json!({});
+        for field in ["gdp_first", "gdp_last", "sparse", "router", "logits"] {
+            drift[field] = json!(distance(&expected[field], &actual[field], field));
+        }
+        println!("NEMOCHONK_DRIFT {mode}/{name} {drift}");
+    }
+
     fn compare(&self, case: &Value, actual: &Rows, mode: &str) {
         let expected = self.expected(case);
         assert_eq!(actual.len(), FIELDS.len());
@@ -150,13 +160,6 @@ impl Capture {
             );
             weights
         };
-        // Preserve per-tap drift when an earlier hard gate (such as an expert
-        // ID) aborts the proof. Only scalar errors leave the process.
-        let mut drift = json!({});
-        for key in ["gdp_first", "gdp_last", "sparse", "router", "logits"] {
-            drift[key] = json!(distance(&expected[key], &actual[key], key));
-        }
-        println!("NEMOCHONK_DRIFT {mode}/{name} {drift}");
         let request = ranked(actual);
         let target = ranked(&expected);
         assert_eq!(
@@ -255,7 +258,9 @@ fn measure(reference: &[f32], actual: &[f32], rule: &Value, key: &str) -> Value 
     json!({"relative_l2":relative,"cosine":cosine,"max_abs":max_abs})
 }
 
-fn compare_all<R: Native>(
+const MODES: [&str; 4] = ["prefill", "incremental", "chunked", "restored"];
+
+fn capture_all<R: Native>(
     runtime: &R,
     oracle: &Capture,
     tokenizer: &Tekken,
@@ -263,7 +268,7 @@ fn compare_all<R: Native>(
     backend: &str,
     source: &str,
     mut trace: impl FnMut(&R, &Prompt, &TextLlmRequest, &[usize], bool) -> Rows,
-) {
+) -> [Vec<Rows>; MODES.len()] {
     let prompt_goldens = parse(GOLDENS);
     let cases = oracle.reference["cases"].as_array().unwrap();
     let mut teacher = Vec::new();
@@ -317,7 +322,8 @@ fn compare_all<R: Native>(
         );
         teacher.push((prompt, req));
     }
-    for mode in ["prefill", "incremental", "chunked", "restored"] {
+    MODES.map(|mode| {
+        let mut samples = Vec::with_capacity(cases.len());
         let mut schedule = json!({"mode":mode,"chunks":{}});
         let mut records = Vec::new();
         let mut binary = Vec::new();
@@ -367,7 +373,7 @@ fn compare_all<R: Native>(
             admission.admit(runtime.headroom().unwrap()).unwrap();
             let native = trace(runtime, prompt, request, &chunks, mode == "restored");
             runtime.synchronize().unwrap();
-            oracle.compare(case, &native, mode);
+            oracle.observe(case, &native, mode);
             let mut entry = json!({"name":name,"ids":prompt.ids,"greedy_id":argmax(&native["logits"]),"rows":{}});
             for (field, count) in FIELDS {
                 entry["rows"][field] = json!({"offset_bytes":binary.len(),"elements":count});
@@ -376,6 +382,7 @@ fn compare_all<R: Native>(
                 }
             }
             records.push(entry);
+            samples.push(native);
         }
         let folder = output.join(mode);
         std::fs::create_dir(&folder).unwrap();
@@ -391,7 +398,8 @@ fn compare_all<R: Native>(
             serde_json::to_vec_pretty(&evidence).unwrap(),
         )
         .unwrap();
-    }
+        samples
+    })
 }
 
 fn prefix_turn<S: Native>(
@@ -694,6 +702,7 @@ pub(super) fn run<R: Native + 'static>(
     let tokenizer = Tekken::from_file(&Path::new(snapshot).join("tekken.json")).unwrap();
     let mut metrics = json!({"backend":backend,"source_sha":source,"reference_sha256":oracle.digest,"inner_chunk_limit":R::CHUNK});
     let start = Instant::now();
+    let mut snapshots = None;
     let model = nano::native::load(
         &spec,
         crate::provider::PROVIDER_ID,
@@ -706,9 +715,9 @@ pub(super) fn run<R: Native + 'static>(
             assert_eq!(bytes, nano::memory::load_plan(R::BACKEND)?.resident_bytes);
             metrics["resident_bytes"] = json!(bytes);
             metrics["load_peak_bytes"] = json!(peak());
-            compare_all(
+            snapshots = Some(capture_all(
                 &runtime, &oracle, &tokenizer, output, backend, source, trace,
-            );
+            ));
             metrics["prefix"] = verify_session_restore(&runtime, &oracle, || restored(&runtime));
             Ok(runtime)
         },
@@ -721,6 +730,20 @@ pub(super) fn run<R: Native + 'static>(
     metrics["long"] = exercise(&*model, &tokenizer);
     model.synchronize_before_release().unwrap();
     metrics["peak_bytes"] = json!(peak());
+    // A numerical refusal must still allow independent cache, streaming,
+    // tools, images and full-context measurements in this one supervised load.
+    // Check every schedule against the same frozen rows before issuing a receipt.
+    println!("NEMOCHONK_OBSERVATIONS {metrics}");
+    let cases = oracle.reference["cases"].as_array().unwrap();
+    for (mode, rows) in MODES
+        .into_iter()
+        .zip(snapshots.expect("native observations"))
+    {
+        assert_eq!(rows.len(), cases.len(), "incomplete {mode} schedule");
+        for (case, sample) in cases.iter().zip(rows) {
+            oracle.compare(case, &sample, mode);
+        }
+    }
     println!("NEMOCHONK_PROOF {metrics}");
     std::fs::write(
         output.join("metrics.json"),
