@@ -1,0 +1,29 @@
+{
+  "job_digest": "sha256:184b7e2edbdc749daaf59719fb89d9f6c31cd472c0a1c1e276800fdd6a4d58b9",
+  "bundle_digest": "sha256:277593c1b123d2049d09bdafea97766726a39f042ea1f2cc6015aa11e0f8f449",
+  "dataset_manifest_digest": "sha256:f6c7781957dfc70373214419dc7ca5f0ac19641f7e690c2c3fe65e772bcd3055",
+  "permission_digest": "sha256:56230d260606c843bd02459d98e5b903c3b809dbc2a6e4753222c907a2768a6e",
+  "policy": {
+    "policy_version": "base",
+    "base_family": "nemochonk_nano",
+    "base_model_repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "base_model_revision": "001e8a39c5a0559a4da5683056bcc5547f0a2a18",
+    "base_config_sha256": "71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297",
+    "template": {
+      "tokenizer_sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c",
+      "chat_template_sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c",
+      "renderer_id": "nemochonk_tekken_v15",
+      "renderer_revision": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"
+    }
+  },
+  "group_id": "nano-synthetic",
+  "attempts": [
+    "nano-synthetic-draw-0",
+    "nano-synthetic-draw-1"
+  ],
+  "trainable_tokens": 4,
+  "flat_reward": false,
+  "schema_version": "devworks.nano_bridge.v1",
+  "backend": "portable",
+  "runtime_commit": "dw-699-synthetic-v1"
+}
