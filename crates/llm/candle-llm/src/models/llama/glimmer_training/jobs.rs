@@ -383,7 +383,9 @@ fn unchanged(trainer: &Trainer, before: &str) -> core_llm::Result<String> {
 // LM head, every layer's norms, and all eight frozen projections. The base
 // seal also checks the original source each time.
 pub(super) fn frozen_digest(trainer: &Trainer) -> Result<String> {
-    trainer.base.ensure_unchanged().map_err(source_error)?;
+    if let Some(base) = &trainer.base {
+        base.ensure_unchanged().map_err(source_error)?;
+    }
     let mut hash = Sha256::new();
     let mut add = |tensor: &Tensor| shared::hash_tensor_bytes(&mut hash, tensor, Some(4096));
     let weight = |projection: &Projection| match projection {

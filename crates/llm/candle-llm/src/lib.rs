@@ -103,6 +103,9 @@ pub use models::{
 pub use provider::{LlamaProvider, LoadMemoryEstimate, LoadRecord, SequenceInputs};
 pub use residency::{EncoderResidency, StreamObservation};
 
+#[cfg(test)]
+mod learning_and_resume_tests;
+
 /// Add only providers admitted to shipped Candle runtime catalogs.
 pub fn register_text_providers(
     registry: core_llm::TextLlmRegistryBuilder,

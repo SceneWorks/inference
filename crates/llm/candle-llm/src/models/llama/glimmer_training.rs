@@ -249,7 +249,7 @@ enum Objective {
 
 pub(crate) struct Trainer {
     model: CausalLm,
-    base: Base,
+    base: Option<Base>,
     job: NativeTrainingJobSpec,
     objective: Objective,
     cancel: TrainingCancelFlag,
@@ -405,7 +405,7 @@ impl Trainer {
         base.ensure_unchanged().map_err(source_error)?;
         Ok(Self {
             model,
-            base,
+            base: Some(base),
             job: job.clone(),
             objective,
             cancel,
@@ -434,7 +434,10 @@ impl Trainer {
                 "optimizer commit failed, reload last committed state",
             ));
         }
-        self.base.ensure_unchanged().map_err(source_error)
+        if let Some(base) = &self.base {
+            base.ensure_unchanged().map_err(source_error)?;
+        }
+        Ok(())
     }
 
     fn check_step(&self) -> Result<()> {
@@ -491,8 +494,10 @@ impl Trainer {
                 self.cancel.check("Glimmer microbatch")?;
                 let idx = progress.rng.next_usize_bound(plan.sequences.len());
                 let batch = shared::supervised::sequence_to_candle_batch(&plan.sequences[idx])?;
-                let (active, mask_sum) =
-                    batch.validate_for_model(g::VOCAB_SIZE, Some(self.job.max_seq_len))?;
+                let (active, mask_sum) = batch.validate_for_model(
+                    self.model.cfg.vocab_size as usize,
+                    Some(self.job.max_seq_len),
+                )?;
                 let states = self.stash(&batch.input_ids[0], false)?;
                 let (value, cot) = self.supervised_head(&states.output, &batch, mask_sum)?;
                 self.backward(states, cot, &mut grads, 1. / count as f64)?;
@@ -618,6 +623,8 @@ impl Trainer {
     }
 }
 
+#[cfg(test)]
+mod learning_and_resume;
 #[cfg(test)]
 mod tests {
     use super::*;

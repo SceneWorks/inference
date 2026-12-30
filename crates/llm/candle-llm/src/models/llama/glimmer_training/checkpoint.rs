@@ -192,7 +192,9 @@ impl Trainer {
                 )?)
             },
             |adapter| {
-                self.base.ensure_unchanged().map_err(source_error)?;
+                if let Some(base) = &self.base {
+                    base.ensure_unchanged().map_err(source_error)?;
+                }
                 Ok(write_committed_resume(resume, &self.job, adapter, &input)?)
             },
         )?;
