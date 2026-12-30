@@ -5,6 +5,8 @@
 use super::{IMAGE_SIZE, PATCH_SIZE, SPATIAL_MERGE_SIZE};
 use crate::vision_preprocess::{PreprocessError, Result};
 
+pub mod grid;
+
 pub const IMAGE_TOKEN_ID: u32 = 10;
 pub const IMAGE_BREAK_TOKEN_ID: u32 = 12;
 pub const IMAGE_END_TOKEN_ID: u32 = 13;
