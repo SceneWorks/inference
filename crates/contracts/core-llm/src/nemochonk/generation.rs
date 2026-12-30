@@ -45,6 +45,13 @@ impl Generator {
 
     pub fn prompt(&self, req: &TextLlmRequest) -> Result<Prompt> {
         req.cancel.check()?;
+        // A textual stop may bisect a UTF-8 JSON value or its required final brace.
+        // The constrained automaton owns termination for these turns.
+        if req.constraint.is_some() && req.stop.iter().any(|stop| !stop.is_empty()) {
+            return Err(Error::Unsupported(
+                "Nano JSON completion requires grammar-controlled termination".into(),
+            ));
+        }
         super::prepare(&self.tokenizer, req, &self.descriptor.capabilities)
     }
 
@@ -59,13 +66,6 @@ impl Generator {
         let mut sampled = Vec::new();
         let mut logprobs = Vec::new();
         let mut stream = Stream::new(&self.tokenizer, &req.tools);
-        // A textual stop may bisect a UTF-8 JSON value or its required final brace.
-        // The constrained automaton owns termination for these turns.
-        if req.constraint.is_some() && req.stop.iter().any(|stop| !stop.is_empty()) {
-            return Err(Error::Unsupported(
-                "Nano JSON completion requires grammar-controlled termination".into(),
-            ));
-        }
         let mut stops = StopMatcher::new(req.stop.clone());
         let mut text = String::new();
         let mut mask = req.constraint.as_ref().map(|constraint| {
@@ -94,6 +94,17 @@ impl Generator {
         for index in 0..req.max_new_tokens as usize {
             req.cancel.check()?;
             let allowed = mask.as_mut().map(ReasoningJsonMask::allowed);
+            // Only an explicit reasoning closer may transfer control to JSON.
+            // A parallel-call opener otherwise closes reasoning in the parser
+            // while leaving the grammar in its free-text phase.
+            if allowed.is_some() && stream.in_reasoning() {
+                let count = logits.len().min(super::tokenizer::SPECIAL_COUNT as usize);
+                for (id, value) in logits[..count].iter_mut().enumerate() {
+                    if id as u32 != END_THINK {
+                        *value = f32::NEG_INFINITY;
+                    }
+                }
+            }
             if allowed.is_some_and(|mask| mask.len() != logits.len()) {
                 return Err(Error::InvalidRequest(
                     "invalid Nano constraint vocabulary".into(),
@@ -115,7 +126,17 @@ impl Generator {
                 m.accept(id as i32);
             }
             let mut stop = id == EOS;
-            if let Some(mut event) = stream.push(id)? {
+            let in_call = stream.completion() == crate::ToolCallCompletion::Incomplete;
+            let event = match stream.push(id) {
+                Ok(event) => event,
+                Err(_) if in_call => {
+                    // Poison the entire parallel group and preserve partial usage.
+                    finish = FinishReason::Stop;
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
+            if let Some(mut event) = event {
                 if let StreamEvent::Token {
                     text: delta,
                     channel: Channel::Content,
@@ -150,7 +171,9 @@ impl Generator {
         }
         req.cancel.check()?;
         let tool_completion = stream.completion();
-        let reply = if sampled.last() == Some(&EOS) {
+        let reply = if sampled.last() == Some(&EOS)
+            && tool_completion == crate::ToolCallCompletion::Complete
+        {
             stream.finish()?
         } else {
             stream.truncate()
