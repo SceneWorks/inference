@@ -259,7 +259,38 @@ pub const CUDA_DESCRIPTOR_REGISTRATION: core_llm::TextLlmRegistration =
     };
 
 pub(super) fn load_registered(spec: &LoadSpec) -> CoreResult<Box<dyn TextLlm>> {
+    if core_llm::nemochonk::snapshot::candidate(spec) {
+        #[cfg(feature = "cuda")]
+        return crate::models::nemochonk::load(spec);
+        #[cfg(not(feature = "cuda"))]
+        return Err(core_llm::Error::Unsupported(
+            "Nano requires a CUDA build of candle-llm".into(),
+        ));
+    }
     Ok(Box::new(LlamaProvider::load(spec)?))
+}
+
+#[test]
+fn nano_registration_routes_publisher_metadata_without_weights() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = LoadSpec::from_weights_source(core_llm::WeightsSource::Dir(dir.path().to_owned()));
+    let registry = crate::cuda_text_registry().unwrap();
+    let provider = registry.find(PROVIDER_ID).unwrap();
+    let vision = provider.weightless_vision.unwrap();
+    assert!(!(provider.can_load)(&spec) && !vision(&spec));
+    std::fs::write(
+        dir.path().join("params.json"),
+        include_bytes!("../../../../contracts/core-llm/src/nemochonk/config/params.json"),
+    )
+    .unwrap();
+    assert_eq!((provider.can_load)(&spec), cfg!(feature = "cuda"));
+    assert_eq!(vision(&spec), cfg!(feature = "cuda"));
+    assert!(!provider.weightless_audio.unwrap()(&spec));
+    #[cfg(feature = "cuda")]
+    assert_eq!(
+        (registry.select_for_model(&spec).unwrap().descriptor)().id,
+        PROVIDER_ID
+    );
 }
 
 /// The structural probes may inspect metadata but never hash weight shards.
@@ -276,9 +307,13 @@ fn can_load_glimmer(spec: &LoadSpec, raw: &Value) -> bool {
 /// snapshot at `spec.source` *with* vision? True for a Qwen3.6 (`qwen3_5`) / Qwen3-VL (`qwen3_vl`)
 /// HF checkpoint carrying a `vision_config` (the ViT tower loads alongside the decoder), and for a
 /// Gemma 4 unified checkpoint carrying a `vision_config` + `image_token_id` (its encoder-free vision
-/// embedder loads alongside the decoder, sc-18772). Reads only `config.json` — never a weight shard.
+/// embedder loads alongside the decoder, sc-18772). CUDA also serves the integrated Nano tower
+/// identified by Hub origin or `params.json`.
 /// GGUF is declined (candle's GGUF path is dense text-only).
 pub fn can_load_vision(spec: &LoadSpec) -> bool {
+    if core_llm::nemochonk::snapshot::candidate(spec) {
+        return cfg!(feature = "cuda");
+    }
     let source = spec.source_path();
     if crate::gguf::is_gguf_file_path(source) {
         return crate::prism_checkpoint::PrismGgufCheckpoint::is_prism(source).unwrap_or(false)
@@ -316,6 +351,9 @@ pub fn can_load_vision(spec: &LoadSpec) -> bool {
 /// descriptor stays `supports_audio=false` and this probe is what lets a model-first audio-required
 /// load resolve here. Reads only `config.json`; GGUF is declined (dense text-only).
 pub fn can_load_audio(spec: &LoadSpec) -> bool {
+    if core_llm::nemochonk::snapshot::candidate(spec) {
+        return false;
+    }
     let Some(v) = probe_config(spec) else {
         return false;
     };
@@ -365,7 +403,8 @@ pub(super) fn gemma4_multimodal(v: &serde_json::Value, block: &str, token_key: &
 /// mmproj, …) is declined so `load_for_model` returns a clean `Unsupported` rather than routing it
 /// here to fail at load (story 7420, replacing the earlier extension-only accept).
 ///
-/// Otherwise this reads **only** `config.json` and runs the same [`Architecture::from_config`] dispatch
+/// CUDA routes Nano by Hub identity or publisher `params.json`. Other HF checkpoints use
+/// `config.json` with the same [`Architecture::from_config`] dispatch
 /// the loader uses (Llama / Mistral / Qwen2 / Qwen3 / Qwen2-MoE / Gemma2 / Gemma 4 / GLM-4 /
 /// DeepSeek-V2 / Phi-3) — it never opens a safetensors shard, so `core-llm`'s `load_for_model` can
 /// resolve a provider by model without loading weights. A multimodal snapshot (a `vision_config`
@@ -373,6 +412,9 @@ pub(super) fn gemma4_multimodal(v: &serde_json::Value, block: &str, token_key: &
 /// declined so the vision provider claims it instead, **except** the families this provider serves
 /// end-to-end: Qwen3.6, Qwen3-VL, and Gemma 4 unified.
 pub fn can_load(spec: &LoadSpec) -> bool {
+    if core_llm::nemochonk::snapshot::candidate(spec) {
+        return cfg!(feature = "cuda");
+    }
     let source = spec.source_path();
     if crate::gguf::is_gguf_file_path(source) {
         let prism = crate::prism_checkpoint::PrismGgufCheckpoint::is_prism(source).unwrap_or(false);
