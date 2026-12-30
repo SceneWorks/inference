@@ -747,6 +747,7 @@ pub(super) fn run<R: Native + 'static>(
     exercise(&*model, &tokenizer, schema);
     model.synchronize_before_release().unwrap();
     let prior_peak = take_peak();
+    println!("NEMOCHONK_SERVICE load_peak_bytes={load_peak} prior_service_peak_bytes={prior_peak}");
     let mut long = coordinator(&*model, &tokenizer);
     model.synchronize_before_release().unwrap();
     let long_peak = take_peak();

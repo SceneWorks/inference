@@ -175,6 +175,12 @@ impl Session for Request<'_> {
                 if end == prompt.ids.len() {
                     return self.last_logits(&hidden, &request.cancel);
                 }
+                // Each longer sparse prefix leaves differently sized scratch
+                // buffers in Metal's free list. Reclaim idle pages at a
+                // materialized tile boundary without touching live KV states.
+                if mlx_rs::memory::get_cache_memory() > 512 * 1024 * 1024 {
+                    mlx_rs::memory::clear_cache();
+                }
             }
             Err(Error::InvalidRequest(
                 "missing final Nano prefill row".into(),
