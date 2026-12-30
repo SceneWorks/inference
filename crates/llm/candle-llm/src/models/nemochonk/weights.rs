@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use candle_core::{safetensors::MmapedSafetensors, DType, Device, Result, Tensor, D};
+use candle_core::{DType, Device, Result, Tensor, D};
 use core_llm::{
     nemochonk::{
         snapshot::Snapshot, ACTIVE_EXPERTS, BLOCK_SIZE, EXPERTS, EXPERT_LATENT, HIDDEN_SIZE,
@@ -50,10 +50,17 @@ impl Weights {
         );
         for path in &shards {
             check()?;
-            // SAFETY: Snapshot has verified the pinned immutable files and every
-            // physical extent. The loader owns each map only during its uploads
-            // and checks its source seals again before publishing the device copy.
-            let shard = unsafe { MmapedSafetensors::new(path)? };
+            // Open each sealed shard through the checkpoint seam. Nano's validated
+            // inventory owns its transport layout, so read the original physical
+            // views even if the shared reader recognizes a projection descriptor.
+            let source = crate::primitives::weights::Weights::checkpoint_source(
+                &[path.to_path_buf()],
+                device,
+            )?;
+            let shard = match &source {
+                Ok(projections) => projections.mmap(),
+                Err(raw) => raw,
+            };
             for (key, view) in shard.tensors_in_file_order() {
                 check()?;
                 let physical = remaining.remove(&key).ok_or_else(|| {
