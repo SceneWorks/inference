@@ -85,6 +85,10 @@ use core_llm::{PREFIX_COPY_FAILED, PREFIX_PAGED_NOT_SNAPSHOTTED};
 // The provider split by concern (sc-27302); every item stays reachable from this module, its
 // siblings and the tests through the glob imports below.
 mod admission;
+
+pub(crate) fn nano_headroom(device: &Device) -> CoreResult<u64> {
+    admission::request_available_memory(device)
+}
 pub(crate) use admission::snapshot_tensor_headers;
 mod chat_template;
 mod constraint;

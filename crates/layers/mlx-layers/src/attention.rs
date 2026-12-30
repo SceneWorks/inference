@@ -494,6 +494,33 @@ fn submit_parts(
 }
 
 impl AttentionOp {
+    /// Multi-query attention over a caller-bounded shortlist. Each row owns
+    /// its own keys; all query heads in that row share one physical KV bank.
+    /// Scores and softmax stay FP32. Only probabilities and PV round to BF16.
+    /// A true entry in `future` excludes the corresponding key.
+    pub fn attend_gathered_rows(
+        query: &Array,
+        keys_t: &Array,
+        values: &Array,
+        future: &Array,
+        scale: f32,
+    ) -> Result<Array> {
+        // A common short prefix can broadcast [D, K] across query rows.
+        // The sparse lane instead supplies one [D, K] matrix per row.
+        let dots = matmul(
+            query.as_dtype(Dtype::Float32)?,
+            keys_t.as_dtype(Dtype::Float32)?,
+        )?;
+        let scaled = multiply(&dots, Array::from_f32(scale))?;
+        let scores = which(
+            future.expand_dims(1)?,
+            Array::from_f32(f32::NEG_INFINITY),
+            &scaled,
+        )?;
+        let weights = softmax_axis(&scores, -1, true)?.as_dtype(Dtype::Bfloat16)?;
+        Ok(matmul(&weights, values)?)
+    }
+
     /// Unified entry point dispatching [`AttnInputs`] under [`AttnPolicy`].
     pub fn attend(inputs: AttnInputs<'_>, policy: AttnPolicy<'_>) -> Result<Array> {
         if let Some(nag) = inputs.nag {
@@ -1635,7 +1662,7 @@ impl AttentionOp {
     /// Keeps `N = 1` per query row so Metal dispatches float-accumulating GEMV rather than NAX
     /// TF32 GEMM, and stays differentiable with zero intermediate `eval` calls.
     pub fn attend_gemv_fp32_bhsd(q: &Array, k: &Array, v: &Array, scale: f32) -> Result<Array> {
-        Self::gemv_fp32_bhsd(q, k, v, scale, false, None)
+        Self::gemv_fp32_bhsd(q, k, v, scale, false, None, None)
     }
 
     /// Same vector products, but scale the completed QK dots before softmax.
@@ -1646,7 +1673,14 @@ impl AttentionOp {
         v: &Array,
         scale: f32,
     ) -> Result<Array> {
-        Self::gemv_fp32_bhsd(q, k, v, scale, true, None)
+        Self::gemv_fp32_bhsd(q, k, v, scale, true, None, None)
+    }
+
+    /// Unmasked FP32 QK and softmax with post-dot scaling. Round the normalized
+    /// probabilities to the query dtype before accumulating PV in FP32.
+    /// Callers can supply shared FP32 K/V planes across multiple query tiles.
+    pub fn attend_bhsd_f32_scores(q: &Array, k: &Array, v: &Array, scale: f32) -> Result<Array> {
+        Self::gemv_fp32_bhsd(q, k, v, scale, true, None, Some(q.dtype()))
     }
 
     fn gemv_fp32_bhsd(
@@ -1656,6 +1690,7 @@ impl AttentionOp {
         scale: f32,
         post_scale: bool,
         mask: Option<&Array>,
+        probability_dtype: Option<Dtype>,
     ) -> Result<Array> {
         let out_dtype = if post_scale { q.dtype() } else { v.dtype() };
         let q = if q.dtype() == Dtype::Float32 {
@@ -1695,6 +1730,10 @@ impl AttentionOp {
             None => scores,
         };
         let probs = softmax_axis(&scores, -1, true)?;
+        let probs = match probability_dtype {
+            Some(dtype) => probs.as_dtype(dtype)?.as_dtype(Dtype::Float32)?,
+            None => probs,
+        };
         let out = v
             .transpose_axes(&[0, 1, 3, 2])?
             .expand_dims(2)?
@@ -1786,7 +1825,7 @@ impl AttentionOp {
                     .as_ref()
                     .map(|m| grouped(&broadcast_to(m, &[batch, h, r, n])?, n))
                     .transpose()?;
-                let y = Self::gemv_fp32_bhsd(&q, k, v, scale, true, mask.as_ref())?;
+                let y = Self::gemv_fp32_bhsd(&q, k, v, scale, true, mask.as_ref(), None)?;
                 Ok(y.reshape(&[batch, kv, r, groups, dim])?
                     .transpose_axes(&[0, 1, 3, 2, 4])?
                     .reshape(&[batch, h, r, dim])?)
@@ -2763,6 +2802,22 @@ mod tests {
             AttnPolicy::dense().with_head_chunked_r3(3),
         )
         .is_err());
+    }
+
+    #[test]
+    fn f32_scores_round_normalized_probabilities_before_value_product() {
+        let q = Array::from_slice(&[1.0_f32], &[1, 1, 1, 1])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        let k = Array::from_slice(&[0.0_f32, 1.0], &[1, 1, 2, 1]);
+        let v = Array::from_slice(&[-3.0_f32, 1.0], &[1, 1, 2, 1]);
+        let output = AttentionOp::attend_bhsd_f32_scores(&q, &k, &v, 1.0).unwrap();
+        assert_eq!(output.dtype(), Dtype::Bfloat16);
+        // Softmax(0,1) rounds to [0.26953125, 0.73046875] in BF16.
+        assert_eq!(
+            output.as_dtype(Dtype::Float32).unwrap().item::<f32>(),
+            -0.078125
+        );
     }
 
     #[test]

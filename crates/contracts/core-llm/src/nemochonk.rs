@@ -6,6 +6,9 @@
 
 pub mod chat;
 pub mod config;
+pub mod generation;
+pub mod memory;
+pub mod native;
 pub mod reply;
 pub mod snapshot;
 pub mod tokenizer;
