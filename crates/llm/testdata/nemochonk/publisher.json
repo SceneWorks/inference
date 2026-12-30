@@ -1,0 +1,15 @@
+{
+  "repository": "mistral/Mistral5-NemoChonk-Preview",
+  "revision": "16916ca8d880553d3fa46e40715654c1b6d2f2c3",
+  "vllm": {
+    "models/mistral/mistral_large5/nvidia/model.py": "d946533e0630c027fc307a96bff44608f4d3198eb8882cbddb5fe07d93151348",
+    "models/mistral/mistral_large5/nvidia/moe.py": "4a1eeb196129d38ae5d60f25ab56096e0ea967b0be123df62cde865e15f0c620",
+    "models/mistral/mistral_large5/nvidia/indexer.py": "7e607d6784a8769412380b61772610e874ef118abe80db49052ed89224cf87f4",
+    "models/mistral/mistral_large5/nvidia/gdp.py": "9ebe8e459f49a91a97efcae263511f48df8dcc3a25cf14b0d84a7f399059f3b9",
+    "models/mistral/mistral_large5/nvidia/sparse_mqa.py": "f2f36f8eb172d2fcb36cf7108e0ae44763b3f403475e1cc4ac02f0a7db7f13a9",
+    "models/mistral/mistral_large5/nvidia/mtp.py": "e22d0aa85f029bf848369a9133fb423e348d3f8e0496ef0e1d4b804f4e05d0a7",
+    "tokenizers/mistral.py": "c4407227f8aacc6be559589004420f239bca6ceffeef5120a97a68d0ae37577a",
+    "models/mistral/common/layer_pattern.py": "8385e08a6eb793f5785279ac500802b5dd4815a6a3b186c0671a9e4f9f1728c3",
+    "entrypoints/llm.py": "5fc7970ac216f8f00328c831b07c17ba81b8af83715d3f3fcb23619b8378e7fd"
+  }
+}
