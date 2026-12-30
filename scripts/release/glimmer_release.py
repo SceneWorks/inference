@@ -120,11 +120,15 @@ def inventory(root: Path):
 
 def consumer_rows(doc, rows, trainers, backend, *, preflight=False):
     """The recorded row of each consumer case. A tag without one of them, or without the trainer, could never pass."""
+    from scripts.ci.glimmer_adapted_q8 import NATIVE_FIDELITY
     route, found, missing = ROUTES[backend], {}, []
     for tier, (key, mode) in CONSUMERS[backend].items():
-        found[tier] = rows.get((route, key, mode, None, doc["adapters"][key]["digest"] if tier == "int4" else None))
-        if not found[tier]:
+        row = rows.get((route, key, mode, None, doc["adapters"][key]["digest"] if tier == "int4" else None))
+        if not row or row.get("fidelity_status", NATIVE_FIDELITY) != NATIVE_FIDELITY:
+            found[tier] = None
             missing.append(f"{key} {mode}" + (" adapter" if tier == "int4" else ""))
+        else:
+            found[tier] = row
     if route not in trainers:
         missing.append("trainer")
     require(preflight or not missing, f"unqualified Glimmer consumer on {route}, not recorded: " + ", ".join(missing))

@@ -644,12 +644,22 @@ def target_comparison(document,output,roots,*,diagnostics=None,rows=None,binding
                             error.add_note('Adapter witness diagnostic unavailable: '+type(diagnostic_error).__name__)
                     raise
             witness[name]['independent_plane_errors']=errors
+        selected_q8 = adapted_q8.selected(request)
         decision=(adapted_q8.decisions(request,results,roots['adapter_reference'],roots['adapted_bf16_reference'])
-                  if adapted_q8.selected(request) else adapter_art.decisions(request,results))
+                  if selected_q8 else adapter_art.decisions(request,results))
         transfer=document['adapter']['bf16_origin_transfer']
+        fidelity=decision['adapted_bf16_fidelity']
+        if selected_q8:
+            extra=dict(reference_parity=fidelity['reference_parity']['passed'] is True,
+                       native_fidelity=fidelity['native_fidelity']['passed'] is True,
+                       fidelity_status=fidelity['fidelity_status'])
+            transfer_parity=fidelity['passed'] is True
+        else:
+            extra={}
+            transfer_parity=transfer=='same-origin' or fidelity['passed'] is True
         return dict(cases=results,adapter_witnesses=witness,adapter_decisions=decision,
                     bf16_transfer='refused' if transfer.startswith('refused') else 'qualified',
-                    transfer_parity=transfer=='same-origin' or decision['adapted_bf16_fidelity']['passed'] is True,**rejected)
+                    transfer_parity=transfer_parity,**extra,**rejected)
     fidelity=None if request['build']=='bf16' else quant_art.fidelity_decision(request['build'],results)
     if request['build'].endswith('_q8') and fidelity['passed'] is not True:
         raise ValueError('native unadapted Q8 fidelity failed')
@@ -1368,7 +1378,21 @@ def acceptance(kind,document,result,run,attempt,execution):
         value.update(exact_base_reference=True,peft_parity=True,bf16_transfer=result['target']['bf16_transfer'],
                      transfer_parity=result['target']['transfer_parity'])
     if adapted_q8.selected(request):
-        value.update(q8_drift_limit=adapted_q8.LIMITED)
+        target=result['target']
+        fidelity=target.get('adapter_decisions',{}).get('adapted_bf16_fidelity',{})
+        reference_parity=target.get('reference_parity')
+        if reference_parity is None:
+            reference_parity=fidelity.get('reference_parity',{}).get('passed',True)
+        native_fidelity=target.get('native_fidelity')
+        if native_fidelity is None:
+            native_fidelity=fidelity.get('native_fidelity',{}).get('passed')
+        if native_fidelity is None:
+            native_fidelity=bool(target.get('transfer_parity'))
+        fidelity_status=target.get('fidelity_status') or (
+            adapted_q8.NATIVE_FIDELITY if native_fidelity else adapted_q8.REFERENCE_PARITY_ONLY
+        )
+        value.update(q8_drift_limit=adapted_q8.LIMITED,reference_parity=bool(reference_parity),
+                     native_fidelity=bool(native_fidelity),fidelity_status=fidelity_status)
     return value
 
 

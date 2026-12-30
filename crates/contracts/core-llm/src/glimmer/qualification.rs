@@ -69,12 +69,29 @@ const MODES: &[(Variant, &str, Mode)] = &[
     ),
 ];
 
+/// Whether a recorded qualification row satisfies the native-to-BF16 fidelity
+/// standard or only reference parity under an approved exception.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Deserialize)]
+pub enum FidelityStatus {
+    #[default]
+    #[serde(rename = "native-fidelity")]
+    NativeFidelity,
+    #[serde(rename = "reference-parity-only")]
+    ReferenceParityOnly,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Key {
     backend: DecodeBackend,
     mode: Mode,
     draft: bool,
     adapter: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct QualifiedRow {
+    key: Key,
+    fidelity: FidelityStatus,
 }
 
 #[derive(Deserialize)]
@@ -87,6 +104,8 @@ struct Row {
     draft: Option<DraftTier>,
     #[serde(deserialize_with = "Option::deserialize")]
     adapter_digest: Option<String>,
+    #[serde(default)]
+    fidelity_status: FidelityStatus,
     capabilities: Vec<String>,
     proofs: serde_json::Map<String, Value>,
 }
@@ -205,6 +224,11 @@ impl Row {
         }
         let adapter = self.adapter_digest.is_some();
         let draft = self.draft.is_some();
+        if self.fidelity_status == FidelityStatus::ReferenceParityOnly
+            && !(backend == DecodeBackend::Mlx && self.build == Variant::MlxQ8 && adapter)
+        {
+            return None;
+        }
         let optional = [("adapter", adapter), ("draft", draft)];
         if !self.capabilities.iter().map(String::as_str).eq(CAPS
             .into_iter()
@@ -234,7 +258,7 @@ impl Row {
     }
 }
 
-fn parse(raw: &str) -> Option<Vec<Key>> {
+fn parse(raw: &str) -> Option<Vec<QualifiedRow>> {
     peft::check_unique(raw).ok()?;
     let mut doc: Value = serde_json::from_str(raw).ok()?;
     if doc["schema_version"] != 1 || doc["license"] != "Apache-2.0" {
@@ -303,7 +327,7 @@ fn parse(raw: &str) -> Option<Vec<Key>> {
     let mut keys = Vec::new();
     for row in &rows {
         let key = row.key()?;
-        if keys.contains(&key) {
+        if keys.iter().any(|entry: &QualifiedRow| entry.key == key) {
             return None;
         }
         for (kind, link) in &row.proofs {
@@ -321,11 +345,14 @@ fn parse(raw: &str) -> Option<Vec<Key>> {
             }
             artifacts.insert(id, (scope, link));
         }
-        keys.push(key);
+        keys.push(QualifiedRow {
+            key,
+            fidelity: row.fidelity_status,
+        });
     }
     Some(keys)
 }
-static QUALIFIED: LazyLock<Option<Vec<Key>>> = LazyLock::new(|| parse(EVIDENCE));
+static QUALIFIED: LazyLock<Option<Vec<QualifiedRow>>> = LazyLock::new(|| parse(EVIDENCE));
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -360,17 +387,25 @@ fn parse_training(raw: &str) -> Option<Vec<DecodeBackend>> {
             || row.base != expected_base
             || !hex(&row.reference_receipt_sha256, 64)
             || row.proofs.len() != 3
-            || !serving.contains(&Key {
-                backend,
-                mode: Mode::Bf16,
-                draft: false,
-                adapter: true,
+            || !serving.iter().any(|entry| {
+                entry.key
+                    == Key {
+                        backend,
+                        mode: Mode::Bf16,
+                        draft: false,
+                        adapter: true,
+                    }
+                    && entry.fidelity == FidelityStatus::NativeFidelity
             })
-            || !serving.contains(&Key {
-                backend,
-                mode: Mode::Bf16,
-                draft: false,
-                adapter: false,
+            || !serving.iter().any(|entry| {
+                entry.key
+                    == Key {
+                        backend,
+                        mode: Mode::Bf16,
+                        draft: false,
+                        adapter: false,
+                    }
+                    && entry.fidelity == FidelityStatus::NativeFidelity
             })
         {
             return None;
@@ -406,19 +441,46 @@ pub fn require_training(backend: DecodeBackend) -> Result<()> {
     )))
 }
 
-/// Require the exact loaded combination. Source verification must still bind
-/// the original draft and adapter bytes. BF16-origin adapters can be dynamic,
-/// QAD uses only its exact reference digest. Evidence never transfers from
-/// an unadapted row or a different draft configuration.
-pub fn require(backend: DecodeBackend, mode: Mode, draft: bool, adapter: bool) -> Result<()> {
+/// Return the recorded fidelity tier of a Glimmer combination, distinguishing
+/// native-to-BF16 fidelity from reference-parity-only historical evidence.
+pub fn fidelity(
+    backend: DecodeBackend,
+    mode: Mode,
+    draft: bool,
+    adapter: bool,
+) -> Option<FidelityStatus> {
+    let (variant, _, _) = MODES.iter().find(|(_, _, m)| *m == mode)?;
+    variant.check_backend(backend).ok()?;
+    let key = Key {
+        backend,
+        mode,
+        draft,
+        adapter,
+    };
+    if let Some(entry) = QUALIFIED
+        .as_ref()
+        .and_then(|rows| rows.iter().find(|entry| entry.key == key))
+    {
+        return Some(entry.fidelity);
+    }
+    (mode == Mode::Bf16 && !draft && !adapter).then_some(FidelityStatus::NativeFidelity)
+}
+
+/// Admit a combination that has at least reference-parity evidence (including
+/// historical reference-parity-only rows) and return its exact fidelity tier.
+pub fn require_reference_parity(
+    backend: DecodeBackend,
+    mode: Mode,
+    draft: bool,
+    adapter: bool,
+) -> Result<FidelityStatus> {
     let (variant, _, _) = MODES
         .iter()
         .find(|(_, _, m)| *m == mode)
         .ok_or_else(|| Error::Unsupported(format!("invalid Glimmer mode {mode:?}")))?;
     variant.check_backend(backend)?;
-    // The already-supported plain BF16 route also captures training data.
     if cfg!(feature = "model-inference-proof") || (mode == Mode::Bf16 && !draft && !adapter) {
-        return Ok(());
+        return Ok(FidelityStatus::NativeFidelity);
     }
     let key = Key {
         backend,
@@ -429,10 +491,28 @@ pub fn require(backend: DecodeBackend, mode: Mode, draft: bool, adapter: bool) -
     let rows = QUALIFIED.as_ref().ok_or_else(|| {
         Error::Unsupported("invalid embedded Glimmer qualification evidence".into())
     })?;
-    if !rows.contains(&key) {
-        return Err(Error::Unsupported(format!("Glimmer {backend:?} {mode:?} draft={draft} adapter={adapter} requires native qualification")));
+    rows.iter()
+        .find(|entry| entry.key == key)
+        .map(|entry| entry.fidelity)
+        .ok_or_else(|| {
+            Error::Unsupported(format!(
+                "Glimmer {backend:?} {mode:?} draft={draft} adapter={adapter} requires native qualification"
+            ))
+        })
+}
+
+/// Require the exact loaded combination with native fidelity. Source
+/// verification must still bind the original draft and adapter bytes.
+/// BF16-origin adapters can be dynamic, QAD uses only its exact reference
+/// digest. Evidence never transfers from an unadapted row or a different draft
+/// configuration, and reference-parity-only rows cannot satisfy native fidelity.
+pub fn require(backend: DecodeBackend, mode: Mode, draft: bool, adapter: bool) -> Result<()> {
+    match require_reference_parity(backend, mode, draft, adapter)? {
+        FidelityStatus::NativeFidelity => Ok(()),
+        FidelityStatus::ReferenceParityOnly => Err(Error::Unsupported(format!(
+            "Glimmer {backend:?} {mode:?} draft={draft} adapter={adapter} has reference-parity-only qualification and does not satisfy native BF16 fidelity"
+        ))),
     }
-    Ok(())
 }
 
 /// Source validation runs without a backend. Providers must additionally call
@@ -440,11 +520,12 @@ pub fn require(backend: DecodeBackend, mode: Mode, draft: bool, adapter: bool) -
 pub(crate) fn has_adapter(variant: Variant) -> bool {
     cfg!(feature = "model-inference-proof")
         || QUALIFIED.as_ref().is_some_and(|rows| {
-            rows.iter().any(|key| {
-                key.adapter
+            rows.iter().any(|entry| {
+                entry.key.adapter
+                    && entry.fidelity == FidelityStatus::NativeFidelity
                     && MODES
                         .iter()
-                        .any(|(v, _, m)| *v == variant && *m == key.mode)
+                        .any(|(v, _, m)| *v == variant && *m == entry.key.mode)
             })
         })
 }
