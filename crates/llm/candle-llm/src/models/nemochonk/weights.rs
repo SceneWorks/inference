@@ -40,7 +40,15 @@ impl Weights {
             .map_err(candle_core::Error::wrap)?;
         let mut remaining = snapshot.config().tensors();
         let mut data = HashMap::new();
-        for path in snapshot.shards() {
+        let shards: Vec<_> = snapshot.shards().collect();
+        let pin = core_llm::nemochonk::snapshot::manifest();
+        load_progress::LoadActivityContext::capture().register_files(
+            shards
+                .iter()
+                .zip(&pin.shards)
+                .map(|(path, file)| (path.to_path_buf(), file.size)),
+        );
+        for path in &shards {
             check()?;
             // SAFETY: Snapshot has verified the pinned immutable files and every
             // physical extent. The loader owns each map only during its uploads
@@ -57,7 +65,24 @@ impl Weights {
                 {
                     candle_core::bail!("NemoChonk physical geometry changed: {key}")
                 }
-                let tensor = shard.load(&key, device)?;
+                // The two 1.5 GiB vocabulary matrices are the largest physical
+                // leaves. Bound both staging and cancellation intervals for these
+                // uploads. Candle tracks consumption against each mapped range.
+                const UPLOAD_BYTES: usize = 32 << 20;
+                let tensor = if view.data().len() <= UPLOAD_BYTES {
+                    shard.load(&key, device)?
+                } else {
+                    let output = Tensor::zeros(view.shape(), dtype, device)?;
+                    let flat = output.flatten_all()?;
+                    let elements = UPLOAD_BYTES / dtype.size_in_bytes();
+                    for (i, bytes) in view.data().chunks(UPLOAD_BYTES).enumerate() {
+                        check()?;
+                        let n = bytes.len() / dtype.size_in_bytes();
+                        let piece = Tensor::from_raw_buffer(bytes, dtype, &[n], device)?;
+                        flat.slice_set(&piece, 0, i * elements)?;
+                    }
+                    output
+                };
                 if let Some((bank, index)) = bank_slot(&key)? {
                     let (rows, bytes) = tensor.dims2()?;
                     let bank = match data.entry(bank) {
@@ -100,6 +125,12 @@ impl Weights {
             .ensure_unchanged()
             .map_err(candle_core::Error::wrap)?;
         check()?;
+        #[cfg(feature = "model-inference-proof")]
+        crate::model_input_proof::record_reader_paths(
+            "candle-llm::models::nemochonk::weights::Weights::load",
+            crate::model_input_proof::InputRole::ModelWeights,
+            &shards,
+        );
         Ok(Self {
             device: device.clone(),
             data,
