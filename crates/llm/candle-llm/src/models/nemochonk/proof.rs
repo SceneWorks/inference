@@ -103,7 +103,7 @@ fn observe(
                 .embed(&[(prompt.ids[end] + 1) % nano::VOCAB_SIZE as u32])
                 .unwrap();
             decoder.prefill_chunk(&x, &mut state, &|| false).unwrap();
-            engine.synchronize().unwrap();
+            engine.drain_device().unwrap();
             assert_eq!(state.len(), end + 1);
             state = saved;
             assert_eq!(state.len(), end);
