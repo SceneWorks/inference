@@ -415,6 +415,10 @@ pub fn validate_grpo_job_spec(
         })
 }
 
+/// Checks rollout contents and permissions. Nano controllers must consume
+/// a live challenge with [`super::nemochonk::validate_fresh_grpo_group`] before
+/// any update. Static fixture validation confers no draw authority.
+///
 /// Fail-closed training admission of one [`RolloutInterchangeBundle`] against the job,
 /// active policy and trusted out-of-band permission authority.
 pub fn validate_grpo_job_and_bundle(

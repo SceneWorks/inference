@@ -6,8 +6,10 @@ use super::*;
 use crate::{adapter::nemochonk as peft, nemochonk as nano};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod draw;
 #[cfg(test)]
 mod oracle_tests;
+pub use draw::{validate_fresh_grpo_group, AdmittedDraw, DrawApproval, DrawChallenge, DrawRequest};
 mod resume;
 #[cfg(test)]
 mod tests;
@@ -257,48 +259,6 @@ pub(super) fn validate_group(
         }
     }
     Ok(())
-}
-
-/// Check admission against the current authority and the most recent committed
-/// policy. The controller also consumes its out-of-band challenge on dispatch,
-/// including failed draws. A flat eligible group never advances this cursor.
-pub fn validate_fresh_grpo_group(
-    job: &NativeTrainingJobSpec,
-    bundle: &RolloutInterchangeBundle,
-    expected: &PolicyIdentity,
-    authority: &TrustedRolloutPermissionAuthority,
-    prior: Option<&CommittedPolicy>,
-) -> Result<(ValidatedRolloutBundle, GrpoGroupEligibility)> {
-    job.base
-        .check_compatible(&TrainingBaseSpec::official_nemo_chonk_nano())?;
-    let checked = validate_grpo_job_and_bundle(job, bundle, expected, authority)?;
-    if let Some(prior) = prior {
-        let resume = prior.bundle();
-        validate_grpo_resume_invariants(resume, job, "base")?;
-        if resume.state.job_identity_digest != job.identity_digest()?
-            || expected.adapter_digest.as_deref() != Some(&resume.state.adapter_digest)
-            || expected.policy_version != resume.state.policy_version
-            || bundle.episodes.iter().any(|episode| {
-                resume
-                    .policy_state
-                    .last_committed_group_ids
-                    .contains(&episode.group_id)
-                    || resume
-                        .policy_state
-                        .last_committed_episode_ids
-                        .contains(&episode.episode_id)
-            })
-        {
-            return Err(invalid(
-                "Nano rollout repeats committed evidence or comes from a stale policy",
-            ));
-        }
-    } else if expected.adapter_digest.is_some() || expected.policy_version != "base" {
-        return Err(invalid(
-            "Nano optimizer requires committed state to advance beyond base",
-        ));
-    }
-    Ok(checked)
 }
 
 /// Exact LoRA factor names and shapes used by exports and AdamW restart.

@@ -473,6 +473,11 @@ fn write_resume_bundle(
     };
 
     if job_spec.base.family == super::TrainingBaseFamily::NemoChonkNano
+        && status == CheckpointStatus::Cancelled
+    {
+        super::TrainingRngCursor::from_resume(&state.rng_state)?;
+    }
+    if job_spec.base.family == super::TrainingBaseFamily::NemoChonkNano
         && status == CheckpointStatus::Committed
     {
         super::nemochonk::check_checkpoint(job_spec, &state, &input.policy_state)?;

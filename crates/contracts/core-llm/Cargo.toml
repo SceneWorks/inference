@@ -33,6 +33,8 @@ serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"
 serde = { workspace = true }
 # sha2 also verifies the MiniMax-H3-Image-PE prompt files against their manifest digests (SW-7099).
 sha2 = { workspace = true }
+# Controller challenges must be unique across retries, restarts and fresh jobs.
+rand = { workspace = true }
 regex = { workspace = true }
 # Jinja chat-template rendering (story 7164): HF models ship a Jinja `chat_template`. minijinja is
 # the same engine semantics transformers uses (sandboxed Jinja2). Pure Rust, cross-platform.

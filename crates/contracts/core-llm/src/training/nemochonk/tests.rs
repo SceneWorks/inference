@@ -71,10 +71,106 @@ fn sealed_reference_group_needs_its_own_approval_and_policy() {
     )
     .is_err());
     // S6 is a serving identity proof. It supplies no matching optimizer checkpoint.
-    assert!(
-        validate_fresh_grpo_group(&job, &reference, current, &permission(&reference), None)
+    assert!(DrawChallenge::issue(&job, current, None).is_err());
+}
+
+fn bind_dispatch(draw: &DrawRequest, rows: &mut RolloutInterchangeBundle) {
+    let group = draw.group_id();
+    for (i, ep) in rows.episodes.iter_mut().enumerate() {
+        ep.group_id = group.into();
+        ep.episode_id = format!("{group}-episode-{i}");
+        ep.attempt_id = format!("{group}-attempt-{i}");
+        ep.turns[0].attempt_id = format!("{group}-draw-{i}");
+    }
+}
+
+// Stand in for the independent producer's approval pipe in these CPU tests.
+// No example program exposes this helper or a live draw.
+fn approval(j: &NativeTrainingJobSpec, rows: &RolloutInterchangeBundle) -> DrawApproval {
+    serde_json::from_value(serde_json::json!({
+        "manifest":rows.dataset_manifest_digest,
+        "bundle_digest":rows.canonical_digest().unwrap(),
+        "job_digest":j.identity_digest().unwrap(),
+        "policy":rows.episodes[0].policy,
+        "permissions":rows.permissions,
+    }))
+    .unwrap()
+}
+
+#[test]
+fn dispatch_spends_success_failure_and_flat_reward_before_first_commit() {
+    let mut job = job();
+    let fixture = bundle();
+    let active = &fixture.episodes[0].policy;
+    assert!(DrawChallenge::issue(&job, active, None).is_err());
+    job.producer_revision = format!("sha256:{}", sha256_bytes_hex(b"private producer source"));
+    for case in [
+        "success", "flat", "failed", "job", "approval", "draw", "retry", "logprob", "base",
+        "fixture",
+    ] {
+        let mut challenge = DrawChallenge::issue(&job, active, None).unwrap();
+        let mut rows = fixture.clone();
+        let mut shifted = job.clone();
+        shifted.seed ^= 1;
+        let supplied = if case == "job" { &shifted } else { &job };
+        let mut issued = String::new();
+        let admitted = validate_fresh_grpo_group(&mut challenge, supplied, active, None, |draw| {
+            let id = draw.group_id();
+            issued = id.to_owned();
+            if case == "failed" {
+                return Err(invalid("child failed before producing an approval"));
+            }
+            if case != "fixture" {
+                rows.producer_revision = job.producer_revision.clone();
+                bind_dispatch(draw, &mut rows);
+            }
+            let expected = sha256_bytes_hex(format!("{}/base/{id}-draw-0", job.job_id).as_bytes());
+            assert_eq!(
+                draw.draw_seed(0).unwrap(),
+                u64::from_str_radix(&expected[..16], 16).unwrap()
+            );
+            assert_ne!(draw.draw_seed(0).unwrap(), draw.draw_seed(1).unwrap());
+            assert!(draw.draw_seed(rows.episodes.len()).is_err());
+            match case {
+                "flat" => rows.episodes[1].reward.score = rows.episodes[0].reward.score,
+                "draw" => rows.episodes[1].turns[0].attempt_id = "wrong-draw-1".into(),
+                "retry" => rows.episodes[1].retry_index = 0,
+                "base" => rows.episodes[1].policy.base_model_revision.push('x'),
+                _ => {}
+            }
+            let grant = approval(if case == "approval" { &shifted } else { &job }, &rows);
+            if case == "logprob" {
+                rows.episodes[0].turns[0].processed_logprobs[0] -= 0.5;
+            }
+            Ok((rows.clone(), grant))
+        });
+        match case {
+            "success" => assert!(matches!(
+                admitted.unwrap().eligibility,
+                GrpoGroupEligibility::Eligible { .. }
+            )),
+            "flat" => assert!(matches!(
+                admitted.unwrap().eligibility,
+                GrpoGroupEligibility::FlatReward { .. }
+            )),
+            _ => assert!(admitted.is_err(), "admitted {case}"),
+        }
+        assert_eq!(issued.is_empty(), case == "job");
+        assert!(
+            validate_fresh_grpo_group(&mut challenge, &job, active, None, |_| panic!(
+                "spent draw called producer"
+            ))
             .is_err()
-    );
+        );
+        let mut retry = DrawChallenge::issue(&job, active, None).unwrap();
+        assert!(
+            validate_fresh_grpo_group(&mut retry, &job, active, None, |draw| {
+                assert_ne!(draw.group_id(), issued);
+                Ok((rows.clone(), approval(&job, &rows)))
+            })
+            .is_err()
+        );
+    }
 }
 
 #[test]
@@ -115,7 +211,7 @@ fn grant_mask_support_and_evidence_bind_each_action() {
     let valid = bundle();
     let authority = permission(&valid);
     let policy = &valid.episodes[0].policy;
-    validate_fresh_grpo_group(&job, &valid, policy, &authority, None).unwrap();
+    validate_grpo_job_and_bundle(&job, &valid, policy, &authority).unwrap();
     for bad in [
         "policy",
         "episode",
@@ -266,6 +362,7 @@ fn supervised_plan_requires_exact_training_rights_and_masked_text() {
 #[test]
 fn checkpoint_requires_committed_pair_and_distinct_next_group() {
     let mut j = job();
+    j.producer_revision = format!("sha256:{}", sha256_bytes_hex(b"private producer source"));
     j.lora = pilot_spec(1, 1., j.seed);
     j.lora.target_modules.truncate(1);
     let t = j.lora.resolve_nemo_chonk_target_specs().unwrap().remove(0);
@@ -364,6 +461,12 @@ fn checkpoint_requires_committed_pair_and_distinct_next_group() {
     assert!(open(&committed).is_err());
 
     let mut stale = input.clone();
+    stale.rng_state.stream_version = "unknown-rng".into();
+    let unknown = tmp.path().join("unknown");
+    assert!(write_committed_resume(&unknown, &j, &peft, &stale).is_err());
+    assert!(write_cancelled_resume(&unknown, &j, &peft, &stale).is_err());
+    assert!(!unknown.exists());
+    stale = input.clone();
     stale.rng_state.step_cursor = 0;
     let stale_dir = tmp.path().join("stale");
     assert!(write_committed_resume(&stale_dir, &j, &peft, &stale).is_err());
@@ -374,6 +477,38 @@ fn checkpoint_requires_committed_pair_and_distinct_next_group() {
     let cancelled =
         write_cancelled_resume(&tmp.path().join("cancelled"), &j, &peft, &input).unwrap();
     assert!(open(&cancelled).is_err());
+    // Give the forged stream a self-consistent checkpoint and external pin.
+    // A rejection must come from the decoder, independent of file integrity.
+    let foreign = tmp.path().join("foreign-stream");
+    let mut wrong = write_committed_resume(&foreign, &j, &peft, &input).unwrap();
+    let state_path = foreign.join(RESUME_STATE_FILENAME);
+    let mut forged = open(&wrong).unwrap();
+    forged.state.rng_state.stream_version = "unknown-rng".into();
+    let bytes = serde_json::to_vec_pretty(&forged.state).unwrap();
+    std::fs::write(state_path, &bytes).unwrap();
+    let file = forged
+        .manifest
+        .files
+        .get_mut(RESUME_STATE_FILENAME)
+        .unwrap();
+    file.sha256 = sha256_bytes_hex(&bytes);
+    file.size_bytes = bytes.len() as u64;
+    wrong.checkpoint_digest = checkpoint::compute_checkpoint_digest(
+        &forged.manifest.schema_version,
+        &forged.manifest.files,
+    )
+    .unwrap();
+    forged.manifest.checkpoint_digest = wrong.checkpoint_digest.clone();
+    std::fs::write(
+        foreign.join(RESUME_COMPLETE_FILENAME),
+        serde_json::to_vec_pretty(&forged.manifest).unwrap(),
+    )
+    .unwrap();
+    assert!(open(&wrong)
+        .unwrap_err()
+        .to_string()
+        .contains("unknown-rng"));
+
     let path = tmp.path().join("resume");
     let receipt = write_committed_resume(&path, &j, &peft, &input).unwrap();
     assert!(read_and_validate_resume(&path, &j).is_err());
@@ -397,22 +532,31 @@ fn checkpoint_requires_committed_pair_and_distinct_next_group() {
     .unwrap();
     assert_eq!(prior.bundle(), &open(&receipt).unwrap());
     let mut next: RolloutInterchangeBundle = serde_json::from_str(REFERENCE).unwrap();
+    next.producer_revision = j.producer_revision.clone();
     for ep in &mut next.episodes {
         ep.policy.adapter_digest = Some(receipt.adapter_digest.clone());
     }
-    let check = |rows: &RolloutInterchangeBundle| {
-        validate_fresh_grpo_group(
-            &j,
-            rows,
-            &rows.episodes[0].policy,
-            &permission(rows),
-            Some(&prior),
-        )
-    };
-    check(&next).unwrap();
-    assert!(check(&first).is_err());
-    next.episodes[1].episode_id = first.episodes[1].episode_id.clone();
-    assert!(check(&next).is_err());
+    let active = next.episodes[0].policy.clone();
+    assert!(DrawChallenge::issue(&j, &first.episodes[0].policy, Some(&prior)).is_err());
+    let mut challenge = DrawChallenge::issue(&j, &active, Some(&prior)).unwrap();
+    validate_fresh_grpo_group(&mut challenge, &j, &active, Some(&prior), |draw| {
+        bind_dispatch(draw, &mut next);
+        Ok((next.clone(), approval(&j, &next)))
+    })
+    .unwrap();
+    let mut stale = DrawChallenge::issue(&j, &active, Some(&prior)).unwrap();
+    assert!(
+        validate_fresh_grpo_group(&mut stale, &j, &active, None, |_| panic!(
+            "stale draw reached dispatch"
+        ))
+        .is_err()
+    );
+    assert!(
+        validate_fresh_grpo_group(&mut stale, &j, &active, Some(&prior), |_| panic!(
+            "spent draw reached dispatch"
+        ))
+        .is_err()
+    );
     let bad = tmp.path().join("bad");
     input.optimizer_state_safetensors = encode_adamw_state_safetensors(1, &moments[..1]).unwrap();
     assert!(write_committed_resume(&bad, &j, &peft, &input).is_err());

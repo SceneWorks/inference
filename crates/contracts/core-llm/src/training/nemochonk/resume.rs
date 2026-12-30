@@ -40,13 +40,14 @@ pub(in crate::training) fn check_checkpoint(
     state: &ResumeState,
     policy: &PolicyResumeState,
 ) -> Result<()> {
+    let cursor = TrainingRngCursor::from_resume(&state.rng_state)?;
     if state.template != job.template
         || state.step == 0
         || state.step > job.max_steps
         || state.optimizer_step != state.step
-        || state.rng_state.seed != job.seed
-        || state.rng_state.step_cursor != u64::from(state.step)
-        || state.rng_state.stream_version != TRAINING_RNG_STREAM_VERSION
+        || cursor.seed() != job.seed
+        || cursor.step_cursor() != u64::from(state.step)
+        || cursor.state() != state.rng_state
         || policy.policy_version != state.policy_version
     {
         return Err(invalid("Nano checkpoint requires exact tokenizer, step, optimizer and deterministic RNG identity"));
