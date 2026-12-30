@@ -14,7 +14,8 @@ mod native;
 pub(crate) use native::load;
 mod feed_forward;
 mod prefix;
-#[cfg(all(test, feature = "cuda", feature = "model-inference-proof"))]
+#[cfg(all(feature = "cuda", feature = "model-inference-proof"))]
+#[cfg(test)]
 mod proof;
 mod runtime;
 mod sparse;
