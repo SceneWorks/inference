@@ -61,6 +61,14 @@ impl<'a> Stream<'a> {
         }
     }
 
+    /// A length boundary may interrupt reasoning, a UTF-8 sequence, or a
+    /// parallel call group. Retain only complete text already streamed.
+    pub(crate) fn truncate(mut self) -> Reply {
+        self.reply.tool_calls.clear();
+        self.reply.call_ids.clear();
+        self.reply
+    }
+
     pub fn finish(self) -> Result<Reply> {
         if self.completion() == ToolCallCompletion::Incomplete
             || self.state == State::Thinking

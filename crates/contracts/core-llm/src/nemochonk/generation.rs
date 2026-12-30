@@ -1,8 +1,184 @@
 //! Sampling and streaming shared by the native Nano providers.
-use crate::{CancelFlag, Result, TextLlmRequest};
 use super::chat::Prompt;
+use crate::{CancelFlag, Result, TextLlmRequest};
 
 pub trait Session {
     fn prefill(&mut self, prompt: &Prompt, request: &TextLlmRequest) -> Result<Vec<f32>>;
     fn advance(&mut self, id: u32, cancel: &CancelFlag) -> Result<Vec<f32>>;
+}
+
+use super::{
+    reply::Stream,
+    tokenizer::{END_THINK, EOS, THINK},
+    Tekken, MODEL_TYPE,
+};
+use crate::{
+    report_generation_phase, Channel, ConstraintDecodeTable, Error, FinishReason, GenerationPhase,
+    GenerationTimings, PolicySampleTrace, ReasoningJsonMask, StopMatcher, StreamEvent,
+    StrictTextLlmOutput, TextLlmDescriptor, TextLlmOutput, Usage,
+};
+use std::time::Instant;
+
+pub struct Generator {
+    pub descriptor: TextLlmDescriptor,
+    tokenizer: Tekken,
+    table: ConstraintDecodeTable,
+}
+
+impl Generator {
+    pub fn new(tokenizer: Tekken, id: &str, backend: &str) -> Self {
+        let table = tokenizer.constraint_decode_table();
+        Self {
+            descriptor: TextLlmDescriptor {
+                id: id.into(),
+                family: MODEL_TYPE.into(),
+                backend: backend.into(),
+                capabilities: super::capabilities(),
+            },
+            tokenizer,
+            table,
+        }
+    }
+
+    pub fn prompt(&self, req: &TextLlmRequest) -> Result<Prompt> {
+        req.cancel.check()?;
+        super::prepare(&self.tokenizer, req, &self.descriptor.capabilities)
+    }
+
+    pub fn generate(
+        &self,
+        mut session: impl Session,
+        prompt: Prompt,
+        req: &TextLlmRequest,
+        events: &mut dyn FnMut(StreamEvent),
+    ) -> Result<StrictTextLlmOutput> {
+        let mut history: Vec<i32> = prompt.ids.iter().map(|&id| id as i32).collect();
+        let mut sampled = Vec::new();
+        let mut logprobs = Vec::new();
+        let mut stream = Stream::new(&self.tokenizer, &req.tools);
+        let mut stops = StopMatcher::new(req.stop.clone());
+        let mut text = String::new();
+        let mut mask = req.constraint.as_ref().map(|constraint| {
+            ReasoningJsonMask::for_constraint(constraint, &self.table, [EOS], false)
+                .closed_by(Some(END_THINK))
+                .with_optional_open(Some(THINK), "")
+        });
+        let seed = req.seed.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64
+        });
+        let mut rng = crate::TrainingRngCursor::new(crate::token_execution::observe_token_seed(
+            req.sampling,
+            seed,
+            req.max_new_tokens as usize,
+            &[EOS as i32],
+        ));
+        let mut finish = FinishReason::Length;
+        let start = Instant::now();
+        let mut logits = session.prefill(&prompt, req)?;
+        let prefill = start.elapsed();
+        let decode = Instant::now();
+        report_generation_phase(GenerationPhase::Generating);
+        for index in 0..req.max_new_tokens as usize {
+            req.cancel.check()?;
+            let allowed = mask.as_mut().map(ReasoningJsonMask::allowed);
+            let (id, logprob) = crate::sample_processed_with_logprob(
+                &logits,
+                &history,
+                &req.sampling,
+                prompt.ids.len(),
+                allowed,
+                || (rng.next_u64() >> 40) as f32 / 16_777_216.0,
+            )
+            .map_err(|e| Error::InvalidRequest(e.to_string()))?;
+            sampled.push(id);
+            logprobs.push(logprob);
+            history.push(id as i32);
+            if let Some(m) = &mut mask {
+                m.accept(id as i32);
+            }
+            let mut stop = id == EOS;
+            if let Some(mut event) = stream.push(id)? {
+                if let StreamEvent::Token {
+                    text: delta,
+                    channel: Channel::Content,
+                    ..
+                } = &mut event
+                {
+                    let chunk = stops.push(delta);
+                    *delta = chunk.emit;
+                    text.push_str(delta);
+                    stop |= chunk.stop;
+                }
+                events(event);
+            }
+            req.cancel.check()?;
+            if stop {
+                finish = FinishReason::Stop;
+                break;
+            }
+            if index + 1 < req.max_new_tokens as usize {
+                logits = session.advance(id, &req.cancel)?;
+            }
+        }
+        let tail = stops.flush();
+        if !tail.is_empty() {
+            text.push_str(&tail);
+            events(StreamEvent::Token {
+                id: *sampled.last().expect("nonempty stop prefix"),
+                text: tail,
+                index: sampled.len() - 1,
+                channel: Channel::Content,
+            });
+        }
+        req.cancel.check()?;
+        let tool_completion = stream.completion();
+        let reply = if sampled.last() == Some(&EOS) {
+            stream.finish()?
+        } else {
+            stream.truncate()
+        };
+        let usage = Usage {
+            prompt_tokens: prompt.ids.len() as u32,
+            generated_tokens: sampled.len() as u32,
+        };
+        let policy_trace = req.capture_policy_trace.then(|| PolicySampleTrace {
+            action_mask: crate::build_action_mask(prompt.ids.len(), sampled.len()),
+            prompt_token_ids: prompt.ids,
+            sampled_token_ids: sampled,
+            processed_logprobs: logprobs,
+            sampling_support: crate::SamplingSupport::from_sampling(
+                &req.sampling,
+                req.constraint
+                    .as_ref()
+                    .map(crate::Constraint::digest_sha256),
+            ),
+            policy_identity: None,
+            trace_context: req.policy_trace_context.clone(),
+            finish_reason: finish,
+        });
+        let output = TextLlmOutput {
+            text,
+            thinking: reply.thinking,
+            tool_calls: reply.tool_calls,
+            timings: Some(GenerationTimings {
+                prefill,
+                decode: decode.elapsed(),
+            }),
+            usage,
+            finish_reason: Some(finish),
+            policy_trace,
+            ..Default::default()
+        };
+        events(StreamEvent::Done {
+            finish_reason: finish,
+            usage,
+        });
+        Ok(StrictTextLlmOutput {
+            output,
+            tool_completion,
+        })
+    }
 }
