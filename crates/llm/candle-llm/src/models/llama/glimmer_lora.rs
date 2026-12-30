@@ -74,13 +74,23 @@ impl LlamaLayer {
     /// Check logical dimensions rather than inspecting encoded base weights.
     /// Recheck disk-streamed layers when they materialize.
     pub(super) fn glimmer_slots(&mut self) -> Result<(&mut Layer, &mut Layer)> {
+        let (q, h) = Target::SelfAttnQProj.shape();
+        let (kv, _) = Target::SelfAttnKProj.shape();
+        let (inter, _) = Target::MlpGateProj.shape();
+        self.glimmer_slots_for_dims(q, kv, h, inter)
+    }
+
+    pub(super) fn glimmer_slots_for_dims(
+        &mut self,
+        q: usize,
+        kv: usize,
+        h: usize,
+        inter: usize,
+    ) -> Result<(&mut Layer, &mut Layer)> {
         let invalid = || Error::Config("incompatible Glimmer LoRA projection layout".into());
         let (Attention::Gqa(a), Ffn::Dense(m)) = (&mut self.attn, &mut self.ffn) else {
             return Err(invalid());
         };
-        let (q, h) = Target::SelfAttnQProj.shape();
-        let (kv, _) = Target::SelfAttnKProj.shape();
-        let (inter, _) = Target::MlpGateProj.shape();
         let qkv = match &a.qkv {
             QkvWeights::Separate(query, Some(pair)) => {
                 query.dims() == (q, h)
@@ -97,10 +107,9 @@ impl LlamaLayer {
         if !qkv
             || !gate_up
             || a.kv_share.is_some()
-            || a.glimmer_gate.as_ref().map(Projection::dims)
-                != Some(Target::SelfAttnGateProj.shape())
-            || a.o.dims() != Target::SelfAttnOProj.shape()
-            || m.down.dims() != Target::MlpDownProj.shape()
+            || a.glimmer_gate.as_ref().map(Projection::dims) != Some((q, h))
+            || a.o.dims() != (h, q)
+            || m.down.dims() != (h, inter)
         {
             return Err(invalid());
         }

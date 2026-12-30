@@ -644,6 +644,8 @@ impl Trainer {
 }
 
 #[cfg(test)]
+mod learning_and_resume;
+#[cfg(test)]
 mod tests {
     use super::*;
     use shared::MemoryDomain;

@@ -261,7 +261,18 @@ impl TrainingFactors {
         b: &Array,
         scale: f32,
     ) -> Result<()> {
-        let (n, k) = target.shape();
+        self.insert_with_shape(layer, target, target.shape(), a, b, scale)
+    }
+
+    pub(crate) fn insert_with_shape(
+        &mut self,
+        layer: usize,
+        target: Target,
+        (n, k): (usize, usize),
+        a: &Array,
+        b: &Array,
+        scale: f32,
+    ) -> Result<()> {
         let rank = a.shape().first().copied().unwrap_or(0);
         if rank <= 0
             || a.shape() != [rank, k as i32]
@@ -371,21 +382,21 @@ impl Bindings<'_> {
         let Some(pair) = self.layer.get(key) else {
             return Ok(projection);
         };
-        let (n, k) = {
+        let use_pair_shapes = {
             #[cfg(test)]
             {
-                if self.allow_custom_shapes {
-                    (pair.b_t.shape()[1], pair.a_t.shape()[0])
-                } else {
-                    let (output, input) = pair.target.shape();
-                    (output as i32, input as i32)
-                }
+                self.training || self.allow_custom_shapes
             }
             #[cfg(not(test))]
             {
-                let (output, input) = pair.target.shape();
-                (output as i32, input as i32)
+                self.training
             }
+        };
+        let (n, k) = if use_pair_shapes {
+            (pair.b_t.shape()[1], pair.a_t.shape()[0])
+        } else {
+            let (output, input) = pair.target.shape();
+            (output as i32, input as i32)
         };
         let retained = self.variant == Variant::MlxQ8
             && key

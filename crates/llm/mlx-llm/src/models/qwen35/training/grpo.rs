@@ -192,6 +192,46 @@ where
     )
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_grpo_job_on_model_with_provider_and_state_observer<F>(
+    model: &Qwen35Model,
+    job: &NativeTrainingJobSpec,
+    options: &GrpoJobOptions,
+    diff_options: QwenDifferentiableOptions,
+    enforce_bf16_base: bool,
+    memory_estimate_device_bytes: u64,
+    next_group: F,
+    on_exit: impl FnMut(&QwenLoraParams, &[u8]) -> Result<(), QwenTrainingError>,
+) -> Result<GrpoJobReport, QwenTrainingError>
+where
+    F: FnMut(
+        &PolicyIdentity,
+        &mut TrainingRngCursor,
+        u32,
+    ) -> Result<Option<RolloutInterchangeBundle>, QwenTrainingError>,
+{
+    if !enforce_bf16_base && !job.base.proof_base {
+        return Err(QwenTrainingError::NonBf16BaseRefused {
+            reason: "enforce_bf16_base=false is only permitted when job.base.proof_base=true"
+                .to_string(),
+        });
+    }
+    options.validate()?;
+    validate_grpo_job_spec(job)?;
+    let session = QwenTrainingSession::new_inner(model, job, diff_options, enforce_bf16_base)?;
+    run_session_with_state_observer(
+        &session,
+        job,
+        options,
+        memory_estimate_device_bytes,
+        false,
+        None,
+        next_group,
+        on_exit,
+    )
+}
+
 fn run_grpo_job_on_model_with_provider_inner<F>(
     model: &Qwen35Model,
     job: &NativeTrainingJobSpec,
@@ -296,7 +336,7 @@ where
         u32,
     ) -> Result<Option<RolloutInterchangeBundle>, QwenTrainingError>,
 {
-    run_session_impl(
+    run_session_inner(
         session,
         job,
         options,
@@ -307,6 +347,7 @@ where
         #[cfg(test)]
         None,
         #[cfg(test)]
+        None,
         None,
     )
 }
@@ -327,7 +368,7 @@ where
         u32,
     ) -> Result<Option<RolloutInterchangeBundle>, QwenTrainingError>,
 {
-    run_session_impl(
+    run_session_inner(
         session,
         job,
         options,
@@ -337,11 +378,45 @@ where
         next_group,
         Some(initial_adapter),
         Some(on_step_grads),
+        None,
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-fn run_session_impl<F>(
+pub(super) fn run_session_with_state_observer<F>(
+    session: &impl super::NativeSession,
+    job: &NativeTrainingJobSpec,
+    options: &GrpoJobOptions,
+    memory_estimate_device_bytes: u64,
+    stop_after_commit: bool,
+    observe_commit: Option<CommitObserver<'_>>,
+    next_group: F,
+    mut on_exit: impl FnMut(&QwenLoraParams, &[u8]) -> Result<(), QwenTrainingError>,
+) -> Result<GrpoJobReport, QwenTrainingError>
+where
+    F: FnMut(
+        &PolicyIdentity,
+        &mut TrainingRngCursor,
+        u32,
+    ) -> Result<Option<RolloutInterchangeBundle>, QwenTrainingError>,
+{
+    run_session_inner(
+        session,
+        job,
+        options,
+        memory_estimate_device_bytes,
+        stop_after_commit,
+        observe_commit,
+        next_group,
+        None,
+        None,
+        Some(&mut on_exit),
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn run_session_inner<F>(
     session: &impl super::NativeSession,
     job: &NativeTrainingJobSpec,
     options: &GrpoJobOptions,
@@ -355,6 +430,7 @@ fn run_session_impl<F>(
     #[cfg(test)] mut on_step_grads: Option<
         &mut dyn FnMut(u32, &std::collections::BTreeMap<String, Vec<f32>>),
     >,
+    mut on_exit: Option<&mut dyn FnMut(&QwenLoraParams, &[u8]) -> Result<(), QwenTrainingError>>,
 ) -> Result<GrpoJobReport, QwenTrainingError>
 where
     F: FnMut(
@@ -842,6 +918,11 @@ where
     } else {
         finish_status(options, job, stopped, last_committed.as_ref())?
     };
+    if let Some(observer) = on_exit.as_deref_mut() {
+        let opt_bytes =
+            optimizer.to_safetensors_bytes_with_master_params(session.targets(), &params)?;
+        observer(&params, &opt_bytes)?;
+    }
     let frozen_base_digest_after = session.digest()?;
     if frozen_base_digest_after != frozen_base_digest_before {
         return Err(QwenTrainingError::Unsupported {

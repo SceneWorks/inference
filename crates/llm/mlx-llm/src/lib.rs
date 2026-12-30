@@ -104,6 +104,9 @@ mod test_fixture;
 #[cfg(test)]
 mod synthetic;
 
+#[cfg(test)]
+mod learning_and_resume_tests;
+
 // Re-export the contract and shared MLX layer spine crates so consumers can reach them as
 // `mlx_llm::core_llm::…` and `mlx_llm::mlx_layers::…`.
 pub use core_llm;

@@ -254,10 +254,20 @@ impl Trainer {
         let (attn, mlp) = if self.base.is_none() {
             layer.glimmer_slots_for_audit()?
         } else {
-            layer.glimmer_slots()?
+            let h = self.model.cfg.hidden_size as usize;
+            let inter = self.model.cfg.intermediate_size as usize;
+            let q = (self.model.cfg.num_heads * self.model.cfg.head_dim) as usize;
+            let kv = (self.model.cfg.num_kv_heads * self.model.cfg.head_dim) as usize;
+            layer.glimmer_slots_for_dims(q, kv, h, inter)?
         };
         #[cfg(not(test))]
-        let (attn, mlp) = layer.glimmer_slots()?;
+        let (attn, mlp) = {
+            let h = self.model.cfg.hidden_size as usize;
+            let inter = self.model.cfg.intermediate_size as usize;
+            let q = (self.model.cfg.num_heads * self.model.cfg.head_dim) as usize;
+            let kv = (self.model.cfg.num_kv_heads * self.model.cfg.head_dim) as usize;
+            layer.glimmer_slots_for_dims(q, kv, h, inter)?
+        };
         if !reference {
             let pairs = self.targets.iter().filter(|t| t.layer == index).map(|t| {
                 (
