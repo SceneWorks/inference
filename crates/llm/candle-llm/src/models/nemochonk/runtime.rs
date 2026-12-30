@@ -17,6 +17,8 @@ use core_llm::{
 pub(crate) struct Runtime {
     pub(super) model: Model,
     snapshot: Snapshot,
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    pub(super) last_reused: std::sync::atomic::AtomicUsize,
     prefixes: Prefixes,
 }
 
@@ -38,6 +40,8 @@ impl Runtime {
         let runtime = Self {
             model,
             snapshot,
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            last_reused: Default::default(),
             prefixes: Prefixes::new(budget),
         };
         runtime.synchronize()?;
@@ -108,9 +112,17 @@ impl Session for Request<'_> {
         let prefixes = &self.runtime.prefixes;
         let identity = Identity::bind(prompt, &inputs, cancel)?;
         let mut state = State::default();
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        self.runtime
+            .last_reused
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         if let Some(hit) = identity.restore(prefixes, &self.reservation) {
             cancel.check()?;
             state = hit.state;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            self.runtime
+                .last_reused
+                .store(state.len(), std::sync::atomic::Ordering::Relaxed);
             if state.len() == prompt.ids.len() {
                 self.state = state;
                 return Ok(hit.logits);

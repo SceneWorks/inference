@@ -32,12 +32,16 @@ fn native_publisher_parity() {
     assert!(device.is_cuda());
     let budget = crate::provider::nano_headroom(&device).unwrap();
     common::run(
-        "candle-cuda",
         &snapshot,
         capture,
         budget,
         |snapshot, spec| Runtime::load(snapshot, &device, spec),
         observe,
+        |engine| {
+            engine
+                .last_reused
+                .load(std::sync::atomic::Ordering::Relaxed)
+        },
         || None,
     );
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::nemochonk::proof::native_publisher_parity");
