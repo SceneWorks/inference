@@ -2,12 +2,25 @@
 
 import hashlib
 import json
+import math
 from importlib.metadata import version
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = ROOT / "crates/llm/testdata/nemochonk"
 MANIFEST = ROOT / "crates/contracts/core-llm/src/nemochonk/snapshot/manifest.json"
+
+
+WIDTHS = {
+    "gdp_first": 3072,
+    "gdp_last": 3072,
+    "sparse": 3072,
+    "router": 512,
+    "experts": 10,
+    "weights": 10,
+    "indices": 2048,
+    "logits": 262144,
+}
 
 
 def digest(path):
@@ -117,6 +130,27 @@ def install(model, length, rows, handles):
         handles.append(module.register_forward_hook(hook))
 
 
+def validate_rows(name, rows, token, ids):
+    """Apply the same checks to publisher, portable and decoded float32 rows."""
+    if set(rows) != set(WIDTHS):
+        raise ValueError(f"Incomplete {name} reference")
+    for key, width in WIDTHS.items():
+        values = rows[key]
+        if len(values) != width or not all(map(math.isfinite, values)):
+            raise ValueError(f"Invalid {name}/{key} reference")
+    logits = rows["logits"]
+    if type(token) is not int or token != logits.index(max(logits)):
+        raise ValueError("Greedy output differs from raw logits")
+    experts, weights = rows["experts"], rows["weights"]
+    if (len(set(experts)) != 10 or any(x != int(x) or not 0 <= x < 512 for x in experts)
+            or min(weights) < 0 or abs(sum(weights) - 3.16) > 0.00002):
+        raise ValueError("Bad expert selection or normalization")
+    positions = [x for x in rows["indices"] if x != -1]
+    if (len(positions) != min(len(ids), 2048) or len(set(positions)) != len(positions)
+            or any(x != int(x) or not 0 <= x < len(ids) for x in positions)):
+        raise ValueError("Bad sparse membership or non-causal position")
+
+
 def record(llm, name, prompt, stream):
     from vllm import SamplingParams
 
@@ -130,42 +164,13 @@ def record(llm, name, prompt, stream):
     finally:
         for handle in handles:
             handle.remove()
-    widths = {
-        "gdp_first": 3072,
-        "gdp_last": 3072,
-        "sparse": 3072,
-        "router": 512,
-        "experts": 10,
-        "weights": 10,
-        "indices": 2048,
-        "logits": 262144,
-    }
-    if (
-        set(rows) != set(widths)
-        or not result.finished
-        or result.prompt_token_ids != ids
-    ):
+    if not result.finished or result.prompt_token_ids != ids:
         raise ValueError(f"Incomplete or retokenized case {name}")
     (token,) = result.outputs[0].token_ids
-    if token != rows["logits"].argmax().item():
-        raise ValueError("Greedy output differs from raw logits")
-    experts = rows["experts"].tolist()
-    if (
-        len(set(experts)) != 10
-        or any(i != int(i) or not 0 <= i < 512 for i in experts)
-        or abs(sum(rows["weights"].tolist()) - 3.16) > 0.00002
-    ):
-        raise ValueError("Bad expert selection or normalization")
-    positions = [int(i) for i in rows["indices"].tolist() if i != -1]
-    if len(positions) != min(len(ids), 2048) or len(set(positions)) != len(positions):
-        raise ValueError("Wrong number of unique sparse positions")
-    if min(positions) < 0 or max(positions) >= len(ids):
-        raise ValueError("Non-causal sparse position")
+    validate_rows(name, {key: values.tolist() for key, values in rows.items()}, token, ids)
     locations = {}
-    for key, width in widths.items():
+    for key, width in WIDTHS.items():
         values = rows[key]
-        if values.numel() != width or not values.isfinite().all().item():
-            raise ValueError(f"Bad {name}/{key} reference")
         locations[key] = {"offset_bytes": stream.tell(), "elements": width}
         stream.write(values.numpy().astype("<f4", copy=False).tobytes())
     return {"name": name, "ids": ids, "greedy_id": token, "rows": locations}
