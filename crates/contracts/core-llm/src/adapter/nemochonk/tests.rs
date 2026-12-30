@@ -374,3 +374,31 @@ fn invalid_payloads_cannot_publish_a_partial_directory() {
         assert!(v.projections.iter().all(|p| p.dtype == dtype));
     }
 }
+
+#[test]
+fn exact_overrides_cover_the_entire_publisher_inventory() {
+    let mut cfg = reference::spec();
+    cfg.target_modules = targets().keys().cloned().collect();
+    cfg.rank_pattern.clear();
+    cfg.alpha_pattern.clear();
+    for (i, name) in cfg.target_modules.iter().enumerate() {
+        cfg.rank_pattern.insert(name.clone(), (i % 16 + 1) as u32);
+        cfg.alpha_pattern.insert(name.clone(), (i + 1) as f64);
+    }
+    let resolved = resolve_targets(&cfg).unwrap();
+    assert_eq!(resolved.len(), 29_100);
+    for p in resolved {
+        let name = p.projection.module(p.layer);
+        assert_eq!(p.rank, cfg.rank_pattern[&name]);
+        assert_eq!(p.lora_alpha, cfg.alpha_pattern[&name]);
+        assert_eq!(p.scale, p.lora_alpha / f64::from(p.rank).sqrt());
+    }
+    // Every key is valid for the base, but removing one module invalidates
+    // its rank and alpha overrides independently.
+    let removed = cfg.target_modules.pop().unwrap();
+    let rank = cfg.rank_pattern.remove(&removed).unwrap();
+    assert!(resolve_targets(&cfg).is_err());
+    cfg.alpha_pattern.remove(&removed);
+    cfg.rank_pattern.insert(removed, rank);
+    assert!(resolve_targets(&cfg).is_err());
+}

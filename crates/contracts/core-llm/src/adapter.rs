@@ -815,6 +815,26 @@ impl PeftLoraConfig {
                 "adapter resolved zero target projections across base decoder layers".into(),
             ));
         }
+        // Nano accepts only canonical full module paths and validates every
+        // override against target_modules before this point. A full expert map
+        // can contain 58,200 overrides. Resolve each by key instead of testing
+        // every expression against every declared matrix.
+        if P::EXACT_OVERRIDES {
+            return declared_targets
+                .iter()
+                .map(|&(layer, proj)| {
+                    let path = module_path(layer, proj)?;
+                    let key = path.strip_prefix("base_model.model.").unwrap_or(&path);
+                    let rank = self.rank_pattern.get(key).copied().unwrap_or(self.r);
+                    let alpha = self
+                        .alpha_pattern
+                        .get(key)
+                        .copied()
+                        .unwrap_or(self.lora_alpha);
+                    Ok(((layer, proj), (rank, alpha)))
+                })
+                .collect();
+        }
         let rank_rules = if use_regex {
             peft::patterns(&self.rank_pattern_order)?
         } else {
@@ -1137,7 +1157,7 @@ impl PeftLoraConfig {
                 target_module_regex = Some(pattern.clone());
                 Vec::new()
             }
-            value if family.regex() => {
+            value if family.regex() || family == Family::NemoChonk => {
                 let names = peft::target_names(value, "target_modules")?;
                 if names.is_empty() && target_parameters.is_empty() {
                     return Err(Error::Load("adapter_config.json declares no target_modules or target_parameters".into()));

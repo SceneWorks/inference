@@ -19,11 +19,13 @@ impl Family {
     }
 
     pub(crate) fn regex(self) -> bool {
-        self != Self::QwenDense
+        matches!(self, Self::Qwen4 | Self::Glimmer)
     }
 }
 
 pub(crate) trait Projection: Copy + Ord {
+    /// Exact, publisher-qualified names need no regex or suffix matching.
+    const EXACT_OVERRIDES: bool = false;
     fn peft_suffix(self) -> &'static str;
     fn module_path(self, layer: usize, stem: &str) -> String {
         module_path(layer, stem)

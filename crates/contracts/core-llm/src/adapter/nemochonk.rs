@@ -67,12 +67,21 @@ pub(super) fn validate_config(root: &Value) -> Result<()> {
             "NemoChonk requires pinned PEFT 0.22 language LoRA".into(),
         ));
     }
+    let declared: BTreeSet<_> = root["target_modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
     for key in ["rank_pattern", "alpha_pattern"] {
         if let Some(pattern) = root.get(key) {
             let map = pattern
                 .as_object()
                 .ok_or_else(|| Error::Load(format!("invalid {key}")))?;
-            if map.keys().any(|name| !targets().contains_key(name)) {
+            if map
+                .keys()
+                .any(|name| !declared.contains(name.as_str()) || !targets().contains_key(name))
+            {
                 return Err(Error::Unsupported(format!(
                     "expected exact Nano target paths in {key}"
                 )));
@@ -102,7 +111,7 @@ pub fn resolve_targets(lora: &LoraTrainingSpec) -> Result<Vec<ResolvedLoraProjec
     );
     let cfg = PeftLoraConfig::parse(&config, Some(Family::NemoChonk))?;
     let declared = GeometryMap.declared_targets(&cfg)?;
-    cfg.resolve_rank_and_alpha_for_targets(true, &declared)?
+    cfg.resolve_rank_and_alpha_for_targets(Family::NemoChonk.regex(), &declared)?
         .into_iter()
         .map(|((layer, projection), (rank, alpha))| {
             let target = target(layer, projection)?;

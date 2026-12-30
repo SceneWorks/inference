@@ -58,6 +58,8 @@ impl TryFrom<String> for Projection {
 }
 
 impl peft::Projection for Projection {
+    const EXACT_OVERRIDES: bool = true;
+
     fn peft_suffix(self) -> &'static str {
         self.suffix
     }
