@@ -155,6 +155,12 @@ impl<R: Native> TextLlm for Provider<R> {
     fn descriptor(&self) -> &TextLlmDescriptor {
         &self.generator.descriptor
     }
+    fn load_report(&self) -> Option<crate::LoadReport> {
+        Some(crate::LoadReport {
+            prefix_cache_bytes: Some(self.prefix_limit),
+            ..Default::default()
+        })
+    }
     fn validate(&self, req: &TextLlmRequest) -> Result<()> {
         self.generator.prompt(req).map(drop)
     }

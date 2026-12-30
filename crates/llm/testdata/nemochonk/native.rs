@@ -580,7 +580,18 @@ fn exercise(model: &dyn TextLlm, tokenizer: &Tekken) -> Value {
             core_llm::ToolCallCompletion::Complete
         );
         let output = result.output;
-        let sampled = &output.policy_trace.as_ref().unwrap().sampled_token_ids;
+        let trace = output.policy_trace.as_ref().unwrap();
+        let policy = trace
+            .policy_identity
+            .as_ref()
+            .expect("observed native policy");
+        assert_eq!(policy.base_model_revision, nano::REVISION);
+        assert_eq!(
+            policy.template,
+            core_llm::TemplateIdentity::official_nemo_chonk_nano()
+        );
+        assert!(policy.adapter_digest.is_none());
+        let sampled = &trace.sampled_token_ids;
         let parsed = nano::reply::parse(tokenizer, sampled, &tools.tools).unwrap();
         assert_eq!(parsed.tool_calls, output.tool_calls);
         assert_eq!(parsed.tool_calls.len(), cities.len());
@@ -691,6 +702,10 @@ pub(super) fn run<R: Native + 'static>(
         },
     )
     .unwrap();
+    let report = model.load_report().expect("settled model load");
+    let budget = report.prefix_cache_bytes.expect("Nano prefix budget");
+    assert!(budget <= spec.prefix_cache_bytes.unwrap());
+    metrics["prefix_budget_bytes"] = json!(budget);
     metrics["long"] = exercise(&*model, &tokenizer);
     model.synchronize_before_release().unwrap();
     metrics["peak_bytes"] = json!(peak());
