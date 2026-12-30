@@ -117,6 +117,22 @@ class ModelWorkflowRoutes(unittest.TestCase):
         self.assertIn('github.run_id', bridge['concurrency']['group'])
         self.assertIn('github.run_attempt', bridge['concurrency']['group'])
 
+    def test_nano_capture_is_manual_only_and_cannot_enter_rust_execution(self):
+        workflow = document("model-inference-proofs.yml")
+        selector = "nemochonk-reference"
+        script = workflow["env"]["MODEL_PROOF_SCRIPT"]
+        self.assertIn(f"selection == '{selector}' && 'nemochonk_proof.py'", script)
+        guarded = workflow["jobs"]["glimmer-reference"]
+        self.assertIn("github.event_name == 'workflow_dispatch'", guarded["if"])
+        self.assertIn(f'"{selector}"', guarded["if"])
+        self.assertIn("needs.plan.outputs.matrix", guarded["runs-on"])
+        self.assertIn(f"selection != '{selector}'", workflow["jobs"]["prove"]["if"])
+        execution = next(step for step in guarded["steps"] if "--execute" in step.get("run", ""))
+        self.assertIn(r'"scripts\ci\%MODEL_PROOF_SCRIPT%"', execution["run"])
+        self.assertIn("--require-hashes", execution["run"])
+        self.assertIn("--expected-sha \"%GITHUB_SHA%\"", execution["run"])
+        self.assertIn("env.REFERENCE_FAMILY", guarded["steps"][-1]["with"]["path"])
+
     def test_fresh_source_routes_are_exact_and_only_video_receives_the_hosted_plan_hash(self):
         workflow = document("model-inference-proofs.yml")
         plan = workflow["jobs"]["plan"]

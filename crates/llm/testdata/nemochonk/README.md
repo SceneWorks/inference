@@ -48,14 +48,32 @@ at the pinned revision.
 
 ## Learned reference on the manual worker
 
-Only the resource-guarded `model-inference-proofs.yml` job may invoke
+Use `model-inference-proofs.yml` at the reviewed feature SHA with
+`backend=candle-cuda`, `flux1_pair=none`, and this standalone request
+(replace the placeholder with the same lowercase 40-digit revision).
+
+```json
+{"selection":"nemochonk-reference","policy":"nemochonk-gpu1-v1","source_sha":"<commit>","download_missing":true}
+```
+
+The plan checks the source, shard manifest and frozen case inventory without
+loading weights. The Windows worker stages the exact model on the runner
+and runs the independent PyTorch implementation in
+`scripts/ci/nemochonk_oracle` under the physical GPU1 guard. The worker checks
+device identity inside the child, reads the packed projection blocks and
+uses the frozen prompts, including publisher-resized images. This route
+evaluates the published equations on Windows. It uses different reduction
+orders from the Linux serving kernels. Retain the implementation identity,
+GPU receipt, license and exact file hashes with the returned rows.
+
+The independent publisher implementation can also produce comparison rows
+on a supported vLLM host through
 `scripts.ci.nemochonk_reference.capture(llm, snapshot, output_dir)`.
-The launcher verifies the checkout at the pinned commit and calls
-`verify_inputs(snapshot, package)` with the local vllm package directory
-before loading the checkpoint. Run one eager in-process worker with prefix
-caching off, no speculative decoding, context at least 2,051, batch budget
-at least 2,050 tokens, two images allowed and one active sequence. Require
-the exact checkpoint and tokenizer paths. Supply a fresh output directory.
+Use the source hashes in `publisher.json` and verify the inputs before
+loading. That recorder requires a single eager worker, prefix reuse off,
+speculation off, at least 2,051 positions, a 2,050-token batch, two images
+allowed and one active sequence. Keep the two implementations identifiable
+in their receipts. Use a new output directory for each capture.
 
 The recorder measures each final prefill token before sampling. It saves
 the first and last GDP mixer outputs after projection, the first indexed

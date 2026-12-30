@@ -35,7 +35,8 @@ env:
   CARGO_PROFILE_TEST_BUILD_OVERRIDE_STRIP: none
   CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP: none
   MODEL_PROOF_SCRIPT: >-
-    ${{ fromJSON(inputs.request).selection == 'glimmer-reference' && 'glimmer_reference.py'
+    ${{ fromJSON(inputs.request).selection == 'nemochonk-reference' && 'nemochonk_proof.py'
+    || fromJSON(inputs.request).selection == 'glimmer-reference' && 'glimmer_reference.py'
     || inputs.flux1_pair == 'none' && fromJSON(inputs.request).selection == 'scail2-plural-fit' && 'scail2_plural_fit.py'
     || inputs.flux1_pair == 'none' && fromJSON(inputs.request).selection == 'wan-curated-tier1' && 'wan_tier1_comparison.py'
     || inputs.flux1_pair == 'none' && contains(fromJSON('["mochi-tier1","scail2-tier1"]'), fromJSON(inputs.request).selection) && 'video_tier1_comparison.py'
@@ -106,9 +107,11 @@ jobs:
           PYTHON
 
   glimmer-reference:
-    name: Independent Glimmer BF16 and FP32 reference
+    env:
+      REFERENCE_FAMILY: ${{ fromJSON(needs.plan.outputs.matrix).include[0].asset_setup == 'nemochonk-reference' && 'nemochonk' || 'glimmer' }}
+    name: Independent ${{ fromJSON(needs.plan.outputs.matrix).include[0].asset_setup }} capture
     needs: plan
-    if: github.event_name == 'workflow_dispatch' && fromJSON(needs.plan.outputs.matrix).include[0].asset_setup == 'glimmer-reference'
+    if: github.event_name == 'workflow_dispatch' && contains(fromJSON('["glimmer-reference","nemochonk-reference"]'), fromJSON(needs.plan.outputs.matrix).include[0].asset_setup)
     runs-on: ${{ fromJSON(needs.plan.outputs.matrix).include[0].runner }}
     timeout-minutes: 210
     steps:
@@ -123,30 +126,30 @@ jobs:
       - name: Install reviewed CPython 3.12 on Windows
         shell: cmd
         run: call scripts\ci\real-weights\candle-llm\install-reviewed-cpython-3-12.cmd
-      - name: Generate both witnesses under the physical GPU0 lease
+      - name: Capture publisher evidence under the selected physical device lease
         shell: cmd
         env:
           MODEL_PROOF_REQUEST: ${{ inputs.request }}
         run: |
-          set "VENV=%RUNNER_TEMP%\glimmer-venv-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
+          set "VENV=%RUNNER_TEMP%\%REFERENCE_FAMILY%-venv-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
           set "PYTHON=%VENV%\Scripts\python.exe"
           uv venv --no-config --python "%REVIEWED_PYTHON%" "%VENV%" || exit /b 1
           uv pip install --no-config --index https://download.pytorch.org/whl/cu130 --index-strategy unsafe-first-match --only-binary=:all: --require-hashes --python "%PYTHON%" -r .github/requirements/real-weights-sensenova-loop-reference-windows-x64-py312.txt || exit /b 1
-          "%PYTHON%" -I scripts\ci\glimmer_reference.py --execute --backend candle-cuda --request-env MODEL_PROOF_REQUEST --expected-sha "%GITHUB_SHA%"
+          "%PYTHON%" -I "scripts\ci\%MODEL_PROOF_SCRIPT%" --execute --backend candle-cuda --request-env MODEL_PROOF_REQUEST --expected-sha "%GITHUB_SHA%"
       - name: Retain unaccepted supervisor diagnostics separately
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: glimmer-diagnostic-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ env.REFERENCE_FAMILY }}-diagnostic-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/glimmer-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}/unaccepted.json
-            ${{ runner.temp }}/glimmer-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}/unaccepted.json.sha256
+            ${{ runner.temp }}/${{ env.REFERENCE_FAMILY }}-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}/unaccepted.json
+            ${{ runner.temp }}/${{ env.REFERENCE_FAMILY }}-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}/unaccepted.json.sha256
           if-no-files-found: warn
       - name: Publish the complete sealed reference
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: glimmer-reference-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/glimmer-reference-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ env.REFERENCE_FAMILY }}-reference-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/${{ env.REFERENCE_FAMILY }}-reference-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
 
   prove:
@@ -155,7 +158,7 @@ jobs:
       actions: read
     name: Explicit ${{ inputs.backend }} model tests
     needs: plan
-    if: ${{ fromJSON(inputs.request).selection != 'flux1-asset-inventory' && fromJSON(inputs.request).selection != 'glimmer-reference' }}
+    if: ${{ fromJSON(inputs.request).selection != 'flux1-asset-inventory' && fromJSON(inputs.request).selection != 'glimmer-reference' && fromJSON(inputs.request).selection != 'nemochonk-reference' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 360
     strategy:
