@@ -13,6 +13,9 @@ use mlx_gen::gen_core::{
 use mlx_gen::media::Image;
 use mlx_gen::testing::save_png;
 use mlx_gen::{AdapterKind, AdapterSpec, LoadShape, LoadSpec, OffloadPolicy, WeightsSource};
+use mlx_gen_krea::block_memory_strategy::{
+    ATTENTION_CHUNK_SIZE, DECODE_OVERLAP, DECODE_TILE_EDGE, TRANSFORMER_WINDOW_SIZE,
+};
 use mlx_rs::memory::{clear_cache, get_peak_memory, reset_peak_memory};
 
 const EDGE: u32 = 1024;
@@ -104,9 +107,12 @@ fn a_region_edit_fits_where_the_ordinary_edit_does() {
     };
     let least = GenerationMemory {
         tile_vae_decode: true,
+        decode_tile_edge: Some(DECODE_TILE_EDGE),
+        decode_overlap: Some(DECODE_OVERLAP),
         chunk_attention: true,
+        attention_chunk_size: Some(ATTENTION_CHUNK_SIZE),
         stream_transformer_blocks: true,
-        transformer_window_size: Some(1),
+        transformer_window_size: Some(TRANSFORMER_WINDOW_SIZE),
         transformer_window_component: Some(TransformerComponent::Dit),
         ..staged
     };

@@ -526,6 +526,15 @@ fn cancel_stops_detection_encoding_and_the_region_steps() {
     assert!(!seen.encoded.is_empty() && seen.finished.is_none());
 }
 
+/// The codec tiles a 2048-pixel frame by itself but not a 1536-pixel crop of it.
+#[test]
+fn a_crop_decodes_with_the_frames_tiling() {
+    assert_eq!(decode_tile((1024, 1024)), None);
+    assert_eq!(decode_tile((1536, 1536)), None);
+    assert_eq!(decode_tile((1552, 1024)), Some((512, 128)));
+    assert_eq!(decode_tile((1024, 2048)), Some((512, 128)));
+}
+
 /// What the memory estimate rests on: the ordinary edit already encodes its references and decodes
 /// its result at the whole frame with the transformer loaded, and a region edit repeats that work at
 /// the same size or smaller, however large its region and however often it reads it.
