@@ -56,7 +56,8 @@ impl Weights {
             let source = crate::primitives::weights::Weights::checkpoint_source(
                 &[path.to_path_buf()],
                 device,
-            )?;
+            )
+            .map_err(candle_core::Error::wrap)?;
             let shard = match &source {
                 Ok(projections) => projections.mmap(),
                 Err(raw) => raw,
