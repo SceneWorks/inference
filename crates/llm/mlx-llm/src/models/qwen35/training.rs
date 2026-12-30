@@ -2104,8 +2104,8 @@ impl NativeSession for QwenTrainingSession<'_> {
     ) -> Result<QwenStepOutput, QwenTrainingError> {
         self.value_and_grad(batch, params)
     }
-    fn resume_params(&self, dir: &Path, _: &str) -> Result<QwenLoraParams, QwenTrainingError> {
-        supervised::load_lora_params_from_peft_dir(self.plan(), dir)
+    fn resume_params(&self, dir: &Path, digest: &str) -> Result<QwenLoraParams, QwenTrainingError> {
+        supervised::load_lora_params_from_peft_dir_with_digest(self.plan(), dir, Some(digest))
     }
     fn write_adapter(
         &self,

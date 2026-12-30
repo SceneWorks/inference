@@ -2741,8 +2741,8 @@ impl LlamaProvider {
         if let Some(validated) = validated_adapter {
             let (identity, mut census) = match (validated, &mut provider.model) {
                 (ValidatedAdapter::Qwen(validated), Decoder::Qwen35(model)) => {
-                    let weights =
-                        Weights::from_file(&validated.weights_path, &device).map_err(to_core)?;
+                    let weights = Weights::from_validated_qwen_adapter(&validated, &device)
+                        .map_err(to_core)?;
                     model
                         .apply_qwen_lora_adapter(&validated, &weights)
                         .map_err(to_core)?;

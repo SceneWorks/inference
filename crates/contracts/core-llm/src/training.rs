@@ -35,7 +35,9 @@ use thiserror::Error;
 
 pub use checkpoint::{
     compute_checkpoint_digest, ensure_disjoint_artifact_dirs, ensure_new_checkpoint_dirs,
-    read_and_validate_resume, read_and_validate_resume_with_pins, write_cancelled_resume,
+    read_and_validate_resume, read_and_validate_resume_with_pins, read_committed_optimizer_bytes,
+    read_committed_peft_weights_bytes, verify_committed_optimizer_bytes,
+    verify_committed_peft_bytes, verify_committed_peft_identity, write_cancelled_resume,
     write_committed_resume, CheckpointStatus, CommittedResumeReceipt, ManifestFileEntry,
     PolicyResumeState, ResumeManifest, ResumeState, ResumeWriteInput, RngResumeState,
     TrainingMetricsSnapshot, ValidatedResumeBundle, RESUME_COMPLETE_FILENAME,

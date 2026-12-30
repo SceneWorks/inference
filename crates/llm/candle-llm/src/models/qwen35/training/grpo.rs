@@ -11,14 +11,16 @@ use candle_core::{DType, Device, Tensor};
 use candle_layers::exec_policy::CandleExecPolicy;
 use candle_layers::gen_core::exec_policy::ExecPolicy;
 use core_llm::training::{
-    checkpoint_artifact_dirs, next_grpo_policy_version, read_and_validate_resume, sha256_bytes_hex,
-    validate_grpo_job_and_bundle, validate_grpo_job_spec, validate_grpo_resume_invariants,
-    verify_resume_peft_binding, write_cancelled_resume_unique, write_committed_resume,
-    write_peft_adapter, CommittedResumeReceipt, GrpoGroupEligibility, GrpoGroupStepRecord,
-    GrpoJobOptions, GrpoJobReport, GrpoJobStatus, GrpoProvenanceAccumulator, GrpoProvenanceReport,
+    checkpoint_artifact_dirs, next_grpo_policy_version, read_and_validate_resume,
+    read_committed_optimizer_bytes, sha256_bytes_hex, validate_grpo_job_and_bundle,
+    validate_grpo_job_spec, validate_grpo_resume_invariants, verify_resume_peft_binding,
+    write_cancelled_resume_unique, write_committed_resume, write_peft_adapter,
+    CommittedResumeReceipt, GrpoGroupEligibility, GrpoGroupStepRecord, GrpoJobOptions,
+    GrpoJobReport, GrpoJobStatus, GrpoProvenanceAccumulator, GrpoProvenanceReport,
     GrpoResourceProvenance, NativeTrainingJobSpec, PeftExportConfig, PeftExportReceipt,
-    PolicyIdentity, PolicyResumeState, ResumeWriteInput, RngResumeState, RolloutInterchangeBundle,
-    TrainingContractError, TrainingMetricsSnapshot, TrainingRngCursor, RESUME_OPTIMIZER_FILENAME,
+    PolicyIdentity, PolicyResumeState, ResumeSource, ResumeWriteInput, RngResumeState,
+    RolloutInterchangeBundle, TrainingContractError, TrainingMetricsSnapshot, TrainingRngCursor,
+    ValidatedResumeBundle, RESUME_OPTIMIZER_FILENAME,
 };
 
 use super::super::Qwen35Model;
@@ -135,6 +137,73 @@ pub fn run_grpo_job_on_model(
     )
 }
 
+struct RestoredGrpoResume {
+    lora: QwenTrainableLora,
+    optimizer: CandleAdamW,
+    rng: TrainingRngCursor,
+    policy_state: PolicyResumeState,
+    active_adapter_digest: String,
+    total_tokens: u64,
+    last_committed: LastCommittedGrpoSnapshot,
+}
+
+fn restore_grpo_resume_state_with_hook(
+    model: &Qwen35Model,
+    job: &NativeTrainingJobSpec,
+    src: &ResumeSource,
+    initial_policy_version: &str,
+    policy: BaseDtypePolicy,
+    mut on_after_validation: Option<&mut dyn FnMut(&ValidatedResumeBundle)>,
+) -> TrainingResult<RestoredGrpoResume> {
+    let bundle = read_and_validate_resume(&src.resume_dir, job)?;
+    let peft_receipt = verify_resume_peft_binding(&src.peft_dir, &bundle)?;
+    validate_grpo_resume_invariants(&bundle, job, initial_policy_version)?;
+    if let Some(hook) = on_after_validation.as_deref_mut() {
+        hook(&bundle);
+    }
+    let opt_path = src.resume_dir.join(RESUME_OPTIMIZER_FILENAME);
+    let opt_bytes = read_committed_optimizer_bytes(&bundle)?;
+    let optimizer_state_sha256 = sha256_bytes_hex(&opt_bytes);
+    let (lora, optimizer) = restore_lora_and_optimizer_from_resume(
+        model,
+        job,
+        &src.peft_dir,
+        &opt_path,
+        &opt_bytes,
+        &bundle,
+        policy,
+    )?;
+    let rng = TrainingRngCursor::from_resume(&bundle.state.rng_state)?;
+    let receipt = CommittedResumeReceipt {
+        resume_dir: bundle.resume_dir.clone(),
+        checkpoint_digest: bundle.manifest.checkpoint_digest.clone(),
+        job_identity_digest: bundle.state.job_identity_digest.clone(),
+        adapter_digest: bundle.state.adapter_digest.clone(),
+        step: bundle.state.step,
+        optimizer_step: bundle.state.optimizer_step,
+    };
+    let adapter_digest = peft_receipt.adapter_digest.clone();
+    let committed = LastCommittedGrpoSnapshot {
+        step: bundle.state.step,
+        optimizer_step: bundle.state.optimizer_step,
+        peft_receipt,
+        resume_receipt: receipt,
+        policy_state: bundle.policy_state.clone(),
+        rng_state: bundle.state.rng_state.clone(),
+        metrics: bundle.state.metrics.clone(),
+        optimizer_state_sha256,
+    };
+    Ok(RestoredGrpoResume {
+        lora,
+        optimizer,
+        rng,
+        policy_state: bundle.policy_state,
+        active_adapter_digest: adapter_digest,
+        total_tokens: bundle.state.metrics.tokens_processed,
+        last_committed: committed,
+    })
+}
+
 /// Run a native Candle GRPO LoRA job against an already-loaded [`Qwen35Model`] using a live
 /// closed-loop rollout group provider closure.
 pub fn run_grpo_job_on_model_with_provider<F>(
@@ -176,54 +245,22 @@ where
         mut total_tokens,
         mut last_committed,
     ) = if let Some(src) = &options.resume_from {
-        let bundle = read_and_validate_resume(&src.resume_dir, job)?;
-        let peft_receipt = verify_resume_peft_binding(&src.peft_dir, &bundle)?;
-        validate_grpo_resume_invariants(&bundle, job, &options.initial_policy_version)?;
-        let opt_path = src.resume_dir.join(RESUME_OPTIMIZER_FILENAME);
-        let opt_bytes = fs::read(&opt_path).map_err(|e| {
-            QwenTrainingError::Contract(TrainingContractError::Io {
-                path: opt_path.display().to_string(),
-                reason: e.to_string(),
-            })
-        })?;
-        let optimizer_state_sha256 = sha256_bytes_hex(&opt_bytes);
-        let (lora, optimizer) = restore_lora_and_optimizer_from_resume(
+        let restored = restore_grpo_resume_state_with_hook(
             model,
             job,
-            &src.peft_dir,
-            &opt_path,
-            &opt_bytes,
-            bundle.state.optimizer_step,
+            src,
+            &options.initial_policy_version,
             policy,
+            None,
         )?;
-        let rng = TrainingRngCursor::from_resume(&bundle.state.rng_state)?;
-        let receipt = CommittedResumeReceipt {
-            resume_dir: bundle.resume_dir.clone(),
-            checkpoint_digest: bundle.manifest.checkpoint_digest.clone(),
-            job_identity_digest: bundle.state.job_identity_digest.clone(),
-            adapter_digest: bundle.state.adapter_digest.clone(),
-            step: bundle.state.step,
-            optimizer_step: bundle.state.optimizer_step,
-        };
-        let adapter_digest = peft_receipt.adapter_digest.clone();
-        let committed = LastCommittedGrpoSnapshot {
-            step: bundle.state.step,
-            optimizer_step: bundle.state.optimizer_step,
-            peft_receipt,
-            resume_receipt: receipt,
-            policy_state: bundle.policy_state.clone(),
-            rng_state: bundle.state.rng_state.clone(),
-            metrics: bundle.state.metrics.clone(),
-            optimizer_state_sha256,
-        };
         (
-            lora,
-            optimizer,
-            rng,
-            bundle.policy_state,
-            Some(adapter_digest),
-            bundle.state.metrics.tokens_processed,
-            Some(committed),
+            restored.lora,
+            restored.optimizer,
+            restored.rng,
+            restored.policy_state,
+            Some(restored.active_adapter_digest),
+            restored.total_tokens,
+            Some(restored.last_committed),
         )
     } else {
         let lora = QwenTrainableLora::init_from_job(model, job, policy)?;
@@ -1145,6 +1182,366 @@ mod tests {
                 ),
                 Err(QwenTrainingError::InvalidBatch { .. })
             ));
+        }
+    }
+
+    #[test]
+    fn candle_grpo_restore_binds_committed_optimizer_and_adapter_qwen4_and_qwen38() {
+        use core_llm::training::{
+            encode_adamw_state_safetensors, encode_adamw_state_with_master_params_safetensors,
+            AdamWMomentEntry,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let qwen4_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/qwen4/tiny");
+        let qwen38_dir = tmp.path().join("qwen38-tiny");
+        write_qwen38_tiny_bf16_for_serving(&qwen38_dir);
+
+        let cases = [
+            (
+                "qwen4",
+                qwen4_dir.as_path(),
+                TrainingBaseFamily::Qwen4Moe,
+                all_qwen4_lora_spec(2, 4.0),
+                DType::F32,
+                BaseDtypePolicy::AllowF32ProofBase,
+            ),
+            (
+                "qwen38",
+                qwen38_dir.as_path(),
+                TrainingBaseFamily::Qwen38Dense,
+                all_qwen38_lora_spec(2, 4.0),
+                DType::BF16,
+                BaseDtypePolicy::Bf16Only,
+            ),
+        ];
+
+        for (label, dir, family, lora_spec, load_dtype, policy) in cases {
+            let cfg_val: Value =
+                serde_json::from_str(&fs::read_to_string(dir.join("config.json")).unwrap())
+                    .unwrap();
+            let cfg = crate::models::Qwen35Config::from_json(&cfg_val).unwrap();
+            let weights = Weights::from_dir(dir, &Device::Cpu).unwrap();
+            let prefix = if weights.contains("model.language_model.embed_tokens.weight") {
+                "model.language_model"
+            } else {
+                "model"
+            };
+            let model = crate::models::Qwen35Model::from_weights_dtype(
+                &weights, prefix, cfg, None, load_dtype,
+            )
+            .unwrap();
+            let cfg_sha = sha256_file_hex(&dir.join("config.json")).unwrap();
+            let geometry = adapter_geometry_from_config(&model.cfg);
+
+            let job = NativeTrainingJobSpec {
+                schema_version: NATIVE_TRAINING_JOB_SCHEMA_VERSION.to_string(),
+                job_id: format!("candle-grpo-bind-{label}"),
+                objective: TrainingObjectiveKind::Grpo,
+                base: TrainingBaseSpec {
+                    family,
+                    repo_id: dir.to_string_lossy().into_owned(),
+                    revision: "rev-1".to_string(),
+                    config_sha256: cfg_sha,
+                    build_dtype: "bf16".to_string(),
+                    proof_base: true,
+                },
+                lora: lora_spec.clone(),
+                template: sample_template(),
+                dataset_digest: hex_sha('a'),
+                interchange_schema_version: ROLLOUT_INTERCHANGE_SCHEMA_VERSION.to_string(),
+                producer_revision: "rev-1".to_string(),
+                optimizer: OptimizerSpec {
+                    lr: 1e-4,
+                    beta1: 0.9,
+                    beta2: 0.999,
+                    eps: 1e-8,
+                    weight_decay: 0.0,
+                    max_grad_norm: 1.0,
+                    grad_accum_steps: 1,
+                },
+                grpo: Some(GrpoSpec {
+                    group_size: 2,
+                    clip_eps_low: 0.2,
+                    clip_eps_high: 0.2,
+                    kl_beta: 0.01,
+                    reward_std_eps: 1e-8,
+                    allow_budget_exhausted: false,
+                }),
+                seed: 91,
+                max_steps: 4,
+                max_seq_len: 32,
+                memory_budget_bytes: 16u64 << 30,
+            };
+
+            let lora = QwenTrainableLora::init_from_job(&model, &job, policy).unwrap();
+            let mut opt = CandleAdamW::new(&lora, job.optimizer.clone(), &Device::Cpu).unwrap();
+            let mut synthetic_grads = BTreeMap::new();
+            let mut shapes = BTreeMap::new();
+            for (idx, (target, (key_a, key_b))) in
+                lora.targets().iter().zip(lora.peft_keys()).enumerate()
+            {
+                let a_dims = target.lora_a.dims().to_vec();
+                let b_dims = target.lora_b.dims().to_vec();
+                let a_len: usize = a_dims.iter().product();
+                let b_len: usize = b_dims.iter().product();
+                synthetic_grads.insert(
+                    key_a.clone(),
+                    Tensor::from_vec(
+                        vec![0.02f32 + (idx as f32) * 1e-4; a_len],
+                        a_dims.as_slice(),
+                        &Device::Cpu,
+                    )
+                    .unwrap(),
+                );
+                synthetic_grads.insert(
+                    key_b.clone(),
+                    Tensor::from_vec(
+                        vec![-0.01f32 - (idx as f32) * 1e-4; b_len],
+                        b_dims.as_slice(),
+                        &Device::Cpu,
+                    )
+                    .unwrap(),
+                );
+                shapes.insert(key_a, a_dims);
+                shapes.insert(key_b, b_dims);
+            }
+            opt.apply_step(&lora, &synthetic_grads).unwrap();
+
+            let expected_opt_bytes = opt.to_safetensors_bytes_with_master_params(&lora).unwrap();
+            let decoded_orig =
+                decode_adamw_state_safetensors(&expected_opt_bytes, &shapes, Some(1)).unwrap();
+            let expected_masters = decoded_orig.master_params.clone().unwrap();
+
+            let mut rng_step1 = TrainingRngCursor::new(job.seed);
+            rng_step1.set_step_cursor(1);
+            let _ = rng_step1.select_indices(4, 1);
+            let expected_rng = rng_step1.state();
+            let expected_policy = PolicyResumeState {
+                policy_version: "pol-v0-step-1".to_string(),
+                accepted_groups: 1,
+                rejected_groups: 0,
+                flat_reward_groups: 0,
+                last_committed_group_ids: vec!["grp-1".to_string()],
+                last_committed_episode_ids: vec!["ep-1".to_string(), "ep-2".to_string()],
+            };
+
+            // AC2: Valid F32 and BF16 exports restore matching masters, moments, policy, and RNG.
+            for export_dtype in [SafetensorsDType::F32, SafetensorsDType::BF16] {
+                let tag = format!("{label}-{}", export_dtype.as_str().to_ascii_lowercase());
+                let peft_dir = tmp.path().join(format!("grpo-peft-{tag}"));
+                let resume_dir = tmp.path().join(format!("grpo-resume-{tag}"));
+                let payloads = lora.export_peft_payloads_with_dtype(export_dtype).unwrap();
+                let peft_receipt = write_peft_adapter(
+                    &peft_dir,
+                    &PeftExportConfig {
+                        base_family: family,
+                        base_model_name_or_path: job.base.repo_id.clone(),
+                        base_revision: Some("rev-1".to_string()),
+                        lora: lora_spec.clone(),
+                    },
+                    &geometry,
+                    &payloads,
+                )
+                .unwrap();
+                write_committed_resume(
+                    &resume_dir,
+                    &job,
+                    &peft_receipt,
+                    &ResumeWriteInput {
+                        step: 1,
+                        optimizer_step: 1,
+                        policy_state: expected_policy.clone(),
+                        rng_state: expected_rng.clone(),
+                        metrics: TrainingMetricsSnapshot {
+                            loss: 0.4,
+                            mean_reward: Some(0.5),
+                            kl_divergence: Some(0.01),
+                            grad_norm: 0.3,
+                            tokens_processed: 12,
+                        },
+                        optimizer_state_safetensors: expected_opt_bytes.clone(),
+                    },
+                )
+                .unwrap();
+
+                let src = ResumeSource {
+                    peft_dir: peft_dir.clone(),
+                    resume_dir: resume_dir.clone(),
+                };
+                let restored =
+                    restore_grpo_resume_state_with_hook(&model, &job, &src, "pol-v0", policy, None)
+                        .unwrap();
+                assert_eq!(restored.optimizer.step_count(), 1);
+                assert_eq!(restored.policy_state, expected_policy);
+                assert_eq!(restored.rng.state(), expected_rng);
+                assert_eq!(restored.active_adapter_digest, peft_receipt.adapter_digest);
+                assert_eq!(
+                    restored
+                        .optimizer
+                        .to_safetensors_bytes_with_master_params(&restored.lora)
+                        .unwrap(),
+                    expected_opt_bytes,
+                    "{tag}: restored GRPO F32 masters and moments must match bit-for-bit"
+                );
+
+                // AC2: Legacy moment-only checkpoint succeeds for F32 and fails closed for BF16.
+                let legacy_entries: Vec<AdamWMomentEntry> =
+                    decoded_orig.moments.values().cloned().collect();
+                let moment_only_bytes = encode_adamw_state_safetensors(1, &legacy_entries).unwrap();
+                let legacy_resume_dir = tmp.path().join(format!("grpo-resume-legacy-{tag}"));
+                write_committed_resume(
+                    &legacy_resume_dir,
+                    &job,
+                    &peft_receipt,
+                    &ResumeWriteInput {
+                        step: 1,
+                        optimizer_step: 1,
+                        policy_state: expected_policy.clone(),
+                        rng_state: expected_rng.clone(),
+                        metrics: TrainingMetricsSnapshot {
+                            loss: 0.4,
+                            mean_reward: Some(0.5),
+                            kl_divergence: Some(0.01),
+                            grad_norm: 0.3,
+                            tokens_processed: 12,
+                        },
+                        optimizer_state_safetensors: moment_only_bytes,
+                    },
+                )
+                .unwrap();
+                let legacy_src = ResumeSource {
+                    peft_dir: peft_dir.clone(),
+                    resume_dir: legacy_resume_dir,
+                };
+                let legacy_res = restore_grpo_resume_state_with_hook(
+                    &model,
+                    &job,
+                    &legacy_src,
+                    "pol-v0",
+                    policy,
+                    None,
+                );
+                if export_dtype == SafetensorsDType::F32 {
+                    assert!(
+                        legacy_res.is_ok(),
+                        "{tag}: legacy F32 GRPO moment-only restore must succeed"
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            legacy_res,
+                            Err(QwenTrainingError::Contract(
+                                TrainingContractError::CorruptCheckpoint { .. }
+                            ))
+                        ),
+                        "{tag}: legacy BF16 GRPO moment-only restore must fail closed"
+                    );
+                }
+            }
+
+            // AC1: Deterministic post-validation swaps on the BF16 GRPO checkpoint.
+            let bf16_peft = tmp.path().join(format!("grpo-peft-{label}-bf16"));
+            let bf16_resume = tmp.path().join(format!("grpo-resume-{label}-bf16"));
+            let src = ResumeSource {
+                peft_dir: bf16_peft.clone(),
+                resume_dir: bf16_resume.clone(),
+            };
+
+            let mut swapped_entries: Vec<AdamWMomentEntry> =
+                decoded_orig.moments.values().cloned().collect();
+            swapped_entries[0].m[0] += 0.25;
+            let swapped_opt_bytes = encode_adamw_state_with_master_params_safetensors(
+                1,
+                &swapped_entries,
+                Some(&expected_masters),
+            )
+            .unwrap();
+            assert_eq!(swapped_opt_bytes.len(), expected_opt_bytes.len());
+            let decoded_swapped =
+                decode_adamw_state_safetensors(&swapped_opt_bytes, &shapes, Some(1)).unwrap();
+            assert_eq!(
+                decoded_swapped.master_params.as_ref(),
+                Some(&expected_masters)
+            );
+
+            let opt_path = bf16_resume.join(RESUME_OPTIMIZER_FILENAME);
+            let mut opt_swap_hook = |_bundle: &ValidatedResumeBundle| {
+                fs::write(&opt_path, &swapped_opt_bytes).unwrap();
+            };
+            let opt_swap_err = restore_grpo_resume_state_with_hook(
+                &model,
+                &job,
+                &src,
+                "pol-v0",
+                policy,
+                Some(&mut opt_swap_hook),
+            );
+            assert!(
+                matches!(
+                    opt_swap_err,
+                    Err(QwenTrainingError::Contract(
+                        TrainingContractError::CorruptCheckpoint { .. }
+                    ))
+                ),
+                "{label}: GRPO post-validation single-moment optimizer swap must fail closed"
+            );
+            fs::write(&opt_path, &expected_opt_bytes).unwrap();
+
+            // Post-validation adapter weights swap fails closed.
+            let weights_path = bf16_peft.join("adapter_model.safetensors");
+            let orig_weights = fs::read(&weights_path).unwrap();
+            let mut swapped_weights = orig_weights.clone();
+            let last = swapped_weights.len() - 1;
+            swapped_weights[last] ^= 0x01;
+            let mut weights_swap_hook = |_bundle: &ValidatedResumeBundle| {
+                fs::write(&weights_path, &swapped_weights).unwrap();
+            };
+            let weights_swap_err = restore_grpo_resume_state_with_hook(
+                &model,
+                &job,
+                &src,
+                "pol-v0",
+                policy,
+                Some(&mut weights_swap_hook),
+            );
+            assert!(
+                matches!(
+                    weights_swap_err,
+                    Err(QwenTrainingError::Contract(
+                        TrainingContractError::ConflictingAdapterDigest { .. }
+                    ))
+                ),
+                "{label}: GRPO post-validation adapter weights swap must fail closed"
+            );
+            fs::write(&weights_path, &orig_weights).unwrap();
+
+            // Post-validation adapter config swap fails closed.
+            let config_path = bf16_peft.join("adapter_config.json");
+            let orig_config = fs::read(&config_path).unwrap();
+            let mut swapped_config = orig_config.clone();
+            swapped_config.push(b'\n');
+            let mut config_swap_hook = |_bundle: &ValidatedResumeBundle| {
+                fs::write(&config_path, &swapped_config).unwrap();
+            };
+            let config_swap_err = restore_grpo_resume_state_with_hook(
+                &model,
+                &job,
+                &src,
+                "pol-v0",
+                policy,
+                Some(&mut config_swap_hook),
+            );
+            assert!(
+                matches!(
+                    config_swap_err,
+                    Err(QwenTrainingError::Contract(
+                        TrainingContractError::ConflictingAdapterDigest { .. }
+                    ))
+                ),
+                "{label}: GRPO post-validation adapter config swap must fail closed"
+            );
+            fs::write(&config_path, &orig_config).unwrap();
         }
     }
 
