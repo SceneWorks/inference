@@ -266,7 +266,15 @@ impl Request {
         // One FP32 vocabulary tile and both partial and concatenated logits.
         let head = (16_384 * HIDDEN_SIZE * 4) as u64 + rows as u64 * VOCAB_SIZE as u64 * 4 * 2;
         let block = recurrent.max(experts).max(dense).max(sparse) as u64;
-        retained + residuals as u64 + block.max(head)
+        // Metal takes one trunk projection at a time through FP32. Its largest
+        // matrix is a dense 3072 x 12288 map, with one tile of input and output.
+        let widened = match self.backend {
+            Backend::Mlx => {
+                4 * (HIDDEN_SIZE * INTERMEDIATE_SIZE + tile * (HIDDEN_SIZE + INTERMEDIATE_SIZE))
+            }
+            Backend::Cuda => 0,
+        };
+        retained + residuals as u64 + (block + widened as u64).max(head)
     }
 
     fn sparse_workspace(&self, context: usize, rows: usize) -> usize {

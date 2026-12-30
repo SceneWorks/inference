@@ -96,12 +96,7 @@ impl Block<'_> {
             .as_dtype(Dtype::Float32)?;
         let gated = multiply(y.as_dtype(Dtype::Float32)?, silu(&gate)?)?;
         let scale = self.get("o_norm.weight")?.reshape(&[HEADS, V])?;
-        // Each head has its own scale; the shared fused RMS kernel expects
-        // a single scale vector, so broadcast the learned term after FP32 RMS.
-        let normalized = crate::primitives::nn::rms_norm_unscaled(&gated, 1e-5)?;
-        let o = multiply(normalized, scale.as_dtype(Dtype::Float32)?)?
-            .as_dtype(Dtype::Bfloat16)?
-            .reshape(&[t, HEADS * V])?;
+        let o = super::norm(&gated, &scale)?.reshape(&[t, HEADS * V])?;
         let out = self.linear("wo", &o)?;
         *slot = Some(Recurrent {
             q: qt,
