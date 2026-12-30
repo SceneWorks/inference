@@ -218,7 +218,7 @@ impl Request<'_> {
         if scores.shape() != [1, VOCAB_SIZE as i32] {
             return Err(Error::Load("invalid Nano output projection shape".into()));
         }
-        scores.eval().map_err(Error::backend)?;
+        mlx_layers::exec_policy::materialize(&scores).map_err(Error::backend)?;
         cancel.check()?;
         let host = to_f32_host(&scores).map_err(to_core)?;
         cancel.check()?;
