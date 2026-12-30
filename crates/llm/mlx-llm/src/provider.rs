@@ -13157,17 +13157,46 @@ pub const REGISTRATION: core_llm::TextLlmRegistration = core_llm::TextLlmRegistr
 };
 
 fn load_registered(spec: &LoadSpec) -> CoreResult<Box<dyn TextLlm>> {
+    if core_llm::nemochonk::snapshot::candidate(spec) {
+        return crate::models::nemochonk::load(spec);
+    }
     Ok(Box::new(LlamaProvider::load(spec)?))
 }
 
+#[test]
+fn nano_registration_routes_publisher_metadata_without_weights() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = LoadSpec::from_weights_source(core_llm::WeightsSource::Dir(dir.path().to_owned()));
+    let registry = crate::catalog_text_registry().unwrap();
+    let provider = registry.find(PROVIDER_ID).unwrap();
+    let vision = provider.weightless_vision.unwrap();
+    assert!(!(provider.can_load)(&spec) && !vision(&spec));
+    std::fs::write(
+        dir.path().join("params.json"),
+        include_bytes!("../../../contracts/core-llm/src/nemochonk/config/params.json"),
+    )
+    .unwrap();
+    assert!((provider.can_load)(&spec));
+    assert!(vision(&spec));
+    assert!(!provider.weightless_audio.unwrap()(&spec));
+    assert_eq!(
+        (registry.select_for_model(&spec).unwrap().descriptor)().id,
+        PROVIDER_ID
+    );
+}
+
 /// Weightless model-first probe (story 7406): can the `mlx-llama` provider serve the snapshot at
-/// `spec.source`? Reads **only** `config.json` and runs the same [`Architecture::from_config`]
+/// `spec.source`? Nano uses publisher identity or `params.json`. Other HF snapshots read
+/// `config.json` and run the same [`Architecture::from_config`]
 /// dispatch the loader uses — it never opens a safetensors shard, so `core-llm`'s `load_for_model`
 /// can resolve a provider by model without loading weights. A VLM wrapper (one carrying a
 /// `vision_config`) is served **text-only** here unless a dedicated vision provider claims it: a
 /// LLaVA snapshot is ceded to `mlx-joycaption`, while a Qwen-VL (`qwen3_5`) wrapper is claimed here
 /// (its nested text decoder) so it no longer misroutes to JoyCaption (sc-7626).
 pub fn can_load(spec: &LoadSpec) -> bool {
+    if core_llm::nemochonk::snapshot::candidate(spec) {
+        return true;
+    }
     let dir = spec.source_path();
     if dir.extension().and_then(|v| v.to_str()) == Some("gguf") {
         let language_is_prism = crate::gguf::GgufFile::open_metadata(dir)
@@ -13231,7 +13260,7 @@ fn can_load_value(v: &serde_json::Value) -> bool {
 }
 
 /// **Weightless** per-snapshot vision probe (sc-8077): does `mlx-llama` serve the snapshot at
-/// `spec.source` *with* vision? Reads only `config.json` for safetensors snapshots, or the GGUF
+/// `spec.source` *with* vision? Nano has an integrated tower. Other snapshots use `config.json` or GGUF
 /// language and explicitly-associated projector headers (never their tensor payloads), mirroring
 /// [`can_load`]. It drives core-llm's pre-load capability gate so a *model-first* vision-required
 /// load (`load_for_model_with(spec, with_vision())`) resolves a Qwen-VL wrapper here.
@@ -13241,6 +13270,9 @@ fn can_load_value(v: &serde_json::Value) -> bool {
 /// only flipped on post-load when the loaded checkpoint carries `model.visual.*`). Without a
 /// per-snapshot probe a genuine Qwen3-VL snapshot would be rejected at the gate (the story-D gap).
 pub fn weightless_vision(spec: &LoadSpec) -> bool {
+    if core_llm::nemochonk::snapshot::candidate(spec) {
+        return true;
+    }
     let dir = spec.source_path();
     if dir.extension().and_then(|v| v.to_str()) == Some("gguf") {
         return spec.projector_source.is_some() && can_load(spec);
@@ -13307,6 +13339,9 @@ fn weightless_vision_value(v: &serde_json::Value) -> bool {
 /// static descriptor stays `supports_audio=false` and this probe is what lets a model-first
 /// audio-required load (`load_for_model_with(spec, with_audio())`) resolve here.
 pub fn weightless_audio(spec: &LoadSpec) -> bool {
+    if core_llm::nemochonk::snapshot::candidate(spec) {
+        return false;
+    }
     let dir = spec.source_path();
     let path = if dir.is_dir() {
         dir.join("config.json")
