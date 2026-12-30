@@ -187,7 +187,7 @@ pub(crate) fn tensor_keys<P: Projection>(
     targets: &BTreeSet<(usize, P)>,
 ) -> (String, String) {
     let stem = projection.stem(layer, targets);
-    let prefix = crate::adapter::peft::module_path(layer, stem);
+    let prefix = projection.module_path(layer, stem);
     (
         format!("{prefix}.lora_A.weight"),
         format!("{prefix}.lora_B.weight"),
@@ -221,6 +221,11 @@ pub fn write_peft_adapter(
     geometry: &QwenAdapterGeometry,
     payloads: &[PeftTensorPayload],
 ) -> Result<PeftExportReceipt, TrainingContractError> {
+    if config.base_family == TrainingBaseFamily::NemoChonkNano {
+        return Err(TrainingContractError::PeftExportFailed {
+            reason: "Nano requires adapter::nemochonk::write_peft_adapter".into(),
+        });
+    }
     if config.base_family == TrainingBaseFamily::Glimmer {
         return Err(TrainingContractError::PeftExportFailed {
             reason: "Glimmer requires write_glimmer_peft_adapter".into(),
@@ -273,14 +278,14 @@ pub fn write_glimmer_peft_adapter(
     )
 }
 
-pub(super) fn adapter_config(
+pub(crate) fn adapter_config(
     family: Family,
     base_model: &str,
     revision: Option<&str>,
     lora: &LoraTrainingSpec,
 ) -> Value {
     let mut config_obj = Map::new();
-    if family == Family::Glimmer {
+    if matches!(family, Family::Glimmer | Family::NemoChonk) {
         config_obj.insert("peft_version".into(), json!("0.22.0"));
     }
     config_obj.insert("peft_type".into(), json!("LORA"));
@@ -319,24 +324,28 @@ pub(super) fn check_training_config(
     job: &super::NativeTrainingJobSpec,
     found: &str,
 ) -> Result<(), TrainingContractError> {
-    if job.base.family == TrainingBaseFamily::Glimmer {
-        let tier = Variant::Bf16.origin();
-        let config = adapter_config(
-            Family::Glimmer,
-            tier.repository(),
-            Some(tier.revision()),
-            &job.lora.normalized(),
-        );
-        let expected = sha256_bytes_hex(&encode_config(&config)?);
-        let found = super::normalize_sha256_hex("peft_config_sha256", found)?;
-        if found != expected {
-            return Err(TrainingContractError::ConflictingAdapterDigest { expected, found });
+    let (family, repo, rev) = match job.base.family {
+        TrainingBaseFamily::Glimmer => {
+            let tier = Variant::Bf16.origin();
+            (Family::Glimmer, tier.repository(), tier.revision())
         }
+        TrainingBaseFamily::NemoChonkNano => (
+            Family::NemoChonk,
+            crate::nemochonk::REPOSITORY,
+            crate::nemochonk::REVISION,
+        ),
+        _ => return Ok(()),
+    };
+    let config = adapter_config(family, repo, Some(rev), &job.lora.normalized());
+    let expected = sha256_bytes_hex(&encode_config(&config)?);
+    let found = super::normalize_sha256_hex("peft_config_sha256", found)?;
+    if found != expected {
+        return Err(TrainingContractError::ConflictingAdapterDigest { expected, found });
     }
     Ok(())
 }
 
-fn write_adapter<G: Geometry>(
+pub(crate) fn write_adapter<G: Geometry>(
     peft_dir: &Path,
     geometry: &G,
     base_model: &str,
@@ -465,11 +474,17 @@ fn write_adapter<G: Geometry>(
     }
 
     let config_bytes = encode_config(&config_value)?;
+    let config_sha256 = sha256_bytes_hex(&config_bytes);
     let mut metadata = BTreeMap::new();
     metadata.insert("format".to_string(), "pt".to_string());
+    if geometry.family() == Family::NemoChonk {
+        metadata.extend(crate::adapter::nemochonk::binding(
+            &config_sha256,
+            &entries,
+        )?);
+    }
     let weights_bytes = encode_safetensors(&entries, &metadata)?;
 
-    let config_sha256 = sha256_bytes_hex(&config_bytes);
     let weights_sha256 = sha256_bytes_hex(&weights_bytes);
     let adapter_digest =
         canonical_adapter_digest(&config_sha256, &weights_sha256).map_err(|e| {

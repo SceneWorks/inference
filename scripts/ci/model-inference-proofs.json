@@ -326407,5 +326407,124 @@
     ],
     "cargo_profile": "release",
     "deployment_target": "26.2"
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "models::nemochonk::weights::cuda::publisher_packed_projection_vectors",
+    "source": "crates/llm/candle-llm/src/models/nemochonk/weights/cuda.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/models/nemochonk/weights/cuda.rs::models::nemochonk::weights::cuda::publisher_packed_projection_vectors; generated BF16 halfway cases and saturation at 32 and 128 columns, full 512-expert MXFP4 banks with one active physical row and crossed two-token assignments",
+    "configuration_source": "crates/llm/candle-llm/src/models/nemochonk/weights/cuda.rs::models::nemochonk::weights::cuda::publisher_packed_projection_vectors",
+    "required_environment": [],
+    "device_witness": "The CUDA down projection emitted with its selected expert ids before checking sign, scale, slot order and lanes",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/models/nemochonk/weights/cuda.rs::models::nemochonk::weights::cuda::publisher_packed_projection_vectors",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fqn": "models::nemochonk::proof::native_publisher_parity",
+    "source": "crates/llm/candle-llm/src/models/nemochonk/proof.rs",
+    "fixture_identity": "Pinned publisher checkpoint, ten frozen prompts and independently sealed final-position rows with predeclared learned tolerances.",
+    "configuration_source": "crates/llm/candle-llm/src/models/nemochonk/proof.rs::models::nemochonk::proof::native_publisher_parity",
+    "required_environment": [
+      "NEMOCHONK_SNAPSHOT_DIR",
+      "NEMOCHONK_REFERENCE_DIR"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "NEMOCHONK_SNAPSHOT_DIR",
+        "pin": "mistralai/NemoChonk-Nano-95B-A7B-Preview@001e8a39c5a0559a4da5683056bcc5547f0a2a18"
+      }
+    ],
+    "device_witness": "Native learned projection and logits on the accelerator selected by the guarded test.",
+    "output_contract": "Late BODY and device witness only after four complete teacher-forced schedules pass, including sparse selection and greedy IDs, plus streamed generation, reset and long-turn measurements.",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/candle-llm/src/models/nemochonk/proof.rs::models::nemochonk::proof::native_publisher_parity",
+      "requirements": [
+        {
+          "slot": "sealed-physical-shards",
+          "role": "model-weights",
+          "readers": [
+            "candle-llm::models::nemochonk::weights::Weights::load"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 4,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "independent-publisher-rows",
+          "role": "reference",
+          "readers": [
+            "core-llm::nemochonk::native_publisher_parity::capture"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 2,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "output_artifacts": [
+      "metrics.json",
+      "prefill/native.json",
+      "prefill/rows.f32le",
+      "prefill/receipt.json",
+      "incremental/native.json",
+      "incremental/rows.f32le",
+      "incremental/receipt.json",
+      "chunked/native.json",
+      "chunked/rows.f32le",
+      "chunked/receipt.json",
+      "restored/native.json",
+      "restored/rows.f32le",
+      "restored/receipt.json"
+    ],
+    "cargo_profile": "release",
+    "required_cuda_device_uuid": "GPU-e4b79931-7be6-f216-460a-f5405cfafffe"
   }
 ]

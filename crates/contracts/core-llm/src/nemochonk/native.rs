@@ -66,9 +66,11 @@ pub fn load<R: Native + 'static>(
     let prefix_limit =
         crate::prefix_cache_budget(decode, spec.prefix_cache_bytes, plan.peak_bytes, headroom);
     let snapshot = snapshot::verify(spec)?;
+    let observed = crate::training::observe_nemo_chonk_policy_base(&snapshot)
+        .ok_or_else(|| Error::InvalidRequest("Nano snapshot changed during verification".into()))?;
     let tokenizer = Tekken::from_file(&spec.source_path().join("tekken.json"))?;
     snapshot.ensure_unchanged()?;
-    let generator = Generator::new(tokenizer, provider_id, backend);
+    let generator = Generator::new(tokenizer, provider_id, backend, observed);
     let mut settled = spec.clone();
     settled.prefix_cache_bytes = Some(prefix_limit);
     let engine = make(snapshot, &settled)?;

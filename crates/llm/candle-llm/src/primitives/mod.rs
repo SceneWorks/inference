@@ -97,17 +97,20 @@ pub use switch::{ProcessSwitch, SwitchGuard};
 pub use weights::Weights;
 
 /// Every kernel source `candle-llm` compiles through the shared nvrtc seam
-/// ([`candle_quant_kernels::nvrtc`]): the Prism packed operators and the device sampler.
+/// ([`candle_quant_kernels::nvrtc`]): the Prism and NemoChonk packed operators and the device sampler.
 ///
 /// With [`candle_quant_kernels::NVRTC_SOURCES`] this is every runtime-compiled kernel in the
 /// workspace. The CUDA test `cuda_nvrtc_kernels_use_no_local_memory` walks both lists (every
 /// entry point of every source, as compiled for the live device), and
 /// `every_workspace_kernel_source_is_registered` fails when a `KernelSource` anywhere under
 /// `crates/` is listed in neither (sc-24164).
-pub const NVRTC_SOURCES: &[candle_quant_kernels::KernelSource] =
-    &[prism::PRISM_SRC, sampler::SAMPLER_SRC];
+pub const NVRTC_SOURCES: &[candle_quant_kernels::KernelSource] = &[
+    prism::PRISM_SRC,
+    sampler::SAMPLER_SRC,
+    crate::models::nemochonk::weights::SOURCE,
+];
 
-#[cfg(test)]
+#[cfg(any(feature = "cuda", test))]
 pub(crate) use prism::launch_elems;
 #[cfg(any(feature = "cuda", test))]
 pub(crate) use prism::{launch_grid_x, launch_u32};

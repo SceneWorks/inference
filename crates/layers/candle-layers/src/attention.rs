@@ -2400,6 +2400,27 @@ impl AttentionKeyGroups {
 pub struct AttentionOp;
 
 impl AttentionOp {
+    /// Multi-query attention over a caller-bounded shortlist. Each row owns
+    /// its own keys; all query heads in that row share one physical KV bank.
+    /// Scores and softmax stay FP32. Only probabilities and PV round to BF16.
+    /// A true entry in `future` excludes the corresponding key.
+    pub fn attend_gathered_rows(
+        query: &Tensor,
+        keys: &Tensor,
+        values: &Tensor,
+        future: &Tensor,
+        scale: f64,
+    ) -> candle_core::Result<Tensor> {
+        let q = query.to_dtype(DType::F32)?;
+        let kt = keys.to_dtype(DType::F32)?.transpose(1, 2)?.contiguous()?;
+        let scores = q.matmul(&kt)?.affine(scale, 0.)?;
+        let hidden = future.unsqueeze(1)?.broadcast_as(scores.shape())?;
+        let unavailable = Tensor::full(f32::NEG_INFINITY, scores.shape(), scores.device())?;
+        let masked = hidden.where_cond(&unavailable, &scores)?;
+        let weights = softmax_last_dim(&masked)?.to_dtype(DType::BF16)?;
+        weights.matmul(values)
+    }
+
     /// Unified entry point dispatching [`AttnInputs`] under [`AttnPolicy`].
     pub fn attend(inputs: AttnInputs<'_>, policy: AttnPolicy<'_>) -> Result<Tensor> {
         if let Some(nag) = inputs.nag {
