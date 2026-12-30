@@ -1,5 +1,6 @@
 //! Native MLX execution for the verified Nano checkpoint.
-#[cfg(all(test, feature = "model-inference-proof"))]
+#[cfg(feature = "model-inference-proof")]
+#[cfg(test)]
 mod proof;
 pub(crate) mod decoder;
 pub(crate) mod runtime;
