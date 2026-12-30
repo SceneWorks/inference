@@ -32,18 +32,26 @@ exit status and byte parity with the corresponding receipt.
 ```sh
 eval "$(dev-host env)"
 cargo test --locked --offline -p runtime-catalog --example nano_bridge
+test -z "$(git status --porcelain)"
+export DW_NANO_RUNTIME_COMMIT="$(git rev-parse HEAD)"
 cargo build --locked --offline -p runtime-catalog --example nano_bridge
 consumer="$CARGO_TARGET_DIR/debug/examples/nano_bridge"
 fixtures=crates/llm/testdata/nemochonk/training
 work="$(mktemp -d "$TMPDIR/nano.XXXXXXXX")"
 "$consumer" reference "$work/peft"
 "$consumer" --job-spec "$fixtures/job.json" --group-input "$fixtures/rollout.json" \
-  < "$fixtures/base.request.json" > "$work/base.json"
+  --consumer-commit "$DW_NANO_RUNTIME_COMMIT" < "$fixtures/base.request.json" > "$work/base.json"
 cmp "$work/base.json" "$fixtures/base.receipt.json"
 "$consumer" --job-spec "$fixtures/job.json" --group-input "$fixtures/reference.json" \
-  --reference-peft "$work/peft" < "$fixtures/reference.request.json" > "$work/reference.json"
+  --consumer-commit "$DW_NANO_RUNTIME_COMMIT" --reference-peft "$work/peft" < "$fixtures/reference.request.json" > "$work/reference.json"
 cmp "$work/reference.json" "$fixtures/reference.receipt.json"
 ```
+
+The receipt's `fixture_producer_revision` identifies the synthetic producer.
+The consumer requires the parent process to supply a separate reviewed
+40-character inference commit. It compares that value to its compile-time
+pin before accepting either group. Keep the process command, candidate
+commit and verified executable digest with the comparison results.
 
 Use the private DW-699 binary at the paired candidate revision to independently
 regenerate the case. `reference OUT` and `reference OUT PEFT` write job.json,

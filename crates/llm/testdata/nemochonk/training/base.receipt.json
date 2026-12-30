@@ -25,5 +25,5 @@
   "flat_reward": false,
   "schema_version": "devworks.nano_bridge.v1",
   "backend": "portable",
-  "runtime_commit": "dw-699-synthetic-v1"
+  "fixture_producer_revision": "dw-699-synthetic-v1"
 }

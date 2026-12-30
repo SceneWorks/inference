@@ -100,12 +100,28 @@ fn check(job_bytes: &[u8], rows: &[u8], request: &[u8], peft: Option<&str>) -> R
         "attempts":attempts, "trainable_tokens":checked.trainable_token_count,
         "flat_reward":matches!(eligibility, GrpoGroupEligibility::FlatReward { .. }),
         "schema_version":"devworks.nano_bridge.v1", "backend":"portable",
-        "runtime_commit":job.producer_revision,
+        "fixture_producer_revision":job.producer_revision,
     });
     if actual != expected || req["group_id"] != actual["group_id"] {
         return Err("portable receipt differs from DevWorks".into());
     }
     Ok(actual)
+}
+
+// The parent supplies its reviewed checkout pin independently of both
+// the archived producer and the request. Cargo tracks this build-time input.
+fn check_revision(expected: &str) -> Result<()> {
+    let built = option_env!("DW_NANO_RUNTIME_COMMIT").ok_or("unpinned metadata consumer")?;
+    if expected != built
+        || built.len() != 40
+        || built.bytes().all(|b| b == b'0')
+        || !built
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err("unexpected metadata consumer revision".into());
+    }
+    Ok(())
 }
 
 fn run() -> Result<Value> {
@@ -115,9 +131,10 @@ fn run() -> Result<Value> {
             let receipt = reference::write(Path::new(path))?;
             Ok(json!({"adapter_digest":receipt.adapter_digest}))
         }
-        [spec, job, input, group, rest @ ..]
-            if spec == "--job-spec" && input == "--group-input" =>
+        [spec, job, input, group, flag, revision, rest @ ..]
+            if spec == "--job-spec" && input == "--group-input" && flag == "--consumer-commit" =>
         {
+            check_revision(revision)?;
             let peft = match rest {
                 [] => None,
                 [flag, path] if flag == "--reference-peft" => Some(path.as_str()),
@@ -144,6 +161,8 @@ mod tests {
     fn both_native_receipts_match_the_portable_producer() -> Result<()> {
         let actual = check(JOB, BASE, BASE_REQUEST, None)?;
         assert_eq!(serde_json::to_vec_pretty(&actual)?, BASE_RECEIPT);
+        assert!(actual.get("runtime_commit").is_none());
+        assert!(check_revision(actual["fixture_producer_revision"].as_str().unwrap()).is_err());
 
         let dir = env::temp_dir().join(format!("sw7720-{}", std::process::id()));
         fs::create_dir(&dir)?;
