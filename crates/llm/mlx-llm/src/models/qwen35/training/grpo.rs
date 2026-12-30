@@ -286,8 +286,75 @@ pub(super) fn run_session<F>(
     options: &GrpoJobOptions,
     memory_estimate_device_bytes: u64,
     stop_after_commit: bool,
+    observe_commit: Option<CommitObserver<'_>>,
+    next_group: F,
+) -> Result<GrpoJobReport, QwenTrainingError>
+where
+    F: FnMut(
+        &PolicyIdentity,
+        &mut TrainingRngCursor,
+        u32,
+    ) -> Result<Option<RolloutInterchangeBundle>, QwenTrainingError>,
+{
+    run_session_impl(
+        session,
+        job,
+        options,
+        memory_estimate_device_bytes,
+        stop_after_commit,
+        observe_commit,
+        next_group,
+        #[cfg(test)]
+        None,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn run_session_for_audit<F>(
+    session: &impl super::NativeSession,
+    job: &NativeTrainingJobSpec,
+    options: &GrpoJobOptions,
+    next_group: F,
+    initial_adapter: &std::collections::BTreeMap<String, (Vec<usize>, Vec<f32>)>,
+    on_step_grads: &mut dyn FnMut(u32, &std::collections::BTreeMap<String, Vec<f32>>),
+) -> Result<GrpoJobReport, QwenTrainingError>
+where
+    F: FnMut(
+        &PolicyIdentity,
+        &mut TrainingRngCursor,
+        u32,
+    ) -> Result<Option<RolloutInterchangeBundle>, QwenTrainingError>,
+{
+    run_session_impl(
+        session,
+        job,
+        options,
+        0,
+        false,
+        None,
+        next_group,
+        Some(initial_adapter),
+        Some(on_step_grads),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_session_impl<F>(
+    session: &impl super::NativeSession,
+    job: &NativeTrainingJobSpec,
+    options: &GrpoJobOptions,
+    memory_estimate_device_bytes: u64,
+    stop_after_commit: bool,
     mut observe_commit: Option<CommitObserver<'_>>,
     mut next_group: F,
+    #[cfg(test)] initial_adapter: Option<
+        &std::collections::BTreeMap<String, (Vec<usize>, Vec<f32>)>,
+    >,
+    #[cfg(test)] mut on_step_grads: Option<
+        &mut dyn FnMut(u32, &std::collections::BTreeMap<String, Vec<f32>>),
+    >,
 ) -> Result<GrpoJobReport, QwenTrainingError>
 where
     F: FnMut(
@@ -354,7 +421,24 @@ where
             Some(committed),
         )
     } else {
-        let params = session.targets().init_params(Dtype::Float32)?;
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut params = session.targets().init_params(Dtype::Float32)?;
+        #[cfg(test)]
+        if let Some(init_map) = initial_adapter {
+            for (k, arr) in params.iter_mut() {
+                let (shape, vals) =
+                    init_map
+                        .get(k.as_ref())
+                        .ok_or_else(|| QwenTrainingError::InvalidBatch {
+                            reason: format!("missing audit initial_adapter key `{k}`"),
+                        })?;
+                let shape_i32: Vec<i32> = shape.iter().map(|&d| d as i32).collect();
+                *arr = mlx_rs::Array::from_slice(vals, &shape_i32);
+            }
+            MlxExecPolicy::new()
+                .materialize_all(params.values())
+                .map_err(Error::from)?;
+        }
         let optimizer = MlxAdamW::new(session.targets(), job.optimizer.clone())?;
         let rng = TrainingRngCursor::new(job.seed);
         let policy_state = PolicyResumeState {
@@ -575,6 +659,16 @@ where
                         stopped = true;
                         break;
                     }
+                }
+                #[cfg(test)]
+                if let Some(hook) = on_step_grads.as_deref_mut() {
+                    let mut host_grads = std::collections::BTreeMap::new();
+                    for (k, g) in &grads {
+                        let gf = crate::primitives::contiguous(&g.as_dtype(Dtype::Float32)?)?;
+                        MlxExecPolicy::new().materialize(&gf).map_err(Error::from)?;
+                        host_grads.insert(k.to_string(), gf.as_slice::<f32>().to_vec());
+                    }
+                    hook(optimizer.step_count() + 1, &host_grads);
                 }
                 // A stop arriving during the update must see the completed PEFT and
                 // resume pair. Do not poll between optimizer mutation and publication.
@@ -2887,7 +2981,9 @@ mod tests {
             total_delta_sq.sqrt()
         );
 
-        // Verify analytical f64 AdamW step parity by checking the saved optimizer state m/v!
+        // Replace circular trainer-moment update check with an independent forward-only
+        // finite-difference directional derivative check along the actual update direction
+        // `delta = w1 - w0` (which rejects reversed gradients with coherent moments!).
         let opt_bytes = fs::read(resume_1.join(RESUME_OPTIMIZER_FILENAME)).unwrap();
         let mut expected_shapes = BTreeMap::new();
         for entry in session.plan().entries() {
@@ -2906,35 +3002,117 @@ mod tests {
             Some(1),
         )
         .unwrap();
-        let opt = &job1.optimizer;
-        let bc1 = 1.0 - opt.beta1;
-        let bc2 = 1.0 - opt.beta2;
-        let decay = 1.0 - opt.lr * opt.weight_decay;
-        let mut max_param_err = 0.0f64;
+        let mut init_vecs: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+        let mut delta_vecs: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+        let mut total_delta_sq = 0.0f64;
         for entry in session.plan().entries() {
             for key in [&entry.lora_a_key, &entry.lora_b_key] {
                 let moment = &decoded_opt.moments[key.as_ref()];
+                assert!(
+                    moment.m.iter().all(|x| x.is_finite())
+                        && moment.v.iter().all(|x| x.is_finite() && *x >= 0.0),
+                    "{label}: AdamW moments must be finite and v >= 0 for {key}"
+                );
                 let p0 = contiguous(&init_params[key].as_dtype(Dtype::Float32).unwrap()).unwrap();
                 let p1 =
                     contiguous(&updated_params[key].as_dtype(Dtype::Float32).unwrap()).unwrap();
                 MlxExecPolicy::new().materialize_all([&p0, &p1]).unwrap();
-                for ((&w0, &w1), (&m1, &v1)) in p0
+                let w0_vec = p0.as_slice::<f32>().to_vec();
+                let delta: Vec<f32> = p1
                     .as_slice::<f32>()
                     .iter()
-                    .zip(p1.as_slice::<f32>().iter())
-                    .zip(moment.m.iter().zip(moment.v.iter()))
-                {
-                    let m_hat = f64::from(m1) / bc1;
-                    let v_hat = f64::from(v1) / bc2;
-                    let expected_w1 =
-                        f64::from(w0) * decay - opt.lr * m_hat / (v_hat.sqrt() + opt.eps);
-                    max_param_err = max_param_err.max((f64::from(w1) - expected_w1).abs());
-                }
+                    .zip(w0_vec.iter())
+                    .map(|(&w1, &w0)| {
+                        let d = f64::from(w1 - w0);
+                        total_delta_sq += d * d;
+                        d as f32
+                    })
+                    .collect();
+                init_vecs.insert(key.to_string(), w0_vec);
+                delta_vecs.insert(key.to_string(), delta);
             }
         }
+        let delta_norm = total_delta_sq.sqrt();
         assert!(
-            max_param_err < 1e-5,
-            "{label}: one-step AdamW parameter update deviates from f64 reference by {max_param_err}"
+            delta_norm > 1e-5,
+            "{label}: GRPO update must move LoRA parameters"
+        );
+        let eval_group_loss_at_offset = |eps_scale: f64| -> f64 {
+            let mut probe_params = init_params.clone();
+            for entry in session.plan().entries() {
+                for key in [&entry.lora_a_key, &entry.lora_b_key] {
+                    let w0 = &init_vecs[key.as_ref()];
+                    let d = &delta_vecs[key.as_ref()];
+                    let shape = init_params[key].shape().to_vec();
+                    let perturbed: Vec<f32> = w0
+                        .iter()
+                        .zip(d.iter())
+                        .map(|(&a, &b)| (f64::from(a) + eps_scale * f64::from(b)) as f32)
+                        .collect();
+                    probe_params.insert(
+                        std::rc::Rc::clone(key),
+                        Array::from_slice(&perturbed, &shape),
+                    );
+                }
+            }
+            MlxExecPolicy::new()
+                .materialize_all(probe_params.values())
+                .unwrap();
+            let mut turn_cur = Vec::new();
+            for ep in &ref_group.episodes {
+                for turn in &ep.turns {
+                    let turn_arrays = build_turn_arrays(turn).unwrap();
+                    let tape = super::super::NativeSession::stash(
+                        &session,
+                        &turn_arrays.input_ids,
+                        Some(&probe_params),
+                    )
+                    .unwrap();
+                    let logits =
+                        super::super::NativeSession::logits(&session, tape.saved.last().unwrap())
+                            .unwrap();
+                    let logits_f32 = contiguous(&logits.as_dtype(Dtype::Float32).unwrap()).unwrap();
+                    MlxExecPolicy::new().materialize(&logits_f32).unwrap();
+                    let flat = logits_f32.as_slice::<f32>();
+                    let v = model.cfg.vocab_size as usize;
+                    let p_len = turn.prompt_token_ids.len();
+                    let g = turn.sampled_token_ids.len();
+                    let rows: Vec<&[f32]> = (0..g)
+                        .map(|j| {
+                            let pos = p_len - 1 + j;
+                            &flat[pos * v..(pos + 1) * v]
+                        })
+                        .collect();
+                    turn_cur.push(
+                        compute_grpo_reference_token_logprobs_f64(
+                            &rows,
+                            &turn.sampled_token_ids,
+                            &turn.sampling_support,
+                        )
+                        .unwrap(),
+                    );
+                }
+            }
+            let inputs: Vec<GrpoTurnReferenceInput<'_>> = (0..turn_cur.len())
+                .map(|i| GrpoTurnReferenceInput {
+                    advantage: ref_turn_adv[i],
+                    current_logprobs: &turn_cur[i],
+                    behavior_logprobs: &ref_turn_old[i],
+                    ref_logprobs: Some(&ref_turn_ref[i]),
+                    sampled_action_mask: &ref_turn_mask[i],
+                })
+                .collect();
+            grpo_reference_group_loss_f64(&inputs, &grpo_spec)
+                .unwrap()
+                .total_loss
+        };
+        let fd_eps = 2e-2 / delta_norm.max(1e-3);
+        let loss_plus = eval_group_loss_at_offset(fd_eps);
+        let loss_minus = eval_group_loss_at_offset(-fd_eps);
+        let directional_deriv = (loss_plus - loss_minus) / (2.0 * fd_eps);
+        assert!(
+            directional_deriv < -1e-6,
+            "{label}: independent forward-only directional derivative along (w1 - w0) must be strictly negative (descent), got {directional_deriv}"
         );
 
         // 2. Explicit refusals: stale policy, mixed policy, mixed task, incomplete, cancelled,

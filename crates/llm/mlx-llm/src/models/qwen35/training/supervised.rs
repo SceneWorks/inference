@@ -887,7 +887,53 @@ pub(super) fn run_session(
     job_plan: SupervisedJobPlan,
     options: &SupervisedJobOptions,
     memory_estimate_device_bytes: u64,
+    on_microbatch_complete: Option<&mut dyn FnMut(u32, usize)>,
+) -> Result<SupervisedJobReport, QwenTrainingError> {
+    run_session_impl(
+        session,
+        job,
+        job_plan,
+        options,
+        memory_estimate_device_bytes,
+        on_microbatch_complete,
+        #[cfg(test)]
+        None,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn run_session_for_audit(
+    session: &impl super::NativeSession,
+    job: &NativeTrainingJobSpec,
+    job_plan: SupervisedJobPlan,
+    options: &SupervisedJobOptions,
+    initial_adapter: &BTreeMap<String, (Vec<usize>, Vec<f32>)>,
+    on_step_grads: &mut dyn FnMut(u32, &BTreeMap<String, Vec<f32>>),
+) -> Result<SupervisedJobReport, QwenTrainingError> {
+    run_session_impl(
+        session,
+        job,
+        job_plan,
+        options,
+        0,
+        None,
+        Some(initial_adapter),
+        Some(on_step_grads),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_session_impl(
+    session: &impl super::NativeSession,
+    job: &NativeTrainingJobSpec,
+    job_plan: SupervisedJobPlan,
+    options: &SupervisedJobOptions,
+    memory_estimate_device_bytes: u64,
     mut on_microbatch_complete: Option<&mut dyn FnMut(u32, usize)>,
+    #[cfg(test)] initial_adapter: Option<&BTreeMap<String, (Vec<usize>, Vec<f32>)>>,
+    #[cfg(test)] mut on_step_grads: Option<&mut dyn FnMut(u32, &BTreeMap<String, Vec<f32>>)>,
 ) -> Result<SupervisedJobReport, QwenTrainingError> {
     let frozen_base_digest_before = session.digest()?;
 
@@ -935,7 +981,23 @@ pub(super) fn run_session(
                 Some(committed),
             )
         } else {
-            let params = session.targets().init_params(Dtype::Float32)?;
+            #[cfg_attr(not(test), allow(unused_mut))]
+            let mut params = session.targets().init_params(Dtype::Float32)?;
+            #[cfg(test)]
+            if let Some(init_map) = initial_adapter {
+                for (k, arr) in params.iter_mut() {
+                    let (shape, vals) = init_map.get(k.as_ref()).ok_or_else(|| {
+                        QwenTrainingError::InvalidBatch {
+                            reason: format!("missing audit initial_adapter key `{k}`"),
+                        }
+                    })?;
+                    let shape_i32: Vec<i32> = shape.iter().map(|&d| d as i32).collect();
+                    *arr = Array::from_slice(vals, &shape_i32);
+                }
+                MlxExecPolicy::new()
+                    .materialize_all(params.values())
+                    .map_err(Error::from)?;
+            }
             let optimizer = MlxAdamW::new(session.targets(), job.optimizer.clone())?;
             let rng = TrainingRngCursor::new(job.seed);
             (params, optimizer, rng, 0u32, 0u64, None)
@@ -1051,6 +1113,16 @@ pub(super) fn run_session(
                 stopped = true;
                 break;
             }
+        }
+        #[cfg(test)]
+        if let Some(hook) = on_step_grads.as_deref_mut() {
+            let mut host_grads = BTreeMap::new();
+            for (k, g) in &grads {
+                let gf = contiguous(&g.as_dtype(Dtype::Float32)?)?;
+                MlxExecPolicy::new().materialize(&gf).map_err(Error::from)?;
+                host_grads.insert(k.to_string(), gf.as_slice::<f32>().to_vec());
+            }
+            hook(completed_step, &host_grads);
         }
         // A stop arriving during the update must see the completed PEFT and
         // resume pair. Do not poll between optimizer mutation and publication.

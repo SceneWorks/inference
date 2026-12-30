@@ -2058,3 +2058,1206 @@ fn qwen4_35b_a3b_bf16_cuda_checkpointed_training_step_proof() {
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::training::tests::qwen4_35b_a3b_bf16_cuda_checkpointed_training_step_proof");
 }
+
+#[path = "../../../../../test-support/training_audit.rs"]
+mod training_audit;
+
+/// SW-7706 (Qwen4 Candle): Independent two-update SFT & GRPO audit against SW-7705 fixtures,
+/// directional derivatives, per-target gradients, AdamW moments & FP32 masters, config sensitivity
+/// without silent clamps, KL beta=0 vs nonzero gradient sensitivity & defect rejection, and all
+/// AC3 mutation rejections (shifted labels, wrong LoRA scale, skipped target, reversed gradient
+/// with coherent moments, missing bias correction, ignored decay, wrong clip direction).
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn candle_qwen4_tiny_independent_two_step_audit_proof() {
+    use core_llm::adapter::SafetensorsDType;
+    use core_llm::training::{
+        checkpoint_artifact_dirs, decode_adamw_state_safetensors, grpo_reference_group_loss_f64,
+        GrpoJobOptions, GrpoJobStatus, GrpoTurnReferenceInput, SupervisedJobOptions,
+        SupervisedJobStatus, TrainingBaseFamily, TrainingBaseSpec, TrainingCancelFlag,
+        TrainingObjectiveKind, RESUME_OPTIMIZER_FILENAME,
+    };
+    use std::cell::RefCell;
+    use std::fs;
+    use training_audit::{
+        audit_permission_authority, audit_permissions, audit_template, build_fixed_support_plan,
+        check_scalar, grade_observed_update, independent_adamw_step_f64,
+        logprobs_with_fixed_support_f64, verify_ac3_mutation_rejections, verify_kl_directional_fd,
+        verify_kl_gradient_sensitivity_and_defects, AuditFixture, AuditTolerances, ObservedUpdate,
+    };
+
+    let fixture = AuditFixture::load("qwen4");
+    let device = crate::select_device().unwrap_or(Device::Cpu);
+    let (dtype, policy, tol) = if device.is_cuda() {
+        (
+            DType::BF16,
+            BaseDtypePolicy::Bf16Only,
+            AuditTolerances::bf16_strict(),
+        )
+    } else {
+        (
+            DType::F32,
+            BaseDtypePolicy::AllowF32ProofBase,
+            AuditTolerances::f32_strict(),
+        )
+    };
+
+    let cfg_val: Value =
+        serde_json::from_slice(&fs::read(fixture.tiny_dir.join("config.json")).unwrap()).unwrap();
+    let cfg = crate::models::Qwen35Config::from_json(&cfg_val).unwrap();
+    let weights = Weights::from_dir(&fixture.tiny_dir, &device).unwrap();
+    let model = Qwen35Model::from_weights_dtype(&weights, "model.language_model", cfg, None, dtype)
+        .unwrap();
+    let config_sha = sha256_file(&fixture.tiny_dir.join("config.json"));
+    let base_spec = TrainingBaseSpec {
+        family: TrainingBaseFamily::Qwen4Moe,
+        repo_id: "proof/qwen4-tiny".to_string(),
+        revision: "sw-7706-audit".to_string(),
+        config_sha256: config_sha.clone(),
+        build_dtype: "bf16".to_string(),
+        proof_base: !device.is_cuda(),
+    };
+    let template = audit_template();
+    let permissions = audit_permissions();
+    let lora_spec = fixture.lora_spec();
+    let active_keys = fixture.active_keys();
+    let init_master: BTreeMap<String, Vec<f32>> = fixture
+        .initial_adapter
+        .iter()
+        .map(|(k, (_, v))| (k.clone(), v.clone()))
+        .collect();
+    let expected_shapes: BTreeMap<String, Vec<usize>> = fixture
+        .initial_adapter
+        .iter()
+        .map(|(k, (s, _))| (k.clone(), s.clone()))
+        .collect();
+
+    let extract_expected = |map: &BTreeMap<String, (Vec<usize>, Vec<f32>)>,
+                            prefix: &str|
+     -> BTreeMap<String, Vec<f32>> {
+        active_keys
+            .iter()
+            .map(|k| (k.clone(), map[&format!("{prefix}.{k}")].1.clone()))
+            .collect()
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // -------------------------------------------------------------------------
+    // AC1 (Supervised): Two production updates against independent expectations
+    // -------------------------------------------------------------------------
+    let sft_dataset = fixture.supervised_dataset(&template, &permissions);
+    let sft_dataset_digest = sft_dataset
+        .validate(Some(&template))
+        .unwrap()
+        .dataset_digest;
+    let sft_job = NativeTrainingJobSpec {
+        schema_version: "sceneworks.llm_lora_job.v1".to_string(),
+        job_id: "sw-7706-qwen4-sft".to_string(),
+        objective: TrainingObjectiveKind::SupervisedLora,
+        base: base_spec.clone(),
+        lora: lora_spec.clone(),
+        template: template.clone(),
+        dataset_digest: sft_dataset_digest,
+        interchange_schema_version: core_llm::training::ROLLOUT_INTERCHANGE_SCHEMA_VERSION
+            .to_string(),
+        producer_revision: "sw-7706".to_string(),
+        optimizer: fixture.manifest.supervised.optimizer.to_spec(),
+        grpo: None,
+        seed: fixture.manifest.supervised.seed,
+        max_steps: 2,
+        max_seq_len: 128,
+        memory_budget_bytes: 16 * 1024 * 1024 * 1024,
+    };
+    let sft_peft_dir = tmp.path().join("sft-peft");
+    let sft_resume_dir = tmp.path().join("sft-resume");
+    let sft_step_grads: RefCell<BTreeMap<u32, BTreeMap<String, Vec<f32>>>> =
+        RefCell::new(BTreeMap::new());
+    let sft_report = super::supervised::run_supervised_lora_job_for_audit(
+        &model,
+        &sft_job,
+        &sft_dataset,
+        &SupervisedJobOptions {
+            peft_output_dir: sft_peft_dir.clone(),
+            resume_output_dir: sft_resume_dir.clone(),
+            resume_from: None,
+            checkpoint_every_steps: 1,
+            export_dtype: SafetensorsDType::F32,
+            cancel: TrainingCancelFlag::new(),
+        },
+        policy,
+        &fixture.initial_adapter,
+        &mut |step, grads| {
+            sft_step_grads.borrow_mut().insert(step, grads.clone());
+        },
+    )
+    .unwrap();
+    assert_eq!(sft_report.status, SupervisedJobStatus::Completed);
+    assert_eq!(sft_report.optimizer_steps_completed, 2);
+    assert_eq!(
+        sft_report.frozen_base_digest_before, sft_report.frozen_base_digest_after,
+        "Qwen4 Candle SFT mutated frozen base weights"
+    );
+
+    let zero_moments: BTreeMap<String, Vec<f32>> = init_master
+        .iter()
+        .map(|(k, v)| (k.clone(), vec![0.0f32; v.len()]))
+        .collect();
+    let mut sft_prev_master = init_master.clone();
+    let mut sft_prev_m = zero_moments.clone();
+    let mut sft_prev_v = zero_moments.clone();
+    let mut sft_obs_step1: Option<ObservedUpdate> = None;
+    for (idx, exp_upd) in fixture.manifest.supervised.updates.iter().enumerate() {
+        let step = exp_upd.update;
+        let rec = &sft_report.step_records[idx];
+        assert_eq!(rec.step, exp_upd.counters.step);
+        assert_eq!(rec.rng_draw_counter, exp_upd.counters.rng_draw_counter);
+        let (_, rdir) =
+            checkpoint_artifact_dirs(&sft_peft_dir, &sft_resume_dir, step, sft_job.max_steps)
+                .unwrap();
+        let opt_bytes = fs::read(rdir.join(RESUME_OPTIMIZER_FILENAME)).unwrap();
+        let decoded =
+            decode_adamw_state_safetensors(&opt_bytes, &expected_shapes, Some(step)).unwrap();
+        let m_map: BTreeMap<String, Vec<f32>> = decoded
+            .moments
+            .iter()
+            .map(|(k, v)| (k.clone(), v.m.clone()))
+            .collect();
+        let v_map: BTreeMap<String, Vec<f32>> = decoded
+            .moments
+            .iter()
+            .map(|(k, v)| (k.clone(), v.v.clone()))
+            .collect();
+        let master_map = decoded.master_params.clone().unwrap();
+        let obs = ObservedUpdate {
+            loss: rec.loss,
+            policy_loss: None,
+            mean_kl: None,
+            clipped_fraction: None,
+            grad_norm: rec.grad_norm,
+            clipped_grad_norm: rec.clipped_grad_norm,
+            grads: sft_step_grads.borrow()[&step].clone(),
+            m: m_map.clone(),
+            v: v_map.clone(),
+            master: master_map.clone(),
+        };
+        let exp_grads = extract_expected(&fixture.expected_sft, &format!("u{step}.grad"));
+        let exp_m = extract_expected(&fixture.expected_sft, &format!("u{step}.m"));
+        let exp_v = extract_expected(&fixture.expected_sft, &format!("u{step}.v"));
+        let exp_master = extract_expected(&fixture.expected_sft, &format!("u{step}.master"));
+        grade_observed_update(
+            &obs,
+            &sft_prev_master,
+            &sft_prev_m,
+            &sft_prev_v,
+            step,
+            &sft_job.optimizer,
+            exp_upd.loss,
+            None,
+            None,
+            None,
+            exp_upd.grad_norm,
+            exp_upd.clipped_grad_norm,
+            &exp_grads,
+            &exp_m,
+            &exp_v,
+            &exp_master,
+            &tol,
+            &format!("candle.qwen4.sft.u{step}"),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        if step == 1 {
+            sft_obs_step1 = Some(obs);
+        }
+        sft_prev_master = master_map;
+        sft_prev_m = m_map;
+        sft_prev_v = v_map;
+    }
+
+    // AC1: Directional derivatives on native SFT forward pass vs manifest central_differences.
+    {
+        let sft_lora = QwenTrainableLora::init_from_job(&model, &sft_job, policy).unwrap();
+        for (target, (ka, kb)) in sft_lora.targets().iter().zip(sft_lora.peft_keys()) {
+            for (key, var) in [(ka, &target.lora_a), (kb, &target.lora_b)] {
+                let (shape, vals) = &fixture.initial_adapter[&key];
+                var.set(&Tensor::from_slice(vals, shape.as_slice(), &device).unwrap())
+                    .unwrap();
+            }
+        }
+        let ex0 = &fixture.manifest.supervised.examples[0];
+        let batch0 = TrainingBatch {
+            input_ids: vec![ex0.token_ids[..ex0.token_ids.len() - 1].to_vec()],
+            target_ids: vec![ex0.token_ids[1..].to_vec()],
+            loss_mask: vec![ex0.loss_mask[1..].iter().map(|&m| f32::from(m)).collect()],
+        };
+        let step0 = forward_and_backward_checkpointed(&model, &sft_lora, &batch0).unwrap();
+        for probe in &fixture.manifest.central_differences.supervised {
+            let var = sft_lora
+                .targets()
+                .iter()
+                .zip(sft_lora.peft_keys())
+                .find_map(|(t, (ka, kb))| {
+                    if ka == probe.param_key {
+                        Some(&t.lora_a)
+                    } else if kb == probe.param_key {
+                        Some(&t.lora_b)
+                    } else {
+                        None
+                    }
+                })
+                .expect("probe param_key in active targets");
+            let cols = var.dims()[1];
+            let flat_idx = probe.coord[0] * cols + probe.coord[1];
+            let h = if device.is_cuda() {
+                (probe.step_size as f32).max(1e-2)
+            } else {
+                probe.step_size as f32
+            };
+            let native_fd = central_fd_for_var_entry(&model, &sft_lora, &batch0, var, flat_idx, h);
+            let native_grad = f64::from(grad_flat_f32(&step0.grads, var)[flat_idx]);
+            check_scalar(
+                native_fd,
+                probe.central_diff,
+                tol.fd_abs,
+                tol.fd_rel,
+                &format!("candle.qwen4.sft.fd_vs_manifest.{}", probe.param_key),
+            )
+            .unwrap();
+            check_scalar(
+                native_grad,
+                native_fd,
+                tol.fd_abs,
+                tol.fd_rel,
+                &format!("candle.qwen4.sft.grad_vs_fd.{}", probe.param_key),
+            )
+            .unwrap();
+        }
+    }
+
+    // AC1: Inactive target invariance — omit one target module and verify it is excluded & untouched.
+    {
+        let mut subset_lora = lora_spec.clone();
+        let omitted = subset_lora.target_modules.pop().unwrap();
+        let mut subset_job = sft_job.clone();
+        subset_job.lora = subset_lora;
+        subset_job.max_steps = 1;
+        let subset_report = super::supervised::run_supervised_lora_job_on_model(
+            &model,
+            &subset_job,
+            &sft_dataset,
+            &SupervisedJobOptions {
+                peft_output_dir: tmp.path().join("sft-subset-peft"),
+                resume_output_dir: tmp.path().join("sft-subset-resume"),
+                resume_from: None,
+                checkpoint_every_steps: 1,
+                export_dtype: SafetensorsDType::F32,
+                cancel: TrainingCancelFlag::new(),
+            },
+            policy,
+        )
+        .unwrap();
+        assert_eq!(
+            subset_report.frozen_base_digest_before,
+            subset_report.frozen_base_digest_after
+        );
+        let peft_weights = training_audit::load_f32_safetensors(
+            &tmp.path()
+                .join("sft-subset-peft")
+                .join("adapter_model.safetensors"),
+        );
+        assert!(
+            !peft_weights.keys().any(|k| k.contains(&omitted)),
+            "omitted inactive target `{omitted}` must not appear in exported adapter"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // AC1 (GRPO): Two production updates + flat-reward skip against independent expectations
+    // -------------------------------------------------------------------------
+    let grpo_spec = fixture.manifest.grpo.config.to_spec();
+    let grpo_job = NativeTrainingJobSpec {
+        schema_version: "sceneworks.llm_lora_job.v1".to_string(),
+        job_id: "sw-7706-qwen4-grpo".to_string(),
+        objective: TrainingObjectiveKind::Grpo,
+        base: base_spec.clone(),
+        lora: lora_spec.clone(),
+        template: template.clone(),
+        dataset_digest: "a".repeat(64),
+        interchange_schema_version: core_llm::training::ROLLOUT_INTERCHANGE_SCHEMA_VERSION
+            .to_string(),
+        producer_revision: "sw-7706".to_string(),
+        optimizer: fixture.manifest.grpo.optimizer.to_spec(),
+        grpo: Some(grpo_spec.clone()),
+        seed: fixture.manifest.grpo.seed,
+        max_steps: 2,
+        max_seq_len: 128,
+        memory_budget_bytes: 16 * 1024 * 1024 * 1024,
+    };
+    let grpo_peft_dir = tmp.path().join("grpo-peft");
+    let grpo_resume_dir = tmp.path().join("grpo-resume");
+    let grpo_step_grads: RefCell<BTreeMap<u32, BTreeMap<String, Vec<f32>>>> =
+        RefCell::new(BTreeMap::new());
+    let mut group_cursor = 0usize;
+    let grpo_report = super::grpo::run_grpo_job_for_audit(
+        &model,
+        &grpo_job,
+        &GrpoJobOptions {
+            permission_authority: audit_permission_authority(),
+            peft_output_dir: grpo_peft_dir.clone(),
+            resume_output_dir: grpo_resume_dir.clone(),
+            resume_from: None,
+            checkpoint_every_steps: 1,
+            export_dtype: SafetensorsDType::F32,
+            cancel: TrainingCancelFlag::new(),
+            initial_policy_version: fixture.manifest.grpo.initial_policy_version.clone(),
+        },
+        policy,
+        |pol, _rng, _ordinal| {
+            if group_cursor >= fixture.manifest.grpo.groups.len() {
+                return Ok(None);
+            }
+            let b = fixture.grpo_bundle(group_cursor, pol, &permissions);
+            group_cursor += 1;
+            Ok(Some(b))
+        },
+        &fixture.initial_adapter,
+        &mut |step, grads| {
+            grpo_step_grads.borrow_mut().insert(step, grads.clone());
+        },
+    )
+    .unwrap();
+    assert_eq!(grpo_report.status, GrpoJobStatus::Completed);
+    assert_eq!(grpo_report.optimizer_steps_completed, 2);
+    assert_eq!(grpo_report.policy_state.accepted_groups, 2);
+    assert_eq!(grpo_report.policy_state.flat_reward_groups, 1);
+    assert_eq!(
+        grpo_report.frozen_base_digest_before, grpo_report.frozen_base_digest_after,
+        "Qwen4 Candle GRPO mutated frozen base weights"
+    );
+
+    let mut grpo_prev_master = init_master.clone();
+    let mut grpo_prev_m = zero_moments.clone();
+    let mut grpo_prev_v = zero_moments.clone();
+    let mut grpo_obs_step1: Option<ObservedUpdate> = None;
+    for (g_idx, exp_grp) in fixture.manifest.grpo.groups.iter().enumerate() {
+        let rec = &grpo_report.step_records[g_idx];
+        assert_eq!(rec.skipped_flat_reward, exp_grp.skipped_flat_reward);
+        if exp_grp.skipped_flat_reward {
+            assert_eq!(rec.grad_norm, 0.0);
+            assert_eq!(rec.step, exp_grp.counters.step);
+            continue;
+        }
+        let opt_step = exp_grp.counters.optimizer_step;
+        let (_, rdir) = checkpoint_artifact_dirs(
+            &grpo_peft_dir,
+            &grpo_resume_dir,
+            opt_step,
+            grpo_job.max_steps,
+        )
+        .unwrap();
+        let opt_bytes = fs::read(rdir.join(RESUME_OPTIMIZER_FILENAME)).unwrap();
+        let decoded =
+            decode_adamw_state_safetensors(&opt_bytes, &expected_shapes, Some(opt_step)).unwrap();
+        let m_map: BTreeMap<String, Vec<f32>> = decoded
+            .moments
+            .iter()
+            .map(|(k, v)| (k.clone(), v.m.clone()))
+            .collect();
+        let v_map: BTreeMap<String, Vec<f32>> = decoded
+            .moments
+            .iter()
+            .map(|(k, v)| (k.clone(), v.v.clone()))
+            .collect();
+        let master_map = decoded.master_params.clone().unwrap();
+        let obs = ObservedUpdate {
+            loss: rec.total_loss,
+            policy_loss: Some(rec.policy_loss),
+            mean_kl: Some(rec.mean_kl),
+            clipped_fraction: Some(rec.clipped_fraction),
+            grad_norm: rec.grad_norm,
+            clipped_grad_norm: rec.clipped_grad_norm,
+            grads: grpo_step_grads.borrow()[&opt_step].clone(),
+            m: m_map.clone(),
+            v: v_map.clone(),
+            master: master_map.clone(),
+        };
+        let exp_grads = extract_expected(&fixture.expected_grpo, &format!("g{g_idx}.grad"));
+        let exp_m = extract_expected(&fixture.expected_grpo, &format!("g{g_idx}.m"));
+        let exp_v = extract_expected(&fixture.expected_grpo, &format!("g{g_idx}.v"));
+        let exp_master = extract_expected(&fixture.expected_grpo, &format!("g{g_idx}.master"));
+        grade_observed_update(
+            &obs,
+            &grpo_prev_master,
+            &grpo_prev_m,
+            &grpo_prev_v,
+            opt_step,
+            &grpo_job.optimizer,
+            exp_grp.total_loss.unwrap(),
+            exp_grp.policy_loss,
+            exp_grp.mean_kl,
+            exp_grp.clipped_fraction,
+            exp_grp.grad_norm.unwrap(),
+            exp_grp.clipped_grad_norm.unwrap(),
+            &exp_grads,
+            &exp_m,
+            &exp_v,
+            &exp_master,
+            &tol,
+            &format!("candle.qwen4.grpo.g{g_idx}"),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        if opt_step == 1 {
+            grpo_obs_step1 = Some(obs);
+        }
+        grpo_prev_master = master_map;
+        grpo_prev_m = m_map;
+        grpo_prev_v = v_map;
+    }
+
+    // -------------------------------------------------------------------------
+    // AC1: Optimizer config sensitivity (LR, beta1, beta2, eps, decay, clip)
+    //      & rejection of silent configuration clamps
+    // -------------------------------------------------------------------------
+    {
+        let base_opt = fixture.manifest.supervised.optimizer.to_spec();
+        let sft_g1 = &sft_step_grads.borrow()[&1];
+        let sft_g2 = &sft_step_grads.borrow()[&2];
+        let zero_moments: BTreeMap<String, Vec<f32>> = init_master
+            .iter()
+            .map(|(k, v)| (k.clone(), vec![0.0f32; v.len()]))
+            .collect();
+        let run_opt_two_steps =
+            |opt_cfg: &OptimizerSpec| -> (BTreeMap<String, Vec<f32>>, BTreeMap<String, Vec<f32>>) {
+                let mut vars = BTreeMap::new();
+                let mut g1_tensors = BTreeMap::new();
+                let mut g2_tensors = BTreeMap::new();
+                for (k, (shape, vals)) in &fixture.initial_adapter {
+                    vars.insert(
+                        k.clone(),
+                        Var::from_slice(vals, shape.as_slice(), &device).unwrap(),
+                    );
+                    g1_tensors.insert(
+                        k.clone(),
+                        Tensor::from_slice(&sft_g1[k], shape.as_slice(), &device).unwrap(),
+                    );
+                    g2_tensors.insert(
+                        k.clone(),
+                        Tensor::from_slice(&sft_g2[k], shape.as_slice(), &device).unwrap(),
+                    );
+                }
+                let mut opt = super::supervised::CandleAdamW::from_shapes(
+                    &expected_shapes,
+                    opt_cfg.clone(),
+                    &device,
+                )
+                .unwrap();
+                opt.apply_step_to_vars(&vars, &g1_tensors).unwrap();
+                opt.apply_step_to_vars(&vars, &g2_tensors).unwrap();
+                let bytes = opt.to_safetensors_bytes().unwrap();
+                let decoded =
+                    decode_adamw_state_safetensors(&bytes, &expected_shapes, Some(2)).unwrap();
+                let masters = vars
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            v.as_tensor()
+                                .to_device(&Device::Cpu)
+                                .unwrap()
+                                .flatten_all()
+                                .unwrap()
+                                .to_vec1::<f32>()
+                                .unwrap(),
+                        )
+                    })
+                    .collect();
+                let m2 = decoded.moments.into_iter().map(|(k, v)| (k, v.m)).collect();
+                (masters, m2)
+            };
+        let (base_masters, base_m2) = run_opt_two_steps(&base_opt);
+        let variants: Vec<(&str, OptimizerSpec)> = vec![
+            (
+                "lr",
+                OptimizerSpec {
+                    lr: base_opt.lr * 0.5,
+                    ..base_opt.clone()
+                },
+            ),
+            (
+                "beta1",
+                OptimizerSpec {
+                    beta1: 0.7,
+                    ..base_opt.clone()
+                },
+            ),
+            (
+                "beta2",
+                OptimizerSpec {
+                    beta2: 0.9,
+                    ..base_opt.clone()
+                },
+            ),
+            (
+                "eps",
+                OptimizerSpec {
+                    eps: 1e-2,
+                    ..base_opt.clone()
+                },
+            ),
+            (
+                "weight_decay",
+                OptimizerSpec {
+                    weight_decay: 0.2,
+                    ..base_opt.clone()
+                },
+            ),
+            (
+                "max_grad_norm",
+                OptimizerSpec {
+                    max_grad_norm: 0.25,
+                    ..base_opt.clone()
+                },
+            ),
+        ];
+        for (name, v_opt) in variants {
+            let (got_masters, got_m2) = run_opt_two_steps(&v_opt);
+            let s1 = independent_adamw_step_f64(
+                &init_master,
+                sft_g1,
+                &zero_moments,
+                &zero_moments,
+                1,
+                &v_opt,
+            );
+            let s2 = independent_adamw_step_f64(&s1.master, sft_g2, &s1.m, &s1.v, 2, &v_opt);
+            let mut max_err = 0.0f64;
+            let mut max_diff_from_base = 0.0f64;
+            for k in &active_keys {
+                max_err = max_err
+                    .max(training_audit::max_abs_diff(&got_masters[k], &s2.master[k]))
+                    .max(training_audit::max_abs_diff(&got_m2[k], &s2.m[k]));
+                max_diff_from_base = max_diff_from_base
+                    .max(training_audit::max_abs_diff(
+                        &got_masters[k],
+                        &base_masters[k],
+                    ))
+                    .max(training_audit::max_abs_diff(&got_m2[k], &base_m2[k]));
+            }
+            assert!(
+                max_err < 1e-4,
+                "Candle Qwen4 config sensitivity `{name}` disagreed with independent f64 AdamW: {max_err}"
+            );
+            assert!(
+                max_diff_from_base > 1e-5,
+                "Candle Qwen4 config `{name}` was silently clamped or ignored (diff={max_diff_from_base})"
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // AC2: KL beta=0 vs nonzero gradient difference & defect rejection
+    // -------------------------------------------------------------------------
+    {
+        let eval_grpo_g0_grads = |kl_beta: f64,
+                                  advantage_scale: f64|
+         -> BTreeMap<String, Vec<f32>> {
+            let lora = QwenTrainableLora::init_from_job(&model, &grpo_job, policy).unwrap();
+            for (target, (ka, kb)) in lora.targets().iter().zip(lora.peft_keys()) {
+                for (key, var) in [(ka, &target.lora_a), (kb, &target.lora_b)] {
+                    let (shape, vals) = &fixture.initial_adapter[&key];
+                    var.set(&Tensor::from_slice(vals, shape.as_slice(), &device).unwrap())
+                        .unwrap();
+                }
+            }
+            let grp0 = &fixture.manifest.grpo.groups[0];
+            let denom: usize = grp0
+                .episodes
+                .iter()
+                .map(|ep| {
+                    ep.action_mask[ep.prompt_token_ids.len()..]
+                        .iter()
+                        .filter(|&&m| m > 0)
+                        .count()
+                })
+                .sum();
+            let mut accum: BTreeMap<String, Vec<f32>> = active_keys
+                .iter()
+                .map(|k| (k.clone(), vec![0.0f32; init_master[k].len()]))
+                .collect();
+            for (ep, &adv) in grp0.episodes.iter().zip(grp0.advantages.iter()) {
+                let mut input_ids =
+                    Vec::with_capacity(ep.prompt_token_ids.len() + ep.sampled_token_ids.len() - 1);
+                input_ids.extend_from_slice(&ep.prompt_token_ids);
+                input_ids
+                    .extend_from_slice(&ep.sampled_token_ids[..ep.sampled_token_ids.len() - 1]);
+                let sampled_mask: Vec<f32> = ep.action_mask[ep.prompt_token_ids.len()..]
+                    .iter()
+                    .map(|&m| f32::from(m))
+                    .collect();
+                let sup = ep.sampling_support.to_core();
+                let ref_lps = if kl_beta > 0.0 {
+                    Some(
+                        grpo_turn_ref_logprobs(
+                            &model,
+                            &lora,
+                            &input_ids,
+                            ep.prompt_token_ids.len(),
+                            &ep.sampled_token_ids,
+                            &sup,
+                        )
+                        .unwrap(),
+                    )
+                } else {
+                    None
+                };
+                let turn_out = grpo_turn_forward_and_backward_checkpointed(
+                    &model,
+                    &lora,
+                    &CandleGrpoTurnInput {
+                        input_ids: &input_ids,
+                        prompt_len: ep.prompt_token_ids.len(),
+                        sampled_ids: &ep.sampled_token_ids,
+                        behavior_logprobs: &ep.behavior_logprobs,
+                        ref_logprobs: ref_lps.as_deref(),
+                        sampled_action_mask: &sampled_mask,
+                        sampling_support: &sup,
+                        advantage: adv * advantage_scale,
+                        clip_eps_low: grpo_spec.clip_eps_low,
+                        clip_eps_high: grpo_spec.clip_eps_high,
+                        kl_beta,
+                        group_token_denom: denom as f64,
+                    },
+                )
+                .unwrap();
+                for (target, (ka, kb)) in lora.targets().iter().zip(lora.peft_keys()) {
+                    for (key, var) in [(ka, &target.lora_a), (kb, &target.lora_b)] {
+                        if let Some(g) = turn_out.grads.get(var.as_tensor()) {
+                            let gv = g
+                                .to_device(&Device::Cpu)
+                                .unwrap()
+                                .to_dtype(DType::F32)
+                                .unwrap()
+                                .flatten_all()
+                                .unwrap()
+                                .to_vec1::<f32>()
+                                .unwrap();
+                            for (dst, src) in accum.get_mut(&key).unwrap().iter_mut().zip(gv) {
+                                *dst += src;
+                            }
+                        }
+                    }
+                }
+            }
+            accum
+        };
+
+        let grads_beta0 = eval_grpo_g0_grads(0.0, 1.0);
+        let grads_beta_pos = eval_grpo_g0_grads(grpo_spec.kl_beta, 1.0);
+        // Independent KL-only derivative (advantage = 0, kl_beta = 1.0).
+        let kl_only_grads = eval_grpo_g0_grads(1.0, 0.0);
+
+        // Shared forward-only evaluator for GRPO group-0 (total_loss, mean_kl) under arbitrary
+        // adapter perturbations. Used for both AC1 GRPO central differences and AC2 non-circular
+        // KL directional derivatives.
+        {
+            let grp0 = &fixture.manifest.grpo.groups[0];
+            let base_lora = QwenTrainableLora::init_from_job(&model, &grpo_job, policy).unwrap();
+            let mut ref_all = Vec::with_capacity(grp0.episodes.len());
+            let mut old_all = Vec::with_capacity(grp0.episodes.len());
+            let mut mask_all = Vec::with_capacity(grp0.episodes.len());
+            let mut input_ids_all = Vec::with_capacity(grp0.episodes.len());
+            let mut plans_all = Vec::with_capacity(grp0.episodes.len());
+            for (target, (ka, kb)) in base_lora.targets().iter().zip(base_lora.peft_keys()) {
+                for (key, var) in [(ka, &target.lora_a), (kb, &target.lora_b)] {
+                    let (shape, vals) = &fixture.initial_adapter[&key];
+                    var.set(&Tensor::from_slice(vals, shape.as_slice(), &device).unwrap())
+                        .unwrap();
+                }
+            }
+            let v_size = model.cfg.vocab_size as usize;
+            for ep in &grp0.episodes {
+                let mut input_ids = Vec::new();
+                input_ids.extend_from_slice(&ep.prompt_token_ids);
+                input_ids
+                    .extend_from_slice(&ep.sampled_token_ids[..ep.sampled_token_ids.len() - 1]);
+                let sup = ep.sampling_support.to_core();
+                let p_len = ep.prompt_token_ids.len();
+                let ref_lps: Vec<f64> = grpo_turn_ref_logprobs(
+                    &model,
+                    &base_lora,
+                    &input_ids,
+                    p_len,
+                    &ep.sampled_token_ids,
+                    &sup,
+                )
+                .unwrap()
+                .into_iter()
+                .map(f64::from)
+                .collect();
+                let logits0 = forward_logits(&model, &base_lora, &[input_ids.clone()]).unwrap();
+                let flat0 = logits0
+                    .to_device(&Device::Cpu)
+                    .unwrap()
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                let rows0: Vec<&[f32]> = (0..ep.sampled_token_ids.len())
+                    .map(|j| &flat0[(p_len - 1 + j) * v_size..(p_len + j) * v_size])
+                    .collect();
+                plans_all.push(build_fixed_support_plan(
+                    &rows0,
+                    &ep.sampled_token_ids,
+                    &sup,
+                ));
+                ref_all.push(ref_lps);
+                old_all.push(
+                    ep.behavior_logprobs
+                        .iter()
+                        .map(|&x| f64::from(x))
+                        .collect::<Vec<_>>(),
+                );
+                mask_all.push(ep.action_mask[p_len..].to_vec());
+                input_ids_all.push(input_ids);
+            }
+            let eval_grpo_g0_loss_and_kl = |perturb: &BTreeMap<String, Vec<f32>>| -> (f64, f64) {
+                for (target, (ka, kb)) in base_lora.targets().iter().zip(base_lora.peft_keys()) {
+                    for (key, var) in [(ka, &target.lora_a), (kb, &target.lora_b)] {
+                        let (shape, mut vals) = fixture.initial_adapter[&key].clone();
+                        if let Some(delta) = perturb.get(&key) {
+                            for (dst, &d) in vals.iter_mut().zip(delta.iter()) {
+                                *dst += d;
+                            }
+                        }
+                        var.set(&Tensor::from_slice(&vals, shape.as_slice(), &device).unwrap())
+                            .unwrap();
+                    }
+                }
+                let mut cur_all = Vec::with_capacity(grp0.episodes.len());
+                for (idx, (ep, input_ids)) in
+                    grp0.episodes.iter().zip(input_ids_all.iter()).enumerate()
+                {
+                    let sup = ep.sampling_support.to_core();
+                    let p_len = ep.prompt_token_ids.len();
+                    let logits = forward_logits(&model, &base_lora, &[input_ids.clone()]).unwrap();
+                    let flat = logits
+                        .to_device(&Device::Cpu)
+                        .unwrap()
+                        .to_dtype(DType::F32)
+                        .unwrap()
+                        .flatten_all()
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap();
+                    let rows: Vec<&[f32]> = (0..ep.sampled_token_ids.len())
+                        .map(|j| &flat[(p_len - 1 + j) * v_size..(p_len + j) * v_size])
+                        .collect();
+                    cur_all.push(logprobs_with_fixed_support_f64(
+                        &rows,
+                        &ep.sampled_token_ids,
+                        &sup,
+                        plans_all[idx].as_ref(),
+                    ));
+                }
+                let inputs: Vec<GrpoTurnReferenceInput<'_>> = (0..cur_all.len())
+                    .map(|i| GrpoTurnReferenceInput {
+                        advantage: grp0.advantages[i],
+                        current_logprobs: &cur_all[i],
+                        behavior_logprobs: &old_all[i],
+                        ref_logprobs: Some(&ref_all[i]),
+                        sampled_action_mask: &mask_all[i],
+                    })
+                    .collect();
+                let out = grpo_reference_group_loss_f64(&inputs, &grpo_spec).unwrap();
+                (out.total_loss, out.mean_kl)
+            };
+
+            // AC1: GRPO directional derivatives across all manifest central_differences.grpo probes.
+            // The Qwen4 manifest GRPO probes evaluate smooth-point episode 1 of group 0 with its
+            // single-episode action-token denominator.
+            {
+                let ep_idx = 1usize;
+                let ep = &grp0.episodes[ep_idx];
+                let ep_adv = grp0.advantages[ep_idx];
+                let ep_input_ids = &input_ids_all[ep_idx];
+                let ep_sup = ep.sampling_support.to_core();
+                let ep_p_len = ep.prompt_token_ids.len();
+                let ep_mask = &mask_all[ep_idx];
+                let ep_mask_f32: Vec<f32> = ep_mask.iter().map(|&m| f32::from(m)).collect();
+                let ep_denom = ep_mask.iter().filter(|&&m| m > 0).count();
+                let ep_ref_lps_f32: Vec<f32> = ref_all[ep_idx].iter().map(|&x| x as f32).collect();
+
+                for (target, (ka, kb)) in base_lora.targets().iter().zip(base_lora.peft_keys()) {
+                    for (key, var) in [(ka, &target.lora_a), (kb, &target.lora_b)] {
+                        let (shape, vals) = &fixture.initial_adapter[&key];
+                        var.set(&Tensor::from_slice(vals, shape.as_slice(), &device).unwrap())
+                            .unwrap();
+                    }
+                }
+                let ep_turn_out = grpo_turn_forward_and_backward_checkpointed(
+                    &model,
+                    &base_lora,
+                    &CandleGrpoTurnInput {
+                        input_ids: ep_input_ids,
+                        prompt_len: ep_p_len,
+                        sampled_ids: &ep.sampled_token_ids,
+                        behavior_logprobs: &ep.behavior_logprobs,
+                        ref_logprobs: Some(&ep_ref_lps_f32),
+                        sampled_action_mask: &ep_mask_f32,
+                        sampling_support: &ep_sup,
+                        advantage: ep_adv,
+                        clip_eps_low: grpo_spec.clip_eps_low,
+                        clip_eps_high: grpo_spec.clip_eps_high,
+                        kl_beta: grpo_spec.kl_beta,
+                        group_token_denom: ep_denom as f64,
+                    },
+                )
+                .unwrap();
+                let mut ep_grads: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+                for (target, (ka, kb)) in base_lora.targets().iter().zip(base_lora.peft_keys()) {
+                    for (key, var) in [(ka, &target.lora_a), (kb, &target.lora_b)] {
+                        let gv = ep_turn_out
+                            .grads
+                            .get(var.as_tensor())
+                            .map(|g| {
+                                g.to_device(&Device::Cpu)
+                                    .unwrap()
+                                    .to_dtype(DType::F32)
+                                    .unwrap()
+                                    .flatten_all()
+                                    .unwrap()
+                                    .to_vec1::<f32>()
+                                    .unwrap()
+                            })
+                            .unwrap_or_else(|| vec![0.0f32; fixture.initial_adapter[&key].1.len()]);
+                        ep_grads.insert(key, gv);
+                    }
+                }
+                let v = model.cfg.vocab_size as usize;
+                let eval_ep_loss = |param_key: &str, flat_idx: usize, delta: f32| -> f64 {
+                    for (target, (ka, kb)) in base_lora.targets().iter().zip(base_lora.peft_keys())
+                    {
+                        for (key, var) in [(ka, &target.lora_a), (kb, &target.lora_b)] {
+                            let (shape, mut vals) = fixture.initial_adapter[&key].clone();
+                            if key == param_key {
+                                vals[flat_idx] += delta;
+                            }
+                            var.set(&Tensor::from_slice(&vals, shape.as_slice(), &device).unwrap())
+                                .unwrap();
+                        }
+                    }
+                    let logits =
+                        forward_logits(&model, &base_lora, &[ep_input_ids.clone()]).unwrap();
+                    let flat = logits
+                        .to_device(&Device::Cpu)
+                        .unwrap()
+                        .to_dtype(DType::F32)
+                        .unwrap()
+                        .flatten_all()
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap();
+                    let rows: Vec<&[f32]> = (0..ep.sampled_token_ids.len())
+                        .map(|j| &flat[(ep_p_len - 1 + j) * v..(ep_p_len + j) * v])
+                        .collect();
+                    let cur_lps = logprobs_with_fixed_support_f64(
+                        &rows,
+                        &ep.sampled_token_ids,
+                        &ep_sup,
+                        plans_all[ep_idx].as_ref(),
+                    );
+                    let inputs = [GrpoTurnReferenceInput {
+                        advantage: ep_adv,
+                        current_logprobs: &cur_lps,
+                        behavior_logprobs: &old_all[ep_idx],
+                        ref_logprobs: Some(&ref_all[ep_idx]),
+                        sampled_action_mask: ep_mask,
+                    }];
+                    grpo_reference_group_loss_f64(&inputs, &grpo_spec)
+                        .unwrap()
+                        .total_loss
+                };
+                for probe in &fixture.manifest.central_differences.grpo {
+                    let shape = &expected_shapes[&probe.param_key];
+                    let flat_idx = probe.coord[0] * shape[1] + probe.coord[1];
+                    let h = if device.is_cuda() {
+                        (probe.step_size as f32).max(1e-2)
+                    } else {
+                        probe.step_size as f32
+                    };
+                    let lp = eval_ep_loss(&probe.param_key, flat_idx, h);
+                    let lm = eval_ep_loss(&probe.param_key, flat_idx, -h);
+                    let native_fd = (lp - lm) / (2.0 * f64::from(h));
+                    let native_grad = f64::from(ep_grads[&probe.param_key][flat_idx]);
+                    check_scalar(
+                        native_fd,
+                        probe.central_diff,
+                        tol.fd_abs,
+                        tol.fd_rel,
+                        &format!("candle.qwen4.grpo.fd_vs_manifest.{}", probe.param_key),
+                    )
+                    .unwrap();
+                    check_scalar(
+                        native_grad,
+                        native_fd,
+                        tol.fd_abs,
+                        tol.fd_rel,
+                        &format!("candle.qwen4.grpo.grad_vs_fd.{}", probe.param_key),
+                    )
+                    .unwrap();
+                    check_scalar(
+                        native_grad,
+                        probe.central_diff,
+                        tol.fd_abs,
+                        tol.fd_rel,
+                        &format!("candle.qwen4.grpo.grad_vs_manifest.{}", probe.param_key),
+                    )
+                    .unwrap();
+                }
+            }
+
+            // AC2: Non-circular KL directional FD along u = measured_kl_g / ||measured_kl_g||.
+            let kl_dir_h = if device.is_cuda() { 1e-2f32 } else { 1e-5f32 };
+            verify_kl_directional_fd(
+                &grads_beta0,
+                &grads_beta_pos,
+                grpo_spec.kl_beta,
+                kl_dir_h,
+                |delta| eval_grpo_g0_loss_and_kl(delta).1,
+                &tol,
+                "candle.qwen4.grpo",
+            );
+        }
+        verify_kl_gradient_sensitivity_and_defects(
+            &grads_beta0,
+            &grads_beta_pos,
+            &kl_only_grads,
+            grpo_spec.kl_beta,
+            &tol,
+            "candle.qwen4.grpo",
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // AC3: Mutation rejections (all 7 required defects + healthy controls)
+    // -------------------------------------------------------------------------
+    {
+        let zero_m: BTreeMap<String, Vec<f32>> = init_master
+            .iter()
+            .map(|(k, v)| (k.clone(), vec![0.0f32; v.len()]))
+            .collect();
+        // 5 optimizer/gradient mutations on BOTH SFT and GRPO observations:
+        let sft_u1 = &fixture.manifest.supervised.updates[0];
+        verify_ac3_mutation_rejections(
+            sft_obs_step1.as_ref().unwrap(),
+            &init_master,
+            &zero_m,
+            &zero_m,
+            1,
+            &sft_job.optimizer,
+            sft_u1.loss,
+            None,
+            None,
+            None,
+            sft_u1.grad_norm,
+            sft_u1.clipped_grad_norm,
+            &extract_expected(&fixture.expected_sft, "u1.grad"),
+            &extract_expected(&fixture.expected_sft, "u1.m"),
+            &extract_expected(&fixture.expected_sft, "u1.v"),
+            &extract_expected(&fixture.expected_sft, "u1.master"),
+            &tol,
+            "candle.qwen4.sft.ac3",
+        );
+        let grpo_g0 = &fixture.manifest.grpo.groups[0];
+        verify_ac3_mutation_rejections(
+            grpo_obs_step1.as_ref().unwrap(),
+            &init_master,
+            &zero_m,
+            &zero_m,
+            1,
+            &grpo_job.optimizer,
+            grpo_g0.total_loss.unwrap(),
+            grpo_g0.policy_loss,
+            grpo_g0.mean_kl,
+            grpo_g0.clipped_fraction,
+            grpo_g0.grad_norm.unwrap(),
+            grpo_g0.clipped_grad_norm.unwrap(),
+            &extract_expected(&fixture.expected_grpo, "g0.grad"),
+            &extract_expected(&fixture.expected_grpo, "g0.m"),
+            &extract_expected(&fixture.expected_grpo, "g0.v"),
+            &extract_expected(&fixture.expected_grpo, "g0.master"),
+            &tol,
+            "candle.qwen4.grpo.ac3",
+        );
+
+        // Live mutation 6: Deliberate shifted labels (rotate target tokens by 1).
+        let mut shifted_ds = sft_dataset.clone();
+        for ex in &mut shifted_ds.examples {
+            ex.token_ids.rotate_left(1);
+        }
+        let mut shifted_job = sft_job.clone();
+        shifted_job.dataset_digest = shifted_ds.validate(Some(&template)).unwrap().dataset_digest;
+        shifted_job.max_steps = 1;
+        let shifted_peft_dir = tmp.path().join("sft-shifted-peft");
+        let shifted_resume_dir = tmp.path().join("sft-shifted-resume");
+        let shifted_grads: RefCell<BTreeMap<String, Vec<f32>>> = RefCell::new(BTreeMap::new());
+        let shifted_rep = super::supervised::run_supervised_lora_job_for_audit(
+            &model,
+            &shifted_job,
+            &shifted_ds,
+            &SupervisedJobOptions {
+                peft_output_dir: shifted_peft_dir.clone(),
+                resume_output_dir: shifted_resume_dir.clone(),
+                resume_from: None,
+                checkpoint_every_steps: 1,
+                export_dtype: SafetensorsDType::F32,
+                cancel: TrainingCancelFlag::new(),
+            },
+            policy,
+            &fixture.initial_adapter,
+            &mut |_step, g| {
+                *shifted_grads.borrow_mut() = g.clone();
+            },
+        )
+        .unwrap();
+        let (_, shifted_rdir) =
+            checkpoint_artifact_dirs(&shifted_peft_dir, &shifted_resume_dir, 1, 1).unwrap();
+        let shifted_opt_bytes = fs::read(shifted_rdir.join(RESUME_OPTIMIZER_FILENAME)).unwrap();
+        let shifted_decoded =
+            decode_adamw_state_safetensors(&shifted_opt_bytes, &expected_shapes, Some(1)).unwrap();
+        let shifted_obs = ObservedUpdate {
+            loss: shifted_rep.step_records[0].loss,
+            policy_loss: None,
+            mean_kl: None,
+            clipped_fraction: None,
+            grad_norm: shifted_rep.step_records[0].grad_norm,
+            clipped_grad_norm: shifted_rep.step_records[0].clipped_grad_norm,
+            grads: shifted_grads.into_inner(),
+            m: shifted_decoded
+                .moments
+                .iter()
+                .map(|(k, v)| (k.clone(), v.m.clone()))
+                .collect(),
+            v: shifted_decoded
+                .moments
+                .iter()
+                .map(|(k, v)| (k.clone(), v.v.clone()))
+                .collect(),
+            master: shifted_decoded.master_params.clone().unwrap(),
+        };
+        let shifted_err = grade_observed_update(
+            &shifted_obs,
+            &init_master,
+            &zero_m,
+            &zero_m,
+            1,
+            &sft_job.optimizer,
+            sft_u1.loss,
+            None,
+            None,
+            None,
+            sft_u1.grad_norm,
+            sft_u1.clipped_grad_norm,
+            &extract_expected(&fixture.expected_sft, "u1.grad"),
+            &extract_expected(&fixture.expected_sft, "u1.m"),
+            &extract_expected(&fixture.expected_sft, "u1.v"),
+            &extract_expected(&fixture.expected_sft, "u1.master"),
+            &tol,
+            "candle.qwen4.sft.shifted_labels",
+        )
+        .expect_err("deliberate shifted labels must fail audit grader");
+        assert!(
+            shifted_err.contains(".loss")
+                || shifted_err.contains(".grad_norm")
+                || shifted_err.contains(".grad."),
+            "deliberate shifted labels should fail at .loss, .grad_norm, or .grad., got: {shifted_err}"
+        );
+
+        // Live mutation 7: Wrong LoRA scale (disable use_rslora).
+        let mut bad_scale_job = sft_job.clone();
+        bad_scale_job.max_steps = 1;
+        bad_scale_job.lora.use_rslora = false;
+        let bad_scale_peft_dir = tmp.path().join("sft-badscale-peft");
+        let bad_scale_resume_dir = tmp.path().join("sft-badscale-resume");
+        let bad_scale_grads: RefCell<BTreeMap<String, Vec<f32>>> = RefCell::new(BTreeMap::new());
+        let bad_scale_rep = super::supervised::run_supervised_lora_job_for_audit(
+            &model,
+            &bad_scale_job,
+            &sft_dataset,
+            &SupervisedJobOptions {
+                peft_output_dir: bad_scale_peft_dir.clone(),
+                resume_output_dir: bad_scale_resume_dir.clone(),
+                resume_from: None,
+                checkpoint_every_steps: 1,
+                export_dtype: SafetensorsDType::F32,
+                cancel: TrainingCancelFlag::new(),
+            },
+            policy,
+            &fixture.initial_adapter,
+            &mut |_step, g| {
+                *bad_scale_grads.borrow_mut() = g.clone();
+            },
+        )
+        .unwrap();
+        let (_, bad_scale_rdir) =
+            checkpoint_artifact_dirs(&bad_scale_peft_dir, &bad_scale_resume_dir, 1, 1).unwrap();
+        let bad_scale_opt_bytes = fs::read(bad_scale_rdir.join(RESUME_OPTIMIZER_FILENAME)).unwrap();
+        let bad_scale_decoded =
+            decode_adamw_state_safetensors(&bad_scale_opt_bytes, &expected_shapes, Some(1))
+                .unwrap();
+        let bad_scale_obs = ObservedUpdate {
+            loss: bad_scale_rep.step_records[0].loss,
+            policy_loss: None,
+            mean_kl: None,
+            clipped_fraction: None,
+            grad_norm: bad_scale_rep.step_records[0].grad_norm,
+            clipped_grad_norm: bad_scale_rep.step_records[0].clipped_grad_norm,
+            grads: bad_scale_grads.into_inner(),
+            m: bad_scale_decoded
+                .moments
+                .iter()
+                .map(|(k, v)| (k.clone(), v.m.clone()))
+                .collect(),
+            v: bad_scale_decoded
+                .moments
+                .iter()
+                .map(|(k, v)| (k.clone(), v.v.clone()))
+                .collect(),
+            master: bad_scale_decoded.master_params.clone().unwrap(),
+        };
+        let bad_scale_err = grade_observed_update(
+            &bad_scale_obs,
+            &init_master,
+            &zero_m,
+            &zero_m,
+            1,
+            &sft_job.optimizer,
+            sft_u1.loss,
+            None,
+            None,
+            None,
+            sft_u1.grad_norm,
+            sft_u1.clipped_grad_norm,
+            &extract_expected(&fixture.expected_sft, "u1.grad"),
+            &extract_expected(&fixture.expected_sft, "u1.m"),
+            &extract_expected(&fixture.expected_sft, "u1.v"),
+            &extract_expected(&fixture.expected_sft, "u1.master"),
+            &tol,
+            "candle.qwen4.sft.wrong_lora_scale",
+        )
+        .expect_err("wrong LoRA scale (use_rslora=false) must fail audit grader");
+        assert!(
+            bad_scale_err.contains(".loss")
+                || bad_scale_err.contains(".grad_norm")
+                || bad_scale_err.contains(".grad."),
+            "wrong LoRA scale should fail at .loss, .grad_norm, or .grad., got: {bad_scale_err}"
+        );
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::training::tests::candle_qwen4_tiny_independent_two_step_audit_proof"
+    );
+}

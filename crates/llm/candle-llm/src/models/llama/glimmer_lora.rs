@@ -106,6 +106,16 @@ impl LlamaLayer {
         }
         Ok((&mut a.glimmer_lora, &mut m.glimmer_lora))
     }
+
+    #[cfg(test)]
+    pub(super) fn glimmer_slots_for_audit(&mut self) -> Result<(&mut Layer, &mut Layer)> {
+        let (Attention::Gqa(a), Ffn::Dense(m)) = (&mut self.attn, &mut self.ffn) else {
+            return Err(Error::Config(
+                "incompatible Glimmer LoRA projection layout".into(),
+            ));
+        };
+        Ok((&mut a.glimmer_lora, &mut m.glimmer_lora))
+    }
 }
 
 /// Source and FP32 factors overlap during installation. A narrow factor may
