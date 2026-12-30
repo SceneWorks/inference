@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 
 from scripts.ci import nemochonk_proof as proof
+from scripts.ci import nemochonk_reference_artifact as publisher_artifact
 from scripts.ci.glimmer_quant_reference_artifact import distances
 from scripts.ci.validate_h3_vram_receipt import no_duplicate_object
 
@@ -31,6 +32,13 @@ def _manifest(path, expected):
 
 
 def _reference(root, expected, source, receipt_sha256):
+    # The sealed publisher predates the workflow's native comparison routes.
+    pin = publisher_artifact.PIN
+    if source == pin["source_sha"]:
+        if expected != pin["reference_sha256"] or receipt_sha256 != pin["reference_receipt_sha256"]:
+            raise ValueError("incorrect digests for the sealed publisher run")
+        return publisher_artifact.verify_directory(root, collect=True)
+
     receipt = _manifest(root / "receipt.json", receipt_sha256)
     model = proof.read(proof.MANIFEST)
     license_hash = next(f["sha256"] for f in model["sidecars"] if f["name"] == "LICENSE.md")
