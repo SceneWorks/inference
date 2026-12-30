@@ -61,11 +61,19 @@ def verify_native(root: Path, backend: str, revision: str) -> dict:
             or measurements["reference_sha256"] != PIN["reference_sha256"]):
         raise ValueError("performance evidence differs from native lane or oracle")
     long = measurements["long"]
+    peaks = (measurements.get("load_peak_bytes"), measurements.get("prior_service_peak_bytes"),
+             long.get("peak_bytes"))
+    if (any(type(v) is not int or v <= 0 for v in peaks)
+            or type(measurements.get("peak_bytes")) is not int
+            or measurements["peak_bytes"] != max(peaks)):
+        raise ValueError("missing or inconsistent native allocation peaks")
     if (any(type(n) not in (float, int) or not math.isfinite(n) or n <= 0 for n in (
             measurements["load_ms"], measurements["resident_bytes"], long["prefill_ms"], long["decode_ms"],
             long["wall_ms"]))
             or any(type(long[k]) is not int or long[k] <= 0 for k in ("prompt_tokens", "generated_tokens"))
-            or long["prompt_tokens"] + long["generated_tokens"] < 16384):
+            or type(long.get("reserved_tokens")) is not int
+            or long["generated_tokens"] > long["reserved_tokens"]
+            or long["prompt_tokens"] < 16384):
         raise ValueError("missing measured load, decode or long coordinator turn")
     results = {}
     for mode in MODES:
