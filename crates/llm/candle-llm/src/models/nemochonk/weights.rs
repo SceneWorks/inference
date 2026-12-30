@@ -125,7 +125,7 @@ impl Weights {
             .ensure_unchanged()
             .map_err(candle_core::Error::wrap)?;
         check()?;
-        #[cfg(feature = "model-inference-proof")]
+        #[cfg(all(test, feature = "cuda", feature = "model-inference-proof"))]
         crate::model_input_proof::record_reader_paths(
             "candle-llm::models::nemochonk::weights::Weights::load",
             crate::model_input_proof::InputRole::ModelWeights,

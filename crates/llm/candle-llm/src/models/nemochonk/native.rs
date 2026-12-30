@@ -11,6 +11,11 @@ use core_llm::{
 
 pub(crate) fn load(spec: &LoadSpec) -> CoreResult<Box<dyn TextLlm>> {
     native::validate_load(spec)?;
+    if !cfg!(feature = "cuda") {
+        return Err(core_llm::Error::Unsupported(
+            "Nano requires a CUDA build of candle-llm".into(),
+        ));
+    }
 
     let device = crate::device::select_device().map_err(core_llm::Error::backend)?;
     if !device.is_cuda() {

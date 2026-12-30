@@ -68,14 +68,12 @@ impl State {
 }
 
 pub(crate) struct Output {
-    /// Normalized hidden rows, before the FP32 vocabulary projection.
-    pub(crate) hidden: Tensor,
     pub(crate) logits: Tensor,
 }
 
 /// The reference records post-projection mixer rows and pre-normalization
 /// routing logits. Keep these observations on device until a proof asks for them.
-#[cfg(feature = "model-inference-proof")]
+#[cfg(all(test, feature = "cuda", feature = "model-inference-proof"))]
 pub(crate) struct Trace {
     pub(crate) gdp_first: Tensor,
     pub(crate) gdp_last: Tensor,
@@ -115,7 +113,7 @@ impl Observations {
         Ok(())
     }
 
-    #[cfg(feature = "model-inference-proof")]
+    #[cfg(all(test, feature = "cuda", feature = "model-inference-proof"))]
     fn finish(self) -> Result<Trace> {
         let (Some(gdp_first), Some(gdp_last), Some((sparse, indices)), Some(route)) =
             (self.first, self.last, self.sparse, self.router)
@@ -230,7 +228,7 @@ impl Model {
         self.project(embeddings, state, cancel, &mut Observations::default())
     }
 
-    #[cfg(feature = "model-inference-proof")]
+    #[cfg(all(test, feature = "cuda", feature = "model-inference-proof"))]
     pub(crate) fn forward_traced(
         &self,
         embeddings: &Tensor,
@@ -276,7 +274,7 @@ impl Model {
         let logits = self.logits(&hidden.narrow(0, hidden.dim(0)? - 1, 1)?)?;
         check_cancel(cancel)?;
         *state = next;
-        Ok(Output { hidden, logits })
+        Ok(Output { logits })
     }
 
     fn step(

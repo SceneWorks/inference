@@ -260,12 +260,7 @@ pub const CUDA_DESCRIPTOR_REGISTRATION: core_llm::TextLlmRegistration =
 
 pub(super) fn load_registered(spec: &LoadSpec) -> CoreResult<Box<dyn TextLlm>> {
     if core_llm::nemochonk::snapshot::candidate(spec) {
-        #[cfg(feature = "cuda")]
         return crate::models::nemochonk::load(spec);
-        #[cfg(not(feature = "cuda"))]
-        return Err(core_llm::Error::Unsupported(
-            "Nano requires a CUDA build of candle-llm".into(),
-        ));
     }
     Ok(Box::new(LlamaProvider::load(spec)?))
 }

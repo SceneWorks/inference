@@ -249,7 +249,7 @@ fn publisher_packed_projection_vectors() -> Result<()> {
     assert_eq!(down[ACTIVE_EXPERTS * EXPERT_LATENT], -2.75);
     assert_eq!(down[EXPERT_LATENT + 1], 0.);
 
-    #[cfg(feature = "model-inference-proof")]
+    #[cfg(all(test, feature = "cuda", feature = "model-inference-proof"))]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::nemochonk::weights::cuda::publisher_packed_projection_vectors");
     Ok(())
 }
