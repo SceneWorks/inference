@@ -121,7 +121,10 @@ pub fn estimate_training_memory(
     })
 }
 
-fn public_error(error: QwenTrainingError, job: &NativeTrainingJobSpec) -> core_llm::Error {
+pub(super) fn public_error(
+    error: QwenTrainingError,
+    job: &NativeTrainingJobSpec,
+) -> core_llm::Error {
     match error {
         QwenTrainingError::Contract(error) => error.into(),
         QwenTrainingError::Backend(error) => crate::error::to_core(error),
@@ -436,6 +439,15 @@ fn run_grpo_update(
             "Glimmer committed serving/resume pair changed".into(),
         ));
     }
+    let numerical_guard_activations = result
+        .step_records
+        .iter()
+        .rev()
+        .find(|record| !record.skipped_flat_reward && record.step == next)
+        .map(|record| record.numerical_guard_activations)
+        .ok_or_else(|| {
+            core_llm::Error::Load("missing Glimmer committed GRPO step record".into())
+        })?;
     // A stop after the indivisible optimizer + PEFT + resume commit cannot
     // revoke that update. Earlier stops returned a cancelled no-commit report.
     report.last_committed_step = next;
@@ -448,6 +460,7 @@ fn run_grpo_update(
         rng: committed.state.rng_state,
         frozen_base_digest_before: result.frozen_base_digest_before.clone(),
         frozen_base_digest_after: result.frozen_base_digest_after.clone(),
+        numerical_guard_activations,
     });
     Ok((report, Some(result)))
 }

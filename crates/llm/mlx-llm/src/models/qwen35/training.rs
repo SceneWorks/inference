@@ -1890,12 +1890,12 @@ trait NativeSession {
             None
         };
 
-        let (values, grads) = fallible_vjp(
-            |xs: &[Array]| -> MlxResult<Vec<Array>> {
+        let (values, grads) = fallible_vjp_preserve_error(
+            |xs: &[Array]| -> Result<Vec<Array>, QwenTrainingError> {
                 let logits = if shared_logits.is_some() {
                     xs[0].clone()
                 } else {
-                    self.logits(&xs[0]).map_err(mlx_err)?
+                    self.logits(&xs[0])?
                 };
                 let breakdown = mlx_grpo_surrogate_and_kl_loss_tensors(
                     &logits,
@@ -1910,8 +1910,7 @@ trait NativeSession {
                     turn.clip_eps_high,
                     turn.kl_beta as f32,
                     turn.group_token_denom,
-                )
-                .map_err(mlx_err)?;
+                )?;
                 Ok(vec![
                     breakdown.total_loss,
                     breakdown.policy_loss_sum,
@@ -2935,6 +2934,38 @@ fn forward_mlp_differentiable(
 // -------------------------------------------------------------------------------------------------
 // Geometry, base-model inspection, memory accounting, and byte-encoding helpers
 // -------------------------------------------------------------------------------------------------
+
+/// Execute `mlx_rs::transforms::fallible_vjp` while preserving any typed
+/// [`QwenTrainingError`] returned inside `f` instead of flattening it into
+/// `QwenTrainingError::Backend(Error::Mlx(_))`.
+pub(crate) fn fallible_vjp_preserve_error<F>(
+    f: F,
+    primals: &[Array],
+    cotangents: &[Array],
+) -> Result<(Vec<Array>, Vec<Array>), QwenTrainingError>
+where
+    F: Fn(&[Array]) -> Result<Vec<Array>, QwenTrainingError>,
+{
+    let stashed = std::cell::RefCell::new(None);
+    let result = fallible_vjp(
+        |xs: &[Array]| -> MlxResult<Vec<Array>> {
+            f(xs).map_err(|err| {
+                let exc = mlx_err(&err);
+                *stashed.borrow_mut() = Some(err);
+                exc
+            })
+        },
+        primals,
+        cotangents,
+    );
+    match result {
+        Ok(out) => Ok(out),
+        Err(exc) => match stashed.into_inner() {
+            Some(err) => Err(err),
+            None => Err(QwenTrainingError::Backend(Error::from(exc))),
+        },
+    }
+}
 
 fn mlx_err(e: impl std::fmt::Display) -> Exception {
     Exception::custom(e.to_string())
