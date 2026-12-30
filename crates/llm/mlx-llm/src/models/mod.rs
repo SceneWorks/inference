@@ -15,6 +15,7 @@ pub mod gemma4_vision;
 pub(crate) mod glimmer_vision;
 pub mod gpt_bigcode;
 pub mod llama;
+pub(crate) mod nemochonk;
 pub mod qwen25_vision;
 pub mod qwen35;
 pub mod qwen35_vision;

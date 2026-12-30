@@ -12154,7 +12154,7 @@ pub(crate) fn with_load_budget<R>(budget: u64, f: impl FnOnce() -> R) -> R {
 
 /// The operational budget load admission caps measured availability with
 /// ([`core_llm::operational_memory_override`]).
-fn load_memory_budget() -> CoreResult<Option<u64>> {
+pub(crate) fn load_memory_budget() -> CoreResult<Option<u64>> {
     #[cfg(test)]
     if let Some(budget) = LOAD_BUDGET.with(std::cell::Cell::get) {
         return Ok(Some(budget));
