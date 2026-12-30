@@ -125,6 +125,9 @@ pub(super) fn nvfp4_family_refusal(config: &Value) -> Option<String> {
         );
     }
     match Architecture::from_config(config) {
+        Ok(Architecture::NemoChonkNano) => Some(
+            "NemoChonk Nano requires its original MXFP4 experts and FP8 projection scales".into(),
+        ),
         Ok(Architecture::Glimmer) => Some("Glimmer requires a publisher-matched tier".into()),
         // Every architecture the provider dispatches decodes through `Qwen35Model` or `CausalLm`,
         // and both load NVFP4 projections.

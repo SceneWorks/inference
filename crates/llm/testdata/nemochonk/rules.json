@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "effort_on_omission": "high",
+  "exact": ["tokens", "image_ranges", "physical_shapes", "tool_order", "expert_ids", "sparse_membership", "greedy_id"],
+  "scalar": {
+    "routing_weight_atol": 0.000002,
+    "gdp_f32_atol": 0.000002,
+    "gdp_bf16_atol": 0.004,
+    "gdp_state_f32_atol": 0.00001
+  },
+  "learned": {
+    "mixer": {"max_relative_l2": 0.08, "min_cosine": 0.997},
+    "router": {"max_relative_l2": 0.05, "min_cosine": 0.998},
+    "weights": {"max_abs": 0.015},
+    "logits": {"max_relative_l2": 0.05, "min_cosine": 0.998, "max_abs": 1.0}
+  },
+  "publisher_cases": ["low", "high", "max", "history", "ordered", "parallel", "prefix_2047", "prefix_2048", "prefix_2049", "prefix_2050"]
+}

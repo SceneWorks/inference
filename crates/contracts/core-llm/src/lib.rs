@@ -83,6 +83,7 @@ pub mod minimax_h3_image_pe;
 pub mod model_config;
 pub mod modelopt;
 pub mod mtp_head;
+pub mod nemochonk;
 pub mod output;
 pub mod paging;
 pub mod prefix;
