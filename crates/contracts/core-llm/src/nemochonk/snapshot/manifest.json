@@ -1,0 +1,56 @@
+{
+  "repository": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+  "revision": "001e8a39c5a0559a4da5683056bcc5547f0a2a18",
+  "shards": [
+    {
+      "name": "consolidated-00001-of-00004.safetensors",
+      "size": 19998636842,
+      "sha256": "f7a6ffbcbe96242076b318ede8d13e9e38564722a32408d8518a8120ba25ba3e",
+      "header_size": 2132120,
+      "header_sha256": "294835d52c07ff0d6f98b59b47ed1b9a83899048ca2800d9830600a9b5b5b59c"
+    },
+    {
+      "name": "consolidated-00002-of-00004.safetensors",
+      "size": 19978548978,
+      "sha256": "6b7d762f3d42c0814af95b8072eeb80cf6fdf84bce5a11872cc76d8d7b5f156e",
+      "header_size": 2489560,
+      "header_sha256": "edb63be07468271b18bb98690ad589c74384faf588eaad40767ca3eea9059b8e"
+    },
+    {
+      "name": "consolidated-00003-of-00004.safetensors",
+      "size": 19998712196,
+      "sha256": "c223213ae9037270e62d21d140c9df7dea0811c7f7cd5586b2cb1eeb59e3e1c5",
+      "header_size": 1880672,
+      "header_sha256": "14e096243cf97296b75c08a84d4ebfdd1bb084d8282d7a1ee3b679182a3abdd6"
+    },
+    {
+      "name": "consolidated-00004-of-00004.safetensors",
+      "size": 3314684526,
+      "sha256": "259048d286b6ba23b26c9664336be73976a7d9f296ac975420152c9a26b5bf54",
+      "header_size": 228448,
+      "header_sha256": "4a2243e470db928bec741fd5b3a4eb62a53a5416ecf1a7b762ea4e0e2c75abd7"
+    }
+  ],
+  "sidecars": [
+    {
+      "name": "LICENSE.md",
+      "size": 3010,
+      "sha256": "6fe2ba6703c7530629e338d7e6cbb5e31a3bce8140872798fd75f21f2f70d38b"
+    },
+    {
+      "name": "consolidated.safetensors.index.json",
+      "size": 5169469,
+      "sha256": "9e0350894488e0523c593261ce9a952fb89ef2c8b086ad75cba7943c848bd36c"
+    },
+    {
+      "name": "params.json",
+      "size": 3908,
+      "sha256": "71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297"
+    },
+    {
+      "name": "tekken.json",
+      "size": 33528416,
+      "sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"
+    }
+  ]
+}
