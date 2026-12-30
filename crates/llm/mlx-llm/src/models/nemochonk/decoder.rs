@@ -11,6 +11,7 @@ use mlx_rs::{Array, Dtype, Stream};
 mod cache;
 mod delta;
 mod ff;
+pub(crate) mod prefix;
 mod sparse;
 pub(super) use ff::activation;
 mod trace;

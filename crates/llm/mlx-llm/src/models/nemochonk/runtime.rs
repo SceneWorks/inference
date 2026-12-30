@@ -13,6 +13,7 @@ use core_llm::{
 use mlx_rs::{ops::indexing::TryIndexOp, Array, Stream};
 
 use super::{
+    decoder::prefix::Prefixes,
     decoder::{admit_device, Cache, Decoder, TILE},
     vision::Tower,
     weights::Weights,
@@ -27,6 +28,7 @@ pub(crate) struct Runtime {
     decoder: Decoder,
     snapshot: Snapshot,
     fence: OwnedExecutionFence<Stream>,
+    prefixes: Prefixes,
 }
 
 impl Runtime {
@@ -46,14 +48,35 @@ impl Runtime {
             decoder,
             snapshot,
             fence,
+            prefixes: Prefixes::new(spec.prefix_cache_bytes.unwrap_or(0)),
         })
     }
 
-    pub(crate) fn session(&self) -> impl Session + '_ {
+    pub(crate) fn session_with_cache_limit(&self, max_new_prefix_bytes: u64) -> impl Session + '_ {
         Request {
             runtime: self,
             cache: None,
+            max_new_prefix_bytes,
         }
+    }
+
+    pub(crate) fn clear_prefix_cache(&self) {
+        self.prefixes.clear();
+    }
+
+    pub(crate) fn live_cache_bytes(&self) -> u64 {
+        self.prefixes.bytes()
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    pub(crate) fn decoder(&self) -> &Decoder {
+        &self.decoder
+    }
+
+    fn check_snapshot(&self) -> Result<()> {
+        self.snapshot
+            .ensure_unchanged()
+            .inspect_err(|_| self.clear_prefix_cache())
     }
 
     pub(crate) fn synchronize(&self) -> Result<()> {
@@ -84,6 +107,7 @@ impl Runtime {
 struct Request<'a> {
     runtime: &'a Runtime,
     cache: Option<Cache>,
+    max_new_prefix_bytes: u64,
 }
 
 impl Session for Request<'_> {
@@ -96,20 +120,32 @@ impl Session for Request<'_> {
                 "empty prompt or out-of-vocabulary Nano ID".into(),
             ));
         }
-        self.runtime.snapshot.ensure_unchanged()?;
+        self.runtime.check_snapshot()?;
         let images = image_inputs(prompt, &request.messages)?;
         self.runtime.begin()?;
         let _watch = watch_prefill(&request.cancel);
+        let prefixes = &self.runtime.prefixes;
+        let mut key = prefixes.key(prompt, &images, &request.cancel)?;
+        let restored = key.as_mut().and_then(|key| prefixes.restore(key));
+        let (mut cache, exact) = restored.unwrap_or_default();
+        request.cancel.check()?;
+        if let Some(logits) = exact {
+            self.runtime.check_snapshot()?;
+            return self.commit(cache, Ok(logits));
+        }
+        let reused = cache.len();
         report_generation_phase(GenerationPhase::Prefilling);
-        let mut cache = Cache::default();
         let result = (|| {
             let decoder = &self.runtime.decoder;
             let tower = Tower::load(decoder.weights());
             let mut active = None;
-            let mut inputs = images.iter().peekable();
-            for (part, ids) in prompt.ids.chunks(TILE).enumerate() {
+            let mut inputs = images
+                .iter()
+                .skip_while(|input| input.span.end <= reused)
+                .peekable();
+            for (part, ids) in prompt.ids[reused..].chunks(TILE).enumerate() {
                 check_prefill().map_err(to_core)?;
-                let offset = part * TILE;
+                let offset = reused + part * TILE;
                 let end = offset + ids.len();
                 let mut embeddings = decoder.embeddings(ids)?;
                 // An image can cross many tiles. Process it once, drop it as
@@ -136,7 +172,13 @@ impl Session for Request<'_> {
                 "missing final Nano prefill row".into(),
             ))
         })();
-        self.commit(cache, result)
+        let scores = self.runtime.settle(result)?;
+        self.runtime.check_snapshot()?;
+        request.cancel.check()?;
+        if let Some(key) = key {
+            prefixes.publish(key, &cache, &scores, self.max_new_prefix_bytes);
+        }
+        self.commit(cache, Ok(scores))
     }
 
     fn advance(&mut self, id: u32, cancel: &CancelFlag) -> Result<Vec<f32>> {
@@ -146,7 +188,7 @@ impl Session for Request<'_> {
         cancel.check()?;
         self.runtime.begin()?;
         let _watch = watch_prefill(cancel);
-        report_generation_phase(GenerationPhase::Generating);
+
         let result = (|| {
             let decoder = &self.runtime.decoder;
             let x = decoder.embeddings(&[id])?;
