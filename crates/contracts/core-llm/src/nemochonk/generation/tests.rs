@@ -103,3 +103,38 @@ fn incomplete_tool_group_and_cancel_do_not_execute_calls() {
     assert!(matches!(err, Error::Canceled));
     assert!(matches!(&events[..], [StreamEvent::Token { .. }]));
 }
+
+#[test]
+fn malformed_tool_closure_drops_group_and_reports_terminal_usage() {
+    let req = request(10);
+    let mut terminal = None;
+    let output = run(&req, &[TOOL_CALLS, EOS], &mut |event| {
+        if let StreamEvent::Done { usage, .. } = event {
+            terminal = Some(usage);
+        }
+    })
+    .unwrap();
+    assert_eq!(output.tool_completion, ToolCallCompletion::Incomplete);
+    assert!(output.output.tool_calls.is_empty());
+    assert_eq!(terminal, Some(output.output.usage));
+    assert_eq!(output.output.usage.generated_tokens, 2);
+}
+
+#[test]
+fn constrained_thought_cannot_open_tools_and_bypass_json() {
+    let mut req = request(5);
+    req.constraint = Some(crate::Constraint::Json);
+    let ids = [
+        THINK,
+        TOOL_CALLS,
+        SPECIAL_COUNT + b'{' as u32,
+        SPECIAL_COUNT + b'}' as u32,
+        EOS,
+    ];
+    let output = run(&req, &ids, &mut |_| {}).unwrap().output;
+    assert_eq!(output.text, "{}");
+    assert_eq!(output.policy_trace.unwrap().sampled_token_ids[1], END_THINK);
+    req.stop = vec!["}".into()];
+    let generator = Generator::new(byte_tokenizer(), "nano", "test");
+    assert!(matches!(generator.prompt(&req), Err(Error::Unsupported(_))));
+}

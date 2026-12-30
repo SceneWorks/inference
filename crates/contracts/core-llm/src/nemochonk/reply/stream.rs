@@ -53,6 +53,10 @@ impl<'a> Stream<'a> {
         result
     }
 
+    pub(crate) fn in_reasoning(&self) -> bool {
+        self.state == State::Thinking
+    }
+
     pub fn completion(&self) -> ToolCallCompletion {
         if matches!(self.state, State::Failed | State::Name | State::Arguments) {
             ToolCallCompletion::Incomplete
