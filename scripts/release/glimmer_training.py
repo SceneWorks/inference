@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 from scripts.ci import glimmer_native_training as native, glimmer_training_contract as contract
-from scripts.release import glimmer_qualification as gate
+from scripts.release import glimmer_qualification as gate, trainer_qualification as tq
 from scripts.release.glimmer_release import require
 
 MODES = {"numerical", "supervised", "grpo"}
+HISTORICAL_SCHEMA = tq.HISTORICAL_GLIMMER_TRAINING_SCHEMA
 
 
 def select(doc, serving):
@@ -30,7 +31,33 @@ def select(doc, serving):
 
 
 def verify_link(link, backend, mode, reference):
-    """Check one new training result against GitHub. Its own run has already graded it."""
+    """Check one historical training result against GitHub. Its own run has already graded it."""
     receipt = gate.artifact(link, {(gate.REAL, f'{native.NAME}-{link["source_sha"]}')}, "receipt.json")
-    gate.require_named(receipt, link, schema="glimmer-native-training-receipt-v2", accepted=True, reference_receipt_sha256=reference)
+    gate.require_named(receipt, link, schema=HISTORICAL_SCHEMA, accepted=True, reference_receipt_sha256=reference)
     require((receipt["request"]["backend"], receipt["request"]["mode"]) == (backend, mode), "swapped training proof")
+
+
+def is_historical_receipt(receipt):
+    """Old Glimmer training receipts remain historical and do not substitute for SW-F413 replayable evidence."""
+    return isinstance(receipt, dict) and receipt.get("schema") == HISTORICAL_SCHEMA
+
+
+def verify_replayable_evidence(bundle, backend, mode, *, expected_source_sha=None, changed_paths=None):
+    """Independently regrade new SW-F413 Glimmer trainer qualification evidence on CPU.
+
+    Refuses absent, tampered, stale or swapped evidence, failed learning controls and unsupported
+    fidelity claims. When `expected_source_sha` differs from the bundle's observed source, validates
+    relevant source differences so unaffected proofs can be reused without expiring.
+    """
+    require(backend in gate.BACKENDS and mode in MODES, "unknown Glimmer trainer backend or mode")
+    if is_historical_receipt(bundle):
+        raise ValueError("historical glimmer-native-training-receipt-v2 cannot satisfy new SW-F413 qualification")
+    grade = tq.require_regraded(
+        bundle,
+        expected_family="glimmer",
+        expected_backend=backend,
+        expected_objective=mode,
+    )
+    if expected_source_sha is not None:
+        return tq.validate_trial_branch_reuse(bundle, expected_source_sha, changed_paths=changed_paths)
+    return {"disposition": "fresh", "reusable": True, "grade": grade}
