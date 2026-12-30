@@ -7,6 +7,7 @@
 //! identically on host metadata and safetensors headers alone.
 
 pub mod glimmer;
+pub mod nemochonk;
 pub(crate) mod peft;
 pub(crate) mod qwen4;
 use peft::{Family, Geometry, Projection};
@@ -744,7 +745,10 @@ impl PeftLoraConfig {
     fn parse_raw(raw: &str, family: Option<Family>) -> Result<Self> {
         let value: Value = serde_json::from_str(raw)
             .map_err(|e| Error::Load(format!("adapter_config.json is not valid JSON: {e}")))?;
-        if family == Some(Family::Glimmer) || glimmer::origin(&value).is_some() {
+        if matches!(family, Some(Family::Glimmer | Family::NemoChonk))
+            || glimmer::origin(&value).is_some()
+            || nemochonk::origin(&value)
+        {
             peft::check_unique(raw)?;
         }
         Self::parse(&value, family)
@@ -794,7 +798,7 @@ impl PeftLoraConfig {
         declared_targets: &BTreeSet<(usize, P)>,
     ) -> Result<BTreeMap<(usize, P), (u32, f64)>> {
         self.resolve_overrides(use_regex, declared_targets, |layer, proj| {
-            Ok(peft::module_path(layer, proj.peft_suffix()))
+            Ok(proj.module_path(layer, proj.peft_suffix()))
         })
     }
 
@@ -810,6 +814,26 @@ impl PeftLoraConfig {
             return Err(Error::Load(
                 "adapter resolved zero target projections across base decoder layers".into(),
             ));
+        }
+        // Nano accepts only canonical full module paths and validates every
+        // override against target_modules before this point. A full expert map
+        // can contain 58,200 overrides. Resolve each by key instead of testing
+        // every expression against every declared matrix.
+        if P::EXACT_OVERRIDES {
+            return declared_targets
+                .iter()
+                .map(|&(layer, proj)| {
+                    let path = module_path(layer, proj)?;
+                    let key = path.strip_prefix("base_model.model.").unwrap_or(&path);
+                    let rank = self.rank_pattern.get(key).copied().unwrap_or(self.r);
+                    let alpha = self
+                        .alpha_pattern
+                        .get(key)
+                        .copied()
+                        .unwrap_or(self.lora_alpha);
+                    Ok(((layer, proj), (rank, alpha)))
+                })
+                .collect();
         }
         let rank_rules = if use_regex {
             peft::patterns(&self.rank_pattern_order)?
@@ -1013,13 +1037,22 @@ impl PeftLoraConfig {
         reject_non_empty_list_or_value("exclude_modules", true)?;
         let origin = glimmer::origin(root);
         let family = family.unwrap_or_else(|| {
-            if origin.is_some() {
+            if nemochonk::origin(root) {
+                Family::NemoChonk
+            } else if origin.is_some() {
                 Family::Glimmer
             } else {
                 Family::qwen(base_model_name_or_path == qwen4::BASE_MODEL)
             }
         });
-        let revision = if family == Family::Glimmer {
+        let revision = if family == Family::NemoChonk {
+            nemochonk::validate_config(root)?;
+            Some(crate::nemochonk::REVISION.to_owned())
+        } else if nemochonk::origin(root) {
+            return Err(Error::Load(
+                "NemoChonk adapter requires the pinned NemoChonk base".into(),
+            ));
+        } else if family == Family::Glimmer {
             Some(glimmer::validate_config(root)?.revision().to_owned())
         } else {
             if origin.is_some() {
@@ -1124,7 +1157,7 @@ impl PeftLoraConfig {
                 target_module_regex = Some(pattern.clone());
                 Vec::new()
             }
-            value if family.regex() => {
+            value if family.regex() || family == Family::NemoChonk => {
                 let names = peft::target_names(value, "target_modules")?;
                 if names.is_empty() && target_parameters.is_empty() {
                     return Err(Error::Load("adapter_config.json declares no target_modules or target_parameters".into()));
@@ -1971,7 +2004,10 @@ fn validate_against_geometry<G: Geometry>(
 ) -> Result<ValidatedLlmAdapter<G, G::Target>> {
     let (config_path, weights_path, peft_cfg, config_sha256) =
         adapter_metadata(&geometry, &base_config_sha256, adapter_spec)?;
-    let header = inspect_header(&weights_path, geometry.family() == Family::Glimmer)?;
+    let header = inspect_header(
+        &weights_path,
+        matches!(geometry.family(), Family::Glimmer | Family::NemoChonk),
+    )?;
     let (projections, total_weight_bytes) = resolve_projections(&geometry, &peft_cfg, &header)?;
     verify_base(&geometry, &peft_cfg, &base_config_sha256)?;
     let weights_sha256 = verified_digest(&weights_path, load)?;
@@ -2262,7 +2298,11 @@ fn parse_peft_tensor_key<G: Geometry>(
         "model.layers.",
     ];
 
-    let after_layers = PREFIXES
+    let prefixes = match geometry.family() {
+        Family::NemoChonk => &["base_model.model.layers."][..],
+        _ => PREFIXES,
+    };
+    let after_layers = prefixes
         .iter()
         .find_map(|prefix| key.strip_prefix(prefix))
         .ok_or_else(|| {
