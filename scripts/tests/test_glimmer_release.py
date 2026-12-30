@@ -792,6 +792,8 @@ class GlimmerReleaseTests(unittest.TestCase):
         # An over-limit native MLX Q8 + LoRA receipt cannot be advertised as native-fidelity.
         github = self.published()
         bf16_adapter = self.document["adapters"]["bf16"]["digest"]
+        github.document["older_mac_proofs"][-1] = github.component(
+            "adapter", ("mlx", "mlx_q8", gate.ORIGINAL, None, bf16_adapter), older=True, native_fidelity=False)
         for draft in (None, "bf16"):
             identity = ("mlx", "mlx_q8", gate.ORIGINAL, draft, bf16_adapter)
             entry = github.rows[identity]
@@ -839,6 +841,47 @@ class GlimmerReleaseTests(unittest.TestCase):
             rows["mlx", "mlx_q8", gate.ORIGINAL, None, None], fidelity_status=gate.REFERENCE_PARITY_ONLY)
         with self.assertRaisesRegex(ValueError, "unqualified Glimmer consumer on mlx"):
             release.consumer_rows(github.document, rows, trainers, "mlx")
+
+    def test_older_mac_mlx_q8_adapter_receipt_respects_fidelity_status(self):
+        github = self.published()
+        bf16_adapter = self.document["adapters"]["bf16"]["digest"]
+        identity = ("mlx", "mlx_q8", gate.ORIGINAL, None, bf16_adapter)
+        entry = github.rows[identity]
+
+        # Even if the regular component proof has native_fidelity=True, an older-Mac
+        # MLX Q8 adapter receipt with native_fidelity=False is refused under native-fidelity.
+        github.document["older_mac_proofs"][-1] = github.component(
+            "adapter", identity, older=True, native_fidelity=False)
+        with self.assertRaisesRegex(ValueError, "cannot claim native-fidelity"):
+            github.verify(self.document)
+
+        # Marking the row reference-parity-only requires both receipts to be non-native-fidelity.
+        entry["proofs"]["adapter"] = github.component("adapter", identity, native_fidelity=False)
+        entry["fidelity_status"] = gate.REFERENCE_PARITY_ONLY
+        github.verify(self.document)
+
+        # Upgrading the committed row to native-fidelity with only a new component receipt
+        # must still re-verify the unchanged older-Mac receipt and refuse it.
+        committed = deepcopy(github.document)
+        upgraded = deepcopy(committed)
+        upgraded_entry = next(
+            r for r in upgraded["qualifications"]
+            if (r["backend"], r["build"], r["mode"], r["draft"], r["adapter_digest"]) == identity
+        )
+        upgraded_entry["fidelity_status"] = gate.NATIVE_FIDELITY
+        upgraded_entry["proofs"]["adapter"] = github.component("adapter", identity, native_fidelity=True)
+        with self.assertRaisesRegex(ValueError, "cannot claim native-fidelity"):
+            github.verify(committed, upgraded)
+
+        # Replacing the older-Mac receipt with a native_fidelity=True receipt succeeds.
+        upgraded["older_mac_proofs"][-1] = github.component("adapter", identity, older=True, native_fidelity=True)
+        result, fetched = github.verify(committed, upgraded)
+        expected_ids = sorted([
+            upgraded_entry["proofs"]["adapter"]["artifact_id"],
+            upgraded["older_mac_proofs"][-1]["artifact_id"],
+        ])
+        self.assertEqual(sorted(result["verified_artifacts"]), expected_ids)
+        self.assertEqual(sorted(fetched), expected_ids)
 
 
 if __name__ == "__main__":

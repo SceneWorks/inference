@@ -468,7 +468,8 @@ def verify_link(kind, scope, link, builds, assistants, fidelity_status=None):
         component_receipt(link, scope, builds[scope[1]], assistants[scope[3]] if scope[3] else None,
                           fidelity_status=fidelity_status)
     elif kind == "older" and len(scope) == 5:
-        component_receipt(link, scope, builds[scope[1]], None, app_build.FULL_MODEL_ARCHITECTURE)
+        component_receipt(link, scope, builds[scope[1]], None, app_build.FULL_MODEL_ARCHITECTURE,
+                          fidelity_status=fidelity_status)
     elif kind == "older":
         native_receipt(link, scope, builds[scope[1]], app_build.FULL_MODEL_ARCHITECTURE)
     elif kind == "memory":
@@ -509,13 +510,16 @@ def verify_candidate(expected, path):
     require(same(proposed | empty, doc | empty), "candidate changed the sealed Glimmer inventory")
     rows, trainers, claims = validate(proposed, assistants)
     committed_rows, _, committed = validate(doc, assistants)
+    def has_fidelity_status(kind, scope):
+        return kind == "component" or (kind == "older" and len(scope) == 5)
     new = [claim for aid, claim in claims.items()
            if aid not in committed or not same(claim, committed[aid])
-           or (claim[0] == "component" and row_fidelity_status(rows[claim[1]]) != row_fidelity_status(committed_rows[claim[1]]))]
+           or (has_fidelity_status(claim[0], claim[1])
+               and row_fidelity_status(rows[claim[1]]) != row_fidelity_status(committed_rows[claim[1]]))]
     for claim in new:
         kind, scope, link = claim
         verify_link(kind, scope, link, builds, assistants,
-                    row_fidelity_status(rows[scope]) if kind == "component" else None)
+                    row_fidelity_status(rows[scope]) if has_fidelity_status(kind, scope) else None)
     require(repository_identity(expected) == source and path.read_bytes() == data,
             "candidate evidence or source changed during verification")
     return {"source": source, "candidate_sha256": hashlib.sha256(data).hexdigest(),

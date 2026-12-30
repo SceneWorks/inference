@@ -527,7 +527,11 @@ fn mlx_q8_adapter_reference_parity_is_distinct_from_native_fidelity() {
         );
         assert_eq!(
             require_reference_parity(DecodeBackend::Mlx, Mode::MlxQ8, draft, true).unwrap(),
-            FidelityStatus::ReferenceParityOnly
+            if cfg!(feature = "model-inference-proof") {
+                FidelityStatus::NativeFidelity
+            } else {
+                FidelityStatus::ReferenceParityOnly
+            }
         );
         if !cfg!(feature = "model-inference-proof") {
             let err = require(DecodeBackend::Mlx, Mode::MlxQ8, draft, true)
