@@ -31,6 +31,8 @@ pub enum Architecture {
     Llama,
     /// Muse Glimmer 1.5 uses local RoPE, global unrotated attention and a gated output.
     Glimmer,
+    /// Mistral's Nano hybrid uses GDP, sparse MQA and latent routed experts.
+    NemoChonkNano,
     /// Qwen3 family: adds per-head q/k RMSNorm in attention.
     Qwen3,
     /// Phi-3 family: the Llama decoder shape, but with a **packed** `qkv_proj` (q‖k‖v) and a packed
@@ -831,6 +833,13 @@ impl Architecture {
     /// `text_config`; dispatch reads that nested decoder's `architectures` / `model_type` when it
     /// names either, else the top level (sc-27255: the MLX rule, shared by both backends).
     pub fn from_config(v: &Value) -> Result<Self, ModelConfigError> {
+        // params.json has no HF model_type tag. A partial match must not
+        // fall through to the untagged Llama default.
+        if crate::nemochonk::Config::recognizes(v) {
+            crate::nemochonk::Config::from_value(v)
+                .map_err(|e| ModelConfigError::Config(e.to_string()))?;
+            return Ok(Architecture::NemoChonkNano);
+        }
         if crate::glimmer::Config::recognizes(v) {
             crate::glimmer::source::Package::parse(v)
                 .map_err(|e| ModelConfigError::Config(e.to_string()))?;
@@ -923,6 +932,7 @@ impl Architecture {
         match self {
             Architecture::Llama => "llama",
             Architecture::Glimmer => crate::glimmer::MODEL_TYPE,
+            Architecture::NemoChonkNano => crate::nemochonk::MODEL_TYPE,
             Architecture::Qwen3 => "qwen3",
             Architecture::Phi3 => "phi3",
             Architecture::Qwen2Moe => "qwen2_moe",
@@ -1303,6 +1313,21 @@ pub fn mrope_section(v: &Value) -> Option<[i32; 3]> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn nano_dispatch_requires_pinned_geometry() {
+        let mut params: Value =
+            serde_json::from_str(include_str!("nemochonk/config/params.json")).unwrap();
+        let family = Architecture::from_config(&params).unwrap();
+        assert_eq!(family, Architecture::NemoChonkNano);
+        assert_eq!(family.family(), crate::nemochonk::MODEL_TYPE);
+        assert!(!family.nests_text_config());
+        params["moe"]["num_experts_per_tok"] = 8.into();
+        assert!(matches!(
+            Architecture::from_config(&params),
+            Err(ModelConfigError::Config(_))
+        ));
+    }
 
     #[test]
     fn glimmer_dispatch_requires_the_full_schedule() {

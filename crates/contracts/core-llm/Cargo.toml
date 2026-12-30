@@ -19,6 +19,9 @@ thiserror = { workspace = true }
 # HF tokenizers (the same Rust core `transformers` wraps) — host-side text<->ids. `onig` only (no
 # http/progressbar): byte-level BPE needs just the regex. Builds tensor-free on Linux/Windows/Mac.
 tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+# Tekken encodes byte pieces as base64 with a publisher-specific pre-tokenizer.
+base64 = "0.13"
+fancy-regex = "0.17"
 # config.json / tokenizer.json parsing and the JSON-constraint cross-check. `preserve_order` keeps
 # tool-spec/tool-call argument key order insertion-faithful (matching transformers) through the
 # chat-template render and tool-call round-trip (story 7636).

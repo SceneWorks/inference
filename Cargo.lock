@@ -1406,6 +1406,8 @@ dependencies = [
 name = "core-llm"
 version = "0.0.0"
 dependencies = [
+ "base64",
+ "fancy-regex 0.17.0",
  "half",
  "libc",
  "minijinja",

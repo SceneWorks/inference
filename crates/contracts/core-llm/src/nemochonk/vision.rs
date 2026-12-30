@@ -101,7 +101,7 @@ pub fn prepare_image(rgb: &[u8], width: usize, height: usize) -> Result<Prepared
     let area = geometry.width * geometry.height;
     let mut pixels_chw = vec![0.0; 3 * area];
     if width == geometry.width && height == geometry.height {
-        for (i, pixel) in rgb.chunks_exact(3).enumerate() {
+        for (i, pixel) in rgb.as_chunks::<3>().0.iter().enumerate() {
             for channel in 0..3 {
                 pixels_chw[channel * width * height + i] = pixel[channel] as f32;
             }
@@ -131,7 +131,7 @@ fn resize_boxes(rgb: &[u8], width: usize, height: usize, out: ImageGeometry, chw
         for x in 0..out.width {
             let mut sum = [0f32; 3];
             for row in rows.chunks_exact(width * 3) {
-                for pixel in row[x * dx * 3..][..dx * 3].chunks_exact(3) {
+                for pixel in &row.as_chunks::<3>().0[x * dx..(x + 1) * dx] {
                     for channel in 0..3 {
                         sum[channel] += pixel[channel] as f32;
                     }
