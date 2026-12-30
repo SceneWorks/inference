@@ -1766,9 +1766,9 @@ fn grpo_math_handles_extreme_reward_scales_without_overflow_and_fails_closed_on_
         other => panic!("expected FlatReward with finite mean_reward, got {other:?}"),
     }
 
-    // Extreme ratio * advantage overflow fails closed instead of producing inf
+    // Extreme guarded ratio * advantage overflow fails closed instead of producing inf
     assert!(matches!(
-        clipped_surrogate_token_objective(-0.1, -500.0, 1e200, 0.2, 0.2).unwrap_err(),
+        clipped_surrogate_token_objective(-0.1, -500.0, 1e305, 0.2, 0.2).unwrap_err(),
         TrainingContractError::InvalidField { field, .. } if field == "surrogate"
     ));
 

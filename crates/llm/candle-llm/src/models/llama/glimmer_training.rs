@@ -260,6 +260,7 @@ pub(crate) struct Trainer {
     adapter_digest: Option<String>,
     metrics: Option<TrainingMetricsSnapshot>,
     last_clipped_grad_norm: f64,
+    last_numerical_guard_activations: GrpoNumericalGuardActivations,
     memory_estimate_device_bytes: u64,
     // A failed write to a device Var must never become a publishable step.
     usable: bool,
@@ -415,6 +416,7 @@ impl Trainer {
             adapter_digest,
             metrics,
             last_clipped_grad_norm: 0.,
+            last_numerical_guard_activations: GrpoNumericalGuardActivations::default(),
             memory_estimate_device_bytes: memory.total_device_bytes,
             usable: true,
             #[cfg(test)]
@@ -600,7 +602,7 @@ impl Trainer {
             }
             Ok(())
         })?;
-        self.update(
+        let metrics = self.update(
             &grads,
             progress,
             TrainingMetricsSnapshot {
@@ -610,7 +612,9 @@ impl Trainer {
                 grad_norm: 0.,
                 tokens_processed: tokens as u64,
             },
-        )
+        )?;
+        self.last_numerical_guard_activations = totals.numerical_guard_activations;
+        Ok(metrics)
     }
 }
 

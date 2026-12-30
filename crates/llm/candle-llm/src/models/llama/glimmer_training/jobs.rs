@@ -304,6 +304,7 @@ pub(super) fn run_grpo_update(
             rng: trainer.progress.rng.state(),
             frozen_base_digest_before: before,
             frozen_base_digest_after: after,
+            numerical_guard_activations: trainer.last_numerical_guard_activations,
         });
         Ok(report)
     })();

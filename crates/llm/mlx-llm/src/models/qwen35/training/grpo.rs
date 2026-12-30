@@ -12,10 +12,10 @@ use core_llm::training::{
     validate_grpo_job_spec, validate_grpo_resume_invariants, verify_resume_peft_binding,
     write_cancelled_resume_unique, write_committed_resume, CommittedResumeReceipt,
     GrpoGroupEligibility, GrpoGroupStepRecord, GrpoJobOptions, GrpoJobReport, GrpoJobStatus,
-    GrpoProvenanceAccumulator, GrpoProvenanceReport, GrpoResourceProvenance, NativeTrainingJobSpec,
-    PeftExportConfig, PeftExportReceipt, PolicyIdentity, PolicyResumeState, ResumeWriteInput,
-    RngResumeState, RolloutInterchangeBundle, TrainingContractError, TrainingMetricsSnapshot,
-    TrainingRngCursor, RESUME_OPTIMIZER_FILENAME,
+    GrpoNumericalGuardActivations, GrpoProvenanceAccumulator, GrpoProvenanceReport,
+    GrpoResourceProvenance, NativeTrainingJobSpec, PeftExportConfig, PeftExportReceipt,
+    PolicyIdentity, PolicyResumeState, ResumeWriteInput, RngResumeState, RolloutInterchangeBundle,
+    TrainingContractError, TrainingMetricsSnapshot, TrainingRngCursor, RESUME_OPTIMIZER_FILENAME,
 };
 use mlx_layers::exec_policy::MlxExecPolicy;
 use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
@@ -446,6 +446,7 @@ where
                     clipped_grad_norm: 0.0,
                     trainable_tokens: validated_bundle.trainable_token_count as u64,
                     rng_draw_counter: rng.draw_counter(),
+                    numerical_guard_activations: GrpoNumericalGuardActivations::default(),
                 });
                 continue;
             }
@@ -467,6 +468,7 @@ where
                 let mut policy_loss_sum = 0.0f64;
                 let mut kl_sum = 0.0f64;
                 let mut clipped_tokens = 0usize;
+                let mut numerical_guard_activations = GrpoNumericalGuardActivations::default();
 
                 let actions = bundle
                     .episodes
@@ -536,6 +538,8 @@ where
                         policy_loss_sum += turn_out.policy_loss_sum;
                         kl_sum += turn_out.kl_sum;
                         clipped_tokens = clipped_tokens.saturating_add(turn_out.clipped_tokens);
+                        numerical_guard_activations = numerical_guard_activations
+                            .saturating_add(turn_out.numerical_guard_activations);
                     }
                     accumulate_turn_grads(&mut accum_grads, grads)?;
                 }
@@ -624,6 +628,7 @@ where
                     clipped_grad_norm: opt_out.clipped_grad_norm,
                     trainable_tokens: group_trainable_tokens as u64,
                     rng_draw_counter: rng.draw_counter(),
+                    numerical_guard_activations,
                 });
 
                 let should_commit = (options.checkpoint_every_steps > 0
@@ -1511,6 +1516,667 @@ mod tests {
                 ),
                 Err(QwenTrainingError::InvalidBatch { .. })
             ));
+        });
+    }
+
+    #[test]
+    fn mlx_grpo_ac1_replay_cutoff_zero_support_refusal_masks_and_beta_zero() {
+        use super::super::MlxGrpoFilteredSupport;
+        use core_llm::training::{grpo_reference_group_loss_f64, processed_log_probs_f64};
+
+        on_cpu(|| {
+            // 1) Replay of [1, 0, -0.1] with k=2 assigns zero (-inf logprob) to token 2 and never
+            //    inserts token 2 into MlxGrpoFilteredSupport.
+            let row_k2 = [1.0f32, 0.0, -0.1];
+            let s_k2 = Sampling {
+                temperature: 1.0,
+                top_p: 1.0,
+                top_k: 2,
+                repetition_penalty: 1.0,
+                repetition_context: 0,
+                presence_penalty: 0.0,
+                presence_penalty_generated_only: true,
+            };
+            let sup_k2 = SamplingSupport::from_sampling(&s_k2, None);
+            let single_k2 = Array::from_slice(&row_k2, &[1, 1, 3]);
+            let plan_k2 =
+                MlxGrpoFilteredSupport::from_logits_and_support(&single_k2, &[2], &sup_k2)
+                    .unwrap()
+                    .expect("k=2 requires filtered plan");
+            assert_eq!(plan_k2.in_support, vec![false]);
+            let idx_c = contiguous(&plan_k2.indices).unwrap();
+            MlxExecPolicy::new().materialize(&idx_c).unwrap();
+            assert_eq!(idx_c.as_slice::<i32>(), &[0, 1]);
+
+            // Required zero-support action on current policy refuses with specific reason.
+            let err_cur = mlx_grpo_surrogate_and_kl_loss_tensors(
+                &single_k2,
+                &Array::from_slice(&[2i32], &[1, 1]),
+                &Array::from_slice(&[-1.0f32], &[1, 1]),
+                None,
+                &Array::from_slice(&[1.0f32], &[1, 1]),
+                &sup_k2,
+                Some(&plan_k2),
+                1.0,
+                0.2,
+                0.2,
+                0.0,
+                1.0,
+            )
+            .err()
+            .expect("required zero-support current action must be refused");
+            assert!(matches!(
+                err_cur,
+                QwenTrainingError::Contract(TrainingContractError::GrpoZeroSupportAction {
+                    ref distribution,
+                    step: 0,
+                    token_id: Some(2),
+                    ..
+                }) if distribution == "current"
+            ));
+
+            // 2) Different current vs reference supports, ties, masks, and unused reference at beta == 0.
+            let cur_row0 = [1.1f32, 1.0, -0.2, -1.5]; // k=2 keeps {0, 1}
+            let cur_row1 = [1.0f32, 1.0, 1.0, 0.5]; // tie: k=2 keeps {0, 1}, token 2 is zero-support
+            let cur_arr = Array::from_slice(&[cur_row0, cur_row1].concat(), &[1, 2, 4]);
+            let plan_cur =
+                MlxGrpoFilteredSupport::from_logits_and_support(&cur_arr, &[1, 2], &sup_k2)
+                    .unwrap()
+                    .expect("k=2 requires filtered plan");
+            assert_eq!(plan_cur.in_support, vec![true, false]);
+
+            let beh_lp0 =
+                processed_log_probs_f64(&cur_row0, &[], &s_k2, 0, None).unwrap()[1] as f32;
+            let tok_arr = Array::from_slice(&[1i32, 2], &[1, 2]);
+            let old_arr = Array::from_slice(&[beh_lp0, f32::NEG_INFINITY], &[1, 2]);
+            let ref_arr = Array::from_slice(&[f32::NEG_INFINITY, f32::NEG_INFINITY], &[1, 2]);
+            let mask_arr = Array::from_slice(&[1.0f32, 0.0], &[1, 2]);
+
+            // Required token 1 (mask=1) with zero-support reference refuses when kl_beta > 0.
+            let err_ref = mlx_grpo_surrogate_and_kl_loss_tensors(
+                &cur_arr,
+                &tok_arr,
+                &old_arr,
+                Some(&ref_arr),
+                &mask_arr,
+                &sup_k2,
+                Some(&plan_cur),
+                1.2,
+                0.2,
+                0.35,
+                0.05,
+                1.0,
+            )
+            .err()
+            .expect("required zero-support reference action must be refused when kl_beta > 0");
+            assert!(matches!(
+                err_ref,
+                QwenTrainingError::Contract(TrainingContractError::GrpoZeroSupportAction {
+                    ref distribution,
+                    step: 0,
+                    token_id: Some(1),
+                    ..
+                }) if distribution == "reference"
+            ));
+
+            // Unused reference at kl_beta == 0.0 does NOT block the eligible action, and masked-out
+            // zero-support step 1 produces exact 0.0 gradient without NaN inside fallible_vjp.
+            let (vals, grads) = fallible_vjp(
+                |xs: &[Array]| -> mlx_rs::error::Result<Vec<Array>> {
+                    let out = mlx_grpo_surrogate_and_kl_loss_tensors(
+                        &xs[0],
+                        &tok_arr,
+                        &old_arr,
+                        Some(&ref_arr),
+                        &mask_arr,
+                        &sup_k2,
+                        Some(&plan_cur),
+                        1.2,
+                        0.2,
+                        0.35,
+                        0.0,
+                        1.0,
+                    )
+                    .unwrap();
+                    Ok(vec![out.total_loss, out.policy_loss_sum, out.kl_sum])
+                },
+                std::slice::from_ref(&cur_arr),
+                &[
+                    Array::from_f32(1.0),
+                    Array::from_f32(0.0),
+                    Array::from_f32(0.0),
+                ],
+            )
+            .unwrap();
+            let grad_c = contiguous(&grads[0]).unwrap();
+            MlxExecPolicy::new()
+                .materialize_all([&vals[0], &vals[1], &vals[2], &grad_c])
+                .unwrap();
+            assert_eq!(vals[2].item::<f32>(), 0.0);
+            let scalar_ref = grpo_reference_group_loss_f64(
+                &[GrpoTurnReferenceInput {
+                    advantage: 1.2,
+                    current_logprobs: &[f64::from(beh_lp0), f64::NEG_INFINITY],
+                    behavior_logprobs: &[f64::from(beh_lp0), f64::NEG_INFINITY],
+                    ref_logprobs: Some(&[f64::NEG_INFINITY, f64::NEG_INFINITY]),
+                    sampled_action_mask: &[1, 0],
+                }],
+                &GrpoSpec {
+                    group_size: 2,
+                    clip_eps_low: 0.2,
+                    clip_eps_high: 0.35,
+                    kl_beta: 0.0,
+                    reward_std_eps: 1e-8,
+                    allow_budget_exhausted: false,
+                },
+            )
+            .unwrap();
+            assert!((f64::from(vals[1].item::<f32>()) - scalar_ref.policy_loss).abs() < 1e-5);
+            let g = grad_c.as_slice::<f32>();
+            assert!(g.iter().all(|v| v.is_finite()));
+            for &v in &g[4..8] {
+                assert_eq!(v, 0.0);
+            }
+            assert_eq!(g[2], 0.0);
+            assert_eq!(g[3], 0.0);
+        });
+    }
+
+    #[test]
+    fn mlx_grpo_zero_support_preserves_error_and_refuses_before_update_or_checkpoint() {
+        use super::super::{
+            fallible_vjp_preserve_error, glimmer, MlxGrpoFilteredSupport, NativeSession,
+            PeftTensorPayload, QwenLoraTargetPlan, QwenStepOutput, Tape,
+        };
+        use core_llm::training::{processed_log_probs_f64, ResolvedTrainingTarget};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        on_cpu(|| {
+            let s_k2 = Sampling {
+                temperature: 1.0,
+                top_p: 1.0,
+                top_k: 2,
+                repetition_penalty: 1.0,
+                repetition_context: 0,
+                presence_penalty: 0.0,
+                presence_penalty_generated_only: true,
+            };
+            let sup_k2 = SamplingSupport::from_sampling(&s_k2, None);
+            let row = [1.0f32, 0.0, -0.1];
+            let valid_lp0 = processed_log_probs_f64(&row, &[], &s_k2, 0, None).unwrap()[0] as f32;
+
+            // (a) Direct non-model test of `fallible_vjp_preserve_error`: must preserve the
+            // exact typed `GrpoZeroSupportAction` instead of flattening to `Backend(Error::Mlx)`.
+            let raw_logits = Array::from_slice(&row, &[1, 1, 3]);
+            let plan = MlxGrpoFilteredSupport::from_logits_and_support(&raw_logits, &[2], &sup_k2)
+                .unwrap()
+                .expect("k=2 requires filtered plan");
+            let tok_arr = Array::from_slice(&[2i32], &[1, 1]);
+            let old_arr = Array::from_slice(&[-1.0f32], &[1, 1]);
+            let mask_arr = Array::from_slice(&[1.0f32], &[1, 1]);
+            let vjp_err = fallible_vjp_preserve_error(
+                |xs: &[Array]| {
+                    let out = mlx_grpo_surrogate_and_kl_loss_tensors(
+                        &xs[0],
+                        &tok_arr,
+                        &old_arr,
+                        None,
+                        &mask_arr,
+                        &sup_k2,
+                        Some(&plan),
+                        1.0,
+                        0.2,
+                        0.2,
+                        0.0,
+                        1.0,
+                    )?;
+                    Ok(vec![out.total_loss])
+                },
+                std::slice::from_ref(&raw_logits),
+                &[Array::from_f32(1.0)],
+            )
+            .err()
+            .expect("required zero-support action must fail through fallible_vjp_preserve_error");
+            assert!(matches!(
+                vjp_err,
+                QwenTrainingError::Contract(TrainingContractError::GrpoZeroSupportAction {
+                    ref distribution,
+                    step: 0,
+                    token_id: Some(2),
+                    ..
+                }) if distribution == "current"
+            ));
+
+            // (b) Non-model `NativeSession` test through `run_session` + real `grpo_action_vjp`:
+            // episode 0 is in-support and produces grads, episode 1 has required zero-support
+            // token 2; `run_session` must refuse with `GrpoZeroSupportAction` BEFORE any
+            // optimizer update or checkpoint publication, and `glimmer::public_error` must
+            // classify it as `InvalidRequest` (not `Backend`).
+            let tmp = tempfile::tempdir().unwrap();
+            let lora = all_qwen4_lora_spec(2, 4.0);
+            let job = NativeTrainingJobSpec {
+                schema_version: NATIVE_TRAINING_JOB_SCHEMA_VERSION.to_string(),
+                job_id: "sw-7703-mlx-zero-support-refusal".to_string(),
+                objective: TrainingObjectiveKind::Grpo,
+                base: TrainingBaseSpec {
+                    family: TrainingBaseFamily::Qwen4Moe,
+                    repo_id: "proof/qwen4-zero-support".to_string(),
+                    revision: "rev-1".to_string(),
+                    config_sha256: QWEN4_OFFICIAL_BASE_CONFIG_SHA256.to_string(),
+                    build_dtype: "bf16".to_string(),
+                    proof_base: true,
+                },
+                lora: lora.clone(),
+                template: sample_template(),
+                dataset_digest: hex_sha('a'),
+                interchange_schema_version: ROLLOUT_INTERCHANGE_SCHEMA_VERSION.to_string(),
+                producer_revision: "sw-7703".to_string(),
+                optimizer: OptimizerSpec {
+                    lr: 1e-3,
+                    beta1: 0.9,
+                    beta2: 0.999,
+                    eps: 1e-8,
+                    weight_decay: 0.0,
+                    max_grad_norm: 1.0,
+                    grad_accum_steps: 1,
+                },
+                grpo: Some(GrpoSpec {
+                    group_size: 2,
+                    clip_eps_low: 0.2,
+                    clip_eps_high: 0.2,
+                    kl_beta: 0.0,
+                    reward_std_eps: 1e-8,
+                    allow_budget_exhausted: false,
+                }),
+                seed: 7703,
+                max_steps: 1,
+                max_seq_len: 16,
+                memory_budget_bytes: 1u64 << 30,
+            };
+            assert!(matches!(
+                glimmer::public_error(vjp_err, &job),
+                core_llm::Error::InvalidRequest(_)
+            ));
+
+            let target_plan = QwenLoraTargetPlan::from_targets(
+                TrainingBaseFamily::Qwen4Moe,
+                &lora,
+                (),
+                1,
+                vec![ResolvedTrainingTarget {
+                    layer: 0,
+                    projection: QwenLoraProjection::QWEN4[0],
+                    lora_a_key: "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight"
+                        .to_string(),
+                    lora_b_key: "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight"
+                        .to_string(),
+                    in_features: 2,
+                    out_features: 2,
+                    rank: 2,
+                    alpha: 4.0,
+                    packed_rank: 2,
+                    scale: 2.0,
+                    num_experts: 0,
+                }],
+            )
+            .unwrap();
+
+            struct MockZeroSupportSession {
+                targets: QwenLoraTargetPlan<QwenLoraProjection, ()>,
+                row: [f32; 3],
+                backward_calls: AtomicUsize,
+                write_adapter_calls: AtomicUsize,
+            }
+
+            impl NativeSession for MockZeroSupportSession {
+                type Target = QwenLoraProjection;
+                type Geometry = ();
+                fn targets(&self) -> &QwenLoraTargetPlan<Self::Target, Self::Geometry> {
+                    &self.targets
+                }
+                fn digest(&self) -> Result<String, QwenTrainingError> {
+                    Ok(hex_sha('d'))
+                }
+                fn logits(&self, h: &Array) -> crate::error::Result<Array> {
+                    Ok(h.clone())
+                }
+                fn vocab_size(&self) -> i32 {
+                    3
+                }
+                fn tail_chunk_tokens(&self) -> usize {
+                    4
+                }
+                fn stash(
+                    &self,
+                    ids: &[i32],
+                    _params: Option<&QwenLoraParams>,
+                ) -> Result<Tape, QwenTrainingError> {
+                    let mut flat = Vec::with_capacity(ids.len() * 3);
+                    for _ in 0..ids.len() {
+                        flat.extend_from_slice(&self.row);
+                    }
+                    let h = Array::from_slice(&flat, &[1, ids.len() as i32, 3]);
+                    Ok(Tape {
+                        saved: vec![h],
+                        cos: Array::from_f32(0.0),
+                        sin: Array::from_f32(0.0),
+                        lookup_rows: Vec::new(),
+                    })
+                }
+                fn backward(
+                    &self,
+                    _tape: Tape,
+                    params: &QwenLoraParams,
+                    _cotangent: Array,
+                ) -> Result<QwenLoraParams, QwenTrainingError> {
+                    self.backward_calls.fetch_add(1, Ordering::SeqCst);
+                    let mut grads = HashMap::with_capacity(params.len());
+                    for (k, v) in params {
+                        grads.insert(
+                            k.clone(),
+                            mlx_rs::ops::zeros_dtype(v.shape(), Dtype::Float32)?,
+                        );
+                    }
+                    Ok(grads)
+                }
+                fn microbatch(
+                    &self,
+                    _batch: &QwenTrainingBatch,
+                    _params: &QwenLoraParams,
+                ) -> Result<QwenStepOutput, QwenTrainingError> {
+                    unreachable!("GRPO test never calls supervised microbatch")
+                }
+                fn resume_params(
+                    &self,
+                    _dir: &Path,
+                    _digest: &str,
+                ) -> Result<QwenLoraParams, QwenTrainingError> {
+                    unreachable!("fresh GRPO test never resumes")
+                }
+                fn write_adapter(
+                    &self,
+                    _dir: &Path,
+                    _config: &PeftExportConfig,
+                    _payloads: &[PeftTensorPayload<Self::Target>],
+                ) -> Result<PeftExportReceipt, QwenTrainingError> {
+                    self.write_adapter_calls.fetch_add(1, Ordering::SeqCst);
+                    panic!("zero-support refusal must happen before checkpoint publication")
+                }
+            }
+
+            let session = MockZeroSupportSession {
+                targets: target_plan,
+                row,
+                backward_calls: AtomicUsize::new(0),
+                write_adapter_calls: AtomicUsize::new(0),
+            };
+            let task = DevWorksGrpoTaskSpec::tiny_byte_patch_task().to_task_identity();
+            let make_bundle = |policy: &PolicyIdentity| {
+                let make_episode =
+                    |idx: u32, episode_id: &str, sampled_tok: u32, beh_lp: f32, score: f64| {
+                        let prompt = vec![0u32];
+                        let sampled = vec![sampled_tok];
+                        let action_mask = build_action_mask(prompt.len(), sampled.len());
+                        RolloutEpisode {
+                            episode_id: episode_id.to_string(),
+                            attempt_id: format!("att-zero-support-{idx}"),
+                            group_id: "grp-zero-support".to_string(),
+                            retry_index: idx,
+                            task: task.clone(),
+                            policy: policy.clone(),
+                            turns: vec![RolloutTurn {
+                                turn_index: 0,
+                                context_epoch: 0,
+                                attempt_id: format!("att-zero-support-{idx}-t0"),
+                                policy_version: policy.policy_version.clone(),
+                                prompt_token_ids: prompt,
+                                sampled_token_ids: sampled,
+                                processed_logprobs: vec![beh_lp],
+                                sampling_support: sup_k2.clone(),
+                                action_mask,
+                                tool_receipts: Vec::new(),
+                                finish_reason: FinishReason::Stop,
+                            }],
+                            reward: RewardRecord {
+                                score,
+                                passed: score >= 0.5,
+                                grader_digest: task.grader_digest.clone(),
+                                evidence_digest: hex_sha(if idx == 0 { 'e' } else { 'f' }),
+                                reproducible: true,
+                                outcome_kind: EpisodeOutcomeKind::Completed,
+                            },
+                        }
+                    };
+                RolloutInterchangeBundle {
+                    schema_version: ROLLOUT_INTERCHANGE_SCHEMA_VERSION.to_string(),
+                    producer_repo: "SceneWorks/DevWorks".to_string(),
+                    producer_revision: job.producer_revision.clone(),
+                    dataset_manifest_digest: job.dataset_digest.clone(),
+                    fixture_digest: hex_sha('b'),
+                    split: DatasetSplitKind::Training,
+                    permissions: sample_permissions(),
+                    episodes: vec![
+                        make_episode(0, "ep-valid", 0, valid_lp0, 1.0),
+                        make_episode(1, "ep-zero-support", 2, -1.0, 0.0),
+                    ],
+                }
+            };
+
+            let init_policy = PolicyIdentity {
+                policy_version: "pol-v0".to_string(),
+                base_family: job.base.family,
+                base_model_repo: job.base.repo_id.clone(),
+                base_model_revision: job.base.revision.clone(),
+                base_config_sha256: job.base.config_sha256.clone(),
+                adapter_digest: None,
+                template: job.template.clone(),
+            };
+            let prebuilt_bundle = make_bundle(&init_policy);
+            let peft_dir = tmp.path().join("peft");
+            let resume_dir = tmp.path().join("resume");
+            let options = GrpoJobOptions {
+                peft_output_dir: peft_dir.clone(),
+                resume_output_dir: resume_dir.clone(),
+                resume_from: None,
+                checkpoint_every_steps: 1,
+                export_dtype: SafetensorsDType::F32,
+                cancel: TrainingCancelFlag::new(),
+                initial_policy_version: "pol-v0".to_string(),
+                permission_authority: approved_bundle_authority(&prebuilt_bundle),
+            };
+
+            let mut delivered = false;
+            let err = run_session(
+                &session,
+                &job,
+                &options,
+                1u64 << 20,
+                false,
+                None,
+                |policy, rng, _ordinal| {
+                    assert!(!delivered, "must not request a second group after refusal");
+                    delivered = true;
+                    let _ = rng.next_u64();
+                    Ok(Some(make_bundle(policy)))
+                },
+            )
+            .err()
+            .expect("required zero-support action in episode 1 must refuse the group");
+
+            assert!(matches!(
+                err,
+                QwenTrainingError::Contract(TrainingContractError::GrpoZeroSupportAction {
+                    ref distribution,
+                    step: 0,
+                    token_id: Some(2),
+                    ..
+                }) if distribution == "current"
+            ));
+            assert!(matches!(
+                glimmer::public_error(err, &job),
+                core_llm::Error::InvalidRequest(_)
+            ));
+            // Episode 0 ran backward, episode 1 refused in `grpo_action_vjp` before its backward,
+            // optimizer step, or checkpoint publication.
+            assert_eq!(session.backward_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(session.write_adapter_calls.load(Ordering::SeqCst), 0);
+            assert!(!peft_dir.exists());
+            assert!(!resume_dir.exists());
+        });
+    }
+
+    #[test]
+    fn mlx_grpo_ac2_guarded_contract_parity_at_and_beyond_plus_minus_20() {
+        use core_llm::training::{clipped_surrogate_token_objective, kl_penalty_approx_guarded};
+
+        on_cpu(|| {
+            let vocab = 3usize;
+            let z_seed = -0.43f32;
+            let z_exact = (0..512u32)
+                .map(|d| f32::from_bits(z_seed.to_bits() - d))
+                .find(|&z| {
+                    let lp = -(1.0f32 + z.exp()).ln();
+                    let old = lp - 20.0f32;
+                    f64::from(lp) - f64::from(old) == 20.0 && (lp - old) == 20.0f32
+                })
+                .expect("exact f32 z_exact");
+            let extreme_logits: Vec<f32> = vec![
+                -26.0, 0.0, 0.0, // row 0: cur - old = -25 (guard activates)
+                -20.0, 0.0,
+                -100.0, // row 1: cur_lp == -20.0f32 exact -> cur - old == -20.0 exact
+                0.0, z_exact, -100.0, // row 2: cur - old == +20.0 exact
+                0.0, z_exact, -100.0, // row 3: cur - old == +25.0 (guard activates)
+            ];
+            let support = SamplingSupport {
+                support_kind: SamplingSupportKind::FullSoftmax,
+                temperature: 1.0,
+                top_p: 1.0,
+                top_k: 0,
+                presence_penalty: 0.0,
+                presence_penalty_generated_only: true,
+                repetition_penalty: 1.0,
+                repetition_context: 0,
+                constraint_digest: None,
+            };
+            let ex_rows: Vec<&[f32]> = extreme_logits.chunks_exact(vocab).collect();
+            let ex_ids_u32 = [0u32, 0, 0, 0];
+            let ex_ids_i32 = [0i32, 0, 0, 0];
+            let ex_cur_f64 =
+                compute_grpo_reference_token_logprobs_f64(&ex_rows, &ex_ids_u32, &support).unwrap();
+            let ex_cur_f32: Vec<f32> = ex_cur_f64.iter().map(|&v| v as f32).collect();
+            assert_eq!(ex_cur_f32[1], -20.0f32);
+            let old_lps: Vec<f32> = vec![
+                ex_cur_f32[0] + 25.0,
+                0.0,
+                ex_cur_f32[2] - 20.0,
+                ex_cur_f32[3] - 25.0,
+            ];
+            let ref_lps = old_lps.clone();
+
+            let logits_arr = Array::from_slice(&extreme_logits, &[1, 4, vocab as i32]);
+            let tok_arr = Array::from_slice(&ex_ids_i32, &[1, 4]);
+            let old_arr = Array::from_slice(&old_lps, &[1, 4]);
+            let ref_arr = Array::from_slice(&ref_lps, &[1, 4]);
+            let mask_arr = Array::from_slice(&[1.0f32; 4], &[1, 4]);
+
+            let clip_lo = 0.2f64;
+            let clip_hi = 0.35f64;
+            let kl_beta = 0.05f64;
+            let denom = 4.0f64;
+
+            for &adv in &[-1.25f64, 1.5f64] {
+                let (vals, grads) = fallible_vjp(
+                    |xs: &[Array]| -> mlx_rs::error::Result<Vec<Array>> {
+                        let out = mlx_grpo_surrogate_and_kl_loss_tensors(
+                            &xs[0],
+                            &tok_arr,
+                            &old_arr,
+                            Some(&ref_arr),
+                            &mask_arr,
+                            &support,
+                            None,
+                            adv as f32,
+                            clip_lo as f32,
+                            clip_hi as f32,
+                            kl_beta as f32,
+                            denom as f32,
+                        )
+                        .unwrap();
+                        Ok(vec![
+                            out.total_loss,
+                            out.policy_loss_sum,
+                            out.kl_sum,
+                            out.clipped_count,
+                            out.log_ratio_guard_count,
+                            out.kl_guard_count,
+                        ])
+                    },
+                    std::slice::from_ref(&logits_arr),
+                    &[
+                        Array::from_f32(1.0),
+                        Array::from_f32(0.0),
+                        Array::from_f32(0.0),
+                        Array::from_f32(0.0),
+                        Array::from_f32(0.0),
+                        Array::from_f32(0.0),
+                    ],
+                )
+                .unwrap();
+                let grad_c = contiguous(&grads[0]).unwrap();
+                MlxExecPolicy::new()
+                    .materialize_all([
+                        &vals[0], &vals[1], &vals[2], &vals[3], &vals[4], &vals[5], &grad_c,
+                    ])
+                    .unwrap();
+                assert_eq!(vals[4].item::<f32>().round() as usize, 2);
+                assert_eq!(vals[5].item::<f32>().round() as usize, 2);
+
+                let got_grad = grad_c.as_slice::<f32>();
+                let mut exp_pol = 0.0;
+                let mut exp_kl = 0.0;
+                for i in 0..4 {
+                    let c = f64::from(ex_cur_f32[i]);
+                    let o = f64::from(old_lps[i]);
+                    let r = f64::from(ref_lps[i]);
+                    let tok =
+                        clipped_surrogate_token_objective(c, o, adv, clip_lo, clip_hi).unwrap();
+                    let kl = kl_penalty_approx_guarded(c, r).unwrap();
+                    exp_pol += tok.loss;
+                    exp_kl += kl.kl;
+
+                    let d_loss_d_cur = (tok.d_loss_d_current_logprob
+                        + kl_beta * kl.d_kl_d_current_logprob)
+                        / denom;
+                    let row = ex_rows[i];
+                    let max_z = row
+                        .iter()
+                        .copied()
+                        .map(f64::from)
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let exps: Vec<f64> =
+                        row.iter().map(|&z| (f64::from(z) - max_z).exp()).collect();
+                    let sum_e: f64 = exps.iter().sum();
+                    for v in 0..vocab {
+                        let p_v = exps[v] / sum_e;
+                        let indicator = if v == ex_ids_u32[i] as usize {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        let expected_g = d_loss_d_cur * (indicator - p_v);
+                        let actual_g = f64::from(got_grad[i * vocab + v]);
+                        let scale = expected_g.abs().max(1.0);
+                        assert!(
+                            (actual_g - expected_g).abs() <= 1e-4 * scale,
+                            "MLX guarded grad mismatch adv={adv} row={i} v={v}: got={actual_g}, expected={expected_g}"
+                        );
+                    }
+                }
+                let pol_scale = exp_pol.abs().max(1.0);
+                let kl_scale = exp_kl.abs().max(1.0);
+                assert!((f64::from(vals[1].item::<f32>()) - exp_pol).abs() <= 1e-5 * pol_scale);
+                assert!((f64::from(vals[2].item::<f32>()) - exp_kl).abs() <= 1e-5 * kl_scale);
+            }
         });
     }
 
