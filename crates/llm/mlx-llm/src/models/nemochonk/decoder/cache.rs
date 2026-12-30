@@ -63,7 +63,8 @@ impl Cache {
             live.extend([&layer.q, &layer.k, &layer.v, &layer.state]);
         }
         self.sparse.push_raw_arrays(&mut live);
-        mlx_layers::exec_policy::materialize_all(live).map_err(crate::Error::backend)
+        mlx_layers::exec_policy::materialize_all(live)?;
+        Ok(())
     }
 }
 
