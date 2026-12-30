@@ -138,3 +138,37 @@ fn constrained_thought_cannot_open_tools_and_bypass_json() {
     let generator = Generator::new(byte_tokenizer(), "nano", "test");
     assert!(matches!(generator.prompt(&req), Err(Error::Unsupported(_))));
 }
+
+#[test]
+fn broker_sees_exactly_one_event_per_policy_action_even_across_controls_and_held_back_stops() {
+    let mut req = request(8);
+    req.stop = vec!["abc".into()];
+    let mut ids = vec![THINK, SPECIAL_COUNT + b'a' as u32, END_THINK];
+    ids.extend(byte_tokenizer().encode("ab").unwrap());
+    ids.push(EOS);
+    let mut stream_ids = Vec::new();
+    let mut text = String::new();
+    let reply = run(&req, &ids, &mut |event| {
+        if let StreamEvent::Token {
+            id,
+            index,
+            channel,
+            text: part,
+        } = event
+        {
+            assert_eq!(index, stream_ids.len());
+            stream_ids.push(id);
+            if channel == Channel::Content {
+                text.push_str(&part);
+            }
+        }
+    })
+    .unwrap()
+    .output;
+    assert_eq!(text, "ab");
+    assert_eq!(reply.text, text);
+    assert_eq!(stream_ids, reply.policy_trace.unwrap().sampled_token_ids);
+    let decode = reply.decode.unwrap();
+    assert_eq!(decode.sampler, "host:processed-logits");
+    assert_eq!(decode.path, "reference");
+}
