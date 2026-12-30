@@ -4833,6 +4833,12 @@ impl CausalLm {
         self.cfg.architecture == Architecture::Glimmer
     }
 
+    /// Active kernel and tiling settings for Glimmer CUDA Q8 W8A16 diagnostics (SW-7711).
+    #[allow(dead_code)]
+    pub(crate) fn glimmer_w8a16_kernel_settings(&self) -> Option<GlimmerW8A16KernelSettings> {
+        glimmer_w8a16_kernel_settings_for(self.glimmer_mode(), self.decodes_waves_in_fixed_order())
+    }
+
     /// Next-token logits `[batch, vocab]` for one token per sequence of a wave whose sequence
     /// `i` starts at cache column `pads[i]`, through the products and attention of one-token
     /// decoding ([`Self::decodes_waves_in_fixed_order`]).
@@ -10569,4 +10575,72 @@ pub(crate) mod tests {
         assert_eq!(at(1, 5, 4), 0.0);
         assert_eq!(at(1, 5, 5), 0.0);
     }
+
+    #[test]
+    fn glimmer_w8a16_kernel_settings_describes_fixed_order_and_legacy_decode_paths() {
+        let fixed = glimmer_w8a16_kernel_settings_for(GlimmerMode::CandleQ8W8A16, true)
+            .expect("CandleQ8W8A16 should report kernel settings");
+        assert!(fixed.fixed_order_decode);
+        assert_eq!(fixed.prefill_projection, "cublas_bf16_w8a16");
+        assert_eq!(fixed.decode_projection, "block_gemv_fixed_order");
+        assert_eq!(fixed.decode_attention, "deterministic_in_place_kv");
+        assert_eq!(fixed.qk_norm_rope, "fused_glimmer_rms_rope");
+        assert!(!fixed.direct_softmax);
+        assert_eq!(fixed.prefill_chunk_size, 256);
+        assert_eq!(fixed.workspace_bytes, crate::device::W8A16_WORKSPACE_BYTES);
+
+        let legacy = glimmer_w8a16_kernel_settings_for(GlimmerMode::CandleQ8W8A16, false)
+            .expect("CandleQ8W8A16 legacy mode should report kernel settings");
+        assert!(!legacy.fixed_order_decode);
+        assert_eq!(legacy.decode_projection, "cublas");
+        assert_eq!(legacy.decode_attention, "standard_decode_attention");
+        assert_eq!(legacy.qk_norm_rope, "separate_rms_rope");
+        assert!(!legacy.direct_softmax);
+
+        assert!(glimmer_w8a16_kernel_settings_for(GlimmerMode::Bf16, true).is_none());
+    }
+}
+
+/// Active kernel and tiling descriptor captured by the Glimmer W8A16 window diagnostic (SW-7711).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GlimmerW8A16KernelSettings {
+    pub(crate) fixed_order_decode: bool,
+    pub(crate) prefill_projection: &'static str,
+    pub(crate) decode_projection: &'static str,
+    pub(crate) decode_attention: &'static str,
+    pub(crate) qk_norm_rope: &'static str,
+    pub(crate) direct_softmax: bool,
+    pub(crate) prefill_chunk_size: usize,
+    pub(crate) workspace_bytes: usize,
+}
+
+pub(crate) fn glimmer_w8a16_kernel_settings_for(
+    mode: GlimmerMode,
+    fixed_order_decode: bool,
+) -> Option<GlimmerW8A16KernelSettings> {
+    if mode != GlimmerMode::CandleQ8W8A16 {
+        return None;
+    }
+    Some(GlimmerW8A16KernelSettings {
+        fixed_order_decode,
+        prefill_projection: "cublas_bf16_w8a16",
+        decode_projection: if fixed_order_decode {
+            "block_gemv_fixed_order"
+        } else {
+            "cublas"
+        },
+        decode_attention: if fixed_order_decode {
+            "deterministic_in_place_kv"
+        } else {
+            "standard_decode_attention"
+        },
+        qk_norm_rope: if fixed_order_decode {
+            "fused_glimmer_rms_rope"
+        } else {
+            "separate_rms_rope"
+        },
+        direct_softmax: crate::primitives::attention::glimmer_text_direct_softmax(mode),
+        prefill_chunk_size: 256,
+        workspace_bytes: crate::device::W8A16_WORKSPACE_BYTES,
+    })
 }

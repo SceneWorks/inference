@@ -1302,8 +1302,19 @@ pub(super) fn run(selection: &str) {
         });
         #[cfg(feature = "model-inference-proof")]
         if window {
+            let ks = model.glimmer_w8a16_kernel_settings().unwrap();
             runtime["window_extra_bytes"] = json!(extra);
             runtime["workspace_bytes"] = json!(crate::device::W8A16_WORKSPACE_BYTES);
+            runtime["kernel_settings"] = json!({
+                "fixed_order_decode": ks.fixed_order_decode,
+                "prefill_projection": ks.prefill_projection,
+                "decode_projection": ks.decode_projection,
+                "decode_attention": ks.decode_attention,
+                "qk_norm_rope": ks.qk_norm_rope,
+                "direct_softmax": ks.direct_softmax,
+                "prefill_chunk_size": ks.prefill_chunk_size,
+                "workspace_bytes": ks.workspace_bytes,
+            });
         }
         if same_input_diagnostic {
             provider
