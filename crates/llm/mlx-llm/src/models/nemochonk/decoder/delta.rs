@@ -24,6 +24,14 @@ fn l2(x: &Array) -> Result<Array> {
     Ok(multiply(f, scale)?)
 }
 
+// The publisher stores each head's three innovations contiguously. The
+// recurrence updates all heads at once per innovation, then advances time.
+fn expand_steps(x: &Array, tokens: i32, width: i32) -> Result<Array> {
+    Ok(x.reshape(&[tokens, HEADS, STEPS, width])?
+        .swap_axes(1, 2)?
+        .reshape(&[1, tokens * STEPS, HEADS, width])?)
+}
+
 impl Block<'_> {
     fn fir(&self, x: &Array, name: &str, prior: Option<&Array>) -> Result<(Array, Array)> {
         let projected = self
@@ -56,15 +64,10 @@ impl Block<'_> {
         let (v, vt) = self.fir(x, "v", previous.map(|p| &p.v))?;
         let query = l2(&q.reshape(&[t, HEADS, K])?)?;
         let scaled = multiply(&query, Array::from_f32(1. / (K as f32).sqrt()))?;
-        let keys = l2(&k.reshape(&[1, t * STEPS, HEADS, K])?)?;
-        let values = v
-            .reshape(&[1, t * STEPS, HEADS, V])?
-            .as_dtype(Dtype::Float32)?;
-        let rate = sigmoid(self.linear("w_beta", x)?.as_dtype(Dtype::Float32)?)?.reshape(&[
-            1,
-            t * STEPS,
-            HEADS,
-        ])?;
+        let keys = l2(&expand_steps(&k, t, K)?)?;
+        let values = expand_steps(&v, t, V)?.as_dtype(Dtype::Float32)?;
+        let beta = self.linear("w_beta", x)?.as_dtype(Dtype::Float32)?;
+        let rate = sigmoid(&expand_steps(&beta, t, 1)?.reshape(&[1, t * STEPS, HEADS])?)?;
         let decay = compute_g(
             &self.linear("w_decay", x)?.as_dtype(Dtype::Float32)?,
             self.get("decay.A_log")?,

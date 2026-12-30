@@ -150,6 +150,13 @@ impl Capture {
             );
             weights
         };
+        // Preserve per-tap drift when an earlier hard gate (such as an expert
+        // ID) aborts the proof. Only scalar errors leave the process.
+        let mut drift = json!({});
+        for key in ["gdp_first", "gdp_last", "sparse", "router", "logits"] {
+            drift[key] = json!(distance(&expected[key], &actual[key], key));
+        }
+        println!("NEMOCHONK_DRIFT {mode}/{name} {drift}");
         let request = ranked(actual);
         let target = ranked(&expected);
         assert_eq!(
@@ -214,7 +221,7 @@ fn argmax(values: &[f32]) -> usize {
     (1..values.len()).fold(0, |i, j| if values[j] > values[i] { j } else { i })
 }
 
-fn measure(reference: &[f32], actual: &[f32], rule: &Value, key: &str) -> Value {
+fn distance(reference: &[f32], actual: &[f32], key: &str) -> (f64, f64, f64) {
     assert_eq!(reference.len(), actual.len());
     let (mut a, mut b, mut dot, mut delta, mut max_abs) = (0., 0., 0., 0., 0f64);
     for (&x, &y) in reference.iter().zip(actual) {
@@ -234,6 +241,11 @@ fn measure(reference: &[f32], actual: &[f32], rule: &Value, key: &str) -> Value 
     } else {
         ((delta / a).sqrt(), dot / (a * b).sqrt())
     };
+    (relative, cosine, max_abs)
+}
+
+fn measure(reference: &[f32], actual: &[f32], rule: &Value, key: &str) -> Value {
+    let (relative, cosine, max_abs) = distance(reference, actual, key);
     assert!(
         relative <= rule["max_relative_l2"].as_f64().unwrap()
             && cosine >= rule["min_cosine"].as_f64().unwrap()
