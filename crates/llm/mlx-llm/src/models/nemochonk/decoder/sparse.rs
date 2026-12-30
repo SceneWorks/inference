@@ -132,7 +132,7 @@ impl Block<'_> {
                 AttentionOp::attend_gathered_rows(&q, &kt, &vt, &invalid, 1. / (D as f32).sqrt())?
                     .reshape(&[n, H * D])?;
             // Release scores, gathered rows and sort workspace before the next tile.
-            mlx_layers::exec_policy::materialize(&mixed).map_err(crate::Error::backend)?;
+            mlx_layers::exec_policy::materialize(&mixed)?;
             outputs.push(mixed);
             start = end;
         }
