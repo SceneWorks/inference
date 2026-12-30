@@ -16,7 +16,9 @@ class NativeEvidence(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, NEMOCHONK_REFERENCE_DIR="publisher"))
         self.pin = native.PIN
         self.metrics = dict(backend="mlx", source_sha=self.source, reference_sha256=self.pin["reference_sha256"],
-                            load_ms=10, resident_bytes=1000, long=dict(prompt_tokens=16384, generated_tokens=2,
+                            load_ms=10, resident_bytes=1000, load_peak_bytes=1200, peak_bytes=1600,
+                            prior_service_peak_bytes=1250, long=dict(prompt_tokens=16384, generated_tokens=2,
+                            reserved_tokens=64, peak_bytes=1600,
                             prefill_ms=60, decode_ms=15, wall_ms=90))
         self.inputs = [dict(name="probe", ids=[1, 2, 3])]
         self.enterContext(patch.object(native.proof, "frozen_cases", return_value=self.inputs))
@@ -44,6 +46,17 @@ class NativeEvidence(unittest.TestCase):
             self.assertEqual(invocation.kwargs["native_source_sha"], self.source)
             self.assertEqual(invocation.kwargs["reference_source_sha"], self.pin["source_sha"])
             self.assertEqual(invocation.kwargs["reference_sha256"], self.pin["reference_sha256"])
+
+    def test_requires_each_peak_window_and_reserved_generation(self):
+        native.seal(self.root, "mlx", self.source)
+        for key in ("load_peak_bytes", "prior_service_peak_bytes", "peak_bytes"):
+            with patch.dict(self.metrics, {key: None}), self.assertRaises(ValueError):
+                self.verify()
+        for key, invalid in (("peak_bytes", 0), ("reserved_tokens", 1),
+                             ("peak_bytes", 1700), ("prompt_tokens", 16383)):
+            with patch.dict(self.metrics["long"], {key: invalid}), self.assertRaises(ValueError):
+                self.verify()
+        self.assertFalse(self.compare.called)
 
     def test_does_not_issue_receipts_for_substitution_or_wrong_width(self):
         bad = self.root / "prefill" / "rows.f32le"

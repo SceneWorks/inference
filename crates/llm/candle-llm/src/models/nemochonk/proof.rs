@@ -31,6 +31,12 @@ fn native_publisher_parity() {
     let device = crate::device::select_device().unwrap();
     assert!(device.is_cuda());
     let budget = crate::provider::nano_headroom(&device).unwrap();
+    // The workflow isolates one UUID, which becomes logical device zero.
+    // Follow the current pool even if the runner installed a capped pool.
+    let pool = candle_quant_kernels::cuda_mempool::MemPool::device_current(0)
+        .expect("current CUDA allocation pool");
+    device.synchronize().unwrap();
+    assert!(pool.reset_used_high_water());
     common::run(
         &snapshot,
         capture,
@@ -42,7 +48,13 @@ fn native_publisher_parity() {
                 .last_reused
                 .load(std::sync::atomic::Ordering::Relaxed)
         },
-        || None,
+        || {
+            device.synchronize().unwrap();
+            let bytes = pool.used_high().expect("CUDA live allocation peak");
+            // Preserve the continuous reserved watermark used by admission.
+            assert!(pool.reset_used_high_water());
+            bytes
+        },
     );
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::nemochonk::proof::native_publisher_parity");
 }

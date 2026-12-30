@@ -37,7 +37,11 @@ fn native_publisher_parity() {
                 .last_reused
                 .load(std::sync::atomic::Ordering::Relaxed)
         },
-        || Some(mlx_rs::memory::get_peak_memory() as u64),
+        || {
+            let bytes = mlx_rs::memory::get_peak_memory() as u64;
+            mlx_rs::memory::reset_peak_memory();
+            bytes
+        },
     );
     crate::model_inference_device::record_model_inference_device();
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::nemochonk::proof::native_publisher_parity");
