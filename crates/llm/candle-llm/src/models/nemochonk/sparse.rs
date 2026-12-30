@@ -1,7 +1,7 @@
 //! Content-indexed causal MQA. Only the unrotated block-rounded rows persist.
 //! Rank in bounded tiles and gather each retained row once per query (not head).
 use candle_core::{DType, Result, Tensor, D};
-use candle_nn::ops::softmax_last_dim;
+use candle_layers::attention::AttentionOp;
 use core_llm::nemochonk::{HEAD_DIM, INDEX_HEADS, INDEX_HEAD_DIM, INDEX_TOP_K, NUM_HEADS};
 
 use super::{bf16, check_cancel, fp32, weights::e4m3, Weights};
@@ -150,17 +150,13 @@ fn attend(
                 .index_select(&positions, 0)?
                 .reshape((rows, count, HEAD_DIM))
         };
-        let q = fp32(&query.narrow(0, start, rows)?)?;
-        let keys = fp32(&take(&cache.keys)?)?.transpose(1, 2)?.contiguous()?;
-        let scores = q
-            .matmul(&keys)?
-            .affine((HEAD_DIM as f64).sqrt().recip(), 0.)?;
-        let mask = future
-            .narrow(0, start, rows)?
-            .unsqueeze(1)?
-            .broadcast_as(scores.shape())?;
-        let probabilities = bf16(&softmax_last_dim(&mask_future(&scores, &mask)?)?)?;
-        output.push(probabilities.matmul(&take(&cache.values)?)?);
+        output.push(AttentionOp::attend_gathered_rows(
+            &query.narrow(0, start, rows)?,
+            &take(&cache.keys)?,
+            &take(&cache.values)?,
+            &future.narrow(0, start, rows)?,
+            (HEAD_DIM as f64).sqrt().recip(),
+        )?);
     }
     Tensor::cat(&output, 0)?.flatten_from(1)
 }
