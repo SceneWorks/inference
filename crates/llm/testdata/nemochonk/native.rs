@@ -38,12 +38,13 @@ pub(super) struct Capture {
     reference: Value,
     rules: Value,
     receipt: String,
+    source: String,
     bytes: Vec<u8>,
     digest: String,
 }
 
 impl Capture {
-    pub(super) fn read(root: &Path, pin: &str, receipt: &str) -> Self {
+    pub(super) fn read(root: &Path, pin: &str, receipt: &str, source: String) -> Self {
         let paths = [root.join("reference.json"), root.join("rows.f32le")];
         let metadata = std::fs::read(&paths[0]).expect("sealed native parity receipt");
         assert_eq!(sha(&metadata), pin, "publisher capture changed");
@@ -93,6 +94,7 @@ impl Capture {
             bytes,
             digest: pin.into(),
             receipt: receipt.into(),
+            source,
         }
     }
 
@@ -380,6 +382,71 @@ fn compare_all<R: Native>(
     }
 }
 
+fn prefix_turn<S: Native>(
+    engine: &S,
+    tokens: &[u32],
+    request: &TextLlmRequest,
+) -> (Vec<f32>, Vec<f32>) {
+    use nano::generation::Session;
+    let mut session = engine.session(1 << 30);
+    let prompt = Prompt {
+        ids: tokens.to_vec(),
+        images: Vec::new(),
+    };
+    let logits = session.prefill(&prompt, request).unwrap();
+    assert_eq!(logits.len(), VOCAB_SIZE);
+    assert!(logits.iter().all(|x| x.is_finite()));
+    let id = argmax(&logits);
+    let step = session.advance(id as u32, &request.cancel).unwrap();
+    engine.synchronize().unwrap();
+    (logits, step)
+}
+
+fn verify_session_restore<S: Native>(
+    engine: &S,
+    oracle: &Capture,
+    restored: impl Fn() -> usize,
+) -> Value {
+    let reference = oracle.reference["cases"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    let ids: Vec<u32> = serde_json::from_value(reference["ids"].clone()).unwrap();
+    let boundary = ids.len() - 1;
+    assert!(boundary > nano::INDEX_TOP_K);
+    let request = greedy("Published continuation", 2);
+    engine.clear();
+    assert_eq!(engine.cache_bytes(), 0);
+    let cold = prefix_turn(engine, &ids, &request);
+    assert_eq!(restored(), 0);
+    engine.clear();
+    let _ = prefix_turn(engine, &ids[..boundary], &request);
+    assert_eq!(restored(), 0);
+    let checked = engine.cache_bytes();
+    assert!(checked > 0);
+    let extension = prefix_turn(engine, &ids, &request);
+    assert_eq!(restored(), boundary);
+    let exact = prefix_turn(engine, &ids, &request);
+    assert_eq!(restored(), ids.len());
+    let limits = &oracle.rules["learned"]["logits"];
+    let mut evidence =
+        json!({"restored_tokens":boundary,"exact_tokens":ids.len(),"checkpoint_bytes":checked});
+    for (label, actual) in [("extension", extension), ("exact", exact)] {
+        for (phase, expected, observed) in [
+            ("prefill", &cold.0, &actual.0),
+            ("advance", &cold.1, &actual.1),
+        ] {
+            assert_eq!(argmax(expected), argmax(observed), "{label} {phase}");
+            evidence[label][phase] = measure(expected, observed, limits, phase);
+        }
+    }
+    engine.clear();
+    assert_eq!(engine.cache_bytes(), 0);
+    println!("NEMOCHONK_PROOF {evidence}");
+    evidence
+}
+
 fn greedy(message: &str, limit: u32) -> TextLlmRequest {
     let mut req = TextLlmRequest::new(vec![Message::user(message)], limit);
     req.sampling = Sampling::greedy();
@@ -490,36 +557,68 @@ fn exercise(model: &dyn TextLlm, tokenizer: &Tekken) -> Value {
         json!({"answer":7})
     );
 
-    // Construct a real continuation from only the calls produced by the native model.
-    let mut tools = greedy(
-        "Call lookup for Paris only. Do not guess the code or say anything else.",
-        384,
-    );
-    tools.tools.push(core_llm::ToolSpec::new(
-        "lookup","Returns the current code for a city.",
-        json!({"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false})
-    ));
-    let reply = model
-        .generate_with_strict_tool_completion(&tools, &mut |_| {})
-        .unwrap();
-    assert_eq!(
-        reply.tool_completion,
-        core_llm::ToolCallCompletion::Complete
-    );
-    let output = reply.output;
-    assert_eq!(output.tool_calls.len(), 1);
-    let call = &output.tool_calls[0];
-    assert_eq!(call.name, "lookup");
-    assert_eq!(call.arguments["city"], "Paris");
-    let mut assistant = Message::assistant(output.text).with_tool_calls(output.tool_calls);
-    assistant.thinking = output.thinking;
-    tools.messages.extend([
-        assistant,
-        Message::text(core_llm::Role::Tool, "Current code: 6149"),
-        Message::user("What was the code? Give only its four digits."),
-    ]);
-    let answer = stream(model, &tools);
-    assert_eq!(answer.text.trim(), "6149");
+    for cities in [
+        vec![("Paris", "6149")],
+        vec![("Paris", "6149"), ("Lima", "8273")],
+    ] {
+        let locations = cities
+            .iter()
+            .map(|&(place, _)| place)
+            .collect::<Vec<_>>()
+            .join(" and ");
+        let mut tools = greedy(&format!("Call lookup once per city for {locations}. Issue all calls now in a single parallel group, in the order listed. Do not guess the codes or say anything else."), 384);
+        tools.capture_policy_trace = true;
+        tools.tools.push(core_llm::ToolSpec::new(
+            "lookup","Returns the current code for one city.",
+            json!({"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false})
+        ));
+        let result = model
+            .generate_with_strict_tool_completion(&tools, &mut |_| {})
+            .unwrap();
+        assert_eq!(
+            result.tool_completion,
+            core_llm::ToolCallCompletion::Complete
+        );
+        let output = result.output;
+        let sampled = &output.policy_trace.as_ref().unwrap().sampled_token_ids;
+        let parsed = nano::reply::parse(tokenizer, sampled, &tools.tools).unwrap();
+        assert_eq!(parsed.tool_calls, output.tool_calls);
+        assert_eq!(parsed.tool_calls.len(), cities.len());
+        let calls: Vec<_> = parsed.call_ids.iter().map(String::as_str).collect();
+        assert_eq!(calls.len(), cities.len());
+        let mut assistant = Message::assistant(output.text).with_tool_calls(output.tool_calls);
+        assistant.thinking = output.thinking;
+        tools.messages.push(assistant);
+        let mut results = Vec::new();
+        for ((city, code), (id, call)) in cities
+            .iter()
+            .zip(calls.iter().zip(&parsed.tool_calls))
+            .rev()
+        {
+            assert_eq!(call.name, "lookup");
+            assert_eq!(call.arguments["city"], *city);
+            results.push(*id);
+            tools.messages.push(Message::text(
+                core_llm::Role::Tool,
+                format!("Current code for {city}: {code}"),
+            ));
+        }
+        tools.messages.push(Message::user(
+            "Give only the codes in the order I asked for them, digits only, one code per line.",
+        ));
+        let ordered =
+            nano::chat::render_with_call_ids(tokenizer, &tools, &calls, &results).unwrap();
+        // The serving request has no ID fields, so discharge each real
+        // transport ID into declaration order before calling the provider.
+        let first_result = tools.messages.len() - 1 - cities.len();
+        tools.messages[first_result..first_result + cities.len()].reverse();
+        let canonical = nano::chat::render(tokenizer, &tools).unwrap();
+        assert_eq!(canonical, ordered);
+        let output = stream(model, &tools);
+        let expected: Vec<_> = cities.iter().map(|&(_, code)| code).collect();
+        assert_eq!(output.text.split_whitespace().collect::<Vec<_>>(), expected);
+    }
+
     let mut long = greedy("", 64);
     let mut text = String::new();
     for i in 0..1024 {
@@ -547,15 +646,19 @@ fn exercise(model: &dyn TextLlm, tokenizer: &Tekken) -> Value {
 }
 
 pub(super) fn run<R: Native + 'static>(
-    backend: &str,
     snapshot: &str,
     oracle: Capture,
-    source: String,
     headroom: u64,
     build: impl FnOnce(nano::snapshot::Snapshot, &LoadSpec) -> core_llm::Result<R>,
     trace: impl FnMut(&R, &Prompt, &TextLlmRequest, &[usize], bool) -> Rows,
+    restored: impl Fn(&R) -> usize,
     peak: impl Fn() -> Option<u64>,
 ) {
+    let source = &oracle.source;
+    let backend = match R::BACKEND {
+        nano::memory::Backend::Mlx => "mlx",
+        nano::memory::Backend::Cuda => "candle-cuda",
+    };
     let directory = std::env::var_os("MODEL_PROOF_OUTPUT_DIR").expect("proof output");
     let output = Path::new(&directory);
     std::fs::create_dir_all(output).unwrap();
@@ -581,8 +684,9 @@ pub(super) fn run<R: Native + 'static>(
             metrics["resident_bytes"] = json!(bytes);
             metrics["load_peak_bytes"] = json!(peak());
             compare_all(
-                &runtime, &oracle, &tokenizer, output, backend, &source, trace,
+                &runtime, &oracle, &tokenizer, output, backend, source, trace,
             );
+            metrics["prefix"] = verify_session_restore(&runtime, &oracle, || restored(&runtime));
             Ok(runtime)
         },
     )

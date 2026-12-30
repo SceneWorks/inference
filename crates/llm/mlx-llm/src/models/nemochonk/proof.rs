@@ -27,12 +27,16 @@ fn native_publisher_parity() {
     mlx_rs::memory::clear_cache();
     mlx_rs::memory::reset_peak_memory();
     common::run(
-        "mlx",
         &snapshot,
         capture,
         super::available().unwrap(),
         Runtime::load,
         observe,
+        |engine| {
+            engine
+                .last_reused
+                .load(std::sync::atomic::Ordering::Relaxed)
+        },
         || Some(mlx_rs::memory::get_peak_memory() as u64),
     );
     crate::model_inference_device::record_model_inference_device();

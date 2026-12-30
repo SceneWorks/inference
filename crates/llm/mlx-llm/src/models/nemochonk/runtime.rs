@@ -28,6 +28,8 @@ pub(crate) struct Runtime {
     decoder: Decoder,
     snapshot: Snapshot,
     fence: OwnedExecutionFence<Stream>,
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    pub(super) last_reused: std::sync::atomic::AtomicUsize,
     prefixes: Prefixes,
 }
 
@@ -48,6 +50,8 @@ impl Runtime {
             decoder,
             snapshot,
             fence,
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            last_reused: Default::default(),
             prefixes: Prefixes::new(spec.prefix_cache_bytes.unwrap_or(0)),
         })
     }
@@ -128,6 +132,10 @@ impl Session for Request<'_> {
         let mut key = prefixes.key(prompt, &images, &request.cancel)?;
         let restored = key.as_mut().and_then(|key| prefixes.restore(key));
         let (mut cache, exact) = restored.unwrap_or_default();
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        self.runtime
+            .last_reused
+            .store(cache.len(), std::sync::atomic::Ordering::Relaxed);
         request.cancel.check()?;
         if let Some(logits) = exact {
             self.runtime.check_snapshot()?;
