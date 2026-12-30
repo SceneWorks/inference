@@ -25,7 +25,9 @@ fancy-regex = "0.17"
 # config.json / tokenizer.json parsing and the JSON-constraint cross-check. `preserve_order` keeps
 # tool-spec/tool-call argument key order insertion-faithful (matching transformers) through the
 # chat-template render and tool-call round-trip (story 7636).
-serde_json = { workspace = true, features = ["preserve_order"] }
+# v1 canonical rollout hashes include exact reward bits. Use the same
+# roundtrip parser in isolated trainers as the DevWorks producer.
+serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
 # The speculative-decoding request option's wire form (epic sc-24432 E4): a consumer embeds
 # `Speculative` in its own request DTO and the legacy `mtp` shape still deserializes onto it.
 serde = { workspace = true }

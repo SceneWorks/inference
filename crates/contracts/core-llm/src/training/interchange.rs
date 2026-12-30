@@ -21,6 +21,8 @@ pub enum TrainingBaseFamily {
     Qwen4Moe,
     Qwen38Dense,
     Glimmer,
+    #[serde(rename = "nemochonk_nano")]
+    NemoChonkNano,
 }
 
 /// Dataset split provenance. `SealedFinal` is strictly refused for any training ingestion.
@@ -240,6 +242,9 @@ impl PolicyIdentity {
             normalize_sha256_ref("policy.adapter_digest", adapter)?;
         }
         self.template.validate()?;
+        if self.base_family == TrainingBaseFamily::NemoChonkNano {
+            super::nemochonk::validate_policy(self)?;
+        }
         if self.base_family == TrainingBaseFamily::Glimmer {
             super::TrainingBaseSpec {
                 family: self.base_family,
@@ -257,6 +262,12 @@ impl PolicyIdentity {
 
     /// Check exact compatibility with `expected`, surfacing distinct conflict error variants.
     pub fn check_compatible(&self, expected: &Self) -> Result<(), TrainingContractError> {
+        if self.base_family == TrainingBaseFamily::NemoChonkNano
+            || expected.base_family == TrainingBaseFamily::NemoChonkNano
+        {
+            self.validate()?;
+            expected.validate()?;
+        }
         let actual_repo = normalize_model_id(&self.base_model_repo);
         let expected_repo = normalize_model_id(&expected.base_model_repo);
         let actual_cfg =
@@ -600,6 +611,9 @@ impl RolloutTurn {
         policy: &PolicyIdentity,
     ) -> Result<usize, TrainingContractError> {
         let active = self.validate(&policy.policy_version)?;
+        if policy.base_family == TrainingBaseFamily::NemoChonkNano {
+            super::nemochonk::validate_turn(self, policy)?;
+        }
         if policy.base_family == TrainingBaseFamily::Glimmer {
             let invalid = |reason: &str| TrainingContractError::InvalidRolloutTurn {
                 turn_index: self.turn_index,

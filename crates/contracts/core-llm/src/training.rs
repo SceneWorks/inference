@@ -1,11 +1,11 @@
 //! Tensor-free native LoRA training, rollout interchange, GRPO group validation, PEFT export,
-//! and atomic committed resume contracts for Qwen4-35B-A3B, Qwen3.8-27B and Muse Glimmer 1.5 (`SW-7294`).
+//! and atomic committed resume contracts for Qwen4-35B-A3B, Qwen3.8-27B, Muse Glimmer 1.5 and NemoChonk Nano.
 //!
 //! This module is strictly tensor-free and `gen-ai`-free so both `mlx-llm` and `candle-llm`
 //! (and DevWorks interchange producers) share one deterministic contract for:
 //! - Versioned DevWorks rollout & supervised interchange (`devworks.rollout_interchange.v1`).
 //! - GRPO group validation, flat-reward no-update detection, and clipped surrogate math.
-//! - Native training job identity binding exact bf16 base model, serving-contract-validated LoRA
+//! - Native training job identity binding the exact publisher base, serving-contract-validated LoRA
 //!   targets, tokenizer/chat template, dataset/rollout digest, optimizer, and seed.
 //! - Strictly separated PEFT output (`adapter_config.json` + `adapter_model.safetensors`) and
 //!   atomic committed resume state (`resume_state.json`, `optimizer_state.safetensors`,
@@ -18,6 +18,7 @@ pub mod grpo;
 pub mod grpo_runtime;
 pub mod interchange;
 pub mod job;
+pub mod nemochonk;
 pub mod peft_export;
 pub mod runtime;
 pub mod sampling;
@@ -71,6 +72,7 @@ pub use job::{
     GrpoSpec, LoraTrainingSpec, NativeTrainingJobIdentity, NativeTrainingJobSpec, OptimizerSpec,
     ResolvedTrainingTarget, TrainingBaseSpec, TrainingObjectiveKind,
 };
+pub use nemochonk::observe_nemo_chonk_policy_base;
 pub use peft_export::{
     encode_safetensors, peft_expert_stem, peft_tensor_keys, write_peft_adapter, PeftExportConfig,
     PeftExportReceipt, PeftTensorPayload, SafetensorsWriteEntry,

@@ -811,7 +811,7 @@ impl SupervisedJobPlan {
     }
 
     /// Require an independently authorized manifest and exact canonical bundle.
-    /// Glimmer callers must use this entry point, including after resume.
+    /// Glimmer and Nano callers must use this entry point, including after resume.
     pub fn build_authorized(
         job: &NativeTrainingJobSpec,
         dataset: &SupervisedDatasetBundle,
@@ -841,7 +841,7 @@ impl SupervisedJobPlan {
     }
 }
 
-/// For Glimmer use [`SupervisedJobPlan::build_authorized`] with a trusted authority.
+/// For Glimmer and Nano use [`SupervisedJobPlan::build_authorized`] with a trusted authority.
 /// Validate a [`SupervisedDatasetBundle`] against a [`NativeTrainingJobSpec`], returning every
 /// admitted sequence ready for causal next-token masked cross-entropy training.
 ///
@@ -886,6 +886,13 @@ fn admit_supervised_dataset(
         }
     }
 
+    if job.base.family == TrainingBaseFamily::NemoChonkNano
+        && job.producer_revision != dataset.producer_revision
+    {
+        return Err(TrainingContractError::InvalidJobSpec {
+            reason: "Nano supervised producer differs from job".into(),
+        });
+    }
     let validated = dataset.validate(Some(&job.template))?;
     let expected_digest = normalize_sha256_ref("job.dataset_digest", &job.dataset_digest)?;
     if validated.dataset_digest != expected_digest {
@@ -901,15 +908,24 @@ fn admit_supervised_dataset(
             &validated.dataset_digest,
             &dataset.permissions,
         )?;
-    } else if job.base.family == TrainingBaseFamily::Glimmer {
+    } else if matches!(
+        job.base.family,
+        TrainingBaseFamily::Glimmer | TrainingBaseFamily::NemoChonkNano
+    ) {
         return Err(TrainingContractError::PermissionDenied {
-            reason: "Glimmer requires a trusted local training record via SupervisedJobPlan::build_authorized".into(),
+            reason: format!(
+                "{:?} requires trusted local training approval via SupervisedJobPlan::build_authorized",
+                job.base.family
+            ),
         });
     }
 
     let mut sequences = Vec::with_capacity(dataset.examples.len());
     for ex in &dataset.examples {
         let supervised_tokens = ex.validate()?;
+        if job.base.family == TrainingBaseFamily::NemoChonkNano {
+            super::nemochonk::validate_example(ex)?;
+        }
         if job.base.family == TrainingBaseFamily::Glimmer {
             if let Some(reason) = super::interchange::glimmer_input_error(&ex.token_ids) {
                 return Err(TrainingContractError::InvalidSupervisedExample {
@@ -1261,6 +1277,9 @@ pub fn verify_resume_peft_binding(
         });
     }
 
+    if bundle.state.base.family == TrainingBaseFamily::NemoChonkNano {
+        super::nemochonk::check_resume_pair(peft_dir, bundle)?;
+    }
     Ok(PeftExportReceipt {
         peft_dir: peft_dir.to_path_buf(),
         config_sha256,

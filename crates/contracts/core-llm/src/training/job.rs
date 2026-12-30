@@ -28,14 +28,14 @@ pub enum TrainingObjectiveKind {
     Grpo,
 }
 
-/// Exact bf16 base checkpoint identity bound to a native training job.
+/// Exact publisher base checkpoint bound to a native training job.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrainingBaseSpec {
     pub family: TrainingBaseFamily,
     pub repo_id: String,
     pub revision: String,
     pub config_sha256: String,
-    /// Must be `"bf16"`; native LoRA training always trains on the bf16 base.
+    /// Publisher storage precision, including Nano mixed-precision storage.
     pub build_dtype: String,
     /// Explicit opt-in for small synthetic proof bases during backend/contract proofs.
     /// Official production jobs keep `proof_base = false` and pin exact official repo/revision/config.
@@ -81,10 +81,10 @@ impl TrainingBaseSpec {
         }
     }
 
-    /// Validate base dtype (`bf16` only), non-empty identifiers, SHA-256 format, and official
+    /// Validate the family-specific build, non-empty identifiers, SHA-256 format, and official
     /// Qwen4 / Qwen3.8 pins when `proof_base == false`.
     pub fn validate(&self) -> Result<(), TrainingContractError> {
-        if self.build_dtype.trim() != "bf16" {
+        if self.family != TrainingBaseFamily::NemoChonkNano && self.build_dtype.trim() != "bf16" {
             return Err(TrainingContractError::InvalidBaseSpec {
                 reason: format!(
                     "native LoRA training requires a `bf16` base, got build_dtype `{}`",
@@ -96,8 +96,16 @@ impl TrainingBaseSpec {
         let rev = require_non_empty("base.revision", &self.revision)?;
         let cfg_sha = normalize_sha256_hex("base.config_sha256", &self.config_sha256)?;
 
-        if !self.proof_base || self.family == TrainingBaseFamily::Glimmer {
+        if !self.proof_base
+            || matches!(
+                self.family,
+                TrainingBaseFamily::Glimmer | TrainingBaseFamily::NemoChonkNano
+            )
+        {
             let (expected_repo, expected_rev, expected_cfg) = match self.family {
+                TrainingBaseFamily::NemoChonkNano => {
+                    return self.check_compatible(&Self::official_nemo_chonk_nano())
+                }
                 TrainingBaseFamily::Glimmer => {
                     return self.check_compatible(&Self::official_glimmer())
                 }
@@ -178,6 +186,11 @@ impl TrainingBaseSpec {
             });
         }
         match self.family {
+            TrainingBaseFamily::NemoChonkNano => {
+                return Err(TrainingContractError::InvalidBaseSpec {
+                    reason: "Nano requires a verified publisher snapshot".into(),
+                })
+            }
             TrainingBaseFamily::Glimmer => {
                 return Err(TrainingContractError::InvalidBaseSpec {
                     reason: "Glimmer requires a verified BF16 base, not Qwen geometry".into(),
@@ -213,6 +226,16 @@ impl TrainingBaseSpec {
 
     /// Compare two base specs for exact identity equality.
     pub fn check_compatible(&self, expected: &Self) -> Result<(), TrainingContractError> {
+        if self.family == TrainingBaseFamily::NemoChonkNano
+            || expected.family == TrainingBaseFamily::NemoChonkNano
+        {
+            if self != &Self::official_nemo_chonk_nano() || self != expected {
+                return Err(TrainingContractError::InvalidBaseSpec {
+                    reason: "expected the exact official Nano checkpoint".into(),
+                });
+            }
+            return Ok(());
+        }
         let actual = self.canonical()?;
         let exp = expected.canonical()?;
         if actual != exp {
@@ -241,6 +264,10 @@ impl TrainingBaseSpec {
     }
 
     pub(crate) fn canonical(&self) -> Result<Self, TrainingContractError> {
+        if self.family == TrainingBaseFamily::NemoChonkNano {
+            self.validate()?;
+            return Ok(self.clone());
+        }
         Ok(Self {
             family: self.family,
             repo_id: normalize_model_id(&self.repo_id),
@@ -273,7 +300,9 @@ impl LoraTrainingSpec {
     /// Validate rank, alpha, patterns, and every declared `target_modules` / `target_parameters`
     /// entry against the serving contract for `family`.
     pub fn validate(&self, family: TrainingBaseFamily) -> Result<(), TrainingContractError> {
-        if family == TrainingBaseFamily::Glimmer {
+        if family == TrainingBaseFamily::NemoChonkNano {
+            self.resolve_nemo_chonk_target_specs().map(|_| ())
+        } else if family == TrainingBaseFamily::Glimmer {
             self.resolve_glimmer_target_specs().map(|_| ())
         } else {
             self.validate_fields(family)
@@ -347,7 +376,9 @@ impl LoraTrainingSpec {
         }
 
         match family {
-            TrainingBaseFamily::Glimmer | TrainingBaseFamily::Qwen38Dense => {
+            TrainingBaseFamily::NemoChonkNano
+            | TrainingBaseFamily::Glimmer
+            | TrainingBaseFamily::Qwen38Dense => {
                 if let Some(first) = self.target_parameters.first() {
                     return Err(TrainingContractError::UnsupportedLoraTarget {
                         family,
@@ -464,6 +495,11 @@ impl LoraTrainingSpec {
         geometry: &QwenAdapterGeometry,
     ) -> Result<Vec<ResolvedTrainingTarget>, TrainingContractError> {
         let repo = match family {
+            TrainingBaseFamily::NemoChonkNano => {
+                return Err(TrainingContractError::InvalidLoraSpec {
+                    reason: "Nano requires resolve_nemo_chonk_target_specs".into(),
+                })
+            }
             TrainingBaseFamily::Glimmer => {
                 return Err(TrainingContractError::InvalidLoraSpec {
                     reason: "Glimmer requires resolve_glimmer_target_specs".into(),
@@ -622,8 +658,8 @@ fn validate_module_target_name(
         });
     }
     match family {
-        // Glimmer resolves the complete list against the publisher module tree.
-        TrainingBaseFamily::Glimmer => Ok(()),
+        // Resolve these families against each publisher’s complete module tree.
+        TrainingBaseFamily::Glimmer | TrainingBaseFamily::NemoChonkNano => Ok(()),
         TrainingBaseFamily::Qwen38Dense => {
             if QwenLoraProjection::from_target_name(name).is_none() {
                 return Err(TrainingContractError::UnsupportedLoraTarget {
@@ -843,6 +879,9 @@ impl NativeTrainingJobSpec {
         self.base.validate()?;
         self.lora.validate(self.base.family)?;
         self.template.validate()?;
+        if self.base.family == TrainingBaseFamily::NemoChonkNano {
+            super::nemochonk::validate_job(self)?;
+        }
         if self.base.family == TrainingBaseFamily::Glimmer {
             self.template.glimmer_date()?;
             if self.max_seq_len > crate::glimmer::MAX_POSITION_EMBEDDINGS {
@@ -951,11 +990,17 @@ impl NativeTrainingJobSpec {
             memory_budget_bytes: u64,
         }
 
+        // v1 hashes lowercase repository IDs. Keep publisher spelling on
+        // the wire and in checkpoint state for strict Nano identity checks.
+        let mut base = self.base.canonical()?;
+        if base.family == TrainingBaseFamily::NemoChonkNano {
+            base.repo_id.make_ascii_lowercase();
+        }
         let canonical = CanonicalJob {
             schema_version: &self.schema_version,
             job_id: self.job_id.trim(),
             objective: self.objective,
-            base: self.base.canonical()?,
+            base,
             lora: CanonicalLora {
                 rank: self.lora.rank,
                 alpha_bits: canonical_f64_bits(self.lora.alpha),

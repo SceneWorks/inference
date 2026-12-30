@@ -472,6 +472,17 @@ fn write_resume_bundle(
         metrics: input.metrics.clone(),
     };
 
+    if job_spec.base.family == super::TrainingBaseFamily::NemoChonkNano
+        && status == CheckpointStatus::Committed
+    {
+        super::nemochonk::check_checkpoint(job_spec, &state, &input.policy_state)?;
+        let optimizer = super::nemochonk::check_optimizer(
+            job_spec,
+            &state,
+            &input.optimizer_state_safetensors,
+        )?;
+        super::nemochonk::check_pair(&peft_receipt.peft_dir, &state, &optimizer)?;
+    }
     let state_bytes =
         serde_json::to_vec_pretty(&state).map_err(|e| TrainingContractError::InvalidField {
             field: RESUME_STATE_FILENAME.to_string(),
@@ -588,6 +599,12 @@ pub fn read_and_validate_resume_with_pins(
     expected_adapter_digest: Option<&str>,
 ) -> Result<ValidatedResumeBundle, TrainingContractError> {
     let expected_identity = expected_job_spec.validated_identity()?;
+    let nano = expected_job_spec.base.family == super::TrainingBaseFamily::NemoChonkNano;
+    if nano && (expected_checkpoint_digest.is_none() || expected_adapter_digest.is_none()) {
+        return Err(TrainingContractError::InvalidJobSpec {
+            reason: "Nano resume requires independent checkpoint and PEFT pins".into(),
+        });
+    }
 
     let dir_meta = fs::symlink_metadata(resume_dir).map_err(|e| {
         TrainingContractError::IncompleteCheckpoint {
@@ -870,6 +887,20 @@ pub fn read_and_validate_resume_with_pins(
         }
     }
 
+    if nano {
+        super::nemochonk::check_checkpoint(expected_job_spec, &state, &policy_state)?;
+        let bytes = fs::read(&optimizer_path).map_err(|e| TrainingContractError::Io {
+            path: optimizer_path.display().to_string(),
+            reason: e.to_string(),
+        })?;
+        if sha256_bytes_hex(&bytes) != manifest.files[RESUME_OPTIMIZER_FILENAME].sha256 {
+            return Err(TrainingContractError::CorruptCheckpoint {
+                path: optimizer_path.display().to_string(),
+                reason: "Nano optimizer changed during read".into(),
+            });
+        }
+        super::nemochonk::check_optimizer(expected_job_spec, &state, &bytes)?;
+    }
     Ok(ValidatedResumeBundle {
         resume_dir: resume_dir.to_path_buf(),
         manifest,

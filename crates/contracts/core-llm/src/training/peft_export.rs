@@ -221,6 +221,11 @@ pub fn write_peft_adapter(
     geometry: &QwenAdapterGeometry,
     payloads: &[PeftTensorPayload],
 ) -> Result<PeftExportReceipt, TrainingContractError> {
+    if config.base_family == TrainingBaseFamily::NemoChonkNano {
+        return Err(TrainingContractError::PeftExportFailed {
+            reason: "Nano requires adapter::nemochonk::write_peft_adapter".into(),
+        });
+    }
     if config.base_family == TrainingBaseFamily::Glimmer {
         return Err(TrainingContractError::PeftExportFailed {
             reason: "Glimmer requires write_glimmer_peft_adapter".into(),
@@ -319,19 +324,23 @@ pub(super) fn check_training_config(
     job: &super::NativeTrainingJobSpec,
     found: &str,
 ) -> Result<(), TrainingContractError> {
-    if job.base.family == TrainingBaseFamily::Glimmer {
-        let tier = Variant::Bf16.origin();
-        let config = adapter_config(
-            Family::Glimmer,
-            tier.repository(),
-            Some(tier.revision()),
-            &job.lora.normalized(),
-        );
-        let expected = sha256_bytes_hex(&encode_config(&config)?);
-        let found = super::normalize_sha256_hex("peft_config_sha256", found)?;
-        if found != expected {
-            return Err(TrainingContractError::ConflictingAdapterDigest { expected, found });
+    let (family, repo, rev) = match job.base.family {
+        TrainingBaseFamily::Glimmer => {
+            let tier = Variant::Bf16.origin();
+            (Family::Glimmer, tier.repository(), tier.revision())
         }
+        TrainingBaseFamily::NemoChonkNano => (
+            Family::NemoChonk,
+            crate::nemochonk::REPOSITORY,
+            crate::nemochonk::REVISION,
+        ),
+        _ => return Ok(()),
+    };
+    let config = adapter_config(family, repo, Some(rev), &job.lora.normalized());
+    let expected = sha256_bytes_hex(&encode_config(&config)?);
+    let found = super::normalize_sha256_hex("peft_config_sha256", found)?;
+    if found != expected {
+        return Err(TrainingContractError::ConflictingAdapterDigest { expected, found });
     }
     Ok(())
 }
