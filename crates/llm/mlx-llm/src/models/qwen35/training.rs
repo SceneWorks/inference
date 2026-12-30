@@ -257,9 +257,9 @@ impl QwenLoraTargetPlan {
     ) -> Result<Self, QwenTrainingError> {
         lora.validate(family)?;
         match family {
-            TrainingBaseFamily::Glimmer => {
+            TrainingBaseFamily::Glimmer | TrainingBaseFamily::NemoChonkNano => {
                 return Err(QwenTrainingError::Unsupported {
-                    reason: "Glimmer cannot use the Qwen trainer".into(),
+                    reason: "a non-Qwen family cannot use the Qwen trainer".into(),
                 })
             }
             TrainingBaseFamily::Qwen4Moe => {

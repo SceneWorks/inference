@@ -2048,7 +2048,9 @@ mod tests {
         // Enforce job.base.proof_base when BaseDtypePolicy::AllowF32ProofBase is passed.
         let mut non_proof_job = job1.clone();
         non_proof_job.base = match family {
-            TrainingBaseFamily::Glimmer => panic!("Qwen fixture helper received Glimmer"),
+            TrainingBaseFamily::Glimmer | TrainingBaseFamily::NemoChonkNano => {
+                panic!("Qwen fixture helper received a non-Qwen family")
+            }
             TrainingBaseFamily::Qwen4Moe => TrainingBaseSpec::official_qwen4(),
             TrainingBaseFamily::Qwen38Dense => TrainingBaseSpec::official_qwen38(),
         };

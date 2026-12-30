@@ -1504,9 +1504,9 @@ impl QwenTrainableLora {
         lora_spec.validate(family)?;
         let geometry = adapter_geometry_from_config(&model.cfg);
         match (family, model.cfg.qwen4.is_some()) {
-            (TrainingBaseFamily::Glimmer, _) => {
+            (TrainingBaseFamily::Glimmer | TrainingBaseFamily::NemoChonkNano, _) => {
                 return Err(QwenTrainingError::UnsupportedArchitecture {
-                    reason: "Glimmer cannot use the Qwen trainer".into(),
+                    reason: "a non-Qwen family cannot use the Qwen trainer".into(),
                 })
             }
             (TrainingBaseFamily::Qwen4Moe, true) | (TrainingBaseFamily::Qwen38Dense, false) => {}

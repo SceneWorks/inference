@@ -1,0 +1,20 @@
+{
+  "schema_version": "sceneworks.nano_fixture.v1",
+  "job_digest": "sha256:184b7e2edbdc749daaf59719fb89d9f6c31cd472c0a1c1e276800fdd6a4d58b9",
+  "group_id": "nano-synthetic-reference",
+  "policy": {
+    "policy_version": "base-step-1",
+    "base_family": "nemochonk_nano",
+    "base_model_repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "base_model_revision": "001e8a39c5a0559a4da5683056bcc5547f0a2a18",
+    "base_config_sha256": "71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297",
+    "adapter_digest": "sha256:ad94ffef688b230acece3108f27e45384c89ad8ec0768c52abfb8e3116fd7c21",
+    "template": {
+      "tokenizer_sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c",
+      "chat_template_sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c",
+      "renderer_id": "nemochonk_tekken_v15",
+      "renderer_revision": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"
+    }
+  },
+  "training_grant": false
+}

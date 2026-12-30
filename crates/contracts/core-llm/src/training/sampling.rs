@@ -721,7 +721,10 @@ pub fn observe_snapshot_policy_base(
     base_family: TrainingBaseFamily,
     is_qwen4: bool,
 ) -> Option<ObservedBasePolicy> {
-    if base_family == TrainingBaseFamily::Glimmer {
+    if matches!(
+        base_family,
+        TrainingBaseFamily::Glimmer | TrainingBaseFamily::NemoChonkNano
+    ) {
         return None;
     }
     let base_config_sha256 = sha256_file_hex(&dir.join("config.json")).ok()?;
