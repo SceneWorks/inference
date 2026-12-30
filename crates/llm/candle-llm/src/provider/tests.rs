@@ -6594,6 +6594,50 @@ mod prefix_cache {
         .unwrap()
     }
 
+    /// `auto` runs plain, and says why, in memory that holds the request but not prompt lookup
+    /// (SW-7702). An explicit prompt lookup is refused there, and so is `auto` without room for the
+    /// plain request.
+    #[test]
+    #[ignore = "model inference; explicit model workflow only"]
+    fn auto_runs_plain_when_prompt_lookup_does_not_fit() {
+        for provider in [causal_provider(), qwen35_provider(false)] {
+            let ask = |speculative| chat(vec![Message::user("t11 t12 t13 t14")], speculative);
+            let plain = run(&provider, &ask(Speculative::Off)).1;
+            let required = required_bytes(&provider, &ask(Speculative::Off));
+            let run_in = |memory, speculative| {
+                provider.clear_prefix_cache();
+                let _budget = MemoryOverride::set(memory);
+                let mut ids = Vec::new();
+                let out = provider.generate(&ask(speculative), &mut |event| {
+                    if let CoreEvent::Token { id, .. } = event {
+                        ids.push(id);
+                    }
+                })?;
+                CoreResult::Ok((out.decode.unwrap(), ids))
+            };
+            let exhausted = |error| matches!(error, CoreError::RequestResourceExhausted(_));
+
+            let (report, _) = run_in(u64::MAX, Speculative::Auto).unwrap();
+            let first = report.adaptive_speculative.unwrap().initial_proposer;
+            assert_eq!(first, ProposerKind::PromptLookup);
+
+            let (report, ids) = run_in(required, Speculative::Auto).unwrap();
+            assert_eq!(report.proposer, ProposerKind::None);
+            let reason = core_llm::PROMPT_LOOKUP_NOT_ADMITTED;
+            assert!(report.fallbacks.iter().any(|why| why == reason));
+            assert_eq!(ids, plain);
+
+            let lookup = Speculative::proposer(core_llm::SpeculativeProposer::PromptLookup, 4);
+            assert!(exhausted(run_in(required, lookup).unwrap_err()));
+            assert!(exhausted(
+                run_in(required - 1, Speculative::Auto).unwrap_err()
+            ));
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::prefix_cache::auto_runs_plain_when_prompt_lookup_does_not_fit");
+    }
+
     /// E7 per request, on the softmax family: a request keeps its KV copy only when memory
     /// holds the request and the copy; held entries are evicted to make room, and one byte
     /// short of that the request still runs — without keeping anything.

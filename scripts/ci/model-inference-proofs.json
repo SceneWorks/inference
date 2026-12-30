@@ -164513,6 +164513,40 @@
     "package": "candle-llm",
     "target": "candle_llm",
     "target_kind": "lib",
+    "fqn": "provider::tests::prefix_cache::auto_runs_plain_when_prompt_lookup_does_not_fit",
+    "source": "crates/llm/candle-llm/src/provider/tests.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/provider/tests.rs::provider::tests::prefix_cache::auto_runs_plain_when_prompt_lookup_does_not_fit; source setup helpers=inline source-declared tensors/parameters; source-bound asset/control facts below",
+    "configuration_source": "crates/llm/candle-llm/src/provider/tests.rs::provider::tests::prefix_cache::auto_runs_plain_when_prompt_lookup_does_not_fit",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/provider/tests.rs::provider::tests::prefix_cache::auto_runs_plain_when_prompt_lookup_does_not_fit",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
     "fqn": "provider::tests::prefix_cache::a_request_keeps_its_snapshot_only_when_admission_holds_it",
     "source": "crates/llm/candle-llm/src/provider/tests.rs",
     "cargo_target_metadata": {

@@ -567,16 +567,13 @@ struct AutoResolveFlags {
 
 /// Whether a request's memory refusal `error` withdraws `auto`'s prompt lookup, so that the request
 /// runs plain and names [`core_llm::PROMPT_LOOKUP_NOT_ADMITTED`]. An explicit `prompt_lookup` keeps
-/// its refusal, and so do the families that are not listed.
+/// its refusal.
 pub(super) fn withdraws_auto_prompt_lookup(
-    family: core_llm::BlockDraftFamily,
     mode: core_llm::Speculative,
     route: ProposerKind,
     error: &CoreError,
 ) -> bool {
-    use core_llm::BlockDraftFamily as Family;
-    matches!(family, Family::Qwen4 | Family::Gemma4 | Family::Glimmer)
-        && mode == core_llm::Speculative::Auto
+    mode == core_llm::Speculative::Auto
         && route == ProposerKind::PromptLookup
         && matches!(error, CoreError::RequestResourceExhausted(_))
 }
@@ -1530,12 +1527,7 @@ impl LlamaProvider {
                     },
                 );
             }
-            if withdraws_auto_prompt_lookup(
-                self.model.block_draft_family(),
-                requested_speculative,
-                route.proposer(),
-                &error,
-            ) {
+            if withdraws_auto_prompt_lookup(requested_speculative, route.proposer(), &error) {
                 drop(_cuda_graphs_scope);
                 drop(_progress);
                 return self.generate_resolving(
