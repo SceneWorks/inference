@@ -148,6 +148,8 @@ def _base_bundle(
         }
         bundle["resume_evidence"] = {
             "uninterrupted": {
+                "rng_cursor_sha256": "0" * 64,
+                "next_sample_id": "sw7707-train-2",
                 "step_losses": [2.40, 2.25, 2.15, 2.10],
                 "final_adapter_sha256": "7" * 64,
                 "final_optimizer_sha256": "8" * 64,
@@ -159,6 +161,7 @@ def _base_bundle(
                 "cancel_after_step": 2,
                 "checkpoint_sha256": "9" * 64,
                 "rng_cursor_sha256": "0" * 64,
+                "next_sample_id": "sw7707-train-2",
                 "step_losses": [2.40, 2.25, 2.15, 2.10],
                 "final_adapter_sha256": "7" * 64,
                 "final_optimizer_sha256": "8" * 64,
@@ -224,6 +227,8 @@ def _base_bundle(
         }
         bundle["resume_evidence"] = {
             "uninterrupted": {
+                "rng_cursor_sha256": "0" * 64,
+                "next_sample_id": "sw7707-grpo-step-3:[20,21]",
                 "step_losses": [-0.05, -0.10, -0.15, -0.20],
                 "final_adapter_sha256": "7" * 64,
                 "final_optimizer_sha256": "8" * 64,
@@ -235,6 +240,7 @@ def _base_bundle(
                 "cancel_after_step": 2,
                 "checkpoint_sha256": "9" * 64,
                 "rng_cursor_sha256": "0" * 64,
+                "next_sample_id": "sw7707-grpo-step-3:[20,21]",
                 "step_losses": [-0.05, -0.10, -0.15, -0.20],
                 "final_adapter_sha256": "7" * 64,
                 "final_optimizer_sha256": "8" * 64,
@@ -527,6 +533,35 @@ class TrainerQualificationAC2Tests(unittest.TestCase):
         self.assertIsNone(grade["metrics"]["resume"]["max_loss_diff"])
         self.assertTrue(any("step_losses length mismatch" in r for r in grade["reasons"]))
 
+    def test_resume_rejects_mismatched_rng_cursor_or_next_sample_id(self) -> None:
+        # Different uninterrupted vs resumed rng_cursor_sha256 must be rejected even when all else matches.
+        sup, _ = _base_bundle("glimmer", "mlx", "supervised")
+        sup["resume_evidence"]["uninterrupted"]["rng_cursor_sha256"] = "1" * 64
+        sup["resume_evidence"]["resumed"]["rng_cursor_sha256"] = "2" * 64
+        sup = tq.seal_evidence_bundle(sup)
+        grade = tq.regrade_evidence(sup)
+        self.assertFalse(grade["accepted"])
+        self.assertTrue(any("rng_cursor_sha256" in r for r in grade["reasons"]), grade["reasons"])
+        self.assertEqual(grade["metrics"]["resume"]["uninterrupted_rng_cursor_sha256"], "1" * 64)
+        self.assertEqual(grade["metrics"]["resume"]["resumed_rng_cursor_sha256"], "2" * 64)
+
+        # Different uninterrupted vs resumed next_sample_id must also be rejected.
+        grpo, _ = _base_bundle("qwen4", "candle-cuda", "grpo")
+        grpo["resume_evidence"]["uninterrupted"]["next_sample_id"] = "sw7707-grpo-step-3:[20,21]"
+        grpo["resume_evidence"]["resumed"]["next_sample_id"] = "sw7707-grpo-step-3:[30,31]"
+        grpo = tq.seal_evidence_bundle(grpo)
+        grade2 = tq.regrade_evidence(grpo)
+        self.assertFalse(grade2["accepted"])
+        self.assertTrue(any("next_sample_id" in r for r in grade2["reasons"]), grade2["reasons"])
+        self.assertEqual(
+            grade2["metrics"]["resume"]["uninterrupted_next_sample_id"],
+            "sw7707-grpo-step-3:[20,21]",
+        )
+        self.assertEqual(
+            grade2["metrics"]["resume"]["resumed_next_sample_id"],
+            "sw7707-grpo-step-3:[30,31]",
+        )
+
     def test_numerical_master_delta_cosine_rejects_unchanged_and_reversed_updates(self) -> None:
         # prev=[0.5, -0.5], expected=[0.499, -0.499] -> exp_delta=[-0.001, 0.001]
         for label, bad_master in (
@@ -588,6 +623,59 @@ class TrainerQualificationAC2Tests(unittest.TestCase):
             (ev_dir / "trainer-qualification-evidence.json").write_bytes(tq.canonical_bytes(bundle))
             with self.assertRaises(ValueError):
                 tq.retain_workflow_evidence(ev_dir, root, campaign_id="sw-f413-missing-replay")
+
+    def test_rust_emitted_bundle_layout_and_precision_mode_accepted_by_retain_and_regrade(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "storage"
+            ev_dir = Path(tmp) / "model-proof-output"
+            # 1. Supervised bundle under <family>-<backend>-<objective>/
+            sup, sup_replay = _base_bundle("qwen4", "candle-cuda", "supervised")
+            sup_cell = ev_dir / "qwen4-candle-cuda-supervised"
+            (sup_cell / "replay_inputs" / "splits").mkdir(parents=True)
+            (sup_cell / "replay_inputs" / "splits" / "heldout.json").write_bytes(
+                sup_replay["heldout_split"]
+            )
+            (sup_cell / "trainer-qualification-evidence.json").write_bytes(tq.canonical_bytes(sup))
+
+            # 2. Numerical bundle with single active precision_mode ("fp32" for MLX, "bf16" for CUDA)
+            num_mlx, num_replay = _base_bundle("glimmer", "mlx", "numerical")
+            num_mlx["numerical"] = {
+                "precision_mode": "fp32",
+                "fp32": num_mlx["numerical"]["fp32"],
+                "mutation_controls": num_mlx["numerical"]["mutation_controls"],
+            }
+            num_mlx = tq.seal_evidence_bundle(num_mlx)
+            num_cell = ev_dir / "glimmer-mlx-numerical"
+            (num_cell / "replay_inputs" / "splits").mkdir(parents=True)
+            (num_cell / "replay_inputs" / "splits" / "heldout.json").write_bytes(
+                num_replay["heldout_split"]
+            )
+            (num_cell / "trainer-qualification-evidence.json").write_bytes(
+                tq.canonical_bytes(num_mlx)
+            )
+
+            num_cuda, num_cuda_replay = _base_bundle("qwen4", "candle-cuda", "numerical")
+            num_cuda["numerical"] = {
+                "precision_mode": "bf16",
+                "bf16": num_cuda["numerical"]["bf16"],
+                "mutation_controls": num_cuda["numerical"]["mutation_controls"],
+            }
+            num_cuda = tq.seal_evidence_bundle(num_cuda)
+            cuda_cell = ev_dir / "qwen4-candle-cuda-numerical"
+            (cuda_cell / "replay_inputs" / "splits").mkdir(parents=True)
+            (cuda_cell / "replay_inputs" / "splits" / "heldout.json").write_bytes(
+                num_cuda_replay["heldout_split"]
+            )
+            (cuda_cell / "trainer-qualification-evidence.json").write_bytes(
+                tq.canonical_bytes(num_cuda)
+            )
+
+            retained = tq.retain_workflow_evidence(ev_dir, root, campaign_id="sw-f413-rust-emit")
+            self.assertEqual(len(retained), 3)
+            for entry in retained:
+                loaded = tq.load_evidence_bundle(Path(entry["evidence_dir"]), storage_root=root)
+                grade = tq.regrade_evidence(loaded)
+                self.assertTrue(grade["accepted"], (entry["family"], entry["backend"], entry["objective"], grade["reasons"]))
 
     @unittest.skipUnless(os.name == "posix", "POSIX symlink test")
     def test_symlink_rejection_in_persist_retain_and_load(self) -> None:
@@ -713,6 +801,66 @@ class TrainerQualificationAC3Tests(unittest.TestCase):
         cell = matrix["cells"]["glimmer"]["mlx"]["numerical"]
         self.assertEqual(cell["status"], "stale")
         self.assertTrue(any("missing changed_paths_by_source" in r for r in cell["reasons"]))
+
+    def test_multiple_bundles_per_cell_selects_valid_fresh_regardless_of_hash_order(self) -> None:
+        fresh_bundle, fresh_replay = _base_bundle("glimmer", "mlx", "supervised", source_sha=SHA_CAND)
+        fresh_sha = hashlib.sha256(tq.canonical_bytes(fresh_bundle)).hexdigest()[:16]
+
+        # Find two stale older bundles: one whose hash prefix sorts AFTER fresh_sha, and one BEFORE.
+        stale_after: tuple[dict, dict[str, bytes]] | None = None
+        stale_before: tuple[dict, dict[str, bytes]] | None = None
+        for idx in range(500):
+            cand, cand_replay = _base_bundle("glimmer", "mlx", "supervised", source_sha=SHA_OBS)
+            cand["device"]["hardware_id"] = f"apple-m4-max-variant-{idx}"
+            cand = tq.seal_evidence_bundle(cand)
+            cand_sha = hashlib.sha256(tq.canonical_bytes(cand)).hexdigest()[:16]
+            if stale_after is None and cand_sha > fresh_sha:
+                stale_after = (cand, cand_replay)
+            if stale_before is None and cand_sha < fresh_sha:
+                stale_before = (cand, cand_replay)
+            if stale_after is not None and stale_before is not None:
+                break
+        self.assertIsNotNone(stale_after)
+        self.assertIsNotNone(stale_before)
+
+        for label, (stale_bundle, stale_replay) in (
+            ("stale_sorts_last", stale_after),
+            ("stale_sorts_first", stale_before),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "storage"
+                campaign_id = f"camp-{label}"
+                # Persist all 12 fresh cells, plus the extra stale bundle for glimmer/mlx/supervised.
+                for family in tq.FAMILIES:
+                    for backend in tq.BACKENDS:
+                        for objective in tq.OBJECTIVES:
+                            if (family, backend, objective) == ("glimmer", "mlx", "supervised"):
+                                b, r = fresh_bundle, fresh_replay
+                            else:
+                                b, r = _base_bundle(family, backend, objective, source_sha=SHA_CAND)
+                            tq.persist_evidence_bundle(b, root, campaign_id=campaign_id, replay_files=r)
+                tq.persist_evidence_bundle(
+                    stale_bundle, root, campaign_id=campaign_id, replay_files=stale_replay
+                )
+
+                campaign_dir = root / campaign_id
+                loaded = tq.load_campaign_bundles(campaign_dir)
+                self.assertEqual(len(loaded[("glimmer", "mlx", "supervised")]), 2, label)
+
+                mat = tq.build_qualification_matrix(
+                    loaded,
+                    candidate_sha=SHA_CAND,
+                    changed_paths_by_source={
+                        SHA_OBS: ["crates/llm/mlx-llm/src/models/qwen35/training/glimmer/learning_and_resume.rs"]
+                    },
+                    qwen4_adapter_consumption={b: _qwen4_consumption(b, SHA_CAND) for b in tq.BACKENDS},
+                )
+                self.assertTrue(mat["accepted"], (label, mat["failed_cells"]))
+                cell = mat["cells"]["glimmer"]["mlx"]["supervised"]
+                self.assertEqual(cell["status"], "passed", label)
+                self.assertEqual(cell["disposition"], "fresh", label)
+                self.assertEqual(cell["source_sha"], SHA_CAND, label)
+                self.assertEqual(cell["binding_digest"], fresh_bundle["binding_digest"], label)
 
     def test_manual_trainer_qualification_workflow_is_dispatch_only_and_wired(self) -> None:
         wf_path = ROOT / ".github" / "workflows" / "trainer-qualification.yml"

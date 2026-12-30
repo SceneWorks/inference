@@ -45,13 +45,49 @@ fn sw7707_preregistered_split_and_independent_scorer_reject_defect_controls() {
     let train = lr::train_examples();
     let support = lr::grpo_sampling_support();
 
-    // 1. Independent f64 log-softmax & filtered-support sanity.
+    // 1. Independent f64 log-softmax & filtered-support sanity + NaN rejection.
     let uniform = vec![0.0f32; 256];
     let lps = lr::independent_log_softmax_f64(&uniform);
     assert!((lps[0] - -(256.0f64.ln())).abs() < 1e-12);
     let filtered = lr::independent_filtered_logprobs_f64(&uniform, &support);
     let mass: f64 = filtered.iter().map(|&(_, lp)| lp.exp()).sum();
     assert!((mass - 1.0).abs() < 1e-10);
+    assert!(
+        std::panic::catch_unwind(|| lr::independent_log_softmax_f64(&[0.0f32, f32::NAN])).is_err(),
+        "mixed finite/NaN logits must be rejected before f64::max"
+    );
+    assert!(
+        std::panic::catch_unwind(|| {
+            lr::independent_filtered_logprobs_f64(&[0.0f32, f32::NAN], &support)
+        })
+        .is_err(),
+        "mixed finite/NaN logits must be rejected in filtered logprobs"
+    );
+    let heldout_for_nan = heldout.clone();
+    assert!(
+        std::panic::catch_unwind(move || {
+            lr::score_supervised_split(&heldout_for_nan, |seq| {
+                let mut rows = vec![vec![0.0f32; 256]; seq.len()];
+                rows[3][1] = f32::NAN;
+                rows
+            })
+        })
+        .is_err(),
+        "score_supervised_split must reject mixed finite/NaN logits"
+    );
+    let heldout_for_grpo_nan = heldout.clone();
+    let support_for_nan = support.clone();
+    assert!(
+        std::panic::catch_unwind(move || {
+            lr::score_grpo_heldout_split(&heldout_for_grpo_nan, &support_for_nan, |_| {
+                let mut row = vec![0.0f32; 256];
+                row[1] = f32::NAN;
+                row
+            })
+        })
+        .is_err(),
+        "score_grpo_heldout_split must reject mixed finite/NaN logits"
+    );
 
     // 2. Supervised verifier: accepts genuine improvement, rejects no-op, reversed,
     //    train-only memorization, drifted frozen control, and < 3 updates.
@@ -155,6 +191,32 @@ fn sw7707_preregistered_split_and_independent_scorer_reject_defect_controls() {
         .is_err(),
         "< 3 updates must fail"
     );
+    let mut nan_sup_ce = trained_eval.clone();
+    nan_sup_ce.mean_ce = f64::NAN;
+    assert!(
+        lr::verify_supervised_learning(
+            &lr::SUPERVISED_PREREG,
+            4,
+            &base_eval,
+            &frozen_eval,
+            &nan_sup_ce
+        )
+        .is_err(),
+        "NaN mean_ce must fail verify_supervised_learning"
+    );
+    let mut nan_sup_pref = trained_eval.clone();
+    nan_sup_pref.mean_preference = f64::NAN;
+    assert!(
+        lr::verify_supervised_learning(
+            &lr::SUPERVISED_PREREG,
+            4,
+            &base_eval,
+            &frozen_eval,
+            &nan_sup_pref
+        )
+        .is_err(),
+        "NaN mean_preference must fail verify_supervised_learning"
+    );
 
     // 3. GRPO verifier & independent replay: accepts valid group, rejects stale policy,
     //    permuted rewards, tampered logprobs, and zero updates.
@@ -174,6 +236,20 @@ fn sw7707_preregistered_split_and_independent_scorer_reject_defect_controls() {
     assert!(
         lr::verify_grpo_learning(&lr::GRPO_PREREG, 3, &grpo_base, &grpo_base, &grpo_base).is_err(),
         "zero-update GRPO control must fail"
+    );
+    let mut nan_grpo_rew = grpo_trained.clone();
+    nan_grpo_rew.mean_expected_reward = f64::NAN;
+    assert!(
+        lr::verify_grpo_learning(&lr::GRPO_PREREG, 3, &grpo_base, &grpo_base, &nan_grpo_rew)
+            .is_err(),
+        "NaN mean_expected_reward must fail verify_grpo_learning"
+    );
+    let mut nan_grpo_odds = grpo_trained.clone();
+    nan_grpo_odds.mean_rewarded_odds = f64::NAN;
+    assert!(
+        lr::verify_grpo_learning(&lr::GRPO_PREREG, 3, &grpo_base, &grpo_base, &nan_grpo_odds)
+            .is_err(),
+        "NaN mean_rewarded_odds must fail verify_grpo_learning"
     );
 
     let policy = PolicyIdentity {
@@ -278,6 +354,118 @@ fn sw7707_preregistered_split_and_independent_scorer_reject_defect_controls() {
     let mut stale_adapter = snap.clone();
     stale_adapter.adapter_digest = format!("sha256:{}", sha256_bytes_hex(b"step1"));
     assert!(lr::verify_resume_parity(&snap, &stale_adapter, 1e-6, 1e-6).is_err());
+}
+
+#[test]
+fn sw_f413_qualification_evidence_emitter_emits_sealed_bundles() {
+    use lr::qualification_evidence as qe;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let peft_dir = tmp.path().join("peft");
+    fs::create_dir_all(&peft_dir).unwrap();
+    fs::write(peft_dir.join("adapter_config.json"), b"{\"r\":4}\n").unwrap();
+    fs::write(peft_dir.join("adapter_model.safetensors"), b"fake-adapter").unwrap();
+    let cfg_path = tmp.path().join("config.json");
+    fs::write(&cfg_path, b"{\"model_type\":\"qwen4\"}\n").unwrap();
+
+    let heldout = lr::heldout_examples();
+    let base_eval = lr::score_supervised_split(&heldout, |seq| vec![vec![0.0f32; 256]; seq.len()]);
+    let trained_eval = lr::score_supervised_split(&heldout, |seq| {
+        let cue = seq[2];
+        let tgt = if cue == lr::CUE_ALPHA {
+            lr::ANS_ALPHA
+        } else {
+            lr::ANS_BETA
+        };
+        let mut rows = vec![vec![0.0f32; 256]; seq.len()];
+        rows[3][tgt[0] as usize] = 3.0;
+        rows[4][tgt[1] as usize] = 3.0;
+        rows
+    });
+    let opt_tensors = BTreeMap::from([
+        ("master.w".to_string(), vec![0.1f32, 0.2]),
+        ("m.w".to_string(), vec![0.01f32, 0.02]),
+        ("v.w".to_string(), vec![0.001f32, 0.002]),
+    ]);
+    let resume = qe::ResumeEvidenceParams {
+        cancel_after_step: 2,
+        checkpoint_sha256: sha256_bytes_hex(b"ckpt"),
+        uninterrupted_rng_cursor_sha256: qe::rng_cursor_sha256(12, 6),
+        resumed_rng_cursor_sha256: qe::rng_cursor_sha256(12, 6),
+        uninterrupted_next_sample_id: "rng-4".to_string(),
+        resumed_next_sample_id: "rng-4".to_string(),
+        uninterrupted_step_losses: &[2.4, 2.2, 2.1, 2.0],
+        resumed_step_losses: &[2.4, 2.2, 2.1, 2.0],
+        uninterrupted_adapter_sha256: sha256_bytes_hex(b"adp"),
+        resumed_adapter_sha256: sha256_bytes_hex(b"adp"),
+        uninterrupted_optimizer_sha256: sha256_bytes_hex(b"opt"),
+        resumed_optimizer_sha256: sha256_bytes_hex(b"opt"),
+        uninterrupted_optimizer_tensors: &opt_tensors,
+        resumed_optimizer_tensors: &opt_tensors,
+    };
+    let meta = qe::ProofBindingMeta {
+        family: "qwen4",
+        backend: "candle-cuda",
+        objective: "supervised",
+        package: "candle-llm",
+        target: "candle_llm",
+        fqn: "learning_and_resume_tests::candle_qwen4_supervised_learning_export_resume_and_controls_proof",
+        actual_device: "candle-cuda",
+        cargo_features: &["model-inference-proof"],
+    };
+    let out_root = tmp.path().join("out");
+    let emitted = lr::emit_supervised_qualification_evidence_to_dir(
+        &out_root,
+        &meta,
+        &[qe::LoadedFileRecord::from_path("config", &cfg_path)],
+        6,
+        &base_eval,
+        &base_eval,
+        &trained_eval,
+        &peft_dir,
+        &format!("sha256:{}", sha256_bytes_hex(b"adp")),
+        true,
+        &resume,
+    );
+    assert!(emitted.is_file());
+    assert!(emitted
+        .parent()
+        .unwrap()
+        .join("replay_inputs/splits/heldout.json")
+        .is_file());
+    let parsed: Value = serde_json::from_slice(&fs::read(&emitted).unwrap()).unwrap();
+    assert_eq!(parsed["schema"], qe::EVIDENCE_SCHEMA);
+    assert_eq!(parsed["rule_version"], qe::RULE_VERSION);
+    assert!(parsed["binding_digest"].as_str().unwrap().len() == 64);
+    assert_eq!(
+        parsed["resume_evidence"]["uninterrupted"]["rng_cursor_sha256"],
+        parsed["resume_evidence"]["resumed"]["rng_cursor_sha256"]
+    );
+    assert_eq!(
+        parsed["resume_evidence"]["uninterrupted"]["next_sample_id"],
+        parsed["resume_evidence"]["resumed"]["next_sample_id"]
+    );
+    // Verify Python float formatting edge cases match CPython json.dumps
+    assert_eq!(qe::format_python_f64(0.0), "0.0");
+    assert_eq!(qe::format_python_f64(1.0), "1.0");
+    assert_eq!(qe::format_python_f64(1e-5), "1e-05");
+    assert_eq!(qe::format_python_f64(1.25e-5), "1.25e-05");
+    assert_eq!(qe::format_python_f64(1e-4), "0.0001");
+    assert_eq!(qe::format_python_f64(1e16), "1e+16");
+
+    // If an external caller sets TRAINER_QUALIFICATION_OUTPUT_DIR, also emit there for cross-language verification.
+    lr::emit_supervised_qualification_evidence_if_requested(
+        &meta,
+        &[qe::LoadedFileRecord::from_path("config", &cfg_path)],
+        6,
+        &base_eval,
+        &base_eval,
+        &trained_eval,
+        &peft_dir,
+        &format!("sha256:{}", sha256_bytes_hex(b"adp")),
+        true,
+        &resume,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -960,6 +1148,84 @@ fn candle_qwen4_supervised_learning_export_resume_and_controls_proof() {
     let _reloaded_lora =
         load_lora_from_peft_dir(&model, &job, &final_peft_receipt.peft_dir, policy)
             .expect("load_lora_from_peft_dir must succeed");
+
+    {
+        use lr::qualification_evidence as qe;
+        let actual_dev = if device.is_cuda() {
+            "candle-cuda"
+        } else if device.is_metal() {
+            "candle-metal"
+        } else {
+            "candle-cpu"
+        };
+        let unint_losses: Vec<f64> = unint_report.step_records.iter().map(|r| r.loss).collect();
+        let mut resumed_losses: Vec<f64> = cancelled_report
+            .step_records
+            .iter()
+            .map(|r| r.loss)
+            .collect();
+        resumed_losses.extend(resumed_report.step_records.iter().map(|r| r.loss));
+        let meta = qe::ProofBindingMeta {
+            family: "qwen4",
+            backend: "candle-cuda",
+            objective: "supervised",
+            package: "candle-llm",
+            target: "candle_llm",
+            fqn: "learning_and_resume_tests::candle_qwen4_supervised_learning_export_resume_and_controls_proof",
+            actual_device: actual_dev,
+            cargo_features: qe::default_cargo_features(),
+        };
+        let resume_params = qe::ResumeEvidenceParams {
+            cancel_after_step: lr::SUPERVISED_CANCEL_AFTER_STEP,
+            checkpoint_sha256: qe::file_sha256_or_hash(
+                &step2_resume.join(core_llm::training::RESUME_COMPLETE_FILENAME),
+                "step2-complete",
+            ),
+            uninterrupted_rng_cursor_sha256: qe::rng_cursor_sha256(
+                unint_snap.rng_draw_counter,
+                unint_snap.rng_step_cursor,
+            ),
+            resumed_rng_cursor_sha256: qe::rng_cursor_sha256(
+                resumed_snap.rng_draw_counter,
+                resumed_snap.rng_step_cursor,
+            ),
+            uninterrupted_next_sample_id: unint_snap.next_sample_id.clone(),
+            resumed_next_sample_id: resumed_snap.next_sample_id.clone(),
+            uninterrupted_step_losses: &unint_losses,
+            resumed_step_losses: &resumed_losses,
+            uninterrupted_adapter_sha256: unint_snap.adapter_digest.clone(),
+            resumed_adapter_sha256: resumed_snap.adapter_digest.clone(),
+            uninterrupted_optimizer_sha256: qe::file_sha256_or_hash(
+                &final_resume_receipt
+                    .resume_dir
+                    .join(core_llm::training::RESUME_OPTIMIZER_FILENAME),
+                "unint-opt",
+            ),
+            resumed_optimizer_sha256: qe::file_sha256_or_hash(
+                &resumed_resume_receipt
+                    .resume_dir
+                    .join(core_llm::training::RESUME_OPTIMIZER_FILENAME),
+                "resumed-opt",
+            ),
+            uninterrupted_optimizer_tensors: &unint_snap.optimizer_tensors,
+            resumed_optimizer_tensors: &resumed_snap.optimizer_tensors,
+        };
+        lr::emit_supervised_qualification_evidence_if_requested(
+            &meta,
+            &[
+                qe::LoadedFileRecord::from_path("config", &snap.join("config.json")),
+                qe::LoadedFileRecord::from_path("base_weights", &snap.join("model.safetensors")),
+            ],
+            unint_report.steps_completed,
+            &baseline_eval,
+            &frozen_eval,
+            &trained_eval,
+            &final_peft_receipt.peft_dir,
+            &final_peft_receipt.adapter_digest,
+            true,
+            &resume_params,
+        );
+    }
 
     #[cfg(feature = "model-inference-proof")]
     {
@@ -1754,6 +2020,119 @@ fn candle_qwen4_grpo_learning_export_resume_and_controls_proof() {
         stale_adapter_err.is_err(),
         "loading stale step-1 adapter with step-2 resume must fail"
     );
+
+    {
+        use lr::qualification_evidence as qe;
+        let actual_dev = if device.is_cuda() {
+            "candle-cuda"
+        } else if device.is_metal() {
+            "candle-metal"
+        } else {
+            "candle-cpu"
+        };
+        let unint_losses: Vec<f64> = unint_report
+            .step_records
+            .iter()
+            .map(|r| r.total_loss)
+            .collect();
+        let mut resumed_losses: Vec<f64> = cancelled_report
+            .step_records
+            .iter()
+            .map(|r| r.total_loss)
+            .collect();
+        resumed_losses.extend(resumed_report.step_records.iter().map(|r| r.total_loss));
+        let traces: Vec<lr::GrpoPolicyTraceRecord> = unint_report
+            .step_records
+            .iter()
+            .enumerate()
+            .map(|(i, rec)| {
+                let step = (i + 1) as u32;
+                let (pdir, _) =
+                    checkpoint_artifact_dirs(&unint_peft, &unint_resume, step, lr::GRPO_MAX_STEPS)
+                        .unwrap();
+                lr::GrpoPolicyTraceRecord {
+                    step,
+                    policy_adapter_sha256: qe::file_sha256_or_hash(
+                        &pdir.join("adapter_model.safetensors"),
+                        &format!("qwen4-grpo-step-{step}"),
+                    ),
+                    rollout_bundle_sha256: sha256_bytes_hex(
+                        sample_ids_unint
+                            .get(i)
+                            .map(String::as_bytes)
+                            .unwrap_or_else(|| b"rollout"),
+                    ),
+                    group_size: lr::GRPO_GROUP_SIZE,
+                    mean_reward: rec.mean_reward,
+                    reward_std: rec.std_reward,
+                    kl_term: rec.mean_kl,
+                    policy_loss: rec.policy_loss,
+                    fresh_rollout: true,
+                }
+            })
+            .collect();
+        let meta = qe::ProofBindingMeta {
+            family: "qwen4",
+            backend: "candle-cuda",
+            objective: "grpo",
+            package: "candle-llm",
+            target: "candle_llm",
+            fqn: "learning_and_resume_tests::candle_qwen4_grpo_learning_export_resume_and_controls_proof",
+            actual_device: actual_dev,
+            cargo_features: qe::default_cargo_features(),
+        };
+        let resume_params = qe::ResumeEvidenceParams {
+            cancel_after_step: lr::GRPO_CANCEL_AFTER_STEP,
+            checkpoint_sha256: qe::file_sha256_or_hash(
+                &step2_resume.join(core_llm::training::RESUME_COMPLETE_FILENAME),
+                "step2-complete",
+            ),
+            uninterrupted_rng_cursor_sha256: qe::rng_cursor_sha256(
+                unint_snap.rng_draw_counter,
+                unint_snap.rng_step_cursor,
+            ),
+            resumed_rng_cursor_sha256: qe::rng_cursor_sha256(
+                res_snap.rng_draw_counter,
+                res_snap.rng_step_cursor,
+            ),
+            uninterrupted_next_sample_id: unint_snap.next_sample_id.clone(),
+            resumed_next_sample_id: res_snap.next_sample_id.clone(),
+            uninterrupted_step_losses: &unint_losses,
+            resumed_step_losses: &resumed_losses,
+            uninterrupted_adapter_sha256: unint_snap.adapter_digest.clone(),
+            resumed_adapter_sha256: res_snap.adapter_digest.clone(),
+            uninterrupted_optimizer_sha256: qe::file_sha256_or_hash(
+                &final_resume
+                    .resume_dir
+                    .join(core_llm::training::RESUME_OPTIMIZER_FILENAME),
+                "unint-opt",
+            ),
+            resumed_optimizer_sha256: qe::file_sha256_or_hash(
+                &res_resume
+                    .resume_dir
+                    .join(core_llm::training::RESUME_OPTIMIZER_FILENAME),
+                "resumed-opt",
+            ),
+            uninterrupted_optimizer_tensors: &unint_snap.optimizer_tensors,
+            resumed_optimizer_tensors: &res_snap.optimizer_tensors,
+        };
+        lr::emit_grpo_qualification_evidence_if_requested(
+            &meta,
+            &[
+                qe::LoadedFileRecord::from_path("config", &snap.join("config.json")),
+                qe::LoadedFileRecord::from_path("base_weights", &snap.join("model.safetensors")),
+            ],
+            unint_report.optimizer_steps_completed,
+            &baseline_eval,
+            &frozen_eval,
+            &trained_eval,
+            &traces,
+            &final_peft.peft_dir,
+            &final_peft.adapter_digest,
+            true,
+            &resume_params,
+        );
+    }
 
     #[cfg(feature = "model-inference-proof")]
     {

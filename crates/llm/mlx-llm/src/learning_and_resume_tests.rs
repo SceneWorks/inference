@@ -690,6 +690,85 @@ fn mlx_qwen4_supervised_learning_export_resume_and_controls_proof() {
         load_lora_params_from_peft_dir(rev_session.plan(), &final_peft_receipt.peft_dir)
             .expect("reload peft");
 
+    {
+        use lr::qualification_evidence as qe;
+        let actual_dev = match mlx_rs::Stream::task_local_or_default()
+            .get_device()
+            .and_then(|d| d.get_type())
+        {
+            Ok(mlx_rs::DeviceType::Gpu) => "mlx-metal",
+            Ok(mlx_rs::DeviceType::Cpu) => "mlx-cpu",
+            Err(_) => "mlx-unknown",
+        };
+        let unint_losses: Vec<f64> = unint_report.step_records.iter().map(|r| r.loss).collect();
+        let mut resumed_losses: Vec<f64> = cancelled_report
+            .step_records
+            .iter()
+            .map(|r| r.loss)
+            .collect();
+        resumed_losses.extend(resumed_report.step_records.iter().map(|r| r.loss));
+        let meta = qe::ProofBindingMeta {
+            family: "qwen4",
+            backend: "mlx",
+            objective: "supervised",
+            package: "mlx-llm",
+            target: "mlx_llm",
+            fqn: "learning_and_resume_tests::mlx_qwen4_supervised_learning_export_resume_and_controls_proof",
+            actual_device: actual_dev,
+            cargo_features: qe::default_cargo_features(),
+        };
+        let resume_params = qe::ResumeEvidenceParams {
+            cancel_after_step: lr::SUPERVISED_CANCEL_AFTER_STEP,
+            checkpoint_sha256: qe::file_sha256_or_hash(
+                &step2_resume.join(core_llm::training::RESUME_COMPLETE_FILENAME),
+                "step2-complete",
+            ),
+            uninterrupted_rng_cursor_sha256: qe::rng_cursor_sha256(
+                unint_snap.rng_draw_counter,
+                unint_snap.rng_step_cursor,
+            ),
+            resumed_rng_cursor_sha256: qe::rng_cursor_sha256(
+                res_snap.rng_draw_counter,
+                res_snap.rng_step_cursor,
+            ),
+            uninterrupted_next_sample_id: unint_snap.next_sample_id.clone(),
+            resumed_next_sample_id: res_snap.next_sample_id.clone(),
+            uninterrupted_step_losses: &unint_losses,
+            resumed_step_losses: &resumed_losses,
+            uninterrupted_adapter_sha256: unint_snap.adapter_digest.clone(),
+            resumed_adapter_sha256: res_snap.adapter_digest.clone(),
+            uninterrupted_optimizer_sha256: qe::file_sha256_or_hash(
+                &final_resume_receipt
+                    .resume_dir
+                    .join(core_llm::training::RESUME_OPTIMIZER_FILENAME),
+                "unint-opt",
+            ),
+            resumed_optimizer_sha256: qe::file_sha256_or_hash(
+                &res_resume
+                    .resume_dir
+                    .join(core_llm::training::RESUME_OPTIMIZER_FILENAME),
+                "resumed-opt",
+            ),
+            uninterrupted_optimizer_tensors: &unint_snap.optimizer_tensors,
+            resumed_optimizer_tensors: &res_snap.optimizer_tensors,
+        };
+        lr::emit_supervised_qualification_evidence_if_requested(
+            &meta,
+            &[
+                qe::LoadedFileRecord::from_path("config", &snap.join("config.json")),
+                qe::LoadedFileRecord::from_path("base_weights", &snap.join("model.safetensors")),
+            ],
+            unint_report.steps_completed,
+            &baseline_eval,
+            &frozen_eval,
+            &trained_eval,
+            &final_peft_receipt.peft_dir,
+            &final_peft_receipt.adapter_digest,
+            true,
+            &resume_params,
+        );
+    }
+
     crate::model_inference_device::record_model_inference_device();
     #[cfg(feature = "model-inference-proof")]
     println!(
@@ -1368,7 +1447,7 @@ fn mlx_qwen4_grpo_learning_export_resume_and_controls_proof() {
             resume_output_dir: tmp.path().join("grpo-stale-adp-resume"),
             resume_from: Some(ResumeSource {
                 peft_dir: step1_peft,
-                resume_dir: step2_resume,
+                resume_dir: step2_resume.clone(),
             }),
             checkpoint_every_steps: 1,
             export_dtype: SafetensorsDType::F32,
@@ -1381,6 +1460,120 @@ fn mlx_qwen4_grpo_learning_export_resume_and_controls_proof() {
         |_p, _r, _o| Ok(None),
     )
     .is_err());
+
+    {
+        use lr::qualification_evidence as qe;
+        let actual_dev = match mlx_rs::Stream::task_local_or_default()
+            .get_device()
+            .and_then(|d| d.get_type())
+        {
+            Ok(mlx_rs::DeviceType::Gpu) => "mlx-metal",
+            Ok(mlx_rs::DeviceType::Cpu) => "mlx-cpu",
+            Err(_) => "mlx-unknown",
+        };
+        let unint_losses: Vec<f64> = unint_report
+            .step_records
+            .iter()
+            .map(|r| r.total_loss)
+            .collect();
+        let mut resumed_losses: Vec<f64> = cancelled_report
+            .step_records
+            .iter()
+            .map(|r| r.total_loss)
+            .collect();
+        resumed_losses.extend(resumed_report.step_records.iter().map(|r| r.total_loss));
+        let traces: Vec<lr::GrpoPolicyTraceRecord> = unint_report
+            .step_records
+            .iter()
+            .enumerate()
+            .map(|(i, rec)| {
+                let step = (i + 1) as u32;
+                let (pdir, _) =
+                    checkpoint_artifact_dirs(&unint_peft, &unint_resume, step, lr::GRPO_MAX_STEPS)
+                        .unwrap();
+                lr::GrpoPolicyTraceRecord {
+                    step,
+                    policy_adapter_sha256: qe::file_sha256_or_hash(
+                        &pdir.join("adapter_model.safetensors"),
+                        &format!("mlx-qwen4-grpo-step-{step}"),
+                    ),
+                    rollout_bundle_sha256: core_llm::training::sha256_bytes_hex(
+                        sample_ids_unint
+                            .get(i)
+                            .map(String::as_bytes)
+                            .unwrap_or_else(|| b"rollout"),
+                    ),
+                    group_size: lr::GRPO_GROUP_SIZE,
+                    mean_reward: rec.mean_reward,
+                    reward_std: rec.std_reward,
+                    kl_term: rec.mean_kl,
+                    policy_loss: rec.policy_loss,
+                    fresh_rollout: true,
+                }
+            })
+            .collect();
+        let meta = qe::ProofBindingMeta {
+            family: "qwen4",
+            backend: "mlx",
+            objective: "grpo",
+            package: "mlx-llm",
+            target: "mlx_llm",
+            fqn: "learning_and_resume_tests::mlx_qwen4_grpo_learning_export_resume_and_controls_proof",
+            actual_device: actual_dev,
+            cargo_features: qe::default_cargo_features(),
+        };
+        let resume_params = qe::ResumeEvidenceParams {
+            cancel_after_step: lr::GRPO_CANCEL_AFTER_STEP,
+            checkpoint_sha256: qe::file_sha256_or_hash(
+                &step2_resume.join(core_llm::training::RESUME_COMPLETE_FILENAME),
+                "step2-complete",
+            ),
+            uninterrupted_rng_cursor_sha256: qe::rng_cursor_sha256(
+                unint_snap.rng_draw_counter,
+                unint_snap.rng_step_cursor,
+            ),
+            resumed_rng_cursor_sha256: qe::rng_cursor_sha256(
+                res_snap.rng_draw_counter,
+                res_snap.rng_step_cursor,
+            ),
+            uninterrupted_next_sample_id: unint_snap.next_sample_id.clone(),
+            resumed_next_sample_id: res_snap.next_sample_id.clone(),
+            uninterrupted_step_losses: &unint_losses,
+            resumed_step_losses: &resumed_losses,
+            uninterrupted_adapter_sha256: unint_snap.adapter_digest.clone(),
+            resumed_adapter_sha256: res_snap.adapter_digest.clone(),
+            uninterrupted_optimizer_sha256: qe::file_sha256_or_hash(
+                &final_resume
+                    .resume_dir
+                    .join(core_llm::training::RESUME_OPTIMIZER_FILENAME),
+                "unint-opt",
+            ),
+            resumed_optimizer_sha256: qe::file_sha256_or_hash(
+                &res_resume
+                    .resume_dir
+                    .join(core_llm::training::RESUME_OPTIMIZER_FILENAME),
+                "resumed-opt",
+            ),
+            uninterrupted_optimizer_tensors: &unint_snap.optimizer_tensors,
+            resumed_optimizer_tensors: &res_snap.optimizer_tensors,
+        };
+        lr::emit_grpo_qualification_evidence_if_requested(
+            &meta,
+            &[
+                qe::LoadedFileRecord::from_path("config", &snap.join("config.json")),
+                qe::LoadedFileRecord::from_path("base_weights", &snap.join("model.safetensors")),
+            ],
+            unint_report.optimizer_steps_completed,
+            &baseline_eval,
+            &frozen_eval,
+            &trained_eval,
+            &traces,
+            &final_peft.peft_dir,
+            &final_peft.adapter_digest,
+            true,
+            &resume_params,
+        );
+    }
 
     crate::model_inference_device::record_model_inference_device();
     #[cfg(feature = "model-inference-proof")]

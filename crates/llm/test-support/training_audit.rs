@@ -7,6 +7,10 @@
 //! clipping, AdamW moments, and FP32 master parameters with pre-set precision bounds.
 #![allow(dead_code)]
 
+#[allow(clippy::duplicate_mod)]
+#[path = "qualification_evidence.rs"]
+pub mod qualification_evidence;
+
 use core_llm::output::FinishReason;
 use core_llm::training::{
     build_grpo_filtered_support_plan, grpo_logprob_temperature, DataPermissionBinding,
@@ -1616,4 +1620,100 @@ pub(crate) fn verify_ac3_mutation_rejections(
         err.contains(".clipped_grad_norm") || err.contains(".m."),
         "wrong clip direction should fail at clipped_grad_norm or moment check, got: {err}"
     );
+}
+
+pub(crate) fn extract_kl_grad_diff_pair(
+    grads_beta0: &BTreeMap<String, Vec<f32>>,
+    grads_beta_pos: &BTreeMap<String, Vec<f32>>,
+    kl_only_grads: &BTreeMap<String, Vec<f32>>,
+    kl_beta: f64,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut obs = Vec::new();
+    let mut exp = Vec::new();
+    for (k, exp_v) in kl_only_grads {
+        let Some(g0) = grads_beta0.get(k) else {
+            continue;
+        };
+        let Some(gp) = grads_beta_pos.get(k) else {
+            continue;
+        };
+        for ((&a, &b), &e) in gp.iter().zip(g0.iter()).zip(exp_v.iter()) {
+            obs.push(((f64::from(a) - f64::from(b)) / kl_beta) as f32);
+            exp.push(e);
+        }
+    }
+    (obs, exp)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_numerical_qualification_evidence_to_dir(
+    out_root: &Path,
+    meta: &qualification_evidence::ProofBindingMeta<'_>,
+    precision_mode: &str,
+    loaded_files: &[qualification_evidence::LoadedFileRecord],
+    replay_inputs: &[qualification_evidence::ReplayInputFile],
+    half: &qualification_evidence::NumericalHalfParams<'_>,
+    mutation_controls: &[(&str, f64, f64)],
+) -> PathBuf {
+    let half_val = qualification_evidence::build_numerical_half_value(half);
+    let controls_val: Vec<Value> = mutation_controls
+        .iter()
+        .map(|&(name, observed_metric, threshold)| {
+            serde_json::json!({
+                "control": name,
+                "rejected": true,
+                "observed_metric": observed_metric,
+                "threshold": threshold,
+            })
+        })
+        .collect();
+    let mut num_obj = serde_json::Map::new();
+    num_obj.insert(
+        "precision_mode".to_string(),
+        Value::String(precision_mode.to_string()),
+    );
+    match precision_mode {
+        "bf16" => {
+            num_obj.insert("bf16".to_string(), half_val);
+        }
+        "fp32" => {
+            num_obj.insert("fp32".to_string(), half_val);
+        }
+        _ => {
+            num_obj.insert("bf16".to_string(), half_val.clone());
+            num_obj.insert("fp32".to_string(), half_val);
+        }
+    }
+    num_obj.insert("mutation_controls".to_string(), Value::Array(controls_val));
+    let mut extra = BTreeMap::new();
+    extra.insert("numerical".to_string(), Value::Object(num_obj));
+    qualification_evidence::write_sealed_evidence_bundle(
+        out_root,
+        meta,
+        loaded_files,
+        replay_inputs,
+        extra,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_numerical_qualification_evidence_if_requested(
+    meta: &qualification_evidence::ProofBindingMeta<'_>,
+    precision_mode: &str,
+    loaded_files: &[qualification_evidence::LoadedFileRecord],
+    replay_inputs: &[qualification_evidence::ReplayInputFile],
+    half: &qualification_evidence::NumericalHalfParams<'_>,
+    mutation_controls: &[(&str, f64, f64)],
+) {
+    if let Some(out_root) = qualification_evidence::output_dir_from_env() {
+        emit_numerical_qualification_evidence_to_dir(
+            &out_root,
+            meta,
+            precision_mode,
+            loaded_files,
+            replay_inputs,
+            half,
+            mutation_controls,
+        );
+    }
 }

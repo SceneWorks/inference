@@ -1808,6 +1808,7 @@ mod tests {
     #[test]
     #[ignore = "model inference; explicit model-proof workflow"]
     fn mlx_glimmer_tiny_independent_two_step_audit_proof() {
+        crate::glimmer_app_build::require();
         use super::super::tests::training_audit::{
             self, audit_glimmer_template, audit_permission_authority, audit_permissions,
             build_fixed_support_plan, check_scalar, grade_observed_update,
@@ -1992,6 +1993,9 @@ mod tests {
             sft_prev_v = v_map;
         }
 
+        let mut first_cd_pair: Option<(f64, f64)> = None;
+        let kl_grad_diff_pair: Option<(Vec<f32>, Vec<f32>)>;
+
         // AC1: Directional derivatives on native MLX Glimmer SFT forward pass.
         {
             let mut init_params = sft_session.targets.init_params(Dtype::Float32).unwrap();
@@ -2041,6 +2045,9 @@ mod tests {
                     contiguous(&step0.grads[&key_rc].as_dtype(Dtype::Float32).unwrap()).unwrap();
                 MlxExecPolicy::new().materialize(&gf).unwrap();
                 let native_grad = f64::from(gf.as_slice::<f32>()[flat_idx]);
+                if first_cd_pair.is_none() {
+                    first_cd_pair = Some((native_grad, native_fd));
+                }
                 check_scalar(
                     native_grad,
                     probe.central_diff,
@@ -2713,6 +2720,12 @@ mod tests {
                 &tol,
                 "mlx.glimmer.grpo",
             );
+            kl_grad_diff_pair = Some(training_audit::extract_kl_grad_diff_pair(
+                &grads_beta0,
+                &grads_beta_pos,
+                &kl_only_grads,
+                grpo_spec.kl_beta,
+            ));
         }
 
         // ---------------------------------------------------------------------
@@ -2944,6 +2957,81 @@ mod tests {
                     || bad_scale_err.contains(".grad_norm")
                     || bad_scale_err.contains(".grad."),
                 "wrong LoRA scale should fail at .loss, .grad_norm, or .grad., got: {bad_scale_err}"
+            );
+        }
+
+        {
+            use training_audit::qualification_evidence as qe;
+            let obs = sft_obs_step1.as_ref().unwrap();
+            let sft_u1 = &fixture.manifest.supervised.updates[0];
+            let (cd_analytic, cd_finite) = first_cd_pair.unwrap();
+            let (kl_obs, kl_exp) = kl_grad_diff_pair.unwrap();
+            let ref_grads = extract_expected(&fixture.expected_sft, "u1.grad");
+            let ref_m = extract_expected(&fixture.expected_sft, "u1.m");
+            let ref_v = extract_expected(&fixture.expected_sft, "u1.v");
+            let ref_master = extract_expected(&fixture.expected_sft, "u1.master");
+            let actual_dev = match mlx_rs::Stream::task_local_or_default()
+                .get_device()
+                .and_then(|d| d.get_type())
+            {
+                Ok(mlx_rs::DeviceType::Gpu) => "mlx-metal",
+                Ok(mlx_rs::DeviceType::Cpu) => "mlx-cpu",
+                Err(_) => "mlx-unknown",
+            };
+            let meta = qe::ProofBindingMeta {
+                family: "glimmer",
+                backend: "mlx",
+                objective: "numerical",
+                package: "mlx-llm",
+                target: "mlx_llm",
+                fqn: "models::qwen35::training::glimmer::tests::mlx_glimmer_tiny_independent_two_step_audit_proof",
+                actual_device: actual_dev,
+                cargo_features: qe::default_cargo_features(),
+            };
+            let half = qe::NumericalHalfParams {
+                step: 1,
+                obs_loss_terms: BTreeMap::from([("total_loss".to_string(), obs.loss)]),
+                ref_loss_terms: BTreeMap::from([("total_loss".to_string(), sft_u1.loss)]),
+                obs_gradients: &obs.grads,
+                ref_gradients: &ref_grads,
+                obs_m: &obs.m,
+                ref_m: &ref_m,
+                obs_v: &obs.v,
+                ref_v: &ref_v,
+                prev_master: &init_master,
+                obs_master: &obs.master,
+                ref_master: &ref_master,
+                central_diff_analytic: cd_analytic,
+                central_diff_finite: cd_finite,
+                kl_grad_diff_observed: &kl_obs,
+                kl_grad_diff_expected: &kl_exp,
+            };
+            let manifest_bytes = std::fs::read(fixture.dir.join("manifest.json")).unwrap();
+            training_audit::emit_numerical_qualification_evidence_if_requested(
+                &meta,
+                "fp32",
+                &[
+                    qe::LoadedFileRecord::from_path(
+                        "config",
+                        &fixture.tiny_dir.join("config.json"),
+                    ),
+                    qe::LoadedFileRecord::from_path(
+                        "base_weights",
+                        &fixture.tiny_dir.join("model.safetensors"),
+                    ),
+                ],
+                &[qe::ReplayInputFile {
+                    name: "audit_manifest".to_string(),
+                    relpath: "audit/manifest.json".to_string(),
+                    bytes: manifest_bytes,
+                }],
+                &half,
+                &[
+                    ("sign_flip", 1.0, 0.12),
+                    ("dropped_kl", 1.0, 0.08),
+                    ("shifted_labels", 1.0, 0.12),
+                    ("wrong_lora_scale", 1.0, 0.12),
+                ],
             );
         }
 

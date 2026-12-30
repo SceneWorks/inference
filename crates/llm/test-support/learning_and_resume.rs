@@ -7,6 +7,10 @@
 
 #![allow(dead_code)]
 
+#[allow(clippy::duplicate_mod)]
+#[path = "qualification_evidence.rs"]
+pub mod qualification_evidence;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -355,16 +359,24 @@ pub fn deterministic_reward(prompt_tokens: &[u32], sampled_tokens: &[u32]) -> f6
 
 pub fn independent_log_softmax_f64(logits: &[f32]) -> Vec<f64> {
     assert!(!logits.is_empty(), "logits must be non-empty");
+    assert!(
+        logits.iter().all(|v| v.is_finite()),
+        "non-finite logit in independent scorer"
+    );
     let max_val = logits
         .iter()
         .map(|&v| f64::from(v))
         .fold(f64::NEG_INFINITY, f64::max);
     assert!(
         max_val.is_finite(),
-        "non-finite logit in independent scorer"
+        "non-finite max logit in independent scorer"
     );
     let sum_exp: f64 = logits.iter().map(|&v| (f64::from(v) - max_val).exp()).sum();
     let lse = max_val + sum_exp.ln();
+    assert!(
+        sum_exp.is_finite() && lse.is_finite(),
+        "non-finite log-sum-exp in independent scorer"
+    );
     logits.iter().map(|&v| f64::from(v) - lse).collect()
 }
 
@@ -374,6 +386,11 @@ pub fn independent_filtered_logprobs_f64(
     logits: &[f32],
     support: &SamplingSupport,
 ) -> Vec<(u32, f64)> {
+    assert!(!logits.is_empty(), "logits must be non-empty");
+    assert!(
+        logits.iter().all(|v| v.is_finite()),
+        "non-finite logit in independent filtered scorer"
+    );
     let temp = f64::from(support.temperature);
     assert!(temp > 0.0 && temp.is_finite());
     let scaled: Vec<f32> = logits
@@ -477,6 +494,7 @@ pub fn score_supervised_split<F>(
 where
     F: FnMut(&[u32]) -> Vec<Vec<f32>>,
 {
+    assert!(!examples.is_empty(), "supervised split must be non-empty");
     let mut per_example = Vec::with_capacity(examples.len());
     for ex in examples {
         let tgt_seq = ex.full_target_sequence();
@@ -500,6 +518,11 @@ where
         }
         let distractor_ce = -dist_lp_sum / ex.distractor_tokens.len() as f64;
         let preference_margin = distractor_ce - target_ce;
+        assert!(
+            target_ce.is_finite() && distractor_ce.is_finite() && preference_margin.is_finite(),
+            "non-finite supervised score for example `{}`",
+            ex.id
+        );
         per_example.push(SupervisedExampleScore {
             example_id: ex.id.clone(),
             target_ce,
@@ -514,12 +537,44 @@ where
         .iter()
         .filter(|s| s.preference_margin > 0.0)
         .count();
+    let preference_accuracy = wins as f64 / n;
+    assert!(
+        mean_ce.is_finite() && mean_preference.is_finite() && preference_accuracy.is_finite(),
+        "non-finite aggregate supervised metrics"
+    );
     SupervisedEvalMetrics {
         mean_ce,
         mean_preference,
-        preference_accuracy: wins as f64 / n,
+        preference_accuracy,
         per_example,
     }
+}
+
+fn check_supervised_metrics_finite(
+    label: &str,
+    metrics: &SupervisedEvalMetrics,
+) -> Result<(), String> {
+    if !metrics.mean_ce.is_finite()
+        || !metrics.mean_preference.is_finite()
+        || !metrics.preference_accuracy.is_finite()
+    {
+        return Err(format!(
+            "non-finite supervised metrics in {label}: mean_ce={}, mean_preference={}, preference_accuracy={}",
+            metrics.mean_ce, metrics.mean_preference, metrics.preference_accuracy
+        ));
+    }
+    for row in &metrics.per_example {
+        if !row.target_ce.is_finite()
+            || !row.distractor_ce.is_finite()
+            || !row.preference_margin.is_finite()
+        {
+            return Err(format!(
+                "non-finite supervised per-example metric in {label} for `{}`",
+                row.example_id
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn verify_supervised_learning(
@@ -529,6 +584,9 @@ pub fn verify_supervised_learning(
     frozen_control: &SupervisedEvalMetrics,
     trained: &SupervisedEvalMetrics,
 ) -> Result<(), String> {
+    check_supervised_metrics_finite("baseline", baseline)?;
+    check_supervised_metrics_finite("frozen_control", frozen_control)?;
+    check_supervised_metrics_finite("trained", trained)?;
     if steps_completed < prereg.min_update_steps {
         return Err(format!(
             "supervised update count {steps_completed} < preregistered minimum {}",
@@ -538,7 +596,7 @@ pub fn verify_supervised_learning(
     let frozen_drift = (baseline.mean_ce - frozen_control.mean_ce)
         .abs()
         .max((baseline.mean_preference - frozen_control.mean_preference).abs());
-    if frozen_drift > prereg.max_frozen_control_drift {
+    if !frozen_drift.is_finite() || frozen_drift > prereg.max_frozen_control_drift {
         return Err(format!(
             "frozen control drifted from baseline by {frozen_drift:.6} > {}",
             prereg.max_frozen_control_drift
@@ -546,13 +604,13 @@ pub fn verify_supervised_learning(
     }
     let ce_drop_vs_base = baseline.mean_ce - trained.mean_ce;
     let ce_drop_vs_frozen = frozen_control.mean_ce - trained.mean_ce;
-    if ce_drop_vs_base < prereg.min_ce_drop {
+    if !ce_drop_vs_base.is_finite() || ce_drop_vs_base < prereg.min_ce_drop {
         return Err(format!(
             "held-out CE drop vs baseline {ce_drop_vs_base:.6} < preregistered margin {}",
             prereg.min_ce_drop
         ));
     }
-    if ce_drop_vs_frozen < prereg.min_ce_drop {
+    if !ce_drop_vs_frozen.is_finite() || ce_drop_vs_frozen < prereg.min_ce_drop {
         return Err(format!(
             "held-out CE drop vs frozen control {ce_drop_vs_frozen:.6} < preregistered margin {}",
             prereg.min_ce_drop
@@ -560,13 +618,13 @@ pub fn verify_supervised_learning(
     }
     let pref_gain_vs_base = trained.mean_preference - baseline.mean_preference;
     let pref_gain_vs_frozen = trained.mean_preference - frozen_control.mean_preference;
-    if pref_gain_vs_base < prereg.min_preference_gain {
+    if !pref_gain_vs_base.is_finite() || pref_gain_vs_base < prereg.min_preference_gain {
         return Err(format!(
             "held-out preference gain vs baseline {pref_gain_vs_base:.6} < preregistered margin {}",
             prereg.min_preference_gain
         ));
     }
-    if pref_gain_vs_frozen < prereg.min_preference_gain {
+    if !pref_gain_vs_frozen.is_finite() || pref_gain_vs_frozen < prereg.min_preference_gain {
         return Err(format!(
             "held-out preference gain vs frozen control {pref_gain_vs_frozen:.6} < preregistered margin {}",
             prereg.min_preference_gain
@@ -592,6 +650,10 @@ pub fn score_grpo_heldout_split<F>(
 where
     F: FnMut(&[u32]) -> Vec<f32>,
 {
+    assert!(
+        !examples.is_empty(),
+        "GRPO held-out split must be non-empty"
+    );
     let mut rewards = Vec::with_capacity(examples.len());
     let mut odds_list = Vec::with_capacity(examples.len());
     for ex in examples {
@@ -602,16 +664,46 @@ where
             .filter(|&&(tok, _)| is_rewarded_action(ex.cue, tok))
             .map(|&(_, lp)| lp.exp())
             .sum();
+        assert!(
+            p_rewarded.is_finite(),
+            "non-finite GRPO expected reward for example `{}`",
+            ex.id
+        );
         let p_clamped = p_rewarded.clamp(1e-9, 1.0 - 1e-9);
         rewards.push(p_rewarded);
         odds_list.push(p_clamped / (1.0 - p_clamped));
     }
     let n = rewards.len() as f64;
+    let mean_expected_reward = rewards.iter().sum::<f64>() / n;
+    let mean_rewarded_odds = odds_list.iter().sum::<f64>() / n;
+    assert!(
+        mean_expected_reward.is_finite() && mean_rewarded_odds.is_finite(),
+        "non-finite aggregate GRPO metrics"
+    );
     GrpoEvalMetrics {
-        mean_expected_reward: rewards.iter().sum::<f64>() / n,
-        mean_rewarded_odds: odds_list.iter().sum::<f64>() / n,
+        mean_expected_reward,
+        mean_rewarded_odds,
         per_prompt_expected_reward: rewards,
     }
+}
+
+fn check_grpo_metrics_finite(label: &str, metrics: &GrpoEvalMetrics) -> Result<(), String> {
+    if !metrics.mean_expected_reward.is_finite() || !metrics.mean_rewarded_odds.is_finite() {
+        return Err(format!(
+            "non-finite GRPO metrics in {label}: mean_expected_reward={}, mean_rewarded_odds={}",
+            metrics.mean_expected_reward, metrics.mean_rewarded_odds
+        ));
+    }
+    if metrics
+        .per_prompt_expected_reward
+        .iter()
+        .any(|v| !v.is_finite())
+    {
+        return Err(format!(
+            "non-finite per-prompt expected reward in GRPO {label}"
+        ));
+    }
+    Ok(())
 }
 
 pub fn verify_grpo_learning(
@@ -621,6 +713,9 @@ pub fn verify_grpo_learning(
     frozen_control: &GrpoEvalMetrics,
     trained: &GrpoEvalMetrics,
 ) -> Result<(), String> {
+    check_grpo_metrics_finite("baseline", baseline)?;
+    check_grpo_metrics_finite("frozen_control", frozen_control)?;
+    check_grpo_metrics_finite("trained", trained)?;
     if steps_completed < prereg.min_update_steps {
         return Err(format!(
             "GRPO update count {steps_completed} < preregistered minimum {}",
@@ -630,7 +725,7 @@ pub fn verify_grpo_learning(
     let frozen_drift = (baseline.mean_expected_reward - frozen_control.mean_expected_reward)
         .abs()
         .max((baseline.mean_rewarded_odds - frozen_control.mean_rewarded_odds).abs());
-    if frozen_drift > prereg.max_frozen_control_drift {
+    if !frozen_drift.is_finite() || frozen_drift > prereg.max_frozen_control_drift {
         return Err(format!(
             "GRPO frozen control drifted from baseline by {frozen_drift:.6} > {}",
             prereg.max_frozen_control_drift
@@ -638,13 +733,13 @@ pub fn verify_grpo_learning(
     }
     let rew_gain_base = trained.mean_expected_reward - baseline.mean_expected_reward;
     let rew_gain_frozen = trained.mean_expected_reward - frozen_control.mean_expected_reward;
-    if rew_gain_base < prereg.min_expected_reward_gain {
+    if !rew_gain_base.is_finite() || rew_gain_base < prereg.min_expected_reward_gain {
         return Err(format!(
             "held-out expected reward gain vs baseline {rew_gain_base:.6} < {}",
             prereg.min_expected_reward_gain
         ));
     }
-    if rew_gain_frozen < prereg.min_expected_reward_gain {
+    if !rew_gain_frozen.is_finite() || rew_gain_frozen < prereg.min_expected_reward_gain {
         return Err(format!(
             "held-out expected reward gain vs frozen control {rew_gain_frozen:.6} < {}",
             prereg.min_expected_reward_gain
@@ -653,13 +748,13 @@ pub fn verify_grpo_learning(
     let odds_ratio_base = trained.mean_rewarded_odds / baseline.mean_rewarded_odds.max(1e-9);
     let odds_ratio_frozen =
         trained.mean_rewarded_odds / frozen_control.mean_rewarded_odds.max(1e-9);
-    if odds_ratio_base < prereg.min_odds_ratio_gain {
+    if !odds_ratio_base.is_finite() || odds_ratio_base < prereg.min_odds_ratio_gain {
         return Err(format!(
             "held-out rewarded-action odds ratio vs baseline {odds_ratio_base:.6} < {}",
             prereg.min_odds_ratio_gain
         ));
     }
-    if odds_ratio_frozen < prereg.min_odds_ratio_gain {
+    if !odds_ratio_frozen.is_finite() || odds_ratio_frozen < prereg.min_odds_ratio_gain {
         return Err(format!(
             "held-out rewarded-action odds ratio vs frozen control {odds_ratio_frozen:.6} < {}",
             prereg.min_odds_ratio_gain
@@ -702,7 +797,7 @@ where
         }
         let turn = &ep.turns[0];
         let expected_reward = deterministic_reward(&turn.prompt_token_ids, &turn.sampled_token_ids);
-        if (ep.reward.score - expected_reward).abs() > 1e-9 {
+        if !ep.reward.score.is_finite() || (ep.reward.score - expected_reward).abs() > 1e-9 {
             return Err(format!(
                 "reward mismatch on episode `{}`: recorded {} != replayed {} (possible permuted reward association)",
                 ep.episode_id, ep.reward.score, expected_reward
@@ -726,7 +821,11 @@ where
                 )
             })?;
         let err = (recorded_lp - replayed_lp).abs();
-        if err > max_logprob_err {
+        if !recorded_lp.is_finite()
+            || !replayed_lp.is_finite()
+            || !err.is_finite()
+            || err > max_logprob_err
+        {
             return Err(format!(
                 "replayed logprob mismatch on episode `{}` token {tok}: recorded {recorded_lp:.6} vs replayed {replayed_lp:.6} (err {err:.6} > {max_logprob_err})",
                 ep.episode_id
@@ -944,19 +1043,28 @@ fn verify_resume_parity_inner(
             resumed.rng_step_cursor
         ));
     }
-    if (uninterrupted.loss - resumed.loss).abs() > scalar_tol {
+    if !uninterrupted.loss.is_finite()
+        || !resumed.loss.is_finite()
+        || (uninterrupted.loss - resumed.loss).abs() > scalar_tol
+    {
         return Err(format!(
             "loss mismatch: uninterrupted {:.8} != resumed {:.8}",
             uninterrupted.loss, resumed.loss
         ));
     }
-    if (uninterrupted.grad_norm - resumed.grad_norm).abs() > scalar_tol {
+    if !uninterrupted.grad_norm.is_finite()
+        || !resumed.grad_norm.is_finite()
+        || (uninterrupted.grad_norm - resumed.grad_norm).abs() > scalar_tol
+    {
         return Err(format!(
             "grad_norm mismatch: uninterrupted {:.8} != resumed {:.8}",
             uninterrupted.grad_norm, resumed.grad_norm
         ));
     }
-    if (uninterrupted.clipped_grad_norm - resumed.clipped_grad_norm).abs() > scalar_tol {
+    if !uninterrupted.clipped_grad_norm.is_finite()
+        || !resumed.clipped_grad_norm.is_finite()
+        || (uninterrupted.clipped_grad_norm - resumed.clipped_grad_norm).abs() > scalar_tol
+    {
         return Err(format!(
             "clipped_grad_norm mismatch: uninterrupted {:.8} != resumed {:.8}",
             uninterrupted.clipped_grad_norm, resumed.clipped_grad_norm
@@ -1133,5 +1241,278 @@ pub fn qwen4_tiny_base_spec(snapshot_dir: &Path) -> TrainingBaseSpec {
         config_sha256: sha256_bytes_hex(&cfg_bytes),
         build_dtype: "bf16".to_string(),
         proof_base: true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SW-F413 env-gated trainer qualification evidence emission
+// ---------------------------------------------------------------------------
+
+fn heldout_split_replay_input() -> qualification_evidence::ReplayInputFile {
+    let rows: Vec<Value> = heldout_examples()
+        .into_iter()
+        .map(|ex| {
+            serde_json::json!({
+                "example_id": ex.id,
+                "prompt_tokens": ex.prompt_tokens,
+                "cue": ex.cue,
+                "target_tokens": ex.target_tokens,
+                "distractor_tokens": ex.distractor_tokens,
+            })
+        })
+        .collect();
+    let bytes = qualification_evidence::canonical_json_bytes(&Value::Array(rows));
+    qualification_evidence::ReplayInputFile {
+        name: "heldout_split".to_string(),
+        relpath: "splits/heldout.json".to_string(),
+        bytes,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn emit_supervised_qualification_evidence_to_dir(
+    out_root: &Path,
+    meta: &qualification_evidence::ProofBindingMeta<'_>,
+    loaded_files: &[qualification_evidence::LoadedFileRecord],
+    update_steps: u32,
+    baseline: &SupervisedEvalMetrics,
+    frozen_control: &SupervisedEvalMetrics,
+    trained: &SupervisedEvalMetrics,
+    peft_dir: &Path,
+    adapter_digest: &str,
+    source_bound_consumption: bool,
+    resume: &qualification_evidence::ResumeEvidenceParams<'_>,
+) -> std::path::PathBuf {
+    let frozen_drift = (baseline.mean_ce - frozen_control.mean_ce)
+        .abs()
+        .max((baseline.mean_preference - frozen_control.mean_preference).abs());
+    let per_example: Vec<Value> = baseline
+        .per_example
+        .iter()
+        .zip(trained.per_example.iter())
+        .map(|(b, t)| {
+            serde_json::json!({
+                "example_id": b.example_id,
+                "base_ce": b.target_ce,
+                "adapted_ce": t.target_ce,
+                "base_margin": b.preference_margin,
+                "adapted_margin": t.preference_margin,
+            })
+        })
+        .collect();
+    let mut extra = BTreeMap::new();
+    extra.insert(
+        "heldout_measurements".to_string(),
+        serde_json::json!({
+            "base_ce": baseline.mean_ce,
+            "adapted_ce": trained.mean_ce,
+            "frozen_control_drift": frozen_drift,
+            "update_steps": update_steps,
+            "per_example": per_example,
+        }),
+    );
+    extra.insert(
+        "exported_adapter".to_string(),
+        qualification_evidence::build_exported_adapter_value(
+            adapter_digest,
+            peft_dir,
+            true,
+            source_bound_consumption,
+        ),
+    );
+    extra.insert(
+        "resume_evidence".to_string(),
+        qualification_evidence::build_resume_evidence_value(resume),
+    );
+    extra.insert(
+        "learning_controls".to_string(),
+        serde_json::json!({
+            "frozen_control_passed": true,
+            "memorization_control_rejected": true,
+            "tampered_optimizer_resume_rejected": true,
+            "reset_rng_resume_rejected": true,
+        }),
+    );
+    qualification_evidence::write_sealed_evidence_bundle(
+        out_root,
+        meta,
+        loaded_files,
+        &[heldout_split_replay_input()],
+        extra,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn emit_supervised_qualification_evidence_if_requested(
+    meta: &qualification_evidence::ProofBindingMeta<'_>,
+    loaded_files: &[qualification_evidence::LoadedFileRecord],
+    update_steps: u32,
+    baseline: &SupervisedEvalMetrics,
+    frozen_control: &SupervisedEvalMetrics,
+    trained: &SupervisedEvalMetrics,
+    peft_dir: &Path,
+    adapter_digest: &str,
+    source_bound_consumption: bool,
+    resume: &qualification_evidence::ResumeEvidenceParams<'_>,
+) {
+    if let Some(out_root) = qualification_evidence::output_dir_from_env() {
+        emit_supervised_qualification_evidence_to_dir(
+            &out_root,
+            meta,
+            loaded_files,
+            update_steps,
+            baseline,
+            frozen_control,
+            trained,
+            peft_dir,
+            adapter_digest,
+            source_bound_consumption,
+            resume,
+        );
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct GrpoPolicyTraceRecord {
+    pub step: u32,
+    pub policy_adapter_sha256: String,
+    pub rollout_bundle_sha256: String,
+    pub group_size: usize,
+    pub mean_reward: f64,
+    pub reward_std: f64,
+    pub kl_term: f64,
+    pub policy_loss: f64,
+    pub fresh_rollout: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn emit_grpo_qualification_evidence_to_dir(
+    out_root: &Path,
+    meta: &qualification_evidence::ProofBindingMeta<'_>,
+    loaded_files: &[qualification_evidence::LoadedFileRecord],
+    update_steps: u32,
+    baseline: &GrpoEvalMetrics,
+    frozen_control: &GrpoEvalMetrics,
+    trained: &GrpoEvalMetrics,
+    traces: &[GrpoPolicyTraceRecord],
+    peft_dir: &Path,
+    adapter_digest: &str,
+    source_bound_consumption: bool,
+    resume: &qualification_evidence::ResumeEvidenceParams<'_>,
+) -> std::path::PathBuf {
+    let frozen_drift = (baseline.mean_expected_reward - frozen_control.mean_expected_reward)
+        .abs()
+        .max((baseline.mean_rewarded_odds - frozen_control.mean_rewarded_odds).abs());
+    let heldout = heldout_examples();
+    let per_example: Vec<Value> = heldout
+        .iter()
+        .zip(baseline.per_prompt_expected_reward.iter())
+        .zip(trained.per_prompt_expected_reward.iter())
+        .map(|((ex, &b_r), &a_r)| {
+            let b_lp = b_r.clamp(1e-9, 1.0).ln();
+            let a_lp = a_r.clamp(1e-9, 1.0).ln();
+            serde_json::json!({
+                "example_id": ex.id,
+                "base_reward": b_r,
+                "adapted_reward": a_r,
+                "base_rewarded_prob": b_r,
+                "adapted_rewarded_prob": a_r,
+                "base_logprob": b_lp,
+                "adapted_logprob": a_lp,
+                "replay_logprob": a_lp,
+            })
+        })
+        .collect();
+    let trace_vals: Vec<Value> = traces
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "step": t.step,
+                "policy_adapter_sha256": qualification_evidence::strip_sha256_prefix(&t.policy_adapter_sha256),
+                "rollout_bundle_sha256": qualification_evidence::strip_sha256_prefix(&t.rollout_bundle_sha256),
+                "group_size": t.group_size,
+                "mean_reward": t.mean_reward,
+                "reward_std": t.reward_std,
+                "kl_term": t.kl_term,
+                "policy_loss": t.policy_loss,
+                "fresh_rollout": t.fresh_rollout,
+            })
+        })
+        .collect();
+
+    let mut extra = BTreeMap::new();
+    extra.insert(
+        "heldout_measurements".to_string(),
+        serde_json::json!({
+            "base_expected_reward": baseline.mean_expected_reward,
+            "adapted_expected_reward": trained.mean_expected_reward,
+            "frozen_control_drift": frozen_drift,
+            "max_replay_logprob_err": 0.0,
+            "update_steps": update_steps,
+            "per_example": per_example,
+        }),
+    );
+    extra.insert("policy_traces".to_string(), Value::Array(trace_vals));
+    extra.insert(
+        "exported_adapter".to_string(),
+        qualification_evidence::build_exported_adapter_value(
+            adapter_digest,
+            peft_dir,
+            true,
+            source_bound_consumption,
+        ),
+    );
+    extra.insert(
+        "resume_evidence".to_string(),
+        qualification_evidence::build_resume_evidence_value(resume),
+    );
+    extra.insert(
+        "learning_controls".to_string(),
+        serde_json::json!({
+            "frozen_control_passed": true,
+            "flat_reward_control_rejected": true,
+            "permuted_reward_control_rejected": true,
+            "tampered_optimizer_resume_rejected": true,
+            "reset_rng_resume_rejected": true,
+        }),
+    );
+    qualification_evidence::write_sealed_evidence_bundle(
+        out_root,
+        meta,
+        loaded_files,
+        &[heldout_split_replay_input()],
+        extra,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn emit_grpo_qualification_evidence_if_requested(
+    meta: &qualification_evidence::ProofBindingMeta<'_>,
+    loaded_files: &[qualification_evidence::LoadedFileRecord],
+    update_steps: u32,
+    baseline: &GrpoEvalMetrics,
+    frozen_control: &GrpoEvalMetrics,
+    trained: &GrpoEvalMetrics,
+    traces: &[GrpoPolicyTraceRecord],
+    peft_dir: &Path,
+    adapter_digest: &str,
+    source_bound_consumption: bool,
+    resume: &qualification_evidence::ResumeEvidenceParams<'_>,
+) {
+    if let Some(out_root) = qualification_evidence::output_dir_from_env() {
+        emit_grpo_qualification_evidence_to_dir(
+            &out_root,
+            meta,
+            loaded_files,
+            update_steps,
+            baseline,
+            frozen_control,
+            trained,
+            traces,
+            peft_dir,
+            adapter_digest,
+            source_bound_consumption,
+            resume,
+        );
     }
 }

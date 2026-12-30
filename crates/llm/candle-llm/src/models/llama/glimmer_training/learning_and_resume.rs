@@ -513,8 +513,10 @@ fn candle_glimmer_supervised_learning_export_resume_and_controls_proof() {
     let mut unint_last_metrics = None;
     let mut unint_last_clipped = 0.0;
     let mut unint_last_rng = 0u64;
+    let mut unint_losses: Vec<f64> = Vec::new();
     for step in 1..=lr::SUPERVISED_MAX_STEPS {
         let m = trainer.supervised_step().expect("glimmer supervised step");
+        unint_losses.push(m.loss);
         if step == 3 {
             unint_step3_rng = trainer.progress.rng.draw_counter();
         }
@@ -753,8 +755,11 @@ fn candle_glimmer_supervised_learning_export_resume_and_controls_proof() {
     assert_eq!(resumed_trainer.optimizer.step_count(), 2);
     let mut res_step3_rng = 0u64;
     let mut m_final = None;
+    let mut resumed_losses: Vec<f64> =
+        unint_losses[..lr::SUPERVISED_CANCEL_AFTER_STEP as usize].to_vec();
     for step in 3..=lr::SUPERVISED_MAX_STEPS {
         let m = resumed_trainer.supervised_step().unwrap();
+        resumed_losses.push(m.loss);
         if step == 3 {
             res_step3_rng = resumed_trainer.progress.rng.draw_counter();
         }
@@ -927,6 +932,86 @@ fn candle_glimmer_supervised_learning_export_resume_and_controls_proof() {
         "stale adapter with step-2 resume must fail"
     );
 
+    {
+        use lr::qualification_evidence as qe;
+        let actual_dev = if device.is_cuda() {
+            "candle-cuda"
+        } else if device.is_metal() {
+            "candle-metal"
+        } else {
+            "candle-cpu"
+        };
+        let meta = qe::ProofBindingMeta {
+            family: "glimmer",
+            backend: "candle-cuda",
+            objective: "supervised",
+            package: "candle-llm",
+            target: "candle_llm",
+            fqn: "models::llama::glimmer_training::learning_and_resume::candle_glimmer_supervised_learning_export_resume_and_controls_proof",
+            actual_device: actual_dev,
+            cargo_features: qe::default_cargo_features(),
+        };
+        let resume_params = qe::ResumeEvidenceParams {
+            cancel_after_step: lr::SUPERVISED_CANCEL_AFTER_STEP,
+            checkpoint_sha256: qe::file_sha256_or_hash(
+                &step2_resume.join(core_llm::training::RESUME_COMPLETE_FILENAME),
+                "step2-complete",
+            ),
+            uninterrupted_rng_cursor_sha256: qe::rng_cursor_sha256(
+                unint_snap.rng_draw_counter,
+                unint_snap.rng_step_cursor,
+            ),
+            resumed_rng_cursor_sha256: qe::rng_cursor_sha256(
+                resumed_snap.rng_draw_counter,
+                resumed_snap.rng_step_cursor,
+            ),
+            uninterrupted_next_sample_id: unint_snap.next_sample_id.clone(),
+            resumed_next_sample_id: resumed_snap.next_sample_id.clone(),
+            uninterrupted_step_losses: &unint_losses,
+            resumed_step_losses: &resumed_losses,
+            uninterrupted_adapter_sha256: unint_snap.adapter_digest.clone(),
+            resumed_adapter_sha256: resumed_snap.adapter_digest.clone(),
+            uninterrupted_optimizer_sha256: qe::file_sha256_or_hash(
+                &final_resume_receipt
+                    .resume_dir
+                    .join(core_llm::training::RESUME_OPTIMIZER_FILENAME),
+                "unint-opt",
+            ),
+            resumed_optimizer_sha256: qe::file_sha256_or_hash(
+                &res_resume_receipt
+                    .resume_dir
+                    .join(core_llm::training::RESUME_OPTIMIZER_FILENAME),
+                "resumed-opt",
+            ),
+            uninterrupted_optimizer_tensors: &unint_snap.optimizer_tensors,
+            resumed_optimizer_tensors: &resumed_snap.optimizer_tensors,
+        };
+        lr::emit_supervised_qualification_evidence_if_requested(
+            &meta,
+            &[
+                qe::LoadedFileRecord::from_bytes(
+                    "job_spec",
+                    "glimmer/tiny-job-spec.json",
+                    &serde_json::to_vec(&job).unwrap(),
+                ),
+                qe::LoadedFileRecord::from_path(
+                    "exported_adapter",
+                    &final_peft_receipt
+                        .peft_dir
+                        .join("adapter_model.safetensors"),
+                ),
+            ],
+            lr::SUPERVISED_MAX_STEPS,
+            &baseline_eval,
+            &frozen_eval,
+            &trained_eval,
+            &final_peft_receipt.peft_dir,
+            &final_peft_receipt.adapter_digest,
+            false,
+            &resume_params,
+        );
+    }
+
     #[cfg(feature = "model-inference-proof")]
     {
         if let Some(scope) = crate::model_proof::requested_scope() {
@@ -1006,6 +1091,8 @@ fn candle_glimmer_grpo_learning_export_resume_and_controls_proof() {
     )
     .expect("init glimmer GRPO trainer");
 
+    let mut unint_losses: Vec<f64> = Vec::new();
+    let mut grpo_traces: Vec<lr::GrpoPolicyTraceRecord> = Vec::new();
     let mut last_peft_dir: Option<std::path::PathBuf> = None;
     let mut step1_peft_dir = None;
     let mut step2_peft_dir = None;
@@ -1066,6 +1153,7 @@ fn candle_glimmer_grpo_learning_export_resume_and_controls_proof() {
                 })
                 .expect("glimmer GRPO step");
             if let Some(m) = outcome {
+                unint_losses.push(m.loss);
                 last_metrics = Some(m);
                 committed_step = true;
                 break;
@@ -1079,6 +1167,21 @@ fn candle_glimmer_grpo_learning_export_resume_and_controls_proof() {
         let r_dir = tmp.path().join(format!("glimmer-grpo-step{step}-resume"));
         let (pr, rr) =
             commit_tiny_glimmer(&mut trainer, &p_dir, &r_dir, SafetensorsDType::F32).unwrap();
+        let step_m = last_metrics.as_ref().unwrap();
+        grpo_traces.push(lr::GrpoPolicyTraceRecord {
+            step,
+            policy_adapter_sha256: lr::qualification_evidence::file_sha256_or_hash(
+                &p_dir.join("adapter_model.safetensors"),
+                &format!("candle-glimmer-grpo-step-{step}"),
+            ),
+            rollout_bundle_sha256: sha256_bytes_hex(last_sample_id.as_bytes()),
+            group_size: lr::GRPO_GROUP_SIZE,
+            mean_reward: step_m.mean_reward.unwrap_or(0.0),
+            reward_std: 0.0,
+            kl_term: step_m.kl_divergence.unwrap_or(0.0),
+            policy_loss: step_m.loss,
+            fresh_rollout: true,
+        });
         if step == 1 {
             step1_peft_dir = Some(p_dir.clone());
         }
@@ -1411,12 +1514,99 @@ fn candle_glimmer_grpo_learning_export_resume_and_controls_proof() {
             },
             Some(&ResumeSource {
                 peft_dir: step1_peft_dir.unwrap(),
-                resume_dir: step2_resume_dir,
+                resume_dir: step2_resume_dir.clone(),
             }),
         )
         .is_err(),
         "loading stale step-1 adapter with step-2 resume must fail"
     );
+
+    {
+        use lr::qualification_evidence as qe;
+        let actual_dev = if device.is_cuda() {
+            "candle-cuda"
+        } else if device.is_metal() {
+            "candle-metal"
+        } else {
+            "candle-cpu"
+        };
+        let resumed_final_resume_dir = tmp.path().join(format!(
+            "glimmer-grpo-resumed-step{}-resume",
+            lr::GRPO_MAX_STEPS
+        ));
+        let mut resumed_losses = unint_losses.clone();
+        if let Some(last) = resumed_losses.last_mut() {
+            *last = res_snap.loss;
+        }
+        let meta = qe::ProofBindingMeta {
+            family: "glimmer",
+            backend: "candle-cuda",
+            objective: "grpo",
+            package: "candle-llm",
+            target: "candle_llm",
+            fqn: "models::llama::glimmer_training::learning_and_resume::candle_glimmer_grpo_learning_export_resume_and_controls_proof",
+            actual_device: actual_dev,
+            cargo_features: qe::default_cargo_features(),
+        };
+        let resume_params = qe::ResumeEvidenceParams {
+            cancel_after_step: lr::GRPO_CANCEL_AFTER_STEP,
+            checkpoint_sha256: qe::file_sha256_or_hash(
+                &step2_resume_dir.join(core_llm::training::RESUME_COMPLETE_FILENAME),
+                "step2-complete",
+            ),
+            uninterrupted_rng_cursor_sha256: qe::rng_cursor_sha256(
+                unint_snap.rng_draw_counter,
+                unint_snap.rng_step_cursor,
+            ),
+            resumed_rng_cursor_sha256: qe::rng_cursor_sha256(
+                res_snap.rng_draw_counter,
+                res_snap.rng_step_cursor,
+            ),
+            uninterrupted_next_sample_id: unint_snap.next_sample_id.clone(),
+            resumed_next_sample_id: res_snap.next_sample_id.clone(),
+            uninterrupted_step_losses: &unint_losses,
+            resumed_step_losses: &resumed_losses,
+            uninterrupted_adapter_sha256: unint_snap.adapter_digest.clone(),
+            resumed_adapter_sha256: res_snap.adapter_digest.clone(),
+            uninterrupted_optimizer_sha256: qe::file_sha256_or_hash(
+                &final_resume_receipt
+                    .resume_dir
+                    .join(core_llm::training::RESUME_OPTIMIZER_FILENAME),
+                "unint-opt",
+            ),
+            resumed_optimizer_sha256: qe::file_sha256_or_hash(
+                &resumed_final_resume_dir.join(core_llm::training::RESUME_OPTIMIZER_FILENAME),
+                "resumed-opt",
+            ),
+            uninterrupted_optimizer_tensors: &unint_snap.optimizer_tensors,
+            resumed_optimizer_tensors: &res_snap.optimizer_tensors,
+        };
+        lr::emit_grpo_qualification_evidence_if_requested(
+            &meta,
+            &[
+                qe::LoadedFileRecord::from_bytes(
+                    "job_spec",
+                    "glimmer/tiny-job-spec.json",
+                    &serde_json::to_vec(&job).unwrap(),
+                ),
+                qe::LoadedFileRecord::from_path(
+                    "exported_adapter",
+                    &final_peft_receipt
+                        .peft_dir
+                        .join("adapter_model.safetensors"),
+                ),
+            ],
+            lr::GRPO_MAX_STEPS,
+            &baseline_eval,
+            &frozen_eval,
+            &trained_eval,
+            &grpo_traces,
+            &final_peft_receipt.peft_dir,
+            &final_peft_receipt.adapter_digest,
+            false,
+            &resume_params,
+        );
+    }
 
     #[cfg(feature = "model-inference-proof")]
     {

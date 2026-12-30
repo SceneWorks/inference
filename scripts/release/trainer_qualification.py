@@ -190,6 +190,7 @@ SHARED_RELEVANT_EXACT = frozenset({
     "rust-toolchain.toml",
     "crates/llm/test-support/training_audit.rs",
     "crates/llm/test-support/learning_and_resume.rs",
+    "crates/llm/test-support/qualification_evidence.rs",
     "scripts/release/trainer_qualification.py",
 })
 
@@ -859,8 +860,28 @@ def _regrade_numerical(bundle: dict[str, Any], errors: list[str]) -> dict[str, A
     if not isinstance(numerical, dict):
         errors.append("missing numerical evidence payload")
         return {}
-    bf16_summary = _regrade_numerical_precision_half("numerical.bf16", numerical.get("bf16"), BF16_TOLERANCES, errors)
-    fp32_summary = _regrade_numerical_precision_half("numerical.fp32", numerical.get("fp32"), F32_TOLERANCES, errors)
+    precision_mode = numerical.get("precision_mode")
+    if precision_mode is None or precision_mode == "both":
+        bf16_summary = _regrade_numerical_precision_half("numerical.bf16", numerical.get("bf16"), BF16_TOLERANCES, errors)
+        fp32_summary = _regrade_numerical_precision_half("numerical.fp32", numerical.get("fp32"), F32_TOLERANCES, errors)
+    elif precision_mode == "bf16":
+        bf16_summary = _regrade_numerical_precision_half("numerical.bf16", numerical.get("bf16"), BF16_TOLERANCES, errors)
+        fp32_summary = (
+            _regrade_numerical_precision_half("numerical.fp32", numerical.get("fp32"), F32_TOLERANCES, errors)
+            if numerical.get("fp32") is not None
+            else {"checked": False}
+        )
+    elif precision_mode == "fp32":
+        fp32_summary = _regrade_numerical_precision_half("numerical.fp32", numerical.get("fp32"), F32_TOLERANCES, errors)
+        bf16_summary = (
+            _regrade_numerical_precision_half("numerical.bf16", numerical.get("bf16"), BF16_TOLERANCES, errors)
+            if numerical.get("bf16") is not None
+            else {"checked": False}
+        )
+    else:
+        errors.append(f"unsupported numerical.precision_mode: {precision_mode!r}")
+        bf16_summary = {}
+        fp32_summary = {}
 
     controls = numerical.get("mutation_controls")
     if not isinstance(controls, list) or not controls:
@@ -918,9 +939,26 @@ def _regrade_resume_evidence(bundle: dict[str, Any], errors: list[str]) -> dict[
         return {}
     if not (is_int(res.get("cancel_after_step")) and res["cancel_after_step"] >= 1):
         errors.append("resume_evidence.resumed.cancel_after_step must be >= 1")
-    for key in ("checkpoint_sha256", "rng_cursor_sha256"):
-        if not (isinstance(res.get(key), str) and SHA256_RE.fullmatch(res[key])):
-            errors.append(f"invalid resume_evidence.resumed.{key}")
+    if not (isinstance(res.get("checkpoint_sha256"), str) and SHA256_RE.fullmatch(res["checkpoint_sha256"])):
+        errors.append("invalid resume_evidence.resumed.checkpoint_sha256")
+    u_rng = unint.get("rng_cursor_sha256")
+    r_rng = res.get("rng_cursor_sha256")
+    if not (isinstance(u_rng, str) and SHA256_RE.fullmatch(u_rng)):
+        errors.append("invalid resume_evidence.uninterrupted.rng_cursor_sha256")
+    if not (isinstance(r_rng, str) and SHA256_RE.fullmatch(r_rng)):
+        errors.append("invalid resume_evidence.resumed.rng_cursor_sha256")
+    if isinstance(u_rng, str) and isinstance(r_rng, str) and SHA256_RE.fullmatch(u_rng) and SHA256_RE.fullmatch(r_rng):
+        if u_rng != r_rng:
+            errors.append("resume trajectory divergence in rng_cursor_sha256")
+    u_next = unint.get("next_sample_id")
+    r_next = res.get("next_sample_id")
+    if not (isinstance(u_next, str) and u_next.strip()):
+        errors.append("invalid resume_evidence.uninterrupted.next_sample_id")
+    if not (isinstance(r_next, str) and r_next.strip()):
+        errors.append("invalid resume_evidence.resumed.next_sample_id")
+    if isinstance(u_next, str) and u_next.strip() and isinstance(r_next, str) and r_next.strip():
+        if u_next != r_next:
+            errors.append(f"resume trajectory divergence in next_sample_id: {u_next!r} != {r_next!r}")
     for key in ("final_adapter_sha256", "final_optimizer_sha256"):
         u_val, r_val = unint.get(key), res.get(key)
         if not (isinstance(u_val, str) and SHA256_RE.fullmatch(u_val)
@@ -959,7 +997,13 @@ def _regrade_resume_evidence(bundle: dict[str, Any], errors: list[str]) -> dict[
                         errors.append(f"resume.{field}.{k} diverged: max_abs={d:.6g} > {RESUME_MAX_TENSOR_DIFF}")
             except ValueError as exc:
                 errors.append(str(exc))
-    return {"max_loss_diff": max_loss_diff if max_loss_diff is not None and math.isfinite(max_loss_diff) else None}
+    return {
+        "max_loss_diff": max_loss_diff if max_loss_diff is not None and math.isfinite(max_loss_diff) else None,
+        "uninterrupted_rng_cursor_sha256": u_rng if isinstance(u_rng, str) else None,
+        "resumed_rng_cursor_sha256": r_rng if isinstance(r_rng, str) else None,
+        "uninterrupted_next_sample_id": u_next if isinstance(u_next, str) else None,
+        "resumed_next_sample_id": r_next if isinstance(r_next, str) else None,
+    }
 
 
 def _regrade_supervised(bundle: dict[str, Any], errors: list[str]) -> dict[str, Any]:
@@ -1391,8 +1435,98 @@ def verify_qwen4_adapter_consumption(
 # Per-family / per-backend / per-objective qualification matrix (AC3)
 # ---------------------------------------------------------------------------
 
+def load_campaign_bundles(bundles_dir: Path) -> dict[tuple[str, str, str], list[dict[str, Any]]]:
+    """Load all retained evidence bundles under `bundles_dir`, keeping every candidate per cell."""
+    if bundles_dir.is_symlink():
+        raise ValueError(f"symlinked bundles_dir forbidden: {bundles_dir}")
+    bundles: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    if not bundles_dir.is_dir():
+        return bundles
+    _reject_any_symlink_in_tree(bundles_dir)
+    for ev_path in sorted(bundles_dir.rglob("evidence.json")):
+        bundle = load_evidence_bundle(ev_path.parent, storage_root=bundles_dir)
+        key = (bundle.get("family"), bundle.get("backend"), bundle.get("objective"))
+        if all(isinstance(x, str) for x in key):
+            bundles.setdefault(key, []).append(bundle)
+    return bundles
+
+
+def _evaluate_cell_candidate(
+    bundle: dict[str, Any],
+    *,
+    family: str,
+    backend: str,
+    objective: str,
+    candidate_sha: str,
+    changed_paths_by_source: dict[str, list[str]] | None,
+) -> tuple[int, dict[str, Any]]:
+    """Evaluate one candidate bundle for a cell and return (priority_rank, cell_record).
+
+    Lower priority_rank is preferred:
+      0 = valid fresh evidence for candidate_sha
+      1 = valid reusable ancestor evidence
+      2 = regraded valid evidence that is stale for candidate_sha
+      3 = rejected/invalid evidence
+    """
+    grade = regrade_evidence(
+        bundle,
+        expected_family=family,
+        expected_backend=backend,
+        expected_objective=objective,
+    )
+    if not grade["accepted"]:
+        return (
+            3,
+            {
+                "status": "failed",
+                "accepted": False,
+                "disposition": "rejected",
+                "source_sha": grade["source_sha"],
+                "binding_digest": grade["binding_digest"],
+                "reasons": grade["reasons"],
+            },
+        )
+
+    observed_sha = grade["source_sha"]
+    try:
+        if observed_sha == candidate_sha or changed_paths_by_source is None:
+            changed = None
+        elif observed_sha not in changed_paths_by_source or changed_paths_by_source[observed_sha] is None:
+            raise ValueError(
+                f"missing changed_paths_by_source entry for observed source {observed_sha}"
+            )
+        else:
+            changed = changed_paths_by_source[observed_sha]
+        reuse = validate_trial_branch_reuse(bundle, candidate_sha, changed_paths=changed)
+        disposition = reuse["disposition"]
+        rank = 0 if disposition == "fresh" else 1
+        return (
+            rank,
+            {
+                "status": "passed",
+                "accepted": True,
+                "disposition": disposition,
+                "source_sha": observed_sha,
+                "binding_digest": grade["binding_digest"],
+                "reasons": [],
+            },
+        )
+    except ValueError as exc:
+        return (
+            2,
+            {
+                "status": "stale",
+                "accepted": False,
+                "disposition": "stale",
+                "source_sha": observed_sha,
+                "binding_digest": grade["binding_digest"],
+                "reasons": [str(exc)],
+            },
+        )
+
+
 def build_qualification_matrix(
-    bundles: dict[tuple[str, str, str], dict[str, Any]],
+    bundles: dict[tuple[str, str, str], dict[str, Any] | list[dict[str, Any]]],
     *,
     candidate_sha: str,
     changed_paths_by_source: dict[str, list[str]] | None = None,
@@ -1403,6 +1537,8 @@ def build_qualification_matrix(
     """Build the full family x backend x objective qualification matrix.
 
     Enforces strict isolation: a broken backend can NEVER hide behind another backend's score.
+    When multiple bundles exist for the same cell, evaluates all candidates and prefers valid
+    fresh or reusable evidence over stale or rejected bundles regardless of hash sort order.
     """
     demand(isinstance(candidate_sha, str) and SHA40_RE.fullmatch(candidate_sha),
            f"invalid candidate_sha: {candidate_sha!r}")
@@ -1440,8 +1576,15 @@ def build_qualification_matrix(
             cells[family][backend] = {}
             for objective in OBJECTIVES:
                 cell_id = f"{family}/{backend}/{objective}"
-                bundle = bundles.get((family, backend, objective))
-                if bundle is None:
+                raw_entry = bundles.get((family, backend, objective))
+                if raw_entry is None:
+                    candidates: list[dict[str, Any]] = []
+                elif isinstance(raw_entry, list):
+                    candidates = list(raw_entry)
+                else:
+                    candidates = [raw_entry]
+
+                if not candidates:
                     cells[family][backend][objective] = {
                         "status": "missing",
                         "accepted": False,
@@ -1454,60 +1597,32 @@ def build_qualification_matrix(
                     fam_ok = False
                     continue
 
-                grade = regrade_evidence(
-                    bundle,
-                    expected_family=family,
-                    expected_backend=backend,
-                    expected_objective=objective,
+                evaluated = [
+                    _evaluate_cell_candidate(
+                        candidate,
+                        family=family,
+                        backend=backend,
+                        objective=objective,
+                        candidate_sha=candidate_sha,
+                        changed_paths_by_source=changed_paths_by_source,
+                    )
+                    for candidate in candidates
+                ]
+                evaluated.sort(
+                    key=lambda item: (
+                        item[0],
+                        item[1].get("binding_digest") or "",
+                        item[1].get("source_sha") or "",
+                    )
                 )
-                if not grade["accepted"]:
-                    cells[family][backend][objective] = {
-                        "status": "failed",
-                        "accepted": False,
-                        "disposition": "rejected",
-                        "source_sha": grade["source_sha"],
-                        "binding_digest": grade["binding_digest"],
-                        "reasons": grade["reasons"],
-                    }
-                    failed_cells.append(cell_id)
-                    backend_status[backend]["accepted"] = False
-                    backend_status[backend]["failed_cells"].append(cell_id)
-                    fam_ok = False
-                    continue
-
-                observed_sha = grade["source_sha"]
-                try:
-                    if observed_sha == candidate_sha or changed_paths_by_source is None:
-                        changed = None
-                    elif observed_sha not in changed_paths_by_source or changed_paths_by_source[observed_sha] is None:
-                        raise ValueError(
-                            f"missing changed_paths_by_source entry for observed source {observed_sha}"
-                        )
-                    else:
-                        changed = changed_paths_by_source[observed_sha]
-                    reuse = validate_trial_branch_reuse(bundle, candidate_sha, changed_paths=changed)
-                    disposition = reuse["disposition"]
-                    if disposition == "reused":
+                _, chosen = evaluated[0]
+                cells[family][backend][objective] = chosen
+                if chosen["accepted"]:
+                    if chosen["disposition"] == "reused":
                         reused_cells.append(cell_id)
                     else:
                         fresh_cells.append(cell_id)
-                    cells[family][backend][objective] = {
-                        "status": "passed",
-                        "accepted": True,
-                        "disposition": disposition,
-                        "source_sha": observed_sha,
-                        "binding_digest": grade["binding_digest"],
-                        "reasons": [],
-                    }
-                except ValueError as exc:
-                    cells[family][backend][objective] = {
-                        "status": "stale",
-                        "accepted": False,
-                        "disposition": "stale",
-                        "source_sha": observed_sha,
-                        "binding_digest": grade["binding_digest"],
-                        "reasons": [str(exc)],
-                    }
+                else:
                     failed_cells.append(cell_id)
                     backend_status[backend]["accepted"] = False
                     backend_status[backend]["failed_cells"].append(cell_id)
@@ -1695,16 +1810,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "matrix":
-        if args.bundles_dir.is_symlink():
-            raise ValueError(f"symlinked bundles_dir forbidden: {args.bundles_dir}")
-        if args.bundles_dir.is_dir():
-            _reject_any_symlink_in_tree(args.bundles_dir)
-        bundles: dict[tuple[str, str, str], dict[str, Any]] = {}
-        for ev_path in sorted(args.bundles_dir.rglob("evidence.json")):
-            bundle = load_evidence_bundle(ev_path.parent, storage_root=args.bundles_dir)
-            key = (bundle.get("family"), bundle.get("backend"), bundle.get("objective"))
-            if all(isinstance(x, str) for x in key):
-                bundles[key] = bundle
+        bundles = load_campaign_bundles(args.bundles_dir)
         qwen4_cons = json.loads(args.qwen4_consumption.read_text(encoding="utf-8")) if args.qwen4_consumption else None
         changed_map = json.loads(args.changed_paths_json.read_text(encoding="utf-8")) if args.changed_paths_json else None
         mat = build_qualification_matrix(
