@@ -629,22 +629,129 @@ fn mlx_glimmer_supervised_learning_export_resume_and_controls_proof() {
         .is_err(),
         "reversed-update MLX Glimmer control must fail"
     );
-    let trained_on_train = lr::score_supervised_split(&train, |seq| {
-        serving.sequence_logits(seq, Some(&reloaded_params))
-    });
-    assert!(baseline_eval.mean_ce - trained_on_train.mean_ce > lr::SUPERVISED_PREREG.min_ce_drop);
-    assert!(lr::verify_supervised_learning(
-        &lr::SUPERVISED_PREREG,
-        unint_report.steps_completed,
-        &baseline_eval,
-        &frozen_eval,
-        &baseline_eval,
+    // (c) Train-only memorization control (genuine adapter trained on mismatched target mapping:
+    //     improves training split over baseline while failing preregistered held-out verification).
+    let mem_train = lr::memorization_control_train_examples();
+    let mem_dataset = lr::build_supervised_dataset_bundle_from_examples(
+        "mlx-glimmer-sft-mem",
+        job.template.clone(),
+        &mem_train,
+    );
+    let mem_dataset_digest = mem_dataset
+        .validate(Some(&job.template))
+        .unwrap()
+        .dataset_digest;
+    let mem_job = NativeTrainingJobSpec {
+        job_id: "sw7707-mlx-glimmer-sft-mem".to_string(),
+        dataset_digest: mem_dataset_digest,
+        ..job.clone()
+    };
+    let mem_plan = SupervisedJobPlan::build_authorized(
+        &mem_job,
+        &mem_dataset,
+        &lr::build_grpo_loop_authority(),
     )
-    .is_err());
+    .expect("build MLX glimmer memorization plan");
+    let baseline_mem_train_eval =
+        lr::score_supervised_split(&mem_train, |seq| serving.sequence_logits(seq, None));
+    let mem_report = supervised::run_session(
+        &session,
+        &mem_job,
+        mem_plan,
+        &SupervisedJobOptions {
+            peft_output_dir: tmp.path().join("glimmer-sft-mem-peft"),
+            resume_output_dir: tmp.path().join("glimmer-sft-mem-resume"),
+            resume_from: None,
+            checkpoint_every_steps: lr::SUPERVISED_MAX_STEPS,
+            export_dtype: SafetensorsDType::F32,
+            cancel: TrainingCancelFlag::new(),
+        },
+        0,
+        None,
+    )
+    .expect("MLX Glimmer memorization control job must run");
+    let mem_peft = mem_report.peft_receipt.as_ref().unwrap();
+    let mem_params = serving
+        .resume_params(&mem_peft.peft_dir, &mem_peft.adapter_digest)
+        .unwrap();
+    let memorizer_on_train = lr::score_supervised_split(&mem_train, |seq| {
+        serving.sequence_logits(seq, Some(&mem_params))
+    });
+    let memorizer_on_heldout = lr::score_supervised_split(&heldout, |seq| {
+        serving.sequence_logits(seq, Some(&mem_params))
+    });
+    assert!(
+        baseline_mem_train_eval.mean_ce - memorizer_on_train.mean_ce
+            > lr::SUPERVISED_PREREG.min_ce_drop,
+        "MLX Glimmer memorization control must genuinely improve its training split: baseline={:?} mem_train={:?}",
+        baseline_mem_train_eval,
+        memorizer_on_train
+    );
+    assert!(
+        lr::verify_supervised_learning(
+            &lr::SUPERVISED_PREREG,
+            mem_report.steps_completed,
+            &baseline_eval,
+            &frozen_eval,
+            &memorizer_on_heldout,
+        )
+        .is_err(),
+        "MLX Glimmer train-only memorization control must fail held-out verification"
+    );
 
-    // AC3: Cancel after committed step 2 and resume to step 6.
-    let (step2_peft, step2_resume) =
-        checkpoint_artifact_dirs(&unint_peft, &unint_resume, 2, lr::SUPERVISED_MAX_STEPS).unwrap();
+    // AC3: Run an interrupted job that cancels after committed step 2, verify Cancelled status
+    // and steps_completed == 2, then resume from THAT cancelled run's step-2 checkpoint to step 6.
+    let cancel_flag = TrainingCancelFlag::new();
+    let cancel_flag_hook = cancel_flag.clone();
+    let mut cancel_hook = move |step: u32, micro_idx: usize| {
+        if step == lr::SUPERVISED_CANCEL_AFTER_STEP + 1 && micro_idx == 0 {
+            cancel_flag_hook.cancel();
+        }
+    };
+    let cancelled_report = supervised::run_session(
+        &session,
+        &job,
+        plan.clone(),
+        &SupervisedJobOptions {
+            peft_output_dir: tmp.path().join("glimmer-sft-cancelled-peft"),
+            resume_output_dir: tmp.path().join("glimmer-sft-cancelled-resume"),
+            resume_from: None,
+            checkpoint_every_steps: lr::SUPERVISED_CHECKPOINT_EVERY_STEPS,
+            export_dtype: SafetensorsDType::F32,
+            cancel: cancel_flag,
+        },
+        0,
+        Some(&mut cancel_hook),
+    )
+    .expect("cancelled MLX Glimmer supervised job must return Cancelled report");
+    assert!(
+        matches!(
+            cancelled_report.status,
+            SupervisedJobStatus::Cancelled {
+                last_committed_step,
+                cancelled_resume_dir: Some(_),
+            } if last_committed_step == lr::SUPERVISED_CANCEL_AFTER_STEP
+        ),
+        "expected Cancelled status at step {}, got {:?}",
+        lr::SUPERVISED_CANCEL_AFTER_STEP,
+        cancelled_report.status
+    );
+    assert_eq!(
+        cancelled_report.steps_completed,
+        lr::SUPERVISED_CANCEL_AFTER_STEP
+    );
+    let step2_peft = cancelled_report
+        .peft_receipt
+        .as_ref()
+        .unwrap()
+        .peft_dir
+        .clone();
+    let step2_resume = cancelled_report
+        .resume_receipt
+        .as_ref()
+        .unwrap()
+        .resume_dir
+        .clone();
     let resumed_report = supervised::run_session(
         &session,
         &job,
@@ -992,13 +1099,25 @@ fn mlx_glimmer_grpo_learning_export_resume_and_controls_proof() {
     .is_err());
     let (step1_peft, _) =
         checkpoint_artifact_dirs(&unint_peft, &unint_resume, 1, lr::GRPO_MAX_STEPS).unwrap();
-    let (step2_peft, step2_resume) =
+    let (unint_step2_peft, unint_step2_resume) =
         checkpoint_artifact_dirs(&unint_peft, &unint_resume, 2, lr::GRPO_MAX_STEPS).unwrap();
-    let step2_params = load_tiny_glimmer_peft_params(&serving.targets, &step2_peft).unwrap();
+    let unint_step2_params =
+        load_tiny_glimmer_peft_params(&serving.targets, &unint_step2_peft).unwrap();
+    let step2_lora_tensors: BTreeMap<String, Vec<f32>> = unint_step2_params
+        .iter()
+        .map(|(k, v)| (k.to_string(), to_f32_host(v).unwrap()))
+        .collect();
+    let step2_opt_tensors = lr::decode_optimizer_tensors_from_resume(&unint_step2_resume);
+    assert!(!step2_lora_tensors.is_empty());
+    assert!(step2_opt_tensors.keys().any(|k| k.starts_with("m.")));
+    assert!(step2_opt_tensors.keys().any(|k| k.starts_with("v.")));
+
     let flat_cancel = TrainingCancelFlag::new();
     let flat_cancel_clone = flat_cancel.clone();
     let mut flat_fed = false;
-    let flat_report = grpo::run_session(
+    let mut post_flat_lora_tensors: Option<BTreeMap<String, Vec<f32>>> = None;
+    let mut post_flat_opt_tensors: Option<BTreeMap<String, Vec<f32>>> = None;
+    let flat_report = grpo::run_session_with_state_observer(
         &session,
         &job,
         &GrpoJobOptions {
@@ -1006,8 +1125,8 @@ fn mlx_glimmer_grpo_learning_export_resume_and_controls_proof() {
             peft_output_dir: tmp.path().join("glimmer-grpo-flat-peft"),
             resume_output_dir: tmp.path().join("glimmer-grpo-flat-resume"),
             resume_from: Some(ResumeSource {
-                peft_dir: step2_peft.clone(),
-                resume_dir: step2_resume.clone(),
+                peft_dir: unint_step2_peft.clone(),
+                resume_dir: unint_step2_resume.clone(),
             }),
             checkpoint_every_steps: 1,
             export_dtype: SafetensorsDType::F32,
@@ -1027,7 +1146,7 @@ fn mlx_glimmer_grpo_learning_export_resume_and_controls_proof() {
                     lr::GRPO_GROUP_SIZE,
                     o,
                     r,
-                    |pr| serving.prompt_next_logits(pr, Some(&step2_params)),
+                    |pr| serving.prompt_next_logits(pr, Some(&unint_step2_params)),
                 );
                 Ok(Some(lr::make_flat_reward_bundle(&b)))
             } else {
@@ -1035,10 +1154,29 @@ fn mlx_glimmer_grpo_learning_export_resume_and_controls_proof() {
                 Ok(None)
             }
         },
+        |live_params, opt_bytes| {
+            let mut lora_map = BTreeMap::new();
+            for (k, v) in live_params {
+                lora_map.insert(k.to_string(), to_f32_host(v).unwrap());
+            }
+            post_flat_lora_tensors = Some(lora_map);
+            post_flat_opt_tensors = Some(lr::decode_f32_safetensors_bytes(opt_bytes));
+            Ok(())
+        },
     )
     .unwrap();
     assert_eq!(flat_report.optimizer_steps_completed, 2);
     assert!(flat_report.policy_state.flat_reward_groups >= 1);
+    assert_eq!(
+        post_flat_lora_tensors.expect("live post-flat LoRA weights captured"),
+        step2_lora_tensors,
+        "flat-reward group must leave live LoRA weights unchanged"
+    );
+    assert_eq!(
+        post_flat_opt_tensors.expect("live post-flat AdamW moments captured"),
+        step2_opt_tensors,
+        "flat-reward group must leave live AdamW moments (m, v) unchanged"
+    );
 
     let stale_b = step0_bundle.unwrap();
     assert!(grpo::run_session(
@@ -1049,8 +1187,8 @@ fn mlx_glimmer_grpo_learning_export_resume_and_controls_proof() {
             peft_output_dir: tmp.path().join("glimmer-grpo-stale-pol-peft"),
             resume_output_dir: tmp.path().join("glimmer-grpo-stale-pol-resume"),
             resume_from: Some(ResumeSource {
-                peft_dir: step2_peft.clone(),
-                resume_dir: step2_resume.clone(),
+                peft_dir: unint_step2_peft.clone(),
+                resume_dir: unint_step2_resume.clone(),
             }),
             checkpoint_every_steps: 1,
             export_dtype: SafetensorsDType::F32,
@@ -1064,7 +1202,98 @@ fn mlx_glimmer_grpo_learning_export_resume_and_controls_proof() {
     )
     .is_err());
 
-    // AC3: Cancel after step 2 and resume to final step.
+    // AC3: Run an interrupted GRPO job that cancels after committed step 2, verify Cancelled
+    // status and steps_completed == 2, then resume from THAT cancelled run's step-2 checkpoint!
+    let cancel_peft_out = tmp.path().join("glimmer-grpo-cancelled-peft");
+    let cancel_resume_out = tmp.path().join("glimmer-grpo-cancelled-resume");
+    let cancel_flag = TrainingCancelFlag::new();
+    let cancel_flag_cb = cancel_flag.clone();
+    let mut cancel_steps_seen = 0u32;
+    let cancelled_report = grpo::run_session(
+        &session,
+        &job,
+        &GrpoJobOptions {
+            permission_authority: lr::build_grpo_loop_authority(),
+            peft_output_dir: cancel_peft_out.clone(),
+            resume_output_dir: cancel_resume_out.clone(),
+            resume_from: None,
+            checkpoint_every_steps: 1,
+            export_dtype: SafetensorsDType::F32,
+            cancel: cancel_flag,
+            initial_policy_version: "grpo-step-0".to_string(),
+        },
+        0,
+        false,
+        None,
+        |expected_policy, rng, ordinal| {
+            let reloaded = if let Some(digest) = &expected_policy.adapter_digest {
+                let (dir, _) = checkpoint_artifact_dirs(
+                    &cancel_peft_out,
+                    &cancel_resume_out,
+                    cancel_steps_seen,
+                    lr::GRPO_MAX_STEPS,
+                )
+                .unwrap();
+                Some(serving.resume_params(&dir, digest)?)
+            } else {
+                None
+            };
+            let ex = &train[rng.next_usize_bound(train.len())];
+            let b = lr::sample_fresh_grpo_group(
+                ex,
+                expected_policy,
+                &support,
+                lr::GRPO_GROUP_SIZE,
+                ordinal,
+                rng,
+                |pr| serving.prompt_next_logits(pr, reloaded.as_ref()),
+            );
+            if cancel_steps_seen >= lr::GRPO_CANCEL_AFTER_STEP {
+                cancel_flag_cb.cancel();
+                return Ok(Some(b));
+            }
+            let r0 = b.episodes[0].reward.score;
+            if b.episodes
+                .iter()
+                .any(|e| (e.reward.score - r0).abs() > 1e-9)
+            {
+                cancel_steps_seen += 1;
+            }
+            Ok(Some(b))
+        },
+    )
+    .expect("cancelled MLX Glimmer GRPO job must return Cancelled report");
+    assert!(
+        matches!(
+            cancelled_report.status,
+            GrpoJobStatus::Cancelled {
+                last_committed_step,
+                cancelled_resume_dir: Some(_),
+            } if last_committed_step == lr::GRPO_CANCEL_AFTER_STEP
+        ),
+        "expected GRPO Cancelled status at step {}, got {:?}",
+        lr::GRPO_CANCEL_AFTER_STEP,
+        cancelled_report.status
+    );
+    assert_eq!(cancelled_report.steps_completed, lr::GRPO_CANCEL_AFTER_STEP);
+    assert_eq!(
+        cancelled_report.optimizer_steps_completed,
+        lr::GRPO_CANCEL_AFTER_STEP
+    );
+    let step2_peft = cancelled_report
+        .peft_receipt
+        .as_ref()
+        .unwrap()
+        .peft_dir
+        .clone();
+    let step2_resume = cancelled_report
+        .resume_receipt
+        .as_ref()
+        .unwrap()
+        .resume_dir
+        .clone();
+    let step2_params = load_tiny_glimmer_peft_params(&serving.targets, &step2_peft).unwrap();
+
     let res_peft_out_dir = tmp.path().join("glimmer-grpo-resumed-peft");
     let res_resume_out_dir = tmp.path().join("glimmer-grpo-resumed-resume");
     let mut sample_ids_resumed = Vec::new();
@@ -1165,18 +1394,22 @@ fn mlx_glimmer_grpo_learning_export_resume_and_controls_proof() {
     lr::verify_resume_parity_numerical(&unint_snap, &res_snap, 1e-4, 1e-4)
         .expect("resumed MLX Glimmer GRPO trajectory must match uninterrupted");
 
-    // AC3 Defect controls: reset moments, reset RNG, stale adapter.
+    // AC3 Defect controls: reset moments, reset RNG, stale adapter (reloading step-3 export identically).
     let orig_opt = fs::read(step2_resume.join("optimizer_state.safetensors")).unwrap();
     let zeroed_opt = lr::tamper_reset_optimizer_moments_safetensors(&orig_opt);
     let zm_src = tmp.path().join("glimmer-grpo-zm-src");
     lr::reseal_resume_dir_with_tampered_optimizer(&step2_resume, &zm_src, &zeroed_opt);
+    let zm_peft_out_dir = tmp.path().join("glimmer-grpo-zm-peft");
+    let zm_resume_out_dir = tmp.path().join("glimmer-grpo-zm-resume");
+    let mut zm_steps_seen = 2u32;
+    let mut zm_sample = String::new();
     let zm_report = grpo::run_session(
         &session,
         &job,
         &GrpoJobOptions {
             permission_authority: lr::build_grpo_loop_authority(),
-            peft_output_dir: tmp.path().join("glimmer-grpo-zm-peft"),
-            resume_output_dir: tmp.path().join("glimmer-grpo-zm-resume"),
+            peft_output_dir: zm_peft_out_dir.clone(),
+            resume_output_dir: zm_resume_out_dir.clone(),
             resume_from: Some(ResumeSource {
                 peft_dir: step2_peft.clone(),
                 resume_dir: zm_src,
@@ -1190,52 +1423,77 @@ fn mlx_glimmer_grpo_learning_export_resume_and_controls_proof() {
         false,
         None,
         |p, r, o| {
+            let cur_params = if zm_steps_seen == 2 {
+                step2_params.clone()
+            } else {
+                let (dir, _) = checkpoint_artifact_dirs(
+                    &zm_peft_out_dir,
+                    &zm_resume_out_dir,
+                    zm_steps_seen,
+                    lr::GRPO_MAX_STEPS,
+                )
+                .unwrap();
+                serving.resume_params(&dir, p.adapter_digest.as_deref().unwrap())?
+            };
             let ex = &train[r.next_usize_bound(train.len())];
-            Ok(Some(lr::sample_fresh_grpo_group(
-                ex,
-                p,
-                &support,
-                lr::GRPO_GROUP_SIZE,
-                o,
-                r,
-                |pr| serving.prompt_next_logits(pr, Some(&step2_params)),
-            )))
+            let b = lr::sample_fresh_grpo_group(ex, p, &support, lr::GRPO_GROUP_SIZE, o, r, |pr| {
+                serving.prompt_next_logits(pr, Some(&cur_params))
+            });
+            let toks: Vec<u32> = b
+                .episodes
+                .iter()
+                .map(|e| e.turns[0].sampled_token_ids[0])
+                .collect();
+            zm_sample = format!("{}:{toks:?}", b.episodes[0].group_id);
+            let r0 = b.episodes[0].reward.score;
+            if b.episodes
+                .iter()
+                .any(|e| (e.reward.score - r0).abs() > 1e-9)
+            {
+                zm_steps_seen += 1;
+            }
+            Ok(Some(b))
         },
     )
     .unwrap();
     let zm_last = zm_report.step_records.last().unwrap();
+    let zm_peft_receipt = zm_report.peft_receipt.as_ref().unwrap();
+    let zm_params = serving
+        .resume_params(&zm_peft_receipt.peft_dir, &zm_peft_receipt.adapter_digest)
+        .unwrap();
     let zm_snap = lr::ResumeTrajectorySnapshot {
         step: zm_last.step,
         optimizer_step: zm_report.optimizer_steps_completed,
-        next_sample_id: sample_ids_resumed.last().unwrap().clone(),
+        next_sample_id: zm_sample,
         loss: zm_last.total_loss,
         grad_norm: zm_last.grad_norm,
         clipped_grad_norm: zm_last.clipped_grad_norm,
         rng_draw_counter: zm_last.rng_draw_counter,
         rng_step_cursor: u64::from(zm_last.step),
-        adapter_digest: zm_report
-            .peft_receipt
-            .as_ref()
-            .unwrap()
-            .adapter_digest
-            .clone(),
+        adapter_digest: zm_peft_receipt.adapter_digest.clone(),
         optimizer_tensors: lr::decode_optimizer_tensors_from_resume(
             &zm_report.resume_receipt.as_ref().unwrap().resume_dir,
         ),
-        serving_heldout_logits: unint_snap.serving_heldout_logits.clone(),
+        serving_heldout_logits: heldout
+            .iter()
+            .map(|ex| serving.prompt_next_logits(&ex.prompt_tokens, Some(&zm_params)))
+            .collect(),
     };
     assert!(lr::verify_resume_parity_numerical(&unint_snap, &zm_snap, 1e-4, 1e-4).is_err());
 
     let rr_src = tmp.path().join("glimmer-grpo-rr-src");
     lr::reseal_resume_dir_with_reset_rng(&step2_resume, &rr_src);
+    let rr_peft_out_dir = tmp.path().join("glimmer-grpo-rr-peft");
+    let rr_resume_out_dir = tmp.path().join("glimmer-grpo-rr-resume");
+    let mut rr_steps_seen = 2u32;
     let mut rr_sample = String::new();
     let rr_report = grpo::run_session(
         &session,
         &job,
         &GrpoJobOptions {
             permission_authority: lr::build_grpo_loop_authority(),
-            peft_output_dir: tmp.path().join("glimmer-grpo-rr-peft"),
-            resume_output_dir: tmp.path().join("glimmer-grpo-rr-resume"),
+            peft_output_dir: rr_peft_out_dir.clone(),
+            resume_output_dir: rr_resume_out_dir.clone(),
             resume_from: Some(ResumeSource {
                 peft_dir: step2_peft.clone(),
                 resume_dir: rr_src,
@@ -1249,9 +1507,21 @@ fn mlx_glimmer_grpo_learning_export_resume_and_controls_proof() {
         false,
         None,
         |p, r, o| {
+            let cur_params = if rr_steps_seen == 2 {
+                step2_params.clone()
+            } else {
+                let (dir, _) = checkpoint_artifact_dirs(
+                    &rr_peft_out_dir,
+                    &rr_resume_out_dir,
+                    rr_steps_seen,
+                    lr::GRPO_MAX_STEPS,
+                )
+                .unwrap();
+                serving.resume_params(&dir, p.adapter_digest.as_deref().unwrap())?
+            };
             let ex = &train[r.next_usize_bound(train.len())];
             let b = lr::sample_fresh_grpo_group(ex, p, &support, lr::GRPO_GROUP_SIZE, o, r, |pr| {
-                serving.prompt_next_logits(pr, Some(&step2_params))
+                serving.prompt_next_logits(pr, Some(&cur_params))
             });
             let toks: Vec<u32> = b
                 .episodes
@@ -1259,11 +1529,22 @@ fn mlx_glimmer_grpo_learning_export_resume_and_controls_proof() {
                 .map(|e| e.turns[0].sampled_token_ids[0])
                 .collect();
             rr_sample = format!("{}:{toks:?}", b.episodes[0].group_id);
+            let r0 = b.episodes[0].reward.score;
+            if b.episodes
+                .iter()
+                .any(|e| (e.reward.score - r0).abs() > 1e-9)
+            {
+                rr_steps_seen += 1;
+            }
             Ok(Some(b))
         },
     )
     .unwrap();
     let rr_last = rr_report.step_records.last().unwrap();
+    let rr_peft_receipt = rr_report.peft_receipt.as_ref().unwrap();
+    let rr_params = serving
+        .resume_params(&rr_peft_receipt.peft_dir, &rr_peft_receipt.adapter_digest)
+        .unwrap();
     let rr_snap = lr::ResumeTrajectorySnapshot {
         step: rr_last.step,
         optimizer_step: rr_report.optimizer_steps_completed,
@@ -1273,16 +1554,14 @@ fn mlx_glimmer_grpo_learning_export_resume_and_controls_proof() {
         clipped_grad_norm: rr_last.clipped_grad_norm,
         rng_draw_counter: rr_last.rng_draw_counter,
         rng_step_cursor: u64::from(rr_last.step),
-        adapter_digest: rr_report
-            .peft_receipt
-            .as_ref()
-            .unwrap()
-            .adapter_digest
-            .clone(),
+        adapter_digest: rr_peft_receipt.adapter_digest.clone(),
         optimizer_tensors: lr::decode_optimizer_tensors_from_resume(
             &rr_report.resume_receipt.as_ref().unwrap().resume_dir,
         ),
-        serving_heldout_logits: unint_snap.serving_heldout_logits.clone(),
+        serving_heldout_logits: heldout
+            .iter()
+            .map(|ex| serving.prompt_next_logits(&ex.prompt_tokens, Some(&rr_params)))
+            .collect(),
     };
     assert!(lr::verify_resume_parity_numerical(&unint_snap, &rr_snap, 1e-4, 1e-4).is_err());
 

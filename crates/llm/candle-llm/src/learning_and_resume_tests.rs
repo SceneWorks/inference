@@ -8,27 +8,27 @@ mod lr;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 use candle_core::{DType, Device};
 use core_llm::adapter::{LlmAdapterSpec, QwenLoraProjection, SafetensorsDType};
 use core_llm::training::{
-    checkpoint_artifact_dirs, sha256_bytes_hex, GrpoJobOptions, GrpoJobStatus, GrpoSpec,
-    LoraTrainingSpec, NativeTrainingJobSpec, OptimizerSpec, PolicyIdentity, ResumeSource,
-    SupervisedJobOptions, SupervisedJobStatus, TrainingBaseFamily, TrainingCancelFlag,
-    TrainingObjectiveKind, TrainingRngCursor, NATIVE_TRAINING_JOB_SCHEMA_VERSION,
-    ROLLOUT_INTERCHANGE_SCHEMA_VERSION,
+    checkpoint_artifact_dirs, sha256_bytes_hex, write_peft_adapter, GrpoJobOptions, GrpoJobStatus,
+    GrpoSpec, LoraTrainingSpec, NativeTrainingJobSpec, OptimizerSpec, PeftExportConfig,
+    PolicyIdentity, ResumeSource, SupervisedJobOptions, SupervisedJobStatus, TrainingBaseFamily,
+    TrainingCancelFlag, TrainingObjectiveKind, TrainingRngCursor,
+    NATIVE_TRAINING_JOB_SCHEMA_VERSION, ROLLOUT_INTERCHANGE_SCHEMA_VERSION,
 };
 use core_llm::{LoadSpec, Message, Speculative, TextLlm, TextLlmRequest, ThinkingMode};
 use serde_json::Value;
 
+use crate::models::qwen35::training::grpo::run_grpo_job_on_model_with_provider_and_state_observer;
 use crate::models::qwen35::training::supervised::{
     load_lora_from_peft_dir, run_supervised_lora_job_on_model,
+    run_supervised_lora_job_on_model_with_hook,
 };
 use crate::models::qwen35::training::{
-    forward_and_backward_checkpointed, run_grpo_job_on_model_with_provider, BaseDtypePolicy,
-    QwenTrainableLora, TrainingBatch,
+    adapter_geometry_from_config, forward_and_backward_checkpointed,
+    run_grpo_job_on_model_with_provider, BaseDtypePolicy, QwenTrainableLora, TrainingBatch,
 };
 use crate::models::{Qwen35Config, Qwen35Model};
 use crate::primitives::Weights;
@@ -284,17 +284,6 @@ fn sw7707_preregistered_split_and_independent_scorer_reject_defect_controls() {
 // Helpers for Candle Qwen4 model-inference proofs
 // ---------------------------------------------------------------------------
 
-fn proof_device() -> Device {
-    #[cfg(feature = "cuda")]
-    {
-        Device::new_cuda(0).expect("CUDA device 0 required when cuda feature is enabled")
-    }
-    #[cfg(not(feature = "cuda"))]
-    {
-        Device::Cpu
-    }
-}
-
 fn synthetic_tokenizer_json(vocab_size: usize) -> String {
     let special = ["<think>", "</think>", "<tool_call>", "</tool_call>"];
     let special_start = vocab_size - special.len() - 1;
@@ -489,7 +478,7 @@ fn reloaded_qwen4_prompt_next_logits(
 #[ignore = "model inference; explicit model-proof workflow"]
 fn candle_qwen4_supervised_learning_export_resume_and_controls_proof() {
     lr::assert_disjoint_split();
-    let device = proof_device();
+    let (_cuda_guard, device) = crate::models::block_draft::tests::proof_device();
     let tmp = tempfile::tempdir().unwrap();
     let snap = tmp.path().join("qwen4-tiny");
     stage_qwen4_tiny_for_serving(&snap);
@@ -663,35 +652,121 @@ fn candle_qwen4_supervised_learning_export_resume_and_controls_proof() {
         .is_err(),
         "reversed-update control must fail"
     );
-    // (c) Train-only memorization control (train gain without held-out gain) fails.
-    let trained_on_train = lr::score_supervised_split(&train, |seq| {
-        reloaded_qwen4_sequence_logits(
-            &snap,
-            &device,
-            &job,
-            Some(&final_peft_receipt.peft_dir),
-            seq,
-        )
+    // (c) Train-only memorization control (genuine adapter trained on mismatched target mapping:
+    //     improves training split over baseline while failing preregistered held-out verification).
+    let mem_train = lr::memorization_control_train_examples();
+    let mem_dataset = lr::build_supervised_dataset_bundle_from_examples(
+        "candle-qwen4-sft-mem",
+        job.template.clone(),
+        &mem_train,
+    );
+    let mem_dataset_digest = mem_dataset
+        .validate(Some(&job.template))
+        .unwrap()
+        .dataset_digest;
+    let mem_job = NativeTrainingJobSpec {
+        job_id: "sw7707-candle-qwen4-sft-mem".to_string(),
+        dataset_digest: mem_dataset_digest,
+        ..job.clone()
+    };
+    let baseline_mem_train_eval = lr::score_supervised_split(&mem_train, |seq| {
+        reloaded_qwen4_sequence_logits(&snap, &device, &job, None, seq)
+    });
+    let mem_report = run_supervised_lora_job_on_model(
+        &model,
+        &mem_job,
+        &mem_dataset,
+        &SupervisedJobOptions {
+            peft_output_dir: tmp.path().join("sft-mem-peft"),
+            resume_output_dir: tmp.path().join("sft-mem-resume"),
+            resume_from: None,
+            checkpoint_every_steps: lr::SUPERVISED_MAX_STEPS,
+            export_dtype: SafetensorsDType::F32,
+            cancel: TrainingCancelFlag::new(),
+        },
+        policy,
+    )
+    .expect("train-only memorization control job must run");
+    let mem_peft = mem_report.peft_receipt.as_ref().unwrap();
+    let memorizer_on_train = lr::score_supervised_split(&mem_train, |seq| {
+        reloaded_qwen4_sequence_logits(&snap, &device, &mem_job, Some(&mem_peft.peft_dir), seq)
+    });
+    let memorizer_on_heldout = lr::score_supervised_split(&heldout, |seq| {
+        reloaded_qwen4_sequence_logits(&snap, &device, &mem_job, Some(&mem_peft.peft_dir), seq)
     });
     assert!(
-        baseline_eval.mean_ce - trained_on_train.mean_ce > lr::SUPERVISED_PREREG.min_ce_drop,
-        "sanity: trained model also improves training split"
+        baseline_mem_train_eval.mean_ce - memorizer_on_train.mean_ce
+            > lr::SUPERVISED_PREREG.min_ce_drop,
+        "memorization control must genuinely improve its training split: baseline={:?} mem_train={:?}",
+        baseline_mem_train_eval,
+        memorizer_on_train
     );
     assert!(
         lr::verify_supervised_learning(
             &lr::SUPERVISED_PREREG,
-            unint_report.steps_completed,
+            mem_report.steps_completed,
             &baseline_eval,
             &frozen_eval,
-            &baseline_eval,
+            &memorizer_on_heldout,
         )
         .is_err(),
-        "train-only memorization control (no held-out gain) must fail"
+        "train-only memorization control must fail held-out verification"
     );
 
-    // AC3: Cancel after committed step 2 and resume to step 4.
-    let (step2_peft, step2_resume) =
-        checkpoint_artifact_dirs(&unint_peft, &unint_resume, 2, lr::SUPERVISED_MAX_STEPS).unwrap();
+    // AC3: Run an interrupted job that cancels after committed step 2, then resume from THAT
+    // cancelled run's step-2 checkpoint to step 6.
+    let cancel_flag = TrainingCancelFlag::new();
+    let cancel_flag_hook = cancel_flag.clone();
+    let mut cancel_hook = move |step: u32, micro_idx: usize| {
+        if step == lr::SUPERVISED_CANCEL_AFTER_STEP + 1 && micro_idx == 0 {
+            cancel_flag_hook.cancel();
+        }
+    };
+    let cancelled_report = run_supervised_lora_job_on_model_with_hook(
+        &model,
+        &job,
+        &dataset,
+        &SupervisedJobOptions {
+            peft_output_dir: tmp.path().join("sft-cancelled-peft"),
+            resume_output_dir: tmp.path().join("sft-cancelled-resume"),
+            resume_from: None,
+            checkpoint_every_steps: lr::SUPERVISED_CHECKPOINT_EVERY_STEPS,
+            export_dtype: SafetensorsDType::F32,
+            cancel: cancel_flag,
+        },
+        policy,
+        0,
+        Some(&mut cancel_hook),
+    )
+    .expect("cancelled Qwen4 supervised job must return Cancelled report");
+    assert!(
+        matches!(
+            cancelled_report.status,
+            SupervisedJobStatus::Cancelled {
+                last_committed_step,
+                cancelled_resume_dir: Some(_),
+            } if last_committed_step == lr::SUPERVISED_CANCEL_AFTER_STEP
+        ),
+        "expected Cancelled status at step {}, got {:?}",
+        lr::SUPERVISED_CANCEL_AFTER_STEP,
+        cancelled_report.status
+    );
+    assert_eq!(
+        cancelled_report.steps_completed,
+        lr::SUPERVISED_CANCEL_AFTER_STEP
+    );
+    let step2_peft = cancelled_report
+        .peft_receipt
+        .as_ref()
+        .unwrap()
+        .peft_dir
+        .clone();
+    let step2_resume = cancelled_report
+        .resume_receipt
+        .as_ref()
+        .unwrap()
+        .resume_dir
+        .clone();
     assert!(step2_peft.is_dir() && step2_resume.is_dir());
 
     let resumed_peft = tmp.path().join("sft-resumed-peft");
@@ -896,7 +971,7 @@ fn candle_qwen4_supervised_learning_export_resume_and_controls_proof() {
 #[ignore = "model inference; explicit model-proof workflow"]
 fn candle_qwen4_grpo_learning_export_resume_and_controls_proof() {
     lr::assert_disjoint_split();
-    let device = proof_device();
+    let (_cuda_guard, device) = crate::models::block_draft::tests::proof_device();
     let tmp = tempfile::tempdir().unwrap();
     let snap = tmp.path().join("qwen4-tiny");
     stage_qwen4_tiny_for_serving(&snap);
@@ -1121,17 +1196,38 @@ fn candle_qwen4_grpo_learning_export_resume_and_controls_proof() {
         "zero-update GRPO control must fail"
     );
 
-    // (b) Flat-reward group leaves weights and moments unchanged.
+    // (b) Flat-reward group leaves live LoRA weights AND AdamW moments (m, v) unchanged.
     let (step1_peft, _) =
         checkpoint_artifact_dirs(&unint_peft, &unint_resume, 1, lr::GRPO_MAX_STEPS).unwrap();
-    let (step2_peft, step2_resume) =
+    let (unint_step2_peft, unint_step2_resume) =
         checkpoint_artifact_dirs(&unint_peft, &unint_resume, 2, lr::GRPO_MAX_STEPS).unwrap();
-    let step2_tensors = lr::decode_optimizer_tensors_from_resume(&step2_resume);
+    let step2_lora_tensors = lr::decode_f32_safetensors_bytes(
+        &fs::read(unint_step2_peft.join("adapter_model.safetensors")).unwrap(),
+    );
+    let step2_opt_tensors = lr::decode_optimizer_tensors_from_resume(&unint_step2_resume);
+    assert!(!step2_lora_tensors.is_empty());
+    assert!(step2_opt_tensors.keys().any(|k| k.starts_with("m.")));
+    assert!(step2_opt_tensors.keys().any(|k| k.starts_with("v.")));
+
     let flat_cancel = TrainingCancelFlag::new();
     let flat_cancel_clone = flat_cancel.clone();
     let mut flat_fed = false;
-    let step2_serving = load_serving_provider(&snap, &base_spec.config_sha256, Some(&step2_peft));
-    let flat_report = run_grpo_job_on_model_with_provider(
+    let step2_serving =
+        load_serving_provider(&snap, &base_spec.config_sha256, Some(&unint_step2_peft));
+    let cfg_val: Value =
+        serde_json::from_slice(&fs::read(snap.join("config.json")).unwrap()).unwrap();
+    let cfg = Qwen35Config::from_json(&cfg_val).unwrap();
+    let geometry = adapter_geometry_from_config(&cfg);
+    let peft_export_cfg = PeftExportConfig {
+        base_family: job.base.family,
+        base_model_name_or_path: job.base.repo_id.clone(),
+        base_revision: Some(job.base.revision.clone()),
+        lora: job.lora.clone(),
+    };
+    let post_flat_peft_dir = tmp.path().join("grpo-flat-live-peft");
+    let mut post_flat_lora_tensors: Option<BTreeMap<String, Vec<f32>>> = None;
+    let mut post_flat_opt_tensors: Option<BTreeMap<String, Vec<f32>>> = None;
+    let flat_report = run_grpo_job_on_model_with_provider_and_state_observer(
         &model,
         &job,
         &GrpoJobOptions {
@@ -1139,8 +1235,8 @@ fn candle_qwen4_grpo_learning_export_resume_and_controls_proof() {
             peft_output_dir: tmp.path().join("grpo-flat-peft"),
             resume_output_dir: tmp.path().join("grpo-flat-resume"),
             resume_from: Some(ResumeSource {
-                peft_dir: step2_peft.clone(),
-                resume_dir: step2_resume.clone(),
+                peft_dir: unint_step2_peft.clone(),
+                resume_dir: unint_step2_resume.clone(),
             }),
             checkpoint_every_steps: 1,
             export_dtype: SafetensorsDType::F32,
@@ -1167,13 +1263,29 @@ fn candle_qwen4_grpo_learning_export_resume_and_controls_proof() {
                 Ok(None)
             }
         },
+        |live_lora, live_opt| {
+            let payloads = live_lora.export_peft_payloads_with_dtype(SafetensorsDType::F32)?;
+            write_peft_adapter(&post_flat_peft_dir, &peft_export_cfg, &geometry, &payloads)?;
+            post_flat_lora_tensors = Some(lr::decode_f32_safetensors_bytes(
+                &fs::read(post_flat_peft_dir.join("adapter_model.safetensors")).unwrap(),
+            ));
+            let opt_bytes = live_opt.to_safetensors_bytes_with_master_params(live_lora)?;
+            post_flat_opt_tensors = Some(lr::decode_f32_safetensors_bytes(&opt_bytes));
+            Ok(())
+        },
     )
     .expect("flat-reward GRPO group must be accepted as no-op");
     assert_eq!(flat_report.optimizer_steps_completed, 2);
     assert!(flat_report.policy_state.flat_reward_groups >= 1);
     assert_eq!(
-        lr::decode_optimizer_tensors_from_resume(&step2_resume),
-        step2_tensors
+        post_flat_lora_tensors.expect("live post-flat LoRA weights captured"),
+        step2_lora_tensors,
+        "flat-reward group must leave live LoRA weights unchanged"
+    );
+    assert_eq!(
+        post_flat_opt_tensors.expect("live post-flat AdamW moments captured"),
+        step2_opt_tensors,
+        "flat-reward group must leave live AdamW moments (m, v) unchanged"
     );
 
     // (c) Stale-policy draw (step-0 bundle presented at step 2) is rejected by trainer!
@@ -1186,8 +1298,8 @@ fn candle_qwen4_grpo_learning_export_resume_and_controls_proof() {
             peft_output_dir: tmp.path().join("grpo-stale-pol-peft"),
             resume_output_dir: tmp.path().join("grpo-stale-pol-resume"),
             resume_from: Some(ResumeSource {
-                peft_dir: step2_peft.clone(),
-                resume_dir: step2_resume.clone(),
+                peft_dir: unint_step2_peft.clone(),
+                resume_dir: unint_step2_resume.clone(),
             }),
             checkpoint_every_steps: 1,
             export_dtype: SafetensorsDType::F32,
@@ -1203,7 +1315,105 @@ fn candle_qwen4_grpo_learning_export_resume_and_controls_proof() {
         "stale-policy GRPO draw must be rejected"
     );
 
-    // AC3: Cancel after committed step 2 and resume to step 3 -> match uninterrupted!
+    // AC3: Run an interrupted GRPO job that cancels after committed step 2, verify Cancelled
+    // status and steps_completed == 2, then resume from THAT cancelled run's step-2 checkpoint!
+    let cancel_peft_out = tmp.path().join("grpo-cancelled-peft");
+    let cancel_resume_out = tmp.path().join("grpo-cancelled-resume");
+    let cancel_flag = TrainingCancelFlag::new();
+    let cancel_flag_cb = cancel_flag.clone();
+    let mut cancel_steps_seen = 0u32;
+    let cancelled_report = run_grpo_job_on_model_with_provider(
+        &model,
+        &job,
+        &GrpoJobOptions {
+            permission_authority: lr::build_grpo_loop_authority(),
+            peft_output_dir: cancel_peft_out.clone(),
+            resume_output_dir: cancel_resume_out.clone(),
+            resume_from: None,
+            checkpoint_every_steps: 1,
+            export_dtype: SafetensorsDType::F32,
+            cancel: cancel_flag,
+            initial_policy_version: "grpo-step-0".to_string(),
+        },
+        policy_dtype,
+        0,
+        |expected_policy, rng, ordinal| {
+            let adapter_dir = if expected_policy.adapter_digest.is_some() {
+                let (dir, _) = checkpoint_artifact_dirs(
+                    &cancel_peft_out,
+                    &cancel_resume_out,
+                    cancel_steps_seen,
+                    lr::GRPO_MAX_STEPS,
+                )
+                .unwrap();
+                Some(dir)
+            } else {
+                None
+            };
+            let ex = &train[rng.next_usize_bound(train.len())];
+            let bundle = lr::sample_fresh_grpo_group(
+                ex,
+                expected_policy,
+                &support,
+                lr::GRPO_GROUP_SIZE,
+                ordinal,
+                rng,
+                |p| {
+                    reloaded_qwen4_prompt_next_logits(
+                        &snap,
+                        &device,
+                        &job,
+                        adapter_dir.as_deref(),
+                        p,
+                    )
+                },
+            );
+            if cancel_steps_seen >= lr::GRPO_CANCEL_AFTER_STEP {
+                cancel_flag_cb.cancel();
+                return Ok(Some(bundle));
+            }
+            let r0 = bundle.episodes[0].reward.score;
+            if bundle
+                .episodes
+                .iter()
+                .any(|e| (e.reward.score - r0).abs() > 1e-9)
+            {
+                cancel_steps_seen += 1;
+            }
+            Ok(Some(bundle))
+        },
+    )
+    .expect("cancelled Qwen4 GRPO job must return Cancelled report");
+    assert!(
+        matches!(
+            cancelled_report.status,
+            GrpoJobStatus::Cancelled {
+                last_committed_step,
+                cancelled_resume_dir: Some(_),
+            } if last_committed_step == lr::GRPO_CANCEL_AFTER_STEP
+        ),
+        "expected GRPO Cancelled status at step {}, got {:?}",
+        lr::GRPO_CANCEL_AFTER_STEP,
+        cancelled_report.status
+    );
+    assert_eq!(cancelled_report.steps_completed, lr::GRPO_CANCEL_AFTER_STEP);
+    assert_eq!(
+        cancelled_report.optimizer_steps_completed,
+        lr::GRPO_CANCEL_AFTER_STEP
+    );
+    let step2_peft = cancelled_report
+        .peft_receipt
+        .as_ref()
+        .unwrap()
+        .peft_dir
+        .clone();
+    let step2_resume = cancelled_report
+        .resume_receipt
+        .as_ref()
+        .unwrap()
+        .resume_dir
+        .clone();
+
     let resumed_peft = tmp.path().join("grpo-resumed-peft");
     let resumed_resume = tmp.path().join("grpo-resumed-resume");
     let mut sample_ids_resumed: Vec<String> = Vec::new();
@@ -1313,18 +1523,22 @@ fn candle_qwen4_grpo_learning_export_resume_and_controls_proof() {
         .expect("resumed Qwen4 GRPO trajectory must match uninterrupted");
 
     // AC3 Defect controls on GRPO resume:
-    // (1) Resetting moments after step 2 fails frozen comparison.
+    // (1) Resetting moments after step 2 fails frozen comparison (reloading step-3 export identically).
     let orig_opt = fs::read(step2_resume.join("optimizer_state.safetensors")).unwrap();
     let zeroed_opt = lr::tamper_reset_optimizer_moments_safetensors(&orig_opt);
     let zm_resume_src = tmp.path().join("grpo-zm-src");
     lr::reseal_resume_dir_with_tampered_optimizer(&step2_resume, &zm_resume_src, &zeroed_opt);
+    let zm_peft_out = tmp.path().join("grpo-zm-peft");
+    let zm_resume_out = tmp.path().join("grpo-zm-resume");
+    let mut zm_steps_seen = 2u32;
+    let mut zm_sample = String::new();
     let zm_report = run_grpo_job_on_model_with_provider(
         &model,
         &job,
         &GrpoJobOptions {
             permission_authority: lr::build_grpo_loop_authority(),
-            peft_output_dir: tmp.path().join("grpo-zm-peft"),
-            resume_output_dir: tmp.path().join("grpo-zm-resume"),
+            peft_output_dir: zm_peft_out.clone(),
+            resume_output_dir: zm_resume_out.clone(),
             resume_from: Some(ResumeSource {
                 peft_dir: step2_peft.clone(),
                 resume_dir: zm_resume_src,
@@ -1337,56 +1551,89 @@ fn candle_qwen4_grpo_learning_export_resume_and_controls_proof() {
         policy_dtype,
         0,
         |expected_policy, rng, ordinal| {
+            let cur_peft = if zm_steps_seen == 2 {
+                step2_peft.clone()
+            } else {
+                checkpoint_artifact_dirs(
+                    &zm_peft_out,
+                    &zm_resume_out,
+                    zm_steps_seen,
+                    lr::GRPO_MAX_STEPS,
+                )
+                .unwrap()
+                .0
+            };
             let ex = &train[rng.next_usize_bound(train.len())];
-            Ok(Some(lr::sample_fresh_grpo_group(
+            let b = lr::sample_fresh_grpo_group(
                 ex,
                 expected_policy,
                 &support,
                 lr::GRPO_GROUP_SIZE,
                 ordinal,
                 rng,
-                |p| reloaded_qwen4_prompt_next_logits(&snap, &device, &job, Some(&step2_peft), p),
-            )))
+                |p| reloaded_qwen4_prompt_next_logits(&snap, &device, &job, Some(&cur_peft), p),
+            );
+            let toks: Vec<u32> = b
+                .episodes
+                .iter()
+                .map(|e| e.turns[0].sampled_token_ids[0])
+                .collect();
+            zm_sample = format!("{}:{toks:?}", b.episodes[0].group_id);
+            let r0 = b.episodes[0].reward.score;
+            if b.episodes
+                .iter()
+                .any(|e| (e.reward.score - r0).abs() > 1e-9)
+            {
+                zm_steps_seen += 1;
+            }
+            Ok(Some(b))
         },
     )
     .expect("zero-moment GRPO resume runs so we can observe divergence");
     let zm_last = zm_report.step_records.last().unwrap();
+    let zm_peft_receipt = zm_report.peft_receipt.as_ref().unwrap();
+    let zm_provider = load_serving_provider(
+        &snap,
+        &base_spec.config_sha256,
+        Some(&zm_peft_receipt.peft_dir),
+    );
     let zm_snap = lr::ResumeTrajectorySnapshot {
         step: zm_last.step,
         optimizer_step: zm_report.optimizer_steps_completed,
-        next_sample_id: sample_ids_resumed.last().unwrap().clone(),
+        next_sample_id: zm_sample,
         loss: zm_last.total_loss,
         grad_norm: zm_last.grad_norm,
         clipped_grad_norm: zm_last.clipped_grad_norm,
         rng_draw_counter: zm_last.rng_draw_counter,
         rng_step_cursor: u64::from(zm_last.step),
-        adapter_digest: zm_report
-            .peft_receipt
-            .as_ref()
-            .unwrap()
-            .adapter_digest
-            .clone(),
+        adapter_digest: zm_peft_receipt.adapter_digest.clone(),
         optimizer_tensors: lr::decode_optimizer_tensors_from_resume(
             &zm_report.resume_receipt.as_ref().unwrap().resume_dir,
         ),
-        serving_heldout_logits: unint_snap.serving_heldout_logits.clone(),
+        serving_heldout_logits: heldout
+            .iter()
+            .map(|ex| provider_prompt_next_logits(&zm_provider, &ex.prompt_tokens))
+            .collect(),
     };
     assert!(
         lr::verify_resume_parity(&unint_snap, &zm_snap, 1e-4, 1e-4).is_err(),
         "resetting GRPO moments after step 2 must fail frozen comparison"
     );
 
-    // (2) Resetting RNG after step 2 fails frozen comparison.
+    // (2) Resetting RNG after step 2 fails frozen comparison (reloading step-3 export identically).
     let rr_resume_src = tmp.path().join("grpo-rr-src");
     lr::reseal_resume_dir_with_reset_rng(&step2_resume, &rr_resume_src);
+    let rr_peft_out = tmp.path().join("grpo-rr-peft");
+    let rr_resume_out = tmp.path().join("grpo-rr-resume");
+    let mut rr_steps_seen = 2u32;
     let mut rr_sample = String::new();
     let rr_report = run_grpo_job_on_model_with_provider(
         &model,
         &job,
         &GrpoJobOptions {
             permission_authority: lr::build_grpo_loop_authority(),
-            peft_output_dir: tmp.path().join("grpo-rr-peft"),
-            resume_output_dir: tmp.path().join("grpo-rr-resume"),
+            peft_output_dir: rr_peft_out.clone(),
+            resume_output_dir: rr_resume_out.clone(),
             resume_from: Some(ResumeSource {
                 peft_dir: step2_peft.clone(),
                 resume_dir: rr_resume_src,
@@ -1399,6 +1646,18 @@ fn candle_qwen4_grpo_learning_export_resume_and_controls_proof() {
         policy_dtype,
         0,
         |expected_policy, rng, ordinal| {
+            let cur_peft = if rr_steps_seen == 2 {
+                step2_peft.clone()
+            } else {
+                checkpoint_artifact_dirs(
+                    &rr_peft_out,
+                    &rr_resume_out,
+                    rr_steps_seen,
+                    lr::GRPO_MAX_STEPS,
+                )
+                .unwrap()
+                .0
+            };
             let ex = &train[rng.next_usize_bound(train.len())];
             let b = lr::sample_fresh_grpo_group(
                 ex,
@@ -1407,7 +1666,7 @@ fn candle_qwen4_grpo_learning_export_resume_and_controls_proof() {
                 lr::GRPO_GROUP_SIZE,
                 ordinal,
                 rng,
-                |p| reloaded_qwen4_prompt_next_logits(&snap, &device, &job, Some(&step2_peft), p),
+                |p| reloaded_qwen4_prompt_next_logits(&snap, &device, &job, Some(&cur_peft), p),
             );
             let toks: Vec<u32> = b
                 .episodes
@@ -1415,11 +1674,24 @@ fn candle_qwen4_grpo_learning_export_resume_and_controls_proof() {
                 .map(|e| e.turns[0].sampled_token_ids[0])
                 .collect();
             rr_sample = format!("{}:{toks:?}", b.episodes[0].group_id);
+            let r0 = b.episodes[0].reward.score;
+            if b.episodes
+                .iter()
+                .any(|e| (e.reward.score - r0).abs() > 1e-9)
+            {
+                rr_steps_seen += 1;
+            }
             Ok(Some(b))
         },
     )
     .expect("reset-rng GRPO resume runs so we can observe divergence");
     let rr_last = rr_report.step_records.last().unwrap();
+    let rr_peft_receipt = rr_report.peft_receipt.as_ref().unwrap();
+    let rr_provider = load_serving_provider(
+        &snap,
+        &base_spec.config_sha256,
+        Some(&rr_peft_receipt.peft_dir),
+    );
     let rr_snap = lr::ResumeTrajectorySnapshot {
         step: rr_last.step,
         optimizer_step: rr_report.optimizer_steps_completed,
@@ -1429,16 +1701,14 @@ fn candle_qwen4_grpo_learning_export_resume_and_controls_proof() {
         clipped_grad_norm: rr_last.clipped_grad_norm,
         rng_draw_counter: rr_last.rng_draw_counter,
         rng_step_cursor: u64::from(rr_last.step),
-        adapter_digest: rr_report
-            .peft_receipt
-            .as_ref()
-            .unwrap()
-            .adapter_digest
-            .clone(),
+        adapter_digest: rr_peft_receipt.adapter_digest.clone(),
         optimizer_tensors: lr::decode_optimizer_tensors_from_resume(
             &rr_report.resume_receipt.as_ref().unwrap().resume_dir,
         ),
-        serving_heldout_logits: unint_snap.serving_heldout_logits.clone(),
+        serving_heldout_logits: heldout
+            .iter()
+            .map(|ex| provider_prompt_next_logits(&rr_provider, &ex.prompt_tokens))
+            .collect(),
     };
     assert!(
         lr::verify_resume_parity(&unint_snap, &rr_snap, 1e-4, 1e-4).is_err(),
@@ -1470,8 +1740,6 @@ fn candle_qwen4_grpo_learning_export_resume_and_controls_proof() {
         stale_adapter_err.is_err(),
         "loading stale step-1 adapter with step-2 resume must fail"
     );
-
-    let _unused = Arc::new(AtomicBool::new(false)).load(Ordering::Relaxed);
 
     #[cfg(feature = "model-inference-proof")]
     println!(

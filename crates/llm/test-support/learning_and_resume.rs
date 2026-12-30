@@ -237,13 +237,34 @@ pub fn approved_permission_binding() -> DataPermissionBinding {
     }
 }
 
+pub fn memorization_control_train_examples() -> Vec<TaskExample> {
+    TRAIN_SPEC
+        .iter()
+        .enumerate()
+        .map(|(i, &(prefix, cue, target, distractor))| TaskExample {
+            id: format!("sw7707-mem-train-{i}"),
+            prompt_tokens: vec![prefix[0], prefix[1], cue, SEP_TOKEN],
+            cue,
+            target_tokens: distractor.to_vec(),
+            distractor_tokens: target.to_vec(),
+        })
+        .collect()
+}
+
 pub fn build_supervised_dataset_bundle(
     dataset_id: &str,
     template: TemplateIdentity,
 ) -> SupervisedDatasetBundle {
     assert_disjoint_split();
-    let train = train_examples();
-    let examples = train
+    build_supervised_dataset_bundle_from_examples(dataset_id, template, &train_examples())
+}
+
+pub fn build_supervised_dataset_bundle_from_examples(
+    dataset_id: &str,
+    template: TemplateIdentity,
+    examples_spec: &[TaskExample],
+) -> SupervisedDatasetBundle {
+    let examples = examples_spec
         .iter()
         .map(|ex| {
             let token_ids = ex.full_target_sequence();
@@ -845,10 +866,8 @@ pub struct ResumeTrajectorySnapshot {
     pub serving_heldout_logits: Vec<Vec<f32>>,
 }
 
-pub fn decode_optimizer_tensors_from_resume(resume_dir: &Path) -> BTreeMap<String, Vec<f32>> {
-    let bytes = fs::read(resume_dir.join(RESUME_OPTIMIZER_FILENAME))
-        .expect("read committed optimizer_state.safetensors");
-    let header = inspect_safetensors_header_bytes(&bytes).expect("inspect optimizer header");
+pub fn decode_f32_safetensors_bytes(bytes: &[u8]) -> BTreeMap<String, Vec<f32>> {
+    let header = inspect_safetensors_header_bytes(bytes).expect("inspect safetensors header");
     let data = &bytes[8 + header.header_len as usize..];
     let mut out = BTreeMap::new();
     for (k, meta) in &header.tensors {
@@ -861,6 +880,12 @@ pub fn decode_optimizer_tensors_from_resume(resume_dir: &Path) -> BTreeMap<Strin
         out.insert(k.clone(), vals);
     }
     out
+}
+
+pub fn decode_optimizer_tensors_from_resume(resume_dir: &Path) -> BTreeMap<String, Vec<f32>> {
+    let bytes = fs::read(resume_dir.join(RESUME_OPTIMIZER_FILENAME))
+        .expect("read committed optimizer_state.safetensors");
+    decode_f32_safetensors_bytes(&bytes)
 }
 
 pub fn verify_resume_parity(

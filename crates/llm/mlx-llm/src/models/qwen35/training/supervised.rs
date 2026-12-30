@@ -837,7 +837,7 @@ fn run_supervised_lora_job_on_model_inner(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_supervised_lora_job_on_model_with_hook(
+pub(crate) fn run_supervised_lora_job_on_model_with_hook(
     model: &Qwen35Model,
     job: &NativeTrainingJobSpec,
     dataset: &SupervisedDatasetBundle,

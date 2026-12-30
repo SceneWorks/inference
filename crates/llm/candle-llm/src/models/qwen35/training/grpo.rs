@@ -212,7 +212,63 @@ pub fn run_grpo_job_on_model_with_provider<F>(
     options: &GrpoJobOptions,
     policy: BaseDtypePolicy,
     memory_estimate_device_bytes: u64,
+    next_group: F,
+) -> TrainingResult<GrpoJobReport>
+where
+    F: FnMut(
+        &PolicyIdentity,
+        &mut TrainingRngCursor,
+        u32,
+    ) -> TrainingResult<Option<RolloutInterchangeBundle>>,
+{
+    run_grpo_job_on_model_with_provider_inner(
+        model,
+        job,
+        options,
+        policy,
+        memory_estimate_device_bytes,
+        next_group,
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn run_grpo_job_on_model_with_provider_and_state_observer<F>(
+    model: &Qwen35Model,
+    job: &NativeTrainingJobSpec,
+    options: &GrpoJobOptions,
+    policy: BaseDtypePolicy,
+    memory_estimate_device_bytes: u64,
+    next_group: F,
+    mut on_exit: impl FnMut(&QwenTrainableLora, &CandleAdamW) -> TrainingResult<()>,
+) -> TrainingResult<GrpoJobReport>
+where
+    F: FnMut(
+        &PolicyIdentity,
+        &mut TrainingRngCursor,
+        u32,
+    ) -> TrainingResult<Option<RolloutInterchangeBundle>>,
+{
+    run_grpo_job_on_model_with_provider_inner(
+        model,
+        job,
+        options,
+        policy,
+        memory_estimate_device_bytes,
+        next_group,
+        Some(&mut on_exit),
+    )
+}
+
+#[allow(clippy::type_complexity)]
+fn run_grpo_job_on_model_with_provider_inner<F>(
+    model: &Qwen35Model,
+    job: &NativeTrainingJobSpec,
+    options: &GrpoJobOptions,
+    policy: BaseDtypePolicy,
+    memory_estimate_device_bytes: u64,
     mut next_group: F,
+    mut on_exit: Option<&mut dyn FnMut(&QwenTrainableLora, &CandleAdamW) -> TrainingResult<()>>,
 ) -> TrainingResult<GrpoJobReport>
 where
     F: FnMut(
@@ -556,6 +612,9 @@ where
     }
 
     sync_candle_device(&model.device)?;
+    if let Some(observer) = on_exit.as_deref_mut() {
+        observer(&lora, &optimizer)?;
+    }
     let frozen_base_digest_after = compute_frozen_base_digest(model)?;
     if frozen_base_digest_after != frozen_base_digest_before {
         return Err(QwenTrainingError::Checkpoint(format!(

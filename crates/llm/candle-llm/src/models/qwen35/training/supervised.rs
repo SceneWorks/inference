@@ -911,7 +911,7 @@ fn restore_supervised_resume_state_with_hook(
     })
 }
 
-fn run_supervised_lora_job_on_model_with_hook(
+pub(crate) fn run_supervised_lora_job_on_model_with_hook(
     model: &Qwen35Model,
     job: &NativeTrainingJobSpec,
     dataset: &SupervisedDatasetBundle,
