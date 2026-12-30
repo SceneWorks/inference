@@ -212,7 +212,68 @@ pub fn run_grpo_job_on_model_with_provider<F>(
     options: &GrpoJobOptions,
     policy: BaseDtypePolicy,
     memory_estimate_device_bytes: u64,
+    next_group: F,
+) -> TrainingResult<GrpoJobReport>
+where
+    F: FnMut(
+        &PolicyIdentity,
+        &mut TrainingRngCursor,
+        u32,
+    ) -> TrainingResult<Option<RolloutInterchangeBundle>>,
+{
+    run_grpo_job_on_model_with_provider_impl(
+        model,
+        job,
+        options,
+        policy,
+        memory_estimate_device_bytes,
+        next_group,
+        #[cfg(test)]
+        None,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn run_grpo_job_for_audit<F>(
+    model: &Qwen35Model,
+    job: &NativeTrainingJobSpec,
+    options: &GrpoJobOptions,
+    policy: BaseDtypePolicy,
+    next_group: F,
+    initial_adapter: &BTreeMap<String, (Vec<usize>, Vec<f32>)>,
+    on_step_grads: &mut dyn FnMut(u32, &BTreeMap<String, Vec<f32>>),
+) -> TrainingResult<GrpoJobReport>
+where
+    F: FnMut(
+        &PolicyIdentity,
+        &mut TrainingRngCursor,
+        u32,
+    ) -> TrainingResult<Option<RolloutInterchangeBundle>>,
+{
+    run_grpo_job_on_model_with_provider_impl(
+        model,
+        job,
+        options,
+        policy,
+        0,
+        next_group,
+        Some(initial_adapter),
+        Some(on_step_grads),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_grpo_job_on_model_with_provider_impl<F>(
+    model: &Qwen35Model,
+    job: &NativeTrainingJobSpec,
+    options: &GrpoJobOptions,
+    policy: BaseDtypePolicy,
+    memory_estimate_device_bytes: u64,
     mut next_group: F,
+    #[cfg(test)] initial_adapter: Option<&BTreeMap<String, (Vec<usize>, Vec<f32>)>>,
+    #[cfg(test)] mut on_step_grads: Option<&mut dyn FnMut(u32, &BTreeMap<String, Vec<f32>>)>,
 ) -> TrainingResult<GrpoJobReport>
 where
     F: FnMut(
@@ -264,6 +325,21 @@ where
         )
     } else {
         let lora = QwenTrainableLora::init_from_job(model, job, policy)?;
+        #[cfg(test)]
+        if let Some(init_map) = initial_adapter {
+            for (target, (ka, kb)) in lora.targets().iter().zip(lora.peft_keys()) {
+                for (key, var) in [(ka, &target.lora_a), (kb, &target.lora_b)] {
+                    let (shape, vals) =
+                        init_map
+                            .get(&key)
+                            .ok_or_else(|| QwenTrainingError::InvalidBatch {
+                                reason: format!("missing audit initial_adapter key `{key}`"),
+                            })?;
+                    let t = Tensor::from_slice(vals, shape.as_slice(), &model.device)?;
+                    var.set(&t)?;
+                }
+            }
+        }
         let optimizer = CandleAdamW::new(&lora, job.optimizer.clone(), &model.device)?;
         let rng = TrainingRngCursor::new(job.seed);
         let policy_state = PolicyResumeState {
@@ -455,6 +531,20 @@ where
                     clipped_tokens,
                     numerical_guard_activations,
                 } = accum;
+
+                #[cfg(test)]
+                if let Some(hook) = on_step_grads.as_deref_mut() {
+                    let mut host_grads = BTreeMap::new();
+                    for (k, g) in &accum_grads {
+                        let v = g
+                            .to_device(&Device::Cpu)?
+                            .to_dtype(DType::F32)?
+                            .flatten_all()?
+                            .to_vec1::<f32>()?;
+                        host_grads.insert(k.clone(), v);
+                    }
+                    hook(optimizer.step_count() + 1, &host_grads);
+                }
 
                 let opt_out = optimizer.apply_step(&lora, &accum_grads)?;
                 drop(accum_grads);
@@ -2835,12 +2925,11 @@ mod tests {
         let decoded_opt =
             decode_adamw_state_safetensors(&opt_bytes, &expected_shapes, Some(1)).unwrap();
 
-        let opt = &job1.optimizer;
-        let bc1 = 1.0 - opt.beta1;
-        let bc2 = 1.0 - opt.beta2;
-        let decay = 1.0 - opt.lr * opt.weight_decay;
+        // Replace circular trainer-moment update check with an independent forward-only
+        // finite-difference directional derivative check along the actual update direction
+        // `delta = w1 - w0` (which rejects reversed gradients with coherent moments!).
+        let mut delta_vecs: BTreeMap<String, Vec<f32>> = BTreeMap::new();
         let mut total_delta_sq = 0.0f64;
-        let mut max_param_err = 0.0f64;
         for (target, (ka, kb)) in updated_lora.targets().iter().zip(updated_lora.peft_keys()) {
             for (key, var) in [(ka, &target.lora_a), (kb, &target.lora_b)] {
                 let w1_vec = var
@@ -2854,29 +2943,97 @@ mod tests {
                     .to_vec1::<f32>()
                     .unwrap();
                 let w0_vec = &init_param_vecs[&key];
-                let moment = &decoded_opt.moments[&key];
-                for ((&w0, &w1), (&m1, &v1)) in w0_vec
+                let delta: Vec<f32> = w1_vec
                     .iter()
-                    .zip(w1_vec.iter())
-                    .zip(moment.m.iter().zip(moment.v.iter()))
-                {
-                    let d = f64::from(w1 - w0);
-                    total_delta_sq += d * d;
-                    let m_hat = f64::from(m1) / bc1;
-                    let v_hat = f64::from(v1) / bc2;
-                    let expected_w1 =
-                        f64::from(w0) * decay - opt.lr * m_hat / (v_hat.sqrt() + opt.eps);
-                    max_param_err = max_param_err.max((f64::from(w1) - expected_w1).abs());
-                }
+                    .zip(w0_vec.iter())
+                    .map(|(&w1, &w0)| {
+                        let d = f64::from(w1 - w0);
+                        total_delta_sq += d * d;
+                        d as f32
+                    })
+                    .collect();
+                let moment = &decoded_opt.moments[&key];
+                assert!(
+                    moment.m.iter().all(|x| x.is_finite())
+                        && moment.v.iter().all(|x| x.is_finite() && *x >= 0.0),
+                    "{label}: AdamW moments must be finite and v >= 0 for {key}"
+                );
+                delta_vecs.insert(key, delta);
             }
         }
+        let delta_norm = total_delta_sq.sqrt();
         assert!(
-            total_delta_sq.sqrt() > 1e-5,
+            delta_norm > 1e-5,
             "{label}: GRPO update must move LoRA parameters"
         );
+        let eval_group_loss_at_offset = |eps_scale: f64| -> f64 {
+            let probe_lora = QwenTrainableLora::init_from_job(&model, &job1, policy_dtype).unwrap();
+            for (target, (ka, kb)) in probe_lora.targets().iter().zip(probe_lora.peft_keys()) {
+                for (key, var) in [(ka, &target.lora_a), (kb, &target.lora_b)] {
+                    let w0 = &init_param_vecs[&key];
+                    let d = &delta_vecs[&key];
+                    let perturbed: Vec<f32> = w0
+                        .iter()
+                        .zip(d.iter())
+                        .map(|(&a, &b)| (f64::from(a) + eps_scale * f64::from(b)) as f32)
+                        .collect();
+                    let t = Tensor::from_slice(&perturbed, var.dims(), &model.device).unwrap();
+                    var.set(&t).unwrap();
+                }
+            }
+            let mut turn_cur = Vec::new();
+            for ep in &ref_group.episodes {
+                for turn in &ep.turns {
+                    let (input_ids, _) = build_turn_inputs(turn);
+                    let logits = forward_logits(&model, &probe_lora, &[input_ids]).unwrap();
+                    let flat = logits
+                        .to_device(&Device::Cpu)
+                        .unwrap()
+                        .to_dtype(DType::F32)
+                        .unwrap()
+                        .flatten_all()
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap();
+                    let v = model.cfg.vocab_size as usize;
+                    let p_len = turn.prompt_token_ids.len();
+                    let g = turn.sampled_token_ids.len();
+                    let rows: Vec<&[f32]> = (0..g)
+                        .map(|j| {
+                            let pos = p_len - 1 + j;
+                            &flat[pos * v..(pos + 1) * v]
+                        })
+                        .collect();
+                    turn_cur.push(
+                        compute_grpo_reference_token_logprobs_f64(
+                            &rows,
+                            &turn.sampled_token_ids,
+                            &turn.sampling_support,
+                        )
+                        .unwrap(),
+                    );
+                }
+            }
+            let inputs: Vec<GrpoTurnReferenceInput<'_>> = (0..turn_cur.len())
+                .map(|i| GrpoTurnReferenceInput {
+                    advantage: ref_turn_adv[i],
+                    current_logprobs: &turn_cur[i],
+                    behavior_logprobs: &ref_turn_old[i],
+                    ref_logprobs: Some(&ref_turn_ref[i]),
+                    sampled_action_mask: &ref_turn_mask[i],
+                })
+                .collect();
+            grpo_reference_group_loss_f64(&inputs, &grpo_spec)
+                .unwrap()
+                .total_loss
+        };
+        let fd_eps = 1e-3 / delta_norm.max(1e-3);
+        let loss_plus = eval_group_loss_at_offset(fd_eps);
+        let loss_minus = eval_group_loss_at_offset(-fd_eps);
+        let directional_deriv = (loss_plus - loss_minus) / (2.0 * fd_eps);
         assert!(
-            max_param_err < 1e-5,
-            "{label}: one-step AdamW parameter update deviates from f64 reference by {max_param_err}"
+            directional_deriv < -1e-6,
+            "{label}: independent forward-only directional derivative along (w1 - w0) must be strictly negative (descent), got {directional_deriv}"
         );
 
         // 2. Explicit refusals: stale policy, mixed policy, mixed task, incomplete, cancelled,

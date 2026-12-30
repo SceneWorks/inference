@@ -192,7 +192,7 @@ impl Trainer {
                 )?)
             },
             |adapter| {
-                self.base.ensure_unchanged().map_err(source_error)?;
+                self.ensure_base_unchanged()?;
                 Ok(write_committed_resume(resume, &self.job, adapter, &input)?)
             },
         )?;

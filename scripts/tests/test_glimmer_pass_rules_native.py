@@ -287,7 +287,7 @@ class Training(unittest.TestCase):
                           child=dict(actions=[], contract=inputs.training_contract("first")),
                           frozen=frozen("training", limits=limits, table=table))
 
-    def grade(self, bf16=1., fp32=0., old=True, math=None):
+    def grade(self, bf16=1., fp32=0., old=True, math=None, decoded_by_half=None):
         distances = {"native.f32le": bf16, "fp32.native.f32le": fp32}
 
         def measure(bound, lookup, output):
@@ -301,11 +301,60 @@ class Training(unittest.TestCase):
             if reason:
                 raise ValueError(reason)
 
-        with patch.object(native, "measure", measure), patch.object(native.training, "decode", return_value={}), \
+        default_decoded = {
+            "grpo.surrogate": [0.1, -0.2, 0.05, -0.15],
+            "grpo.kl": [1e-5, 2e-5, 1e-5, 0.0],
+            "grpo.loss": [struct.unpack("<f", struct.pack("<f", 0.05 + 0.1 * 1e-5))[0]],
+        }
+        decode_iter = iter(decoded_by_half or [default_decoded, default_decoded, default_decoded])
+
+        with patch.object(native, "measure", measure), \
+                patch.object(native.training, "decode", side_effect=lambda _: next(decode_iter, default_decoded)), \
                 patch.object(native.training, "check_math", check), \
                 patch.object(native.variants, "grade_training", return_value=dict(a=dict(v2=dict(accepted=old)))), \
                 patch.object(native.misses, "training_rows", return_value=[dict(unit="a", rejected_by=["v2"]), dict(unit="b", rejected_by=["v1"])]):
             return native.grade_training(self.bound, self.rows, "mlx", self.reference, dict(report=dict(units={})))
+
+    def test_release_grader_rejects_loss_only_kl_omission_and_doubling_at_both_precisions(self):
+        # KL term = 0.1 * 5e-6 = 5e-7, well below the 32-ulp fp32_floor (~3.81e-6).
+        surrogate = [0.1, -0.2, 0.05, -0.15]
+        kl = [5e-6, 5e-6, 5e-6, 5e-6]
+        policy_loss = sum(-s for s in surrogate) / len(surrogate)
+        kl_term = 0.1 * (sum(kl) / len(kl))
+        self.assertLess(kl_term, native.training.spec.CALIBRATION["fp32_floor"])
+
+        def pack_f32(val):
+            return struct.unpack("<f", struct.pack("<f", val))[0]
+
+        healthy = {"grpo.surrogate": surrogate, "grpo.kl": kl, "grpo.loss": [pack_f32(policy_loss + kl_term)]}
+        omitted = {"grpo.surrogate": surrogate, "grpo.kl": kl, "grpo.loss": [pack_f32(policy_loss)]}
+        doubled = {"grpo.surrogate": surrogate, "grpo.kl": kl, "grpo.loss": [pack_f32(policy_loss + 2.0 * kl_term)]}
+        reversed_kl = {"grpo.surrogate": surrogate, "grpo.kl": kl, "grpo.loss": [pack_f32(policy_loss - kl_term)]}
+
+        # Healthy control passes at both archived precisions.
+        self.assertFalse(self.grade(decoded_by_half=[healthy, healthy, healthy])["refused"])
+
+        # Loss-only omission, doubling, and reversal fail at BF16 precision.
+        for label, bad, expected_msg in (
+            ("bf16-omitted", omitted, "omitted KL"),
+            ("bf16-doubled", doubled, "doubled KL"),
+            ("bf16-reversed", reversed_kl, "reversed KL"),
+        ):
+            res = self.grade(decoded_by_half=[bad, healthy, bad])
+            self.assertTrue(res["refused"], label)
+            self.assertIn(expected_msg, res["others"]["check_math"], label)
+            self.assertIsNone(res["others"]["FP32 check_math"], label)
+
+        # Loss-only omission, doubling, and reversal fail at FP32 precision.
+        for label, bad, expected_msg in (
+            ("fp32-omitted", omitted, "omitted KL"),
+            ("fp32-doubled", doubled, "doubled KL"),
+            ("fp32-reversed", reversed_kl, "reversed KL"),
+        ):
+            res = self.grade(decoded_by_half=[healthy, bad, healthy])
+            self.assertTrue(res["refused"], label)
+            self.assertIsNone(res["others"]["check_math"], label)
+            self.assertIn(expected_msg, res["others"]["FP32 check_math"], label)
 
     def test_both_halves_must_pass(self):
         good = self.grade()

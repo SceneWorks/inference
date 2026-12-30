@@ -918,7 +918,57 @@ fn run_supervised_lora_job_on_model_with_hook(
     options: &SupervisedJobOptions,
     policy: BaseDtypePolicy,
     memory_estimate_device_bytes: u64,
+    on_microbatch_complete: Option<&mut dyn FnMut(u32, usize)>,
+) -> TrainingResult<SupervisedJobReport> {
+    run_supervised_lora_job_on_model_impl(
+        model,
+        job,
+        dataset,
+        options,
+        policy,
+        memory_estimate_device_bytes,
+        on_microbatch_complete,
+        #[cfg(test)]
+        None,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn run_supervised_lora_job_for_audit(
+    model: &Qwen35Model,
+    job: &NativeTrainingJobSpec,
+    dataset: &SupervisedDatasetBundle,
+    options: &SupervisedJobOptions,
+    policy: BaseDtypePolicy,
+    initial_adapter: &BTreeMap<String, (Vec<usize>, Vec<f32>)>,
+    on_step_grads: &mut dyn FnMut(u32, &BTreeMap<String, Vec<f32>>),
+) -> TrainingResult<SupervisedJobReport> {
+    run_supervised_lora_job_on_model_impl(
+        model,
+        job,
+        dataset,
+        options,
+        policy,
+        0,
+        None,
+        Some(initial_adapter),
+        Some(on_step_grads),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_supervised_lora_job_on_model_impl(
+    model: &Qwen35Model,
+    job: &NativeTrainingJobSpec,
+    dataset: &SupervisedDatasetBundle,
+    options: &SupervisedJobOptions,
+    policy: BaseDtypePolicy,
+    memory_estimate_device_bytes: u64,
     mut on_microbatch_complete: Option<&mut dyn FnMut(u32, usize)>,
+    #[cfg(test)] initial_adapter: Option<&BTreeMap<String, (Vec<usize>, Vec<f32>)>>,
+    #[cfg(test)] mut on_step_grads: Option<&mut dyn FnMut(u32, &BTreeMap<String, Vec<f32>>)>,
 ) -> TrainingResult<SupervisedJobReport> {
     options.validate()?;
     let job_plan = SupervisedJobPlan::build(job, dataset)?;
@@ -941,6 +991,21 @@ fn run_supervised_lora_job_on_model_with_hook(
             )
         } else {
             let lora = QwenTrainableLora::init_from_job(model, job, policy)?;
+            #[cfg(test)]
+            if let Some(init_map) = initial_adapter {
+                for (target, (ka, kb)) in lora.targets().iter().zip(lora.peft_keys()) {
+                    for (key, var) in [(ka, &target.lora_a), (kb, &target.lora_b)] {
+                        let (shape, vals) =
+                            init_map
+                                .get(&key)
+                                .ok_or_else(|| QwenTrainingError::InvalidBatch {
+                                    reason: format!("missing audit initial_adapter key `{key}`"),
+                                })?;
+                        let t = Tensor::from_slice(vals, shape.as_slice(), &model.device)?;
+                        var.set(&t)?;
+                    }
+                }
+            }
             let optimizer = CandleAdamW::new(&lora, job.optimizer.clone(), &model.device)?;
             let rng = TrainingRngCursor::new(job.seed);
             (lora, optimizer, rng, 0u32, 0u64, None)
@@ -1042,6 +1107,19 @@ fn run_supervised_lora_job_on_model_with_hook(
         let grads = accum_grads.ok_or_else(|| QwenTrainingError::InvalidBatch {
             reason: "grad_accum_steps produced zero accumulated gradients".to_string(),
         })?;
+        #[cfg(test)]
+        if let Some(hook) = on_step_grads.as_deref_mut() {
+            let mut host_grads = BTreeMap::new();
+            for (k, g) in &grads {
+                let v = g
+                    .to_device(&Device::Cpu)?
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                host_grads.insert(k.clone(), v);
+            }
+            hook(step_idx + 1, &host_grads);
+        }
         let opt_out = optimizer.apply_step(&lora, &grads)?;
 
         let completed_step = step_idx + 1;

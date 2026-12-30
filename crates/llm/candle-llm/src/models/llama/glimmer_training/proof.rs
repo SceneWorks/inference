@@ -480,3 +480,1051 @@ fn native_glimmer_training() {
     }
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::llama::glimmer_training::proof::native_glimmer_training");
 }
+
+#[path = "../../../../../test-support/training_audit.rs"]
+mod training_audit;
+
+fn parse_glimmer_target_projection(module_path: &str) -> (usize, Target) {
+    let rest = module_path
+        .strip_prefix("model.language_model.layers.")
+        .expect("Glimmer module_path prefix");
+    let (layer_str, suffix) = rest.split_once('.').expect("layer.suffix");
+    let layer: usize = layer_str.parse().expect("layer index");
+    let proj = Target::ALL
+        .into_iter()
+        .find(|p| p.peft_suffix() == suffix)
+        .unwrap_or_else(|| panic!("unknown Glimmer projection suffix: {suffix}"));
+    (layer, proj)
+}
+
+fn build_tiny_glimmer_targets(
+    fixture: &training_audit::AuditFixture,
+    use_rslora_override: Option<bool>,
+) -> Vec<Pair> {
+    fixture
+        .manifest
+        .lora
+        .effective_targets
+        .iter()
+        .map(|t| {
+            let (layer, projection) = parse_glimmer_target_projection(&t.module_path);
+            let use_rslora = use_rslora_override.unwrap_or(t.use_rslora);
+            let scale = if use_rslora {
+                t.alpha / (t.rank as f64).sqrt()
+            } else {
+                t.alpha / (t.rank as f64)
+            };
+            Pair {
+                layer,
+                projection,
+                rank: t.rank,
+                alpha: t.alpha,
+                scale,
+                in_features: t.lora_a_shape[1],
+                out_features: t.lora_b_shape[0],
+                num_experts: 0,
+                packed_rank: t.rank as usize,
+                lora_a_key: t.lora_a_key.clone(),
+                lora_b_key: t.lora_b_key.clone(),
+            }
+        })
+        .collect()
+}
+
+fn load_tiny_glimmer_config(tiny_dir: &Path) -> crate::ModelConfig {
+    let raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(tiny_dir.join("config.json")).unwrap()).unwrap();
+    let v = &raw["text_config"];
+    let num_layers = v["num_hidden_layers"].as_u64().unwrap() as usize;
+    let uniform_sliding = core_llm::model_config::UniformSlidingAttention::from_json(
+        v,
+        Architecture::Glimmer,
+        num_layers,
+    )
+    .unwrap()
+    .map(Box::new);
+    crate::ModelConfig {
+        hidden_size: v["hidden_size"].as_i64().unwrap() as i32,
+        intermediate_size: v["intermediate_size"].as_i64().unwrap() as i32,
+        num_layers,
+        num_heads: v["num_attention_heads"].as_i64().unwrap() as i32,
+        num_kv_heads: v["num_key_value_heads"].as_i64().unwrap() as i32,
+        head_dim: v["head_dim"].as_i64().unwrap() as i32,
+        vocab_size: v["vocab_size"].as_i64().unwrap() as i32,
+        rms_norm_eps: v["rms_norm_eps"].as_f64().unwrap() as f32,
+        rope_theta: v["rope_parameters"]["rope_theta"].as_f64().unwrap() as f32,
+        rope_scaling: None,
+        tie_word_embeddings: v["tie_word_embeddings"].as_bool().unwrap(),
+        architecture: Architecture::Glimmer,
+        max_position_embeddings: v["max_position_embeddings"].as_i64().unwrap() as i32,
+        quantization: None,
+        stored_overrides: BTreeMap::new(),
+        moe: None,
+        attn_logit_softcap: None,
+        final_logit_softcap: v["final_logit_softcapping"].as_f64().map(|x| x as f32),
+        query_pre_attn_scalar: None,
+        partial_rotary_factor: 1.0,
+        mla: None,
+        yarn: None,
+        mrope_section: None,
+        gemma4: None,
+        uniform_sliding,
+    }
+}
+
+fn build_tiny_glimmer_trainer(
+    tiny_dir: &Path,
+    device: &Device,
+    dtype: DType,
+    job: NativeTrainingJobSpec,
+    objective: Objective,
+    targets: Vec<Pair>,
+    initial_adapter: &BTreeMap<String, (Vec<usize>, Vec<f32>)>,
+    initial_policy_version: String,
+) -> Trainer {
+    let cfg = load_tiny_glimmer_config(tiny_dir);
+    let weights = crate::primitives::Weights::from_dir(tiny_dir, device).unwrap();
+    let model =
+        CausalLm::from_weights_dtype(&weights, "model.language_model", cfg, None, dtype).unwrap();
+    let mut params = Params::new();
+    for t in &targets {
+        for key in [&t.lora_a_key, &t.lora_b_key] {
+            let (shape, vals) = &initial_adapter[key];
+            let tensor = Tensor::from_slice(vals, shape.as_slice(), device).unwrap();
+            params.insert(key.clone(), Var::from_tensor(&tensor).unwrap());
+        }
+    }
+    let shapes_map = shapes(&targets);
+    let optimizer = CandleAdamW::from_shapes(&shapes_map, job.optimizer.clone(), device).unwrap();
+    let rng = TrainingRngCursor::new(job.seed);
+    let policy = PolicyResumeState {
+        policy_version: initial_policy_version,
+        accepted_groups: 0,
+        rejected_groups: 0,
+        flat_reward_groups: 0,
+        last_committed_group_ids: vec![],
+        last_committed_episode_ids: vec![],
+    };
+    Trainer {
+        model,
+        base: None,
+        job,
+        objective,
+        cancel: TrainingCancelFlag::new(),
+        targets,
+        params,
+        optimizer,
+        progress: Progress::new(rng, policy),
+        adapter_digest: None,
+        metrics: None,
+        last_clipped_grad_norm: 0.0,
+        last_numerical_guard_activations: GrpoNumericalGuardActivations::default(),
+        memory_estimate_device_bytes: 0,
+        usable: true,
+        audit: None,
+        cancel_after_head: false,
+        last_grads: None,
+    }
+}
+
+/// SW-7706 (Glimmer Candle): Independent two-update SFT & GRPO audit against SW-7705 fixtures,
+/// directional derivatives, per-target gradients, AdamW moments & FP32 masters, config sensitivity
+/// without silent clamps, KL beta=0 vs nonzero gradient sensitivity & defect rejection, and all
+/// AC3 mutation rejections on the real production Candle Glimmer `Trainer`.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn candle_glimmer_tiny_independent_two_step_audit_proof() {
+    use core_llm::training::{
+        compute_grpo_reference_token_logprobs_f64, decode_adamw_state_safetensors,
+        grpo_reference_group_loss_f64, GrpoTurnReferenceInput,
+    };
+    use shared::TrainingHead;
+    use training_audit::{
+        audit_glimmer_template, audit_permission_authority, audit_permissions, check_scalar,
+        grade_observed_update, independent_adamw_step_f64, verify_ac3_mutation_rejections,
+        verify_kl_gradient_sensitivity_and_defects, AuditFixture, AuditTolerances, ObservedUpdate,
+    };
+
+    let fixture = AuditFixture::load("glimmer");
+    let device = crate::select_device().unwrap_or(Device::Cpu);
+    let (dtype, tol) = if device.is_cuda() {
+        (DType::BF16, AuditTolerances::bf16_strict())
+    } else {
+        (DType::F32, AuditTolerances::f32_strict())
+    };
+
+    let template = audit_glimmer_template();
+    let permissions = audit_permissions();
+    let lora_spec = fixture.lora_spec();
+    let active_keys = fixture.active_keys();
+    let targets = build_tiny_glimmer_targets(&fixture, None);
+    let target_shapes = shapes(&targets);
+    let init_master: BTreeMap<String, Vec<f32>> = fixture
+        .initial_adapter
+        .iter()
+        .map(|(k, (_, v))| (k.clone(), v.clone()))
+        .collect();
+    let zero_moments: BTreeMap<String, Vec<f32>> = init_master
+        .iter()
+        .map(|(k, v)| (k.clone(), vec![0.0f32; v.len()]))
+        .collect();
+
+    let extract_expected = |map: &BTreeMap<String, (Vec<usize>, Vec<f32>)>,
+                            prefix: &str|
+     -> BTreeMap<String, Vec<f32>> {
+        active_keys
+            .iter()
+            .map(|k| (k.clone(), map[&format!("{prefix}.{k}")].1.clone()))
+            .collect()
+    };
+
+    let base_spec = TrainingBaseSpec::official_glimmer();
+
+    let snapshot_state = |t: &Trainer,
+                          step: u32|
+     -> (
+        BTreeMap<String, Vec<f32>>,
+        BTreeMap<String, Vec<f32>>,
+        BTreeMap<String, Vec<f32>>,
+    ) {
+        let masters: BTreeMap<String, Vec<f32>> = t
+            .params
+            .iter()
+            .map(|(k, v)| (k.clone(), values(v).unwrap()))
+            .collect();
+        let bytes = t.optimizer.encode_with_master_map(&masters, None).unwrap();
+        let decoded = decode_adamw_state_safetensors(&bytes, &target_shapes, Some(step)).unwrap();
+        let m = decoded
+            .moments
+            .iter()
+            .map(|(k, v)| (k.clone(), v.m.clone()))
+            .collect();
+        let v = decoded
+            .moments
+            .iter()
+            .map(|(k, v)| (k.clone(), v.v.clone()))
+            .collect();
+        (m, v, decoded.master_params.unwrap())
+    };
+
+    // -------------------------------------------------------------------------
+    // AC1 (Supervised): Two production updates via Trainer::supervised_step()
+    // -------------------------------------------------------------------------
+    let sft_dataset = fixture.supervised_dataset(&template, &permissions);
+    let sft_dataset_digest = sft_dataset
+        .validate(Some(&template))
+        .unwrap()
+        .dataset_digest;
+    let sft_job = NativeTrainingJobSpec {
+        schema_version: "sceneworks.llm_lora_job.v1".to_string(),
+        job_id: "sw-7706-glimmer-sft".to_string(),
+        objective: TrainingObjectiveKind::SupervisedLora,
+        base: base_spec.clone(),
+        lora: lora_spec.clone(),
+        template: template.clone(),
+        dataset_digest: sft_dataset_digest,
+        interchange_schema_version: ROLLOUT_INTERCHANGE_SCHEMA_VERSION.to_string(),
+        producer_revision: "sw-7706".to_string(),
+        optimizer: fixture.manifest.supervised.optimizer.to_spec(),
+        grpo: None,
+        seed: fixture.manifest.supervised.seed,
+        max_steps: 2,
+        max_seq_len: 128,
+        memory_budget_bytes: 16 * 1024 * 1024 * 1024,
+    };
+    let sft_plan =
+        SupervisedJobPlan::build_authorized(&sft_job, &sft_dataset, &audit_permission_authority())
+            .unwrap();
+    let mut sft_trainer = build_tiny_glimmer_trainer(
+        &fixture.tiny_dir,
+        &device,
+        dtype,
+        sft_job.clone(),
+        Objective::Supervised(sft_plan),
+        targets.clone(),
+        &fixture.initial_adapter,
+        "supervised-step-0".to_string(),
+    );
+    let frozen_before = fingerprint(&sft_trainer);
+    let mut sft_prev_master = init_master.clone();
+    let mut sft_prev_m = zero_moments.clone();
+    let mut sft_prev_v = zero_moments.clone();
+    let mut sft_obs_step1: Option<ObservedUpdate> = None;
+    let mut sft_step_grads: BTreeMap<u32, BTreeMap<String, Vec<f32>>> = BTreeMap::new();
+
+    for exp_upd in &fixture.manifest.supervised.updates {
+        let step = exp_upd.update;
+        let metrics = sft_trainer.supervised_step().unwrap();
+        assert_eq!(
+            sft_trainer.optimizer.step_count(),
+            exp_upd.counters.optimizer_step
+        );
+        assert_eq!(
+            sft_trainer.progress.rng.draw_counter(),
+            exp_upd.counters.rng_draw_counter
+        );
+        assert_eq!(metrics.tokens_processed, exp_upd.counters.tokens_processed);
+        let grads = sft_trainer.last_grads.clone().unwrap();
+        sft_step_grads.insert(step, grads.clone());
+        let (m_map, v_map, master_map) = snapshot_state(&sft_trainer, step);
+        let obs = ObservedUpdate {
+            loss: metrics.loss,
+            policy_loss: None,
+            mean_kl: None,
+            clipped_fraction: None,
+            grad_norm: metrics.grad_norm,
+            clipped_grad_norm: sft_trainer.last_clipped_grad_norm,
+            grads,
+            m: m_map.clone(),
+            v: v_map.clone(),
+            master: master_map.clone(),
+        };
+        grade_observed_update(
+            &obs,
+            &sft_prev_master,
+            &sft_prev_m,
+            &sft_prev_v,
+            step,
+            &sft_job.optimizer,
+            exp_upd.loss,
+            None,
+            None,
+            None,
+            exp_upd.grad_norm,
+            exp_upd.clipped_grad_norm,
+            &extract_expected(&fixture.expected_sft, &format!("u{step}.grad")),
+            &extract_expected(&fixture.expected_sft, &format!("u{step}.m")),
+            &extract_expected(&fixture.expected_sft, &format!("u{step}.v")),
+            &extract_expected(&fixture.expected_sft, &format!("u{step}.master")),
+            &tol,
+            &format!("candle.glimmer.sft.u{step}"),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        if step == 1 {
+            sft_obs_step1 = Some(obs);
+        }
+        sft_prev_master = master_map;
+        sft_prev_m = m_map;
+        sft_prev_v = v_map;
+    }
+    assert_eq!(
+        frozen_before,
+        fingerprint(&sft_trainer),
+        "Glimmer Candle SFT mutated frozen base weights"
+    );
+
+    // AC1: Directional derivatives on native Glimmer SFT forward pass vs manifest central_differences.
+    {
+        let sft_plan_fd = SupervisedJobPlan::build_authorized(
+            &sft_job,
+            &sft_dataset,
+            &audit_permission_authority(),
+        )
+        .unwrap();
+        let fd_trainer = build_tiny_glimmer_trainer(
+            &fixture.tiny_dir,
+            &device,
+            dtype,
+            sft_job.clone(),
+            Objective::Supervised(sft_plan_fd),
+            targets.clone(),
+            &fixture.initial_adapter,
+            "supervised-step-0".to_string(),
+        );
+        let ex0 = &fixture.manifest.supervised.examples[0];
+        let batch0 = shared::TrainingBatch {
+            input_ids: vec![ex0.token_ids[..ex0.token_ids.len() - 1].to_vec()],
+            target_ids: vec![ex0.token_ids[1..].to_vec()],
+            loss_mask: vec![ex0.loss_mask[1..].iter().map(|&m| f32::from(m)).collect()],
+        };
+        let (_, mask_sum) = batch0
+            .validate_for_model(fd_trainer.vocab(), Some(sft_job.max_seq_len))
+            .unwrap();
+        let eval_loss = || -> f64 {
+            with_op_mode(OpMode::Composable, || {
+                let states = fd_trainer.stash(&batch0.input_ids[0], false).unwrap();
+                let (loss, _) = fd_trainer
+                    .supervised_head(&states.output, &batch0, mask_sum)
+                    .unwrap();
+                f64::from(loss)
+            })
+        };
+        let mut analytic_grads = Gradients::new();
+        with_op_mode(OpMode::Composable, || {
+            let states = fd_trainer.stash(&batch0.input_ids[0], false).unwrap();
+            let (_, cot) = fd_trainer
+                .supervised_head(&states.output, &batch0, mask_sum)
+                .unwrap();
+            fd_trainer
+                .backward(states, cot, &mut analytic_grads, 1.0)
+                .unwrap();
+        });
+        for probe in &fixture.manifest.central_differences.supervised {
+            let var = &fd_trainer.params[&probe.param_key];
+            let (shape, orig) = &fixture.initial_adapter[&probe.param_key];
+            let flat_idx = probe.coord[0] * shape[1] + probe.coord[1];
+            let h = if device.is_cuda() {
+                (probe.step_size as f32).max(1e-2)
+            } else {
+                (probe.step_size as f32).max(1e-3)
+            };
+            let mut plus = orig.clone();
+            plus[flat_idx] += h;
+            var.set(&Tensor::from_slice(&plus, shape.as_slice(), &device).unwrap())
+                .unwrap();
+            let lp = eval_loss();
+            let mut minus = orig.clone();
+            minus[flat_idx] -= h;
+            var.set(&Tensor::from_slice(&minus, shape.as_slice(), &device).unwrap())
+                .unwrap();
+            let lm = eval_loss();
+            var.set(&Tensor::from_slice(orig, shape.as_slice(), &device).unwrap())
+                .unwrap();
+            let native_fd = (lp - lm) / (2.0 * f64::from(h));
+            let native_grad =
+                f64::from(values(&analytic_grads[&probe.param_key]).unwrap()[flat_idx]);
+            check_scalar(
+                native_grad,
+                probe.central_diff,
+                tol.fd_abs,
+                tol.fd_rel,
+                &format!("candle.glimmer.sft.grad_vs_manifest.{}", probe.param_key),
+            )
+            .unwrap();
+            check_scalar(
+                native_fd,
+                probe.central_diff,
+                tol.fd_abs,
+                tol.fd_rel,
+                &format!("candle.glimmer.sft.fd_vs_manifest.{}", probe.param_key),
+            )
+            .unwrap();
+        }
+    }
+
+    // AC1: Inactive target invariance — omit one target and verify it is absent & base unchanged.
+    {
+        let mut subset_targets = targets.clone();
+        let omitted = subset_targets.pop().unwrap();
+        let mut subset_job = sft_job.clone();
+        subset_job.max_steps = 1;
+        let subset_plan = SupervisedJobPlan::build_authorized(
+            &subset_job,
+            &sft_dataset,
+            &audit_permission_authority(),
+        )
+        .unwrap();
+        let mut subset_trainer = build_tiny_glimmer_trainer(
+            &fixture.tiny_dir,
+            &device,
+            dtype,
+            subset_job,
+            Objective::Supervised(subset_plan),
+            subset_targets,
+            &fixture.initial_adapter,
+            "supervised-step-0".to_string(),
+        );
+        let before = fingerprint(&subset_trainer);
+        subset_trainer.supervised_step().unwrap();
+        assert_eq!(before, fingerprint(&subset_trainer));
+        assert!(!subset_trainer.params.contains_key(&omitted.lora_a_key));
+        assert!(!subset_trainer.params.contains_key(&omitted.lora_b_key));
+    }
+
+    // -------------------------------------------------------------------------
+    // AC1 (GRPO): Two production updates + flat-reward skip via Trainer::grpo_step()
+    // -------------------------------------------------------------------------
+    let grpo_spec = fixture.manifest.grpo.config.to_spec();
+    let grpo_job = NativeTrainingJobSpec {
+        schema_version: "sceneworks.llm_lora_job.v1".to_string(),
+        job_id: "sw-7706-glimmer-grpo".to_string(),
+        objective: TrainingObjectiveKind::Grpo,
+        base: base_spec.clone(),
+        lora: lora_spec.clone(),
+        template: template.clone(),
+        dataset_digest: "a".repeat(64),
+        interchange_schema_version: ROLLOUT_INTERCHANGE_SCHEMA_VERSION.to_string(),
+        producer_revision: "sw-7706".to_string(),
+        optimizer: fixture.manifest.grpo.optimizer.to_spec(),
+        grpo: Some(grpo_spec.clone()),
+        seed: fixture.manifest.grpo.seed,
+        max_steps: 2,
+        max_seq_len: 128,
+        memory_budget_bytes: 16 * 1024 * 1024 * 1024,
+    };
+    let mut grpo_trainer = build_tiny_glimmer_trainer(
+        &fixture.tiny_dir,
+        &device,
+        dtype,
+        grpo_job.clone(),
+        Objective::Grpo {
+            initial: fixture.manifest.grpo.initial_policy_version.clone(),
+            authority: audit_permission_authority(),
+        },
+        targets.clone(),
+        &fixture.initial_adapter,
+        fixture.manifest.grpo.initial_policy_version.clone(),
+    );
+    let grpo_frozen_before = fingerprint(&grpo_trainer);
+    let mut grpo_prev_master = init_master.clone();
+    let mut grpo_prev_m = zero_moments.clone();
+    let mut grpo_prev_v = zero_moments.clone();
+    let mut grpo_obs_step1: Option<ObservedUpdate> = None;
+
+    for (g_idx, exp_grp) in fixture.manifest.grpo.groups.iter().enumerate() {
+        if grpo_trainer.optimizer.step_count() > 0 {
+            grpo_trainer.adapter_digest = Some(format!(
+                "sha256:{:064x}",
+                grpo_trainer.optimizer.step_count()
+            ));
+        }
+        let step_out = grpo_trainer
+            .grpo_step(|pol, rng, _ordinal| {
+                let _ = rng.next_u64();
+                Ok(fixture.grpo_bundle(g_idx, pol, &permissions))
+            })
+            .unwrap();
+        if exp_grp.skipped_flat_reward {
+            assert!(
+                step_out.is_none(),
+                "flat reward group {g_idx} must return None without mutating weights"
+            );
+            assert_eq!(
+                grpo_trainer.progress.policy.flat_reward_groups,
+                u64::from(exp_grp.counters.flat_reward_groups)
+            );
+            assert_eq!(
+                grpo_trainer.optimizer.step_count(),
+                exp_grp.counters.optimizer_step
+            );
+            // Verify moments & masters remained bit-for-bit unchanged across flat group.
+            let (m_cur, v_cur, master_cur) =
+                snapshot_state(&grpo_trainer, exp_grp.counters.optimizer_step);
+            assert_eq!(m_cur, grpo_prev_m);
+            assert_eq!(v_cur, grpo_prev_v);
+            assert_eq!(master_cur, grpo_prev_master);
+            continue;
+        }
+        let metrics = step_out.expect("eligible GRPO group must produce metrics");
+        let opt_step = exp_grp.counters.optimizer_step;
+        assert_eq!(grpo_trainer.optimizer.step_count(), opt_step);
+        assert_eq!(
+            grpo_trainer.progress.policy.accepted_groups,
+            u64::from(exp_grp.counters.accepted_groups)
+        );
+        let grads = grpo_trainer.last_grads.clone().unwrap();
+        let (m_map, v_map, master_map) = snapshot_state(&grpo_trainer, opt_step);
+        let obs = ObservedUpdate {
+            loss: metrics.loss,
+            policy_loss: None,
+            mean_kl: metrics.kl_divergence,
+            clipped_fraction: None,
+            grad_norm: metrics.grad_norm,
+            clipped_grad_norm: grpo_trainer.last_clipped_grad_norm,
+            grads,
+            m: m_map.clone(),
+            v: v_map.clone(),
+            master: master_map.clone(),
+        };
+        grade_observed_update(
+            &obs,
+            &grpo_prev_master,
+            &grpo_prev_m,
+            &grpo_prev_v,
+            opt_step,
+            &grpo_job.optimizer,
+            exp_grp.total_loss.unwrap(),
+            None,
+            exp_grp.mean_kl,
+            None,
+            exp_grp.grad_norm.unwrap(),
+            exp_grp.clipped_grad_norm.unwrap(),
+            &extract_expected(&fixture.expected_grpo, &format!("g{g_idx}.grad")),
+            &extract_expected(&fixture.expected_grpo, &format!("g{g_idx}.m")),
+            &extract_expected(&fixture.expected_grpo, &format!("g{g_idx}.v")),
+            &extract_expected(&fixture.expected_grpo, &format!("g{g_idx}.master")),
+            &tol,
+            &format!("candle.glimmer.grpo.g{g_idx}"),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        if opt_step == 1 {
+            grpo_obs_step1 = Some(obs);
+        }
+        grpo_prev_master = master_map;
+        grpo_prev_m = m_map;
+        grpo_prev_v = v_map;
+    }
+    assert_eq!(
+        grpo_frozen_before,
+        fingerprint(&grpo_trainer),
+        "Glimmer Candle GRPO mutated frozen base weights"
+    );
+
+    // -------------------------------------------------------------------------
+    // AC1: Optimizer config sensitivity (LR, beta1, beta2, eps, decay, clip)
+    //      & rejection of silent configuration clamps
+    // -------------------------------------------------------------------------
+    {
+        let base_opt = fixture.manifest.supervised.optimizer.to_spec();
+        let sft_g1 = &sft_step_grads[&1];
+        let sft_g2 = &sft_step_grads[&2];
+        let run_opt_two_steps =
+            |opt_cfg: &OptimizerSpec| -> (BTreeMap<String, Vec<f32>>, BTreeMap<String, Vec<f32>>) {
+                let mut vars = BTreeMap::new();
+                let mut g1_t = BTreeMap::new();
+                let mut g2_t = BTreeMap::new();
+                for (k, (shape, vals)) in &fixture.initial_adapter {
+                    vars.insert(
+                        k.clone(),
+                        Var::from_slice(vals, shape.as_slice(), &device).unwrap(),
+                    );
+                    g1_t.insert(
+                        k.clone(),
+                        Tensor::from_slice(&sft_g1[k], shape.as_slice(), &device).unwrap(),
+                    );
+                    g2_t.insert(
+                        k.clone(),
+                        Tensor::from_slice(&sft_g2[k], shape.as_slice(), &device).unwrap(),
+                    );
+                }
+                let mut opt =
+                    CandleAdamW::from_shapes(&target_shapes, opt_cfg.clone(), &device).unwrap();
+                opt.apply_step_to_vars(&vars, &g1_t).unwrap();
+                opt.apply_step_to_vars(&vars, &g2_t).unwrap();
+                let bytes = opt.to_safetensors_bytes().unwrap();
+                let decoded =
+                    decode_adamw_state_safetensors(&bytes, &target_shapes, Some(2)).unwrap();
+                let masters = vars
+                    .iter()
+                    .map(|(k, v)| (k.clone(), values(v).unwrap()))
+                    .collect();
+                let m2 = decoded.moments.into_iter().map(|(k, v)| (k, v.m)).collect();
+                (masters, m2)
+            };
+        let (base_masters, base_m2) = run_opt_two_steps(&base_opt);
+        let variants: Vec<(&str, OptimizerSpec)> = vec![
+            (
+                "lr",
+                OptimizerSpec {
+                    lr: base_opt.lr * 0.5,
+                    ..base_opt.clone()
+                },
+            ),
+            (
+                "beta1",
+                OptimizerSpec {
+                    beta1: 0.7,
+                    ..base_opt.clone()
+                },
+            ),
+            (
+                "beta2",
+                OptimizerSpec {
+                    beta2: 0.9,
+                    ..base_opt.clone()
+                },
+            ),
+            (
+                "eps",
+                OptimizerSpec {
+                    eps: 1e-2,
+                    ..base_opt.clone()
+                },
+            ),
+            (
+                "weight_decay",
+                OptimizerSpec {
+                    weight_decay: 0.2,
+                    ..base_opt.clone()
+                },
+            ),
+            (
+                "max_grad_norm",
+                OptimizerSpec {
+                    max_grad_norm: 0.25,
+                    ..base_opt.clone()
+                },
+            ),
+        ];
+        for (name, v_opt) in variants {
+            let (got_masters, got_m2) = run_opt_two_steps(&v_opt);
+            let s1 = independent_adamw_step_f64(
+                &init_master,
+                sft_g1,
+                &zero_moments,
+                &zero_moments,
+                1,
+                &v_opt,
+            );
+            let s2 = independent_adamw_step_f64(&s1.master, sft_g2, &s1.m, &s1.v, 2, &v_opt);
+            let mut max_err = 0.0f64;
+            let mut max_diff_from_base = 0.0f64;
+            for k in &active_keys {
+                max_err = max_err
+                    .max(training_audit::max_abs_diff(&got_masters[k], &s2.master[k]))
+                    .max(training_audit::max_abs_diff(&got_m2[k], &s2.m[k]));
+                max_diff_from_base = max_diff_from_base
+                    .max(training_audit::max_abs_diff(
+                        &got_masters[k],
+                        &base_masters[k],
+                    ))
+                    .max(training_audit::max_abs_diff(&got_m2[k], &base_m2[k]));
+            }
+            assert!(
+                max_err < 1e-4,
+                "Candle Glimmer config sensitivity `{name}` disagreed with independent f64 AdamW: {max_err}"
+            );
+            assert!(
+                max_diff_from_base > 1e-5,
+                "Candle Glimmer config `{name}` was silently clamped or ignored (diff={max_diff_from_base})"
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // AC2: KL beta=0 vs nonzero gradient difference & defect rejection
+    // -------------------------------------------------------------------------
+    {
+        let eval_grpo_g0_grads = |kl_beta: f64, adv_scale: f64| -> BTreeMap<String, Vec<f32>> {
+            let mut cfg = grpo_spec.clone();
+            cfg.kl_beta = kl_beta;
+            let mut job = grpo_job.clone();
+            job.grpo = Some(cfg.clone());
+            let trainer = build_tiny_glimmer_trainer(
+                &fixture.tiny_dir,
+                &device,
+                dtype,
+                job,
+                Objective::Grpo {
+                    initial: fixture.manifest.grpo.initial_policy_version.clone(),
+                    authority: audit_permission_authority(),
+                },
+                targets.clone(),
+                &fixture.initial_adapter,
+                fixture.manifest.grpo.initial_policy_version.clone(),
+            );
+            let pol = trainer.behavior_policy().unwrap();
+            let bundle = fixture.grpo_bundle(0, &pol, &permissions);
+            let grp0 = &fixture.manifest.grpo.groups[0];
+            let denom: usize = grp0
+                .episodes
+                .iter()
+                .map(|ep| {
+                    ep.action_mask[ep.prompt_token_ids.len()..]
+                        .iter()
+                        .filter(|&&m| m > 0)
+                        .count()
+                })
+                .sum();
+            let mut grads = Gradients::new();
+            let mut totals = objective::Totals::default();
+            let turns: Vec<_> = bundle
+                .episodes
+                .iter()
+                .zip(grp0.advantages.iter())
+                .flat_map(|(ep, &adv)| ep.turns.iter().map(move |t| (t, adv * adv_scale)))
+                .collect();
+            with_op_mode(OpMode::Composable, || {
+                for group in glimmer_objective::histories(turns.into_iter()).unwrap() {
+                    let (ids, _) = shared::grpo::build_turn_inputs(group[0].0);
+                    let reference = if cfg.kl_beta > 0.0 {
+                        Some(trainer.stash(&ids, true).unwrap().output)
+                    } else {
+                        None
+                    };
+                    let states = trainer.stash(&ids, false).unwrap();
+                    let cot = trainer
+                        .group_head(
+                            &states.output,
+                            reference.as_ref(),
+                            &group,
+                            &cfg,
+                            denom as f64,
+                            &mut totals,
+                        )
+                        .unwrap();
+                    trainer.backward(states, cot, &mut grads, 1.0).unwrap();
+                }
+            });
+            active_keys
+                .iter()
+                .map(|k| (k.clone(), values(&grads[k]).unwrap()))
+                .collect()
+        };
+
+        let grads_beta0 = eval_grpo_g0_grads(0.0, 1.0);
+        let grads_beta_pos = eval_grpo_g0_grads(grpo_spec.kl_beta, 1.0);
+        let kl_only_grads = eval_grpo_g0_grads(1.0, 0.0);
+        // Cross-check kl_only_grads with independent forward-only central FD of mean_kl.
+        {
+            let probe = &fixture.manifest.central_differences.grpo[0];
+            let trainer = build_tiny_glimmer_trainer(
+                &fixture.tiny_dir,
+                &device,
+                dtype,
+                grpo_job.clone(),
+                Objective::Grpo {
+                    initial: fixture.manifest.grpo.initial_policy_version.clone(),
+                    authority: audit_permission_authority(),
+                },
+                targets.clone(),
+                &fixture.initial_adapter,
+                fixture.manifest.grpo.initial_policy_version.clone(),
+            );
+            let grp0 = &fixture.manifest.grpo.groups[0];
+            let (shape, orig) = &fixture.initial_adapter[&probe.param_key];
+            let flat_idx = probe.coord[0] * shape[1] + probe.coord[1];
+            let eval_mean_kl = |delta_val: f32| -> f64 {
+                let mut vals = orig.clone();
+                vals[flat_idx] += delta_val;
+                trainer.params[&probe.param_key]
+                    .set(&Tensor::from_slice(&vals, shape.as_slice(), &device).unwrap())
+                    .unwrap();
+                let mut cur_all = Vec::new();
+                let mut old_all = Vec::new();
+                let mut ref_all = Vec::new();
+                let mut mask_all = Vec::new();
+                with_op_mode(OpMode::Composable, || {
+                    for ep in &grp0.episodes {
+                        let mut input_ids = Vec::new();
+                        input_ids.extend_from_slice(&ep.prompt_token_ids);
+                        input_ids.extend_from_slice(
+                            &ep.sampled_token_ids[..ep.sampled_token_ids.len() - 1],
+                        );
+                        let sup = ep.sampling_support.to_core();
+                        let p_len = ep.prompt_token_ids.len();
+                        let v = trainer.vocab();
+                        let get_lps = |reference: bool| -> Vec<f64> {
+                            let h = trainer.stash(&input_ids, reference).unwrap().output;
+                            let logits = trainer.project(&h).unwrap();
+                            let flat = values(&logits).unwrap();
+                            let rows: Vec<&[f32]> = (0..ep.sampled_token_ids.len())
+                                .map(|j| &flat[(p_len - 1 + j) * v..(p_len + j) * v])
+                                .collect();
+                            compute_grpo_reference_token_logprobs_f64(
+                                &rows,
+                                &ep.sampled_token_ids,
+                                &sup,
+                            )
+                            .unwrap()
+                        };
+                        ref_all.push(get_lps(true));
+                        cur_all.push(get_lps(false));
+                        old_all.push(
+                            ep.behavior_logprobs
+                                .iter()
+                                .map(|&x| f64::from(x))
+                                .collect::<Vec<_>>(),
+                        );
+                        mask_all.push(ep.action_mask[p_len..].to_vec());
+                    }
+                });
+                let inputs: Vec<GrpoTurnReferenceInput<'_>> = (0..cur_all.len())
+                    .map(|i| GrpoTurnReferenceInput {
+                        advantage: 0.0,
+                        current_logprobs: &cur_all[i],
+                        behavior_logprobs: &old_all[i],
+                        ref_logprobs: Some(&ref_all[i]),
+                        sampled_action_mask: &mask_all[i],
+                    })
+                    .collect();
+                grpo_reference_group_loss_f64(&inputs, &grpo_spec)
+                    .unwrap()
+                    .mean_kl
+            };
+            let h = if device.is_cuda() { 1e-2f32 } else { 1e-3f32 };
+            let fd_kl = (eval_mean_kl(h) - eval_mean_kl(-h)) / (2.0 * f64::from(h));
+            let analytic_kl = f64::from(kl_only_grads[&probe.param_key][flat_idx]);
+            check_scalar(
+                analytic_kl,
+                fd_kl,
+                tol.fd_abs,
+                tol.fd_rel,
+                "candle.glimmer.kl_only_vs_central_fd",
+            )
+            .unwrap();
+        }
+        verify_kl_gradient_sensitivity_and_defects(
+            &grads_beta0,
+            &grads_beta_pos,
+            &kl_only_grads,
+            grpo_spec.kl_beta,
+            &tol,
+            "candle.glimmer.grpo",
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // AC3: Mutation rejections (all 7 required defects + healthy controls)
+    // -------------------------------------------------------------------------
+    {
+        let sft_u1 = &fixture.manifest.supervised.updates[0];
+        verify_ac3_mutation_rejections(
+            sft_obs_step1.as_ref().unwrap(),
+            &init_master,
+            &zero_moments,
+            &zero_moments,
+            1,
+            &sft_job.optimizer,
+            sft_u1.loss,
+            None,
+            None,
+            None,
+            sft_u1.grad_norm,
+            sft_u1.clipped_grad_norm,
+            &extract_expected(&fixture.expected_sft, "u1.grad"),
+            &extract_expected(&fixture.expected_sft, "u1.m"),
+            &extract_expected(&fixture.expected_sft, "u1.v"),
+            &extract_expected(&fixture.expected_sft, "u1.master"),
+            &tol,
+            "candle.glimmer.sft.ac3",
+        );
+        let grpo_g0 = &fixture.manifest.grpo.groups[0];
+        verify_ac3_mutation_rejections(
+            grpo_obs_step1.as_ref().unwrap(),
+            &init_master,
+            &zero_moments,
+            &zero_moments,
+            1,
+            &grpo_job.optimizer,
+            grpo_g0.total_loss.unwrap(),
+            None,
+            grpo_g0.mean_kl,
+            None,
+            grpo_g0.grad_norm.unwrap(),
+            grpo_g0.clipped_grad_norm.unwrap(),
+            &extract_expected(&fixture.expected_grpo, "g0.grad"),
+            &extract_expected(&fixture.expected_grpo, "g0.m"),
+            &extract_expected(&fixture.expected_grpo, "g0.v"),
+            &extract_expected(&fixture.expected_grpo, "g0.master"),
+            &tol,
+            "candle.glimmer.grpo.ac3",
+        );
+
+        // Live mutation 6: Deliberate shifted labels.
+        let mut shifted_ds = sft_dataset.clone();
+        for ex in &mut shifted_ds.examples {
+            ex.token_ids.rotate_left(1);
+        }
+        let mut shifted_job = sft_job.clone();
+        shifted_job.dataset_digest = shifted_ds.validate(Some(&template)).unwrap().dataset_digest;
+        shifted_job.max_steps = 1;
+        let shifted_plan = SupervisedJobPlan::build_authorized(
+            &shifted_job,
+            &shifted_ds,
+            &audit_permission_authority(),
+        )
+        .unwrap();
+        let mut shifted_trainer = build_tiny_glimmer_trainer(
+            &fixture.tiny_dir,
+            &device,
+            dtype,
+            shifted_job,
+            Objective::Supervised(shifted_plan),
+            targets.clone(),
+            &fixture.initial_adapter,
+            "supervised-step-0".to_string(),
+        );
+        let shifted_metrics = shifted_trainer.supervised_step().unwrap();
+        let shifted_obs = ObservedUpdate {
+            loss: shifted_metrics.loss,
+            policy_loss: None,
+            mean_kl: None,
+            clipped_fraction: None,
+            grad_norm: shifted_metrics.grad_norm,
+            clipped_grad_norm: shifted_trainer.last_clipped_grad_norm,
+            grads: shifted_trainer.last_grads.clone().unwrap(),
+            m: sft_obs_step1.as_ref().unwrap().m.clone(),
+            v: sft_obs_step1.as_ref().unwrap().v.clone(),
+            master: sft_obs_step1.as_ref().unwrap().master.clone(),
+        };
+        assert!(
+            grade_observed_update(
+                &shifted_obs,
+                &init_master,
+                &zero_moments,
+                &zero_moments,
+                1,
+                &sft_job.optimizer,
+                sft_u1.loss,
+                None,
+                None,
+                None,
+                sft_u1.grad_norm,
+                sft_u1.clipped_grad_norm,
+                &extract_expected(&fixture.expected_sft, "u1.grad"),
+                &extract_expected(&fixture.expected_sft, "u1.m"),
+                &extract_expected(&fixture.expected_sft, "u1.v"),
+                &extract_expected(&fixture.expected_sft, "u1.master"),
+                &tol,
+                "candle.glimmer.sft.shifted_labels",
+            )
+            .is_err(),
+            "deliberate shifted labels must fail audit grader"
+        );
+
+        // Live mutation 7: Wrong LoRA scale (use_rslora = false).
+        let bad_scale_targets = build_tiny_glimmer_targets(&fixture, Some(false));
+        let mut bad_scale_job = sft_job.clone();
+        bad_scale_job.max_steps = 1;
+        bad_scale_job.lora.use_rslora = false;
+        let bad_scale_plan = SupervisedJobPlan::build_authorized(
+            &bad_scale_job,
+            &sft_dataset,
+            &audit_permission_authority(),
+        )
+        .unwrap();
+        let mut bad_scale_trainer = build_tiny_glimmer_trainer(
+            &fixture.tiny_dir,
+            &device,
+            dtype,
+            bad_scale_job,
+            Objective::Supervised(bad_scale_plan),
+            bad_scale_targets,
+            &fixture.initial_adapter,
+            "supervised-step-0".to_string(),
+        );
+        let bad_scale_metrics = bad_scale_trainer.supervised_step().unwrap();
+        let bad_scale_obs = ObservedUpdate {
+            loss: bad_scale_metrics.loss,
+            policy_loss: None,
+            mean_kl: None,
+            clipped_fraction: None,
+            grad_norm: bad_scale_metrics.grad_norm,
+            clipped_grad_norm: bad_scale_trainer.last_clipped_grad_norm,
+            grads: bad_scale_trainer.last_grads.clone().unwrap(),
+            m: sft_obs_step1.as_ref().unwrap().m.clone(),
+            v: sft_obs_step1.as_ref().unwrap().v.clone(),
+            master: sft_obs_step1.as_ref().unwrap().master.clone(),
+        };
+        assert!(
+            grade_observed_update(
+                &bad_scale_obs,
+                &init_master,
+                &zero_moments,
+                &zero_moments,
+                1,
+                &sft_job.optimizer,
+                sft_u1.loss,
+                None,
+                None,
+                None,
+                sft_u1.grad_norm,
+                sft_u1.clipped_grad_norm,
+                &extract_expected(&fixture.expected_sft, "u1.grad"),
+                &extract_expected(&fixture.expected_sft, "u1.m"),
+                &extract_expected(&fixture.expected_sft, "u1.v"),
+                &extract_expected(&fixture.expected_sft, "u1.master"),
+                &tol,
+                "candle.glimmer.sft.wrong_lora_scale",
+            )
+            .is_err(),
+            "wrong LoRA scale (use_rslora=false) must fail audit grader"
+        );
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED models::llama::glimmer_training::proof::candle_glimmer_tiny_independent_two_step_audit_proof"
+    );
+}
