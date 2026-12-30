@@ -122,3 +122,66 @@ fn hub_symlink_keeps_its_loader_name_and_detects_retargeting() {
     symlink("../../blobs/replacement", &link).unwrap();
     assert!(pinned.ensure_unchanged().is_err());
 }
+
+#[test]
+fn candidate_routes_the_effective_directory_without_requiring_weights() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let params = root.join(PARAMS);
+    let spec = LoadSpec::from_weights_source(WeightsSource::Dir(root.to_owned()));
+    assert!(!candidate(&spec));
+    fs::write(&params, include_bytes!("../config/params.json")).unwrap();
+    assert!(candidate(&spec));
+    assert!(candidate(&LoadSpec::dense(root.to_str().unwrap())));
+    assert!(!candidate(&LoadSpec::dense(params.to_str().unwrap())));
+    assert!(verify(&spec).is_err());
+
+    let other = tempfile::tempdir().unwrap();
+    let overridden = LoadSpec::dense(other.path().to_str().unwrap())
+        .with_weights_source(WeightsSource::Dir(root.to_owned()));
+    assert!(candidate(&overridden));
+    let foreign = LoadSpec::dense(root.to_str().unwrap())
+        .with_weights_source(WeightsSource::Dir(other.path().to_owned()));
+    assert!(!candidate(&foreign));
+}
+
+#[test]
+fn candidate_recognizes_partial_family_metadata_but_ignores_foreign_params() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let params = root.join(PARAMS);
+    let spec = LoadSpec::from_weights_source(WeightsSource::Dir(root.to_owned()));
+    for fragment in [r#"{"gdp":{}}"#, r#"{"hybrid_layer_pattern":"M*","dsa":{}}"#] {
+        fs::write(&params, fragment).unwrap();
+        assert!(candidate(&spec));
+        assert!(verify(&spec).is_err());
+    }
+    for other in ["", "{", "null", r#"{"moe":{},"dsa":{}}"#] {
+        fs::write(&params, other).unwrap();
+        assert!(!candidate(&spec));
+    }
+    let oversized = format!(r#"{{"gdp":{{}},"padding":"{}"}}"#, "a".repeat(65536));
+    fs::write(&params, oversized).unwrap();
+    assert!(!candidate(&spec));
+}
+
+#[test]
+fn candidate_routes_incomplete_hub_snapshots_regardless_of_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = dir
+        .path()
+        .join(format!("models--{}", REPOSITORY.replace('/', "--")))
+        .join("snapshots");
+    for revision in [REVISION, "main"] {
+        let path = hub.join(revision);
+        fs::create_dir_all(&path).unwrap();
+        let spec = LoadSpec::from_weights_source(WeightsSource::Dir(path));
+        assert!(candidate(&spec));
+        assert!(verify(&spec).is_err());
+    }
+    let foreign = dir.path().join("models--other--Nano/snapshots/main");
+    fs::create_dir_all(&foreign).unwrap();
+    assert!(!candidate(&LoadSpec::from_weights_source(
+        WeightsSource::Dir(foreign)
+    )));
+}
