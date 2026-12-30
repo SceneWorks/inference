@@ -147,6 +147,7 @@ def validate_rows(name, rows, token, ids):
         raise ValueError("Bad expert selection or normalization")
     positions = [x for x in rows["indices"] if x != -1]
     if (len(positions) != min(len(ids), 2048) or len(set(positions)) != len(positions)
+            or -1 in rows["indices"][:len(positions)]
             or any(x != int(x) or not 0 <= x < len(ids) for x in positions)):
         raise ValueError("Bad sparse membership or non-causal position")
 

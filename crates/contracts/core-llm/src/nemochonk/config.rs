@@ -85,10 +85,10 @@ pub struct Config {
 impl Config {
     /// Family dispatch only. A matching candidate still needs verification.
     pub fn recognizes(value: &Value) -> bool {
+        // A truncated params.json must still reach strict validation instead
+        // of being mistaken for an untagged Llama checkpoint.
         value.get("gdp").is_some()
-            && value.get("hybrid_layer_pattern").is_some()
-            && value.get("dsa").is_some()
-            && value.get("moe").is_some()
+            || (value.get("hybrid_layer_pattern").is_some() && value.get("dsa").is_some())
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self> {

@@ -1322,6 +1322,18 @@ mod tests {
         assert_eq!(family, Architecture::NemoChonkNano);
         assert_eq!(family.family(), crate::nemochonk::MODEL_TYPE);
         assert!(!family.nests_text_config());
+        for key in ["moe", "gdp", "dsa", "hybrid_layer_pattern"] {
+            let mut damaged = params.clone();
+            damaged.as_object_mut().unwrap().remove(key).unwrap();
+            assert!(matches!(
+                Architecture::from_config(&damaged),
+                Err(ModelConfigError::Config(_))
+            ));
+        }
+        assert_eq!(
+            Architecture::from_config(&json!({})).unwrap(),
+            Architecture::Llama
+        );
         params["moe"]["num_experts_per_tok"] = 8.into();
         assert!(matches!(
             Architecture::from_config(&params),

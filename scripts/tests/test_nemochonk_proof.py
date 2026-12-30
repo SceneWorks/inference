@@ -70,6 +70,18 @@ class ReferenceProof(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "incomplete"):
                 proof.verify_rows(binary, [], [row], "a" * 64)
 
+    def test_packed_prefix_must_pad_only_after_the_causal_positions(self):
+        rows = {key: [0.0] * width for key, width in proof.WIDTHS.items()}
+        rows["experts"] = list(range(10))
+        rows["weights"] = [0.316] * 10
+        ids = [1] * 2047
+        indices = list(reversed(range(len(ids)))) + [-1]
+        rows["indices"] = indices
+        proof.validate_rows("prefix_2047", rows, 0, ids)
+        indices[4], indices[-1] = indices[-1], indices[4]
+        with self.assertRaisesRegex(ValueError, "sparse membership"):
+            proof.validate_rows("prefix_2047", rows, 0, ids)
+
     def test_mutated_rows_and_incomplete_outputs_fail(self):
         ids = [1, 9, 2]
         for damage in ("dropped", "experts", "positions", "weights", "nonfinite", "greedy"):

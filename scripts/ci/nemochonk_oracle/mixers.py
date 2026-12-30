@@ -99,7 +99,9 @@ def index_positions(w, x, path, limit):
     ranked = (scores.relu() * factors.unsqueeze(-1)).sum(1)
     positions = torch.arange(len(x), device=x.device)
     ranked.masked_fill_(positions[None] > positions[:, None], -torch.inf)
-    chosen = ranked.topk(min(len(x), limit), dim=1, sorted=False)
+    # A packed batch can cross the index budget before an earlier observed
+    # prefix does. Keep masked future slots at the tail of each recorded row.
+    chosen = ranked.topk(min(len(x), limit), dim=1, sorted=True)
     return chosen.indices.masked_fill(~chosen.values.isfinite(), -1)
 
 
