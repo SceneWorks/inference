@@ -16,7 +16,7 @@ use mlx_gen::{AdapterKind, AdapterSpec, LoadShape, LoadSpec, OffloadPolicy, Weig
 use mlx_gen_krea::block_memory_strategy::{
     ATTENTION_CHUNK_SIZE, DECODE_OVERLAP, DECODE_TILE_EDGE, TRANSFORMER_WINDOW_SIZE,
 };
-use mlx_rs::memory::{clear_cache, get_peak_memory, reset_peak_memory};
+use mlx_rs::memory::{clear_cache, get_peak_memory, reset_peak_memory, set_cache_limit};
 
 const EDGE: u32 = 1024;
 const LOCAL: &str = "Add a small red bow tie at the dog's neck.";
@@ -91,6 +91,8 @@ fn render(
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn a_region_edit_fits_where_the_ordinary_edit_does() {
+    // The app's limit. Without one, MLX keeps the VAE's freed buffers: 42 GiB held, 13 in use.
+    set_cache_limit(2 << 30);
     let spec = LoadSpec::new(WeightsSource::Dir(env_path("KREA_TURBO_DIR")))
         .with_adapters(vec![AdapterSpec::new(
             env_path("KREA_EDIT_LORA"),
