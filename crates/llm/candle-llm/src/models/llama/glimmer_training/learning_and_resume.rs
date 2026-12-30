@@ -326,9 +326,8 @@ impl ReloadedGlimmerServing {
                 &sha256_bytes_hex(&w_bytes),
             )
             .expect("canonical_adapter_digest");
-            let loaded =
-                candle_core::safetensors::load(dir.join("adapter_model.safetensors"), device)
-                    .expect("load exported glimmer safetensors");
+            let loaded = candle_core::safetensors::load_buffer(&w_bytes, device)
+                .expect("load exported glimmer safetensors");
             let mut map = BTreeMap::new();
             for (k, v) in loaded {
                 map.insert(k, v.to_dtype(DType::F32).unwrap());
