@@ -525,11 +525,7 @@ fn coordinator_schema_compiles_without_device_setup() {
     let _ = answer_schema();
 }
 
-fn exercise(
-    model: &dyn TextLlm,
-    tokenizer: &Tekken,
-    response_schema: core_llm::JsonSchema,
-) -> Value {
+fn exercise(model: &dyn TextLlm, tokenizer: &Tekken, response_schema: core_llm::JsonSchema) {
     let request = greedy(
         "Reply with the number of days in a week, as a single digit.",
         256,
@@ -666,7 +662,9 @@ fn exercise(
         let expected: Vec<_> = cities.iter().map(|&(_, code)| code).collect();
         assert_eq!(output.text.split_whitespace().collect::<Vec<_>>(), expected);
     }
+}
 
+fn coordinator(model: &dyn TextLlm, tokenizer: &Tekken) -> Value {
     let mut long = greedy("", 64);
     let mut text = String::new();
     for i in 0..1024 {
@@ -700,7 +698,7 @@ pub(super) fn run<R: Native + 'static>(
     build: impl FnOnce(nano::snapshot::Snapshot, &LoadSpec) -> core_llm::Result<R>,
     trace: impl FnMut(&R, &Prompt, &TextLlmRequest, &[usize], bool) -> Rows,
     restored: impl Fn(&R) -> usize,
-    peak: impl Fn() -> Option<u64>,
+    take_peak: impl Fn() -> u64,
 ) {
     let source = &oracle.source;
     let backend = match R::BACKEND {
@@ -721,6 +719,7 @@ pub(super) fn run<R: Native + 'static>(
     let mut metrics = json!({"backend":backend,"source_sha":source,"reference_sha256":oracle.digest,"inner_chunk_limit":R::CHUNK});
     let start = Instant::now();
     let mut snapshots = None;
+    let mut load_peak = 0;
     let model = nano::native::load(
         &spec,
         crate::provider::PROVIDER_ID,
@@ -732,7 +731,7 @@ pub(super) fn run<R: Native + 'static>(
             let bytes = runtime.resident_bytes();
             assert_eq!(bytes, nano::memory::load_plan(R::BACKEND)?.resident_bytes);
             metrics["resident_bytes"] = json!(bytes);
-            metrics["load_peak_bytes"] = json!(peak());
+            load_peak = take_peak();
             snapshots = Some(capture_all(
                 &runtime, &oracle, &tokenizer, output, backend, source, trace,
             ));
@@ -745,9 +744,18 @@ pub(super) fn run<R: Native + 'static>(
     let budget = report.prefix_cache_bytes.expect("Nano prefix budget");
     assert!(budget <= spec.prefix_cache_bytes.unwrap());
     metrics["prefix_budget_bytes"] = json!(budget);
-    metrics["long"] = exercise(&*model, &tokenizer, schema);
+    exercise(&*model, &tokenizer, schema);
     model.synchronize_before_release().unwrap();
-    metrics["peak_bytes"] = json!(peak());
+    let prior_peak = take_peak();
+    let mut long = coordinator(&*model, &tokenizer);
+    model.synchronize_before_release().unwrap();
+    let long_peak = take_peak();
+    metrics["load_peak_bytes"] = json!(load_peak);
+    assert!(load_peak > 0 && prior_peak > 0 && long_peak > 0);
+    metrics["prior_service_peak_bytes"] = json!(prior_peak);
+    long["peak_bytes"] = json!(long_peak);
+    metrics["long"] = long;
+    metrics["peak_bytes"] = json!(load_peak.max(prior_peak).max(long_peak));
     // A numerical refusal must still allow independent cache, streaming,
     // tools, images and full-context measurements in this one supervised load.
     // Check every schedule against the same frozen rows before issuing a receipt.
