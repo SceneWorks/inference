@@ -128,12 +128,27 @@ impl Weights {
         if stem == "output" {
             return unembed(x, w).map_err(to_core);
         }
-        if self.fp8.contains(stem) {
-            let rounded = e4m3(x, BLOCK_SIZE as i32)?;
-            nn::linear(&rounded, w, None).map_err(to_core)
+        let input = if self.fp8.contains(stem) {
+            e4m3(x, BLOCK_SIZE as i32)?
         } else {
-            nn::linear(x, w, None).map_err(to_core)
+            x.clone()
+        };
+        if stem.starts_with("layers.") {
+            // The publisher accumulates the trunk's BF16 operands in FP32
+            // and rounds only the projected row. Enforce that boundary even
+            // for single-token matrix-vector dispatch on Metal.
+            let project = || -> crate::Result<Array> {
+                let x = input.as_dtype(Dtype::Float32)?;
+                let matrix = w.as_dtype(Dtype::Float32)?;
+                let y = nn::linear(&x, &matrix, None)?.as_dtype(Dtype::Bfloat16)?;
+                // Bound the widening scratch to one projection, including a
+                // decoded token whose graph would otherwise retain all casts.
+                mlx_layers::exec_policy::materialize(&y)?;
+                Ok(y)
+            };
+            return project().map_err(to_core);
         }
+        nn::linear(&input, w, None).map_err(to_core)
     }
 
     /// Indices come from the decoder's top-k operation. The first matmul
