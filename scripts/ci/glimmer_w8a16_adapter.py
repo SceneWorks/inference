@@ -498,9 +498,9 @@ def original_limit_verdict(observed, v1_limits, v2_limits=None):
 
 
 def first_diverging_site(baseline_matrices, candidate_matrices):
-    """Locate the earliest forward layer/row where candidate diverges from baseline."""
+    """Locate the earliest chronological forward row/layer where candidate diverges from baseline."""
+    row_count = None
     prefill_row0_identical = True
-    first = None
     for matrix in LAYER_ORDER:
         if matrix not in baseline_matrices or matrix not in candidate_matrices:
             raise ValueError(f'missing window matrix {matrix} for divergence scan')
@@ -508,15 +508,24 @@ def first_diverging_site(baseline_matrices, candidate_matrices):
         cand_rows = candidate_matrices[matrix]['rows']
         if len(base_rows) != len(cand_rows) or not base_rows:
             raise ValueError(f'mismatched row counts for {matrix}')
+        if row_count is None:
+            row_count = len(base_rows)
+        elif len(base_rows) != row_count:
+            raise ValueError(f'mismatched row counts for {matrix}')
         if base_rows[0] != cand_rows[0]:
             prefill_row0_identical = False
-        if first is None:
-            for idx, (b_row, c_row) in enumerate(zip(base_rows, cand_rows, strict=True)):
-                if b_row != c_row:
-                    delta = max(abs(float(c_row[m]) - float(b_row[m])) for m in raw.METRICS)
-                    first = dict(matrix=matrix, row=idx, baseline=dict(b_row), candidate=dict(c_row),
-                                 max_metric_delta=delta)
-                    break
+    first = None
+    for idx in range(row_count):
+        for matrix in LAYER_ORDER:
+            b_row = baseline_matrices[matrix]['rows'][idx]
+            c_row = candidate_matrices[matrix]['rows'][idx]
+            if b_row != c_row:
+                delta = max(abs(float(c_row[m]) - float(b_row[m])) for m in raw.METRICS)
+                first = dict(matrix=matrix, row=idx, baseline=dict(b_row), candidate=dict(c_row),
+                             max_metric_delta=delta)
+                break
+        if first is not None:
+            break
     return dict(prefill_row0_identical=prefill_row0_identical, first_diverging=first)
 
 

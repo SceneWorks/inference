@@ -244,6 +244,24 @@ class AdapterWindow(unittest.TestCase):
         with self.assertRaises(ValueError):
             w.verify_kernel_settings(bad_settings)
 
+    def test_first_diverging_site_prefers_earlier_chronological_row_over_earlier_layer(self):
+        row_ok = dict(max_abs=0.03125, rmse=0.003, cosine_distance=3.7e-6)
+        row_diff = dict(max_abs=0.0625, rmse=0.004, cosine_distance=4.1e-6)
+        baseline = {key: dict(rows=[dict(row_ok), dict(row_ok)]) for key in w.LAYER_ORDER}
+        candidate = copy.deepcopy(baseline)
+        candidate['tap13']['rows'][0] = dict(row_diff)
+        candidate['tap1']['rows'][1] = dict(row_diff)
+
+        result = w.first_diverging_site(baseline, candidate)
+        self.assertFalse(result['prefill_row0_identical'])
+        self.assertEqual(result['first_diverging']['matrix'], 'tap13')
+        self.assertEqual(result['first_diverging']['row'], 0)
+
+        mismatched = copy.deepcopy(baseline)
+        mismatched['tap13']['rows'].append(dict(row_ok))
+        with self.assertRaises(ValueError):
+            w.first_diverging_site(mismatched, copy.deepcopy(mismatched))
+
     def test_retained_cuda_q8_lora_window_evidence_artifact(self):
         import json
         root = Path(__file__).resolve().parents[2]
